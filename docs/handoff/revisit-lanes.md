@@ -257,9 +257,12 @@ Learned so far:
 
 - **E0b: revised, under review** (2026-11-15). The revision is committed (8615c78b the triage
   finished, 9afc99b4 the revision with D-220 to D-232 and D-170 to D-179 amended, cdc13159), by
-  the lane's Claude Opus. Two read-only Codex `gpt-6-astra` (high) reviews are running: A on §2
-  to §4, §10, §11.2 (what E1 builds), B on the claim, flows and migration. They append to
-  `F:\DunBuild\revisit-scratch\reviews\encryption-e0b-review-a.md` and `-b.md`.
+  the lane's Claude Opus. The two Codex `gpt-6-astra` reviews failed at once: the Codex
+  subscription is out of usage until 23:05 on 2026-11-15, so `gpt-6-astra` is still untried.
+  Four read-only Gemini 4 Argon reviews (Antigravity, under 500 lines each) are running
+  instead: part 1 on §3, §4.9, §11.2; part 2 on §4.1 to §4.8, §4.11; part 3 on §1, §5, §13;
+  part 4 on §6.2, §6.9, §7 to §9, §11.3. They append to
+  `F:\DunBuild\revisit-scratch\reviews\encryption-e0b-part1.md` to `part4.md`.
 - **Next:** verify each finding against the text, fix the confirmed ones in `docs/ENCRYPTION.md`
   (the orchestrator for small ones, Opus again for a mechanism), record them in the triage file,
   tick E0b with `board.py done`, send `READY`. Then E1 in pieces, one writer at a time:
