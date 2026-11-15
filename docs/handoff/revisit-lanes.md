@@ -255,21 +255,36 @@ Learned so far:
 
 *(lane B keeps this current: slice, next concrete step, files touched, what is half-done)*
 
-- **E0b: revised, under review** (2026-11-15). The revision is committed (8615c78b the triage
-  finished, 9afc99b4 the revision with D-220 to D-232 and D-170 to D-179 amended, cdc13159), by
-  the lane's Claude Opus. The two Codex `gpt-6-astra` reviews failed at once: the Codex
-  subscription is out of usage until 23:05 on 2026-11-15, so `gpt-6-astra` is still untried.
-  Four read-only Gemini 4 Argon reviews (Antigravity, under 500 lines each) are running
-  instead: part 1 on §3, §4.9, §11.2; part 2 on §4.1 to §4.8, §4.11; part 3 on §1, §5, §13;
-  part 4 on §6.2, §6.9, §7 to §9, §11.3. They append to
-  `F:\DunBuild\revisit-scratch\reviews\encryption-e0b-part1.md` to `part4.md`.
-- **Next:** verify each finding against the text, fix the confirmed ones in `docs/ENCRYPTION.md`
-  (the orchestrator for small ones, Opus again for a mechanism), record them in the triage file,
-  tick E0b with `board.py done`, send `READY`. Then E1 in pieces, one writer at a time:
-  (a) `chorus_core::seal` and the cipher half of `keys` behind the `seal` feature, with
-  `fixtures/crypto/` generated and checked in Rust; (b) wasm exports and `web/src/lib/seal/` on
-  WebCrypto with vitest on the same vectors; (c) UniFFI exports and the Android JVM tests;
-  (d) `keys::due`, the chains and `fixtures/keys/`; (e) §10's measurements into NOTES.
+- **E0b: revised; its independent review has not run.** The revision is committed (8615c78b
+  the triage finished, 9afc99b4 the revision with D-220 to D-232 and D-170 to D-179 amended,
+  cdc13159), by the lane's Claude Opus. On 2026-11-15 at 20:20 both Codex (back at 23:05) and
+  Antigravity ("quota for this period") ran out as the reviews started; nothing was written, and
+  `gpt-6-astra` is still untried. A T3 scheduled task wakes lane B's thread at 23:10 to start the
+  review on Codex `gpt-6-astra` (high), read-only, in four parts of under 500 lines: (1) §3,
+  §4.9, §11.2; (2) §4.1 to §4.8, §4.10, §4.11; (3) §1, §5, §13; (4) §6.2, §6.9, §7 to §9, §11.3.
+  The four briefs are in lane B's thread (the failed "Review E0b part 1" to "part 4" children).
+  Findings go to `F:/DunBuild/revisit-scratch/reviews/encryption-e0b-part<n>.md`, then into
+  `encryption-review-triage.md`, whose last section says where this stands. E0b is ticked only
+  after that.
+- The orchestrator's own check of §3, §4.9, §4.11 and §11.2 found seven byte-layout faults,
+  fixed in 76f3f447 (the triage file lists them).
+- **E1 started early, on the part that check covered**, so the lane is not idle for three hours.
+  E1 goes in pieces, one writer at a time:
+  - **E1a (running, the lane's Claude Opus):** the layouts and ciphers of §3 and §4.9 in
+    `chorus-core` (`seal`, `keys`), the cipher half behind the `seal` feature, and
+    `fixtures/crypto/` for hkdf, kid, ad, padme, envelope, multi_envelope, wrap, ecies, mac, sig,
+    code, fingerprint, file, recovery_code and shamir, checked in Rust. Vectors are written by a
+    generator, so a layout the review changes is a small change and a regeneration.
+  - E1b: wasm exports and `web/src/lib/seal/` on WebCrypto, written from the document and not
+    from the Rust code, with vitest on the same vectors; the service worker's AD builder and
+    one-level unwrap.
+  - E1c: UniFFI exports with `seal` on and the Android JVM tests on the same vectors.
+  - E1d: `op::SEALED` and the classes test, `seal::coordinates`, plan, finish, open and check,
+    `authors` and `attachments` in `REVISE_IMMUTABLE_FIELDS`, the fuzzers
+    (`classes.json`, `plan.json`, `check.json`).
+  - E1e: `keys::due`, the chains, the race (`fixtures/keys/`). The most likely to change with
+    the review of §4.11, so it waits for it.
+  - E1f: §10's measurements into NOTES; `READY`.
 - Passed to lane A as `ASK`, unverified: restore pushes are validated leniently outside the
   restore window (`ingest::accept_op`).
 

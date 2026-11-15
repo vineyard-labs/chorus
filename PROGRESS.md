@@ -100,7 +100,7 @@ Deployed 2026-11-06; the live-DB audit found nothing. Left: the
 
 - [x] E0 `docs/ENCRYPTION.md`: threat model, field table, key tree, the honest claim; D-170 to D-179. Its §0 lists sixteen places where plan §3 was wrong against the code; §13 lists eighteen open points with the default built for, all for the owner to confirm.
 - [~] E0b `docs/ENCRYPTION.md` revised for its 2026-11-15 review (`docs/handoff/encryption-review-triage.md`): forged structure driving key grants, unverifiable key changes, uncertified recovery keys, grindable comparison codes, old files and freed pages left plain by the seal, spaces held plain; the revision reviewed again. Before E1.
-- [ ] E1 Core: envelope, key derivation, wrap and unwrap; test vectors through Rust, wasm, UniFFI and WebCrypto.
+- [~] E1 Core: envelope, key derivation, wrap and unwrap; test vectors through Rust, wasm, UniFFI and WebCrypto.
 - [ ] E2 Root key, device wraps, Link a device, recovery phrase, the version gate.
 - [ ] E3 Account-private data sealed for new writes; device-side exports.
 - [ ] E4 Views on devices (SYNC §4.3) plus audience keys; notifications rendered on the device.
