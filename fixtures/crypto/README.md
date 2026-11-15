@@ -1,0 +1,73 @@
+# Sealing conformance (ENCRYPTION.md §3 and §4.9)
+
+These are the vectors for track E's envelope, associated data, padding, wraps, files, codes and
+sharing: the bytes `docs/ENCRYPTION.md` fixes in §3 and §4.9. They use the normal
+`{description, fn, args, expect}` fixture format and run with
+`cargo test -p chorus-core --test fixtures --features seal` (also part of the verification gate).
+They are the cross-language contract, so the Rust core, the wasm core, the UniFFI bindings and
+the WebCrypto implementation must all produce the same `expect` for the same `args`.
+
+Every byte string in an argument or result is base64url **without padding** (the RFC 4648
+alphabet with `-` and `_`, no `=`, no whitespace, and the unused low bits of the last character
+zero). Decoding is strict, so each byte string has exactly one text. A `null` or absent `context`
+means no context bytes.
+
+Errors are stable short codes, not messages: `bad_base64`, `bad_length`, `bad_padding`,
+`bad_envelope`, `newer_version`, `typo`, `bad_code`, `no_key`, `open_failed`, `bad_key`,
+`bad_point`, `redraw`, `bad_signature`, `bad_file`, `bad_header`, `bad_size`, `not_enough`,
+`no_subset`, `unknown_label`, `unknown_purpose` and `too_long`, plus `bad_input` for malformed
+arguments. In this folder an expected error must match the code exactly; in the other folders any
+error is accepted. Cases whose `fn` needs the `seal` feature are skipped, not failed, when the
+feature is off.
+
+Randomness is always passed in, because core never draws any. The vectors therefore fix it:
+nonces are 12 bytes of one repeated byte (`a1`, `b1`, …), file prefixes are seven bytes of `07`,
+Shamir coefficients are the stated byte ranges, and ephemeral P-256 keys are 31 zero bytes
+followed by `01`, `03` or `04` (every such scalar is a valid private key). Envelope content keys,
+audience keys and secrets are 32 bytes of one repeated byte (`11`, `22`, …), and the values sealed
+are small fixed strings. The private keys are the smallest valid scalars, so a WebCrypto
+implementation can rebuild the same public keys and signatures; core signs deterministically
+(RFC 6979), so `sig_sign` is fixed bytes while a WebCrypto signature only has to verify.
+
+| `fn` | Arguments | Result |
+| --- | --- | --- |
+| `seal_padded_len` | `len` (bytes) | The padded length of `len` (§3.4) |
+| `seal_is_padded_len` | `n` | `true` when `n` is a length padding can produce |
+| `seal_pad` | `plain_b64` | The padded bytes of the plaintext |
+| `seal_unpad` | `padded_b64` | The plaintext of padded bytes; `bad_padding` otherwise |
+| `seal_ad` | `{scope, table, row, path, bound: [[name, value], …]}` (JSON text) | The associated data of §3.3, each bound value taken as its canonical JSON text; `bound` may be absent or `null` |
+| `seal_envelope_check` | envelope (JSON text) | `{form: "k", kids: [kid], nonce, ct_len}` or `{form: "w", kids: [kid, …]}` in list order; the parse error's code otherwise |
+| `seal_wrap_ad` | `what`, `to`, `context_b64` | `"chorus-wrap/1" 0x00 lp(what) lp(to) lp(context)` |
+| `seal_mac_statement` | `purpose`, `account`, `fields_b64` | `"chorus-mac/1" 0x00 lp(purpose) lp(account) ‖ fields` |
+| `seal_sig_statement` | `purpose`, `account`, `e`, `fields_b64` | `"chorus-sig/1" 0x00 lp(purpose) lp(account) u32be(e) ‖ fields` |
+| `seal_kid_public` | `spki_b64` | `kid(Q)` = the first 16 bytes of SHA-256(SPKI), base64url (22 characters) |
+| `seal_recovery_code` | `secret_b64` (16 bytes) | The recovery code, `XXXX-XXXX-…` |
+| `seal_recovery_code_decode` | `typed` | The 16 secret bytes; `typo` when the check bytes differ, `bad_code` when it is not 32 symbols |
+| `seal_shamir_split` | `secret_b64` (32 bytes), `t`, `n`, `random_b64` (32·(t − 1) bytes) | The `n` shares in x order, each `u8(x) ‖ y` (33 bytes) |
+| `seal_shamir_combine` | shares (JSON array of base64url) | The secret, over exactly the shares given; `not_enough` when the list is empty |
+| `seal_file_plan` | `len`, `prefix_b64` (7 bytes) | `{padded_len, blob_len, chunks: [{index, last, nonce, plain: [start, end], blob: [start, end]}]}` |
+| `seal_hkdf` | `input_b64`, `label` | 32 bytes of HKDF-SHA256 with an empty salt and that label; `unknown_label` for another text |
+| `seal_kid` | `secret_b64` | `kid(S)` = the first 16 bytes of HKDF(S, `chorus/v1/kid`), base64url (22 characters) |
+| `seal_keypair` | `scalar_b64` (32 bytes) | `{pkcs8, spki, point, jwk, jwk_public}`; `redraw` for zero or a scalar at or above the curve order |
+| `seal_seal` | `{key, nonce, ad, value}` (JSON text) | The `k` envelope of the value's canonical JSON text |
+| `seal_seal_multi` | `{content_key, nonce, ad, value, audiences: [{key, wrap_nonce}, …]}` (JSON text) | The `w` envelope, its list sorted by key id |
+| `seal_open` | `{envelope, keys: [b64, …], ad}` (JSON text) | The opened value itself; `no_key` when none of the keys is named, `open_failed` when the bytes or the associated data are wrong |
+| `seal_wrap` | `{key, nonce, secret, what, to, context}` (JSON text) | A symmetric wrap (80 characters for a 32-byte secret) |
+| `seal_unwrap` | `{key, wrapped, what, to, context}` (JSON text) | The secret; `open_failed` when the `what`, `to` or `context` differs |
+| `seal_ecies_wrap` | `{ephemeral, nonce, recipient_spki, secret, what, to, context}` (JSON text) | An ECIES wrap (167 characters for a 32-byte secret, 168 for 33) |
+| `seal_ecies_unwrap` | `{private_pkcs8, wrapped, what, to, context}` (JSON text) | The secret; `bad_point` when `E` is not on the curve |
+| `seal_mac` | `key_b64`, `statement_b64` | HMAC-SHA256 of the statement, 32 bytes |
+| `seal_mac_verify` | `key_b64`, `statement_b64`, `tag_b64` | `true` when the tag matches, in constant time |
+| `seal_sign` | `private_pkcs8_b64`, `statement_b64` | ECDSA P-256/SHA-256 `r ‖ s`, 64 bytes, deterministic |
+| `seal_verify` | `spki_b64`, `statement_b64`, `sig_b64` | `true` when it verifies, `false` when a well-formed signature does not; `bad_point`/`bad_signature` for a malformed key or signature |
+| `seal_file_seal` | `{file_key, thumb, prefix, plain}` (JSON text) | `{blob, size, hash}`, `hash` the SHA-256 of the blob |
+| `seal_file_open` | `{file_key, thumb, blob}` (JSON text) | The plain file; `open_failed` when a chunk does not open, `bad_header`/`bad_size`/`bad_file` for a malformed blob |
+
+The `envelope_` files also cover the refusals of §3.1: a newer `$s` is `newer_version` whatever
+else the object holds, and both of `k` and `w`, neither of them, an unknown key, an unsorted `w`
+list, a repeated key id and a wrong-length nonce are `bad_envelope` or `bad_length`. The
+`ad_` files are the bound-value tables of §3.3 for a message, a post, a quoted item, a forwarded
+snapshot, an attachment file key and a card. The `sig_verify_wrong_statement` case is `false`
+rather than an error: a signature that parses but does not verify is an answer, not a refusal.
+`shamir_combine_too_few` shows that combine cannot know a threshold: one share alone gives a value
+that is not the secret, and `shamir_combine_none` is the only count it can refuse.

@@ -1,0 +1,11 @@
+{
+  "args": [
+    "root",
+    "account:a1",
+    1,
+    "AAAAAQAWWE5KUy13em9reVEyLXZqTTBRUUpnUQBbMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li_hp_m47n60p8D54WK84zV2sxXs7LtkBoN79R9QBbMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXgHd1UQ247QQCk9msafdDDbun2t5jzpgimeBLedInhz0QAFZmlyc3Q"
+  ],
+  "description": "a key.root.chain statement at epoch 1",
+  "expect": "Y2hvcnVzLXNpZy8xAAAEcm9vdAAKYWNjb3VudDphMQAAAAEAAAABABZYTkpTLXd6b2t5UTItdmpNMFFRSmdRAFswWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARrF9Hy4SxCR_i85uVjpEDydwN9gS3rM6D0oTlF2JjClk_jQuL-Gn-bjufrSnwPnhYrzjNXazFezsu2QGg3v1H1AFswWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAR88nsYjQNPfopSOAMEtRrDwIlp4nfyGzWmC0j8R2aZeAd3VRDbjtBAKT2axp90MNu6fa3mPOmCKZ4Et50ieHPRAAVmaXJzdA",
+  "fn": "seal_sig_statement"
+}

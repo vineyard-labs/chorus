@@ -1,0 +1,27 @@
+{
+  "args": [
+    0,
+    "BwcHBwcHBw"
+  ],
+  "description": "the chunk plan for a 0-byte plain file with prefix 07 07 07 07 07 07 07",
+  "expect": {
+    "blob_len": 59,
+    "chunks": [
+      {
+        "blob": [
+          11,
+          59
+        ],
+        "index": 0,
+        "last": true,
+        "nonce": "BwcHBwcHBwAAAAAB",
+        "plain": [
+          0,
+          32
+        ]
+      }
+    ],
+    "padded_len": 32
+  },
+  "fn": "seal_file_plan"
+}

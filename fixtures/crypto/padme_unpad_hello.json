@@ -1,0 +1,8 @@
+{
+  "args": [
+    "aGVsbG-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  ],
+  "description": "unpad the padded hello",
+  "expect": "aGVsbG8",
+  "fn": "seal_unpad"
+}

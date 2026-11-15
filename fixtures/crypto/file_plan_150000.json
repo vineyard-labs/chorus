@@ -1,0 +1,53 @@
+{
+  "args": [
+    150000,
+    "BwcHBwcHBw"
+  ],
+  "description": "the chunk plan for a 150000-byte plain file with prefix 07 07 07 07 07 07 07",
+  "expect": {
+    "blob_len": 151611,
+    "chunks": [
+      {
+        "blob": [
+          11,
+          65563
+        ],
+        "index": 0,
+        "last": false,
+        "nonce": "BwcHBwcHBwAAAAAA",
+        "plain": [
+          0,
+          65536
+        ]
+      },
+      {
+        "blob": [
+          65563,
+          131115
+        ],
+        "index": 1,
+        "last": false,
+        "nonce": "BwcHBwcHBwAAAAEA",
+        "plain": [
+          65536,
+          131072
+        ]
+      },
+      {
+        "blob": [
+          131115,
+          151611
+        ],
+        "index": 2,
+        "last": true,
+        "nonce": "BwcHBwcHBwAAAAIB",
+        "plain": [
+          131072,
+          151552
+        ]
+      }
+    ],
+    "padded_len": 151552
+  },
+  "fn": "seal_file_plan"
+}

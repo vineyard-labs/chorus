@@ -1,0 +1,11 @@
+{
+  "args": [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  ],
+  "description": "a zero scalar is drawn again",
+  "expect": {
+    "error": true,
+    "message": "redraw"
+  },
+  "fn": "seal_keypair"
+}

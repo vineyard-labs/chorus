@@ -1,0 +1,9 @@
+{
+  "args": [
+    "ERERERERERERERERERERERERERERERERERERERERERE",
+    "chorus/v1/recovery-code"
+  ],
+  "description": "HKDF of 32 bytes of 0x11 under chorus/v1/recovery-code",
+  "expect": "jHYQui5_RE7YMMVY7NNlkb3a_fBmJhvaALgBwRBT9-A",
+  "fn": "seal_hkdf"
+}

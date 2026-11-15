@@ -1,0 +1,8 @@
+{
+  "args": [
+    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li_hp_m47n60p8D54WK84zV2sxXs7LtkBoN79R9Q"
+  ],
+  "description": "kid of the public key of scalar 1",
+  "expect": "XNJS-wzokyQ2-vjM0QQJgQ",
+  "fn": "seal_kid_public"
+}

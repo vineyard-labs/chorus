@@ -1,0 +1,15 @@
+{
+  "args": [
+    "{\"$s\":1,\"c\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"oaGhoaGhoaGhoaGh\"}"
+  ],
+  "description": "a k envelope: form, key id, nonce and ciphertext length",
+  "expect": {
+    "ct_len": 48,
+    "form": "k",
+    "kids": [
+      "MzMzMzMzMzMzMzMzMzMzMw"
+    ],
+    "nonce": "oaGhoaGhoaGhoaGh"
+  },
+  "fn": "seal_envelope_check"
+}

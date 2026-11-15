@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"ephemeral\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"nonce\":\"tLS0tLS0tLS0tLS0\",\"recipient_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXgHd1UQ247QQCk9msafdDDbun2t5jzpgimeBLedInhz0Q\",\"secret\":\"AJmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZ\",\"to\":\"account:a1/3AzmM9vMkT2vr6S4msRNjA\",\"what\":\"share:r1:1\"}"
+  ],
+  "description": "a 33-byte share wrapped to its holder, 168 characters",
+  "expect": "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfW0tLS0tLS0tLS0tLSoam5_UFA712iThEU3kDUkNFYn0u8rVoxojZtUSTmwh_ANRFev3Td3uVVi68nMFhHf",
+  "fn": "seal_ecies_wrap"
+}
