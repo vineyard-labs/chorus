@@ -132,6 +132,12 @@ Learned so far:
   child at a time), Claude-written work to Codex `gpt-6-astra`. A review that nothing is waiting
   on waits for the quota instead. Spend Antigravity on reviews of what is about to be built on,
   not on everything.
+- **Argon is out for the week** (owner, 2026-11-15). **`gemini-4-hydrogen-xhigh` has its own
+  quota and works as a reviewer**: on its first task (the re-review of IDENTITY.md §7 to §8) it
+  followed the brief, kept its notes file, gave a per-finding verdict and six findings; the one
+  checked against the text holds (the clash test picks its branch from unamended times while its
+  folds use amended ones). Use it where the table says Argon, with the same limits on how much
+  it reads.
 - **`gpt-6.1-sol`, high, on a design revision** (I0b, 2026-11-15): went through 29 findings,
   rejected one as wrong and one as overstated with reasons, redesigned five rules instead of
   patching them, in about an hour.
