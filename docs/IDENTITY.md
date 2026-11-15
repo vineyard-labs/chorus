@@ -597,7 +597,7 @@ field the server's stages read is plain. Unless said otherwise, ingest validatio
 | `relationship.set` v2 (entity: the row) | sparse: `ends` (≤ 32 `{role: from/to/peer, kind, id}`), `since_at`, `until_at`, `certain` (bool), `priority` (int or null = the type's), `condition` (§9.2, the presence subset), effect overrides (same keys as the type), `supersedes` (a row id); and, only for rows with no v1 form and with `form: "v2"` (§3.1), `type_id`, `note`, `to_label`, `visibility` | LWW-F per field; `ends` as a whole | every end id is the author's own (effects are intra-account; a relation to another account's member stays v1 and descriptive); end kinds allowed by the type; directional types need a `from` and a `to`, symmetric ones `peer` only; `since_at` < `until_at`; condition ≤ 64 nodes, depth ≤ 8. Not refused at ingest: exclusivity, reciprocity, settling (the resolver decides them the same everywhere, §1.6, §5.3) | all plain; `note`, `to_label` sealed (Audience `visibility`), as v1 |
 | `member.set` v2 | `composition`: §6.2 (empty `parts` un-blends from its `since_at`; null is refused, having no `since_at`) | **not** plain LWW-F: one version per `since_at`, the greatest (HLC, smaller op id) winning within it; the version in force at t is §6.2's fold, so a later technical edit of an earlier period never replaces a later one | parts are own members; ≤ 64; `share_pm` 1–1000, sum ≤ 1000; no part is the member itself | plain |
 | `state.set` v2 | `composition` (forms `state`, `preset`) | as `member.set` | as `member.set` | plain |
-| `front.change` v2 (entity: the front) | v1 actions with v2 entries `{subject_type, subject_id, layer_id, layer_ids?, is_primary, blend_id?, annotation?}`; `remove` takes `layer_ids?`; `resume` takes `layer_id?`; every presence action takes `break_locks`, `break_stuck` (bools) | TL (SYNC §5.6) with write-ordered controls, as v1 (FRONTS "Event contract"); v2 semantics in §7.1 | `front_history::validate_new` extended: `layer_ids` 1–16 unique, first = `layer_id`; `blend_id` an own state; `annotation` a string ≤ 200 (readers check an envelope's length); subjects owned (`fronts::write_denied`) | plain; `note`, `annotation` sealed (Private) |
+| `front.change` v2 (entity: the front) | v1 actions with v2 entries `{subject_type, subject_id, layer_id, layer_ids?, is_primary, blend_id?, annotation?}`; `remove` takes `layer_ids?`; `resume` takes `layer_id?`; every presence action takes `break_locks`, `break_stuck` (bools); a `history_only` change may take `replaces` (held item ids, §8.5) | TL (SYNC §5.6) with write-ordered controls, as v1 (FRONTS "Event contract"); v2 semantics in §7.1 | `front_history::validate_new` extended: `layer_ids` 1–16 unique, first = `layer_id`; `blend_id` an own state; `annotation` a string ≤ 200 (readers check an envelope's length); `replaces` only with `history_only`, ≤ 100 `held:` ids; subjects owned (`fronts::write_denied`) | plain; `note`, `annotation` sealed (Private) |
 | `front.define` v2 | `follow_layers`: sparse `{<layer id>: {front, layer} or null}` | LWW per key (clock `follow:<layer id>`), as `purpose_layers` | own fronts (Body is the account id); no link to itself; cycles accepted (held by the resolver if they don't settle) | plain |
 | `front.lock` (new; entity: the front) | `{subject_type, subject_id, layer_id, strength: none/lock/stuck}` | LWW per (front, subject, layer) by HLC, the smaller id winning an equal clock (canonical, like `front.review_resolve`) | subject owned; values | plain |
 | `front.review_resolve` v2 | `{review_id: "held:<item>", resolution: apply/discard/hold/replaced, by?: [op ids]}` | LWW per `review_id`, canonical (HLC, id), as v1 | prefix and item shape (§8.5); `by` only with `replaced`, ≤ 100 ids of this account's ops | plain |
@@ -1449,7 +1449,10 @@ stuck rides on that switch's reveal under the same rule. `lock` never leaves the
   are G's effective entries in M, relabelled to L (an entry in several of G's layers brings only its
   M membership), plus F's locked entries in L.
 - **Front-level following wins**: while F follows a whole front (D-080) and isn't overridden, its
-  `follow_layers` are dormant.
+  `follow_layers` are dormant. A manual edit that overrides the whole-front follow also marks every
+  configured layer link of F overridden, with the same snapshot as baseline, so no dormant link
+  wakes over the edit. A per-layer Resume then reactivates one link; a front-level Resume resumes
+  the whole-front follow, under which the layer links are dormant again.
 - **Overrides are per layer**: a live manual change that touches layer L of F overrides L only;
   `resume {layer_id: L}` resumes it; a front-level Resume resumes all. History corrections neither
   pause nor resume (D-083).
@@ -1477,15 +1480,24 @@ whole-front source still takes precedence, including when unavailable; it never 
 through to a dormant layer link. The limit and fallback of §1.6 cover this graph. No recursive
 stack or mutable map iteration determines a winner.
 
-**Assembly.** Visit destination layers by `(level, layer id)`, entries within each by their
-source list order, with own guarded entries appended if absent. First occurrence orders subjects;
-union memberships into one row per `(subject_type, subject_id)`, layer order as visited.
+**Assembly.** F[*] starts from F's own entries in their own order (subject order and each
+entry's `layer_ids` order, as v2 `normalize` keeps them; a front owns its order,
+`front_system::normalize`), keeping only memberships in layers that do not follow, plus guarded
+ones. Then visit following layers by `(level, layer id)`, a layer missing from `system.layers`
+taking the greatest level, and their source entries in source order: a subject already present
+gains the layer at the end of its `layer_ids`; a new subject is appended. So a front with no
+active layer link assembles to exactly its own entries, which is why it is stable in round 0.
 `is_primary` is any retained contribution's flag; `blend_id` and `annotation` come from the
 first contribution (including its private seal coordinates), with a non-standard note for
 conflicting values. Keep the per-layer contributions privately until purpose/view filtering,
 then assemble from only those retained. Whole-front following copies G[*]'s order/metadata as a
 whole, preserving D-080 behavior. Unknown/deleted sources and cut nodes display own fallback
-with an issue; that membership and all dependents supply **no** purpose candidates. Independent
+with an issue; that membership and all dependents supply **no** purpose candidates. The mark is
+per membership, not per front: `front_system::Presence` gains `fallback_layers` (serde default,
+skipped when empty), the memberships held only as recovery fallback, and `ResolvedFront` gains
+`layer_issues` (layer → issue) beside today's front-wide `state` and `issue`. Assembly, extraction
+and whole-front copies carry both unchanged, so J following all of F keeps F's usable layers
+usable and F's fallback layer unusable; purpose and view filtering drop every fallback membership. Independent
 or manually overridden layers remain usable, as today's overridden fronts do. Following cannot
 convert a recovery fallback into authorship, alerts, access or a follower-visible presence.
 
@@ -1500,7 +1512,8 @@ following layer into its independent baseline (all members, not just the named s
 only those links overridden, then apply the delta. These baselines are derived checkpoints
 keyed by op id, never new authored ops. Presence replays them at the edit's human time; control
 override/Resume precedence remains write-ordered. Whole-front override uses the same snapshot
-copy for the entire front, then resumes normal per-layer controls. Corrections and held/replaced
+copy for the entire front and marks every configured layer link of F overridden with that
+snapshot as baseline; later edits follow normal per-layer controls. Corrections and held/replaced
 ops invalidate affected checkpoints, not the original log. A source unavailable in that prefix
 seeds only its confirmed entries (empty for a pure fallback), and shows the issue. This avoids
 dropping other followed members on a one-member Remove; replay over the same total write order
@@ -1659,14 +1672,18 @@ and some presence op M satisfies all of:
     L.seen_seq < M.seq < L.seq                  recorded meanwhile, unseen by L's device
     either:
       M precedes L in (time, HLC, id), and
-        (M is a switch, or L is a switch, or their subject/layer edits overlap)
+        (M is a switch, or L is a switch, or their edits overlap)
     or:
       L precedes M, and inserting L changes the confirmed state immediately after M
         or at the prefix frontier, compared with folding the same prefix without L
     or:
       M is an active lock/stuck control in the prefix, and L would remove its guarded
         (subject, layer) without the corresponding break flag, regardless of their times
-where time(x) is x's own effective time (effective_at, else its corrected occurred_at), not amended.
+where time(x) is x's effective time (effective_at, else occurred_at) as amended by corrections
+    in L's frozen prefix (seq < L.seq), the same times the comparison folds use; and two edits
+    overlap when they touch the same subject and either share a layer, or either is subject-wide
+    (a v1 Add or Remove, a v2 Remove or Update without layer_ids), or either sets an entry-level
+    field (is_primary, position, blend_id, annotation).
 ```
 
 - **Identical on every replica.** Ops are judged in `seq` order and M's participation concerns only
@@ -1676,8 +1693,12 @@ where time(x) is x's own effective time (effective_at, else its corrected occurr
   comparison folds twice with the same frozen configuration, controls, held mask and human-time
   order; it does not recursively rejudge any op. A later resolution can release L explicitly but
   cannot change this original verdict. Complete-prefix replay, not replica delivery order, is
-  authoritative. Unamended original target times are used in the candidate ordering; corrections
-  already in the prefix affect the two comparison folds equally.
+  authoritative. The branch test and both comparison folds read the same times: corrections
+  accepted before L apply to all three, later ones to none, so a later amend cannot change the
+  verdict and an earlier one cannot make the branch disagree with the folds. Example: the PC adds
+  Moss at 09:30 (seq 11) and amends it to 10:30 (seq 12); the phone, which saw seq 10, adds Kai at
+  10:00 (seq 13). Moss is at 10:30 for the test, so L precedes M, and inserting Kai changes the
+  state after Moss's add: held.
 - **Unseen lock M** extends the presence-M definition above: use the winning lock/stuck control
   for that key in L's prefix, `L.seen_seq < M.seq < L.seq`, from another device. Even a removal
   before M's HLC is held; an unseen intervening unlock makes that key unguarded. A break flag is
@@ -1764,7 +1785,17 @@ resolved ops in its generator (case a51).
   Space status still schedules from resolution acceptance plus its own delay (D-160), never the
   target's old switch time; carry target extra-delay constraints there too. No-op/held-only
   resolutions trigger no switch, own-switch or handover hook. A released change triggers those
-  hooks only for a real confirmed transition, keyed by target id so replay cannot double-deliver.
+  hooks only for a real confirmed transition, keyed by `(item id, resolution op id)` so replay
+  cannot double-deliver and a second `locked` item of the same op still releases its own change.
+  **Replacements never fire on their own.** A replacement written for a held item carries
+  `replaces: ["held:<item>", …]` (plain, history-only v2 `front.change` only); its own ingest
+  folds it but runs no follower, space, own-switch or handover hook, whatever its `notify` and
+  `tz_offset_min`. The change is planned once, by the resolution's released-cause list with the
+  target's constraints, when both the resolution and every op in its `by` are present, in
+  whichever order they arrive; a push batch runs these hooks after all its ops are stored. The
+  no-op tests compare with what was last revealed, so a replacement folded quietly still
+  plans its reveal when the resolution lands. A replacement whose resolution never arrives stays
+  an unrevealed history correction, as an unresolved held item stays unrevealed.
 - **Resolution validation** is itself prefix-based: an unsettled `apply` has no effect if its
   prefix recheck fails and leaves the item waiting, with the trace. `by` ids must be same-account
   valid replacement ops, not other held/discarded items; resolution may arrive first in replica
@@ -2315,6 +2346,7 @@ what the agent chose. D-163 lets the work proceed on these until the owner says 
 | D-204 | **Suppression per front, per list and per viewer; holds only for what an op causes (I0c, 2026-11-16; IDENTITY §§1.2, 1.3, 1.6, 5.2).** `one_shown` answers are kept per front (`hidden_fronts`) and for our lists (`hidden_lists`); for other accounts they are computed per viewer and surface (reveal or directory) from that viewer's released revision, never stored as one set. A group end is visible externally only with the group and every expanded member; a state end never. Chats leave `Config` and are cached by space scope. The ingest ledger, `check_write` and `unsettled` holds share one list of judged ops (links, Resume, locks, limit, compositions, remaps and reversals) and hold an op only when it makes a settled dependency node unsettled or closes a composition cycle at one instant. | Spec (claude-opus-5.5, I0c) |
 | D-205 | **Merge policies per heir and viewer; one item per hold reason (I0c, 2026-11-16; IDENTITY §§3.1–3.2, 4.8–4.9, 8.1, 8.5).** Heir selectors carry no merge policy; each final heir's policy is the last applicable entry's `counts`, and for another account only entries released and eligible for that viewer count, served as the revision's `merged_heirs`. Grouping counts only active, valid ballots (as `poll::tally`). Dormant, unknown and ended entries keep `past: keep`. `late`, `lineage` and `unsettled` holds of one op are separate items (`held:<op>`, `#lineage`, `#unsettled`); the op folds only when all are applied. The selector extension of `card.set` and the `form: "v2"` marker for relations with no v1 form are specified in §3. | Spec (claude-opus-5.5, I0c) |
 | D-206 | **Ordered pools, per-purpose presence, sound exclusivity, dated compositions (I0c, 2026-11-16; IDENTITY §§1.3–1.4, 2, 3.2–3.3, 4.4, 5.3, 6.2–6.5).** `here`, `shown` and each `present` pool are ordered lists, recorded seeds first. `present` is a direction per purpose and each purpose is resolved by priority on its own. Exclusivity: degenerate rows (ends collapsing under lineage) and unreciprocated rows of a reciprocal type claim nothing; a reciprocal pair is one unit; claims never depend on group contents. Viewer eligibility expands group ends only to test visibility. Compositions are stored one version per `since_at` (empty parts un-blends); audience and policy use recorded parts, a composite part's effective values recursively; time splits a part's share among its heirs and gives an ended part's share to nobody. Every external name/card/blob helper reads the released revision. | Spec (claude-opus-5.5, I0c) |
+| D-207 | **Clash times, replacements and layer assembly (I0c, 2026-11-16; IDENTITY §§3.2, 7.5, 8.2, 8.5).** The clash test reads times as amended by corrections in L's frozen prefix, the same times its comparison folds use; edits overlap on a shared (subject, layer), a subject-wide action or an entry-level field. A replacement for a held item names it in `replaces` and fires no hook of its own; the resolution plans the change once with the target's constraints, keyed by (item, resolution). A whole-front override also overrides F's layer links. Assembly keeps a front's own order and appends followed contributions; fallback is marked per membership (`fallback_layers`, `layer_issues`) and survives whole-front copies. | Spec (claude-opus-5.5, I0c) |
 
 **Settled-decision amendments.** This is the crosswalk to record with the D-entries, checked
 against the actual decision text, not inferred just from the review's list:

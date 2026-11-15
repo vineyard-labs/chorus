@@ -118,3 +118,17 @@ its case by hand. Only the three permitted documentation checks ran; nothing was
 | C.7 | Minor: `present` is resolved per effect, not per purpose, and `{dir, purposes}` cannot defer per direction | Held. Fixed in §§1.4, 3.2, 5.3: `present` is a direction per purpose, each purpose resolved by priority on its own |
 | 2.4 (mostly) | | Its remaining gaps are C.1 and C.2; fixed there |
 | 2.6 (incomplete helpers) | | Its remaining gaps are C.3 and C.5; fixed there |
+
+### Part D (§7, §8)
+
+| # | Finding | Outcome |
+| --- | --- | --- |
+| D.1 | The clash test picks its branch from unamended times while its folds apply prefix amendments; "subject/layer edits overlap" is undefined for multi-layer and metadata edits | Held (the orchestrator's check agrees: Moss added 09:30, amended to 10:30 in L's prefix, Kai added offline at 10:00 takes the wrong branch and is not held). Fixed in §8.2: `time(x)` is amended by L's prefix only, for the branch and both folds; overlap is a shared (subject, layer), a subject-wide action, or an entry-level field; worked example added |
+| D.2 | A `[L_new, R]` replacement batch fires hooks on `L_new` with its own `notify`/offset before `R`, after which `R` is a no-op; dedup by target op id blocks a second `locked` item | Held (`store_and_project` runs `notifier::on_front_op` and `space_fronts::on_change` per `front.*` op, ingest.rs:290–313; `queue_front_change` takes the cause's own notify, notifier.rs:574–580). Fixed in §§3.2, 8.5: replacements carry `replaces` and fire no hook; the resolution plans once with the target's constraints when both are present, in either order; batches run hooks after storing; dedup key `(item, resolution op)` |
+| D.3 | A whole-front override wakes dormant `follow_layers`, which overwrite the edit | Held. Fixed in §7.5: the override also marks every layer link of F overridden with the snapshot baseline |
+| D.4 | Assembly by `(level, layer id)` reorders an independent front's subjects and `layer_ids`; unknown layers have no level | Held (also contradicts §7.5's own "stable in round 0"; `front_system::normalize` keeps a front's own order). Fixed in §7.5: assembly starts from own entries in own order and appends followed contributions; a missing layer takes the greatest level |
+| D.5 | `front.lock` and `resume` missing from §8.1's `unsettled` | Held; fixed with A.2 in §§1.6, 8.1 (one judged-op list) |
+| D.6 | `J[*]` copying `F[*]` cannot tell F's usable layers from its fallback layer: `ResolvedFront` has one front-wide state | Held (front_system.rs `ResolvedFront` has one `state` and `issue`). Fixed in §7.5: `Presence.fallback_layers` and `ResolvedFront.layer_issues`, carried through copies; filtering drops fallback memberships |
+| 3.3 (partly) | | Its remaining gap is D.2; fixed there |
+| 3.4 (partly) | | Its remaining gaps are D.1 and D.5 (and B.2); fixed there |
+| 3.9 (partly) | | Its remaining gaps are D.3, D.4 and D.6; fixed there |
