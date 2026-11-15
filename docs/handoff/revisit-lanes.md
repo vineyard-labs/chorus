@@ -34,7 +34,7 @@ not start work the table gives the other lane.
 
 | | Lane A | Lane B |
 | --- | --- | --- |
-| Thread | `43388fe1-ceab-4225-8c03-4c7e4d0f9a42` (Decisions Revisit Rearchitecture) | *(lane B writes its id here in its first commit)* |
+| Thread | `43388fe1-ceab-4225-8c03-4c7e4d0f9a42` (Decisions Revisit Rearchitecture) | `6c58be75-405d-49ec-b3be-9cd019d3fac1` (Build Track E Encryption) |
 | Claude account | Claude (`claudeAgent`) | Claude Foxglove (`claudeAgent_fox`) |
 | Worktree | `C:\Users\pcuser\.t3\worktrees\Chorus\t3-3804a7ea-b3108edbfb0de0fa` | `C:\Users\pcuser\.t3\worktrees\Chorus\t3-3be954fe-e05516ad7f6e1ce8` (the E0 checkout, reused) |
 | Branch | `t3/decisions-revisit-rearchitecture`, the **integration branch** | `t3/revisit-lane-e`, cut from the integration branch |
@@ -255,11 +255,11 @@ Learned so far:
 
 *(lane B keeps this current: slice, next concrete step, files touched, what is half-done)*
 
-- E0b not started: revise `docs/ENCRYPTION.md` for `encryption-review-triage.md`. Check the
-  "Not checked" rows first. Design with Opus, then have the revision reviewed by a model that is
-  not Claude or Gemini 4 Argon's own draft (Codex `gpt-6-astra` at high is untried here and a fair
-  first use). Record changed decisions in D-220 onward and amend D-170 to D-179 where they change.
-  Then E1.
+- **E0b in progress** (lane B up 2026-11-15, thread in §2). Step 1: check the triage's "Not
+  checked" rows (8, 9, 16, 22, 23, 18, 10) against `docs/ENCRYPTION.md`. Step 2: the revision,
+  by the lane's own Claude Opus (the document is too long for Antigravity, §5). Step 3: a review
+  by Codex `gpt-6-astra` at high, findings verified. Decisions go in D-220 onward; D-170 to D-179
+  are amended where they change. Then E1. Nothing is half-done yet; no files touched.
 
 ## 8a. Lane A's parallel DeepSeek lanes (2026-11-16)
 
