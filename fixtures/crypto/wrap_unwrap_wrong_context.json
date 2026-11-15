@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"context\":\"cHJldw\",\"key\":\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI\",\"to\":\"key:Ep8iwQW6TeWFmBzL2jsBVg\",\"what\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"wrapped\":\"oaGhoaGhoaGhoaGhs2ysoJjq9cU25U86wxcnOQOxotZV9deMyboHZgjrdpJwN1hJTA_10WcUIBdPDkk5\"}"
+  ],
+  "description": "a wrap does not open under another context",
+  "expect": {
+    "error": true,
+    "message": "open_failed"
+  },
+  "fn": "seal_unwrap"
+}

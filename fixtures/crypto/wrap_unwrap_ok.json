@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"context\":\"cHJldg\",\"key\":\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI\",\"to\":\"key:Ep8iwQW6TeWFmBzL2jsBVg\",\"what\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"wrapped\":\"oaGhoaGhoaGhoaGhs2ysoJjq9cU25U86wxcnOQOxotZV9deMyboHZgjrdpJwN1hJTA_10WcUIBdPDkk5\"}"
+  ],
+  "description": "opening the root's prev wrap",
+  "expect": "ERERERERERERERERERERERERERERERERERERERERERE",
+  "fn": "seal_unwrap"
+}

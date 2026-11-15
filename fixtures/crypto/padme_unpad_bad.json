@@ -1,0 +1,11 @@
+{
+  "args": [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  ],
+  "description": "32 zero bytes are not padding",
+  "expect": {
+    "error": true,
+    "message": "bad_padding"
+  },
+  "fn": "seal_unpad"
+}

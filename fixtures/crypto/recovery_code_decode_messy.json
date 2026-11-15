@@ -1,0 +1,8 @@
+{
+  "args": [
+    "000g 40r4 0m3o e2o9 185g r38e 1xew vtwa"
+  ],
+  "description": "a typed code with lowercase, spaces and hyphens",
+  "expect": "AAECAwQFBgcICQoLDA0ODw",
+  "fn": "seal_recovery_code_decode"
+}

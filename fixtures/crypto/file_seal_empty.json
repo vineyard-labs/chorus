@@ -1,0 +1,12 @@
+{
+  "args": [
+    "{\"file_key\":\"ERERERERERERERERERERERERERERERERERERERERERE\",\"plain\":\"\",\"prefix\":\"BwcHBwcHBw\",\"thumb\":false}"
+  ],
+  "description": "an empty file still takes one padded chunk",
+  "expect": {
+    "blob": "Q0hGMQcHBwcHBwfw935avj_vdQ49WuVqlLizT3BKpbtjwPEjusv_cRuXLABLTkom4K19FFy8UdgSqyU",
+    "hash": "K0UZ1poFKKBs1QNR_-Z3tvB0-xQ5aKVOfZzFwwIBbKg",
+    "size": 59
+  },
+  "fn": "seal_file_seal"
+}

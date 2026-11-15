@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"bound\":[[\"account\",\"a1\"],[\"channel_id\",\"c1\"],[\"authors\",[\"a1\",\"a2\"]],[\"attachments\",[]],[\"quote.items.0.message_id\",\"m9\"]],\"path\":\"quote.items.0.text\",\"row\":\"m1\",\"scope\":\"space:s1\",\"table\":\"message\"}"
+  ],
+  "description": "a quoted item's text binds the quote's own message, authors and time",
+  "expect": "Y2hvcnVzLXNlYWwvMQAACHNwYWNlOnMxAAdtZXNzYWdlAAJtMQAScXVvdGUuaXRlbXMuMC50ZXh0AAUAB2FjY291bnQABCJhMSIACmNoYW5uZWxfaWQABCJjMSIAB2F1dGhvcnMAC1siYTEiLCJhMiJdAAthdHRhY2htZW50cwACW10AGHF1b3RlLml0ZW1zLjAubWVzc2FnZV9pZAAEIm05Ig",
+  "fn": "seal_ad"
+}

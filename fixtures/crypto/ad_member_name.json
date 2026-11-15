@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"bound\":null,\"path\":\"name\",\"row\":\"m1\",\"scope\":\"account:a1\",\"table\":\"member\"}"
+  ],
+  "description": "a member name binds nothing",
+  "expect": "Y2hvcnVzLXNlYWwvMQAACmFjY291bnQ6YTEABm1lbWJlcgACbTEABG5hbWUAAA",
+  "fn": "seal_ad"
+}

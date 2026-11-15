@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"bound\":[[\"account\",\"a1\"],[\"channel_id\",\"c1\"],[\"authors\",[\"a1\",\"a2\"]],[\"attachments\",[]]],\"path\":\"text\",\"row\":\"m1\",\"scope\":\"space:s1\",\"table\":\"message\"}"
+  ],
+  "description": "a message text binds account, channel, authors and attachments",
+  "expect": "Y2hvcnVzLXNlYWwvMQAACHNwYWNlOnMxAAdtZXNzYWdlAAJtMQAEdGV4dAAEAAdhY2NvdW50AAQiYTEiAApjaGFubmVsX2lkAAQiYzEiAAdhdXRob3JzAAtbImExIiwiYTIiXQALYXR0YWNobWVudHMAAltd",
+  "fn": "seal_ad"
+}

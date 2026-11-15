@@ -1,0 +1,8 @@
+{
+  "args": [
+    "AAECAwQFBgcICQoLDA0ODw"
+  ],
+  "description": "the code for bytes 00 to 0f",
+  "expect": "000G-40R4-0M30-E209-185G-R38E-1XEW-VTWA",
+  "fn": "seal_recovery_code"
+}
