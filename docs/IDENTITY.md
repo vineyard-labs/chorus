@@ -326,8 +326,8 @@ pub enum Settle<T> {
 
 **What is iterated.** Layer following alone uses bounded rounds:
 
-- **Φ₂, layer following** (stage 2). State: the effective entries of every layer that follows
-  another (§7.5). Round 0: every layer's own entries. Round k+1, for every following layer L
+- **Φ₂, layer following** (stage 2). State: the effective entries and availability of front and
+  layer nodes in one dependency graph (§7.5). Round 0: own entries. Round k+1, for every following layer L
   with source S (live, not overridden): `eff[L] = relabel(eff_k[S], L) ∪ locked(L)`, where
   `locked(L)` are L's own entries under a lock or stuck mark (§7.3). Layers that follow nothing
   keep their own entries. All layers read round k (simultaneous), so the order of fronts and
@@ -349,7 +349,8 @@ pub enum Settle<T> {
   Reveal candidates then include only the members and layers the ceiling allows; suppressed
   entries count as absent. Directories/profiles never use real presence: use all otherwise
   open members as candidates and the expanded end order as `pick` (the **lead half**). They use
-  the viewer's released identity revision (§10.2). A private row or hidden end suppresses nobody
+  the viewer's released identity revision (§10.2); presence conditions read that viewer's released
+  front only, unknown means inactive. A private row or hidden end suppresses nobody
   externally, and cannot influence which visible row wins. These conservative choices are §15.23.
 
 Order: Φ₂ to its fixed point, then the Φ₃ pass on that result. Stage 1 composes (no fixed point, §4.2).
@@ -532,6 +533,17 @@ field the server's stages read is plain. Unless said otherwise, ingest validatio
 | `pref.set` `member_subsystem:<member>` (existing) | group id or null | LWW (pref) | unchanged | plain (already in E §2.2) |
 | `pref.set` `view.active` (I7) | list of manual-view names | LWW (pref) | envelope on server; devices check list of strings | sealed (Private); fixed key, never names in keys |
 | `system.set` (v2 structural patch) | `time_rules: {version, transitions: [[utc_ms, offset_min]]}` | LWW-F, one whole schedule | sorted unique UTC boundaries, bounded integer offsets; explicit coverage | plain; §1.2, no local time-zone lookup |
+
+`remap.create` also carries `companion_ids: [op ids]`, the member creations/archives, copied
+audiences, handles and group edits that confirmation will write. Generate ids first; accept the
+remap header before its companions, then stage those companions' externally visible effects
+under its identity revision, even if the remap is held. Unknown companions keep that revision
+unready; request missing ops through normal sync. They are never a reason to publish part of
+the batch early. This is an immutable same-account manifest (ids unique, ≤ 5000), checked as ops
+arrive; a foreign or mismatched companion withholds the revision and shows an own-account issue.
+Discarding the remap offers to release or compensate the ordinary companion edits explicitly;
+release still uses the fact schedule. The mapping alone can be reversed, while companion
+history remains restorable. Existing ordinary edits outside a manifest retain today's rules.
 
 `relationship.set` v2 also permits `migration_source: <pref op id>` for §3.6's materialization,
 plain and immutable on that materialization; it is not an explicit user link edit. `front.change`
@@ -1207,8 +1219,8 @@ A v2 entry is one per subject, with its layers in order:
  "is_primary": true, "blend_id": null, "annotation": null}
 ```
 
-`layer_id` is always `layer_ids[0]`, so every reader of today's shape still sees the member in one
-layer; `layer_ids` is omitted when it has one element. `front_system::Presence` gains `layer_ids`
+`layer_id` is always `layer_ids[0]`, for adapters on upgraded readers; an old core skips the whole
+v2 event and cannot see this switch. `layer_ids` is omitted when it has one element. `front_system::Presence` gains `layer_ids`
 (serde default, skipped when single), `blend_id` and `annotation` (opaque to the resolver).
 
 | v2 action | Effect on the front's own set |
@@ -1228,9 +1240,17 @@ front keeps v1 semantics (Add moves the subject to one layer and clears other pr
 presence op applies; `System::resolve` then uses the v2 normalize for that front and today's for
 every other, so existing fronts and fixtures resolve byte for byte as now.
 
-Purpose pools: an entry is in a pool when any of its layers is selected (its pool row carries
-`layer_ids`, and `layer_id` the first selected one). Follower views (`notify::view_layers`) keep one
-`Seen` per subject, in the first of its layers the ceiling allows, so their shape doesn't change.
+Purpose pools: retain only the entry's layer memberships selected for that purpose, preserving
+order; omit an empty result and set `layer_id` to its first retained layer. Authorship and
+notifications use the existing separate `authorship_layers`/`notification_layers` fields; other
+purposes use `purpose_layers`, with their explicit legacy defaults (§1.4). No new aggregate
+`FrontDef.purpose_layers` replaces those stored fields. For follower views, intersect the
+notification pool with the viewer's granted layers **before** assembling one `Seen` per subject;
+pick its first remaining layer. Never fall back to an unselected layer. Metadata from following
+is likewise assembled only from retained contributions (§7.5), so an ungranted contribution
+cannot donate its primary flag or ordering. A stored primary is per front (R01), not a claim that
+any particular hidden layer is primary. Own per-front primaries otherwise retain their meaning.
+This is filtering of canonical finite lists; the same inputs give the same layers and flags.
 
 ### 7.2 Primaries
 
@@ -1247,13 +1267,18 @@ picks, else the first member of the authorship pool.
   presence changes (switch, add, remove, update without `history_only`). History corrections
   (amend, retract, unretract, `history_only`), Resume and following are never guarded. Primary and
   position stay editable.
-- **The fold** (every replica, deterministic): a live change L is applied; then every (subject,
-  layer) that was present before L and that L took away is put back if its register, as of L's
-  HLC, is `lock` and L carries neither `break_locks` nor `break_stuck`, or `stuck` and L doesn't
+- **The fold** (every replica, deterministic): first apply §8.2's unseen-lock test, even when L
+  predates the lock in human time or HLC. For changes not held there, resolve the register from
+  lock controls preceding L in canonical `(HLC, id)` write order, never by human-time sorting.
+  A live change L is applied; then every (subject,
+  layer) that was present before L and that L took away is put back if that register
+  is `lock` and L carries neither `break_locks` nor `break_stuck`, or `stuck` and L doesn't
   carry `break_stuck`. A subject that had left returns at its previous position with only its
   guarded layers. Each restoration is a held item, reason `locked` (§8): applying it means "fold L
-  as if it had the flag". The register is read in write order while presence folds in human time,
-  as following controls are (FRONTS: sticky controls use write order).
+  without the guard for **that item only**, not every lock on the op". The register is read in
+  write order while presence folds in human time, as following controls are (FRONTS). A lower-HLC
+  removal received after an unseen lock cannot make the lock dormant: its original ingest
+  prefix holds the removal. Both tests use only canonical ops/prefixes, not a local clock.
 - **Remove** asks first ("Kai is locked in Fronting. Remove anyway?", or "frontstuck") and then
   sends the matching flag. **Undo** always goes through: it retracts the last transaction's ops
   (FRONTS: several as one undo), which locks don't guard; undoing a lock writes its previous
@@ -1293,6 +1318,46 @@ stuck rides on that switch's reveal under the same rule. `lock` never leaves the
   device with the rounds shown; two offline links → the later by `seq` held `unsettled`; anything
   still unsettled → the deterministic cut.
 - Purposes: F's pools use F's own selections over the followed entries (FRONTS).
+
+**One dependency graph.** Accounts with no I6 record retain `front_system::System::resolve`
+unchanged, including D-080's whole-front cycle cut. For I6, include a whole-front node F[*] and
+nodes F[L] for the finite union of configured, stored and referenced layer ids. An active
+whole-front follow makes F[*] copy G[*], and F[L] extract L from F[*]; F's layer links are
+dormant. Otherwise F[L] is own L or its active layer source (plus own locked/stuck entries), and
+F[*] assembles its F[L] nodes. Round reads are simultaneous, including availability, so mixed
+whole-front/layer cycles cannot hide behind a separate legacy resolution. The configured
+whole-front source still takes precedence, including when unavailable; it never silently falls
+through to a dormant layer link. The limit and fallback of §1.6 cover this graph. No recursive
+stack or mutable map iteration determines a winner.
+
+**Assembly.** Visit destination layers by `(level, layer id)`, entries within each by their
+source list order, with own guarded entries appended if absent. First occurrence orders subjects;
+union memberships into one row per `(subject_type, subject_id)`, layer order as visited.
+`is_primary` is any retained contribution's flag; `blend_id` and `annotation` come from the
+first contribution (including its private seal coordinates), with a non-standard note for
+conflicting values. Keep the per-layer contributions privately until purpose/view filtering,
+then assemble from only those retained. Whole-front following copies G[*]'s order/metadata as a
+whole, preserving D-080 behavior. Unknown/deleted sources and cut nodes display own fallback
+with an issue; that membership and all dependents supply **no** purpose candidates. Independent
+or manually overridden layers remain usable, as today's overridden fronts do. Following cannot
+convert a recovery fallback into authorship, alerts, access or a follower-visible presence.
+
+**Manual override.** During canonical write-order control replay, derive each live edit's touched
+layers from the effective snapshot of the strictly earlier write prefix, at the edit's record
+time. It is computed from known prior ops only, not a speculative final configuration: Replace
+touches all destination layers; Add its supplied layers; Remove without layers every membership
+of that subject in this snapshot; Remove with layers those named; Update touches old and new
+memberships, or the subject's current memberships if no layers are supplied. A metadata-only
+edit thus has a defined layer set. Before the edit, copy the effective contents of every touched
+following layer into its independent baseline (all members, not just the named subject); mark
+only those links overridden, then apply the delta. These baselines are derived checkpoints
+keyed by op id, never new authored ops. Presence replays them at the edit's human time; control
+override/Resume precedence remains write-ordered. Whole-front override uses the same snapshot
+copy for the entire front, then resumes normal per-layer controls. Corrections and held/replaced
+ops invalidate affected checkpoints, not the original log. A source unavailable in that prefix
+seeds only its confirmed entries (empty for a pure fallback), and shows the issue. This avoids
+dropping other followed members on a one-member Remove; replay over the same total write order
+always yields the same baselines and touched layers. The UI explains these choices (§15.29).
 
 ### 7.6 Time in a front counts once per member
 
@@ -1410,7 +1475,7 @@ carry `stuck: true`, timed as §7.4.
 | --- | --- | --- | --- |
 | `late` | a late offline presence change that clashes (§8.2); a remap that arrives after switches recorded meanwhile name its members (§4.10); the later of two concurrent remaps (§4.3) | `held:<op id>` | at ingest, final |
 | `locked` | the part of a live change that a lock or stuck mark kept out (§7.3) | `held:<op id>#<subject_type>:<subject_id>:<layer_id>` | in the fold |
-| `unsettled` | a config op (layer link, relation row, composition) that would leave stage 2 or 3 unsettled (§1.6) | `held:<op id>` | at ingest, final |
+| `unsettled` | a config op (layer link, composition, remap or limit edit) that would leave stage 2 unsettled or create a composition cycle (§1.6); `one_shown` cannot cause this | `held:<op id>` | original ingest ledger judgment, final; explicit resolution may release it |
 | `lineage` | a front op naming a member with no single heir at its time (§4.10) | `held:<op id>` | at ingest, or when a held remap is applied |
 
 Nothing else is held: messages, posts, reactions and votes live in spaces or reach other accounts,
@@ -1424,25 +1489,49 @@ legacy front.switch/add/remove/update; not history_only) is held `late` iff
     L.seq > T                                   T = the account's turn-on seq (below)
 and some presence op M satisfies all of:
     M is on the same front                      (legacy ops are on Body)
-    M is not held
+    M participates in the working fold in L's frozen ingest prefix
     M.device ≠ L.device
     L.seen_seq < M.seq < L.seq                  recorded meanwhile, unseen by L's device
-    (time(M), M.hlc, M.id) < (time(L), L.hlc, L.id)
-                                                M comes first in human time: L lands on a state its device never saw
-    M is a switch, or L is a switch, or M and L name a common subject
+    either:
+      M precedes L in (time, HLC, id), and
+        (M is a switch, or L is a switch, or their subject/layer edits overlap)
+    or:
+      L precedes M, and inserting L changes the confirmed state immediately after M
+        or at the prefix frontier, compared with folding the same prefix without L
+    or:
+      M is an active lock/stuck control in the prefix, and L would remove its guarded
+        (subject, layer) without the corresponding break flag, regardless of their times
 where time(x) is x's own effective time (effective_at, else its corrected occurred_at), not amended.
 ```
 
 - **Identical on every replica.** Ops are judged in `seq` order and "M is not held" concerns only
-  smaller `seq`s, so the answer reads nothing newer than L. The server decides it at ingest and it
-  never changes; every device computes the same from the ops it holds. Unamended times keep a
-  later amend from changing it.
+  smaller `seq`s, including only resolutions/reversals/corrections accepted before L, so the answer
+  reads nothing newer than L (§1.6's ledger). Never consult M's held status in today's projection.
+  Compare canonical subject/layer/primary/order values, not names or cache state. The earlier-L
+  comparison folds twice with the same frozen configuration, controls, held mask and human-time
+  order; it does not recursively rejudge any op. A later resolution can release L explicitly but
+  cannot change this original verdict. Complete-prefix replay, not replica delivery order, is
+  authoritative. Unamended original target times are used in the candidate ordering; corrections
+  already in the prefix affect the two comparison folds equally.
+- **Unseen lock M** extends the presence-M definition above: use the winning lock/stuck control
+  for that key in L's prefix, `L.seen_seq < M.seq < L.seq`, from another device. Even a removal
+  before M's HLC is held; an unseen intervening unlock makes that key unguarded. A break flag is
+  intentional permission, not an accidental bypass.
+- **Server-made/token ops** (`ingest.rs::op_as`/`make_op`): use the account scope's current max
+  seq as `seen_seq` in the same serialized writer transaction that creates and accepts the op.
+  The current `seen_seq: 0` is not valid for these online writes. A caller explicitly backdating
+  still gets history semantics, not fabricated offline concurrency. Restore keeps original
+  stamps/cursors and supplies no clock; no restamping of imported history to bypass holds.
 - **A late switch that clashes with nothing merges by real time as now** (interview).
 - **Examples** (`fixtures/identity/held/`): the phone, offline, switches to Kai at 10:00 while the
   PC switches to June at 10:30; the phone syncs at 11:00: Kai's switch comes before June's, so it
   merges (Kai 10:00–10:30, June from 10:30). The phone's switch at 10:40 instead: held. The phone
   adds Rin at 10:40 after the PC added Moss at 10:30: no common subject, neither a switch, so both
   apply. The phone removes June at 10:40 after the PC moved June to Co-conscious at 10:30: held.
+  Earlier Replace [Kai] 10:00 before PC Add June 10:30 is held when it changes the post-Add state;
+  earlier Replace before PC Replace [June] merges when the latter resets the difference. An
+  earlier Remove Ash likewise holds if Ash's loss survives a later Add. A removal with
+  `seen_seq=40`, HLC 09:50, received at seq 51 after a seq-50 lock at 10:00 is held, not applied.
 - **Turn-on.** T is the `seq` of the account's first op at level `ident6` (§11.1): any v2 front
   change, lock or layer link, or the Advanced switch "Hold late offline switches for me"
   (`pref.set identity.hold_late`). Before T, and for accounts never on it, D-037's review cards are
@@ -1461,9 +1550,14 @@ where time(x) is x's own effective time (effective_at, else its corrected occurr
   projection beside `front_systems`.
 - **Out of the timeline**: the front fold takes the held set, skips `late`, `lineage` and
   `unsettled` items, and applies `locked` restorations (§7.3). `Config` leaves `unsettled` config
-  ops out (§1.2). `front_projection::AppendGuard` gains, per front, the highest presence `seq` and
-  its device, so an op written without seeing a newer one from another device takes the rebuild
-  path, which judges it.
+  ops out (§1.2). `front_projection::AppendGuard` keeps per-front maximum presence/control seq
+  **per device** (or the two largest from distinct devices) and a ledger watermark. If an incoming
+  op has not seen the maximum from another device, rebuild/judge it; update the map after each
+  op, so a harmless first op in one offline batch cannot hide a second op's clash. Locks, layer
+  links, remaps, resolutions and their dependents use the identity-aware projection path,
+  never today's `Index::append` which knows none of them. That path maintains baselines and
+  ledger checkpoints incrementally; until it is implemented and proven equal, use the full
+  reference fold for those accounts and do not ship the slice if §13's hot-path budgets fail.
 
 ### 8.4 Every follower surface leaves them out
 
@@ -1486,14 +1580,30 @@ resolved ops in its generator (case a51).
 
 | Resolution | `late` | `locked` | `unsettled` | `lineage` |
 | --- | --- | --- | --- | --- |
-| `apply` | the op enters the fold at its own time | the op folds as if it carried the flag | not offered: Discard, or Edit (opens both changes) | not offered: "Record as <heir>" writes a `history_only` `front.change` with that heir at the op's time and resolves `replaced` with `by` |
+| `apply` | the op enters the fold at its own time | bypass the guard only for this item's `(subject, layer)`, never the whole op | recheck the candidate against the resolution's frozen prefix via `check_write`; apply only if settled | not offered directly; "Place this change" chooses any own active member(s), or drops the ended entry, writing a `history_only` replacement at the original time and `replaced` with `by` |
 | `discard` | out, into Trash | the lock wins | out, into Trash | out, into Trash |
 | `hold` | back to waiting (from Trash) | back to waiting | back to waiting | back to waiting |
-| `replaced` | — | — | — | done by the ops in `by` |
+| `replaced` | done by the ops in `by` | done for this item by the ops in `by` | edited replacement config ops in `by` | done by the ops in `by` (may be empty only for explicitly dropping an ended entry) |
 
 - **When an applied change reaches followers**: like a late arrival (NOTIFICATIONS §6): planned from
   the switch's real time under the ceiling, and if that is already past, at now + a random 0–2 min,
   with collapse and every other rule. Never sooner than the ceiling allows.
+  The trigger is an explicit **released-cause list**, not `Event::from_op` on the resolution.
+  Load each target's effective/occurred time, `tz_offset_min` and original `notify` (including
+  silent/extra delay). Replacements retain these planning constraints even if their own
+  history-only payload would normally be silent. The outer resolution supplies acceptance time
+  only; it is not a default switch. Several releases collapse/sequence by the existing ceiling,
+  with every retained constraint; no silent target becomes a ping and no extra delay is lost.
+  Space status still schedules from resolution acceptance plus its own delay (D-160), never the
+  target's old switch time; carry target extra-delay constraints there too. No-op/held-only
+  resolutions trigger no switch, own-switch or handover hook. A released change triggers those
+  hooks only for a real confirmed transition, keyed by target id so replay cannot double-deliver.
+- **Resolution validation** is itself prefix-based: an unsettled `apply` has no effect if its
+  prefix recheck fails and leaves the item waiting, with the trace. `by` ids must be same-account
+  valid replacement ops, not other held/discarded items; resolution may arrive first in replica
+  delivery, so defer until its complete prefix is available. The user writes replacements before
+  their resolution in one batch. Replacements do not rewrite the original or change its ingest
+  verdict. `hold` restores waiting, then a new apply/edit may resolve it after other config changes.
 
 ### 8.6 Trash
 
@@ -1543,6 +1653,11 @@ Item  := {"is": id} | {"kind": text} | {"in_space": id} | {"listed": Who} | {"au
 At most 256 nodes and depth 12. `present` is true when some member `who` names is in those layers
 (any layer when absent) of that front (Body when absent), by recorded presence. A relationship's
 condition (§5.2) may use only `all`, `any`, `not`, `true`, `false`, `present` and `time`.
+For a relationship, `Who` is also restricted to explicit own member/group/blend-state ids or
+`anyone`, never `related`, item/reader inputs or revealed friends. Its time zone must be `system`,
+using §1.2's persisted offset schedule and explicit `at`; `device` is rejected at validation.
+Stage 5 alone may use `device` with caller-supplied transitions. Thus server and devices never
+consult their own clock, locale or installed time-zone database to enforce a relationship.
 
 ### 9.3 Inputs
 
@@ -1627,15 +1742,57 @@ that adds it.
 
 ### 10.2 Re-judging pending reveals (D-115, D-147)
 
-`notifier::changes_policy` also returns true for: `member.set` v2 (`composition`); a
-`relationship.set`, `relationship.delete` or `reltype.set` whose row or type sets `one_shown` with
-the `others` scope; `remap.create`, `remap.reverse` and their held resolutions. Then
-`on_policy_change` plans every pending reveal again from the same switch time under the current
-rules, as D-115 does for buckets. Two kinds of change are new facts rather than policy and use
-D-159's rule instead (due no sooner than settle + delay after the server accepted them, riding on a
-pending reveal without making it sooner): a lineage change of someone fronting, and a `stuck`
-change (`changes_state` gains `front.lock`). Post alerts keep D-147's check at delivery; a blend's
-posts are judged by their own audience.
+There are two paths, classified by **observable output**, not a kind-prefix match:
+
+- **Restriction/policy**: re-evaluate pending candidates under current rules (D-115/D-147).
+  Reduce, cancel, silence or delay as needed. Reuse the original cause's switch time, offset and
+  notify constraints; preserve the previous due floor. An identity edit that also creates a
+  new fact takes the second path too, and the stricter due time wins. Never use
+  `on_policy_change` alone to publish lineage or recompute a shown half.
+- **New fact**: remap apply/reverse/expiry, identity-derived archive/creation, `one_shown` edits
+  or condition-output changes (presence or time), composition/audience widening, and stuck transitions. Recompute
+  the full candidate identity/front state, not `only_states = true` or an old cached base.
+  Queue a **silent identity release even if no switch is pending**, with follower due floor
+  `acceptance + settle + ceiling delay + applicable extra delays` (D-159 style, never `now`
+  bypass). If it joins a switch reveal, take max(old due, fact floor, newly stricter policy due)
+  and retain that switch's ping/notify/offset constraints. A removal of access cancels grants
+  immediately as today; no restriction can accelerate another fact's release. A pure lock
+  (`none`↔`lock`) is own-account only; entering/leaving `stuck` is a fact. Equality compares
+  entries, states, stuck, selector manifest, directory visibility and count partition, not just
+  `Vec<Seen>`. A stuck-only change must survive no-op detection on both follower and space paths.
+  Ordinary confirmed presence can therefore stage an identity fact as well as its switch reveal;
+  directory conditions are evaluated only from the presence actually released to that viewer.
+
+**One released identity revision per viewer and source account.** The server keeps the last
+released structural snapshot and a staged candidate with fact acceptance bounds. It contains
+only that viewer's eligible identities and mappings, never hidden endpoints or raw remap ops.
+All external reads (fronts, names on old records, directories/profiles, blobs, relationships,
+counts, history, search cards, exports and E4 view sync) consume it. A new fact remains staged
+until all affected front/card/tally surfaces' permitted schedules have reached their due floor;
+multiple follow and space paths for the same viewer use the latest applicable due time. Space
+status uses acceptance + settle + that space's delay and extra delays (D-160), with no ping.
+No permitted reveal means keep the old identity interpretation, or no new entry, indefinitely.
+Newly entitled viewers start from an empty eligible revision and the same scheduled release,
+never live identity state. New audiences or devices cannot fetch a newer selector by another
+endpoint while a reveal is pending. Existing ordinary card renames remain D-176's behavior;
+identity-derived cards/archives are explicitly distinguished and gated.
+
+At release recheck current access and selector provenance, rebuild the candidate if needed, then
+atomically commit the released snapshot, front/space entries, selector nulls and tally views;
+only then emit view records/counters/ETags. Timer expiry supplies explicit `at` and stored
+schedule draws, never changes an external read by itself. The server supplies acceptance times,
+offset schedules and random draws to core's pure planner and persists the chosen due times;
+no replica invents a due time from local time or randomness. Rebuild/restore without a surviving
+release journal starts external identity views empty and schedules conservative new releases,
+never silently publishes the live model; backups include that journal (D-016).
+
+Replace `ingest.rs`'s broad `kind.starts_with("front.")` dispatch with confirmed-presence,
+policy and fact paths. `front.lock` never calls switch/own-switch/handover hooks; released held
+targets use §8.5's cause list, not their review op. `notifier.rs`, `space_fronts.rs` and due jobs
+in `app/jobs.rs` share these paths. Post alerts retain D-147's delivery check and the released
+identity's cards; post audiences themselves do not expand. Future effective/until boundaries
+are queued facts using those explicit UTC instants as the acceptance floor, not a read-time
+re-evaluation. This is the conservative publication design for §15.25/27/30.
 
 ---
 
@@ -1649,10 +1806,10 @@ Shared with ENCRYPTION §9.1 (D-178): `hello.caps` gains `identN`, cumulative (a
 
 | Level | Slice | Set by the account's first accepted |
 | --- | --- | --- |
-| `ident1` | I1 | Contains row with an override that differs from the template; `chat_exclude:*`; `identity.limit` |
+| `ident1` | I1 | Contains row with an override that differs from the template; `identity.limit` |
 | `ident2` | I2 | nothing by itself: devices at 2 understand held items (`front.review_resolve` v2), which every later level needs |
 | `ident3` | I3 | `remap.create` |
-| `ident4` | I4 | a relation row or type that sets an effect (beyond the shipped templates' unchanged values) |
+| `ident4` | I4 | any functional relation row/type beyond the unchanged Contains template, including unchanged Duality, Equivalent or Overseer rows; `chat_exclude:*`; timed conditions or `time_rules` |
 | `ident5` | I5 | `composition` |
 | `ident6` | I6 | `front.change` v2, `front.lock`, `front.define` v2, `identity.hold_late` |
 
@@ -1669,6 +1826,16 @@ device id, so unread counts keep working. It shows "Update Chorus to keep switch
 Sync issues, and `welcome` adds `"read_only": "upgrade_required"` (ENCRYPTION §9.1). Its outbox waits
 and is pushed unchanged after the update (§4.10). A device must meet both `seal1` and `identN` where
 both are needed.
+
+This is a required **upgrade recovery change**, not today's retry behavior: old cores put
+`retry: false` errors into `store.rejected`, and `Replica::relist_unsent` skips them. The I1 gate
+ships reconnect/restore logic that, after welcome proves all required `seal1`/`identN` caps are
+met, removes only `upgrade_required` rejections and relists the retained ops by `(HLC, id)` with
+the same ids, payloads, timestamps and `seen_seq`. It also scans persisted rejections written by
+older builds; no other rejection is retried. A disabled account/space or still-missing seal
+capability stays blocked. Test an old build's saved rejection after upgrading and reopening,
+not just an in-memory outbox. This same recovery is needed by D-178's seal gate. I1 must install
+this minimal gate before allowing its first non-default Contains override; I2 adds the held UI.
 
 ### 11.3 Exports
 
