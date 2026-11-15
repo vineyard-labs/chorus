@@ -1,0 +1,147 @@
+# REVISIT in two lanes (2026-11-15)
+
+The owner asked for the worksheet build (`revisit-plan.md`, D-163) to run under two Fable
+orchestrators at once, with the Codex and Gemini subscriptions doing part of the work. This file is
+the contract between the two. Both orchestrators read it before anything else and change it only on
+the integration branch.
+
+## 1. What can run side by side
+
+The plan's order is G, E, I, F. Three things in it are real dependencies, and the lanes keep them:
+
+- **G2 before any other server edit.** G2 splits `app.rs` and replaces the database handle.
+  Nobody but lane A edits `crates/chorus-server/` until lane A sends `MERGED G2`.
+- **E2 before I2.** They share one version gate (D-178).
+- **E3 before I3.** From I3 on, identity records hold content, and no identity record is ever
+  stored plain (plan §1). I1 holds only flags and screens, so it does not wait.
+
+Everything else is free. Track E is the longest chain and E1 needs nothing from G, so it starts now.
+
+| Phase | Lane A: server, then identity | Lane B: encryption |
+| --- | --- | --- |
+| 1 | G1 baseline, G2, I0 accepted (review, D-180 to D-195, board) | E1 |
+| 2, after `MERGED G2` | G3, G4 | E2 |
+| 3 | I1, then I2 once E2 is merged | E3, E4 |
+| 4 | I3 to I7 once E3 is merged; G5 before F | E5 to E8 |
+| 5 | F is split when both lanes reach it; F0 (the design) goes to whichever lane is waiting first | |
+
+A lane that is waiting on the other takes the next doc-only item (F0's design, a review) and does
+not start work the table gives the other lane.
+
+## 2. The lanes
+
+| | Lane A | Lane B |
+| --- | --- | --- |
+| Thread | `43388fe1-ceab-4225-8c03-4c7e4d0f9a42` (Decisions Revisit Rearchitecture) | *(lane B writes its id here in its first commit)* |
+| Claude account | Claude (`claudeAgent`) | Claude Foxglove (`claudeAgent_fox`) |
+| Worktree | `C:\Users\pcuser\.t3\worktrees\Chorus\t3-3804a7ea-b3108edbfb0de0fa` | `C:\Users\pcuser\.t3\worktrees\Chorus\t3-3be954fe-e05516ad7f6e1ce8` (the E0 checkout, reused) |
+| Branch | `t3/decisions-revisit-rearchitecture`, the **integration branch** | `t3/revisit-lane-e`, cut from the integration branch |
+| Build env | `. F:\DunBuild\chorus-env-revisit.ps1` | `. F:\DunBuild\chorus-env-revisit-b.ps1` |
+| Tracks | G, I, the merges, the full gate, deploys | E |
+| Owns | `crates/chorus-server/**`, `scripts/`, `docs/OPS.md`, `SCALING.md`, `IDENTITY.md`, the resolver module in `chorus-core`, `PROGRESS.md` *Now* | the crypto module in `chorus-core` and its wasm, UniFFI and WebCrypto bindings, the key and sealing code on Android and web, `docs/ENCRYPTION.md` |
+| D-numbers | D-180 to D-219 (I0's draft already uses D-180 to D-195) | D-220 to D-259 |
+| Demo ports | 5310 to 5319 | 5320 to 5329 |
+
+A lane that needs a change in a file the other owns asks for it (`CONTRACT`, §4). After
+`MERGED G2`, lane B may edit the server files its slice needs; it names them in a `CONTRACT`
+message first.
+
+## 3. Shared files
+
+- **`PROGRESS.md`.** The *Now* block is lane A's. Lane B never runs `board.py start` (it rewrites
+  *Now*); it marks its row `[~]` by hand and keeps its own next step in §8 below. Both lanes use
+  `board.py done`, which only ticks the row and appends a log line. Two log lines landing at the
+  same place is a conflict to resolve by keeping both.
+- **`docs/DECISIONS.md`.** Each lane takes numbers only from its range. Gaps are fine.
+- **Migrations.** A migration takes its number at the rebase just before `READY`. If the
+  integration branch gained one meanwhile, renumber.
+- **`Cargo.lock`, `docs/DATA_MODEL.md`, `docs/SYNC.md`, `docs/API.md`, `fixtures/`.** Edit your own
+  section or folder. On a `Cargo.lock` conflict take the integration branch's file and let Cargo
+  add your crates again.
+- **The web opening budget** is 300 KB and stood at 291 KB (D-116, D-156). E1 and I1 both add core
+  code. Each `READY` states the measured size; whoever would break the budget fixes it before
+  sending.
+
+## 4. Merging, and how the two threads talk
+
+Lane A is the only writer of the integration branch. The orchestrators talk with `t3_thread_send`
+(`mode: "queue"`), one line first, details after:
+
+| First word | Sent by | Meaning |
+| --- | --- | --- |
+| `HELLO` | B | Lane B is up; its thread id |
+| `READY <sha>` | B | Rebased on the integration branch, `verify.py --changed` passed; what the slice is, the opening bundle size, the board log line |
+| `MERGED <slice> <sha>` | A | The integration branch now holds it. Lane B rebases before its next commit. Lane A also sends this for its own slices that lane B is waiting on (G2, I-anything touching core) |
+| `CONTRACT` | either | "I am about to change this shared thing": a wire field, an op shape, a core type, a file you own |
+| `ASK` | either | A question the other lane can answer from its work |
+| `DOWN` | either | Out of usage. State is committed at this sha; next step is in the repo |
+
+On `READY`, lane A finishes its current commit, runs `git merge t3/revisit-lane-e`, runs
+`verify.py --changed` on the result and answers `MERGED`. If the merge fails the gate, lane A sends
+the failing output back and lane B fixes it on its branch. Neither lane reads the other's whole
+thread; `t3_thread_read` with `limit: 3` is enough to see its last message. If the other thread
+shows `failed` in `t3_thread_list`, it is out of usage: carry on, and do not take over its slice
+unless the owner says so.
+
+Each orchestrator delegates with `delegate_task` (T3 rules in its system prompt). A child works in
+its lane's worktree, one writer at a time; reviewers are read-only. Child worktrees cost disk on
+C:, which is full, so use `isolation: "worktree"` only for a doc-only task.
+
+## 5. Who does what
+
+Measured on 2026-11-15: a Fable orchestrator with one Opus and one Sonnet child on the same Claude
+account used up a five-hour window in 46 to 70 minutes, twice. So the Claude accounts are kept for
+orchestration and judgement, and the other subscriptions carry the building.
+
+| Work | Model | Notes |
+| --- | --- | --- |
+| Orchestrating, D-entries, reading diffs before a merge | Fable 5.2, medium effort, one per Claude account | At most one Claude child per lane at a time, on the lane's own account |
+| Server Rust, Android Kotlin, large mechanical refactors (the `app.rs` split) | Codex `gpt-6.1-sol`, high | The repo's long-standing second builder (AGENTS.md); its own quota |
+| Design docs, the crypto core, resolver semantics | Opus 5.5: Antigravity's `claude-opus-5-5-high` first, the lane's Claude account second | Antigravity's Opus is billed to the Gemini subscription |
+| Web slices, fixtures, tests, doc sync | Codex `gpt-6.1-sol` or Sonnet 5.5 | |
+| Review of every slice before `READY` or before lane A commits, and of each design doc | Antigravity `gemini-4-argon-high`, read-only | A reviewer is never the family that wrote the code. Verify each finding against the code before acting: the 2026-11-05 Gemini review found real holes and also made wrong claims (`gemini-review-triage.md`) |
+| Lookups | Haiku 5.5 or `gemini-3.8-flash-high` | |
+
+`gpt-6-astra`, `gemini-4-argon` and `gemini-4-hydrogen` have not built anything in this repo. Give
+each a review before a build, and record here what it was good at.
+
+## 6. The machine
+
+- 12 threads, 48 GB RAM: two Cargo builds at once are fine. **Disk is the limit.** F: had 22.7 GB
+  free on 2026-11-15 after the caches of finished worktrees were deleted; a lane's Cargo target
+  grows to about 7 GB and a seeded load database is about 1.8 KB an op. C: has about 6 GB; build
+  nothing there. Check `Get-PSDrive F` before a load run or a first build and stop under 5 GB.
+- `F:\DunBuild\target` (63 GB, last used 2026-10-16) is the Dun project's, not ours. Only the owner
+  deletes it.
+- Kept because scripts name them: `chorus-target-deploy`, `chorus-gradle-deploy` (`deploy.ps1`),
+  `chorus-ui-gradle` (`chorus-build-env.ps1`), `chorus-linux` (`deploy-linux.ps1`).
+- The full gate with `--android`, the emulator and any deploy are lane A's, one at a time, and a
+  deploy still needs the owner (D-163). Lane B asks with `ASK` when a slice needs the emulator.
+
+## 7. State when this was written
+
+- G1: `/metrics` and the load mode are committed (80a74c5, 432d951). Seed reuse and its OPS.md
+  section are uncommitted in lane A's worktree; no baseline is in NOTES yet. A 500 k-op seeded
+  database is kept in `F:\DunBuild\revisit-scratch\seed-500k`.
+- I0: a full draft of `docs/IDENTITY.md` is committed as `wip:` on `t3/identity-model-design-i0`
+  (4dc2dbc). Not reviewed; its D-180 to D-195 are not in DECISIONS.md.
+- E0: done (D-170 to D-179).
+
+## 8. Lane B: next step
+
+*(lane B keeps this current: slice, next concrete step, files touched, what is half-done)*
+
+- E1 not started.
+
+## 9. Starting lane B
+
+A new top-level T3 thread: provider **Claude Foxglove**, model **Fable 5.2**, the existing worktree
+of §2, full access. First message:
+
+> You are the lane B orchestrator for the Chorus REVISIT build. Read AGENTS.md, then
+> `docs/handoff/revisit-lanes.md` on branch `t3/decisions-revisit-rearchitecture`: it is your
+> contract. In this worktree run `git switch -c t3/revisit-lane-e t3/decisions-revisit-rearchitecture`.
+> Write your thread id into §2 of that file, commit, and send `HELLO` to lane A (thread
+> `43388fe1-ceab-4225-8c03-4c7e4d0f9a42`) with `t3_thread_send`. Then build track E from E1 in the
+> order of `docs/handoff/revisit-plan.md` §3.3 against `docs/ENCRYPTION.md`, delegating as §5 of the
+> contract says. Do not edit `crates/chorus-server/` until lane A sends `MERGED G2`. Do not deploy.

@@ -24,7 +24,7 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 
 - **In progress:** G1
 - **Owner:** claude-fable-5.2 (orchestrating; Sonnet/Opus agents implement), 2026-11-15
-- **Next concrete step:** G1: add /metrics and the many-devices load mode, record a baseline in NOTES. Then G2. Build env: dot-source F:/DunBuild/chorus-env-revisit.ps1 (own Cargo target dir). UI21's leftovers (device looks, D-159/D-160/D-162 readings, ui21-web-plan.md section 6) are unchanged and still open.
+- **Next concrete step:** Two lanes from 2026-11-15: read docs/handoff/revisit-lanes.md first (this block is lane A's). G1: record a baseline in NOTES (/metrics and the load mode are committed; seed reuse is uncommitted in this worktree). Then G2. Build env: dot-source F:/DunBuild/chorus-env-revisit.ps1 (own Cargo target dir). UI21's leftovers (device looks, D-159/D-160/D-162 readings, ui21-web-plan.md section 6) are unchanged and still open.
 - **Notes:** Wave 8 built 2026-11-14/15: D-137, D-138 (D-159), D-133 (D-160), D-132 (D-162), custom emoji and the tablet panes on Android. Known follow-ups: a REST page from before a join is slow with history denied (a floor in messages::list would fix it); opaque member ids still reach other accounts with member names off (D-160); Android draws animated custom emoji as their first frame; chorus_core::emoji::valid_name is not in the FFI (Android has a regex copy). Before a gate or deploy from the main checkout: dot-source F:/DunBuild/chorus-env.ps1 first. Plan: docs/handoff/ui21-plan.md.
 
 ### SEC1: what is done and what is left
@@ -46,8 +46,9 @@ Deployed 2026-11-06; the live-DB audit found nothing. Left: the
 - **Live** on `ns2-up-net-nz` (https://chorus.vayne.garden): server + web from `b141e58`
   (D-119 security fix), Android **0.1.728** (deployed 2026-11-06). Push main to GitHub after
   each commit (M12.2; check `git status -sb`).
-- **Checkouts:** the main checkout (clean) and `F:/DunBuild/chorus-buckets` (branch `ui13`, at
-  a9c3c2e, plus the untracked audit file above). Work happens on `main`; use a worktree only when
+- **Checkouts:** the main checkout (clean). `F:/DunBuild/chorus-buckets` (branch `ui13`) and
+  `F:/DunBuild/chorus-deploy` were removed on 2026-11-15: both were in main, and the untracked
+  audit file is the blob of 232a384. Work happens on `main`; use a worktree only when
   something must stay out of a deploy.
 - **Never checked on a device or in a real browser:** UI11c bucket editor and audience menus,
   UI13 (friends' pictures/profiles, thread action rows), D-117 default audience. The owner's
