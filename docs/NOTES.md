@@ -951,6 +951,178 @@ migration, read-only misses, window replacement, transaction rollback, backup/re
 both rebuild paths. Aggregate `chorus_digests_total` counters expose table answers, refolds and
 actual rows dropped; like other process counters they include attempted work later rolled back.
 
+### After incremental digests
+
+2026-11-15/16, gpt-6.1-sol, source `66cc0ac7`. Same preserved seed and parameters as the
+VPS-shaped baseline above; one worker / CPU mask 1 versus default PC workers/affinity. The
+whole `verify.py --changed=HEAD` gate passed, including all six digest regressions/property
+tests and every-step chaos reference checks, before measuring. Runs were serial, with no gate,
+build or other load alongside them. Both converged twice against the full reference, with no
+repairs, rejected ops or unexpected closes; stored table rows were also checked against full
+refolds in the final snapshot. Each successful run removed its copy after saving its numbers.
+
+The kept seed is still schema 25 and its SHA-256 remained
+`131072401d411267eb9bd008c48fae3ab4e2285faa324b0ee0b3910fa37fd8d3`.
+Migration 0026 therefore ran on each **copy**, with the normal pre-migration backup. A separate
+copy's `chorus-server migrate` command, including backup and startup backfill, took **65.0130842 s**;
+its schema became 26 and that probe copy/backup was removed. `db::backup_to` copies 100 pages
+per step with 25 ms pauses, so this command time includes the deliberately throttled backup;
+it is not an isolated timing of index construction. The load startup/upgrade times
+are below (not part of scenario timings). F: stayed above 5 GB; Linux affinity and a real VPS
+were not run. Peak Windows working set is decimal MB; RAM was measured against 955 MB, not capped.
+
+| Measure | VPS baseline | VPS after | PC baseline | PC after |
+| --- | ---: | ---: | ---: | ---: |
+| Cold sync s | 279.12 | 186.75 | 191.41 | 135.47 |
+| Connect storm s | 80.53 | 2.23 | 69.09 | 2.14 |
+| Reconnect storm s | 123.31 | 4.19 | 72.55 | 3.76 |
+| Steady delivery p95 ms | 567.79 | 103.50 | 79.86 | 78.39 |
+| Channel page p95 during catch-up ms | 531.55 | 248.00 | 176.47 | 110.54 |
+| Peak server MB | 1377.01 | 1377.37 | 1488.20 | 1486.28 |
+
+VPS: reconnect 123.31 → 4.19 s; cold sync 279.12 → 186.75 s. Observed increases: Peak server MB (1377.01 → 1377.37).
+Channel p95 is still above 150 ms; peak memory is still above 955 MB.
+
+PC: reconnect 72.55 → 3.76 s; cold sync 191.41 → 135.47 s. No headline measure increased.
+Channel p95 is within 150 ms; peak memory is still above 955 MB.
+
+#### VPS-shaped after incremental digests (run11-vps)
+
+Peak server memory **1377.4 MB / 955 MB (144.2%)**; after cold sync 1376.1 MB. Final DB 953,520,128 bytes. Startup including copied-DB upgrade: 66.088 s.
+
+| Scenario | Wall s | p50 ms | p95 ms | p99 ms | Max ms | Writer busy % | Writer wait p95 ms | Hold p95 ms | Filtered count × mean ms | Plain count × mean ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cold | 186.75 | 10218.1 | 15491.7 | 15954.8 | 16033.7 | 91.9 | 0.05 | 250.00 | 1830 × 12.515 | 1500 × 0.662 |
+| a | 2.23 | 1292.5 | 2097.9 | 2152.5 | 2166.9 | 62.1 | 0.05 | 2.50 | 0 × 0.000 | 0 × 0.000 |
+| c | 30.01 | 30.2 | 103.5 | 178.7 | 228.5 | 64.2 | 0.05 | 10.00 | 0 × 0.000 | 0 × 0.000 |
+| b | 6.53 | 513.2 | 646.1 | 646.1 | 646.1 | 74.1 | 0.05 | 25.00 | 0 × 0.000 | 0 × 0.000 |
+| d:channel_page | 6.53 | 56.9 | 248.0 | 313.6 | 337.1 | 0.0 | 0.00 | 0.00 | 0 × 0.000 | 0 × 0.000 |
+| d:follower_view | 6.53 | 40.9 | 168.8 | 277.0 | 311.4 | 0.0 | 0.00 | 0.00 | 0 × 0.000 | 0 × 0.000 |
+| d:profile | 6.53 | 45.8 | 163.1 | 233.7 | 265.1 | 0.0 | 0.00 | 0.00 | 0 × 0.000 | 0 × 0.000 |
+| e | 4.19 | 1540.7 | 3864.1 | 4093.1 | 4111.8 | 79.8 | 0.05 | 10.00 | 0 × 0.000 | 0 × 0.000 |
+
+REST samplers (8 concurrent; eight fresh-replica catch-ups):
+
+| Route | Idle p50 / p95 ms | During p50 / p95 ms | Idle / during samples |
+| --- | ---: | ---: | ---: |
+| channel_page | 9.2 / 29.1 | 56.9 / 248.0 | 240 / 270 |
+| follower_view | 1.8 / 14.0 | 40.9 / 168.8 | 240 / 230 |
+| profile | 3.8 / 13.8 | 45.8 / 163.1 | 240 / 248 |
+
+Writer and reader leases (wall windows are the main table above; d is included in b):
+
+| Scenario | Connection / class | Hold s | Wait p95 ms | Hold p95 ms | Leases |
+| --- | --- | ---: | ---: | ---: | ---: |
+| cold | writer / catchup | 171.352 | 0.05 | 250.00 | 1500 |
+| cold | writer / notifier | 0.006 | 0.05 | 0.50 | 37 |
+| cold | writer / other | 0.180 | 0.05 | 250.00 | 1 |
+| cold | reader / other | 0.000 | 0.05 | 0.25 | 1 |
+| a | writer / catchup | 1.384 | 0.05 | 2.50 | 1500 |
+| a | reader / other | 0.224 | 0.05 | 250.00 | 1 |
+| c | writer / ingest | 19.019 | 0.05 | 10.00 | 3000 |
+| c | writer / notifier | 0.239 | 0.05 | 100.00 | 6 |
+| c | reader / other | 0.464 | 0.05 | 0.25 | 3001 |
+| b | writer / catchup | 0.835 | 0.05 | 250.00 | 8 |
+| b | writer / ingest | 3.981 | 0.05 | 10.00 | 650 |
+| b | writer / notifier | 0.023 | 0.05 | 25.00 | 1 |
+| b | reader / rest_read | 1.224 | 0.05 | 5.00 | 748 |
+| b | reader / other | 0.254 | 0.05 | 0.25 | 659 |
+| e | writer / catchup | 1.318 | 0.05 | 2.50 | 1500 |
+| e | writer / ingest | 2.018 | 0.05 | 25.00 | 300 |
+| e | writer / notifier | 0.010 | 0.05 | 10.00 | 1 |
+| e | reader / other | 0.299 | 0.05 | 0.25 | 301 |
+
+| Scenario | Hello mean ms | Catch-up ops queued | Accepted ops | Fan-outs | Fan-out mean ms | Mean peers visited | Queue high-water frames |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cold | 114.23 | 3639924 | 0 | 0 | 0.000 | 0.0 | 20 |
+| a | 0.92 | 0 | 0 | 0 | 0.000 | 0.0 | 20 |
+| c | 0.00 | 0 | 3000 | 3000 | 3.737 | 1500.0 | 20 |
+| b | 104.36 | 75861 | 650 | 650 | 3.644 | 1500.9 | 20 |
+| e | 0.88 | 4204 | 300 | 300 | 3.572 | 860.1 | 20 |
+
+| Scenario | Table answers | Full refolds | Rows dropped |
+| --- | ---: | ---: | ---: |
+| cold | 6660 | 3330 | 0 |
+| a | 9990 | 0 | 0 |
+| c | 0 | 0 | 0 |
+| b | 64 | 0 | 0 |
+| e | 9990 | 0 | 0 |
+
+#### PC-shaped after incremental digests (run12-pc)
+
+Peak server memory **1486.3 MB / 955 MB (155.6%)**; after cold sync 1484.6 MB. Final DB 952,979,456 bytes. Startup including copied-DB upgrade: 64.654 s.
+
+| Scenario | Wall s | p50 ms | p95 ms | p99 ms | Max ms | Writer busy % | Writer wait p95 ms | Hold p95 ms | Filtered count × mean ms | Plain count × mean ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cold | 135.47 | 7351.3 | 9531.0 | 10183.3 | 10980.0 | 99.6 | 2500.00 | 250.00 | 1830 × 9.940 | 1500 × 0.524 |
+| a | 2.14 | 954.6 | 1683.2 | 2045.7 | 2068.3 | 70.3 | 25.00 | 2.50 | 0 × 0.000 | 0 × 0.000 |
+| c | 30.05 | 26.2 | 78.4 | 98.0 | 174.6 | 78.7 | 100.00 | 25.00 | 0 × 0.000 | 0 × 0.000 |
+| b | 4.01 | 313.2 | 461.5 | 461.5 | 461.5 | 105.2 | 250.00 | 50.00 | 0 × 0.000 | 0 × 0.000 |
+| d:channel_page | 4.01 | 14.3 | 110.5 | 199.7 | 227.1 | 0.0 | 0.00 | 0.00 | 0 × 0.000 | 0 × 0.000 |
+| d:follower_view | 4.01 | 3.2 | 60.9 | 110.0 | 145.3 | 0.0 | 0.00 | 0.00 | 0 × 0.000 | 0 × 0.000 |
+| d:profile | 4.01 | 9.6 | 77.9 | 128.0 | 177.7 | 0.0 | 0.00 | 0.00 | 0 × 0.000 | 0 × 0.000 |
+| e | 3.76 | 1536.7 | 3202.9 | 3494.7 | 3617.5 | 94.2 | 100.00 | 10.00 | 0 × 0.000 | 0 × 0.000 |
+
+REST samplers (8 concurrent; eight fresh-replica catch-ups):
+
+| Route | Idle p50 / p95 ms | During p50 / p95 ms | Idle / during samples |
+| --- | ---: | ---: | ---: |
+| channel_page | 12.1 / 20.8 | 14.3 / 110.5 | 240 / 460 |
+| follower_view | 1.6 / 5.5 | 3.2 / 60.9 | 240 / 428 |
+| profile | 7.6 / 15.1 | 9.6 / 77.9 | 240 / 447 |
+
+Writer and reader leases (wall windows are the main table above; d is included in b):
+
+| Scenario | Connection / class | Hold s | Wait p95 ms | Hold p95 ms | Leases |
+| --- | --- | ---: | ---: | ---: | ---: |
+| cold | writer / catchup | 134.728 | 2500.00 | 250.00 | 1500 |
+| cold | writer / notifier | 0.002 | 2500.00 | 0.25 | 27 |
+| cold | writer / other | 0.195 | 0.05 | 250.00 | 1 |
+| cold | reader / other | 0.000 | 0.05 | 0.25 | 1 |
+| a | writer / catchup | 1.500 | 25.00 | 2.50 | 1500 |
+| a | writer / notifier | 0.000 | 0.05 | 0.25 | 1 |
+| a | reader / other | 0.330 | 0.05 | 500.00 | 1 |
+| c | writer / ingest | 23.293 | 100.00 | 25.00 | 3000 |
+| c | writer / notifier | 0.353 | 50.00 | 100.00 | 6 |
+| c | reader / other | 0.667 | 0.25 | 0.25 | 3001 |
+| b | writer / catchup | 1.015 | 100.00 | 250.00 | 8 |
+| b | writer / ingest | 3.189 | 250.00 | 10.00 | 400 |
+| b | writer / notifier | 0.017 | 100.00 | 25.00 | 1 |
+| b | reader / rest_read | 3.014 | 10.00 | 10.00 | 1335 |
+| b | reader / other | 0.291 | 10.00 | 0.25 | 409 |
+| e | writer / catchup | 1.480 | 100.00 | 2.50 | 1500 |
+| e | writer / ingest | 2.048 | 100.00 | 10.00 | 300 |
+| e | writer / notifier | 0.010 | 50.00 | 10.00 | 1 |
+| e | reader / other | 0.268 | 0.05 | 0.25 | 301 |
+
+| Scenario | Hello mean ms | Catch-up ops queued | Accepted ops | Fan-outs | Fan-out mean ms | Mean peers visited | Queue high-water frames |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cold | 1013.05 | 3639924 | 0 | 0 | 0.000 | 0.0 | 20 |
+| a | 11.74 | 0 | 0 | 0 | 0.000 | 0.0 | 20 |
+| c | 0.00 | 0 | 3000 | 3000 | 5.112 | 1500.0 | 20 |
+| b | 161.67 | 75849 | 400 | 400 | 5.029 | 1500.8 | 20 |
+| e | 21.13 | 4643 | 300 | 300 | 3.575 | 869.7 | 20 |
+
+| Scenario | Table answers | Full refolds | Rows dropped |
+| --- | ---: | ---: | ---: |
+| cold | 6660 | 3330 | 0 |
+| a | 9990 | 0 | 0 |
+| c | 0 | 0 | 0 |
+| b | 64 | 0 | 0 |
+| e | 9990 | 0 | 0 |
+
+The warm full-replica storms now read table rows instead of walking history: the counters
+above show whether any refolds or invalidations remained. Cold sync still reads, filters,
+serializes and queues every visible op; only its repeated digest walks are removed. Fan-out still
+visits the fleet and catch-up/registration still holds the writer. Those paths and the sampled,
+unbounded socket queue are for G3's second half; files and notification pushes were untouched.
+
+REST b/d uses eight fresh catch-ups and the same send rate, but faster catch-ups shorten the
+active windows and thus the accepted-op and REST sample counts. The tables preserve those
+counts; they are not equal-duration pressure samples. A single run of each shape cannot separate
+small regressions from scheduler/cache noise. D-164's 2 M-op target, real network/device/UI budgets
+and any deployment remain unverified. G3 is not marked done.
+
 ## Security
 
 - D-133's history rule (`visibility::history_sql`) is evaluated per message row. A late joiner's

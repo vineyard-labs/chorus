@@ -77,6 +77,14 @@ estimates. Cold sync was 193.79 s (G1 205.98), reconnect storm 72.73 s (73.27), 
 memory 1,470.7 MB (1,476.5; run7 instead peaked at 1,492.4). Scheduling/CPU delays, serialized
 catch-up/ingest and memory above the 955 MB VPS remain; G2 is not G3's load-target acceptance.
 
+**G3a measured (NOTES, "After incremental digests").** On the same 500k seed / 1,500 devices,
+one-worker, one-CPU reconnect wall time changed from 123.31 to 4.19 s;
+channel-page p95 during catch-up changed from 531.5 to 248.0 ms;
+peak server memory changed from 1377.0 to 1377.4 MB against 955 MB.
+The PC-shaped comparison is recorded beside it. Only digest work was addressed here: catch-up
+paging/scheduling, queue bounds, fan-out, blobs and concurrent pushes remain. Both shapes checked
+every stored digest and every replica against full refolds; the 2 M-op target remains untested.
+
 ## 3. Running the VPS
 
 - **Backups are on the same disk as the data** (D-043: no offsite in v1). At hundreds of users
