@@ -189,3 +189,22 @@ Where the revision departs from the orchestrator's brief, and why:
 Still open after this round, for the next review and not blocking E1's layouts: freshness (§1.1)
 is stated, not solved; rule (c) trusts the inviter the server names for a join new to a device; a
 signed-out device with the operator can still act within its old epoch's dates.
+
+## Round 2's re-review (Gemini 4 Hydrogen xHigh, three parts, 2026-11-16)
+
+Gemini 4 Hydrogen (xHigh) reviewed the round-2 text read-only in three bounded parts on
+2026-11-16. Their texts are not committed: `F:\DunBuild\revisit-scratch\reviews\encryption-r2-part1.md`
+(§4.1, §4.2, §4.7 to §4.9; findings P1-1 to P1-5), `-part2.md` (§4.3, §4.4, §4.11, §5.3 to §5.6;
+P2-1 to P2-11) and `-part3.md` (§1, §4.9 layouts, §5.1, §5.2, §5.6 to §5.9; P3-1 to P3-8). Each
+quotes what it attacks. The lane B orchestrator chose the mechanisms; claude-opus-5.5 checked each
+finding against the text while writing them in (2026-11-16, round 3, D-254 to D-259). The common
+cause: round 2 compared device clock values (HLCs) across devices in its authority rules, and let a
+device accept a chat's first keys without a person. Round 3 takes authority from the current root
+and the space epoch's own wraps, and makes the person's opening of an invitation the first
+acceptance.
+
+| # | Finding | Verdict | Closed by |
+| --- | --- | --- | --- |
+| P2-6 | Holders taken in order of signed `at` break under clock skew | Confirmed | §4.11 Holders (least set closed under signed grants); D-254 |
+| P2-7 | Hiding a newer narrowing op widens sealing back to an older op | Confirmed | §4.11 Authority, Restatement, What hiding does; §1.1, §1.3 step 3 state the limit; D-254 |
+| P2-9 | Empty families skipped at rotation keep `auth.e` at the old root | Confirmed | §4.3, §4.11 Restatement (every family, empty ones included), §5.6 step 3; D-254 |

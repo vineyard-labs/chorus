@@ -87,12 +87,12 @@ Checked against the code; each is fixed in the section named.
 
 | Who | Can | Cannot |
 | --- | --- | --- |
-| **The operator** (runs the server; has the database, backups, logs, the admin CLI; ships the web app and the Android in-app update, D-060) | See all metadata (§1.2). Withhold, delay or replay ops and views (availability, and an older value of a field). Show a device an older state of its account's records or of a chat's keys, such as a removal, a restatement, a checkpoint or a rotation withheld (freshness): the design does not prevent it (§4.11). Make invites and a device in any account (it gets no keys). Hand a device a false key for an account it has not exchanged keys with before (trust on first use, §4.7), and so read what that device then shares with that account; comparing fingerprints shows it. At the moment an account or a chat is first sealed, choose who is in its follower, bucket and member lists, who then get keys like the others; the lists show it (§4.11). Tell a device that has never held its account's keys, or a new one that hasn't yet synced a chat's checkpoint, that the chat is plain, or show such a device a chat it is in as a new invitation from an account the operator made, which the device names (§4.11, §9.2). With a device that was signed out or a member that was removed: the next row. Ship a changed web app or APK (the row after). | Read sealed values in the database, backups, logs, push payloads or exports. Recover anyone's content. Otherwise than the column beside says, make a device, recovery key, token, follower, bucket member or space member that receives keys, or a key that devices then seal with: every record that decides a grant is authenticated by the account or by the space's members (§4.11). |
+| **The operator** (runs the server; has the database, backups, logs, the admin CLI; ships the web app and the Android in-app update, D-060) | See all metadata (§1.2). Withhold, delay or replay ops and views (availability, and an older value of a field). Show a device an older state of its account's records or of a chat's keys, such as a removal, a restatement, a checkpoint or a rotation withheld (freshness): the design does not prevent it (§4.11). Between rotations that includes hiding a newer narrowing of an audience from a device, which then goes on sealing new edits for the older, wider one; after a rotation only restated values count, and a hidden restatement leaves "Only us" (§4.11). Make invites and a device in any account (it gets no keys). Hand a device a false key for an account it has not exchanged keys with before (trust on first use, §4.7), and so read what that device then shares with that account; comparing fingerprints shows it. At the moment an account or a chat is first sealed, choose who is in its follower, bucket and member lists, who then get keys like the others; the lists show it (§4.11). Tell a device that has never held its account's keys, or a new one that hasn't yet synced a chat's checkpoint, that the chat is plain, or show such a device a chat it is in as a new invitation from an account the operator made, which the device names (§4.11, §9.2). With a device that was signed out or a member that was removed: the next row. Ship a changed web app or APK (the row after). | Read sealed values in the database, backups, logs, push payloads or exports. Recover anyone's content. Otherwise than the column beside says, make a device, recovery key, token, follower, bucket member or space member that receives keys, or a key that devices then seal with: every record that decides a grant is authenticated by the account or by the space's members (§4.11). |
 | **A database or backup thief** | Everything the operator can see at rest. Offsite copies are also wrapped with the owner's `age` key (D-165). | Read sealed values or files. |
 | **A network observer** | Timing and sizes. Push services (Google, Mozilla, Apple, ntfy) see timing and size of RFC 8291 records (D-061). | Read anything: TLS to the server, RFC 8291 to push services, and the inner payload is sealed again. |
 | **Whoever controls a client build** (the operator for the web app, served on every load; whoever signs the in-app Android update, installed silently on Android 12+, D-060) | Once a device runs the changed build: take its keys, and so read everything its account can open, history included. | Read accounts none of whose devices ran it. Change a phone that installed the release-signed APK from GitHub (D-072): it refuses an update signed with another key. |
 | **Other accounts** (followers, co-members) | Read what they are given, as today, and keep it. A removed member keeps what it already had. A later member of an audience, given old ciphertext by the operator, can open what was sealed for that audience before it joined, items since narrowed or deleted included (§4.3). A guest of one internal channel holds the key of the whole internal space (§4.4, open point 5). With the operator's help, a member of a space can make a sealed message read as another member's to the rest (they share its key). | Read content written after their removal (new epochs), or before they joined a space without `history` (join epochs). |
-| **A signed-out or stolen device** | Read its local copy (as today: SQLCipher on Android; the browser profile on the web). Until another device rotates, decrypt new ciphertext if someone gives it some; with the operator hiding the rotation from other accounts, act as its account toward them until they learn of it (§4.7). With the operator, and against a device that isn't shown what came after: use its old keys for ops and signatures dated before its sign-out (§4.7, §4.11), such as an older post's audience or a chat's false continuation on a new device; and give a device recovering the account a forged continuation, until a new recovery code is made (§5.6 step 6, §5.7). A removed member, with the operator, can do the same in a chat for a device new to its account. | Fetch anything: its session is gone at once (D-152). Write anything dated after its sign-out that devices accept. |
+| **A signed-out or stolen device** | Read its local copy (as today: SQLCipher on Android; the browser profile on the web). Until another device rotates, decrypt new ciphertext if someone gives it some; with the operator hiding the rotation from other accounts, act as its account toward them until they learn of it (§4.7). With the operator, against a device that hasn't been shown the rotation: write ops under the root it held, which such a device still counts (§4.11); on a chat's epoch that was current at its sign-out, sign a fork or a grant, which misleads only a device that hasn't accepted the true successor (§4.7, §4.11); and give a device recovering the account a forged continuation, unless a new recovery code was made at the sign-out (§5.6 step 6, §5.7). A removed member, with the operator, can do the same in a chat for a device new to its account. | Fetch anything: its session is gone at once (D-152). Write anything that counts on a device that has adopted the rotation, whatever date it carries. |
 | **Recovery friends** | Any 2 of them (the threshold) together can recover the account's keys, by design. | Fewer than the threshold learn nothing (Shamir). |
 
 ### 1.2 What stays visible
@@ -132,12 +132,15 @@ Those steps, without changing an app:
    chat it is in as a new invitation from an account the operator made, which it names (§4.11,
    §9.2).
 3. **An older state.** Any device can be shown an older state of its account's records or of a
-   chat's keys: a removal, a restatement, a checkpoint or a rotation withheld (§4.11).
+   chat's keys: a removal, a restatement, a checkpoint or a rotation withheld (§4.11). Between
+   rotations, hiding a newer narrowing of an audience leaves the older, wider one in force on that
+   device until the next rotation.
 4. **First contact.** The first time a device meets another account, the operator can give it a
    false key for that account (§4.7). Comparing fingerprints in person shows this, and only this.
 5. **With a signed-out device or a removed member.** Together with a device signed out of the
    account, or a member removed from a chat, and an older state withheld from the device it
-   targets: use that device's or member's old keys, dated before it was removed (§4.7, §4.11),
+   targets: use that device's or member's old keys against a device not yet shown the removal or
+   the rotation (§4.7, §4.11),
    and against a device recovering the account, forge its continuation until a new recovery code
    is made (§5.7).
 
@@ -559,8 +562,9 @@ Families of account A: `followers`, `friends`, `following`, `bucket:<id>` (one p
   request, not since ended; friends = both; a bucket = A's authenticated `bucket.assign`s not
   since undone (D-115, D-129).
 - **New epoch** when an account leaves the family (follow ended or blocked, unassigned, bucket
-  deleted), and when a member account's root has a revoking change (§4.2: `signout`, `token`,
-  `recovery`, an accepted `reset`; open point 8).
+  deleted), when a member account's root has a revoking change (§4.2: `signout`, `token`,
+  `recovery`, an accepted `reset`; open point 8), and for every family of A, empty ones included,
+  when A's own root changes (§4.11, restatement).
 - Old epochs are never dropped: content sealed under them stays readable. Their records stay in
   the log, each device keeps every key it was ever granted, and recovery reaches them all.
   Because `prev` reaches back, whoever is granted a later epoch can open anything ever sealed for
@@ -738,7 +742,9 @@ structure it holds (its account scope, its spaces, `follow` and `key` views), co
 §4.11 accepts, and writes what is due for keys it holds: root wraps for devices certified under
 the current root and for recovery keys and live tokens whose records verify; certificates and
 those records again after a rotation; new epochs; grants to authenticated members that have none;
-card rewrites; the restated audiences after a rotation; values whose authenticated audience
+card rewrites; after a root change, whatever is not yet stated under the new root (§4.11:
+every family's new epoch, the restated audiences, a post's audience before it is edited, and the
+device's own ops under the older root that still win); values whose authenticated audience
 changed and that the device which changed it didn't finish resealing. It never adds a member,
 widens an audience, adds a wrap to a post or grants an older space epoch on its own: those follow
 a person's action on one device, which writes them in the same push (§4.11). Fixtures: `fixtures/keys/`.
@@ -1016,44 +1022,74 @@ through §4.7) where other accounts act on it.
   `follow.request` op; the asking account's devices read it in their `follow` view. A request
   counts only if its `at` is later than the last end of a follow between the same two accounts
   that the device has seen, so an old request the server writes again doesn't re-add anyone.
-- **Boundaries.** Every rule here that compares with the time of a `key.root` uses that root's
-  authenticated `at` (§4.9), never the HLC on the op as delivered. A device that holds a root
-  verifies each `key.root` before using its `at`: by its `mac` for an epoch it can open, else by
-  `self` and `chain`. A device without a verified record of the account's first root (epoch 1, or
-  the reset its chain starts from) treats every op of these kinds as written after sealing.
-- On a device, an op of those kinds in its sealed account scope whose HLC is later than the `at`
-  of the account's first `key.root` is a **failed** record (§8.3) unless its `auth` verifies under
-  root epoch `e` and its HLC (which the `op` MAC covers) is earlier than the `at` of `key.root`
-  `e + 1`, if there is one: kept, not projected, listed in Sync issues as "Not written by this
-  account's devices". So a signed-out device, which holds only older roots, can only write ops
-  dated before its sign-out. Ops dated before the first `key.root` are history: they project for
-  display, and are never authority for sealing (below).
+- **The first root.** Ops of these kinds dated before the `at` of the account's first `key.root`
+  (epoch 1, or the reset its chain starts from) are history: they project for display and are
+  never authority for sealing (below). That comparison uses the root's authenticated `at` (§4.9),
+  after the device has verified the record (by its `mac` for an epoch it can open, else by `self`
+  and `chain`); a device without a verified record of the first root treats every op of these
+  kinds as written after sealing. It is the only rule in the account scope that compares an op's
+  HLC with a root's.
+- **Authority is the current root.** On a device, an op of those kinds dated after the first root
+  is a **failed** record (§8.3) unless its `auth` verifies under a root the device holds: kept, not
+  projected, listed in Sync issues as "Not written by this account's devices". One under a root the
+  device doesn't hold yet waits until it does. An op whose `auth` verifies counts for a present
+  decision (who is in a family beyond its snapshot, which audience a value is sealed for) only if
+  its `auth.e` is the newest root the device has adopted at the moment it applies the op. One under
+  an older root projects for display, as history does, and decides nothing, whatever HLC it
+  carries. So a signed-out device, which holds only older roots, can write nothing that counts on
+  a device that has adopted the rotation. What counted on the device under the root it held before
+  is its **verified copy** of each value; ops under that root that reach it after it adopted the
+  next one never change the copy. The device uses the copy only to write the value again under the
+  new root (restatement, below).
 - **Family membership** (§4.3) is the `members` of the family's newest epoch record whose MAC
-  verifies, plus accounts added by authenticated ops whose MAC-covered HLC is later than that
-  record's `as_of` and whose `auth.e` is at least the root epoch that record names, minus
-  accounts removed since. An old addition replayed after a snapshot that left the account out is
-  dated before `as_of` and doesn't count. Removals (`follow.end`, `bucket.unassign`, blocks) need
-  no `auth`: a forged one only takes access away (availability). So a signed-out device, which
-  holds only older roots, can't add anyone after the rotation. An addition a device made offline
-  and pushed after a newer snapshot that left it out doesn't count either; that device, which
-  holds the person's action, writes it again when it sees so.
+  verifies and whose `root` is the current root, plus accounts added by ops that count (above) and
+  are dated after that record's `as_of`, minus accounts removed since. Both times come from the
+  account's own devices under the same root. An old addition replayed after a snapshot that left
+  the account out is dated before `as_of` and doesn't count. Removals (`follow.end`,
+  `bucket.unassign`, blocks) need no `auth`: a forged one only takes access away (availability).
+  A family whose newest record names an older root is due a new epoch (below); until it has one,
+  the device grants nothing in it and seals nothing for it. An addition a device made offline and
+  pushed after a newer snapshot that left it out doesn't count either; that device, which holds
+  the person's action, writes it again when it sees so.
 - **Audiences.** A device seals a value for an audience wider than private only on the strength
-  of an op whose `auth` verifies (as above). A field or entity whose newest verifying audience op
-  is missing (it has only history from before sealing, or nothing) is sealed under `P`, and its
-  audience shows "Only us" until an authenticated op sets it. History still projects for display
-  but never widens what a device seals for, so a server that hides authenticated ops only
-  narrows. At setup (§5.1) and after every root rotation (§5.6) the device that wrote the new root
-  restates the account's audiences: one authenticated op per member, group, field, relationship,
-  list, feed and member state that has an audience field, and at setup also per post, carrying
-  the values in effect, in batches. The setup restatement is what gives every entity its
-  authenticated audience. After a rotation the restated op is newer than any op dated before it,
-  from history or from a signed-out device, so those can't change an audience afterwards. Posts
-  are not restated after a rotation; instead `keys::due` never adds a wrap to a post, and a post's
-  audience widens only when the person's device writes `post.set_visibility` and the new `keys`
-  in one push.
+  of an op that counts (above). A field or entity with no such op (it has only history from before
+  sealing, ops under an older root, or nothing) is sealed under `P`, and its audience shows "Only
+  us" until an op that counts sets it. History and ops under older roots still project for display
+  but never widen what a device seals for.
+- **Restatement, by rule.** After any root change, whatever is not yet stated under the current
+  root is due (`keys::due`, on any device of the account that holds the root): a new epoch record
+  for **every** audience family, empty ones and the card families included, so that no family's
+  newest record names an older root (its `members` from the writing device's verified copy); one
+  authenticated op per member, group, field, relationship, list, feed and member state that has an
+  audience field, carrying the value of the device's verified copy, in batches; and the device,
+  recovery and token records under the new epoch (§4.8). The device that wrote the root restates
+  at once; another device writes what is still due when it has adopted the root, after the random
+  wait of §4.8. This is also how a sign-out interrupted after its root is finished (§5.6 step 5):
+  nothing tests for "a sign-out newer than the current root". Until an entity is restated, a device
+  seals its values under `P`. The restatement at setup (§5.1) covers posts too, and is what gives
+  every entity its first authenticated audience.
+- **Posts** are restated lazily after a rotation. Before a device seals an edit to a post or adds a
+  wrap to its `keys`, if the post's newest audience op that verifies is under an older root, the
+  device first writes the post's audience again under the current root, from its verified copy
+  (`post.set_visibility` with `auth`), in the same push. `keys::due` never adds a wrap to a post on
+  its own; a post's audience widens only when the person's device writes `post.set_visibility` and
+  the new `keys` in one push.
+- **A device's own ops under an older root.** A device that authenticated ops under root e and then
+  adopts e + 1 writes again, under e + 1 with a new HLC, those of its own ops that are still the
+  newest for their key (by the usual merge) and newer than that key's restatement. Only the
+  authoring device does this, from its own record of what it wrote. No device ever writes again
+  another device's op under an older root: that is how a signed-out device's backdated op would be
+  laundered.
+- **What hiding does.** Between rotations, a server that hides an authenticated op from a device
+  can keep an older one in force there. Hiding a newer narrowing op (a field taken from followers
+  to private, a post from everyone here to a bucket) leaves the older, wider one in force on that
+  device, which goes on sealing new edits for the wider audience; hiding an addition only narrows.
+  This is the freshness limit (§1.1, §1.3 step 3). What bounds it: after a rotation only restated
+  values count, and hiding a restatement from a device leaves its values "Only us". A device shown
+  an older state restates what it was shown, which is the same limit.
 - **Root recipients.** Root wraps go only to devices certified by `key.device`, recovery keys of
-  `key.recovery` and tokens of `key.token` (not revoked) whose MAC verifies under the current
-  root epoch. A rotation writes the live ones again under the new epoch.
+  `key.recovery` and tokens of `key.token` (not revoked) whose MAC verifies, and to no name a root
+  record has revoked (§4.2). A rotation writes the live ones again under the new epoch.
 
 **In a space.**
 
@@ -1082,9 +1118,10 @@ through §4.7) where other accounts act on it.
   reason to follow it. A device of a member account that finds no checkpoint and can't use (c)
   lists the chat in Sync issues ("This chat's keys don't check out") and seals nothing there. A
   DM's epochs list no more than its two accounts.
-- **Holders** of a live epoch are its `members`, plus each account given it by an
-  account-addressed `key.space_grant` whose `sig` verifies and whose signer is a holder of it,
-  taken in order of their signed `at`. A device opens a grant to itself only under the same
+- **Holders** of a live epoch are the least set of accounts that contains its `members` and is
+  closed under "given it by an account-addressed `key.space_grant` whose `sig` counts (§4.7) and
+  whose signer is a holder of it". A device computes it as a fixpoint over the grants it has,
+  never in an order of their `at`. A device opens a grant to itself only under the same
   condition. Epochs before the first it accepts (given with `history`) and history epochs are
   taken for reading only, from a signed grant by a holder of a live epoch it accepts; they are
   never sealed under and give no authority to write an epoch or a grant.
@@ -1227,14 +1264,14 @@ once per sign-out.
    wraps}` pushed alone, its `wraps` to the remaining certified devices, the recovery keys and the
    live content tokens; then their records again under the new epoch and new certificates; the
    server drops unused link invites.
-3. D1 starts new epochs of every audience family with members, the card keys, and every space
-   the account is in (`reason: revoke`), with their grants, and restates the account's
+3. D1 starts new epochs of every audience family (empty ones included), the card keys, and every
+   space the account is in (`reason: revoke`), with their grants, and restates the account's
    audiences (§4.11). `P` changes with the root.
 4. Other accounts see the new epoch's reason and their repairs rotate the families and spaces the
    account is in (open point 8).
 5. D3 learns it was signed out at renewal and erases its copy, keys included, at `wipe_at`
-   (D-152). If D1 stops part-way, any remaining device finishes: a sign-out newer than the
-   current root is due.
+   (D-152). If D1 stops part-way, any remaining device finishes: after any root change, what is
+   not yet stated under the current root is due (§4.11, restatement), whichever step D1 reached.
 6. The sign-out screen offers "Make a new recovery code" (and a new split among friends, if set
    up): a device signed out after the recovery code was made, together with the operator, could
    forge a continuation of the account that a recovering device would take (§5.7). A new code
