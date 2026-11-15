@@ -598,10 +598,24 @@ POST /admin/backup                      run a backup now
 GET  /admin/health                      admin device session only; DB/WAL bytes, applied op count,
                                         connected devices, pending notifications, latest backup
                                         {at,size_bytes}, last recorded error, ntfy reachability,
-                                        restore_window (below)
+                                        restore_window (below), process memory and free disk where
+                                        the platform says (null otherwise)
+GET  /metrics                           admin device session only, and only with `[server] metrics
+                                        = true` (else 404): Prometheus text, aggregate numbers (below)
 POST /admin/reconcile/close             admin device session only; close the restore window → 204
 POST /admin/rebuild                     rebuild projections from the op log (maintenance mode)
 ```
+
+`/metrics` answers `text/plain; version=0.0.4`: histograms of the database lock's wait and hold
+time by class (`catchup`, `ingest`, `rest_read`, `rest_write`, `notifier`, `blob`, `other`),
+connected peers and open sockets (signed in or not), hello and catch-up duration and size, socket
+queue depth, digest time, fan-out time and peers visited, notification lag and push delivery time by
+transport (`fcm`, `webpush`, `ntfy`), ops accepted, duplicate and rejected, ingest batch time, blob
+bytes served, and the process's resident memory (Linux), database and WAL size, op count and free
+disk. Nothing in it names an account, device, handle or scope. Scrape it with an admin device's
+session token as the bearer (Prometheus `authorization.credentials`); a session slides on use, so
+a scrape every minute keeps it alive. It is the same token check as `/admin/health`, so a public
+server never serves it to an ordinary account or an anonymous caller.
 
 `restore_window` is `{open, closes_at, devices: [{account, name, platform, last_seen_at,
 back_at}]}` (SYNC.md §7.3, D-067): `open` while restored devices may still hand back ops with

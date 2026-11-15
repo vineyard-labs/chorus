@@ -76,6 +76,8 @@ pub fn snapshot(conn: &Connection, cfg: &Config, connected_devices: usize) -> an
         "last_backup": latest_backup(cfg)?,
         "last_error": last_error,
         "ntfy_configured": cfg.push.ntfy_url.is_some(),
+        "process_rss_bytes": crate::metrics::resident_bytes(),
+        "disk_free_bytes": crate::export_job::free_space(&cfg.server.data_dir),
         "restore_window": restore_window(conn, crate::now_ms())?,
     }))
 }

@@ -156,6 +156,13 @@ pub fn max_seq(conn: &Connection, scope: &str) -> anyhow::Result<i64> {
 /// Digest of a scope (SYNC.md §6.4). Computed on demand; cache per scope if it shows up in
 /// profiles (it's O(ops in scope)).
 pub fn digest(conn: &Connection, scope: &str) -> anyhow::Result<Digest> {
+    let started = std::time::Instant::now();
+    let digest = digest_of(conn, scope);
+    crate::metrics::get().digest_plain.since(started);
+    digest
+}
+
+fn digest_of(conn: &Connection, scope: &str) -> anyhow::Result<Digest> {
     let mut st = conn.prepare_cached("SELECT id FROM op WHERE scope = ?1 AND status = 'applied'")?;
     let mut d = Digest::default();
     let mut rows = st.query([scope])?;

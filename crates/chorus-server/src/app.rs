@@ -1,6 +1,7 @@
 //! HTTP + WebSocket server (docs/API.md, docs/SYNC.md §6).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
@@ -21,6 +22,7 @@ use tokio::sync::mpsc;
 use crate::auth::{self, AuthError};
 use crate::config::Config;
 use crate::follows::{self, FollowError};
+use crate::metrics::Class;
 use crate::{blobs, db, ingest, now_ms, oplog};
 
 mod reads;
@@ -69,6 +71,8 @@ pub struct Shared {
     hook_rx: Mutex<Option<mpsc::UnboundedReceiver<crate::webhooks::Delivery>>>,
     pub(crate) limiter: crate::ratelimit::Limiter,
     sockets: Mutex<Sockets>,
+    /// Each open socket's outgoing queue depth as its writer last saw it (metrics.rs).
+    queues: Mutex<HashMap<u64, Arc<AtomicUsize>>>,
     /// Set by [`Shared::shutdown`]: the background tasks (webhook deliveries, the notifier) stop
     /// and let go of the state, and with it the database connection.
     stop: tokio::sync::watch::Sender<bool>,
@@ -77,6 +81,45 @@ pub struct Shared {
 }
 
 pub type AppState = Arc<Shared>;
+
+/// The database lock, held; records how long on drop.
+pub(crate) struct DbGuard<'a> {
+    guard: std::sync::MutexGuard<'a, Connection>,
+    class: Class,
+    got: std::time::Instant,
+}
+
+impl std::ops::Deref for DbGuard<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for DbGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.guard
+    }
+}
+
+impl Drop for DbGuard<'_> {
+    fn drop(&mut self) {
+        crate::metrics::get().lock_hold[self.class as usize].since(self.got);
+    }
+}
+
+/// Name the lock class of a request by its method and path (the `/api/v1` prefix is stripped by
+/// the nesting: paths here start at the route). The sync socket names its own.
+async fn classify(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let class = if req.uri().path().starts_with("/blobs") || req.uri().path().contains("/blobs/") {
+        Class::Blob
+    } else if matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD) {
+        Class::RestRead
+    } else {
+        Class::RestWrite
+    };
+    crate::metrics::CLASS.scope(class, next.run(req)).await
+}
 
 impl Shared {
     pub fn new(conn: Connection, cfg: Config) -> anyhow::Result<AppState> {
@@ -102,13 +145,26 @@ impl Shared {
             hooks,
             hook_rx: Mutex::new(Some(hook_rx)),
             sockets: Mutex::new(Sockets::default()),
+            queues: Mutex::new(HashMap::new()),
             stop: tokio::sync::watch::channel(false).0,
             export_slots: Arc::new(tokio::sync::Semaphore::new(crate::export_job::SLOTS)),
         }))
     }
 
-    pub(crate) fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.db.lock().unwrap_or_else(|e| e.into_inner())
+    /// The database, locked. Every site goes through here (or [`Shared::db_as`]), so the wait for
+    /// the lock and the time it is held are measured in one place (metrics.rs). The class comes
+    /// from the request (the middleware sets it); sockets and background tasks use `db_as`.
+    pub(crate) fn db(&self) -> DbGuard<'_> {
+        self.db_as(crate::metrics::current_class())
+    }
+
+    pub(crate) fn db_as(&self, class: Class) -> DbGuard<'_> {
+        let asked = std::time::Instant::now();
+        let guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        let got = std::time::Instant::now();
+        let m = crate::metrics::get();
+        m.lock_wait[class as usize].observe_time(got - asked);
+        DbGuard { guard, class, got }
     }
 
     /// Stop the background tasks started with this state ([`router`], [`serve`]), so they drop
@@ -163,6 +219,7 @@ pub fn router(state: AppState) -> Router {
         .route("/exports/{id}/download", get(export_download))
         .route("/jobs/{id}", get(job_get).delete(job_delete))
         .route("/admin/health", get(admin_health))
+        .route("/metrics", get(metrics_text))
         .route("/admin/reconcile/close", post(admin_reconcile_close))
         .route("/webhooks", get(webhooks_list).post(webhooks_create))
         .route("/webhooks/{id}", put(webhooks_update).delete(webhooks_remove))
@@ -219,7 +276,8 @@ pub fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
         .route("/sync", get(sync_ws))
-        .layer(axum::middleware::from_fn_with_state(state.clone(), crate::ratelimit::limit));
+        .layer(axum::middleware::from_fn_with_state(state.clone(), crate::ratelimit::limit))
+        .layer(axum::middleware::from_fn(classify));
     // Chorus Home's setup and settings, for this PC only (home.rs, D-071)
     let api = if state.cfg.server.home { api.merge(crate::home::routes()) } else { api };
     let mut app = Router::new()
@@ -747,6 +805,40 @@ async fn admin_health(
         health["ntfy_reachable"] = serde_json::Value::Null;
     }
     Ok(Json(health))
+}
+
+/// Aggregate metrics, Prometheus text (OPS.md §7). Off unless `[server] metrics = true`; admin
+/// sessions only, like `/admin/health`. Numbers only: no account, device or scope appears.
+async fn metrics_text(State(s): State<AppState>, headers: axum::http::HeaderMap) -> Result<Response, ApiError> {
+    if !s.cfg.server.metrics {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not_found", "no such route".into()));
+    }
+    let peers = s.peers.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let live = {
+        let conn = s.db_as(Class::Other);
+        require_admin(&s, &conn, &headers)?;
+        let size = |p: std::path::PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let db_path = s.cfg.db_path();
+        crate::metrics::Live {
+            peers,
+            queue_max: s
+                .queues
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .map(|d| d.load(Relaxed))
+                .max()
+                .unwrap_or(0),
+            db_bytes: size(db_path.clone()),
+            wal_bytes: size(db_path.with_extension("db-wal")),
+            op_count: conn
+                .query_row("SELECT count(*) FROM op WHERE status='applied'", [], |r| r.get(0))
+                .map_err(anyhow::Error::from)?,
+            disk_free: crate::export_job::free_space(&s.cfg.server.data_dir),
+        }
+    };
+    let body = crate::metrics::render(&live);
+    Ok(([(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], body).into_response())
 }
 
 /// Close the restore window now (`chorus-server reconcile-close`; SYNC.md §7.3, D-067).
@@ -2016,7 +2108,7 @@ fn run_notifier(state: AppState) {
             }
             let Some(state) = weak.upgrade() else { break };
             let pushes = {
-                let conn = state.db();
+                let conn = state.db_as(Class::Notifier);
                 // finished exports past their time (export_job.rs)
                 if let Err(e) = crate::export_job::expire(&conn, &state.cfg, now_ms()) {
                     tracing::error!(error = %e, "export expiry failed");
@@ -2032,8 +2124,10 @@ fn run_notifier(state: AppState) {
             // send without holding the database lock
             let (targets, ntfy) = (state.cfg.security.webhook_targets(), state.cfg.push.ntfy_url.clone());
             for o in pushes {
+                let started = std::time::Instant::now();
                 let sent = crate::push::send(&o, targets, ntfy.as_deref()).await;
-                if let Err(e) = crate::push::record(&state.db(), &o.device_id, &sent) {
+                crate::push::note_metrics(&o, &sent, started.elapsed());
+                if let Err(e) = crate::push::record(&state.db_as(Class::Notifier), &o.device_id, &sent) {
                     tracing::error!(error = %e, "push: can't record outcome");
                 }
             }
@@ -2073,6 +2167,7 @@ impl Unsigned {
         let limit = s.cfg.security.sync_limits().per_address;
         // no address to tell clients apart (an embedded router): nothing to count
         if limit == 0 || addr == "unknown" {
+            crate::metrics::get().peers_unsigned.fetch_add(1, Relaxed);
             return Some(Unsigned { s: s.clone(), addr: None });
         }
         let mut sockets = s.sockets();
@@ -2081,12 +2176,14 @@ impl Unsigned {
             return None;
         }
         *n += 1;
+        crate::metrics::get().peers_unsigned.fetch_add(1, Relaxed);
         Some(Unsigned { s: s.clone(), addr: Some(addr) })
     }
 }
 
 impl Drop for Unsigned {
     fn drop(&mut self) {
+        crate::metrics::get().peers_unsigned.fetch_sub(1, Relaxed);
         let Some(addr) = self.addr.take() else { return };
         let mut sockets = self.s.sockets();
         if let Some(n) = sockets.unsigned.get_mut(&addr) {
@@ -2111,6 +2208,7 @@ impl Signed {
         let limit = s.cfg.security.sync_limits().per_account;
         let mut sockets = s.sockets();
         sockets.next_id += 1;
+        crate::metrics::get().peers_signed.fetch_add(1, Relaxed);
         let id = sockets.next_id;
         let list = sockets.by_account.entry(account.to_string()).or_default();
         list.push((id, close));
@@ -2125,6 +2223,7 @@ impl Signed {
 
 impl Drop for Signed {
     fn drop(&mut self) {
+        crate::metrics::get().peers_signed.fetch_sub(1, Relaxed);
         let mut sockets = self.s.sockets();
         if let Some(list) = sockets.by_account.get_mut(&self.account) {
             list.retain(|(id, _)| *id != self.id);
@@ -2164,6 +2263,7 @@ fn catch_up(
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         if !visible.is_empty() {
+            crate::metrics::get().catchup_ops_sent.fetch_add(visible.len() as u64, Relaxed);
             send(tx, Frame::Ops { scope: scope.into(), ops: visible, to: last });
         }
         if n < PAGE_OPS {
@@ -2245,7 +2345,7 @@ impl SocketSession {
                 Ok(SocketStep::Continue)
             }
             (Some(sess), Frame::Pull { scope, after }) => {
-                let conn = s.db();
+                let conn = s.db_as(Class::Catchup);
                 if ingest::can_access(&conn, &sess.account_id, &scope).unwrap_or(false) {
                     catch_up(&conn, tx, &sess.account_id, &scope, after, self.window)?;
                 }
@@ -2268,8 +2368,19 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
     let mut session = SocketSession::new(unsigned);
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Outgoing>();
+    let depth = Arc::new(AtomicUsize::new(0));
+    let queue_id = {
+        let mut queues = s.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let id = queues.keys().max().map_or(0, |m| m + 1);
+        queues.insert(id, depth.clone());
+        id
+    };
     let writer = tokio::spawn(async move {
         while let Some(f) = rx.recv().await {
+            // what is still waiting behind this frame
+            let waiting = rx.len();
+            depth.store(waiting, Relaxed);
+            crate::metrics::get().queue_seen(waiting);
             let Ok(text) = serde_json::to_string(&f) else { continue };
             if sink.send(Message::Text(text.into())).await.is_err() {
                 break;
@@ -2356,7 +2467,9 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
     }
     drop(session);
     drop(tx);
-    if let Ok(mut sink) = writer.await {
+    let writer = writer.await;
+    s.queues.lock().unwrap_or_else(|e| e.into_inner()).remove(&queue_id);
+    if let Ok(mut sink) = writer {
         // Close politely and read until the client closes too: dropping a socket with unread
         // data resets it (Windows), and the client loses the error frame that says why.
         let _ = sink.send(Message::Close(None)).await;
@@ -2382,7 +2495,9 @@ fn hello(
 ) -> Result<ingest::Session, AuthError> {
     let HelloIn { epoch, cursors, clock, outbox, window } = h;
     let now = now_ms();
-    let conn = s.db();
+    let started = std::time::Instant::now();
+    let sent_before = crate::metrics::get().catchup_ops_sent.load(Relaxed);
+    let conn = s.db_as(Class::Catchup);
     let who = auth::authenticate(&conn, token, now, s.session_ttl())?;
     let scopes = ingest::scopes_of(&conn, &who.account_id)?;
     let offset = now - clock.wall;
@@ -2416,6 +2531,9 @@ fn hello(
             catch_up(&conn, tx, &who.account_id, sc, *cursors.get(sc).unwrap_or(&0), window)?;
         }
     }
+    let m = crate::metrics::get();
+    m.hello_seconds.since(started);
+    m.hello_ops.observe(m.catchup_ops_sent.load(Relaxed).saturating_sub(sent_before));
     // registered while still holding the db lock: live ops can't overtake the catch-up
     let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
     typing::disconnect(&conn, &mut peers, &who.device_id, now);
@@ -2445,7 +2563,8 @@ fn push(
     restore: bool,
 ) -> anyhow::Result<()> {
     let now = now_ms();
-    let mut conn = s.db();
+    let mut conn = s.db_as(Class::Ingest);
+    let batch_started = std::time::Instant::now();
     let t = conn.transaction()?;
     let mut results = Vec::with_capacity(ops.len());
     let mut fresh: Vec<ingest::Accepted> = Vec::new();
@@ -2455,6 +2574,7 @@ fn push(
         fresh.extend(new);
     }
     t.commit()?;
+    crate::metrics::get().ingest_batch_seconds.since(batch_started);
     send(tx, Frame::Ack { batch, results });
     if fresh.is_empty() {
         return Ok(());
@@ -2509,6 +2629,7 @@ pub(crate) fn fan_out(
     accepted: &[ingest::Accepted],
     skip: Option<&str>,
 ) -> anyhow::Result<()> {
+    let started = std::time::Instant::now();
     let fresh: Vec<Op> = accepted.iter().flat_map(|a| std::iter::once(&a.op).chain(&a.derived)).cloned().collect();
     let fresh = fresh.as_slice();
     emit_live_events(s, conn, fresh);
@@ -2582,6 +2703,9 @@ pub(crate) fn fan_out(
     }
     // cross-account read receipts (D-131): live frames only, after the scopes above are current
     reads::relay(conn, &peers, &mut s.read_sent.lock().unwrap_or_else(|e| e.into_inner()), fresh);
+    let m = crate::metrics::get();
+    m.fanout_peers.observe(peers.len() as u64);
+    m.fanout_seconds.since(started);
     Ok(())
 }
 

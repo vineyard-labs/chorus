@@ -481,6 +481,13 @@ pub fn visible_digest_in(conn: &Connection, account: &str, scope: &str, window: 
     {
         return oplog::digest(conn, scope);
     }
+    let started = std::time::Instant::now();
+    let digest = filtered_digest(conn, account, scope, window);
+    crate::metrics::get().digest_filtered.since(started);
+    digest
+}
+
+fn filtered_digest(conn: &Connection, account: &str, scope: &str, window: Option<i64>) -> anyhow::Result<Digest> {
     let mut digest = Digest::default();
     let mut cursor = 0;
     loop {

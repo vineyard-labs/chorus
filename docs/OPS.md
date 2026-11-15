@@ -63,6 +63,7 @@ distributor; no second ntfy.
 [server]
 listen = "127.0.0.1:5250"
 # lan_listen = "0.0.0.0:5251"             # Chorus Home only (D-071, HOME.md): TLS for phones on the wifi
+# metrics = true                          # GET /api/v1/metrics for an admin session (§7); off by default
 public_url = "https://chorus.vayne.garden"
 data_dir = "C:/Users/pcuser/selfhost/chorus/data"
 
@@ -164,7 +165,13 @@ chorus-server migrate                   # run pending schema migrations (also au
 - Structured logs (JSON lines) in `logs/`, rolled daily, 14 days.
 - `GET /admin/health`: DB/WAL size, op count, connected devices, pending notifications, ntfy
   reachability, last backup, last error.
-- Optional Prometheus `/metrics` (Advanced, off by default).
+- Optional Prometheus `GET /api/v1/metrics` (Advanced; `[server] metrics = true`, off by default and
+  then a 404). Same guard as `/admin/health`: an admin device's session token as the bearer, so
+  Caddy can stay public and no ordinary account or anonymous caller reads it. Aggregates only (API.md §8
+  lists them): database lock wait and hold by class, peers and sockets, catch-up time and size,
+  socket queue depth, digest, fan-out and push timings, ingest counters, blob bytes, memory, disk.
+  The counters are always collected (a few atomic adds per event); the setting only serves them.
+  `curl -s -H "Authorization: Bearer $TOKEN" https://host/api/v1/metrics`.
 
 ## 8. Dev setup (for agents)
 

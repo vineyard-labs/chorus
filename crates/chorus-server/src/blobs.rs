@@ -258,7 +258,7 @@ pub async fn head_blob(
     h: HeaderMap,
 ) -> Result<Response, BlobError> {
     let dest = path(&s, &hash)?;
-    let conn = s.db.lock().map_err(internal)?;
+    let conn = s.db();
     let me = authenticate(&s, &conn, &h)?;
     let Some(mut r) = row(&conn, &hash)? else { return Ok(StatusCode::NOT_FOUND.into_response()) };
     recover_complete(&conn, &hash, &dest, &mut r)?;
@@ -301,7 +301,7 @@ pub async fn put_blob(
     if total > limit {
         return Err(BlobError(StatusCode::PAYLOAD_TOO_LARGE, "blob_too_large"));
     }
-    let conn = s.db.lock().map_err(internal)?;
+    let conn = s.db();
     let me = authenticate(&s, &conn, &h)?;
     let mut current = row(&conn, &hash)?;
     if let Some(r) = &mut current {
@@ -406,8 +406,9 @@ pub async fn get_blob(
     Path(hash): Path<String>,
     h: HeaderMap,
 ) -> Result<Response, BlobError> {
+    let started = std::time::Instant::now();
     let dest = path(&s, &hash)?;
-    let conn = s.db.lock().map_err(internal)?;
+    let conn = s.db();
     let me = authenticate(&s, &conn, &h)?;
     let mut r = row(&conn, &hash)?.ok_or(BlobError(StatusCode::NOT_FOUND, "not_found"))?;
     recover_complete(&conn, &hash, &dest, &mut r)?;
@@ -424,8 +425,12 @@ pub async fn get_blob(
     f.seek(SeekFrom::Start(start)).map_err(internal)?;
     let mut data = Vec::new();
     f.take(if range.is_some() { end - start + 1 } else { r.size }).read_to_end(&mut data).map_err(internal)?;
+    let sent = data.len() as u64;
     let mut response =
         (if range.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK }, data).into_response();
+    let m = crate::metrics::get();
+    m.blob_bytes.fetch_add(sent, std::sync::atomic::Ordering::Relaxed);
+    m.blob_seconds.since(started);
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,

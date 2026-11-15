@@ -34,6 +34,9 @@ pub struct Server {
     /// Released APK + `chorus.json` for in-app updates (M12.3). Default: `android/` next to
     /// `web_dir`.
     pub android_dir: Option<PathBuf>,
+    /// Serve `GET /api/v1/metrics` (Prometheus text, aggregate numbers only) to an admin
+    /// account's session (OPS.md §7). Off by default: the route answers 404.
+    pub metrics: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -143,6 +146,7 @@ impl Default for Server {
             data_dir: PathBuf::from("data"),
             web_dir: None,
             android_dir: None,
+            metrics: false,
         }
     }
 }

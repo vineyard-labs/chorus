@@ -363,6 +363,24 @@ pub async fn send(o: &Outbound, targets: WebhookTargets, ntfy_url: Option<&str>)
     }
 }
 
+/// Count a delivery attempt in the metrics (by transport and outcome; no device is named).
+pub fn note_metrics(o: &Outbound, sent: &Sent, took: std::time::Duration) {
+    use crate::metrics::Transport;
+    let transport = if o.endpoint.starts_with("fcm:") {
+        Transport::Fcm
+    } else if o.vapid.is_some() {
+        Transport::WebPush
+    } else {
+        Transport::Ntfy
+    };
+    let outcome = match sent {
+        Sent::Ok => 0,
+        Sent::Gone => 1,
+        Sent::Failed => 2,
+    };
+    crate::metrics::get().push_sent(transport, outcome, took);
+}
+
 /// Record the outcome: gone endpoints are cleared; repeated failures are counted.
 pub fn record(conn: &Connection, device_id: &str, sent: &Sent) -> anyhow::Result<()> {
     match sent {

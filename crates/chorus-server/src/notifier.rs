@@ -909,14 +909,16 @@ pub struct Processed {
 pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Processed> {
     let mut pushes = Vec::new();
     let mut st = conn.prepare_cached(
-        "SELECT id, recipient_account_id, payload FROM notification
+        "SELECT id, recipient_account_id, payload, due_at FROM notification
          WHERE kind = 'switch' AND delivered_at IS NULL AND cancelled_at IS NULL AND due_at <= ?1 ORDER BY due_at, id LIMIT 500",
     )?;
-    let rows: Vec<(String, String, String)> =
-        st.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+    let rows: Vec<(String, String, String, i64)> =
+        st.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
     let n = rows.len();
     let mut digests: BTreeMap<(String, String), Vec<(String, Queued)>> = BTreeMap::new();
-    for (id, follower, payload) in rows {
+    for (id, follower, payload, due_at) in rows {
+        // how late the tick is picking this one up (metrics.rs)
+        crate::metrics::get().notify_lag.observe(((now - due_at).max(0) as u64) * 1000);
         let Ok(mut q) = serde_json::from_str::<Queued>(&payload) else {
             conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
             continue;

@@ -76,6 +76,24 @@ pub fn restore_open(conn: &Connection, now: i64) -> anyhow::Result<bool> {
 pub fn accept(
     conn: &Connection,
     s: &Session,
+    o: Op,
+    now: i64,
+    restore: bool,
+) -> anyhow::Result<(AckResult, Option<Accepted>)> {
+    let (result, new) = accept_op(conn, s, o, now, restore)?;
+    let m = crate::metrics::get();
+    let counter = match (&new, &result.error) {
+        (Some(_), _) => &m.ops_accepted,
+        (None, Some(_)) => &m.ops_rejected,
+        (None, None) => &m.ops_duplicate,
+    };
+    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok((result, new))
+}
+
+fn accept_op(
+    conn: &Connection,
+    s: &Session,
     mut o: Op,
     now: i64,
     restore: bool,
