@@ -297,8 +297,8 @@ replaces it. Kinds with no payload fields (`*.archive`, `*.unarchive`, `*.delete
 A sealed value replaces the plain JSON value at its path:
 
 ```json
-{"$s":1,"k":"Xq3f9VbN0aEk2LmR7tPw4g","n":"7c1mQx2V9xkqz0aB","c":"<base64url ciphertext and tag>"}
-{"$s":1,"w":[["Xq3f9VbN0aEk2LmR7tPw4g","<wrap>"],["Rk0Pb7xL2sYq8VnW3cJd1A","<wrap>"]],"n":"…","c":"…"}
+{"$s":1,"c":"<base64url ciphertext and tag>","k":"Xq3f9VbN0aEk2LmR7tPw4g","n":"7c1mQx2V9xkqz0aB"}
+{"$s":1,"c":"…","n":"…","w":[["Xq3f9VbN0aEk2LmR7tPw4g","<wrap>"],["Rk0Pb7xL2sYq8VnW3cJd1A","<wrap>"]]}
 ```
 
 - `$s`: envelope version, `1`. A reader that doesn't know the version shows the field as
@@ -306,9 +306,9 @@ A sealed value replaces the plain JSON value at its path:
 - Exactly one of `k` (the 22-character id of the key that seals it, §4.9) or `w` (several
   audiences: a fresh 32-byte content key wrapped once per listed key, §3.5).
 - `n`: the 12-byte nonce (16 characters); `c`: ciphertext with its 16-byte tag appended.
-  Base64url without padding, everywhere in this document. Keys appear in the order shown, and
-  core writes envelopes without spaces, but readers parse them as JSON and don't depend on
-  order.
+  Base64url without padding, everywhere in this document. Core writes an envelope as it writes
+  every payload, in its canonical JSON (no spaces, object keys sorted bytewise: `$s`, `c`, `k`,
+  `n`, or `$s`, `c`, `n`, `w`); readers parse it as JSON and don't depend on order.
 - No other keys. `validate_new` refuses a plain object holding `$s`, so plain values can't look
   sealed.
 
@@ -338,8 +338,9 @@ AD = "chorus-seal/1" 0x00 lp(scope) lp(table) lp(row) lp(path) u16be(m) ‖ (lp(
 - `path`: the dotted path of §2.1.
 - The `m` **bound values**: plain values that fix who wrote the item, where, and with which
   files, from the table below in its order (`m` = 0 where the table lists none). `name` is the
-  name as listed; `value` is the plain value as JSON text in core's canonical form (no spaces;
-  here only a string, an integer, a list of strings, or `null` when absent).
+  name as listed, with `<i>` replaced by the element's index in decimal (`quote.items.0.authors`);
+  `value` is the plain value as JSON text in core's canonical form (no spaces; here only a
+  string, an integer, a list of strings in the payload's own order, or `null` when absent).
 
 | Table | Paths | Bound, in this order |
 | --- | --- | --- |
@@ -368,10 +369,12 @@ the operator, not a member with the operator's help (§1.1).
 
 ### 3.4 Padding
 
-Plaintext = the JSON text of the value, then `0x80`, then `0x00` bytes up to
-`padme(max(32, len + 1))`, where for `L`: `E = ⌊log₂ L⌋`, `S = ⌊log₂ E⌋ + 1`, `z = E − S`,
+Plaintext = the value as core's canonical JSON text (UTF-8, `len` bytes), then `0x80`, then
+`0x00` bytes up to `padme(max(32, len + 1))`, where for `L`: `E = ⌊log₂ L⌋`, `S = ⌊log₂ E⌋ + 1`, `z = E − S`,
 `padme(L) = (L + 2ᶻ − 1) & ¬(2ᶻ − 1)` (Padmé: at most about 12 % larger, and sizes leak only
-their rough magnitude). Examples: 9 → 32, 33 → 36, 100 → 104, 1000 → 1024, 5000 → 5120. The
+their rough magnitude). Examples, `len` → padded length: 9 → 32, 33 → 36, 100 → 104,
+1000 → 1024, 5000 → 5120. A reader strips trailing `0x00` bytes and then one `0x80`; anything
+else fails the value. The
 server refuses an envelope whose ciphertext length minus 16 isn't a Padmé size (`must_seal`), so
 a client that forgets to pad is caught. Values are always sealed when present, `""` and `[]`
 included, so "empty" doesn't show.
@@ -394,8 +397,10 @@ blob = "CHF1" ‖ prefix (7 random bytes) ‖ chunk₀ ‖ chunk₁ ‖ …
 chunkᵢ = AES-256-GCM(key, nonce = prefix ‖ u32be(i) ‖ (last ? 0x01 : 0x00), AD = "CHF1", plain chunk)
 ```
 
-The plain file is padded first (as §3.4), then cut into 65 536-byte chunks (the last shorter);
-an empty file is one chunk.
+The plain file is padded first (as §3.4, so never empty), then cut into 65 536-byte plain chunks.
+The last chunk holds what remains, 1 to 65 536 bytes, and it alone has the last flag; there is
+never an empty chunk, so a padded length that is a multiple of 65 536 ends in a full chunk. Each
+chunk is 16 bytes longer in the blob than in the file. A file may have at most 2³² chunks.
 The counter and last flag stop reordering and truncation. The blob hash is SHA-256 of the whole
 blob and `size` its length; the attachment's associated data binds both to `file_key` (§3.3). A forward reuses the blob and carries the same `F` sealed for its destination.
 Thumbnails (≤ 480 px WebP, SYNC §8) are their own blob under the thumbnail key.
@@ -652,6 +657,7 @@ Encodings used everywhere in this document:
 ```
 u8, u16be, u32be, u64be   unsigned integers, big-endian
 lp(x)    = u16be(byte length of x) ‖ x            x is bytes; a text is its UTF-8, with no terminator
+lp32(x)  = u32be(byte length of x) ‖ x            for a payload, which may be up to 256 KiB
 ls(xs)   = u16be(count) ‖ lp(x₁) ‖ lp(x₂) ‖ …     a list of texts, sorted bytewise ascending where said
 b64(x)   = base64url of x, no padding
 SPKI(Q)  = DER SubjectPublicKeyInfo of a P-256 public key, uncompressed point (91 bytes), as WebCrypto
@@ -660,6 +666,9 @@ HKDF(x, label) = HKDF-SHA256(ikm = x, salt = empty, info = label), 32 bytes
 kid(S)   = b64(HKDF(S, "chorus/v1/kid")[0..16])   22 characters, secret keys
 kid(Q)   = b64(SHA-256(SPKI(Q))[0..16])           22 characters, public keys
 ```
+
+Core refuses to build a statement whose `lp` input is longer than 65 535 bytes or whose list has
+more than 65 535 entries; it never truncates.
 
 Key ids are 16 bytes: two keys of the attacker's own colliding would take 2⁶⁴ tries, and the
 envelope grows by 11 characters over 8 bytes. Texts that name a key (`to`, `what`, `root`) use
@@ -688,8 +697,13 @@ wrap AD   = "chorus-wrap/1" 0x00 lp(what) lp(to) lp(context)
 symmetric = b64(nonce(12) ‖ AES-256-GCM(HKDF(S, "chorus/v1/wrap"), nonce, secret, wrap AD))      80 chars for 32 bytes
 ECIES     = b64(E(65, uncompressed) ‖ nonce(12) ‖ AES-256-GCM(K, nonce, secret, wrap AD))     167 chars for 32 bytes
             K = HKDF-SHA256(ikm = ECDH(e, Q).x, salt = E ‖ Q (both uncompressed), info = "chorus/v1/ecies")
-            e: a fresh ephemeral P-256 key from the passed-in randomness; Q: the recipient's public key
+            e: a fresh ephemeral P-256 key; Q: the recipient's public key
 ```
+
+The ephemeral key is made by the caller, not by core: native code passes 32 random bytes, taken
+as a big-endian scalar and drawn again if zero or not below the curve order; the web makes it
+with WebCrypto's `generateKey`. A vector gives the ephemeral private key (PKCS#8 and JWK), which
+every platform imports. A reader refuses an `E` that is not a valid point on the curve.
 
 "Wrapped under" a key `S` means the symmetric wrap with `S`; "to" a public key means ECIES. Every
 wrap in this design, with its `what`, `to` and `context` (empty unless given):
@@ -731,7 +745,7 @@ mac = b64(HMAC-SHA256(Kmacₑ, "chorus-mac/1" 0x00 lp(purpose) lp(account id) �
 | `token` | `key.token.mac` | lp(token_id) lp(root) lp(ring) u8(revoked: 1 or 0) |
 | `sealed` | `key.sealed.mac` | lp(scope) |
 | `audience` | `key.audience.mac` | lp(family) u32be(epoch) lp(kid) lp(root) lp(ring) lp(prev, empty if null) ls(members, sorted) lp(open, empty if absent) |
-| `op` | an op's `auth.m` (§4.11) | lp(id) lp(kind) lp(scope) lp(entity_id, empty if none) lp(hlc, its 26-character text) lp(canonical payload) |
+| `op` | an op's `auth.m` (§4.11) | lp(id) lp(kind) lp(scope) lp(entity_id, empty if none) lp(hlc, its 26-character text) lp32(canonical payload) |
 | `follow` | a follow request's `auth.m` | lp(target account id) u64be(at) |
 
 Texts are the record's own strings (ids, base64url values as their ASCII). The canonical payload
@@ -744,6 +758,9 @@ keys sorted): every platform gets it from core (wasm on the web), never from its
 sig = ECDSA P-256 with SHA-256, by Gₑ, over "chorus-sig/1" 0x00 lp(purpose) lp(account id) u32be(e) ‖ fields
 carried as {"by": <account id>, "e": <e>, "s": b64(r ‖ s)}     r and s 32 bytes each, 86 characters
 ```
+
+`e` is the root epoch of the signing key, not of what is signed: a `key.root` of epoch 5 carries a
+`chain` with `e` = 4 and, in its fields, `u32be(5)`.
 
 | Purpose | Signed by | Fields |
 | --- | --- | --- |
