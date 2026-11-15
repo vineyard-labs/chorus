@@ -125,6 +125,16 @@ Learned so far:
   `F:\DunBuild\revisit-scratch\reviews\` as it goes. Three such reviews of IDENTITY.md then all
   finished. For the same reason a revision of a long document does not go to Antigravity, its
   Opus included: use Codex or the lane's own Claude Opus.
+- **The Antigravity quota is small.** It ran out at 20:03 Manila on 2026-11-15 ("You have reached
+  your Antigravity quota for this period") after eight finished reviews and five more that were
+  ten minutes in; lane A used all of it. When it is out, a review still goes to a family that
+  did not write the work: Codex-written work to a Claude model on the lane's own account (one
+  child at a time), Claude-written work to Codex `gpt-6-astra`. A review that nothing is waiting
+  on waits for the quota instead. Spend Antigravity on reviews of what is about to be built on,
+  not on everything.
+- **`gpt-6.1-sol`, high, on a design revision** (I0b, 2026-11-15): went through 29 findings,
+  rejected one as wrong and one as overstated with reasons, redesigned five rules instead of
+  patching them, in about an hour.
 
 ## 6. The machine
 
