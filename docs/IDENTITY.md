@@ -3,7 +3,8 @@
 The design for R01–R06 with R08 and R09 (`docs/DECISIONS_REVISIT.md`), turned from
 `docs/handoff/revisit-plan.md` §4 into something to build. Phase I0; written 2026-11-15 by
 claude-opus-5.5 from the code at `378c607`; revised for I0b by GPT-6.1-sol against the current
-checkout, including follow-up `4c7f4df`. Its decisions are D-180 to D-203 (§14; the draft's
+checkout, including follow-up `4c7f4df`; revised again for I0c by claude-opus-5.5 after the second
+review (2026-11-16). Its decisions are D-180 to D-208 (§14; the draft's
 D-180–D-195 numbers are retained), for the
 orchestrator to paste into DECISIONS.md.
 
