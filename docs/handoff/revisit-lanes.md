@@ -41,7 +41,7 @@ not start work the table gives the other lane.
 | Build env | `. F:\DunBuild\chorus-env-revisit.ps1` | `. F:\DunBuild\chorus-env-revisit-b.ps1` |
 | Tracks | G, I, the merges, the full gate, deploys | E |
 | Owns | `crates/chorus-server/**`, `scripts/`, `docs/OPS.md`, `SCALING.md`, `IDENTITY.md`, the resolver module in `chorus-core`, `PROGRESS.md` *Now* | the crypto module in `chorus-core` and its wasm, UniFFI and WebCrypto bindings, the key and sealing code on Android and web, `docs/ENCRYPTION.md` |
-| D-numbers | D-180 to D-219 (I0's draft already uses D-180 to D-195) | D-220 to D-259 |
+| D-numbers | D-180 to D-219 (D-180 to D-208 used by IDENTITY.md), then D-260 to D-299 | D-220 to D-259 (used up 2026-11-16), then D-300 to D-339 |
 | Demo ports | 5310 to 5319 | 5320 to 5329 |
 
 A lane that needs a change in a file the other owns asks for it (`CONTRACT`, §4). After
