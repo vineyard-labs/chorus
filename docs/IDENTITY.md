@@ -169,7 +169,8 @@ pub struct Config {
     pub types: BTreeMap<String, RelType>,         // §5.1, templates included
     pub relations: Vec<Relation>,                // §5.2, live and tombstoned, sorted by id
     pub lineage: lineage::Lineage,               // §4
-    pub chats: BTreeMap<String, Chat>,           // stage 4 only; never an ingest-settling input
+    pub layer_follow: LayerFollow,               // §7.5: per (front, layer) link + clock; whole-front links stay on `System`
+    pub locks: Locks,                            // §7.3: the lock register the presence fold used (below)
     pub prefs: Prefs,                            // the pref values below, with their HLCs
     pub held: BTreeSet<String>,                  // config op ids held (§8.1), already left out
 }
@@ -177,14 +178,19 @@ pub struct Member { pub id: String, pub archived: bool, pub deleted: bool, pub i
     pub composition: Vec<blend::Dated>,          // §6.2, every version with its since_at
     pub visibility: Value, pub notify_policy: notify::MemberPolicy }
 pub struct Group { pub id: String, pub kind: GroupKind, pub parent: Option<String>, // effective_parent_id (SYNC §5.3)
-    pub deleted: bool, pub members: Vec<String> } // present memberships, by member id
-pub struct State { pub id: String, pub deleted: bool, pub composition: Vec<blend::Dated> }
-pub struct Chat { pub id: String, pub kind: ChannelKind, pub space: SpaceKind,
-    pub listed: Result<Vec<String>, Malformed>,  // own members only; malformed is never "unrestricted"
-    pub thread_parent_channel: Option<String> }  // a thread is as private as its parent's channel
+    pub deleted: bool, pub visibility: Value,    // the group's v1 Audience (`GROUP_FIELDS`)
+    pub members: Vec<String> }                   // present memberships, by member id
+pub struct State { pub id: String, pub deleted: bool, pub composition: Vec<blend::Dated> } // no audience: never shown to others
 pub struct Prefs { pub hide_private: bool,      // `chat.hide_private`, on unless false
     pub member_subsystem: BTreeMap<String, (Option<String>, Hlc)>,  // fallback, §5.6
     pub chat_exclude: BTreeMap<String, Vec<String>> }             // §5.7
+
+/// Stage 4's chat input. Not part of `Config`: channels live in `space:` scopes, so they are
+/// cached by their own scope revisions and passed to stage 4 beside `Config` (§1.7).
+pub type Chats = BTreeMap<String, Chat>;
+pub struct Chat { pub id: String, pub kind: ChannelKind, pub space: SpaceKind,
+    pub listed: Result<Vec<String>, Malformed>,  // own members only; malformed is never "unrestricted"
+    pub thread_parent_channel: Option<String> }  // a thread is as private as its parent's channel
 
 /// The time the answer is for, and the presence at that time.
 pub struct Moment<'a> {
@@ -199,7 +205,13 @@ projection (`identity::Config::from_projection(&model::Projection, account)`); t
 it from SQL rows (`chorus-server/src/identity.rs`, new) and caches it in `identity_cache`
 (§3.3), keyed by a seq watermark of the kinds in §3.2, as `fronts.rs` caches `front_system_cache`.
 Only structure is read: ids, kinds, flags, layers, times, audiences, shares. No name, note or
-label, so stages 1–4 work on sealed accounts.
+label, so stages 1–4 work on sealed accounts. `Config` holds only `account:` scope records, so its
+cache watermark is the account scope's seq alone; `Chats` come from the space-scope caches.
+`layer_follow` is the current link per (front, layer), with its `follow:<layer>` clock; overrides
+are front state and come with presence. `locks` is the register in force for `Moment.presence`:
+for a current question the latest control per (front, subject, layer) by canonical (HLC, id);
+a historical refold passes the register its own fold used at `at` (§7.3), so stage 2 never mixes
+one time's presence with another time's locks.
 
 **Which time.** `at`. Current questions pass now. Questions about a message pass the message's
 `occurred_at`, as D-085 does for historical mentions and alerts; `fronts::purpose_members`
@@ -207,10 +219,13 @@ already refolds presence as it stood then, and the same refold feeds `Moment.pre
 `since_at`/`until_at` (relations, compositions, remaps) are filtered by `at` inside the resolver.
 Lineage also takes `written_at`, the record's own time (§4.2).
 
-**Time rules.** Callers supply `TimeRules { version, transitions: [(utc_ms, offset_min)] }`, an
-account-scoped, plain, versioned schedule, covering the requested interval. Devices write the
+**Time rules.** Callers supply `TimeRules { version, transitions: [(utc_ms, offset_min)],
+covered_until: i64 }`, an account-scoped, plain, versioned schedule. It covers
+`[transitions[0].utc_ms, covered_until)`; each offset holds from its boundary to the next one or
+to `covered_until`. Devices write the
 schedule with `system.set` alongside `timezone`; equal ops select the same schedule by LWW-F.
-Core converts UTC with these integers, never with an OS time-zone database. Missing coverage
+Core converts UTC with these integers, never with an OS time-zone database. An instant outside
+the covered interval is missing coverage, which
 makes a relationship's time test false (unknown for a device view); no local-zone fallback.
 `zone: device` is allowed only in stage 5, whose caller supplies its own schedule in `view::Ctx`.
 Changing the account schedule invalidates timed results; transition boundaries are explicit
@@ -231,9 +246,9 @@ pub struct Resolution {
 | Stage | Function | In | Out | Runs on |
 | --- | --- | --- | --- | --- |
 | 1 Lineage | `lineage::resolve(l: &Lineage, id: &str, written_at: i64, at: i64, reading: Reading) -> Heirs` | remaps | what a recorded id reads as at `at` | server, devices |
-| 2 Presence | `presence::resolve(system: &front_system::System, follow: &LayerFollow, locks: &Locks, limit: u8) -> Settle<Fronts>` | fronts, layers, follow links, locks | each front's effective entries, purpose pools incl. `access`, issues | server, devices |
-| 3 Expansion | `expand::counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted>` | stage 2, relations, compositions, stage 1 for every end | edge graph per effect, `here`, `shown`, `present`, `one_shown` choices | server, devices |
-| 4 Access | `access::chat(cfg, c: &Counted, channel: &str, reader: Option<&str>) -> ChatAccess`; `access::may_speak(cfg, c, channel, member) -> bool`; `access::side(cfg, c, speakers: &[String]) -> BTreeSet<String>`; `access::profile_posts(cfg, c, member) -> Vec<String>` | stage 3, chat lists, exclusions | visibility, kept set, speakers, side, profile authors | server, devices |
+| 2 Presence | `presence::resolve(system: &front_system::System, follow: &LayerFollow, locks: &Locks, limit: u8) -> Settle<Fronts>`, passed `cfg.layer_follow`, `cfg.locks`, `cfg.limit` | fronts, layers, follow links, locks | each front's effective entries, purpose pools incl. `access`, issues | server, devices |
+| 3 Expansion | `expand::counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted>`; for other accounts `expand::one_shown_external(r: &Released, surface: Surface) -> BTreeSet<String>` | stage 2, relations, compositions, stage 1 for every end; a viewer's released revision | edge graph per effect, `here`, `shown`, `present`, own `one_shown` choices per front and for lists; one viewer's suppressed set per surface | server, devices |
+| 4 Access | `access::chat(cfg, c: &Counted, chats: &Chats, channel: &str, reader: Option<&str>) -> ChatAccess`; `access::may_speak(cfg, c, chats, channel, member) -> bool`; `access::side(cfg, c, speakers: &[String]) -> BTreeSet<String>`; `access::profile_posts(cfg, c, member) -> Vec<String>` | stage 3, chat lists, exclusions | visibility, kept set, speakers, side, profile authors | server, devices |
 | 5 Views | `view::apply(rules: &[view::Rule], target: view::Target, items: &[view::Item], ctx: &view::Ctx) -> Vec<view::Outcome>` | stage 4's allowed items, rules | shown / hidden / folded, with reasons | devices only |
 
 ```rust
@@ -247,10 +262,23 @@ pub struct Counted {
     pub edges: BTreeMap<Effect, Vec<Edge>>,          // after priority resolution (§5.3)
     pub shown: BTreeMap<String, Vec<Reason>>,        // own display: here ∪ `shown` edges
     pub present: BTreeMap<String, BTreeMap<String, Vec<Reason>>>, // purpose → member → why
-    pub hidden: BTreeMap<ShowScope, BTreeSet<String>>,            // `one_shown` choices
+    pub hidden_fronts: BTreeMap<String, BTreeSet<String>>, // `one_shown` scope `fronts`: front id → hidden (§1.6)
+    pub hidden_lists: BTreeSet<String>,              // `one_shown` scope `lists` (§1.6)
     pub exclusive_set_aside: Vec<String>,            // relation ids losing an `exclusive` tie (§5.3)
 }
 pub struct Edge { pub from: String, pub to: String, pub relation: String, pub kind: EdgeKind /* direct | transitive */ }
+
+/// One viewer's last released identity revision (§10.2), as stage 3 reads it for `others`.
+pub struct Released<'a> {
+    pub cfg: &'a Config,                  // the released structural snapshot, not live config
+    pub rows: &'a BTreeSet<String>,       // relation rows eligible for this viewer (§1.6)
+    pub front: &'a [notify::Seen],        // this viewer's released front, for row conditions
+    pub at: i64,                          // the revision's query time
+}
+pub enum Surface<'a> {
+    Reveal { candidates: &'a [notify::Seen] },  // a follower or space view being planned, after the ceiling
+    Directory { open: &'a [String] },           // a directory or profile: the members otherwise open to the viewer
+}
 
 pub struct ChatAccess {
     pub visible: bool,
@@ -346,14 +374,27 @@ pub enum Settle<T> {
   leaves both. Suppression is pairwise: an overridden pair may both show even in a larger row.
   Every pair is visited once over finite inputs, so this always terminates, independent of
   arrival order; it cannot produce `Unsettled` and consumes no iteration budget.
-  Our `fronts` and `lists` candidates use our presence. For `others`, discard a whole row before
-  priority resolution unless its audience and every end are visible to that viewer (§5.2).
-  Reveal candidates then include only the members and layers the ceiling allows; suppressed
-  entries count as absent. Directories/profiles never use real presence: use all otherwise
-  open members as candidates and the expanded end order as `pick` (the **lead half**). They use
-  the viewer's released identity revision (§10.2); presence conditions read that viewer's released
-  front only, unknown means inactive. A private row or hidden end suppresses nobody
-  externally, and cannot influence which visible row wins. These conservative choices are §15.23.
+  The pass runs once per **(scope, candidate set)**, each with its own front order:
+  - `fronts`: once per front F. Candidates are F's effective entries in any layer (stage 2);
+    "front order" is F's entry order. Result `Counted.hidden_fronts[F]`: F's card, switcher rows
+    and widget hide those members. A member hidden on one front may show on another.
+  - `lists`: once. Candidates are every active member (not archived or deleted); "front order"
+    is Body's effective entries. So of a pair, the one fronting on Body is listed, else the lead
+    half. Result `Counted.hidden_lists`.
+  - `others`: never in `Counted`; once per viewer and surface, by
+    `expand::one_shown_external(r, surface)` on that viewer's released revision (§10.2), never on
+    live structure or real presence. Rows: only those in `r.rows`, a row being eligible when its
+    audience reaches the viewer and every end is visible to them before priority resolution: a
+    member end by its `visibility` (a composite by §6.4's effective audience), a group end when
+    the group's `visibility` and every expanded member's are, a `state` end never (§6.7). Row
+    conditions read `r.front` only; unknown means inactive. For `Surface::Reveal`, candidates are
+    the members and layers the ceiling allows in the planned view, in its order; suppressed
+    entries count as absent. For `Surface::Directory` (directories, profiles, relationship lists),
+    candidates are `open` and `pick` is the expanded end order alone (the **lead half**).
+  A private row or hidden end suppresses nobody externally, and cannot influence which visible
+  row wins. Each call is a pure function of its arguments, so two viewers, or one viewer's reveal
+  and directory, can differ, and the same viewer revision always gives the same answer on any
+  replica. These conservative choices are §15.23.
 
 Order: Φ₂ to its fixed point, then the Φ₃ pass on that result. Stage 1 composes (no fixed point, §4.2).
 The closures of `see`, `act`, `side`, `shown`, `present`, `posts` and `inseparable` are monotone
@@ -372,11 +413,29 @@ and is shown as such, in Advanced.
 
 **A write that would not settle** is refused on the device before it is saved:
 `identity::check_write(cfg, moment, candidate: &[Op]) -> Result<(), Vec<Step>>` resolves with the
-candidate applied, at the candidate's effective time and at now; if either is `Unsettled` the
+candidate applied, at the candidate's effective time and at now; if the candidate **causes**
+unsettledness (below) at either time the
 device saves nothing and shows the trace as sentences ("Round 1: Inner's Fronting follows Body's
-Fronting: Kai. Round 2: Body's Fronting follows Inner's: Moss. Round 3: …"). This covers
-`front.define follow_layers`, `front.lock` on a following layer,
-compositions (cycles are refused outright, §6.6) and remaps (through the preview).
+Fronting: Kai. Round 2: Body's Fronting follows Inner's: Moss. Round 3: …").
+
+**Judged ops.** One list, shared by `check_write`, the ingest ledger and §8.1's `unsettled`:
+`front.define` `follow_layers`, and its whole-front `follow` on an account with an I6 record
+(others keep D-080's cut by clock and are never held); `front.change resume` (it reactivates a
+link); `front.lock`; `pref.set identity.limit`; `member.set`/`state.set` `composition`;
+`remap.create` (through the preview) and `remap.reverse`. Nothing else can change Φ₂'s links,
+locked entries or limit, or the composition graph, except history-only corrections, which are
+never held (fallback below).
+
+**Causes.** For a state S and time t, let U(S, t) be the nodes (F[*], F[L], §7.5) of every
+dependency component (weakly connected over S's active follow links) that reaches no fixed point
+within the limit at t; components are independent, so each settles or not on its own. A judged
+op o, applied to S, causes unsettledness iff U(S + o, t) ⊄ U(S, t) at a judgment time (nodes o
+creates count as outside U(S, t)), or its composition closes a cycle. A composition cycle is one
+in the graph of compositions in force (§6.2) at a single instant, not in the union over time;
+the graph is constant between `since_at` boundaries, so testing at every boundary of S + o
+(null as −∞) is exact, and a reversal at a later `since_at` is not a cycle. An op touching only a
+component that was already unsettled (by a history-only correction or a lower limit used for an
+old question) adds no new unsettled node and is kept; the fallback below covers that component.
 
 **Two valid offline writes that together don't settle.** Neither could be refused when written.
 Every replica uses an **ingest ledger** over the complete account-scope prefix, in ascending
@@ -385,8 +444,9 @@ corrections in that prefix; compute their field winners by the usual LWW-F `(HLC
 not by seq. Retain each earlier judgment in this ledger, rather than re-testing it against
 today's held set. Tentatively add o and run stages 1–3 at `t(o)` (effective time, else
 `occurred_at`, else `device_at`) and the prefix's greatest t, with presence and configuration
-both from this prefix plus o. Composition cycles are checked structurally. Chats and other
-space-scope records are excluded. If unsettled, hold o and exclude it; otherwise keep it.
+both from this prefix plus o. Chats and other
+space-scope records are excluded. If o is a judged op and causes unsettledness, hold o and
+exclude it; otherwise keep it. An unrelated unsettled component in the prefix never holds o.
 This is a finite induction on the same ordered ops, using explicit timestamps and LWW winners,
 so later backdates, remap reversals, resolutions or a restored op without `received_at` cannot
 change an original judgment. It is not a guarantee for every future historical query: fallback
@@ -399,7 +459,8 @@ an acked hold. A prefix correction invalidates ledger checkpoints from that seq 
 what was settled before; (2) if a state is still unsettled (the limit was lowered later, or a
 history-only correction changed a layer's own entries inside a closed cycle), the fallback is
 deterministic: Φ₂ cuts the active follow link with the highest (clock, front id, layer id) in
-each still-changing dependency component and reruns, until settled (also for an acyclic chain
+each still-changing dependency component and reruns, until settled; a whole-front link F[*] has
+no layer id, which orders before every layer id (also for an acyclic chain
 longer than the limit). A cut layer displays its own entries with an issue and supplies no purpose
 candidates, as an unavailable front does today. Each cut removes a link, so fallback terminates.
 Φ₃ always terminates; (3) every other stage is total. So `resolve` returns a `Resolution` for any input,
@@ -415,7 +476,9 @@ the 500-member bench are in §13.
 `resolve` computes stages 1–3 once per (account config revision, presence revision, evaluation
 time interval), for all fronts. Stage 4 is a lazy channel query over that immutable result;
 different channels and notification recipients do not rerun the account resolver. Cache channel
-lists separately by their scope revision, outside the account-only settling cache. Timed rows
+lists (`Chats`) separately by their space scope revisions, outside the account-only settling cache;
+a `channel.set` invalidates only them. External `one_shown` answers are cached per viewer
+revision, beside that viewer's release journal row (§10.2). Timed rows
 and account offset transitions bound the cache interval. Server SQL assembly happens on cache
 invalidation, never once per send or recipient. Historical folds are explicit reads; current
 paths use the maintained projection. This makes the existing cache contract explicit, without
@@ -434,7 +497,7 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 | core `front_system::purpose_members` | members of one purpose pool | stage 3 `present[purpose]` | groups/states are not members; deleted front reaches nobody |
 | core `speaker::default_speaker_for_front`, `default_speaker` | default author | stage 3 `present[authorship]` into the same `SpeakerContext` | D-103 modes; person's self member; an explicit empty pool selects nobody (FRONTS "Model boundary") |
 | core `reading::readers_for_front`, `readers` | who a read marks | stage 3 `present[reading]` | own members only, front order, account row first |
-| core `notify::view_layers`, `Audience::member_visible` | what a follower may see | stage 3 `hidden[others]` and blend policy (§6.4) applied before the same functions | D-084 grants, `levels`/`layers`, announce policy, `hidden_subjects` |
+| core `notify::view_layers`, `Audience::member_visible` | what a follower may see | stage 3 `one_shown_external(r, Surface::Reveal)` on that follower's released revision and blend policy (§6.4) applied before the same functions | D-084 grants, `levels`/`layers`, announce policy, `hidden_subjects` |
 | core `poll::tally` | counts per option | stage 1 merged groups (§4.9) | counts only (D-086); archived/deleted votes count (D-161) |
 | core `front_history::fold`, `front_projection::Index::append` | own history and current state | the held fold (§8) and v2 semantics (§7.1) | everything for v1 ops; append only for genuinely newest, unlate ops |
 | core `front::reviews`, `front_history::own_reviews` | D-037 review cards | the clash test after the account's turn-on `seq` (§8.2) | cards for pairs before it |
@@ -449,9 +512,9 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 | server `activity::mentioned`, `fronting_at` (`@front`) | who `@front` reaches | stage 3 `present[mentions]` at message time | mentions rule (R22.3) |
 | server `fronts::purpose_members` | D-085 pools at a time | stage 3 | legacy accounts read `front_interval` front/cocon |
 | server `messages::default_author` | REST default author | stage 3 `present[authorship]` | explicit empty selects nobody |
-| server `notifier::front_presence`, `queue_front_change`, `policies`, `changes_policy` | follower views and reveals | stage 3 `hidden[others]`, blend policies, `stuck` on entries; more kinds re-plan (§10.2) | D-016, D-084, D-115, D-159 timing |
+| server `notifier::front_presence`, `queue_front_change`, `policies`, `changes_policy` | follower views and reveals | stage 3 `one_shown_external` per follower (`Reveal`), blend policies, `stuck` on entries; more kinds re-plan (§10.2) | D-016, D-084, D-115, D-159 timing |
 | server `space_fronts::view_now` | space front views | as the row above, default ceiling | NOTIFICATIONS §5 rule 11 |
-| server `profiles::Viewer`, `members`, `profile`, `relationships` | directories, profiles, relationships | blend audience (§6.4); `one_shown` lead half; relations shown only with every end visible | D-101 parts narrow; D-107 hidden targets omit the relationship |
+| server `profiles::Viewer`, `members`, `profile`, `relationships` | directories, profiles, relationships | blend audience (§6.4); `one_shown` lead half (`one_shown_external(r, Surface::Directory)`); relations shown only with every end visible | D-101 parts narrow; D-107 hidden targets omit the relationship |
 | server `spaces::public_author_source`, `spaces::authors` | author cards | heir cards (§4.8) | D-147 pronouns rule; D-160 member names off |
 | server `polls::recount` | tallies | merged groups (§4.9) | final after close (D-136) |
 | server `ingest::foreign_reference` | payload ids must be the author's | also relation ends, composition parts, remap members, exclusions, `follow_layers` | D-119 |
@@ -536,7 +599,7 @@ field the server's stages read is plain. Unless said otherwise, ingest validatio
 | `pref.set` `identity.hold_late` (new key) | bool: hold late offline switches (§8.2) | LWW (pref) | a bool | plain (the server's clash test reads it) |
 | `pref.set` `member_subsystem:<member>` (existing) | group id or null | LWW (pref) | unchanged | plain (already in E §2.2) |
 | `pref.set` `view.active` (I7) | list of manual-view names | LWW (pref) | envelope on server; devices check list of strings | sealed (Private); fixed key, never names in keys |
-| `system.set` (v2 structural patch) | `time_rules: {version, transitions: [[utc_ms, offset_min]]}` | LWW-F, one whole schedule | sorted unique UTC boundaries, bounded integer offsets; explicit coverage | plain; §1.2, no local time-zone lookup |
+| `system.set` (v2 structural patch) | `time_rules: {version, transitions: [[utc_ms, offset_min]], covered_until}` | LWW-F, one whole schedule | sorted unique UTC boundaries, bounded integer offsets; explicit coverage | plain; §1.2, no local time-zone lookup |
 
 `remap.create` also carries `companion_ids: [op ids]`, the member creations/archives, copied
 audiences, handles and group edits that confirmation will write. Generate ids first; accept the
@@ -938,6 +1001,8 @@ when present, and writers keep both in one batch.
   stored, §5.6).
 - **Visibility**: the v1 `visibility` audience. A viewer is shown a relation only if the audience
   reaches them **and** every end is visible to them (D-107; R08: a hidden end hides the relation).
+  A group end is visible when the group's own `visibility` and every expanded member's are; a
+  `state` end is never visible to another account (§1.6, §6.7).
 - **Other accounts**: effects apply inside the account only; a relationship naming another
   account's member stays descriptive (v1), as today.
 
@@ -1089,8 +1154,8 @@ through stages 1–4, natively, from `identity_cache`:
 | `perms::private_chat` (D-098 speaking) | `access::may_speak` (`act`, exclusions, lineage) |
 | `perms::kept_to` callers: `activity.rs` `member_dm` pings, title, `reply_as` | `ChatAccess.kept`, `present[chat_alerts]` at the message's time |
 | `search_view::CurrentView` (search, context, cards, blob reads) | `ChatAccess.visible` with resolved present[access] for inclusion, recorded here for exclusions |
-| `notifier` and `space_fronts` | `hidden[others]` (`one_shown`), blend policies, `stuck` |
-| `profiles` (`Viewer`, `members`, `relationships`) | blend audiences, lead halves, relations only with every end visible |
+| `notifier` and `space_fronts` | `one_shown_external(r, Surface::Reveal)` per viewer, blend policies, `stuck` |
+| `profiles` (`Viewer`, `members`, `relationships`) | blend audiences, lead halves (`one_shown_external(r, Surface::Directory)`), relations only with every end visible |
 | `polls::recount` | merged groups |
 | `ingest::foreign_reference`, `fronts::write_denied` | ends, parts, remap members, exclusions, layer links are own |
 
@@ -1513,7 +1578,7 @@ excludes it. A lock-only edit changes none of this, and stuck changes only a lat
 | --- | --- | --- | --- |
 | `late` | a late offline presence change that clashes (§8.2); a remap that arrives after switches recorded meanwhile name its members (§4.10); the later of two concurrent remaps (§4.3) | `held:<op id>` | at ingest, final |
 | `locked` | the part of a live change that a lock or stuck mark kept out (§7.3) | `held:<op id>#<subject_type>:<subject_id>:<layer_id>` | in the fold |
-| `unsettled` | a config op (layer link, composition, remap or limit edit) that would leave stage 2 unsettled or create a composition cycle (§1.6); `one_shown` cannot cause this | `held:<op id>` | original ingest ledger judgment, final; explicit resolution may release it |
+| `unsettled` | a judged op (§1.6's list: layer or I6 whole-front link, Resume, lock, limit, composition, remap or its reversal) that causes stage 2 nodes to become unsettled or closes a composition cycle (§1.6); an already unsettled, unrelated component never holds it; `one_shown` cannot cause this | `held:<op id>` | original ingest ledger judgment, final; explicit resolution may release it |
 | `lineage` | a front op naming a member with no single heir at its time (§4.10) | `held:<op id>` | at ingest, or when a held remap is applied |
 
 Nothing else is held: messages, posts, reactions and votes live in spaces or reach other accounts,
@@ -2149,7 +2214,8 @@ before shipping the slice; no measurement or performance waiver is claimed by th
 ## 14. Decisions to record
 
 Ready to paste into `docs/DECISIONS.md` after D-179 (D-180 to D-195 were reserved for this phase;
-I0b adds D-196 to D-203). Revised 2026-11-15 by GPT-6.1-sol; 4c7f4df is folded in.
+I0b adds D-196 to D-203; I0c adds D-204 onward). Revised 2026-11-15 by GPT-6.1-sol; 4c7f4df is folded in;
+revised again 2026-11-16 by claude-opus-5.5 after the second review.
 "Owner, R0x" marks what the owner chose; "the agent's proposal, for the owner to confirm" marks
 what the agent chose. D-163 lets the work proceed on these until the owner says otherwise.
 
@@ -2179,6 +2245,7 @@ what the agent chose. D-163 lets the work proceed on these until the owner says 
 | D-201 | **Canonical suppression and access seeds (I0b; §§1.6, 5.3, 5.7).** one_shown is a finite pass over priority-resolved unordered pairs, including off; never unhide, no fixed point. Others' private/hidden-end rows decide nothing. present[access] seeds inclusion, while exclusions use recorded here; DM pings also require channel visibility and their separate chat_alerts pool. | Spec (GPT-6.1-sol), defaults in §15.23/28 |
 | D-202 | **Layer composition and held causes (I0b; §§7.1, 7.3, 7.5, 8).** A mixed whole-front/layer dependency graph, canonical per-layer assembly and write-prefix override baselines preserve unrelated followed members; unavailable fallback is display only. Purpose then viewer filtering precedes external assembly. Unseen locks and surviving earlier deltas participate in frozen clash checks; per-device append metadata prevents batch masking. Resolutions preserve target cause constraints, permit edits/placement, and bypass only the selected guarded key. | Spec (GPT-6.1-sol), defaults in §15.29/32 |
 | D-203 | **Slices have explicit prerequisites (I0b; §13).** I1 installs the minimal gate before non-default effects; I2 builds held framework, I3 remap/selector release, I4 member/group relations and time schedule, I5 compositions, I6 blend-state presence/state ends and mixed layers, I7 sealed manual views. Gates test only available features. Runtime content writing waits for E3, and E4-specific behavior waits for E4; beforehand only inert flags/screens. SPEC §9 budgets include incremental ledger/release work and remain shipping requirements. | Spec (GPT-6.1-sol) |
+| D-204 | **Suppression per front, per list and per viewer; holds only for what an op causes (I0c, 2026-11-16; IDENTITY §§1.2, 1.3, 1.6, 5.2).** `one_shown` answers are kept per front (`hidden_fronts`) and for our lists (`hidden_lists`); for other accounts they are computed per viewer and surface (reveal or directory) from that viewer's released revision, never stored as one set. A group end is visible externally only with the group and every expanded member; a state end never. Chats leave `Config` and are cached by space scope. The ingest ledger, `check_write` and `unsettled` holds share one list of judged ops (links, Resume, locks, limit, compositions, remaps and reversals) and hold an op only when it makes a settled dependency node unsettled or closes a composition cycle at one instant. | Spec (claude-opus-5.5, I0c) |
 
 **Settled-decision amendments.** This is the crosswalk to record with the D-entries, checked
 against the actual decision text, not inferred just from the review's list:

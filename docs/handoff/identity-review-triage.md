@@ -69,3 +69,26 @@ ran before commits. Before building, integrate §14's amendments into DECISIONS,
 NOTIFICATIONS, ENCRYPTION, FRONTS, POLLS, API, SPEC, DESIGN and CLIENTS, and update revisit-plan §4;
 this task deliberately leaves those files untouched. A second independent review is still the
 orchestrator's I0b gate, not claimed complete by this revision.
+
+## Round two (2026-11-16)
+
+The revised `docs/IDENTITY.md` (I0b) was re-reviewed in five parts: `identity-r2-partA.md` (§1),
+`partB.md` (§3, §4, §12.1), `partC.md` (§5, §6, §12.2–§12.4), `partD.md` (§7, §8), `partE.md`
+(§9–§11, §13, §12.5), all in `F:\DunBuild\revisit-scratch\reviews\` and not committed. Each
+review gives a verdict on round one's findings for its sections and new findings, named here by
+part and number (`A.1`). Claude Opus 5.5 checked every new finding and every round-one finding a
+review left "partly" or "mostly" resolved, against the document and the code it cites, by working
+its case by hand. Only the three permitted documentation checks ran; nothing was built.
+
+### Part A (§1)
+
+| # | Finding | Outcome |
+| --- | --- | --- |
+| A.1 | `Counted.hidden[others]` is one set, so it cannot hold a per-viewer answer, or a reveal and a directory answer side by side; `fronts`/`lists` do not say which front's order or candidates | Held (Sol/Luna with follower F, follower G who cannot see Luna: three different answers for one set). Fixed in §§1.3, 1.6: `Counted` carries `hidden_fronts` (per front, its entries and order) and `hidden_lists` (active members, Body order); `others` is a per-viewer, per-surface call `one_shown_external(Released, Surface)` on the released revision; §2 and §5.8 call it |
+| A.2 | The ingest ledger holds o if the whole prefix is unsettled, so a disjoint closed cycle broken by a history-only correction holds every later config op; the held op lists in §1.6 and §8.1 differ | Held (F1↔F2 unsettled by a history-only correction, then an unrelated remap is held). Fixed in §1.6: o is held only if it **causes** unsettledness, U(S+o) ⊄ U(S) per dependency component, or closes a composition cycle; one judged-op list for `check_write`, the ledger and §8.1, now with lock, limit, I6 whole-front follow, Resume (which reactivates a link and was missing from both) and remap reversal. The order-flip of two concurrent locks in a closed cycle is held by this rule |
+| A.3 | `Config::Group` has no `visibility`, and a `state` end has no external visibility rule | Held (`GROUP_FIELDS` carries `visibility`, `STATE_FIELDS` none). Fixed in §§1.2, 1.6, 5.2: `Group.visibility`; a group end is visible when the group and every expanded member are; a `state` end never is |
+| A.4 | `Config.chats` sits in the account-seq-keyed `identity_cache` though channels are `space:` scope | Held (`channel.create`/`channel.set` are `Space` kinds, op.rs:312–313). Fixed in §§1.2, 1.3, 1.7: `Chats` leaves `Config` and is a separate stage 4 argument, cached by space scope revision |
+| A.5 | Minor: F[*]'s tie-break key, where `LayerFollow`/`Locks` live, no upper bound on `TimeRules`, composition cycles over the union of epochs | Held, all four. Fixed in §§1.2, 1.6, 3.2: F[*] has no layer id and orders first; `Config.layer_follow`/`locks` (the register the presence fold used); `covered_until`; cycles are tested per instant at every `since_at` boundary |
+| 1.2 (partly) | | Its remaining gap is A.2; fixed there |
+| 1.7 (partly) | | Its remaining gap is A.4; fixed there |
+| 2.7 (partly) | | Its remaining gap is A.1 and A.3; fixed there |
