@@ -951,6 +951,53 @@ migration, read-only misses, window replacement, transaction rollback, backup/re
 both rebuild paths. Aggregate `chorus_digests_total` counters expose table answers, refolds and
 actual rows dropped; like other process counters they include attempted work later rolled back.
 
+#### Rule-deletion check (G3b)
+
+Two reviews found that the first version of `tests/incremental_digests.rs` proved less than it
+claimed: the property test passed a new window cutoff every step, so the row it compared was
+always a miss (a recompute against a recompute), comparisons ran on an empty cache after every
+invalidating op, and several invalidation rules had no test that could fail. The test now:
+
+- asks for a small fixed set of cutoffs (`2, 9, 40`) that repeat on consecutive steps, so the
+  window row a comparison reads was warmed by an earlier step and then updated by the op;
+- proves the row exists before comparing it (`stored()` mirrors `cached_in`'s query, including
+  `at_seq = max(seq)`), and asserts `digests::verify` reports at least one row after an ordinary
+  append on a warm cache;
+- after an op that invalidates, rebuilds the cache with `digest_in`, applies one more ordinary
+  append and only then compares, so the incremental path on a freshly rebuilt row is covered;
+- generates every kind of op `before_project` reacts to, and has one named regression per rule.
+
+Each rule was then commented out on its own (the `EXISTS` arms inside the shared SQL by replacing
+that arm with `0` or deleting its line) and `cargo test --profile gate -p chorus-server --test
+incremental_digests` run. Every rule that drops rows fails at least one test:
+
+| Rule in `before_project` (op kinds it matches) | What it drops | Test that fails without it |
+| --- | --- | --- |
+| Gate: the op's scope is not `space:*` | nothing; returns before any lookup | no test fails: no account- or server-scope kind starts with `space.`, `channel.` or `message.`, so the gate only avoids work. Kept. |
+| Gate: no `space:*` row is stored | nothing | no test fails: the risky-op queries then just find nothing to do. A work-saving gate, kept. |
+| `space.*` | every `space:*` row | `space_role_definition_and_assignment_hide_earlier_messages`, `space_settings_sharing_and_channel_changes_drop_warm_rows`, `new_message_storm_preserves_warmed_rows_and_rollback_preserves_digests` (`space.leave`), proptest |
+| `channel.*` | every `space:*` row | `a_guest_override_reveals_earlier_channel_messages`, `a_late_channel_create_reveals_messages_that_named_it`, `space_settings_sharing_and_channel_changes_drop_warm_rows` (`channel.set`), proptest |
+| `message.send`/`message.forward` carrying a non-empty `attachments` | every `space:*` row | `an_attachment_link_reveals_an_earlier_attach_op` |
+| send/forward whose id an earlier op names as `entity_id` | every `space:*` row | `a_pin_before_its_message_is_found_when_the_message_arrives`, proptest |
+| send/forward whose id an earlier op names as `payload.message_id` | every `space:*` row | `a_payload_only_message_reference_is_found_when_the_message_arrives`, proptest |
+| send/forward whose id an earlier op names as `payload.target_id` | every `space:*` row | `a_payload_only_reaction_target_is_found_when_the_message_arrives` |
+| send/forward whose id an earlier op names as `payload.parent_message_id` | every `space:*` row | `late_parent_of_a_superseded_thread_create_changes_old_visibility`, proptest |
+| send/forward whose id a projected `channel.parent_message_id` names | every `space:*` row | no test fails: a channel's parent is create-only, always written from some `channel.create` payload, so the `$.parent_message_id` arm above already matches every case this one can. Kept as a second, index-backed net. |
+| any other `message.*` (all but `message.pin`, `message.unpin`, `message.poll_tally`) | every `space:*` row | `a_message_edit_that_links_a_file_reveals_the_earlier_attach_op`, proptest |
+| the `DELETE FROM scope_digest WHERE scope GLOB 'space:*'` itself | every `space:*` row | 12 of the 16 tests, e.g. `a_late_channel_create_reveals_messages_that_named_it` and the proptest |
+
+Two of those regressions use op shapes the clients do not produce: an edit anchored to an entity
+that is not the message (only `payload.message_id` names it) and a reaction whose entity is not
+its target (only `payload.target_id` names it). `op::validate` accepts both — it checks the
+envelope, not which entity a payload points at — and the reference digest decides their
+visibility from the payload, so the cache's rule has to as well. Without them, removing the
+`$.message_id` or `$.target_id` arm changed no test result: every op the other tests built named
+the same message in `entity_id` too.
+
+The proptest also found that `message.edit` cannot change a message's `visibility` (it is in
+`REVISE_IMMUTABLE_FIELDS`), but it can change `attachments`, which is what the `message.*` rule
+protects: a linked file makes an earlier `attachment.create` reachable.
+
 ### After incremental digests
 
 2026-11-15/16, gpt-6.1-sol, source `66cc0ac7`. Same preserved seed and parameters as the
