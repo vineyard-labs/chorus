@@ -27,6 +27,33 @@ fn s(args: &[Value], i: usize) -> String {
     }
 }
 
+/// A `u32` argument; a wrong type or a value over `u32::MAX` is `bad_input`, never a panic.
+fn u32_arg(args: &[Value], i: usize) -> Result<u32, String> {
+    let n = args.get(i).and_then(Value::as_u64).ok_or("bad_input")?;
+    u32::try_from(n).map_err(|_| "bad_input".to_string())
+}
+
+/// The `api` entry points that only exist with the `seal` feature: `fixtures/crypto` cases naming
+/// one are skipped, not run or blessed, when the feature is off.
+const SEAL_ONLY: &[&str] = &[
+    "seal_hkdf",
+    "seal_kid",
+    "seal_keypair",
+    "seal_seal",
+    "seal_seal_multi",
+    "seal_open",
+    "seal_wrap",
+    "seal_unwrap",
+    "seal_ecies_wrap",
+    "seal_ecies_unwrap",
+    "seal_mac",
+    "seal_mac_verify",
+    "seal_sign",
+    "seal_verify",
+    "seal_file_seal",
+    "seal_file_open",
+];
+
 fn call(f: &str, a: &[Value]) -> Result<String, String> {
     match f {
         // Poll helpers without bridge exports stay test-only: no wasm size cost. See
@@ -106,6 +133,53 @@ fn call(f: &str, a: &[Value]) -> Result<String, String> {
             api::hlc_observe(&s(a, 0), a[1].as_u64().unwrap_or(0) as u32, &s(a, 2), a[3].as_u64().unwrap_or(0))
                 .map(|h| json!(h).to_string())
         }
+        "seal_padded_len" => Ok(api::seal_padded_len(u32_arg(a, 0)?)),
+        "seal_is_padded_len" => Ok(api::seal_is_padded_len(u32_arg(a, 0)?)),
+        "seal_pad" => api::seal_pad(&s(a, 0)),
+        "seal_unpad" => api::seal_unpad(&s(a, 0)),
+        "seal_ad" => api::seal_ad(&s(a, 0)),
+        "seal_envelope_check" => api::seal_envelope_check(&s(a, 0)),
+        "seal_wrap_ad" => api::seal_wrap_ad(&s(a, 0), &s(a, 1), &s(a, 2)),
+        "seal_mac_statement" => api::seal_mac_statement(&s(a, 0), &s(a, 1), &s(a, 2)),
+        "seal_sig_statement" => api::seal_sig_statement(&s(a, 0), &s(a, 1), u32_arg(a, 2)?, &s(a, 3)),
+        "seal_kid_public" => api::seal_kid_public(&s(a, 0)),
+        "seal_recovery_code" => api::seal_recovery_code(&s(a, 0)),
+        "seal_recovery_code_decode" => api::seal_recovery_code_decode(&s(a, 0)),
+        "seal_shamir_split" => api::seal_shamir_split(&s(a, 0), u32_arg(a, 1)?, u32_arg(a, 2)?, &s(a, 3)),
+        "seal_shamir_combine" => api::seal_shamir_combine(&s(a, 0)),
+        "seal_file_plan" => api::seal_file_plan(u32_arg(a, 0)?, &s(a, 1)),
+        #[cfg(feature = "seal")]
+        "seal_hkdf" => api::seal_hkdf(&s(a, 0), &s(a, 1)),
+        #[cfg(feature = "seal")]
+        "seal_kid" => api::seal_kid(&s(a, 0)),
+        #[cfg(feature = "seal")]
+        "seal_keypair" => api::seal_keypair(&s(a, 0)),
+        #[cfg(feature = "seal")]
+        "seal_seal" => api::seal_seal(&s(a, 0)),
+        #[cfg(feature = "seal")]
+        "seal_seal_multi" => api::seal_seal_multi(&s(a, 0)),
+        #[cfg(feature = "seal")]
+        "seal_open" => api::seal_open(&s(a, 0)),
+        #[cfg(feature = "seal")]
+        "seal_wrap" => api::seal_wrap(&s(a, 0)),
+        #[cfg(feature = "seal")]
+        "seal_unwrap" => api::seal_unwrap(&s(a, 0)),
+        #[cfg(feature = "seal")]
+        "seal_ecies_wrap" => api::seal_ecies_wrap(&s(a, 0)),
+        #[cfg(feature = "seal")]
+        "seal_ecies_unwrap" => api::seal_ecies_unwrap(&s(a, 0)),
+        #[cfg(feature = "seal")]
+        "seal_mac" => api::seal_mac(&s(a, 0), &s(a, 1)),
+        #[cfg(feature = "seal")]
+        "seal_mac_verify" => api::seal_mac_verify(&s(a, 0), &s(a, 1), &s(a, 2)),
+        #[cfg(feature = "seal")]
+        "seal_sign" => api::seal_sign(&s(a, 0), &s(a, 1)),
+        #[cfg(feature = "seal")]
+        "seal_verify" => api::seal_verify(&s(a, 0), &s(a, 1), &s(a, 2)),
+        #[cfg(feature = "seal")]
+        "seal_file_seal" => api::seal_file_seal(&s(a, 0)),
+        #[cfg(feature = "seal")]
+        "seal_file_open" => api::seal_file_open(&s(a, 0)),
         other => Err(format!("unknown fn {other}")),
     }
 }
@@ -136,6 +210,9 @@ fn fixtures_pass() {
         let text = std::fs::read_to_string(path).expect("read");
         let mut case: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let f = case["fn"].as_str().unwrap_or_default().to_string();
+        if !cfg!(feature = "seal") && SEAL_ONLY.contains(&f.as_str()) {
+            continue; // not compiled without the feature: not run, not blessed, not failed
+        }
         let args = case["args"].as_array().cloned().unwrap_or_default();
         let got = match call(&f, &args) {
             Ok(out) => is_json(&out).unwrap_or(Value::String(out)),
@@ -147,9 +224,14 @@ fn fixtures_pass() {
             std::fs::write(path, pretty).expect("write");
             continue;
         }
+        // `fixtures/crypto` pins the stable error code too; the other folders accept any error.
+        let code_exact = path.parent().and_then(Path::file_name).and_then(|area| area.to_str()) == Some("crypto");
         let expect = &case["expect"];
-        let ok =
-            if expect.get("error") == Some(&Value::Bool(true)) { got.get("error").is_some() } else { &got == expect };
+        let ok = if expect.get("error") == Some(&Value::Bool(true)) {
+            got.get("error").is_some() && (!code_exact || got.get("message") == expect.get("message"))
+        } else {
+            &got == expect
+        };
         if !ok {
             failures.push(format!("{}\n  expected {expect}\n  got      {got}", path.display()));
         }
