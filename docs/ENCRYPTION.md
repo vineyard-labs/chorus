@@ -7,6 +7,8 @@ into something to build. Phase E0; written 2026-11-15 by claude-opus-5.5 from th
 Revised 2026-11-15 for its first review (board row E0b): what the review found, what was checked
 and the section that now closes each finding are in `docs/handoff/encryption-review-triage.md`.
 The revision's decisions are D-220 to D-232; D-170 to D-179 are amended where they changed.
+Revised again 2026-11-16 for two independent reviews of that revision (round 2: A1 to A19, B1 to
+B11), triaged in the same file; its decisions start at D-233, and earlier ones are amended in place.
 
 What the owner chose (interview 2026-11-14): **the operator cannot read content.** Devices
 encrypt text, names, bios, field values and files; ids, times and permissions stay plain so the
@@ -304,13 +306,20 @@ A sealed value replaces the plain JSON value at its path:
 - `$s`: envelope version, `1`. A reader that doesn't know the version shows the field as
   needing a newer Chorus (it doesn't fail the record).
 - Exactly one of `k` (the 22-character id of the key that seals it, §4.9) or `w` (several
-  audiences: a fresh 32-byte content key wrapped once per listed key, §3.5).
+  audiences: a fresh 32-byte content key wrapped once per listed key, §3.5; a wrap list, sorted
+  and read as §4.9 says).
 - `n`: the 12-byte nonce (16 characters); `c`: ciphertext with its 16-byte tag appended.
   Base64url without padding, everywhere in this document. Core writes an envelope as it writes
   every payload, in its canonical JSON (no spaces, object keys sorted bytewise: `$s`, `c`, `k`,
   `n`, or `$s`, `c`, `n`, `w`); readers parse it as JSON and don't depend on order.
 - No other keys. `validate_new` refuses a plain object holding `$s`, so plain values can't look
   sealed.
+- Parsing looks at `$s` first: an envelope with a `$s` newer than the reader knows is "needs a
+  newer Chorus" whatever else it holds. For `$s: 1`, each of these is a malformed envelope (the
+  value fails, §8.3): a `$s` that is not an integer, a key not listed above, both or neither of
+  `k` and `w`, an empty `w`, a `c` shorter than 16 bytes decoded, an `n` that is not 12 bytes, a
+  key id that is not 16 bytes. A wrap inside `w` is exactly 60 bytes decoded (12-byte nonce,
+  32-byte key, 16-byte tag; 80 characters).
 
 ### 3.2 Cipher and nonce
 
@@ -372,7 +381,7 @@ the operator, not a member with the operator's help (§1.1).
 Plaintext = the value as core's canonical JSON text (UTF-8, `len` bytes), then `0x80`, then
 `0x00` bytes up to `padme(max(32, len + 1))`, where for `L`: `E = ⌊log₂ L⌋`, `S = ⌊log₂ E⌋ + 1`, `z = E − S`,
 `padme(L) = (L + 2ᶻ − 1) & ¬(2ᶻ − 1)` (Padmé: at most about 12 % larger, and sizes leak only
-their rough magnitude). Examples, `len` → padded length: 9 → 32, 33 → 36, 100 → 104,
+their rough magnitude). `padme` is only ever asked for L ≥ 32. Examples, `len` → padded length: 9 → 32, 33 → 36, 100 → 104,
 1000 → 1024, 5000 → 5120. A reader strips trailing `0x00` bytes and then one `0x80`; anything
 else fails the value. The
 server refuses an envelope whose ciphertext length minus 16 isn't a Padmé size (`must_seal`), so
@@ -384,13 +393,19 @@ included, so "empty" doesn't show.
 For a value shared with several audiences (a part shared with several buckets): draw a content
 key `D`, encrypt as above with `HKDF(D, "chorus/v1/seal")`, and add one wrap of `D` per audience
 key: §4.9's symmetric wrap with `what = env`, `to = key:<audience kid>` and the envelope's
-associated data (§3.3) as `context`. Readers use the first listed key they hold. Cards are never
+associated data (§3.3) as `context`. `w` is a wrap list (§4.9): sorted by key id, no key twice,
+nonces assigned in that order, and a reader uses the first wrap under a key it holds that opens.
+Cards are never
 `w` envelopes: each is sealed under its card key (§4.5).
 
 ### 3.6 Files
 
 A file key `F` (32 random bytes) is carried in the record's sealed `file_key` (or `avatar_key`,
-`banner_key`). Blob key `HKDF(F, "chorus/v1/file")`, thumbnail key `HKDF(F, "chorus/v1/thumb")`.
+`banner_key`, and a card's `avatar_key`). The sealed value is the JSON string `b64(F)` (43
+characters); a reader refuses one that doesn't decode to exactly 32 bytes. A record without a
+file has the field absent or `null`, as the op's schema says; `null` is never sealed as a key.
+Blob key `HKDF(F, "chorus/v1/file")`, thumbnail key `HKDF(F, "chorus/v1/thumb")`. File bodies
+are raw bytes with the padding marker (below), not JSON.
 
 ```
 blob = "CHF1" ‖ prefix (7 random bytes) ‖ chunk₀ ‖ chunk₁ ‖ …
@@ -438,10 +453,19 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
 - Android: a software key (`KeyPairGenerator("EC")`, as `WebPushCrypto` does), its PKCS#8 bytes
   wrapped by a non-exportable Keystore AES-GCM key `chorus-seal-wrap-v1` in `noBackupFilesDir`,
   the pattern of `DatabaseKey`; erased with the copy (D-152). ECDH runs in core through UniFFI.
-- Registered at `POST /auth/redeem` (`device.seal_key`, `device.seal_sig`) or, for a device
-  enrolled before, `PUT /devices/seal-key {seal_key, seal_sig}`. `seal_sig` is the device key's
-  ECDSA signature over `"chorus-seal-key\n" + device_id + "\n" + seal_key`; the server verifies
-  it with the enrolled `public_key`.
+- Registered by `PUT /devices/seal-key {seal_key, seal_sig}` (`device.seal_key`,
+  `device.seal_sig`), always after enrolment, never inside `POST /auth/redeem`: the server draws
+  the device id inside redeem (`auth.rs`, `redeem`) and the device learns it only from the
+  answer. `seal_key` is `b64(SPKI(seal key))`.
+
+  ```
+  seal_sig = b64(r ‖ s)   ECDSA P-256 with SHA-256, by the device key, over the UTF-8 bytes of
+             "chorus-seal-key\n" + device_id + "\n" + b64(SPKI(seal key))      (no trailing newline)
+  ```
+
+  `r` and `s` are 32 bytes each (86 characters); Android's Keystore returns DER, which the client
+  converts. The server verifies it with the enrolled `public_key` and accepts either `s`. It is
+  a device statement, not one of §4.9's account signatures, and has no `chorus-sig/1` frame.
 - **Certificates.** A device is trusted by the account's other devices only through
   `key.device {device_id, epoch, seal_public, mac}`, `mac` the MAC of §4.9 (purpose `device`)
   under `Kmacₑ`, which only a holder of the root can make. Keys are wrapped only to seal keys
@@ -457,8 +481,16 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   recovery when the old devices are signed out, and a reset (§5.9). Its record carries `prev`:
   `RKₑ₋₁` wrapped under `RKₑ`, so the newest root opens every older one, and `chain`: a
   signature over the new epoch's public keys by the previous epoch's signing key (§4.7).
-- **A device takes a newer root of its own account** only when `prev` opens, under the new root,
-  to the root it already holds, and `chain` verifies. It never adopts a `reset` root: a device
+- **Revoking changes.** A root change with reason `signout`, `token` or `recovery`, or a `reset`
+  that the person has accepted (§4.7), is a **revoking** change: something that held the old root
+  (a device, a token) no longer may. Every rule below that rotates another key because a member
+  account's root changed (§4.3, §4.4, §4.5) rotates on a revoking change and on no other.
+- **A device takes a newer root of its own account** one epoch at a time, lowest first, from the
+  wraps to itself (§4.8): it adopts root e + 1 only when its wrap to the device opens, `prev`
+  opens under it to the root e the device holds, and root e + 1's record verifies (§4.9). A
+  device that holds `RK₁` and is first shown a wrap of `RK₃` waits until it holds root 2's
+  record and wrap, adopts root 2, then root 3; it never skips an epoch. Meanwhile it keeps the
+  root it has, and the server refuses what it writes under it (`stale_key`) until it catches up. It never adopts a `reset` root: a device
   that sees one while it holds a root shows "This account started over on another device" and
   writes nothing more until it is restored or signed out (a real reset signs every old device
   out, §5.9). A keyless device gets its first root from a Link (§5.2) or a recovery key (§5.7),
@@ -493,8 +525,8 @@ Families of account A: `followers`, `friends`, `following`, `bucket:<id>` (one p
   request, not since ended; friends = both; a bucket = A's authenticated `bucket.assign`s not
   since undone (D-115, D-129).
 - **New epoch** when an account leaves the family (follow ended or blocked, unassigned, bucket
-  deleted), and when a member account's root changes with reason `signout` or `reset` (open
-  point 8).
+  deleted), and when a member account's root has a revoking change (§4.2: `signout`, `token`,
+  `recovery`, an accepted `reset`; open point 8).
 - Old epochs are never dropped: content sealed under them stays readable. Their records stay in
   the log, each device keeps every key it was ever granted, and recovery reaches them all.
   Because `prev` reaches back, whoever is granted a later epoch can open anything ever sealed for
@@ -513,8 +545,8 @@ Families of account A: `followers`, `friends`, `following`, `bucket:<id>` (one p
   (`key.space_grant`, ECIES to its exchange key, signed by the granting account). No `prev`
   links. Which epochs a device accepts, and so may seal under, is §4.11's chain.
 - **New epoch** when: the space is first sealed (§9.2); a member leaves or is removed; an account
-  **joins without `history`** (D-133, D-160); a member account's root changes with reason
-  `signout` or `reset`; a guest of an internal channel loses `view`. It is granted to the
+  **joins without `history`** (D-133, D-160); a member account's root has a revoking change
+  (§4.2; the epoch's reason is `revoke`); a guest of an internal channel loses `view`. It is granted to the
   previous epoch's holders who are still present, and for a join to the joiner.
 - Old epochs are kept as §4.3 says; each member's devices hold the epochs granted to it.
 - **History.** A member with `history` is granted every epoch; one without gets only epochs that
@@ -548,15 +580,16 @@ one per (space or none, subject). `card` is sealed and opens to:
   A's like the audience keys (`key.audience {family: "card"}`), wrapped under the current epoch
   of every non-empty audience family (`key.grant {to: "key:<kid>"}`). New epoch when an account
   leaves the last of A's families (it no longer follows A and A no longer follows it; a bucket
-  move keeps it), or a member account's root changes with reason `signout` or `reset`; then every
-  audience card is resealed.
+  move keeps it), or a member account's root has a revoking change (§4.2); then every audience
+  card is resealed.
 - **Posts for everyone here** reach readers who hold none of A's family keys, so such a post
   carries its authors' cards in a sealed `author_cards` (Item; readable by all, like the post).
   A reader shows a name from the first it can open: the space card, the audience card, the
   profile view, the post's `author_cards`.
 - **Space cards** (`space_id` set) are sealed under A's card key for that space,
   `CK(A, s, m)` (`family: "card:<space id>"`), wrapped under the space's current epoch with a
-  `key.space_grant` A writes in the space. New epoch when someone leaves the space; then A
+  `key.space_grant` A writes in the space. New epoch when someone leaves the space or a member
+  account has a revoking change (§4.2; a space epoch with reason `leave` or `revoke`); then A
   reseals its cards there. A join without `history` needs only a new wrap.
 - **Delivery** (server, plain rules, never fronting): account R receives A's audience card for X
   iff R may open X's profile (`profiles::Viewer`), or X is announced to R (R follows A, X's
@@ -578,7 +611,7 @@ one per (space or none, subject). `card` is sealed and opens to:
 - **Posts**: an item key `I` per post, made before `post.create` (with the post's id, so its
   `post.attachment`s, written first, can use it); every sealed field of the post, its edits and
   its attachments seal under `I`. `keys = {"<kid of I>": [["<audience kid>", "<wrap>"],
-  …]}` wraps it under the current epoch of each audience family the post reaches (`private` →
+  …]}` (each list a wrap list, §4.9) wraps it under the current epoch of each audience family the post reaches (`private` →
   P; `buckets` → each bucket; `open` for everyone here). `post.set_visibility` carries new `keys`
   covering every item key of the post, and `auth`; only the person's device widens a post
 (§4.11). Narrowing also makes a new item key for later edits.
@@ -611,7 +644,7 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 
 | Kind (scope) | Payload | Row key | Server checks |
 | --- | --- | --- | --- |
-| `key.root` (account) | `{epoch, kid, exchange_public, exchange_private, sign_public, sign_private, prev, chain, reason}`; the public halves are SPKI; the private halves PKCS#8 wrapped under `Ringₑ`; `prev` = `RKₑ₋₁` wrapped under `RKₑ`; `chain` = signature by `Gₑ₋₁` (§4.9, `root`); `prev` and `chain` null only at epoch 1 or `reset`; `reason` ∈ `setup`, `signout`, `token`, `recovery`, `reset` | epoch | `epoch` = latest + 1, else `conflict` (first wins); both SPKIs parse as P-256; `prev` and `chain` both null or both set, and `chain.e` = `epoch` − 1; sizes; drops the account's unused link invites. |
+| `key.root` (account) | `{epoch, kid, p, exchange_public, exchange_private, sign_public, sign_private, prev, chain, reason}`; `p` = kid(`Pₑ`), so the server can tell the account's current private key (§8.2); the public halves are SPKI; the private halves PKCS#8 wrapped under `Ringₑ`; `prev` = `RKₑ₋₁` wrapped under `RKₑ`; `chain` = signature by `Gₑ₋₁` (§4.9, `root`); `prev` and `chain` null only at epoch 1 or `reset`; `reason` ∈ `setup`, `signout`, `token`, `recovery`, `reset` | epoch | `epoch` = latest + 1, else `conflict` (first wins); `p` 22 characters, projected as (account, epoch) → private kid; both SPKIs parse as P-256; `prev` and `chain` both null or both set, and `chain.e` = `epoch` − 1; sizes; drops the account's unused link invites. |
 | `key.wrap` (account) | `{kid, to, c}`; `to` = `device:<id>`, `recovery:<rid>` or `token:<id>` | `kid\|to` | `kid` is one of the account's applied roots; the device is the account's, active and has a `key.device` record (the server can't check its MAC; devices do); the recovery or token exists; `c` is 167 (ECIES) or 80 (symmetric) characters. |
 | `key.device` (account) | `{device_id, epoch, seal_public, mac}`; `mac` under `Kmac` of `epoch` (§4.9, `device`) | device | Active device of the account; `seal_public` equals its registered `seal_key`; `epoch` is an applied root; `mac` 43 characters. |
 | `key.recovery` (account) | `{rid, kind: code \| shares, public, private, threshold?, holders?, epoch, mac}`; `private` = the PKCS#8 private half wrapped under `Krec` or `Kf`; `mac` under `Kmac` of `epoch` (`recovery`) | kind | P-256 public; `private` well formed; shares: 2 ≤ threshold ≤ holders ≤ 10, each holder an account (§5.8); `epoch` an applied root; `mac` 43 characters. |
@@ -621,7 +654,7 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 | `key.share` (account) | `{rid, to, x, c}` | `rid\|x` | The recipient follows or is followed by the author; `x` ≤ holders. Delivered to the holder as a `key` view. |
 | `key.sealed` (account) | `{scope, epoch, mac}`; `mac` under `Kmac` of `epoch` (`sealed`) | scope | A space the account is or was in; `epoch` an applied root. |
 | `card.set` (account) | `{space_id?, of_type, of_id, card, color?, avatar_blob?}` | `space\|type\|id` | `of_id` is the author's (D-119); the author is in `space_id`. |
-| `key.space_epoch` (space) | `{epoch, kid, reason, covers?, members, sig}`; `reason` ∈ `start`, `leave`, `join`, `signout`, `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `members` = the account ids it is for, sorted; `sig` by the writing account (`space-epoch`) | epoch | Author is a present member and `sig.by` is the author; `epoch` = latest + 1, else `conflict`; `members` are present members (members during `covers`, for history epochs). |
+| `key.space_epoch` (space) | `{epoch, kid, reason, covers?, members, sig}`; `reason` ∈ `start`, `leave`, `join`, `revoke` (a member account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `members` = the account ids it is for, sorted; `sig` by the writing account (`space-epoch`) | epoch | Author is a present member and `sig.by` is the author; `epoch` = latest + 1, else `conflict`; `members` are present members (members during `covers`, for history epochs). |
 | `key.space_grant` (space) | `{kid, to, c, sig?}`; `sig` by the granting account on an account-addressed grant (`space-grant`) | `kid\|to` | `kid` is an applied epoch of this space, or the author's own `card:<space>` key; an account recipient has the scope and is entitled to that epoch (§4.4), and `sig.by` is the author; a key recipient is an epoch of this space. Account-addressed grants go only to the recipient and author accounts (like read marks, SYNC §4.2); key-addressed ones to every reader. |
 
 Server tables (projections, rebuilt from the log; one migration): `key_root`, `key_wrap`,
@@ -661,11 +694,16 @@ lp32(x)  = u32be(byte length of x) ‖ x            for a payload, which may be 
 ls(xs)   = u16be(count) ‖ lp(x₁) ‖ lp(x₂) ‖ …     a list of texts, sorted bytewise ascending where said
 b64(x)   = base64url of x, no padding
 SPKI(Q)  = DER SubjectPublicKeyInfo of a P-256 public key, uncompressed point (91 bytes), as WebCrypto
-           exports 'spki'; records carry b64(SPKI(Q))
+           exports 'spki'; records carry b64(SPKI(Q)); in a statement, lp(SPKI(Q)) is the 91 DER
+           bytes, never their base64url text (the one exception is seal_sig, §4.1, which signs text)
 HKDF(x, label) = HKDF-SHA256(ikm = x, salt = empty, info = label), 32 bytes
 kid(S)   = b64(HKDF(S, "chorus/v1/kid")[0..16])   22 characters, secret keys
 kid(Q)   = b64(SHA-256(SPKI(Q))[0..16])           22 characters, public keys
 ```
+
+Decoding is strict, so every byte string has exactly one text: base64url takes no padding and no
+whitespace, and in base64url and Crockford base32 (below) the unused low bits of the last
+character must be zero. `U` is not a Crockford symbol.
 
 Core refuses to build a statement whose `lp` input is longer than 65 535 bytes or whose list has
 more than 65 535 entries; it never truncates.
@@ -696,9 +734,14 @@ No other labels exist; every one is a distinct text and none is a prefix of anot
 wrap AD   = "chorus-wrap/1" 0x00 lp(what) lp(to) lp(context)
 symmetric = b64(nonce(12) ‖ AES-256-GCM(HKDF(S, "chorus/v1/wrap"), nonce, secret, wrap AD))      80 chars for 32 bytes
 ECIES     = b64(E(65, uncompressed) ‖ nonce(12) ‖ AES-256-GCM(K, nonce, secret, wrap AD))     167 chars for 32 bytes
-            K = HKDF-SHA256(ikm = ECDH(e, Q).x, salt = E ‖ Q (both uncompressed), info = "chorus/v1/ecies")
+            K = HKDF-SHA256(ikm = x, salt = E ‖ Q (both uncompressed), info = "chorus/v1/ecies"), 32 bytes
+            x: the x coordinate of ECDH(e, Q) as 32 bytes, big-endian, zero-padded on the left
             e: a fresh ephemeral P-256 key; Q: the recipient's public key
 ```
+
+`x` is what WebCrypto's `deriveBits({name: 'ECDH', public: Q}, e, 256)` returns and p256's
+`SharedSecret::raw_secret_bytes()`; a leading zero byte is kept, never stripped (about one wrap in
+256 has one).
 
 The ephemeral key is made by the caller, not by core: native code passes 32 random bytes, taken
 as a big-endian scalar and drawn again if zero or not below the curve order; the web makes it
@@ -729,7 +772,17 @@ wrap in this design, with its `what`, `to` and `context` (empty unless given):
 | a share to its holder | ECIES to its exchange key | `share:<rid>:<x>` | `account:<id>/<exchange kid>` | |
 | a release to the recovering device | ECIES to that device's seal key | `release:<request id>:<x>` | `device:<id>` | |
 
-A share's or a release's secret is `u8(x) ‖ y` (33 bytes, 168 characters ECIES). PKCS#8 halves
+A share's or a release's secret is `u8(x) ‖ y` (33 bytes, 168 characters ECIES).
+
+**Wrap lists.** Where a record carries several wraps of one secret (an envelope's `w`, each list
+in a post's `keys`), the list is a JSON array of pairs `[name, wrap]`, `name` the 22-character
+key id the wrap is under. Writers sort it by `name`'s ASCII text, ascending, and never list a
+name twice (the order of the 22-character texts, which is not the order of the raw 16 bytes);
+the server refuses an unsorted list and readers and the server refuse a duplicated
+one (`must_seal`; on a device the record fails, §8.3). Randomness passed in for the wraps
+(nonces) is assigned to the entries in that sorted order. A reader takes the entries whose key
+it holds, in list order, and uses the first wrap that opens: a wrap that fails to open under a
+held key is skipped, and the value fails only if none opens. PKCS#8 halves
 are as the platform exports them; readers accept any valid PKCS#8 for P-256.
 
 **MACs** (made and checked only by the account's own devices):
@@ -794,7 +847,9 @@ fp = SHA-512("chorus-fingerprint/1" 0x00 lp(account id) lp(SPKI(G)))[0..60]
 for the pinned signing key `G`; shown as 12 groups of 5 digits, group i = u40be(fp[5i..5i+5]) mod
 100 000, zero-padded.
 
-**The recovery code.** 16 random bytes `s`, check = SHA-256(`"chorus-recovery/1"` ‖ s)[0..4],
+**The recovery code.** 16 random bytes `s`, check = SHA-256(`"chorus-recovery/1"` ‖ s)[0..4]
+(the label followed directly by `s`, with no `0x00`: intended, since `s` is always 16 bytes and the
+check only catches typos; E1's code and vectors use exactly this),
 Crockford base32 of the 20 bytes: 32 characters shown as `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`
 (and a QR on the printable page). Decoding ignores case, spaces and hyphens and reads I/L as 1
 and O as 0; a wrong check says "That code has a typo" before anything is tried. (Crockford's
@@ -940,8 +995,9 @@ once per sign-out.
    encoder (`chorus-server/src/qr.rs`: byte mode, level M, versions 1–10, no dependency) moves
    into `chorus-core` and is exported to wasm and UniFFI; `qr_svg` stays for older clients.
    Pasting the link means pasting all of it.
-4. D2 scans or pastes it, makes its device and seal keys, `POST /auth/redeem` → 201 with `link`
-   and `link_kid`. D1 need not be online.
+4. D2 scans or pastes it, makes its device and seal keys, `POST /auth/redeem` → 201 with its
+   device id, `link` and `link_kid`, then registers its seal key (`PUT /devices/seal-key`, §4.1).
+   D1 need not be online.
 5. D2 opens `RKₑ` with `L`, checks its kid, syncs its account scope and opens the rest; writes
    `key.device` for itself and a root wrap to itself. A link with a `k` part tells D2 the account
    is sealed, so even when the server's answer has no `link` D2 writes nothing plain (step 6,
@@ -1009,7 +1065,7 @@ once per sign-out.
    tokens (from their records, which it writes again under the new epoch), new certificates; the
    server drops unused link invites.
 3. D1 starts new epochs of every audience family with members, the card keys, and every space
-   the account is in (`reason: signout`), with their grants, and restates the account's
+   the account is in (`reason: revoke`), with their grants, and restates the account's
    audiences (§4.11). `P` changes with the root.
 4. Other accounts see the new epoch's reason and their repairs rotate the families and spaces the
    account is in (open point 8).
@@ -1052,12 +1108,20 @@ Recovering:
    on a mismatch ("Only approve if @a asked you themselves. Call them and type the code they read
    you.").
 6. A holder approves: its device opens its share with its exchange key and wraps `u8(x) ‖ y` to
-   N's seal key (ECIES, `what = release:<request id>:<x>`, `to = device:<N>`, §4.9),
-   `POST /recovery/requests/{id}/release {c}`.
-7. N reads `GET /recovery/requests/{id}`. It drops a release that doesn't open; with `threshold`
-   releases it combines `Kf` and opens the share key's private half. If that fails (a bad
-   release), it tries the other combinations of `threshold` releases, at most 252 with ten
-   holders. Then it goes on as §5.7 step 3, `DELETE /recovery/requests/{id}`, and §5.7 step 5;
+   N's seal key (ECIES, `what = release:<request id>:<x>`, `to = device:<N's device id>`, §4.9),
+   `POST /recovery/requests/{id}/release {rid, x, c}`. The server stores it as
+   `recovery_release {request, holder, rid, x, c}` (`holder` the caller's account id) only if the
+   caller is one of the setup's holders, `rid` is the setup's and `x` is the caller's
+   `key.share`'s; one release per holder.
+7. N reads `GET /recovery/requests/{id}` → `{id, device, seal_key, created_at, expires_at,
+   releases: [{request, holder, rid, x, c}]}`. For each release it builds the wrap AD from the
+   record's `request` and `x`, opens `c`, and keeps it only if the decrypted `u8(x)` equals the
+   record's `x`, `rid` is the setup's and `holder` is one of the setup's `holders` (N can't verify
+   `key.recovery` before it holds a root, so these are filters; opening the share key's private
+   half under the combined `Kf` is what authenticates the result). It counts distinct `x` only: a
+   release whose `x` it already kept is dropped. With `threshold` releases it combines `Kf` and
+   opens the share key's private half. If that fails (a bad release), it tries the other
+   combinations of `threshold` releases, at most 252 with ten holders. Then it goes on as §5.7 step 3, `DELETE /recovery/requests/{id}`, and §5.7 step 5;
    it offers a fresh split.
 
 The server holds the shares (each sealed to its holder), the requests and the releases (each
@@ -1105,13 +1169,18 @@ core templates. `notifier::describe` moves into `chorus_core::notify` (fixtures
 | --- | --- |
 | `message`, `dm`, `mention`, `reply`, `member_dm`, `handover` | `{t, kind, scope, channel_id, message_id, account, authors: [ids], attachments: [ids], cards, chat: {channel, space}, text, reply_as?, from_device?}` (`attachments` because the text's associated data binds them, §3.3) |
 | `switch` (follower) | `{t, target: account, front_id, view: [ids, levels], arrived: [ids], left: [ids], at, cards}` |
-| `post`, `post_reply` | `{t, kind, post_id, account, authors, cards, keys (the post's wraps), text}` |
+| `post`, `post_reply` | `{t, kind, post_id, account, authors, attachments: [ids], cards, keys (the post's wraps), text}` (`attachments` for the same reason) |
 | `own_switch`, `poll_nudge`, `follow`, `recovery`, `recovery_request` | ids only; own-account ones render from the replica |
 
 `account` is `{id, handle, display_name}`; `text` is the item's `text` envelope (or null);
-`chat` the channel's and space's `name` envelopes; `cards` `{subject id: card envelope}` for the
-authors or the subjects shown, copied from the `card` table (the space card where there is one,
-else the audience card), each only if the recipient is in that card's delivery set (§4.5).
+`chat` the channel's and space's `name` envelopes; `cards` a list of `{space, of_type, of_id,
+avatar_blob, card}` (`space` the space id or null, `card` the envelope) for the authors or the
+subjects shown, copied from the `card` table (the space card where there is one, else the audience
+card), each only if the recipient is in that card's delivery set (§4.5). Every card in a payload
+is of the account the payload names (`account`, or `target` for a switch), which gives its scope;
+with `space`, `of_type`, `of_id` and `avatar_blob` the device has the card's whole associated data
+(§3.3). Every copy of a sealed value in a payload or the inbox carries the plain values its
+associated data binds.
 
 - **Android** (FCM, UnifiedPush, the 5-minute check, D-096): the app process opens the envelopes
   with its keyring and the cards in its views. Before the first unlock after a reboot (its files
@@ -1123,7 +1192,8 @@ else the audience card), each only if the recipient is in that card's delivery s
   content key: AES-GCM decrypt with the stored wrap key, `importKey` of the result as HKDF,
   `deriveKey` with `chorus/v1/seal`), opens `text` and the cards it needs, and runs a small JS
   copy of the switch sentence. Its JS runs on `fixtures/crypto/ad.json`, `envelope.json`,
-  `wrap.json`, `multi_envelope.json` and `fixtures/notify/describe.json`. Missing a key (an
+  `wrap.json`, `multi_envelope.json`, `push.json` (a post with attachments, a card with a non-null
+  avatar, each opened from its payload alone) and `fixtures/notify/describe.json`. Missing a key (an
   epoch granted while no tab was open, until one opens), it shows the account's display name or
   handle with a generic line ("New message", "Switched", "New post"), never anything it couldn't
   read.
@@ -1264,7 +1334,8 @@ one of A's devices was online then. It says nothing about fronting.
 In a sealed scope, at ingest of a new op: every path `SEALED` lists for the kind is an envelope
 (`must_seal`, retry: the device seals and sends again); each is well formed with a Padmé size; `k`
 or each `w` key is the one its `KeyRule` asks for (the space's epoch; the author's `P` for a
-non-public message; for `attachment.create` either of those; an item key of that post; the
+non-public message, known to the server by `key.root.p`, projected as (account, root epoch) →
+private kid, never by deriving it; for `attachment.create` either of those; an item key of that post; the
 audience families of the field's audience; the card key), and for new writes the **current**
 epoch of its family (`stale_key`, retry: the device reseals pending ops under current keys and
 sends again, so an offline device can't seal under an epoch a removed member holds). A
@@ -1275,7 +1346,10 @@ and a post unless each is sealed under one of the item keys in its `keys`. Resto
 the current-epoch check only while the restore window is open (`ingest::restore_open`, SYNC §7.3)
 and only for ops whose `occurred_at` is before it opened; any other push marked `restore` is
 checked as a new write. A record that names an epoch that isn't applied is refused (§4.8).
-Posts: `keys` covers the post's audience families. Ops into a plain scope must hold no envelope.
+Posts: `keys` covers the post's audience families. Every key id the server compares is given to
+it in plain in a record: epochs by `kid` in `key.root`, `key.audience` and `key.space_epoch`, `P`
+by `key.root.p`, item keys by `keys`; no other derived key is ever an envelope's `k` or `w` key.
+Ops into a plain scope must hold no envelope.
 The server holds no key, so it can't check a MAC, a signature or `auth`: it checks their shape
 (lengths, `sig.by` and `auth.e` present) and stores and forwards them. It can't tell a ciphertext
 from garbage either; it only stops an honest writer from sealing to the wrong readers or to
@@ -1396,6 +1470,11 @@ sends an op's payload with its sealed paths sealed.
   (received times), grants each to the members entitled to that range (§4.4), and seals each old
   message under the epoch covering its `received_at`. Asides and members-only messages under the
   author's `P`. Account-scope history under the current keys; old posts get item keys.
+- **Exports**: before an account is reported sealed (`seal-status`, §9.5 step 3), its export jobs
+  are cancelled or drained, their files and `.part` files under `data/exports/` deleted and their
+  download links invalidated (`export_job.rs` streams to `data/exports/<id>.zip.part` from its own
+  read snapshot, so refusing new requests is not enough). From then the server makes only the
+  sealed archive for it (§6.8).
 - **The cold archive** (D-166, if G5 has landed): `GET /ops/unsealed?scope=&after=` lists the
   caller's plain ops in the live log and the archive; sealing writes to whichever holds the op.
 - **Accounts that never come back** stay plain. `chorus-server seal-status` lists, per account,
@@ -1414,8 +1493,8 @@ sends an op's payload with its sealed paths sealed.
    checked first) and a checkpoint again, and the same on each archive database (D-166).
 3. After every returning account has sealed: a new backup, verified by a restore, and a scan of
    it and of the live database (`chorus-server seal-status --scan`: no plain sealed-class value
-   for a sealed account in any row; `PRAGMA freelist_count` 0; an empty WAL; the plain blobs
-   left, by account). The scan can't know which bytes are someone's words; the proof at the byte
+   for a sealed account in any row; `PRAGMA freelist_count` 0; an empty WAL; no file in
+   `data/exports/` made before the account sealed; the plain blobs left, by account). The scan can't know which bytes are someone's words; the proof at the byte
    level is privacy_audit a45, which writes canaries and searches the raw files. Blocks the
    filesystem has freed are beyond the server's reach.
 4. The owner runs `scripts/delete-plain-backups.sh` (written by the agent, never run by it): dry
@@ -1470,15 +1549,23 @@ as SPKI.
 - `ad.json`: the associated data for one path of every table, bound values included (each row of
   §3.3's table, an absent value as `null`, a quote and a forward snapshot).
 - `padme.json`: sizes and the validity check.
-- `envelope.json`: `k` envelopes, seal and open; a wrong AD, a wrong key and a bad tag refused.
-- `multi_envelope.json`: `w` envelopes, their wraps with the AD as context.
+- `envelope.json`: `k` envelopes, seal and open; a wrong AD, a wrong key and a bad tag refused;
+  a file key sealed as `b64(F)`, and one that decodes to 31 bytes refused.
+- `multi_envelope.json`: `w` envelopes, their wraps with the AD as context; three wraps given out
+  of order and the sorted list with its nonces in sorted order; a duplicated key id refused; a
+  held key whose wrap fails followed by a held key whose wrap opens.
 - `wrap.json`: one symmetric wrap for each symmetric row of §4.9's wrap table.
 - `ecies.json`: one ECIES wrap for each ECIES row (device, recovery, account grant, space grant,
-  share, release), with the 33-byte share secret.
+  share, release), with the 33-byte share secret; one whose shared x starts with a zero byte.
+- `release.json`: releases opened from their `recovery_release` records; two releases with the
+  same `x` counted once; a release whose decrypted `x` differs from its record's refused.
+- `push.json`: payloads of §6.2 opened from the payload and the keys alone: a post with
+  attachments, a card with a non-null avatar, a space card.
 - `mac.json`: one MAC for each purpose of §4.9, with the canonical payload bytes for `op`.
 - `sig.json`: for each signature purpose, a signature made by core (RFC 6979, so fixed bytes), the
   same with `s` negated (also valid), and a wrong statement refused; every platform verifies them
-  and verifies its own.
+  and verifies its own. Also a `seal_sig` (§4.1) by a fixed device key: the statement's bytes, a
+  signature to verify, and a wrong device id refused (verify only where signing is random).
 - `code.json`: `approve` and `request` codes, their 16 characters, and decoding with typos.
 - `fingerprint.json`: two accounts' fingerprints as 12 groups.
 - `file.json`: one-chunk and three-chunk, an empty file, truncation and reordering refused.
@@ -1501,7 +1588,8 @@ as SPKI.
   old signing key; `key.recovery` or `key.token` without a valid MAC; a `reset` root seen by a
   device holding a root) giving no grant, wrap or seal.
 - `chain.json`: other accounts' root chains accepted and refused (§4.7), and space chains accepted
-  and refused (§4.11).
+  and refused (§4.11); the account's own roots taken by a device that missed two rotations (root 3's
+  wrap arriving first: it waits, then adopts 2 and 3).
 - `race.json`: two devices writing the same epoch; the loser's dependents refused and rewritten.
 
 `fixtures/notify/describe.json`.
@@ -1527,7 +1615,8 @@ UniFFI (Android JVM tests through the host DLL, NOTES), and the SW's JS (the fil
 - a39 Sealing in place: another account's op is 404; a changed plain field is 409; nothing
   readable is left in projections, revisions, FTS, notification rows or front views.
 - a40 A token without content access gets no root wrap; a revoked token's key opens nothing
-  written after.
+  written after: not its own account's content, and not another account's content (an audience
+  or a space the token's account is in) written after that account saw the revoking root.
 - a41 Recovery shares reach only their holders; releases only the requesting device; a request
   for another account is refused.
 - a42 With member names off in a space, no space card of that account's members reaches the
@@ -1535,7 +1624,8 @@ UniFFI (Android JVM tests through the host DLL, NOTES), and the SW's JS (the fil
 - a43 A token write can't carry a sealed-class field in plain.
 - a44 A canary in a sealed op never reaches the server log, an error message or an ack.
 - a45 After E6, the raw bytes of the database, its WAL, the archive databases, a backup taken
-  after and the blob directory hold no canary of a sealed account (searched as bytes, not rows).
+  after, the blob directory and the exports directory (an export made just before sealing and one
+  left as `.part` included) hold no canary of a sealed account (searched as bytes, not rows).
 - a46 Card delivery is the same whoever is fronting.
 - a47 Forged structure gives nothing: with ops the test writes straight into the server's
   database (a `follow.accept`, `bucket.assign`, `post.set_visibility` or `member.set` widening an
