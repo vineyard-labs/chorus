@@ -178,7 +178,17 @@ Learned so far:
   times, `late` and `lineage` holds share one item id, a `one_shown` row's presence condition
   reaches a follower's reveal). Next: one more revision pass on that branch for these 26, a
   re-review of the changed rules only, then merge and record D-180 to D-203. After that the
-  rules are tested by each slice's fixtures, not by another whole-document review. Not merged.
+  rules are tested by each slice's fixtures, not by another whole-document review.
+  **Merged 2026-11-16** (6971bf4a): the second pass and the final check's ten points (none
+  blocking) were done by `claude-opus-5-5`; D-180 to D-208 are in DECISIONS.md; every finding of
+  all three rounds has a verdict in `identity-review-triage.md`. Docs IDENTITY.md has moved
+  ahead of, to be brought in line by the slice that builds each part: DATA_MODEL (the `to_kind`
+  check and NOT NULL `from_member_id` against rows with no v1 form, `composition_version`, held
+  item ids), ENCRYPTION §2.2 and §4.5 (the `card.set` selector fields; lane B's file),
+  NOTIFICATIONS §5 rules 10 and 11 (the per-space revision, state-only delivery), FRONTS
+  (assembly order, `fallback_layers`, `replaces`), POLLS (only active ballots are grouped,
+  `merged_heirs`), SYNC §5.7 (clash times, overlap). IDENTITY §15 lists 34 open points with the
+  default built on, for the owner.
 - E0: written (D-170 to D-179), then reviewed by Gemini 4 Argon on 2026-11-15. Seven findings
   that break the document's own claim were confirmed against its text
   (`encryption-review-triage.md`). Board row E0b is the revision.

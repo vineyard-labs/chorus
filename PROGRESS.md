@@ -111,8 +111,8 @@ Deployed 2026-11-06; the live-DB audit found nothing. Left: the
 
 ### REVISIT — track I identity (R01–R06, R08, R09)
 
-- [ ] I0 `docs/IDENTITY.md`: the resolver contract and record shapes; D-entries.
-- [ ] I0b The I0 draft (branch `t3/identity-model-design-i0`) revised for its 2026-11-15 review (`docs/handoff/identity-review-triage.md`, 29 findings, 13 rated blocking and 9 of those confirmed), the revision reviewed again in parts, then merged and its D-entries recorded. Before I0 is ticked.
+- [x] I0 `docs/IDENTITY.md`: the resolver contract and record shapes; D-entries.
+- [x] I0b The I0 draft (branch `t3/identity-model-design-i0`) revised for its 2026-11-15 review (`docs/handoff/identity-review-triage.md`, 29 findings, 13 rated blocking and 9 of those confirmed), the revision reviewed again in parts, then merged and its D-entries recorded. Before I0 is ticked.
 - [ ] I1 Resolver skeleton with containment; per-subsystem effect switches; a subsystem's profile lists its parts' posts; status line beside names.
 - [ ] I2 Version gate and the held list.
 - [ ] I3 Remap: lineage in core, preview, export prompt, maintainer, reverse, tallies.
@@ -264,3 +264,5 @@ Newest last. Format: `YYYY-MM-DD agent — what happened (commit)`. Entries befo
 - 2026-11-15 claude-fable-5.2 — REVISIT started (D-163: the owner said to build). E0 done by a claude-opus-5.5 agent in its own worktree (46f5823): docs/ENCRYPTION.md, the design for track E checked against the code, with D-170 to D-179 recorded. Notable corrections to the plan: device keys can only sign, so each device gets a second key; associated data is where a value lives, not its op; reaction emoji stay plain; accounts need exchange keys; the recovery key is not the root; joining a space without `history` starts a key epoch; names shown to other accounts travel in sealed cards; the version gate is a capability in `hello`. VPS checked (read-only): 1 vCPU, 955 MB RAM, 23 GB disk with 15 GB free, LimitNOFILE 65536.
 - 2026-11-15 gpt-6.1-sol — G1 500k history / 509826 total ops, 500 accounts / 1500 devices: cold 206s, reconnect p95 68.9s, steady 100 msg/s p95 85ms, peak server RSS 1477MB; passive convergence passed, baseline and missed budgets in NOTES.
 - 2026-11-15 gpt-6.1-sol — G2 Db and module split complete: REST writer acquisitions 12->0, reader wait p95 10 ms; HTTP tails remain 289/212/297 ms (382/344/369 samples). 500k/1500 run8 converged; cold 193.8 s, reconnect 72.7 s, peak 1471 MB. NOTES records both full runs and remaining G3 limits.
+- 2026-11-16 claude-fable-5.2 — I0b I0b: IDENTITY.md revised twice and merged (6971bf4a). Review one (Gemini 4 Argon, 29 findings, 13 rated blocking) revised by gpt-6.1-sol; review two (Gemini 4 Hydrogen, 26 findings, 6 blocking) and the final check (10, none blocking) revised by claude-opus-5.5. Every finding has a verdict in docs/handoff/identity-review-triage.md.
+- 2026-11-16 claude-fable-5.2 — I0 I0: docs/IDENTITY.md (2 540 lines), the resolver contract and record shapes; D-180 to D-208 recorded. Its section 15 lists the open points and the default built on, for the owner. Other docs it has moved ahead of are listed in docs/handoff/revisit-lanes.md section 7.
