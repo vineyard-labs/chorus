@@ -58,8 +58,3 @@ export function toSealError(e: unknown): SealError {
   if (e instanceof Error && isSealCode(e.message)) return new SealError(e.message);
   throw e;
 }
-
-/** Decode a base64url argument, mapping the decode refusal to `bad_base64`. */
-export function fail(code: SealCode): never {
-  throw new SealError(code);
-}
