@@ -210,6 +210,12 @@ chorus-server migrate                   # run pending schema migrations (also au
 
 ### Load mode (G1; D-164)
 
+G2's full mode repeats b/d across eight empty-replica connections of the newly enrolled heavy
+device (`CHORUS_LOAD_REST_TRIALS`, small mode defaults to one). REST uses eight concurrent samplers
+at idle and in each active window. The b wall/lock totals sum all eight windows; b's latency
+quantiles are per catch-up. Samples started after a window ends are excluded. G1 had only four
+d samples per route; run7 with one faster G2 window still had just 31–37, which prompted this repeat.
+
 `crates/chorus-server/tests/load.rs` seeds a database in-process (accounts, friend groups, a big
 shared space per group, small shared spaces, DMs, a weighted history), starts the real server
 binary on it with `/metrics` on, and drives it with headless devices on the real client engine

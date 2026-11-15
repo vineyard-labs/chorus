@@ -30,6 +30,7 @@
 //! `CHORUS_LOAD_SECONDS` (steady state), `CHORUS_LOAD_RATE` (messages per second),
 //! `CHORUS_LOAD_DIR` (where the database goes; needs room: roughly 1.85 KB per op),
 //! `CHORUS_LOAD_WAVE` (devices per cold-sync wave), `CHORUS_LOAD_OUT`, `CHORUS_LOAD_SEED_DIR`
+//! `CHORUS_LOAD_REST_TRIALS` (empty-replica b/d windows: 1 small, 8 full),
 //! (a pristine reusable seed), `CHORUS_LOAD_SEED_ONLY=1`, `CHORUS_LOAD_KEEP=1`.
 
 #![allow(clippy::needless_range_loop)]
@@ -72,6 +73,7 @@ struct Params {
     rate: u64,
     wave: usize,
     group: usize,
+    rest_trials: usize,
     dir: PathBuf,
 }
 
@@ -91,6 +93,7 @@ fn params(full: bool) -> Params {
         rate: pick("CHORUS_LOAD_RATE", 30, 100) as u64,
         wave: pick("CHORUS_LOAD_WAVE", 1_000_000, 100),
         group: pick("CHORUS_LOAD_GROUP", 12, 12).max(3),
+        rest_trials: pick("CHORUS_LOAD_REST_TRIALS", 1, 8).max(1),
         dir: std::env::var("CHORUS_LOAD_DIR").map(PathBuf::from).unwrap_or_else(|_| common::http_test_dir("load")),
     }
 }
@@ -1435,43 +1438,68 @@ async fn run(p: Params, exercise_delayed_inbound: bool) {
         .json()
         .await
         .unwrap();
-    let new_dev = spawn_device(
-        rig.world.clone(),
-        n,
-        enrolled["device_id"].as_str().expect("the new device enrolled"),
-        enrolled["session"].as_str().unwrap().into(),
-    );
     let before = rig.scrape().await;
-    let stop = Arc::new(AtomicBool::new(false));
-    let read_task = tokio::spawn(parallel_reads(rig.http.clone(), rig.server.base(), reader, urls, stop.clone(), 0));
-    let t = Instant::now();
-    new_dev.send(Cmd::Connect).unwrap();
-    // others stay live: traffic until the new device has caught up
-    let mut caught = None;
-    while caught.is_none() {
-        rig.traffic(0.5).await;
-        while let Ok(ev) = rig.events.try_recv() {
-            match ev {
-                Event::Caught { ms, ops } => caught = Some((ms, ops)),
-                Event::Failed(why) => panic!("the new device failed: {why}"),
+    let mut wall = 0.0;
+    let mut lat = Vec::new();
+    let mut received = 0;
+    let mut during: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    // Each trial starts with an empty local store for the same newly enrolled device. This
+    // repeats the real catch-up window, rather than counting idle requests after it has ended.
+    for _ in 0..rig.p.rest_trials {
+        let new_dev = spawn_device(
+            rig.world.clone(),
+            n,
+            enrolled["device_id"].as_str().expect("the new device enrolled"),
+            enrolled["session"].as_str().unwrap().into(),
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let read_task = tokio::spawn(parallel_reads(
+            rig.http.clone(),
+            rig.server.base(),
+            reader.clone(),
+            urls.clone(),
+            stop.clone(),
+            0,
+        ));
+        let t = Instant::now();
+        new_dev.send(Cmd::Connect).unwrap();
+        let mut caught = None;
+        while caught.is_none() {
+            rig.traffic(0.5).await;
+            while let Ok(ev) = rig.events.try_recv() {
+                match ev {
+                    Event::Caught { ms, ops } => caught = Some((ms, ops)),
+                    Event::Failed(why) => panic!("the new device failed: {why}"),
+                }
             }
+            assert!(t.elapsed() < Duration::from_secs(1800), "the new device never caught up");
         }
-        assert!(t.elapsed() < Duration::from_secs(1800), "the new device never caught up");
+        wall += t.elapsed().as_secs_f64();
+        stop.store(true, Relaxed);
+        for (route, samples) in read_task.await.unwrap() {
+            during.entry(route).or_default().extend(samples);
+        }
+        let (ms, ops) = caught.unwrap();
+        lat.push(ms);
+        received += ops;
+        drop(new_dev);
+        rig.settle_delivery("steady state during the catch-up").await;
     }
-    let wall = t.elapsed().as_secs_f64();
-    stop.store(true, Relaxed);
-    let mut during = read_task.await.unwrap();
     let after = rig.scrape().await;
-    let (ms, new_ops) = caught.unwrap();
     let mut row = Row {
         name: "b".into(),
-        what: "a brand-new device of the heaviest account catches up while others stay live".into(),
+        what: format!(
+            "{} empty-replica catch-ups of the newly enrolled heavy device while others stay live",
+            rig.p.rest_trials
+        ),
         wall_s: wall,
-        lat_label: "new device catch-up ms (p50 = value)".into(),
+        lat_label: "per-trial fresh catch-up ms; wall sums active windows".into(),
         ..Default::default()
     };
-    row.lat = [ms, ms, ms, ms];
-    row.extra.push(("ops_received".into(), new_ops as f64));
+    row.lat = [pct(&mut lat, 0.5), pct(&mut lat, 0.95), pct(&mut lat, 0.99), pct(&mut lat, 1.0)];
+    row.extra.push(("ops_received".into(), received as f64));
+    row.extra.push(("rest_trials".into(), rig.p.rest_trials as f64));
+    row.extra.push(("wall_per_trial_s".into(), wall / rig.p.rest_trials as f64));
     rig.fill(&mut row, &before, &after);
     rig.rows.push(row);
     for (name, idle_v) in idle.iter_mut() {
@@ -1490,9 +1518,7 @@ async fn run(p: Params, exercise_delayed_inbound: bool) {
         row.extra.push(("n_during".into(), dur.len() as f64));
         rig.rows.push(row);
     }
-    rig.settle_delivery("steady state during the catch-up").await;
     rig.world.track.store(false, Relaxed);
-    drop(new_dev);
 
     // e: reconnect storm; every fifth device writes while it is offline
     rig.drop_all().await;
@@ -1673,7 +1699,7 @@ fn print_table(rig: &Rig, last: &BTreeMap<String, f64>, rss: Option<f64>, rss_co
         );
     }
     let json = json!({
-        "params": {"accounts": p.accounts, "devices": rig.owner.len(), "ops": rig.seeded.ops, "seconds": p.seconds, "rate": p.rate, "wave": p.wave},
+        "params": {"accounts": p.accounts, "devices": rig.owner.len(), "ops": rig.seeded.ops, "seconds": p.seconds, "rate": p.rate, "wave": p.wave, "rest_trials": p.rest_trials},
         "peak_rss_mb": rss, "peak_rss_after_cold_mb": rss_cold,
         "db_bytes": last.get("chorus_db_bytes"),
         "scenarios": rig.rows.iter().map(|r| json!({
