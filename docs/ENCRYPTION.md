@@ -87,7 +87,7 @@ Checked against the code; each is fixed in the section named.
 
 | Who | Can | Cannot |
 | --- | --- | --- |
-| **The operator** (runs the server; has the database, backups, logs, the admin CLI; ships the web app and the Android in-app update, D-060) | See all metadata (§1.2). Withhold, delay or replay ops and views (availability, and an older value of a field). Show a device an older state of its account's records or of a chat's keys, such as a removal, a restatement, a checkpoint or a rotation withheld (freshness): the design does not prevent it (§4.11). Between rotations that includes hiding a newer narrowing of an audience from a device, which then goes on sealing new edits for the older, wider one; after a rotation only restated values count, and a hidden restatement leaves "Only us" (§4.11). Make invites and a device in any account (it gets no keys). Hand a device a false key for an account it has not exchanged keys with before (trust on first use, §4.7), and so read what that device then shares with that account; comparing fingerprints shows it. At the moment an account or a chat is first sealed, choose who is in its follower, bucket and member lists, who then get keys like the others; the lists show it (§4.11). Tell a device that has never held its account's keys, or a new one that hasn't yet synced a chat's checkpoint, that the chat is plain, or show such a device a chat it is in as a new invitation from an account the operator made, which the device names (§4.11, §9.2). With a device that was signed out or a member that was removed: the next row. Ship a changed web app or APK (the row after). | Read sealed values in the database, backups, logs, push payloads or exports. Recover anyone's content. Otherwise than the column beside says, make a device, recovery key, token, follower, bucket member or space member that receives keys, or a key that devices then seal with: every record that decides a grant is authenticated by the account or by the space's members (§4.11). |
+| **The operator** (runs the server; has the database, backups, logs, the admin CLI; ships the web app and the Android in-app update, D-060) | See all metadata (§1.2). Withhold, delay or replay ops and views (availability, and an older value of a field). Show a device an older state of its account's records or of a chat's keys, such as a removal, a restatement, a checkpoint or a rotation withheld (freshness): the design does not prevent it (§4.11). Between rotations that includes hiding a newer narrowing of an audience from a device, which then goes on sealing new edits for the older, wider one; after a rotation only restated values count, and a hidden restatement leaves "Only us" (§4.11). Make invites and a device in any account (it gets no keys). Hand a device a false key for an account it has not exchanged keys with before (trust on first use, §4.7), and so read what that device then shares with that account; comparing fingerprints shows it. At the moment an account or a chat is first sealed, choose who is in its follower, bucket and member lists, who then get keys like the others; the lists show it (§4.11). Tell a device that has never held its account's keys, or a new one that hasn't yet synced a chat's checkpoint, that the chat is plain (§9.2). Show any device a chat as a new invitation from an account the operator made, which the person sees named and must open before anything there is opened or sealed (§4.11). With a device that was signed out or a member that was removed: the next row. Ship a changed web app or APK (the row after). | Read sealed values in the database, backups, logs, push payloads or exports. Recover anyone's content. Otherwise than the column beside says, make a device, recovery key, token, follower, bucket member or space member that receives keys, or a key that devices then seal with: every record that decides a grant is authenticated by the account or by the space's members (§4.11). |
 | **A database or backup thief** | Everything the operator can see at rest. Offsite copies are also wrapped with the owner's `age` key (D-165). | Read sealed values or files. |
 | **A network observer** | Timing and sizes. Push services (Google, Mozilla, Apple, ntfy) see timing and size of RFC 8291 records (D-061). | Read anything: TLS to the server, RFC 8291 to push services, and the inner payload is sealed again. |
 | **Whoever controls a client build** (the operator for the web app, served on every load; whoever signs the in-app Android update, installed silently on Android 12+, D-060) | Once a device runs the changed build: take its keys, and so read everything its account can open, history included. | Read accounts none of whose devices ran it. Change a phone that installed the release-signed APK from GitHub (D-072): it refuses an update signed with another key. |
@@ -128,9 +128,9 @@ Those steps, without changing an app:
    bucket members and space members are the ones the server shows then (§4.11); the person sees
    them in those lists.
 2. **A device that knows nothing yet.** A device that has never held its account's keys, or a new
-   one before it has synced a chat's checkpoint, can be told the chat is not sealed, or be shown a
-   chat it is in as a new invitation from an account the operator made, which it names (§4.11,
-   §9.2).
+   one before it has synced a chat's checkpoint, can be told the chat is not sealed (§9.2). Any
+   device can be shown a chat as a new invitation from an account the operator made: the person
+   sees an inviter they don't know, and nothing in the chat is opened until they open it (§4.11).
 3. **An older state.** Any device can be shown an older state of its account's records or of a
    chat's keys: a removal, a restatement, a checkpoint or a rotation withheld (§4.11). Between
    rotations, hiding a newer narrowing of an audience leaves the older, wider one in force on that
@@ -602,7 +602,7 @@ Families of account A: `followers`, `friends`, `following`, `bucket:<id>` (one p
   same action: every epoch it holds to a joiner with `history`, or a new epoch to everyone and
   the joiner otherwise. When `history` is given later, the device of the person who gave it
   grants the older epochs it holds. No device grants an older epoch, or any epoch to an account
-  no holder has granted, on its own (§4.11).
+  that no signed epoch lists and no holder has granted, on its own (§4.11).
 - Internal spaces have epochs too, owned by the account and granted to the account itself and to
   guests of its shared channels (D-047). A guest therefore holds the key of the whole internal
   space while the server sends it one channel (open point 5).
@@ -690,15 +690,24 @@ genuine signing key fails, since the operator can't sign for that key.
   before anything is wrapped to B, and the old pin stays until the person accepts the new key. A
   reset the person accepts is pinned the same way, from its own verified statement.
 - **Signatures by B** (`{by, e, s}` on space epochs and grants, §4.11) are checked with the
-  signing key of B's root epoch `e`, taken from B's verified chain, never with the newest. Every
-  signed statement carries `at`, the signer's HLC, inside its signed fields (§4.9); a signature by
-  epoch `e` counts only if its `at` is earlier than the authenticated `at` of B's root `e + 1`,
-  when the device has verified one. So a record B signed before rotating still verifies on a
-  device that rebuilds the space after the rotation, and a signing key B has rotated away from
-  can't sign anything dated after the rotation. It can still sign something dated before it: a
-  device B signed out, with the operator, can backdate a statement. What that gains is bounded by
-  §4.11 (a backdated space epoch conflicts with the epoch that holders already accept and is
-  refused) and by what the operator withholds (§1.1, freshness).
+  signing key of B's root epoch `e`, taken from B's verified chain, never with the newest. So a
+  record B signed before rotating still verifies on a device that rebuilds the space after the
+  rotation. Every signed statement carries `at`, the signer's HLC, inside its signed fields
+  (§4.9), as information only: no rule reads it.
+- **B's floor.** What bounds an old signing key of B is B's floor for a live space epoch n: the
+  root epoch of B whose exchange key B's wrap of n is addressed to. That is the `to` of B's entry
+  in n's `grants`, which ends in the exchange key's kid; with none there, the highest such root
+  epoch among the account-addressed grants of n to B that count (the ones that made B a holder).
+  A signature by B on a successor of n, or on a grant of n, counts only if its `e` is at least
+  B's floor for n; with no wrap of n to B, none counts. A revoking root change of B is followed by
+  a new epoch of each space B is in, whose wrap goes to B's new exchange key (§4.11, §5.6), so a
+  device B signed out, which holds only the old signing key, can sign nothing that counts on the
+  new epoch or after it.
+- **What remains.** On the epoch that was current at the sign-out, until its successor exists,
+  that device can still sign a fork or a grant. A fork gains it no key it didn't already hold, the
+  server refuses it (§4.8: the chain stays linear, and a signature must be by the author's current
+  root), and it can mislead only a device that hasn't accepted the true successor (freshness,
+  §1.1).
 
 Advanced shows each account's 60-digit fingerprint (§4.9) of the signing key of the newest epoch
 the device has verified from its pin, with that epoch's number; the account's own devices show
@@ -726,10 +735,10 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 | `key.audience` (account) | Whole only in the account's own scope. A grant's recipient receives, in its `key` view, the filtered record `{family, epoch, kid, prev}` (and `open` for the `open` family): never `members`, `ring`, `root`, `as_of` or `mac`, which would show it the other followers and bucket members. `{family, epoch, kid, root, ring, prev, members, as_of, mac, open?}`; `root` = the kid of the root whose `Ring` seals `ring`; `members` = account ids, sorted (empty for `open` and the card families); `as_of` = the HLC (26 characters) up to which `members` counts the family's additions and removals: the writing device's HLC for the record; `mac` under `Kmac` of `root` (`audience`) | `family\|epoch` | Family valid and the author's (`followers`, `friends`, `following`, `open`, `bucket:<own live bucket>`, `card`, `card:<space it is in>`); `epoch` = latest + 1, else `conflict`; `root` an applied root; `members` within the family as the server's rows have it; `open` (the secret, plain) on family `open` only, which has one epoch. |
 | `key.grant` (account) | `{kid, to, c}`; `to` = `account:<id>/<exchange kid>` or `key:<kid>` | `kid\|to` | `kid` is the author's applied audience or card epoch; an account recipient is in that family now (follows, buckets) and `to` names one of its exchange keys; a key recipient is one of the author's current family keys. Delivered to the recipient account as a `key` view. |
 | `key.share` (account) | `{rid, to, x, c}` | `rid\|x` | The recipient follows or is followed by the author; `x` ≤ holders. Delivered to the holder as a `key` view. |
-| `key.sealed` (account) | The account's checkpoint of a sealed scope (§4.11): `{scope, epoch, kid, root, at, mac}`; `epoch` and `kid` = the newest live epoch of the space a device of the account accepts; `root` = the kid of the root whose `Kmac` makes `mac`; `at` = the writing device's HLC; `mac` (`sealed`) | scope (the server's row is the last written; devices read every one in the log) | A space the account is or was in; `epoch` an applied live epoch of it whose kid is `kid`; `root` an applied root; `mac` 43 characters. |
+| `key.sealed` (account) | The account's checkpoint of a sealed scope (§4.11): `{scope, epoch, kid, root, at, gen, mac}`; `epoch` and `kid` = the newest live epoch of the space a device of the account accepts; `root` = the kid of the root whose `Kmac` makes `mac`; `at` = the writing device's HLC (information only); `gen` = an integer 0 ≤ `gen` < 2³², the highest `gen` of the account's counting checkpoints for the scope, one higher after "Use this device's copy" (§4.11); `mac` (`sealed`) | scope (the server's row is the last written; devices read every one in the log) | A space the account is or was in; `epoch` an applied live epoch of it whose kid is `kid`; `root` an applied root; `gen` an integer in range; `mac` 43 characters. |
 | `card.set` (account) | `{space_id?, of_type, of_id, card, color?, avatar_blob?}` | `space\|type\|id` | `of_id` is the author's (D-119); the author is in `space_id`. |
-| `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, members, grants, at, sig}`; `reason` ∈ `start`, `leave`, `join`, `revoke` (a member account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the account ids it is for, sorted; `grants` = a wrap list (§4.9) of `[to, c]`, one per member account with an exchange key, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author is a present member and `sig.by` is the author; `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none); `members` are present members (members during `covers`, for history epochs); each `grants` entry names an account in `members` and one of its exchange keys, at most one per account, `c` 167 characters. Delivered to every member. |
-| `key.space_grant` (space) | `{kid, to, c, at, sig?}`; `at` = the writing device's HLC; `sig` by the granting account on an account-addressed grant (`space-grant`) | `kid\|to` | `kid` is an applied epoch of this space, or the author's own `card:<space>` key; an account recipient has the scope and is entitled to that epoch (§4.4), and `sig.by` is the author; a key recipient is an epoch of this space. Delivered to every member, account-addressed ones too: the other members need the signed record to know who holds an epoch (§4.11), and `c` opens only for its recipient. |
+| `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, members, grants, at, sig}`; `reason` ∈ `start`, `leave`, `join`, `revoke` (a member account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the account ids it is for, sorted; `grants` = a wrap list (§4.9) of `[to, c]`, one per member account with an exchange key, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author is a present member and `sig.by` is the author; `sig.e` is the author's current applied root epoch, else `stale_key`; `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none), and for a live epoch, that epoch has no live successor yet, else `conflict` (these two are availability rules: devices hold the chain by §4.11); `members` are present members (members during `covers`, for history epochs); each `grants` entry names an account in `members` and one of its exchange keys, at most one per account, `c` 167 characters. Delivered to every member. |
+| `key.space_grant` (space) | `{kid, to, c, at, sig?}`; `at` = the writing device's HLC; `sig` by the granting account on an account-addressed grant (`space-grant`) | `kid\|to` | `kid` is an applied epoch of this space, or the author's own `card:<space>` key; an account recipient has the scope and is entitled to that epoch (§4.4), `sig.by` is the author and `sig.e` the author's current applied root epoch, else `stale_key`; a key recipient is an epoch of this space. Delivered to every member, account-addressed ones too: the other members need the signed record to know who holds an epoch (§4.11), and `c` opens only for its recipient. |
 
 Server tables (projections, rebuilt from the log; one migration): `key_root`, `key_wrap`,
 `key_device`, `key_recovery`, `key_token`, `key_audience`, `key_grant`, `key_share`,
@@ -890,7 +899,7 @@ mac = b64(HMAC-SHA256(Kmacₑ, "chorus-mac/1" 0x00 lp(purpose) lp(account id) �
 | `device` | `key.device.mac` | lp(device_id) lp(SPKI(seal key)) |
 | `recovery` | `key.recovery.mac` | lp(rid) lp(kind) lp(SPKI(public)) lp(private) u8(threshold, 0 if none) ls(holders, sorted) |
 | `token` | `key.token.mac` | lp(token_id) lp(root) lp(ring) u8(revoked: 1 or 0) |
-| `sealed` | `key.sealed.mac` | lp(scope) u32be(epoch) lp(kid) lp(at) |
+| `sealed` | `key.sealed.mac` | lp(scope) u32be(epoch) lp(kid) lp(at) u32be(gen) |
 | `audience` | `key.audience.mac` | lp(family) u32be(epoch) lp(kid) lp(root) lp(ring) lp(prev, empty if null) ls(members, sorted) lp(as_of) lp(open, empty if absent) |
 | `op` | an op's `auth.m` (§4.11) | lp(id) lp(kind) lp(scope) lp(entity_id, empty if none) lp(hlc, its 26-character text) lp32(canonical payload) |
 | `follow` | a follow request's `auth.m` | lp(target account id) u64be(at) |
@@ -1094,50 +1103,86 @@ through §4.7) where other accounts act on it.
 **In a space.**
 
 - **Checkpoints.** The trust in a space's chain is anchored in each member's own account, not
-  in who the server says created the space. `key.sealed {scope, epoch, kid, root, at, mac}` is the
-  account's checkpoint of the scope (MAC under the root, purpose `sealed`): a device writes one
-  when it first accepts a live epoch of a space, and again whenever it accepts a newer live one.
-  A device reads, of the checkpoints for a scope in its log whose MAC verifies (and, for one under
-  root e, whose `at` is before the `at` of root e + 1), the one with the highest `epoch`; the
-  server's row decides nothing.
+  in who the server says created the space. `key.sealed {scope, epoch, kid, root, at, gen, mac}`
+  is the account's checkpoint of the scope (MAC under the root, purpose `sealed`). A device writes
+  one only for a live epoch it accepts: when it first accepts one of the scope, and whenever it
+  accepts a newer one; for an epoch it wrote itself, only after the server has acknowledged that
+  epoch `applied`. Its `gen` is the highest `gen` of the account's checkpoints for the scope that
+  count (0 if none), except after "Use this device's copy" (below). A checkpoint **counts** only
+  if its MAC verifies and its `root` is the device's current root; after a root change each device
+  writes its checkpoints again under the new root (restatement, above). Nothing reads its `at`,
+  and the server's row decides nothing.
+- **Where a device starts.** A device that accepts no epoch of S yet takes, of its account's
+  checkpoints for S that count and are newer than the account's latest `space.join` into S (in the
+  order of the server's log), those with the highest `gen`. If they all lie on one `after` chain in
+  the space's log, the furthest along is its starting point. If they don't, that is a conflict:
+  the chat is listed in Sync issues ("Your devices disagree about this chat's keys") and nothing
+  is sealed there until the person, on a device that already accepts a chain of S, chooses "Use
+  this device's copy of this chat", which writes a checkpoint of that device's newest accepted
+  epoch with `gen` one higher than any it has seen. A device that already accepts a chain of S
+  takes a checkpoint outside it as a conflict to report, never a reason to move. The server's
+  order of a checkpoint and a join can only make a device ask the person (invitations, below) or
+  stay at an older epoch it was given (the freshness limit), never take a key from anyone new.
+  A device whose account's only checkpoints newer than the join are under an older root shows
+  "Waiting for your other devices to check this chat" until they are restated; the person can
+  open the chat as an invitation instead.
 - A device accepts **live** epoch n of space S, and so may seal under it, only if its record's
   `sig` verifies (§4.7, with the key of the epoch it names) and one of these holds:
-  - (a) the device accepts no epoch of S yet, and its account's checkpoint for S names n and its
-    kid;
-  - (b) the device accepts the live epoch whose kid is n's `after`, and n's signer is a holder of
-    that epoch (two live epochs with the same `after`: the lower is taken, the other conflicts);
-  - (c) the account holds no checkpoint for S at all, the account's `space.join` into S arrived
-    after the device's first full sync (so the join is new to it), and n is named by a signed
-    grant to this account (in n's `grants` or a `key.space_grant`) from the account that brought
-    it in: in a DM, the other account; otherwise the account that wrote the join, which the device
-    names to the person ("@x added you to S"). The device that writes a space's first epoch
-    accepts it as its creator.
+  - (a) n is the device's starting point from its account's checkpoints (above);
+  - (b) the device accepts the live epoch m whose kid is n's `after`, and n's signer is a holder
+    of m whose signature counts on m (§4.7: its `e` at least the signer's floor for m). The server
+    keeps the chain linear (§4.8). A device nonetheless shown two live epochs with the same
+    `after` takes the one its account's checkpoints or later epochs build on, otherwise the one
+    with the lower kid text, and lists the chat in Sync issues;
+  - (c) the person opened the chat as an invitation on this device (below).
 
-  After (a) or (c) the device continues by (b), and writes its checkpoint. A device that already
-  accepts epochs of S takes a checkpoint naming an epoch outside its chain as a conflict, not a
-  reason to follow it. A device of a member account that finds no checkpoint and can't use (c)
-  lists the chat in Sync issues ("This chat's keys don't check out") and seals nothing there. A
-  DM's epochs list no more than its two accounts.
+  The device that writes a space's first epoch accepts it as its creator. After (a) or (c) the
+  device continues by (b), and writes its checkpoint. A DM's epochs list no more than its two
+  accounts.
+- **Invitations.** A device that accepts no epoch of S, and whose account has no checkpoint for S
+  that counts and is newer than the account's latest join into S, shows the chat as an
+  invitation: "@x added you to S", x the account that wrote the join (in a DM, "@x started a chat
+  with you", x the other account). It opens, seals and checkpoints nothing there until the person
+  opens the invitation on that device. Opening it accepts the newest live epoch n of S that
+  (i) lists this account in its signed `members` and is signed by x, or is given to this account
+  by an account-addressed grant signed by x, a holder of n; (ii) carries x's signature as the
+  device verifies x's keys through §4.7, and the invitation shows whether x's fingerprint was
+  compared; and (iii) reaches this account by a wrap in n's `grants` or by a grant from **any**
+  holder of n whose signature counts, so a joiner that had no exchange key at the join is served
+  by whichever holder is online (§5.5 step 3). If x's signature is by an epoch of x below a
+  revoking change of x that the device has verified, the invitation says so before it is opened
+  ("@x has signed a device out since this was sent; ask them before you open it"). There is no
+  condition on when the join arrived: a join met during a device's first sync, an invitation
+  back after leaving, and a join from before the account was sealed all go through the same
+  confirmation. The operator can show a chat as a new invitation from an account it made; the
+  person then sees an inviter they don't know (§1.3).
 - **Holders** of a live epoch are the least set of accounts that contains its `members` and is
   closed under "given it by an account-addressed `key.space_grant` whose `sig` counts (§4.7) and
   whose signer is a holder of it". A device computes it as a fixpoint over the grants it has,
   never in an order of their `at`. A device opens a grant to itself only under the same
-  condition. Epochs before the first it accepts (given with `history`) and history epochs are
-  taken for reading only, from a signed grant by a holder of a live epoch it accepts; they are
-  never sealed under and give no authority to write an epoch or a grant.
+  condition.
+- **Older epochs are for reading.** A device opens a grant of an epoch older than the first live
+  one it accepted (given with `history`), and of a history epoch, when it is signed by a holder of
+  a live epoch the device accepts. Such epochs are never sealed under and give their holders no
+  authority to write an epoch or a grant. So a newcomer never verifies a chain from epoch 1, and
+  never needs another account's signing keys from before its reset (§4.7).
 - A device seals new writes under the newest live epoch it accepts (the server's current epoch
-  skips history epochs too). An epoch it can't accept is listed in Sync issues; the server, which
-  takes it as current, then refuses the device's writes (`stale_key`) until a holder writes a
-  good one: availability, not a leak.
+  skips history epochs too). Before it seals a new write in S, if some member's newest verified
+  root is a revoking change above that member's floor for the current epoch (§4.7) and no
+  successor exists yet, it writes the successor first (`reason: revoke`, granted to the present
+  holders). An epoch it can't accept is listed in Sync issues; the server, which takes it as
+  current, then refuses the device's writes (`stale_key`) until a holder writes a good one:
+  availability, not a leak.
 - **What a checkpoint can't do.** A device new to its account can be shown an older checkpoint,
-  or none. So a member removed earlier, or a device of a member signed out since, together with
-  the operator, could give it a false continuation from that older epoch; the operator alone
-  cannot, since every live epoch needs a holder's signature. The operator alone can show such a
-  device a chat its account is already in as a new invitation from an account the operator made;
-  the device names that account to the person, and the account's other devices refuse the
-  checkpoint it then writes (§1.1).
-- New members get keys only from the inviting device, older epochs only from the device of the
-  person who gave `history` (§4.4). A new epoch for a leave, a revoking change or a join without
+  or none newer than the join. With an older one, a member removed earlier, or a device of a
+  member signed out since, together with the operator, could give it a false continuation from
+  that older epoch; the operator alone cannot, since every live epoch needs a holder's signature.
+  With none, the chat is an invitation, which the person opens or not; one the person opens on a
+  misled device writes a checkpoint that the account's other devices take as a conflict to report
+  (§1.1).
+- New members get keys from the inviting device, or, if they had no exchange key then, from any
+  holder's device as members of a signed epoch; older epochs only from the device of the person
+  who gave `history` (§4.4). A new epoch for a leave, a revoking change or a join without
   `history` carries grants to the previous live epoch's holders who are still present (and the
   joiner), so an account the server adds to the member list without a holder's grant gets
   nothing.
@@ -1147,6 +1192,19 @@ with: the first epochs are granted to the followers, bucket members and space me
 shows then, which the person sees in those lists (§1.1); an existing shared space is sealed by its
 owner after seeing the list (§9.2). A device that has never held its account's keys can't check
 any of this (§9.2).
+
+What a removed member, or a device signed out since, can still do together with the operator,
+against a device that is shown an older state of a chat:
+
+- have it seal under an old epoch they still hold, by withholding the newer epochs and the
+  checkpoints that name them;
+- keep a removed follower in an old audience snapshot, by hiding the removal and the newer
+  `key.audience` record from one of the account's devices (removals need no `auth`, and the older
+  snapshot still verifies), so that device grants the follower the family's next epoch;
+- present a fork, or a grant, signed on the epoch that was current at the sign-out, to a device
+  that hasn't accepted the true successor.
+
+Each needs the target device not to have seen what came after; none works on a device that has.
 
 **Cost.** One HMAC per authenticated op (a few per profile edit, follow or visibility change;
 none per message or switch), one ECDSA signature per space epoch or grant and one verification
@@ -1240,8 +1298,10 @@ once per sign-out.
 1. Join: the inviting device calls `POST /spaces/{id}/members` (the server writes `space.join`,
    D-160) and, in the same action, grants: for a joiner with `history`, every epoch it holds
    (`key.space_grant`); for one without, a new epoch (`reason: join`) whose `grants` go to the
-   current live epoch's holders who are present and to the joiner. The joiner's devices accept
-   it by §4.11 (c) and checkpoint it. A join the server writes without a holder's grant gives nothing
+   current live epoch's holders who are present and to the joiner. The joiner's devices show the
+   chat as an invitation ("@x added you to S"); the device the person opens it on accepts it and
+   checkpoints it (§4.11 Invitations), and the account's other devices start from that checkpoint.
+   A join the server writes without a holder's grant gives nothing
    (§4.11). A space created by a sealed account among sealed accounts gets epoch 1 from the
    creating device at creation (§9.2).
 2. Every member account's devices, seeing a new epoch they accept, write the account's
@@ -1267,8 +1327,11 @@ once per sign-out.
 3. D1 starts new epochs of every audience family (empty ones included), the card keys, and every
    space the account is in (`reason: revoke`), with their grants, and restates the account's
    audiences (§4.11). `P` changes with the root.
-4. Other accounts see the new epoch's reason and their repairs rotate the families and spaces the
-   account is in (open point 8).
+4. Other accounts' devices see the revoking root change (§4.7) and rotate their own audience
+   families and card keys the account is in (§4.3, §4.5; open point 8). A space the account is in
+   is rotated by the account itself (step 3); any other holder's device writes the successor
+   lazily, before its next sealed write there, if none exists yet (§4.11). The server keeps one
+   successor per epoch (§4.8), so these never fork.
 5. D3 learns it was signed out at renewal and erases its copy, keys included, at `wipe_at`
    (D-152). If D1 stops part-way, any remaining device finishes: after any root change, what is
    not yet stated under the current root is due (§4.11, restatement), whichever step D1 reached.
@@ -1631,8 +1694,8 @@ readers who left.
 - A sealed account's audiences are sealed at once. Readers without keys (plain accounts, or not
   granted yet) see "Sealed: set up encryption to read this".
 - **When a chat seals.** Who may write the first epoch is a server rule (the owner, or either
-  side of a DM); what a device trusts is its own account's checkpoint and the inviter's signed
-  grant (§4.11). A DM seals (epoch 1 written by
+  side of a DM); what a device trusts is its own account's checkpoint, or the person's opening of
+  the invitation and the inviter's signature (§4.11). A DM seals (epoch 1 written by
   either side) once both accounts are sealed. A shared space that a sealed account creates with
   sealed accounts is sealed at creation by the creating device, granted to the accounts the
   person picked. An existing shared space is sealed by its owner: when every present member
@@ -2008,3 +2071,11 @@ Each with the default this design uses until the owner says otherwise.
 24. **A new recovery code offered at sign-out** (D-250, §5.6 step 6), on by default when the
     device is marked lost or stolen. Alternative: only a note in Settings that an old recovery code
     trusts the devices that existed when it was made.
+25. **Opening an invitation is what confirms a chat's first keys** (D-256, §4.11): a device whose
+    account has no checkpoint for a chat newer than its join shows the chat as "@x added you to
+    S" (in a DM, "@x started a chat with you"), says whether @x's fingerprint was compared, warns
+    when @x has signed a device out since ("ask them before you open it"), and opens nothing there
+    until the person opens it on that device. When an account's devices disagree about a chat's
+    keys, the chat is in Sync issues until the person picks "Use this device's copy of this chat"
+    on a device that already reads it. Alternative: accept the first keys from the inviter
+    without asking, which lets the operator invent a join for a new device (round 2's rule).
