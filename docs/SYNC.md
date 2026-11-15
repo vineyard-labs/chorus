@@ -356,8 +356,15 @@ account display name (or “Someone”).
    4 in flight. Each ack assigns `seq`/`occurred_at`; rejected ops move to *Sync issues* and are
    reverted locally (§6.5).
 3. **Catch-up**: for each scope, server sends ops with `seq > cursor`, oldest first, in pages of
-   1 000. If a scope's gap is larger than `snapshot_threshold` (default 20 000 ops) or the cursor is
-   0, it sends a snapshot instead, then ops after `at_seq`.
+   at most 1 000 ops. The server builds these from one read-only WAL snapshot on a blocking
+   worker, with a 256 KiB payload/metadata page budget (one larger op may still advance a page).
+   The unpublished serialized prefix keeps at most 64 KiB in memory, then spills into an
+   unlinked temporary file. Before publishing it, a short writer-held handoff validates scopes
+   and older visibility, folds the new tail, queues the prefix/tail and registers the peer.
+   Live fan-out uses that same writer, so it cannot enter between enqueue and registration.
+   A pull pauses live ops for its own scope until its prefix/tail is queued; other scopes keep
+   receiving live ops. These are ordinary `ops` and `caught` frames, not a new wire snapshot
+   format; table-row snapshots remain later work (§9.3).
 4. **Digest check** after catch-up (§6.4); mismatch → re-snapshot that scope (outbox preserved).
 5. **Live**: new ops are pushed as they're accepted (fan-out to every connected device that can
    read them, including other devices of the same account).
@@ -380,13 +387,24 @@ space/channel and permission/history/membership changes, message changes, late r
 and attachment links. This is conservative across spaces because files can be reused and offline
 references can precede targets. Ordinary new-message appends retain the rows, including across a
 connect/reconnect storm; account and server rows survive space invalidations. A stale watermark is
-a miss. A windowed space digest (D-075) is cached at its cutoff too, with at most one window row beside
-that pair's full-replica row. Moving the cutoff replaces only that window row with a fresh refold;
-ordinary appends update both rows according to their cutoffs. Window-specific rows cannot grow
-without bound. Upgrade,
+a miss. A windowed space digest (D-075) is cached at its cutoff too, with at most four window rows
+beside that pair's full-replica row. A fifth cutoff evicts the least recently used window;
+ordinary appends update all rows according to their cutoffs. Snapshot hits skip the `used_at`
+write, and the final writer-held lookup records the use, preserving the LRU across read-snapshot
+hellos. Window-specific rows cannot grow without bound. Upgrade,
 rebuild, restore and purge leave rows correct or empty. The reference implementation remains
 independent, and property tests, every chaos step (§9.3) and load final verification compare stored
 rows with it. Aggregate hit/recompute/drop counters are in OPS §7.
+
+The same conservative invalidation cases advance `server_meta.digest_visibility_version` in
+the accepting transaction, even when the cache is empty. Clearing the derived table advances it
+too. The snapshot handoff rejects an unpublished draft when this witness or its granted scopes
+changed, and restarts from zero so newly visible older ops are included. An unchanged witness
+proves that adding the complete visible new tail to the snapshot digest is sufficient; a miss
+can then be seeded without refolding history under the writer. The result is checked through
+`digests::digest_in` before enqueue. No page from a rejected draft reaches the device. Existing
+pre-connect divergence still uses the normal digest repair protocol; pending restore history
+is preserved because staging never removes/re-adds a scope as a reset.
 
 ### 6.5 Client engine
 

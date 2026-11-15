@@ -27,6 +27,7 @@ use crate::{blobs, db, ingest, now_ms, oplog};
 
 mod http;
 mod jobs;
+mod paged;
 mod reads;
 mod sync;
 mod typing;
@@ -46,12 +47,15 @@ enum Outgoing {
     Sync(Box<Frame>),
     Typing(serde_json::Value),
     Read(serde_json::Value),
+    #[serde(skip)]
+    Paged(paged::Prefix),
 }
 
 /// A connected device.
 struct Peer {
     account: String,
     scopes: BTreeSet<String>,
+    paused: BTreeSet<String>,
     /// A windowed replica's window (SYNC §6.5), from its hello.
     window: Option<i64>,
     typing: typing::DeviceTyping,

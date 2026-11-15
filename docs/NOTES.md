@@ -1399,3 +1399,57 @@ quiet-machine sparse-search test still fails, report it without further retries.
 script that dot-sources the environment: a Windows PowerShell `-Command` attempt here reached
 Cargo without the SDK include paths or the intended target, while `pwsh -File` printed the
 correct `chorus-target-handles` and SDK environment. No environment script was edited.
+
+## G3b step 2: snapshot pages and atomic handoff (2026-11-16)
+
+`app/paged.rs` builds serialized op pages on a dedicated read-only WAL connection, reused across
+snapshot leases to retain its bounded statement/page caches. It does not
+occupy the short-lease reader pool (tested with `db_readers=1`), and the one catch-up work lane
+bounds bulk connections. `oplog::scope_page` limits a page to 1,000 ops and roughly 256 KiB of
+payload/metadata before decoding the next payload; a single larger op still makes progress.
+Only 64 KiB of the unpublished serialized prefix stays in RAM. Larger prefixes use a file
+opened read/write and immediately unlinked; Rust's standard Windows file sharing permits this,
+and the OS releases the deleted file on close/crash. Tests exercise the real Windows spill path.
+The socket drains the single prefix item completely before consuming subsequent live frames.
+No database guard survives into that asynchronous delivery.
+
+Ordering: while holding the writer, validate the draft, append its bounded tail and `caught`
+frames, enqueue the prefix, then register the peer. A push/fan-out needs the same writer, so it
+can neither commit in an enqueue/registration gap nor enqueue live ops before the prefix.
+Pull leaves its peer registered and pauses durable delivery only for the requested scope;
+its writer-held handoff enqueues the replacement prefix before unpausing that scope. Other
+scopes and other devices keep receiving live ops. A revoked device is rechecked under the
+handoff writer. A failed pull closes instead of leaving a silently paused peer live.
+
+Completeness: the existing `before_project` invalidation predicate is unchanged, including
+the conservative all-space deletion. Those same risky cases now also increment the opaque
+`server_meta.digest_visibility_version`, in the same accepting savepoint, even if no digest
+row is warm. `digests::clear` increments it too. The early "no warm rows" optimization could not
+remain ahead of this witness: a snapshot may be computing the first row. A rollback undoes the
+witness along with the op. New ordinary message appends leave it alone. A changed witness or
+scope list discards every unpublished page and retries from zero, including late public-send
+backfill and history/membership changes to earlier ops. With the same witness, the complete
+visible new tail plus the snapshot digest equals the current set; a missing row can be seeded
+from that sum, then checked/read using `digests::digest_in`, without a writer-held full refold.
+A tail beyond 4,096 total ops or a per-scope byte page restarts the draft to bound the handoff.
+
+Snapshot digest hits are read-only and skip `used_at`. Every successful writer handoff calls
+`digest_in` again, which records window use and preserves the four-cutoff LRU even when almost
+all hello reads use snapshots. Hit counters now include both snapshot and validation lookups;
+compare scenario timings, not a raw hit-count ratio, with G3a. The seed helper changes no
+invalidation rule and introduces no dependency, schema migration or client frame.
+
+Deterministic tests commit between pages: ordinary appends, view denial and grant, leaving and
+joining a scope, history denial, leave/rejoin with denied history, a late public send revealing
+an earlier reaction, and making a previously public message private. Full and windowed devices
+compare every final op id and stamp with an independent full visibility walk, and their client
+engines request no repair. A writer race at registration verifies prefix-before-live ordering.
+Cold-cache mutation/rollback and window-LRU handoff tests cover the witness and read-only hits.
+The normal client repair protocol for stale data already held before connecting remains in
+place; staging never uses scope removal as a general reset and cannot discard pending restore
+copies. Restore reconciliation hellos skip building an unused prefix and retain their old flow.
+
+Next numbered step: bound the live socket queue in bytes and ops, close stalled consumers, and
+measure true enqueue peaks. The typed live queue is still unbounded here; no load acceptance
+claim has been made. Then implement the scope fan-out index and run both kept-seed shapes under
+the machine-wide lock, including private memory and working-set peaks.

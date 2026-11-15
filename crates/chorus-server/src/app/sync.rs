@@ -105,46 +105,6 @@ fn send(tx: &mpsc::UnboundedSender<Outgoing>, f: Frame) {
     let _ = tx.send(Outgoing::Sync(Box::new(f)));
 }
 
-/// Catch-up for one scope, queued on `tx` (caller holds the db lock, so nothing can interleave).
-fn catch_up(
-    conn: &Connection,
-    tx: &mpsc::UnboundedSender<Outgoing>,
-    account: &str,
-    scope: &str,
-    after: i64,
-    window: Option<i64>,
-) -> anyhow::Result<()> {
-    let mut cursor = after;
-    loop {
-        let ops = oplog::scope_after(conn, scope, cursor, PAGE_OPS)?;
-        let Some(last) = ops.last().and_then(|o| o.seq) else { break };
-        cursor = last;
-        let n = ops.len();
-        let visible = ops
-            .into_iter()
-            .filter(|o| !chorus_core::sync::outside_window(o, window))
-            .filter_map(|o| match crate::visibility::op_visible_to(conn, account, &o) {
-                Ok(true) => Some(Ok(o)),
-                Ok(false) => None,
-                Err(e) => Some(Err(e)),
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        if !visible.is_empty() {
-            crate::metrics::get().catchup_ops_sent.fetch_add(visible.len() as u64, Relaxed);
-            send(tx, Frame::Ops { scope: scope.into(), ops: visible, to: last });
-        }
-        if n < PAGE_OPS {
-            break;
-        }
-    }
-    let to = oplog::max_seq(conn, scope)?;
-    send(
-        tx,
-        Frame::Caught { scope: scope.into(), to, digest: crate::digests::digest_in(conn, account, scope, window)? },
-    );
-    Ok(())
-}
-
 enum SocketStep {
     Continue,
     Close,
@@ -207,20 +167,14 @@ impl SocketSession {
                 push(s, tx, sess, batch, ops, restore)?;
                 Ok(SocketStep::Continue)
             }
-            (Some(sess), Frame::Pull { scope, after }) => {
-                let conn = s.db.write(Class::Catchup);
-                if !auth::device_active(&conn, &sess.device_id) {
-                    send(
-                        tx,
-                        Frame::Error { code: "unauthenticated".into(), message: "this device was signed out".into() },
-                    );
-                    return Ok(SocketStep::Close);
+            (Some(sess), Frame::Pull { scope, after }) => match pull(s, tx, sess, scope, after, self.window) {
+                Ok(step) => Ok(step),
+                Err(error) => {
+                    tracing::warn!(%error, "paged pull stopped");
+                    send(tx, Frame::Error { code: "internal".into(), message: "catch-up stopped; reconnect".into() });
+                    Ok(SocketStep::Close)
                 }
-                if ingest::can_access(&conn, &sess.account_id, &scope).unwrap_or(false) {
-                    catch_up(&conn, tx, &sess.account_id, &scope, after, self.window)?;
-                }
-                Ok(SocketStep::Continue)
-            }
+            },
             (Some(_), Frame::Ping { .. }) => {
                 send(tx, Frame::Pong { server_time: now_ms() });
                 Ok(SocketStep::Continue)
@@ -251,6 +205,12 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
             let waiting = rx.len();
             depth.store(waiting, Relaxed);
             crate::metrics::get().queue_seen(waiting);
+            if let Outgoing::Paged(prefix) = f {
+                if prefix.deliver(&mut sink).await.is_err() {
+                    break;
+                }
+                continue;
+            }
             let Ok(text) = serde_json::to_string(&f) else { continue };
             if sink.send(Message::Text(text.into())).await.is_err() {
                 break;
@@ -401,65 +361,175 @@ fn hello(
     token: &str,
     h: HelloIn,
 ) -> Result<ingest::Session, AuthError> {
-    let HelloIn { epoch, cursors, clock, outbox, window } = h;
+    let HelloIn { epoch, mut cursors, clock, outbox, window } = h;
     let now = now_ms();
     let started = std::time::Instant::now();
     let sent_before = crate::metrics::get().catchup_ops_sent.load(Relaxed);
-    let conn = s.db.write(Class::Catchup);
-    let who = auth::authenticate(&conn, token, now, s.session_ttl())?;
-    let scopes = ingest::scopes_of(&conn, &who.account_id)?;
     let offset = now - clock.wall;
-    conn.execute("UPDATE device SET clock_offset_ms = ?2 WHERE id = ?1", rusqlite::params![who.device_id, offset])?;
-    let mut max_seq = BTreeMap::new();
-    for sc in &scopes {
-        max_seq.insert(sc.clone(), oplog::max_seq(&conn, sc)?);
-    }
-    let server_epoch = s.epoch(&conn);
-    let reconcile = epoch.as_ref().is_some_and(|e| *e != server_epoch)
-        || cursors.iter().any(|(sc, c)| *c > *max_seq.get(sc).unwrap_or(&0));
-    send(
-        tx,
-        Frame::Welcome {
-            server_time: now,
-            epoch: server_epoch,
-            account_id: who.account_id.clone(),
-            offset_ms: offset,
-            scopes: scopes.clone(),
-            max_seq,
-            reconcile,
-            core_min: "0.1.0".into(),
-        },
-    );
-    if !reconcile {
-        // after a restore: this device is back once it has nothing left to hand over
-        if let Err(e) = crate::reconcile::hello(&conn, &who.device_id, outbox, now) {
-            tracing::warn!(error = %e, "can't note a reconciled device");
+    let who = {
+        let conn = s.db.write(Class::Catchup);
+        let who = auth::authenticate(&conn, token, now, s.session_ttl())?;
+        conn.execute("UPDATE device SET clock_offset_ms = ?2 WHERE id = ?1", rusqlite::params![who.device_id, offset])?;
+        let scopes = ingest::scopes_of(&conn, &who.account_id)?;
+        let max_seq: BTreeMap<String, i64> =
+            scopes.iter().map(|sc| Ok((sc.clone(), oplog::max_seq(&conn, sc)?))).collect::<anyhow::Result<_>>()?;
+        let server_epoch = s.epoch(&conn);
+        if epoch.as_ref().is_some_and(|e| *e != server_epoch)
+            || cursors.iter().any(|(sc, c)| *c > *max_seq.get(sc).unwrap_or(&0))
+        {
+            send(
+                tx,
+                Frame::Welcome {
+                    server_time: now,
+                    epoch: server_epoch,
+                    account_id: who.account_id.clone(),
+                    offset_ms: offset,
+                    scopes: scopes.clone(),
+                    max_seq,
+                    reconcile: true,
+                    core_min: "0.1.0".into(),
+                },
+            );
+            register(s, &conn, tx, &who.account_id, &who.device_id, scopes, window);
+            crate::metrics::get().hello_seconds.since(started);
+            crate::metrics::get().hello_ops.observe(0);
+            return Ok(ingest::Session {
+                account_id: who.account_id,
+                device_id: who.device_id,
+                sample: ClockSample { server_time: now, mono: clock.mono, boot_id: clock.boot_id, offset_ms: offset },
+            });
         }
-        for sc in &scopes {
-            catch_up(&conn, tx, &who.account_id, sc, *cursors.get(sc).unwrap_or(&0), window)?;
+        who
+    };
+    loop {
+        let draft = super::paged::build(s, &who.account_id, &cursors, window, None, || {
+            anyhow::ensure!(!tx.is_closed(), "socket closed during catch-up");
+            Ok(())
+        })?;
+        let conn = s.db.write(Class::Catchup);
+        if !auth::device_active(&conn, &who.device_id) {
+            return Err(AuthError::UnknownDevice);
         }
+        let scopes = draft.scopes();
+        let max_seq = draft.ends();
+        let server_epoch = s.epoch(&conn);
+        let reconcile = epoch.as_ref().is_some_and(|e| *e != server_epoch)
+            || cursors.iter().any(|(sc, c)| *c > *max_seq.get(sc).unwrap_or(&0));
+        // A restore hello only requests reconciliation; its subsequent Pulls carry history.
+        let prefix = if reconcile {
+            None
+        } else {
+            let Some(prefix) = super::paged::finish(s, &conn, &who.account_id, window, draft)? else {
+                cursors.values_mut().for_each(|cursor| *cursor = 0);
+                continue;
+            };
+            Some(prefix)
+        };
+        send(
+            tx,
+            Frame::Welcome {
+                server_time: now,
+                epoch: server_epoch,
+                account_id: who.account_id.clone(),
+                offset_ms: offset,
+                scopes: scopes.clone(),
+                max_seq,
+                reconcile,
+                core_min: "0.1.0".into(),
+            },
+        );
+        if let Some(prefix) = prefix {
+            if let Err(e) = crate::reconcile::hello(&conn, &who.device_id, outbox, now) {
+                tracing::warn!(error = %e, "can't note a reconciled device");
+            }
+            super::paged::enqueue(tx, prefix);
+        }
+        register(s, &conn, tx, &who.account_id, &who.device_id, scopes, window);
+        break;
     }
     let m = crate::metrics::get();
     m.hello_seconds.since(started);
     m.hello_ops.observe(m.catchup_ops_sent.load(Relaxed).saturating_sub(sent_before));
-    // registered while still holding the db lock: live ops can't overtake the catch-up
-    let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
-    typing::disconnect(&conn, &mut peers, &who.device_id, now);
-    peers.insert(
-        who.device_id.clone(),
-        Peer {
-            account: who.account_id.clone(),
-            scopes: scopes.into_iter().collect(),
-            window,
-            typing: typing::DeviceTyping::default(),
-            tx: tx.clone(),
-        },
-    );
     Ok(ingest::Session {
         account_id: who.account_id,
         device_id: who.device_id,
         sample: ClockSample { server_time: now, mono: clock.mono, boot_id: clock.boot_id, offset_ms: offset },
     })
+}
+
+pub(super) fn register(
+    s: &AppState,
+    conn: &Connection,
+    tx: &mpsc::UnboundedSender<Outgoing>,
+    account: &str,
+    device: &str,
+    scopes: Vec<String>,
+    window: Option<i64>,
+) {
+    // The prefix/tail is already queued. Still under the writer, register before any live push.
+    let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
+    typing::disconnect(conn, &mut peers, device, now_ms());
+    peers.insert(
+        device.into(),
+        Peer {
+            account: account.into(),
+            scopes: scopes.into_iter().collect(),
+            paused: BTreeSet::new(),
+            window,
+            typing: typing::DeviceTyping::default(),
+            tx: tx.clone(),
+        },
+    );
+}
+
+fn pull(
+    s: &AppState,
+    tx: &mpsc::UnboundedSender<Outgoing>,
+    sess: &ingest::Session,
+    scope: String,
+    after: i64,
+    window: Option<i64>,
+) -> anyhow::Result<SocketStep> {
+    {
+        let conn = s.db.write(Class::Catchup);
+        if !auth::device_active(&conn, &sess.device_id) {
+            send(tx, Frame::Error { code: "unauthenticated".into(), message: "this device was signed out".into() });
+            return Ok(SocketStep::Close);
+        }
+        if !ingest::can_access(&conn, &sess.account_id, &scope)? {
+            return Ok(SocketStep::Continue);
+        }
+        let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let peer = peers
+            .get_mut(&sess.device_id)
+            .filter(|p| p.tx.same_channel(tx))
+            .ok_or_else(|| anyhow::anyhow!("socket was replaced"))?;
+        peer.paused.insert(scope.clone());
+    }
+    let mut cursors = BTreeMap::from([(scope.clone(), after)]);
+    loop {
+        let draft = super::paged::build(s, &sess.account_id, &cursors, window, Some(&scope), || {
+            anyhow::ensure!(!tx.is_closed(), "socket closed during catch-up");
+            Ok(())
+        })?;
+        let conn = s.db.write(Class::Catchup);
+        if !auth::device_active(&conn, &sess.device_id) {
+            send(tx, Frame::Error { code: "unauthenticated".into(), message: "this device was signed out".into() });
+            return Ok(SocketStep::Close);
+        }
+        let Some(prefix) = super::paged::finish(s, &conn, &sess.account_id, window, draft)? else {
+            cursors.insert(scope.clone(), 0);
+            continue;
+        };
+        let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let peer = peers
+            .get_mut(&sess.device_id)
+            .filter(|p| p.tx.same_channel(tx))
+            .ok_or_else(|| anyhow::anyhow!("socket was replaced"))?;
+        super::paged::enqueue(tx, prefix);
+        peer.paused.remove(&scope);
+        return Ok(SocketStep::Continue);
+    }
 }
 
 fn push(
@@ -597,6 +667,7 @@ pub(crate) fn fan_out(
         for o in deliver.values().filter(|o| {
             (skip != Some(device.as_str()) || o.device_id.as_deref() != skip)
                 && p.scopes.contains(&o.scope)
+                && !p.paused.contains(&o.scope)
                 && !chorus_core::sync::outside_window(o, p.window)
         }) {
             if crate::visibility::op_visible_to(conn, &p.account, o)? {
@@ -607,7 +678,7 @@ pub(crate) fn fan_out(
             let to = ops.last().and_then(|o| o.seq).unwrap_or(0);
             send(&p.tx, Frame::Ops { scope: scope.into(), ops, to });
         }
-        for scope in rechecked.iter().filter(|sc| p.scopes.contains(**sc)) {
+        for scope in rechecked.iter().filter(|sc| p.scopes.contains(**sc) && !p.paused.contains(**sc)) {
             let to = oplog::max_seq(conn, scope)?;
             let digest = crate::digests::digest_in(conn, &p.account, scope, p.window)?;
             send(&p.tx, Frame::Caught { scope: (*scope).into(), to, digest });

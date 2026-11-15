@@ -95,6 +95,32 @@ pub fn scope_after(conn: &Connection, scope: &str, after: i64, limit: usize) -> 
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// Bulk-sync page bounded by rows and payload bytes. Permit one oversized op so pagination
+/// always advances; do not decode the next payload merely to discover that the page is full.
+pub(crate) fn scope_page(
+    conn: &Connection,
+    scope: &str,
+    after: i64,
+    limit: usize,
+    bytes: usize,
+) -> anyhow::Result<Vec<Op>> {
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT {COLS} FROM op WHERE scope=?1 AND seq>?2 AND status='applied' ORDER BY seq LIMIT ?3"
+    ))?;
+    let mut rows = st.query(params![scope, after, limit as i64])?;
+    let mut page = Vec::new();
+    let mut used = 0;
+    while let Some(row) = rows.next()? {
+        let size = row.get_ref(5)?.as_str()?.len().saturating_add(1024);
+        if !page.is_empty() && used + size > bytes {
+            break;
+        }
+        page.push(from_row(row)?);
+        used += size;
+    }
+    Ok(page)
+}
+
 /// Applied ops of every scope after `after`, in seq order (for rebuilds).
 pub fn applied_after(conn: &Connection, after: i64, limit: usize) -> anyhow::Result<Vec<Op>> {
     let mut st = conn.prepare_cached(&format!(
