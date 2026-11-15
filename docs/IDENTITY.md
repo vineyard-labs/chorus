@@ -391,8 +391,12 @@ pub enum Settle<T> {
     live structure or real presence. Rows: only those in `r.rows`, a row being eligible when its
     audience reaches the viewer and every end is visible to them before priority resolution: a
     member end by its `visibility` (a composite by §6.4's effective audience), a group end when
-    the group's `visibility` and every expanded member's are, a `state` end never (§6.7). Row
-    conditions read `r.front` only; unknown means inactive. For `Surface::Reveal`, candidates are
+    the group's `visibility` and every expanded member's are, a `state` end never (§6.7). A row
+    whose condition names a member, group, front or layer the viewer may not see is ineligible
+    too. Row conditions read only what this viewer is shown: the planned candidates for
+    `Reveal`, `r.front` for `Directory`; an ungranted front or layer and a hidden member are
+    absent, and unknown means inactive. So recorded presence never reaches another account
+    through a condition, and the plain condition itself never leaves the account. For `Surface::Reveal`, candidates are
     the members and layers the ceiling allows in the planned view, in its order; suppressed
     entries count as absent. For `Surface::Directory` (directories, profiles, relationship lists),
     candidates are `open` and `pick` is the expanded end order alone (the **lead half**).
@@ -518,7 +522,7 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 | server `fronts::purpose_members` | D-085 pools at a time | stage 3 | legacy accounts read `front_interval` front/cocon |
 | server `messages::default_author` | REST default author | stage 3 `present[authorship]` | explicit empty selects nobody |
 | server `notifier::front_presence`, `queue_front_change`, `policies`, `changes_policy` | follower views and reveals | stage 3 `one_shown_external` per follower (`Reveal`), blend policies, `stuck` on entries; more kinds re-plan (§10.2) | D-016, D-084, D-115, D-159 timing |
-| server `space_fronts::view_now` | space front views | as the row above, default ceiling | NOTIFICATIONS §5 rule 11 |
+| server `space_fronts::view_now`, `on_change`, `process_due` (from `notifier::process_due`, run by `app/jobs.rs`), `list` (`GET /spaces/{id}/fronts`, `app/http.rs`) | space front views, one shared row per (space, account) | as the row above, default ceiling; identity content from the per-space revision of §10.2 | NOTIFICATIONS §5 rule 11; D-160 timing |
 | server `profiles::Viewer`, `members`, `profile`, `relationships` | directories, profiles, relationships | blend audience (§6.4); `one_shown` lead half (`one_shown_external(r, Surface::Directory)`); relations shown only with every end visible | D-101 parts narrow; D-107 hidden targets omit the relationship |
 | server `profiles::names_for`, `pronouns_for`, `reaction_name_for`, `visible_card`, `targets`, `blob_visible`; `posts::for_viewer` (its own `AUTHOR` audience query); callers `posts.rs`, `spaces.rs` author cards, `blobs.rs`, `post_alerts.rs` (`profiles::profile`) | names, pronouns, reaction names, cards, mention targets, avatar/banner blobs and post authors for another account | the viewer's released identity revision with §6.4's blend audience and §1.6's lead half, through one helper all of them call, instead of raw `member.visibility` | D-101, D-147 pronouns rule, D-160; a member not yet released reads as today's unknown author, never as a new name, avatar or count |
 | server `spaces::public_author_source`, `spaces::authors` | author cards | heir cards (§4.8) | D-147 pronouns rule; D-160 member names off |
@@ -685,8 +689,8 @@ version, bumped whenever `Config`'s shape changes.
 
 The first device with `ident1` (§11.1) that finds a pref `member_subsystem:<m>` = G with no
 Contains row for `m` writes, in one batch: `reltype.set` for the Contains template (stable id,
-v1 and v2 ops, if absent) and the row `relationship.set` v2 `{type_id, ends: [{role: from, kind:
-member, id: m}, {role: to, kind: group, id: G}]}` at id `stable_id(account, "contains:" + m)`.
+v1 and v2 ops, if absent) and the row `relationship.set` v2 `{form: "v2", type_id, ends: [{role: from, kind:
+member, id: m}, {role: to, kind: group, id: G}]}` (a member→group row has no v1 form, §3.1) at id `stable_id(account, "contains:" + m)`.
 No effect overrides: the type's defaults equal today (§5.6). The pref stays.
 
 The migration records `migration_source`, the exact pref op copied. It is a materialized fallback,
@@ -1033,7 +1037,7 @@ when present, and writers keep both in one batch.
 At time `at`:
 
 1. **Live rows**: not deleted, not held (§8), `certain`, in force at `at`, condition true on
-   stage 2's recorded presence, type live; member ends read through lineage (Current), retaining
+   stage 2's recorded presence (for our own surfaces; another account's are §1.6's), type live; member ends read through lineage (Current), retaining
    `(kind, id)` keys for group/state ends without expanding their contents. A member end reading
    as nobody makes the row inactive. A row whose ends, after lineage, name fewer distinct keys
    than its arity needs (a pair reading as H–H after a merge) is **degenerate**: inactive, and it
@@ -1958,17 +1962,34 @@ There are two paths, classified by **observable output**, not a kind-prefix matc
   (`none`↔`lock`) is own-account only; entering/leaving `stuck` is a fact. Equality compares
   entries, states, stuck, selector manifest, directory visibility and count partition, not just
   `Vec<Seen>`. A stuck-only change must survive no-op detection on both follower and space paths.
+  A release whose shown subjects and layers equal those already revealed (only states, stuck,
+  cards or other identity metadata change) is delivered like today's state-only reveal
+  (`notifier` `state_only`): it keeps `displayed_since`, writes no `follower_front_log` row and no
+  inbox entry. The test compares subjects and layers alone, so it gives the same answer
+  wherever states or stuck are stored.
   Ordinary confirmed presence can therefore stage an identity fact as well as its switch reveal;
   directory conditions are evaluated only from the presence actually released to that viewer.
 
-**One released identity revision per viewer and source account.** The server keeps the last
+**One released identity revision per viewer and source account**, for every surface one account
+shows another. The server keeps the last
 released structural snapshot and a staged candidate with fact acceptance bounds. It contains
 only that viewer's eligible identities and mappings, never hidden endpoints or raw remap ops.
 All external reads (fronts, names on old records, directories/profiles, blobs, relationships,
 counts, history, search cards, exports and E4 view sync) consume it. A new fact remains staged
 until all affected front/card/tally surfaces' permitted schedules have reached their due floor;
-multiple follow and space paths for the same viewer use the latest applicable due time. Space
-status uses acceptance + settle + that space's delay and extra delays (D-160), with no ping.
+multiple follow paths for the same viewer use the latest applicable due time.
+
+**Space surfaces are shared, so their revision is per space.** `space_front_view` is one row per
+(space, account) (`space_fronts::on_change`, `process_due`, read by `space_fronts::list` for
+`GET /spaces/{id}/fronts`), and space cards are per space. Their identity revision is kept per
+(space, source account): a fact enters it only if it is eligible for every current member who
+may read the space's front status, and is due no sooner than acceptance + settle + that space's
+delay and extra delays (D-160, no ping) **and** every such member's own per-viewer due for that
+fact. So no member sees a fact in a space sooner, or a fact that is not eligible for them, than
+through their own follow; a member who merely shares the space waits for the strictest member.
+The due is the maximum of persisted dues, so it is the same on every rebuild. A member who joins
+later reads the space's current revision, as newcomers read its current status today. This is
+the conservative choice of §15.33.
 No permitted reveal means keep the old identity interpretation, or no new entry, indefinitely.
 Newly entitled viewers start from an empty eligible revision and the same scheduled release,
 never live identity state. New audiences or devices cannot fetch a newer selector by another
@@ -2004,12 +2025,12 @@ Shared with ENCRYPTION §9.1 (D-178): `hello.caps` gains `identN`, cumulative (a
 
 | Level | Slice | Set by the account's first accepted |
 | --- | --- | --- |
-| `ident1` | I1 | Contains row with an override that differs from the template; `identity.limit` |
-| `ident2` | I2 | nothing by itself: devices at 2 understand held items (`front.review_resolve` v2), which every later level needs |
-| `ident3` | I3 | `remap.create` |
-| `ident4` | I4 | any functional relation row/type beyond the unchanged Contains template, including unchanged Duality, Equivalent or Overseer rows; `chat_exclude:*`; timed conditions or `time_rules` |
+| `ident1` | I1 | a Contains row carrying effect overrides (the per-subsystem switches) and nothing else of v2; `identity.limit` |
+| `ident2` | I2 | `front.review_resolve` v2 (held items); every later level includes it |
+| `ident3` | I3 | `remap.create`, `remap.reverse`, a `card.set` selector |
+| `ident4` | I4 | any functional relation type or row other than an I1 Contains row, including unchanged Duality, Equivalent or Overseer rows; a Contains row or type using any other v2 field (`since_at`, `until_at`, `certain`, `condition`, `priority`, `supersedes`, type flags or effects); `chat_exclude:*`; `time_rules` |
 | `ident5` | I5 | `composition` |
-| `ident6` | I6 | `front.change` v2, `front.lock`, `front.define` v2, `identity.hold_late` |
+| `ident6` | I6 | `front.change` v2, `front.lock`, `front.define` v2, `identity.hold_late`; a `state` end in `reltype.set` or `relationship.set` |
 
 The migration of §3.6 sets no level (old devices keep reading the pref), and `view.rule` sets none
 (it is soft and device-only; an old device ignores it harmlessly).
@@ -2256,8 +2277,8 @@ and browser check on an isolated demo, the gate with `--android`; deploying wait
 | --- | --- | --- |
 | **I1** Resolver skeleton with containment | core stages 1 (identity only), 2 (existing front system and access pool), 3 (Contains only), 4 (chats, speakers, side, posts); KindSpec.v and stable ids; Contains type/row patches, pref-source migration and dual writes; per-subsystem switches; status line and profile posts; minimal identN/seal1 gate, needs and rejection recovery **before** non-default overrides; identity_relations migration; projection version bump | contains/ and the containment-only access/ cases pass on Rust/wasm/UniFFI; existing chat/search/blob subsystem cases unchanged; two migrating devices plus a newer old-device pref, explicit unlink and equal-clock cases converge; a47–a49 and a50's minimal-gate cases; I1 bench; no general relation, remap, blend or v2-presence prerequisite |
 | **I2** Held framework and list | account-prefix ingest ledger and checkpoints, generic held-item/resolution fold, front_held, review_resolve v2, per-device append-guard metadata; Waiting for you and restorable Trash | existing v1 control/presence inputs with an explicit test turn-on watermark exercise the pure ledger; resolution-before-target arrival defers to complete prefix; LWW, discard/hold/replaced and persisted recovery pass; a50; no real I3/I6 kinds required, no production late-switch turn-on yet |
-| **I3** Remap | create/reverse, stage 1, preview and export prompt, companion manifest, maintainer and derived closure notice; dated selectors, release journal and per-viewer tally partition; old-id and late-remap holds, unretract restore; E4 card extension or current author-card adapters (after E3); identity_remap migration | lineage/, tally/, remap_preview/ and worked/r02.json; a52/a53/a56 for lineage; shuffled prefix/reversal/replacement and offline v1 old-id switches converge; full 500-member preview ≤ 300 ms. Preview conflicts/rounds cover only remaps, Contains and existing front-level following; general relations and layer-round traces are empty until their slices extend them |
-| **I4** Relations with effects | general member/group ends, editors and templates, conditions over explicit member/group presence plus account time_rules, time bounds, priority, uncertainty, semantic changes, Journal announcements, exclusions, terminating one_shown pass; extends I3 release journal to relations; identity_time_rules migration | effects/, general access/, worked/r03.json; a54/a55/a56; same server/core access under random rows; 300-row bench; inactive/hidden-end and priority-off suppression cases; state ends not offered, emitted or evaluated until I6 supplies blend-state presence |
+| **I3** Remap | create/reverse, stage 1, preview and export prompt, companion manifest, maintainer and derived closure notice; dated selectors, release journal (per viewer, and per space for space status and cards) and per-viewer tally partition with `merged_heirs`; old-id and late-remap holds, unretract restore; E4 card extension or current author-card adapters (after E3); identity_remap migration | lineage/, tally/, remap_preview/ and worked/r02.json; a52/a53/a56 for lineage; shuffled prefix/reversal/replacement and offline v1 old-id switches converge; full 500-member preview ≤ 300 ms. Preview conflicts/rounds cover only remaps, Contains and existing front-level following; general relations and layer-round traces are empty until their slices extend them |
+| **I4** Relations with effects | general member/group ends, editors and templates, conditions over explicit member/group presence plus account time_rules, time bounds, priority, uncertainty, semantic changes, Journal announcements, exclusions, terminating one_shown pass; extends I3 release journal to relations; identity_time_rules migration | effects/, general access/, worked/r03.json; a54/a55/a56; same server/core access under random rows; 300-row bench; inactive/hidden-end, hidden-condition and priority-off suppression cases, per viewer and surface; state ends not offered, emitted or evaluated until I6 supplies blend-state presence |
 | **I5** Blends | dated compositions on members/states, members and presets, state definitions only; overlap prompt, audience/policy release, nested attributed time and composer rule; identity_composition migration | blend/, worked/r04.json, a57/a58; pending and no-pending widen/reverse cases; directly present nested composite attributes once. Blend-state switching and relation ends still deferred to I6 |
 | **I6** Several layers, locks, following, late holds and widget | full front.change v2, lock/stuck, per-layer links/Resume and mixed graph, canonical assembly and baseline copies, v2 blend-state switching and state relation ends; real clash test from T, any-layer time, wording, annotations and front widget; identity-aware incremental projection; identity_layers migration | presence_v2/, locks/, follow_layers/, held/, nonstandard/, state-end effects/ and worked/r01.json; extend I3 preview with general effects and mixed rounds; a51/a59–a61 and prior release tests; v1 512-history bridge unchanged; 10,000-switch budgets within 10% of baseline; actual end-to-end ingestion/switch budgets hold; widget redraw ≤ 150 ms on Samsung |
 | **I7** Views | rule/delete/restore, sealed pref view.active, editor and evaluator for all five targets, builtin hide_private, explanations and local pause; identity_views migration | view/, worked/r06.json; chat-visible fixtures through stage 4 plus builtin; a62; 20 rules over 500 members ≤ 16 ms |
@@ -2347,6 +2368,7 @@ what the agent chose. D-163 lets the work proceed on these until the owner says 
 | D-205 | **Merge policies per heir and viewer; one item per hold reason (I0c, 2026-11-16; IDENTITY §§3.1–3.2, 4.8–4.9, 8.1, 8.5).** Heir selectors carry no merge policy; each final heir's policy is the last applicable entry's `counts`, and for another account only entries released and eligible for that viewer count, served as the revision's `merged_heirs`. Grouping counts only active, valid ballots (as `poll::tally`). Dormant, unknown and ended entries keep `past: keep`. `late`, `lineage` and `unsettled` holds of one op are separate items (`held:<op>`, `#lineage`, `#unsettled`); the op folds only when all are applied. The selector extension of `card.set` and the `form: "v2"` marker for relations with no v1 form are specified in §3. | Spec (claude-opus-5.5, I0c) |
 | D-206 | **Ordered pools, per-purpose presence, sound exclusivity, dated compositions (I0c, 2026-11-16; IDENTITY §§1.3–1.4, 2, 3.2–3.3, 4.4, 5.3, 6.2–6.5).** `here`, `shown` and each `present` pool are ordered lists, recorded seeds first. `present` is a direction per purpose and each purpose is resolved by priority on its own. Exclusivity: degenerate rows (ends collapsing under lineage) and unreciprocated rows of a reciprocal type claim nothing; a reciprocal pair is one unit; claims never depend on group contents. Viewer eligibility expands group ends only to test visibility. Compositions are stored one version per `since_at` (empty parts un-blends); audience and policy use recorded parts, a composite part's effective values recursively; time splits a part's share among its heirs and gives an ended part's share to nobody. Every external name/card/blob helper reads the released revision. | Spec (claude-opus-5.5, I0c) |
 | D-207 | **Clash times, replacements and layer assembly (I0c, 2026-11-16; IDENTITY §§3.2, 7.5, 8.2, 8.5).** The clash test reads times as amended by corrections in L's frozen prefix, the same times its comparison folds use; edits overlap on a shared (subject, layer), a subject-wide action or an entry-level field. A replacement for a held item names it in `replaces` and fires no hook of its own; the resolution plans the change once with the target's constraints, keyed by (item, resolution). A whole-front override also overrides F's layer links. Assembly keeps a front's own order and appends followed contributions; fallback is marked per membership (`fallback_layers`, `layer_issues`) and survives whole-front copies. | Spec (claude-opus-5.5, I0c) |
+| D-208 | **External conditions, shared space revisions and gate triggers (I0c, 2026-11-16; IDENTITY §§1.6, 2, 10.2, 11.1).** For another account a relation's condition reads only what that viewer is shown (the planned reveal, or their released front), and a row whose condition names something hidden from them is ineligible. Space front status and space cards are shared per (space, account), so they get a per-space identity revision: a fact enters only if every member who reads the status is eligible and is due no sooner than the space's delay and every such member's own due (§15.33). A release that changes no shown subject or layer keeps `displayed_since` and writes no log row, like a state-only reveal. Gate levels: ident1 Contains overrides only, ident2 `front.review_resolve` v2, ident3 remaps and selectors, ident4 every other functional row or v2 field, ident6 also state ends. | Spec (claude-opus-5.5, I0c); §15.33–34 for the owner |
 
 **Settled-decision amendments.** This is the crosswalk to record with the D-entries, checked
 against the actual decision text, not inferred just from the review's list:
@@ -2471,3 +2493,15 @@ Each with the default this design is built for, until the owner says otherwise.
     that key, and ended lineage is placed as any own active member or explicitly dropped.
     Alternative for earlier deltas: show a review while retaining only their bounded historical
     interval through the next Replace; that must be an explicit stored choice, never a rewrite.
+33. **Identity facts in a shared space** wait for the strictest member: the per-space revision
+    takes a fact only when every member who may read the space's status is eligible for it, and
+    releases it no sooner than the space's own delay and every such member's own due. A member
+    who joins later sees the space's current revision. Alternative: release on the space's own
+    D-160 schedule, as switches are today, so a follower may see a fact in a space before their
+    follower view shows it; or project the space view per viewer, at the cost of one row per
+    member.
+34. **A blend's parts through a remap**: who may see the blend and how it announces still use
+    its recorded parts (their own audiences and policies never move), so a remap can neither
+    widen nor narrow it; attributed time splits a part's share evenly among its heirs and
+    leaves an ended part's share unattributed. Alternative: narrow over recorded parts and heirs
+    together, and give an ended part's share to the remaining parts in proportion.

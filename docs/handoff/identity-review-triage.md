@@ -132,3 +132,32 @@ its case by hand. Only the three permitted documentation checks ran; nothing was
 | 3.3 (partly) | | Its remaining gap is D.2; fixed there |
 | 3.4 (partly) | | Its remaining gaps are D.1 and D.5 (and B.2); fixed there |
 | 3.9 (partly) | | Its remaining gaps are D.3, D.4 and D.6; fixed there |
+
+### Part E (§9–§11, §12.5, §13)
+
+| # | Finding | Outcome |
+| --- | --- | --- |
+| E.1 | A `one_shown` row's condition is evaluated on recorded presence and so reaches a follower's reveal (a private front or hidden member can suppress a shown half) | Held (the orchestrator's check agrees). Fixed in §§1.6, 5.3: for other accounts a condition reads only what that viewer is shown (planned reveal, or released front); a row whose condition names anything hidden from the viewer is ineligible; the condition never leaves the account |
+| E.2 | `space_front_view` is one shared row per (space, account), so per-viewer identity revisions and "latest due across follow and space paths" cannot both hold | Held (space_fronts.rs:141–145 keys the row by `(space_id, account_id)`; `list` serves it to every member). Fixed in §§2, 10.2: space surfaces get a per-space revision; a fact enters only if every reader is eligible and is due no sooner than the space delay and every reader's own due; §2 lists `space_fronts::{view_now, on_change, process_due, list}`, `notifier::process_due`, `app/jobs.rs`, `app/http.rs`. Conservative choice and alternatives in §15.33 |
+| E.3 | Gate triggers overlap: a Contains override matches both ident1 and ident4; ident2 has no trigger; state ends set only ident4 | Held, all three. Fixed in §11.1: ident1 is Contains overrides only; ident2 is `front.review_resolve` v2; ident3 adds reversal and selectors; ident4 every other functional row or v2 field; ident6 adds state ends. §3.6's migration row now carries the `form: "v2"` marker (a member→group row has no v1 form: `to_kind` CHECK, DATA_MODEL:717) |
+| E.4 | Minor: a stuck-only release can fall through `notifier`'s `state_only` test and reset `displayed_since` and log a switch | Held (notifier.rs:969 skips only `state_only && prev_view == view`; §10.2 forbids `only_states` for facts). Fixed in §10.2: a release with unchanged shown subjects and layers is delivered as state-only |
+| 3.2 (residual) | | Its residual gaps are E.1, E.2 and E.4; fixed there |
+| 3.8 (mostly) | | Its remaining gap is E.3; fixed there |
+
+### What else changed, and what is left
+
+- §14 adds D-204 to D-208, one per part; D-180 to D-203 keep their numbers. §15 adds 33 (identity
+  facts in a shared space) and 34 (a blend's parts through a remap) for the owner.
+- §§7.9 and 12.1–12.5 were re-derived where a rule changed: §12.1 (merged heirs per viewer,
+  withdrawn ballots, the lineage item id), §12.2 (per-surface `one_shown`, unchanged answers), §12.3
+  and §12.4 (no nested-blend, merge or reciprocal case; answers unchanged), §7.9 (Body has no
+  following, so assembly is its own order; answers unchanged).
+- Docs now out of step with IDENTITY (left untouched, as the brief says): DATA_MODEL (`to_kind`
+  CHECK and NOT NULL `from_member_id` against v2-only relation rows; `composition_version`;
+  `front_held` item ids), ENCRYPTION §2.2/§4.5 (`card.set` selector fields and `source`), NOTIFICATIONS
+  §5 rules 10–11 (per-space identity revision, state-only delivery of stuck/identity releases),
+  FRONTS (assembly order, `fallback_layers`, `replaces`), POLLS (active-ballot grouping,
+  `merged_heirs`), SYNC §5.7 (amended clash times and overlap). The earlier list in round one's
+  handoff still applies.
+- Not settled here: the space-revision rule (§15.33) delays every member of a space to its
+  strictest member; the owner may prefer today's switch-like timing. Nothing was built or run.
