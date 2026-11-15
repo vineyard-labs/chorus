@@ -22,9 +22,9 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 
 ## Now
 
-- **In progress:** —
-- **Owner:** —
-- **Next concrete step:** claim the next unticked task on the board
+- **In progress:** G3
+- **Owner:** claude-fable-5.2 (lane A orchestrator; gpt-6.1-sol implements), 2026-11-15
+- **Next concrete step:** Two lanes: read docs/handoff/revisit-lanes.md first (this block is lane A's). G2 is committed and under independent review (findings in F:/DunBuild/revisit-scratch/reviews/g2-*.md); its fixes go first in G3. G3 in order, each measured on the kept seed: (0) run the server tests on file-backed databases so the read-only pool is exercised, and add a VPS-shaped load mode (one worker, one core); (1) incremental digests per (scope, account), checked against a full recompute: a storm spends about 60 of its 70 s recomputing 5 490 digests; (2) catch-up paged from a read snapshot on blocking threads, bounded socket queue, only the tail and registration under the writer; peak memory must come under the VPS's 955 MB; (3) fan-out indexed by scope; (4) streamed blob downloads, concurrent pushes with a timeout. Acceptance on the VPS-shaped run: channel page p95 at most 150 ms during a catch-up, reconnect at most 10 s. Also open: I0b (IDENTITY.md revision) running in its own checkout; E0b is lane B's. Build env: dot-source F:/DunBuild/chorus-env-revisit.ps1.
 - **Notes:** Wave 8 built 2026-11-14/15: D-137, D-138 (D-159), D-133 (D-160), D-132 (D-162), custom emoji and the tablet panes on Android. Known follow-ups: a REST page from before a join is slow with history denied (a floor in messages::list would fix it); opaque member ids still reach other accounts with member names off (D-160); Android draws animated custom emoji as their first frame; chorus_core::emoji::valid_name is not in the FFI (Android has a regex copy). Before a gate or deploy from the main checkout: dot-source F:/DunBuild/chorus-env.ps1 first. Plan: docs/handoff/ui21-plan.md.
 
 ### SEC1: what is done and what is left
@@ -92,7 +92,7 @@ Deployed 2026-11-06; the live-DB audit found nothing. Left: the
 
 - [x] G1 `/metrics` and a many-devices load mode in the chaos harness; a baseline run recorded in NOTES (plan §2).
 - [x] G2 `Db` handle: one writer plus a pool of read-only WAL connections; `app.rs` split into sync, HTTP and jobs modules.
-- [ ] G3 Incremental digests per (scope, account), fan-out indexed by scope, bounded socket queue with paged catch-up, streamed blob downloads, concurrent pushes with a timeout; G1's numbers recorded again.
+- [~] G3 Incremental digests per (scope, account), fan-out indexed by scope, bounded socket queue with paged catch-up, streamed blob downloads, concurrent pushes with a timeout; G1's numbers recorded again.
 - [ ] G4 Offsite encrypted backups with a monthly restore check (D-165); per-account file quotas, disk alarm, `LimitNOFILE`, account suspension (D-167).
 - [ ] G5 Cold archive for superseded read marks and prefs (D-166): `scope.compact`, `archive/ops-<year>.db`, rebuild equality.
 

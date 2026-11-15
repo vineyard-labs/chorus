@@ -148,6 +148,12 @@ Learned so far:
   that break the document's own claim were confirmed against its text
   (`encryption-review-triage.md`). Board row E0b is the revision.
 - G1: done (4c38350). The server peaked at 1 477 MB on the 500 k run; the VPS has 955 MB.
+- G2: done (bca8a2c the split, a pure move; 4d0baf8 the `Db` handle; 68bbdc3 the numbers), so
+  **the `MERGED G2` condition of §1 is met**: lane B may edit server files its slice needs after
+  naming them in a `CONTRACT` message. Under review by Gemini 4 Argon; fixes, if any, land with
+  G3. REST reads no longer take the writer, but their tails did not improve, and on the one-core
+  VPS the pool cannot help until G3 moves SQLite off the async workers (NOTES, "Server and
+  SQLite").
 
 ## 8. Lane B: next step
 

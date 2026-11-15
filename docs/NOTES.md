@@ -193,6 +193,16 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   this task): "D-164/G2: `Db` has one writer and a configurable read-only WAL pool (default 2,
   2 MiB page cache each). Catch-up + peer registration + fan-out still share the writer, keeping
   per-connection order = seq order (`app/sync.rs`); private memory DBs serialize on the writer."
+- **The load numbers are from a 12-thread PC and the live server has one core** (2026-11-15,
+  orchestrator's review of G2). The server builds its runtime with `Runtime::new()`
+  (`main.rs:211`, `lib.rs:67`), which has one async worker per core, and nearly all SQLite runs
+  synchronously on those workers (six `spawn_blocking` uses in `app/http.rs`, none in
+  `app/sync.rs`). On the VPS that is one worker: while a catch-up runs its SQLite, no other
+  request is polled at all, whichever connection it would use, so G2's reader pool cannot help
+  there. It is also the likely reason the REST tails did not improve on the PC (run8). Two
+  consequences for G3: database work has to run on blocking threads, so the one core is
+  time-sliced between a catch-up and a read; and the load harness needs a VPS-shaped mode (the
+  server under test limited to one worker and one core) whose numbers are the ones that count.
 - Out of G2's scope: `exports::named_rows` calls `fronts::current` on exports' own read-only
   snapshot. If its named-front cache is invalid, that existing lazy repair can attempt a write
   and fail. Normal startup backfills caches, but the invalid-cache export case was not repaired
