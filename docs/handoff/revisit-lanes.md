@@ -173,6 +173,16 @@ Learned so far:
   free on 2026-11-15 after the caches of finished worktrees were deleted; a lane's Cargo target
   grows to about 7 GB and a seeded load database is about 1.8 KB an op. C: has about 6 GB; build
   nothing there. Check `Get-PSDrive F` before a load run or a first build and stop under 5 GB.
+- **One gate at a time, on a quiet machine.** With three checkouts building, the gate's timing
+  tests fail (sparse search, budget 150 ms, measured 157 and 264 ms beside another build).
+  Every gate, in every checkout, runs through `F:\DunBuild\chorus-gate.ps1 -EnvScript <the
+  checkout's env script> -Changed <base> -Log <path> -Holder <who>`: it takes the lock
+  `F:\DunBuild\revisit-scratch\gate.lock`, lets running compiles drain, runs `verify.py`,
+  releases the lock. Each `chorus-env-revisit*.ps1` waits before any command while someone
+  else holds the lock (a lock older than 25 minutes is stale). A load run takes the same
+  lock. A side checkout's env script also sets `CARGO_BUILD_JOBS=4`. The env scripts live
+  outside the repo, in `F:\DunBuild`: `chorus-env-revisit.ps1` (integration checkout),
+  `-b.ps1` (lane B), `-c.ps1` (lane A's side worktree).
 - `F:\DunBuild\target` (63 GB, last used 2026-10-16) is the Dun project's, not ours. Only the owner
   deletes it.
 - Kept because scripts name them: `chorus-target-deploy`, `chorus-gradle-deploy` (`deploy.ps1`),
