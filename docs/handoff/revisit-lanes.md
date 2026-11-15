@@ -138,6 +138,12 @@ Learned so far:
   checked against the text holds (the clash test picks its branch from unamended times while its
   folds use amended ones). Use it where the table says Argon, with the same limits on how much
   it reads.
+- **Codex's window is short too.** It hit its limit at 20:22 and again at about 23:50 on
+  2026-11-15, the second time after about 45 minutes of one implementation task plus lane B's two
+  review children; it comes back five hours after the window opened (23:05, then 04:05). Both
+  lanes share it. So one Codex task at a time across both lanes on the critical path, commits
+  after every numbered step, and a design pass that can go to the lane's own Opus goes there
+  while the orchestrator is only waiting (an unused Claude window is lost at its reset).
 - **`gpt-6.1-sol`, high, on a design revision** (I0b, 2026-11-15): went through 29 findings,
   rejected one as wrong and one as overstated with reasons, redesigned five rules instead of
   patching them, in about an hour.
