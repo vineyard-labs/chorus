@@ -1147,6 +1147,7 @@ impl Rig {
                 let verified =
                     chorus_server::digests::verify(&conn).expect("load: stored digests must equal full recomputes");
                 println!("verified {verified} stored scope/account digests against full recomputes at seq {seq}");
+                assert!(verified > 0, "load: no stored digest was checked; the cache was empty at verification");
                 for a in &self.seeded.accts {
                     let scopes = ingest::scopes_of(&conn, &a.id).unwrap();
                     let digests: BTreeMap<String, Digest> = scopes

@@ -1286,6 +1286,12 @@ fn leaks(log: &Path, deliveries: &[&Delivery], account_of: &dyn Fn(usize) -> Str
 fn converged(w: &World) -> Vec<String> {
     let conn = open_ro(&w.server.db(w.server.generation()));
     let mut problems = Vec::new();
+    conn.execute_batch("BEGIN").unwrap();
+    match chorus_server::digests::verify(&conn) {
+        Err(e) => problems.push(format!("cached digests differ from full refolds at quiescence: {e}")),
+        Ok(n) => println!("chaos: verified {n} stored digests at quiescence"),
+    }
+    conn.execute_batch("COMMIT").unwrap();
     for dev in &w.devs {
         let account = &w.accounts[dev.account].id;
         let name = &dev.name;
