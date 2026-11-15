@@ -1727,12 +1727,12 @@ Record the measurements in NOTES.md; if a budget fails, E1 says what to change b
 | Phase | Work | Done when |
 | --- | --- | --- |
 | **E1** Core | `chorus_core::seal` (classes, coordinates, bound values, AD, Padmé, envelope plan/finish/open/check) and `chorus_core::keys` (keyring, `due` with §4.11's rules, the space chain, recovery code, comparison codes, fingerprints, Shamir, wraps, MAC and signature statements, file layout); `authors` and `attachments` added to `REVISE_IMMUTABLE_FIELDS`; the `seal` feature with the ciphers (aes-gcm 0.10, hkdf 0.12, hmac 0.12, sha2 0.10, p256 0.14 `ecdh`+`ecdsa`+`pkcs8`; all already in the lockfile); wasm exports of the layouts and statements; UniFFI exports of the whole; `web/src/lib/seal/` on WebCrypto; the SW's AD builder and one-level unwrap | Every vector in `fixtures/crypto/` and `fixtures/keys/` passes on Rust, wasm in Node, UniFFI in the Android JVM tests and WebCrypto in vitest (the SW's JS on `ad.json`, `envelope.json`, `wrap.json`, `multi_envelope.json`); the fuzzers generate envelopes and never fail a projection; §10's measurements are in NOTES |
-| **E2** Root and devices | Seal keys, `key.root` with signing keys and `chain`, `key.wrap`, `key.device`, `key.recovery {code}`, `key.sealed`; the own-root checks (§4.2); Link with the fragment secret (the QR encoder moved into core); approving an existing device by the typed code; setup with the code; restore with the code; sign-out rotation of the root; `op.auth` stored and forwarded; `caps` and the gate | On the emulator and the web against an isolated demo server: a second device links by QR and reads; with both signed out, a third restores with the code; a build without `seal1` gets no envelope and its push is refused; privacy_audit a32, a37, and a47's root and device cases |
+| **E2** Root and devices | Seal keys registered after redeem, `key.root` with signing keys, `p`, `at`, `self`, `chain`, `mac` and `wraps`, sequential adoption, `key.wrap`, `key.device`, `key.recovery {code}`, `key.sealed`; the own-root checks (§4.2); Link with the fragment secret (the QR encoder moved into core); approving an existing device by the typed secret code with its tag and proof; recovery anchored in the code's secret; the new recovery code offered at sign-out; setup with the code; restore with the code; sign-out rotation of the root; `op.auth` stored and forwarded; `caps` and the gate | On the emulator and the web against an isolated demo server: a second device links by QR and reads; with both signed out, a third restores with the code; a build without `seal1` gets no envelope and its push is refused; privacy_audit a32, a37, and a47's root and device cases |
 | **E3** Private data | `P`; the internal space's epochs with grants to the account itself (`key.space_epoch`, `key.space_grant`); private posts (item keys under `P`), asides, members-only messages, `mentions`, prefs, drafts, stages, front notes, the private names (§2.2), private profile parts, sort keys, sigils, proxy tags; **files** of everything sealed here; `must_seal`/`stale_key`; device-side exports; the server's exports refused for sealed data | A scan of the demo database after writing a private entry, aside, pref, note and photo on a sealed account finds no canary text and no plain file bytes; a device's export equals the server's export of the same data on a plain copy of the account (fixture); privacy_audit a38, a44 |
-| **E4** Views and audiences | Views (§6.3); audience families with `members`, card keys, grants, `keys::due`; `auth` on the ops of §4.11 and on `POST /follows`; restated audiences; cards; posts' item keys; default handles from owning devices; feeds' three values; notifications rendered on devices (Android, web push, inbox) | privacy_audit a33–a35, a42, a46, a47's account cases and the extended reveal property test pass; a friend's profile and posts open offline; a follower's switch notification from a sealed account shows names on Android and in web push |
-| **E5** Spaces | Signed space epochs (start, leave, join without history, sign-out) and grants, the chain of §4.11, space card keys, the owner's Seal now with its list, sealed-scope memory, guests, files in spaces | Two accounts chat on an isolated demo with the server holding only ciphertext (scan); a removed member's keys don't open a message written after; a joiner without `history` can't open earlier ciphertext of that epoch; privacy_audit a36, a47's space cases, a49; the chaos test (SYNC §9.3) runs with key ops and envelopes |
+| **E4** Views and audiences | Views (§6.3), with `key.audience` filtered for other accounts; audience snapshots with `as_of`; "Only us" for an audience with no authenticated op; new item keys on an edit after a revocation; audience families with `members`, card keys, grants, `keys::due`; `auth` on the ops of §4.11 and on `POST /follows`; restated audiences; cards; posts' item keys; default handles from owning devices; feeds' three values; notifications rendered on devices (Android, web push, inbox) | privacy_audit a33–a35, a42, a46, a47's account cases and the extended reveal property test pass; a friend's profile and posts open offline; a follower's switch notification from a sealed account shows names on Android and in web push |
+| **E5** Spaces | Signed space epochs (start, leave, join without history, revoke) with their `after` and `grants`, grants delivered to every member, the checkpoints and chain of §4.11, space card keys, the owner's Seal now with its list, sealed-scope memory, guests, files in spaces | Two accounts chat on an isolated demo with the server holding only ciphertext (scan); a removed member's keys don't open a message written after; a joiner without `history` can't open earlier ciphertext of that epoch; privacy_audit a36, a47's space cases, a49; the chaos test (SYNC §9.3) runs with key ops and envelopes |
 | **E6** Seal in place | `/ops/{id}/seal`, `/ops/seal` with files, `resealed` frames and cursor with the compare, history epochs, projections regenerated, FTS dropped, plain blobs deleted, `secure_delete`, checkpoint and `VACUUM`, `seal-status` with `--scan`, the deletion script | On a copy of the live database: the run completes, the scan finds no plain content for sealed accounts, no free pages and an empty WAL, and lists the rest; a backup taken after is restored and scanned; the owner runs the deletion; privacy_audit a39, a45 |
-| **E7** Friends | `key.recovery {shares}`, `key.share`, requests and releases (their wrap and the subset search), the typed comparison code, the request shown and cancellable on the account's own devices | A restore with 2 of 3 friends on a demo; releases open only on the new device; privacy_audit a41, a48 |
+| **E7** Friends | `key.recovery {shares}`, `key.share`, requests and releases (`recovery_release` records, their wrap and the subset search), the typed secret code and its `request` tag, the anchor under `Kf`, the request shown and cancellable on the account's own devices | A restore with 2 of 3 friends on a demo; releases open only on the new device; privacy_audit a41, a48 |
 | **E8** Tokens | Content tokens with `key.token`, `chorus-open`, the overlay fragment key, webhooks and SSE with envelopes | A webhook consumer reads a message through the helper; the overlay shows names; revoking the token rotates; privacy_audit a40, a43 |
 
 ### 11.2 Fixtures (`fixtures/crypto/`, `fixtures/keys/`, `fixtures/notify/`)
@@ -1880,17 +1880,31 @@ request shown to the account, D-224 typed 80-bit comparison codes, D-225 files a
 sealing in place, D-226 devices remember sealed chats, D-227 the byte layouts, D-228 attachments
 and cards, D-229 epochs written alone, D-230 outbox, restore window and resealed copies, D-231 the
 service worker's unwrap, D-232 the claim narrowed. D-222, D-223, D-224 and D-232 change what
-people see and are the agent's proposals for the owner (open points 19 to 22).
+people see and are the agent's proposals for the owner (open points 19 to 22). E0b round 2
+(2026-11-16, for the review of the revision): D-233 the round-2 byte layouts, D-234 roots adopted
+one at a time, D-235 recovery release records, D-236 push copies with their bound values, D-237
+the private key's id in `key.root`, D-238 revoking root changes, D-239 exports cleared, D-240 root
+statements with `self`, `chain`, `mac` and `at`, D-241 pinning whole statements, D-242 only
+authenticated ops widen sealing, D-243 audience snapshots with `as_of`, D-244 signatures checked
+with their own epoch's key, D-245 space checkpoints in each account, D-246 the live chain by
+`after`, D-247 grants to every member, D-248 epoch records with their own wraps, D-249 secret
+comparison codes and the approval proof, D-250 the recovery anchor, D-251 new item keys after a
+revocation, D-252 filtered key views, D-253 the claim's steps named. D-242, D-249, D-250 and D-253
+change what people see and are the agent's proposals (open points 23, 19, 24, 22).
 
 Docs each phase updates: DATA_MODEL §2–§4 (classes, new kinds and tables including `key.token`
-and `key.sealed`, `op.auth`, `mentions`, `keys`, the bound values, `REVISE_IMMUTABLE_FIELDS`),
+and `key.sealed` as a checkpoint, `key.root`'s `p`, `at`, `self`, `mac` and `wraps`, `key.space_epoch`'s
+`after`, `grants` and `at`, `key.audience.as_of`, `key.wrap.proof`, `recovery_release`, `post.edit.keys`, `op.auth`, `mentions`, `keys`, the bound values, `REVISE_IMMUTABLE_FIELDS`),
 SYNC §1 invariant 4, §2 (the op's optional `auth`), §4.2, §4.3 (the `follow` view carries a
 request's `auth`), §6.2 (`caps`, `reseal`, `resealed`, views), §7.3 (the epoch check inside the
-restore window), §8, §9.1, API (§2 seal keys and links, keys with signing keys and `chain`,
+restore window), §8, §9.1, API (§2 seal keys registered after redeem with `approve` tags, links,
+`GET /accounts/{id}/keys` with `p`, `at` and `self`, recovery requests with `tag` and release
+records, keys with signing keys and `chain`,
 `POST /follows` with `auth`, recovery requests cancelled by the account, seal endpoints with
-files, exports, tokens), NOTIFICATIONS §1, §5, §7 (payloads with `attachments`, the
-`recovery_request` kind), CLIENTS (keyring storage, pins, sealed scopes, setup, typed codes,
-recovery screens), OPS (seal-status `--scan`, `secure_delete`, the vacuum, backups), SPEC (§1
+files, exports, tokens), NOTIFICATIONS §1, §5, §7 (payloads with `attachments`, card copies with their coordinates and
+avatar hash, the `recovery_request` kind; §5 notes that a follower sees an audience epoch change), CLIENTS (keyring storage, pins, sealed scopes, setup, typed codes,
+recovery screens, "Only us", the new recovery code at sign-out), OPS (seal-status `--scan` with
+the exports directory, `secure_delete`, the vacuum, backups), SPEC (§1
 exclusions: E2E no longer excluded), README (§1.4).
 
 ## 13. Open points
