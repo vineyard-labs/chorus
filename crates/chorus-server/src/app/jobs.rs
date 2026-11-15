@@ -77,16 +77,16 @@ fn run_notifier(state: AppState) {
                     }
                 }
             };
-            // send without holding the database lock
-            let (targets, ntfy) = (state.cfg.security.webhook_targets(), state.cfg.push.ntfy_url.clone());
-            for o in pushes {
-                let started = std::time::Instant::now();
-                let sent = crate::push::send(&o, targets, ntfy.as_deref()).await;
-                crate::push::note_metrics(&o, &sent, started.elapsed());
-                if let Err(e) = crate::push::record(&state.db.write(Class::Notifier), &o.device_id, &sent) {
-                    tracing::error!(error = %e, "push: can't record outcome");
-                }
-            }
+            // send without holding the database lock, at most `push.concurrency` devices at a time,
+            // each with `push.timeout_seconds` (push::deliver)
+            crate::push::deliver(
+                &state.db,
+                pushes,
+                state.cfg.security.webhook_targets(),
+                state.cfg.push.ntfy_url.as_deref(),
+                state.cfg.push.limits(),
+            )
+            .await;
         }
     });
 }

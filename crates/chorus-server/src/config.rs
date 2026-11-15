@@ -51,6 +51,17 @@ pub struct Push {
     /// A Firebase service-account JSON: phones without a push app get instant push through FCM
     /// (fcm.rs, D-096). Readable by the service only.
     pub fcm_service_account: Option<PathBuf>,
+    /// Pushes sent at once, one per device (SCALING §2), 1..=64. Default 4.
+    pub concurrency: Option<usize>,
+    /// Seconds one push may take before it counts as a failed push, 1..=300. Default 10.
+    pub timeout_seconds: Option<u64>,
+}
+
+/// How the notifier sends a batch (SCALING §2), with their defaults applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PushLimits {
+    pub concurrency: usize,
+    pub timeout: std::time::Duration,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -157,6 +168,15 @@ impl Default for Server {
     }
 }
 
+impl Push {
+    pub fn limits(&self) -> PushLimits {
+        PushLimits {
+            concurrency: self.concurrency.unwrap_or(4).clamp(1, 64),
+            timeout: std::time::Duration::from_secs(self.timeout_seconds.unwrap_or(10).clamp(1, 300)),
+        }
+    }
+}
+
 impl Default for Backup {
     fn default() -> Self {
         Backup { dir: None, time: "04:00".into(), keep_daily: 14, keep_weekly: 8, keep_monthly: 12 }
@@ -237,6 +257,28 @@ mod tests {
         let limits = c.security.sync_limits();
         assert_eq!((limits.per_account, limits.per_address), (20, 30));
         assert_eq!((limits.frame_burst, limits.frames_per_second), (200.0, 50.0));
+    }
+
+    /// SCALING §2: the notifier's push batch has bounds that suit one core, and values outside the
+    /// documented ranges are clamped rather than refused (a config typo must not stop the server).
+    #[test]
+    fn push_limits_default_for_one_core_and_clamp() {
+        let limits = Push::default().limits();
+        assert_eq!(limits.concurrency, 4);
+        assert_eq!(limits.timeout, std::time::Duration::from_secs(10));
+        let c: Config = toml::from_str(
+            r#"
+            [push]
+            concurrency = 9
+            timeout_seconds = 2
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.push.limits(), PushLimits { concurrency: 9, timeout: std::time::Duration::from_secs(2) });
+        let c: Config = toml::from_str("[push]\nconcurrency = 0\ntimeout_seconds = 0").unwrap();
+        assert_eq!(c.push.limits(), PushLimits { concurrency: 1, timeout: std::time::Duration::from_secs(1) });
+        let c: Config = toml::from_str("[push]\nconcurrency = 400\ntimeout_seconds = 9000").unwrap();
+        assert_eq!(c.push.limits(), PushLimits { concurrency: 64, timeout: std::time::Duration::from_secs(300) });
     }
 }
 

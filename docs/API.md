@@ -611,10 +611,10 @@ time (`chorus_db_lock_wait_seconds`, `chorus_db_lock_hold_seconds`) and the read
 snapshot hold time (`chorus_db_reader_wait_seconds`, `chorus_db_reader_hold_seconds`), each by
 class (`catchup`, `ingest`, `rest_read`, `rest_write`, `notifier`, `blob`, `other`),
 connected peers and open sockets (signed in or not), hello and catch-up duration and size, socket
-queue depth, digest time, fan-out time and peers visited, notification lag and push delivery time by
-transport (`fcm`, `webpush`, `ntfy`), ops accepted, duplicate and rejected, ingest batch time, blob
-bytes served, and the process's resident memory (Linux), database and WAL size, op count and free
-disk. Nothing in it names an account, device, handle or scope. Scrape it with an admin device's
+queue depth, digest time, fan-out time and peers visited, notification lag and push delivery time,
+outcome and timeouts by transport (`fcm`, `webpush`, `ntfy`), ops accepted, duplicate and rejected,
+ingest batch time, blob bytes served, and the process's resident memory (Linux), database and WAL
+size, op count and free disk. Nothing in it names an account, device, handle or scope. Scrape it with an admin device's
 session token as the bearer (Prometheus `authorization.credentials`); a session slides on use, so
 a scrape every minute keeps it alive. It is the same token check as `/admin/health`, so a public
 server never serves it to an ordinary account or an anonymous caller.

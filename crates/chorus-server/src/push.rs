@@ -363,8 +363,9 @@ pub async fn send(o: &Outbound, targets: WebhookTargets, ntfy_url: Option<&str>)
     }
 }
 
-/// Count a delivery attempt in the metrics (by transport and outcome; no device is named).
-pub fn note_metrics(o: &Outbound, sent: &Sent, took: std::time::Duration) {
+/// Count a delivery attempt in the metrics (by transport and outcome; no device is named). A push
+/// that timed out is counted as the failed attempt it is recorded as, and also as a timeout.
+pub fn note_metrics(o: &Outbound, sent: &Sent, took: std::time::Duration, timed_out: bool) {
     use crate::metrics::Transport;
     let transport = if o.endpoint.starts_with("fcm:") {
         Transport::Fcm
@@ -379,6 +380,9 @@ pub fn note_metrics(o: &Outbound, sent: &Sent, took: std::time::Duration) {
         Sent::Failed => 2,
     };
     crate::metrics::get().push_sent(transport, outcome, took);
+    if timed_out {
+        crate::metrics::get().push_timeout(transport);
+    }
 }
 
 /// Record the outcome: gone endpoints are cleared; repeated failures are counted.
@@ -394,6 +398,56 @@ pub fn record(conn: &Connection, device_id: &str, sent: &Sent) -> anyhow::Result
         }
     };
     Ok(())
+}
+
+/// Send a batch: at most `limits.concurrency` devices at once, `limits.timeout` for each push, and
+/// every outcome recorded by [`record`] as before. One device's pushes go out in the order they
+/// were prepared — a later notification must never overtake an earlier one to the same phone —
+/// while different devices are independent, which is what a slow or silent endpoint used to
+/// hold up (SCALING §2). No database guard is held across a send: each outcome takes the writer
+/// on its own, after its push finished.
+///
+/// A timeout becomes [`Sent::Failed`], the failure an unreachable endpoint already gets: the
+/// device's `push_failures` grows, and the next notification tries again. Nothing new is retried.
+pub async fn deliver(
+    db: &crate::db::Db,
+    pushes: Vec<Outbound>,
+    targets: WebhookTargets,
+    ntfy_url: Option<&str>,
+    limits: crate::config::PushLimits,
+) {
+    // one list per device, in the order the notifier decided them
+    let mut groups: Vec<Vec<Outbound>> = Vec::new();
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for o in pushes {
+        match seen.get(&o.device_id) {
+            Some(&i) => groups[i].push(o),
+            None => {
+                seen.insert(o.device_id.clone(), groups.len());
+                groups.push(vec![o]);
+            }
+        }
+    }
+    let concurrent = limits.concurrency.max(1);
+    use futures_util::StreamExt as _;
+    futures_util::stream::iter(groups)
+        .for_each_concurrent(concurrent, |device| async move {
+            for o in device {
+                let started = std::time::Instant::now();
+                let (sent, timed_out) = match tokio::time::timeout(limits.timeout, send(&o, targets, ntfy_url)).await {
+                    Ok(sent) => (sent, false),
+                    Err(_) => {
+                        tracing::warn!(device = %o.device_id, "push: endpoint did not answer in time");
+                        (Sent::Failed, true)
+                    }
+                };
+                note_metrics(&o, &sent, started.elapsed(), timed_out);
+                if let Err(e) = record(&db.write(crate::metrics::Class::Notifier), &o.device_id, &sent) {
+                    tracing::error!(error = %e, "push: can't record outcome");
+                }
+            }
+        })
+        .await;
 }
 
 /// The receiving side of RFC 8291 (what the Android app does). Used by tests and diagnostics.

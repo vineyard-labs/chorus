@@ -1,0 +1,228 @@
+//! Push delivery (SCALING §2, G3b): a batch goes out with a bounded number in flight and a
+//! timeout per push, so one endpoint that never answers can't hold up the others, and one
+//! device's pushes still arrive in the order they were decided.
+
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use chorus_server::config::{Config, PushLimits, WebhookTargets};
+use chorus_server::{app, db, metrics, push};
+use p256::elliptic_curve::sec1::ToSec1Point;
+use serde_json::{Value, json};
+
+const ACCOUNT: &str = "alice";
+const AUTH: [u8; 16] = [8; 16];
+
+/// A local push service: it counts what is in flight and records arrival and completion.
+#[derive(Default)]
+struct Stats {
+    active: usize,
+    peak: usize,
+    arrivals: Vec<(String, Instant)>,
+    done: Vec<(String, Vec<u8>)>,
+    answered: usize,
+}
+
+/// Decrements on drop, so a request the sender abandons (a timeout) still leaves the count right.
+struct Active(Arc<Mutex<Stats>>);
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().active -= 1;
+    }
+}
+
+async fn answer(
+    State(stats): State<Arc<Mutex<Stats>>>,
+    Path((mode, device)): Path<(String, String)>,
+    body: axum::body::Bytes,
+) -> StatusCode {
+    let delay = {
+        let mut s = stats.lock().unwrap();
+        s.active += 1;
+        s.peak = s.peak.max(s.active);
+        s.arrivals.push((device.clone(), Instant::now()));
+        s.answered += 1;
+        match mode.as_str() {
+            "stuck" => Duration::from_secs(60),
+            "slow" => Duration::from_millis(120),
+            // only the first push to this endpoint is slow, so a sender that keeps one device's
+            // pushes in order shows them completing in that order
+            "first-slow" if s.answered == 1 => Duration::from_millis(200),
+            _ => Duration::ZERO,
+        }
+    };
+    let _active = Active(stats.clone());
+    tokio::time::sleep(delay).await;
+    stats.lock().unwrap().done.push((device, body.to_vec()));
+    StatusCode::OK
+}
+
+struct Endpoint {
+    base: String,
+    stats: Arc<Mutex<Stats>>,
+    key: p256::SecretKey,
+}
+
+impl Endpoint {
+    async fn start() -> Endpoint {
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let router =
+            axum::Router::new().route("/push/{mode}/{device}", axum::routing::post(answer)).with_state(stats.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        Endpoint { base, stats, key: p256::SecretKey::from_slice(&[5; 32]).unwrap() }
+    }
+
+    fn endpoint(&self, mode: &str, device: &str) -> String {
+        format!("{}/push/{mode}/{device}", self.base)
+    }
+
+    fn stats(&self) -> std::sync::MutexGuard<'_, Stats> {
+        self.stats.lock().unwrap()
+    }
+}
+
+/// A server state whose account has these devices registered on this endpoint: `(id, mode)`.
+fn state_with(endpoint: &Endpoint, devices: &[(String, &str)]) -> app::AppState {
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    db::set_meta(&conn, "instance_id", "push-delivery-test").unwrap();
+    conn.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1,'person','alice',0)", [ACCOUNT])
+        .unwrap();
+    let p256dh = push::b64url(endpoint.key.public_key().to_sec1_point(false).as_bytes());
+    for (id, mode) in devices {
+        conn.execute(
+            "INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at)
+             VALUES (?1,?2,?1,?1,'android','k',0)",
+            rusqlite::params![id, ACCOUNT],
+        )
+        .unwrap();
+        let registration = push::Registration {
+            endpoint: endpoint.endpoint(mode, id),
+            p256dh: p256dh.clone(),
+            auth: push::b64url(&AUTH),
+        };
+        push::register(&conn, id, &registration).unwrap();
+    }
+    let mut cfg = Config::default();
+    // a local endpoint: the test's own service, never a real one
+    cfg.security.webhook_targets = Some(WebhookTargets::Any);
+    cfg.server.data_dir = std::env::temp_dir().join(format!("chorus-push-{}", rand::random::<u64>()));
+    app::Shared::new(conn, cfg).unwrap()
+}
+
+fn devices(prefix: &str, mode: &'static str, count: usize) -> Vec<(String, &'static str)> {
+    (0..count).map(|i| (format!("{prefix}-{i}"), mode)).collect()
+}
+
+fn prepared(state: &app::AppState, text: &str) -> Vec<push::Outbound> {
+    let payload =
+        json!({"t": "test", "id": format!("test-{text}"), "account_id": ACCOUNT, "title": "Chorus", "text": text});
+    push::prepare(&state.db.read(metrics::Class::Other), ACCOUNT, &payload).unwrap()
+}
+
+fn failures(state: &app::AppState, device: &str) -> i64 {
+    state
+        .db
+        .read(metrics::Class::Other)
+        .query_row("SELECT push_failures FROM device WHERE id = ?1", [device], |r| r.get(0))
+        .unwrap()
+}
+
+fn timeouts() -> u64 {
+    metrics::get().push_timeouts[metrics::Transport::Ntfy as usize].load(Ordering::Relaxed)
+}
+
+/// One endpoint that never answers must not delay the others past its own timeout, and it is
+/// recorded failed — the same state an unreachable endpoint reaches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_silent_endpoint_does_not_hold_up_the_others() {
+    let e = Endpoint::start().await;
+    let mut all = vec![("stuck".to_string(), "stuck")];
+    all.extend(devices("fast", "fast", 6));
+    let state = state_with(&e, &all);
+    let pushes = prepared(&state, "hello");
+    assert_eq!(pushes.len(), 7);
+
+    let before = timeouts();
+    let timeout = Duration::from_millis(600);
+    let request = Instant::now();
+    push::deliver(&state.db, pushes, WebhookTargets::Any, None, PushLimits { concurrency: 4, timeout }).await;
+    let elapsed = request.elapsed();
+
+    let stats = e.stats();
+    let arrivals: Vec<Instant> =
+        stats.arrivals.iter().filter(|(device, _)| device != "stuck").map(|(_, at)| *at).collect();
+    assert_eq!(arrivals.len(), 6, "every other device was tried");
+    let last = arrivals.iter().max().unwrap().duration_since(request);
+    assert!(last < timeout, "a push to a healthy endpoint waited {last:?}, the timeout is {timeout:?}");
+    assert_eq!(stats.done.iter().filter(|(device, _)| device != "stuck").count(), 6, "all six completed");
+    drop(stats);
+    assert!(elapsed >= timeout, "the silent endpoint was only given up on after {elapsed:?}");
+    assert_eq!(failures(&state, "stuck"), 1, "a timeout is a failed push, as for an unreachable endpoint");
+    for (id, _) in devices("fast", "fast", 6) {
+        assert_eq!(failures(&state, &id), 0, "{id} delivered");
+    }
+    assert!(timeouts() > before, "the timeout is counted");
+    state.shutdown();
+}
+
+/// No more than `concurrency` pushes are in flight at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_in_flight_bound_is_respected() {
+    let e = Endpoint::start().await;
+    let state = state_with(&e, &devices("slow", "slow", 8));
+    let pushes = prepared(&state, "hello");
+    assert_eq!(pushes.len(), 8);
+    push::deliver(
+        &state.db,
+        pushes,
+        WebhookTargets::Any,
+        None,
+        PushLimits { concurrency: 3, timeout: Duration::from_secs(5) },
+    )
+    .await;
+    let stats = e.stats();
+    assert_eq!(stats.done.len(), 8, "all eight delivered");
+    assert!(stats.peak <= 3, "peak in flight was {}", stats.peak);
+    assert!(stats.peak > 1, "the batch went out one at a time, so the bound was never tested");
+    drop(stats);
+    state.shutdown();
+}
+
+/// Two notifications to one device arrive in the order they were decided: the second is not
+/// started until the first is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_pushes_to_one_device_arrive_in_order() {
+    let e = Endpoint::start().await;
+    let state = state_with(&e, &[("phone".to_string(), "first-slow")]);
+    let first = prepared(&state, "first");
+    let second = prepared(&state, "second");
+    assert_eq!((first.len(), second.len()), (1, 1));
+    let pushes: Vec<push::Outbound> = first.into_iter().chain(second).collect();
+    push::deliver(
+        &state.db,
+        pushes,
+        WebhookTargets::Any,
+        None,
+        PushLimits { concurrency: 4, timeout: Duration::from_secs(5) },
+    )
+    .await;
+    let stats = e.stats();
+    assert_eq!(stats.done.len(), 2);
+    let texts: Vec<String> = stats
+        .done
+        .iter()
+        .map(|(_, body)| {
+            let plain = push::decrypt(&e.key, &AUTH, body).expect("the device's key decrypts it");
+            serde_json::from_slice::<Value>(&plain).unwrap()["text"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(texts, ["first", "second"]);
+    drop(stats);
+    state.shutdown();
+}

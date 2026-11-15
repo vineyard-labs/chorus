@@ -179,6 +179,7 @@ pub struct Metrics {
     pub notify_lag: Hist,
     pub push_seconds: [Hist; 3],
     pub push_total: [[AtomicU64; 3]; 3],
+    pub push_timeouts: [AtomicU64; 3],
     pub ops_accepted: AtomicU64,
     pub ops_duplicate: AtomicU64,
     pub ops_rejected: AtomicU64,
@@ -212,6 +213,7 @@ static METRICS: Metrics = Metrics {
     notify_lag: Hist::time(),
     push_seconds: [const { Hist::time() }; 3],
     push_total: [const { [const { AtomicU64::new(0) }; 3] }; 3],
+    push_timeouts: [const { AtomicU64::new(0) }; 3],
     ops_accepted: AtomicU64::new(0),
     ops_duplicate: AtomicU64::new(0),
     ops_rejected: AtomicU64::new(0),
@@ -231,6 +233,13 @@ impl Metrics {
     pub fn push_sent(&self, t: Transport, outcome: usize, took: Duration) {
         self.push_seconds[t as usize].observe_time(took);
         self.push_total[t as usize][outcome.min(2)].fetch_add(1, Relaxed);
+    }
+
+    /// A push the endpoint never answered. It is also counted as a failed push: a timeout is the
+    /// failure an unreachable endpoint already gets, and this counter is the one thing that tells
+    /// the two apart.
+    pub fn push_timeout(&self, t: Transport) {
+        self.push_timeouts[t as usize].fetch_add(1, Relaxed);
     }
 
     /// A socket's writer saw `depth` frames waiting behind the one it just took.
@@ -381,6 +390,15 @@ pub fn render(live: &Live) -> String {
             );
         }
     }
+    header(
+        &mut o,
+        "chorus_push_timeouts_total",
+        "Pushes that got no answer before their timeout, by transport (also counted as failed).",
+        "counter",
+    );
+    for (i, t) in TRANSPORTS.iter().enumerate() {
+        let _ = writeln!(o, "chorus_push_timeouts_total{{transport=\"{t}\"}} {}", m.push_timeouts[i].load(Relaxed));
+    }
 
     header(&mut o, "chorus_ops_total", "Ops offered to ingest, by result.", "counter");
     let _ = writeln!(o, "chorus_ops_total{{result=\"accepted\"}} {}", m.ops_accepted.load(Relaxed));
@@ -398,7 +416,7 @@ pub fn render(live: &Live) -> String {
     header(
         &mut o,
         "chorus_blob_download_seconds",
-        "A blob download, from the request to the body being built.",
+        "A blob download, from the request to the last chunk sent (or the client leaving).",
         "histogram",
     );
     m.blob_seconds.write(&mut o, "chorus_blob_download_seconds", "");

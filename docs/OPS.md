@@ -74,6 +74,8 @@ ntfy_url = "https://ntfy.vayne.garden"      # UnifiedPush distributor
 # ntfy_token = "…"                           # if ntfy has auth enabled
 # fcm_service_account = "/etc/chorus/fcm-service-account.json"   # Firebase service account (D-096);
 #   root:chorus 0640. With it, /server lists "fcm" and phones without a push app register FCM tokens.
+# concurrency = 4                            # pushes sent at once, one per device (SCALING §2); 1..=64
+# timeout_seconds = 10                       # a push with no answer by then is a failed push; 1..=300
 
 [backup]
 dir = "C:/Users/pcuser/selfhost/chorus/backups"
