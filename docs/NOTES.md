@@ -166,6 +166,210 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   so back it up before editing it on the server.
 - HTTP push/pull sync fallback is specified in SYNC.md but not implemented.
 
+## Load baseline
+
+G1, 2026-11-15, gpt-6.1-sol. Local Windows 11 Pro (10.0.26200), AMD Ryzen 5 5600X
+(6 cores / 12 threads), 48 GiB RAM. `gate` profile, real server in a separate process, real
+WebSockets and the core client engine; the harness keeps op-id hashes/digests rather than full
+client projections. Loopback networking; no UI rendering, phone, tailnet or VPS measurement.
+Build environment: `F:\DunBuild\chorus-env-revisit.ps1`, target `chorus-target-handles`.
+
+### The run5 mismatch was an unfinished harness check
+
+The old final loop sent a pull for every scope, slept 1.5 s and stopped as soon as all outboxes
+were empty. An author's ack does not mean another socket has consumed that op; nor does sending
+a pull mean its final `caught` has returned. Full-run server verification was also off by default.
+
+The XOR of run5's 925-op and 924-op digests identifies exactly one id: SHA-256's first 16 bytes
+match `01a1de1f-5bdd-7768-a215-9d2c371fd041`. A read-only query of run5's database found:
+
+- Scope `space:01a13e5e-230f-7087-aac9-6087be83d895`, seq **513176**, the last accepted op.
+- Kind `message.send`, text `written offline`, author account **465** (`a0465`), device
+  `01a13e5e-230f-7d02-a514-2c769e3a4a29` (harness device 1395).
+- Created offline at `1794727959517`, received at `1794728023582` (Unix milliseconds). This is
+  scenario e's queued write, after account 458 had connected, not a missing seeded-history op.
+  The recipient's exact connect timestamp was not logged in run5; the test orders every cold
+  connect, then scenario a, before creating these offline writes for e.
+
+`settle_waits_for_inbound_with_empty_outboxes` reproduces that condition on a real server with
+3 accounts, 6 devices and 60 history ops: it pauses a recipient's inbound stream while commands
+still run, lets its sibling's write be acked, and proves the outboxes are all empty while their
+digests differ. The new check observes the lag and passes only after the recipient resumes;
+the initial run needed 7 rounds (5 lagging), 0.68 s, with **no pull, reconnect or repair**.
+The full run below likewise checks passive delivery, instead of covering up a lost op with a pull.
+
+The check now compares each device's complete scope map to a read-only, transactionally
+consistent server snapshot, using `scopes_of` and `visible_digest_in` for its account. It requires
+two matching rounds at the same max op seq, within 120 s, with no pending/rejected ops, repairs or
+unexpected closes. Targets are reused only while the append-only log's max seq is unchanged.
+Server digest verification is mandatory at all sizes. All of this validation happens after the
+scenario metrics, outside their timings. No server or core code changed.
+
+### Dataset and seed cost
+
+The preserved seed is `F:\DunBuild\revisit-scratch\seed-500k`: **500 accounts, 1 500 devices,
+1 124 spaces, 500 000 history ops, 509 826 total ops**, **942 985 216 bytes** of checkpointed DB
+(1.85 KB per logged op). SHA-256:
+`131072401d411267eb9bd008c48fae3ab4e2285faa324b0ee0b3910fa37fd8d3`.
+Run copies never open this seed for writing. The seed's manifest contains local test sessions;
+do not publish it. Setup is dated 31 days before seeding, so the 60-day sessions have about
+29 days remaining when created.
+
+Run5 created this seed in **1 568.7 s (26.1 min)**, including **808.5 s** processing the notifier
+in virtual time. That is **319 history ops/s** including the notifier and setup, or approximately
+**658 history ops/s** excluding notifier time. The saved log reports rounded per-kind means for
+each 20k-op window, not exact whole-run sums; the unweighted averages below are labelled as such.
+The harness now also prints exact cumulative per-kind counts/times for future fresh seeds.
+
+| History kind | Count | Mean of 25 window means, ms/op | Window mean range, ms/op | Last 20k, ms/op |
+| --- | ---: | ---: | ---: | ---: |
+| `front.switch` | 10 051 | 3.982 | 3.27–4.35 | 3.95 |
+| `message.send` | 370 311 | 1.486 | 1.38–1.56 | 1.46 |
+| `message.edit` | 19 803 | 1.099 | 1.00–1.16 | 1.07 |
+| `reaction.add` | 49 845 | 0.260 | 0.24–0.28 | 0.26 |
+| `read.mark` | 49 990 | 0.238 | 0.20–0.25 | 0.24 |
+
+The other 9 826 ops are account/member/channel/space/follow setup. The history is weighted toward
+group hubs and a few heavy accounts; follows form hubs and rings, with home spaces, shared clubs,
+small crews and DMs. The notifier is drained every 2k ops and at the end, rather than leaving an
+unrealistic month-long pending backlog (which previously made switches 14 ms at 20k and 89 ms
+at 100k). Its drain cost still grows substantially over this dataset.
+
+**Why 500k rather than D-164's 2 M:** this captures the current bottlenecks before G2/G3 using an
+already expensive preserved seed. The 500k seed alone took 26 minutes, with growing notifier
+cost; a 2 M DB would be roughly 3.7 GB, plus a run copy and build artifacts on the disk shared by
+two lanes. F: had 23.6 GiB free before this run; the stop floor is 5 GB. This was a baseline-size
+choice, not a claim that 2 M was impossible or tested. **D-164's 2 M target remains unmet.**
+
+### Full run (run6)
+
+The command in OPS.md's "Load mode" section reused that seed, with the full defaults except
+`CHORUS_LOAD_OPS=500000`: cold waves of 100 devices, 30 s at 100 messages/s. The real server
+used its normal single-connection database lock; the test config disables request/frame limits
+and the per-address socket cap so those do not throttle a loopback fleet. No build or gate ran
+concurrently with the measurements.
+
+**Passed in 414.28 s** (including startup, idle read sampling and final verification; seeding
+was reused). All **1 500 devices** matched the server's **3 330 (account, scope) digests**
+(9 990 device/scope comparisons per round), twice at the same server op seq. Final verification
+took **26.92 s**, two matching rounds, zero lagging rounds, **zero pending/rejected ops, zero
+repairs, zero unexpected closes**. This run needed no extra delivery time or pulls after e;
+the delayed-recipient test above exercises the wait when it is needed. Run5's exact lost-frame
+timing cannot be replayed after that process exited, but its identified final write and the
+small regression establish the harness race; no persistent delivery failure reproduced.
+
+Server peak working set: **1 474.4 MB after cold sync, 1 476.5 MB at the end** (decimal MB,
+Windows `PeakWorkingSet64`, server process only). Final `/metrics` DB size: **949 620 736 bytes**.
+The successful run removed its database copy; run5's copy was also removed after the read-only
+investigation. The original seed's SHA-256 above was identical before and after run6. Logs and
+JSON remain in `F:\DunBuild\revisit-scratch\run6.log` / `run6.jsonl`; all the headline data is
+also recorded below so a handoff does not depend on those scratch files.
+
+The printed table (ms; digest columns are count × mean ms):
+
+```text
+scenario        wall s    p50 ms   p95 ms   p99 ms   max ms   busy%  waitp50  waitp95  waitp99  holdp95   dig-filt dig-plain
+cold            205.98   11133.9  14383.1  15007.4  16277.1     100  2500.00  2500.00  2500.00   250.00  5490x11.1 4500x 0.6
+a                69.85   36616.7  66377.2  69022.2  69770.5     100  1000.00  1000.00  1000.00   100.00  5490x11.0 4500x 0.6
+c                30.01      27.4     85.3    134.7    616.5      83     0.05   100.00   250.00    10.00     0x 0.0    0x 0.0
+b                 1.02     656.8    656.8    656.8    656.8     123    50.00   250.00   500.00    10.00     5x12.1    3x 5.6
+d:channel_page    1.02      49.5     89.5     89.5     89.5       0     0.00     0.00     0.00     0.00     0x 0.0    0x 0.0
+d:follower_view   1.02      54.3    146.7    146.7    146.7       0     0.00     0.00     0.00     0.00     0x 0.0    0x 0.0
+d:profile         1.02      64.6    255.2    255.2    255.2       0     0.00     0.00     0.00     0.00     0x 0.0    0x 0.0
+e                73.27   35401.4  68930.5  72325.6  73138.8     100   500.00  1000.00  1000.00   100.00  5490x11.1 4500x 0.6
+```
+
+`cold` is initial sync of the fleet in waves; `a` is a simultaneous connect storm with current
+replicas; `c` measures message send-to-receive; `b` is a brand-new device of account 0 catching
+up while others send; `d:*` are REST samples during b; `e` reconnects all devices at once, 300
+with one offline message each. Reconnect latencies end at initial `caught`, before the final
+all-device convergence check; they are not full offline-outbox drain times.
+
+Lock classes from the scenario `/metrics` deltas (not percentages of CPU). Unlisted classes
+had no measured acquisitions; the REST work in d is included in b's metrics, so d's zeros are
+**not independent measurements** of its locks/digests/fan-out/queues.
+
+| Scenario | Class | Hold total s | Wait p95 ms | Hold p95 ms | Holds |
+| --- | --- | ---: | ---: | ---: | ---: |
+| cold | catchup | 205.234 | 2500 | 250 | 1500 |
+| cold | notifier | 0.003 | 2500 | 0.25 | 41 |
+| cold | other | 0.232 | 0.05 | 250 | 1 |
+| a | catchup | 69.697 | 1000 | 100 | 1500 |
+| a | notifier | 0.001 | 1000 | 0.25 | 14 |
+| a | other | 0.224 | 0.05 | 250 | 1 |
+| c | ingest | 24.035 | 0.05 | 25 | 3000 |
+| c | notifier | 0.317 | 50 | 100 | 6 |
+| c | other | 0.417 | 100 | 0.1 | 3001 |
+| b | catchup | 0.213 | 100 | 250 | 1 |
+| b | ingest | 0.695 | 0.05 | 10 | 100 |
+| b | rest_read | 0.023 | 250 | 10 | 12 |
+| b | notifier | 0.082 | 0.05 | 100 | 1 |
+| b | other | 0.235 | 250 | 0.1 | 101 |
+| e | catchup | 70.510 | 1000 | 100 | 1500 |
+| e | ingest | 2.539 | 0.05 | 10 | 300 |
+| e | notifier | 0.045 | 1000 | 50 | 15 |
+| e | other | 0.203 | 1000 | 0.1 | 301 |
+
+Wait/hold percentiles are histogram bucket estimates. The top finite bucket is 10 s; values
+above it are clipped to 10 s by the summary helper. Metrics scrapes acquire the same lock;
+their counter delta spans the scrapes, while wall time ends before the last scrape finishes.
+In particular b's **123% busy is a measurement-window artifact**, not parallel lock ownership:
+some lock holds continue between the scenario timer stopping and the scrape acquiring the lock.
+Use the absolute hold totals and the device latencies as well as that ratio.
+
+| Scenario | Server hello mean ms | Catch-up ops queued | Accepted ops | Fan-outs | Fan-out mean ms | Mean peers visited | Queue high-water frames | Filtered digests count × mean ms | Plain digests count × mean ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cold | 1522.8 | 3 639 924 | 0 | 0 | 0 | 0 | 20 | 5490 × 11.135 | 4500 × 0.591 |
+| a | 552.6 | 0 | 0 | 0 | 0 | 0 | 20 | 5490 × 11.012 | 4500 × 0.611 |
+| c | 0 | 0 | 3000 | 3000 | 5.05 | 1500 | 20 | 0 | 0 |
+| b | 313.1 | 9479 | 100 | 100 | 4.63 | 1501 | 20 | 5 × 12.077 | 3 × 5.564 |
+| e | 501.2 | 2595 | 300 | 300 | 5.07 | 1200.3 | 20 | 5490 × 11.126 | 4500 × 0.607 |
+
+The server hello timer includes token checking through queuing the last catch-up frame;
+client catch-up latency includes the network and consuming those frames. Queue high-water is
+**process-wide cumulative**, sampled at dequeue; a later row's 20 does not imply a new peak.
+The queue is unbounded at this baseline. Scenario c observed **41 655** message deliveries.
+During e, the mean peer count is lower because devices register while offline writes are pushed.
+
+REST latency at idle versus during b, with 30 idle samples and **only 4 samples per route during
+b** (too few for reliable tail estimates):
+
+| Route | Idle p50 ms | Idle p95 ms | During p50 ms | During p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| channel page (50 messages) | 5.226 | 6.581 | 49.5 | 89.5 |
+| follower view | 0.334 | 0.497 | 54.3 | 146.7 |
+| profile | 0.843 | 1.229 | 64.6 | 255.2 |
+
+### SPEC §9 budgets: what this baseline does and does not establish
+
+- **Ingestion ≥ 2 000 ops/s: did not hold for this seed workload.** It achieved 319 history
+  ops/s including notifier work, approximately 658 excluding it. The live run offered 100
+  messages/s, so its successful 100/s is not a saturation benchmark proving any larger capacity.
+- **Reconnect ≤ 10 s: did not hold under the fleet storm.** Scenario e's p95 initial catch-up
+  alone was 68.93 s (max 73.14 s), before any final verification; a was 66.38 s p95. This storm
+  is not the exact seven-days-offline/5 000-queued-ops workload, which remains untested here.
+  A single fresh heavy-account device did catch up within 10 s (656.8 ms), but that does not
+  establish the specified queued-offline budget.
+- **Channel first screen ≤ 150 ms: the server-only proxy held** in these samples (89.5 ms p95
+  during b, 6.6 ms idle). It is a 50-message HTTP page on this dataset, not a rendered first
+  screen of a 50k-message channel on web/Android, so the actual SPEC UI budget is unverified.
+- **Switch visible on another device ≤ 1 s p95: unverified.** The steady message-delivery p95
+  was 85.3 ms (max 616.5 ms), but the timed traffic sends messages, not switches.
+- Widget local switch ≤ 150 ms, local message render ≤ 50 ms, 60 fps history, 500-member search
+  ≤ 16 ms, Android cold start ≤ 1 s, web bundle sizes and 1M-op rebuild ≤ 60 s are **not measured
+  by this harness**. In particular a send-to-receive latency is not local rendering latency.
+
+This completes G1's baseline, not G3's load-target acceptance. The fleet's single lock is nearly
+fully occupied during connects/reconnects, with 5 490 filtered and 4 500 plain digest recomputes
+per storm, while REST latency also rises during a single fresh catch-up. These are the numbers
+to repeat after G2/G3, at the same seed first, then at the full 2 M target.
+
+Validation: `python scripts/verify.py --changed` passed (184 s: quick consistency checks,
+formatting, workspace clippy with warnings denied, full workspace `gate` tests including both
+small load tests). The ignored full load passed separately as above. No Android gate, deploy,
+live-server change or push was run; ignored 1M-op ingestion/rebuild and seven-day sync-budget
+tests were not run for this baseline.
+
 ## Security
 
 - D-133's history rule (`visibility::history_sql`) is evaluated per message row. A late joiner's

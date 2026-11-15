@@ -198,6 +198,58 @@ chorus-server migrate                   # run pending schema migrations (also au
   `CARGO_PROFILE_DEV_DEBUG=line-tables-only`, `CARGO_PROFILE_TEST_DEBUG=line-tables-only` and
   `CARGO_INCREMENTAL=0` to limit disk use.
 
+### Load mode (G1; D-164)
+
+`crates/chorus-server/tests/load.rs` seeds a database in-process (accounts, friend groups, a big
+shared space per group, small shared spaces, DMs, a weighted history), starts the real server
+binary on it with `/metrics` on, and drives it with headless devices on the real client engine
+over real WebSockets: cold sync of every device, a connect storm, steady-state sends (latency
+send to receive), a brand-new device of the heaviest account catching up while REST reads run, and
+a reconnect storm. It prints one table, the server's lock, digest and fan-out numbers per scenario
+(read from `/metrics`), and a `LOAD_JSON {...}` line (also appended to `CHORUS_LOAD_OUT`) so runs
+can be diffed. The small default (12 accounts, 36 devices, 3 000 history ops, about 12 s) and a
+six-device delayed-recipient regression are in the gate and assert correctness only. The full
+run is `#[ignore]`; the recorded G1 baseline used this command:
+
+```
+. F:\DunBuild\chorus-env-revisit.ps1      # or chorus-env.ps1: MSVC and the F: target dir
+Get-PSDrive F                           # stop below 5 GB free
+$env:CHORUS_LOAD_SEED_DIR = 'F:\DunBuild\revisit-scratch\seed-500k'
+$env:CHORUS_LOAD_DIR = 'F:\DunBuild\revisit-scratch\run6' # must not exist; ~1 GB for this run
+$env:CHORUS_LOAD_OPS = '500000'
+$env:CHORUS_LOAD_OUT = 'F:\DunBuild\revisit-scratch\run6.jsonl'
+cargo test --profile gate -p chorus-server --test load load_full -- --ignored --nocapture
+```
+
+`CHORUS_LOAD_ACCOUNTS`, `_DEVICES`, `_OPS` (seeded history), `_SECONDS` (steady state), `_RATE`
+(messages per second), `_WAVE` (cold-sync devices per wave), `_GROUP` (accounts per friend group),
+`_KEEP=1` (keep the run directory), `_OUT` (append the JSON line there),
+`_SEED_ONLY=1` (seed and stop). The full run's defaults are the D-164 target (500 accounts, 1 500
+devices, 2 000 000 history ops), but the recorded baseline used 500 000 history ops (509 826
+including setup): seeding took 1 568.7 s, about half of it in the notifier. See NOTES "Load
+baseline" for the per-kind costs, results and budgets still missed; 2 M remains the target.
+
+Every run compares **every device** to the server's visibility-filtered digests, in two rounds
+with no intervening server writes, within 120 s. Empty outboxes alone do not prove convergence:
+an ack can arrive while another socket is still draining its catch-up or fan-out. Settling does
+not issue pulls or reconnects, so it cannot repair a lost live delivery to make the test pass.
+Rejected ops, repairs and unexpected closes fail the run. The old `_VERIFY` toggle is removed;
+the server comparison is always on, including for the full run. Scenario measurements stop
+before this final validation. Successful runs delete their directory unless `_KEEP` is set;
+failed runs leave it for inspection. Remove any full run's copy after saving its numbers.
+
+**Reusing a seeded database.** Set `CHORUS_LOAD_SEED_DIR` to a folder. The first run seeds into
+`<folder>/data` and writes `<folder>/seeded.json` (accounts, session tokens, spaces); later runs
+copy `chorus.db` from there into their own `CHORUS_LOAD_DIR` and skip seeding, so a run never
+changes the kept database and G2/G3 can re-run the same scenarios on the same data. The kept
+database is about 1.85 KB an op (this 509 826-op seed: 942 985 216 bytes). Its sessions have a
+60-day TTL starting at the virtual setup 31 days before seeding, leaving about 29 days of reuse.
+Account and device counts must match the seed; `_OPS` only controls creation of a new seed.
+Keep the seed offline and unmodified: only a checkpointed `chorus.db` is copied, not an active WAL.
+An existing run directory, or a seed database missing its manifest, is refused.
+Seeding runs the notifier in virtual time (without it every switch gets slower as the pending
+queue grows: 14 ms at 20 k ops, 89 ms at 100 k).
+
 ### Demo data for visual checks (never on the real server)
 
 `seed-demo` creates the fictional **The Lanterns**, **The Junipers**, and **Driftwood** systems

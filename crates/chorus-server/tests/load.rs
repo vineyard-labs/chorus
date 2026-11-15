@@ -28,8 +28,9 @@
 //!
 //! `CHORUS_LOAD_ACCOUNTS`, `CHORUS_LOAD_DEVICES`, `CHORUS_LOAD_OPS` (seeded history),
 //! `CHORUS_LOAD_SECONDS` (steady state), `CHORUS_LOAD_RATE` (messages per second),
-//! `CHORUS_LOAD_DIR` (where the database goes; needs room: roughly 1.5 KB per op),
-//! `CHORUS_LOAD_WAVE` (devices per cold-sync wave), `CHORUS_LOAD_OUT`, `CHORUS_LOAD_VERIFY=0|1`.
+//! `CHORUS_LOAD_DIR` (where the database goes; needs room: roughly 1.85 KB per op),
+//! `CHORUS_LOAD_WAVE` (devices per cold-sync wave), `CHORUS_LOAD_OUT`, `CHORUS_LOAD_SEED_DIR`
+//! (a pristine reusable seed), `CHORUS_LOAD_SEED_ONLY=1`, `CHORUS_LOAD_KEEP=1`.
 
 #![allow(clippy::needless_range_loop)]
 
@@ -72,8 +73,6 @@ struct Params {
     wave: usize,
     group: usize,
     dir: PathBuf,
-    verify: bool,
-    full: bool,
 }
 
 fn env_num(name: &str) -> Option<usize> {
@@ -93,8 +92,6 @@ fn params(full: bool) -> Params {
         wave: pick("CHORUS_LOAD_WAVE", 1_000_000, 100),
         group: pick("CHORUS_LOAD_GROUP", 12, 12).max(3),
         dir: std::env::var("CHORUS_LOAD_DIR").map(PathBuf::from).unwrap_or_else(|_| common::http_test_dir("load")),
-        verify: env_num("CHORUS_LOAD_VERIFY").map(|v| v != 0).unwrap_or(ops <= 100_000),
-        full,
     }
 }
 
@@ -123,6 +120,56 @@ struct Seeded {
     ops: usize,
 }
 
+impl Seeded {
+    fn to_json(&self) -> Value {
+        json!({
+            "ops": self.ops,
+            "by_acct": self.by_acct,
+            "accts": self.accts.iter().map(|a| json!({"id": a.id, "handle": a.handle, "devices": a.devices, "members": a.members})).collect::<Vec<_>>(),
+            "spaces": self.spaces.iter().map(|s| json!({"scope": s.scope, "channel": s.channel, "accounts": s.accounts, "dm": s.dm, "home": s.home})).collect::<Vec<_>>(),
+        })
+    }
+
+    fn from_json(v: &Value) -> Seeded {
+        let strs =
+            |v: &Value| -> Vec<String> { v.as_array().unwrap().iter().map(|x| x.as_str().unwrap().into()).collect() };
+        let nums =
+            |v: &Value| -> Vec<usize> { v.as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect() };
+        Seeded {
+            ops: v["ops"].as_u64().unwrap() as usize,
+            by_acct: v["by_acct"].as_array().unwrap().iter().map(nums).collect(),
+            accts: v["accts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| Acct {
+                    id: a["id"].as_str().unwrap().into(),
+                    handle: a["handle"].as_str().unwrap().into(),
+                    devices: a["devices"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|d| (d[0].as_str().unwrap().into(), d[1].as_str().unwrap().into()))
+                        .collect(),
+                    members: strs(&a["members"]),
+                })
+                .collect(),
+            spaces: v["spaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| Space {
+                    scope: s["scope"].as_str().unwrap().into(),
+                    channel: s["channel"].as_str().unwrap().into(),
+                    accounts: nums(&s["accounts"]),
+                    dm: s["dm"].as_bool().unwrap(),
+                    home: s["home"].as_bool().unwrap(),
+                })
+                .collect(),
+        }
+    }
+}
+
 fn must(r: (chorus_core::sync::AckResult, Option<ingest::Accepted>), what: &str) -> ingest::Accepted {
     match r {
         (_, Some(a)) => a,
@@ -130,12 +177,22 @@ fn must(r: (chorus_core::sync::AckResult, Option<ingest::Accepted>), what: &str)
     }
 }
 
+/// Deliver the follower notifications that fell due by `now` (virtual time), so the pending queue
+/// stays as small as a running notifier keeps it. Without it the queue grows with the history
+/// and every switch gets slower (the planner collapses an account's pending rows).
+fn drain_notifier(conn: &rusqlite::Connection, now: i64, secs: &mut f64) {
+    let t = Instant::now();
+    while chorus_server::notifier::process_due(conn, now).unwrap().handled > 0 {}
+    *secs += t.elapsed().as_secs_f64();
+}
+
 fn seed(p: &Params, cfg: &Config) -> Seeded {
     let t = Instant::now();
     let mut conn = chorus_server::open_and_migrate(cfg).unwrap();
-    // setup happens two hours ago, history after it, so nothing is dated in the future
-    let setup = chorus_server::now_ms() - 2 * 3_600_000;
-    let ttl = 30 * 86_400_000;
+    // setup happens 31 days ago and the history spreads over the 30 days after it, as a month of
+    // use would; the notifier runs over it in virtual time (below), as the real one would have
+    let setup = chorus_server::now_ms() - 31 * 86_400_000;
+    let ttl = 60 * 86_400_000;
     let per = p.devices / p.accounts;
     let extra = p.devices % p.accounts;
     let mut accts: Vec<Acct> = Vec::new();
@@ -202,8 +259,12 @@ fn seed(p: &Params, cfg: &Config) -> Seeded {
             members.push(id);
         }
         accts.push(Acct { id: first.account_id, handle, devices, members });
+        if a % 100 == 99 {
+            println!("enrolled {} accounts ({:.0} s)", a + 1, t.elapsed().as_secs_f64());
+        }
     }
 
+    println!("accounts enrolled ({:.0} s)", t.elapsed().as_secs_f64());
     // friend groups: everyone follows the group's hub, and each follows the next (a ring)
     let group_of = |a: usize| a / p.group;
     let hub_of = |a: usize| group_of(a) * p.group;
@@ -239,6 +300,7 @@ fn seed(p: &Params, cfg: &Config) -> Seeded {
         }
     }
 
+    println!("follows made ({:.0} s)", t.elapsed().as_secs_f64());
     // spaces
     let mut spaces_v: Vec<Space> = Vec::new();
     let mut by_acct: Vec<Vec<usize>> = vec![Vec::new(); p.accounts];
@@ -282,6 +344,7 @@ fn seed(p: &Params, cfg: &Config) -> Seeded {
         }
     }
 
+    println!("spaces made ({:.0} s)", t.elapsed().as_secs_f64());
     // history, weighted to a few heavy accounts
     let weight =
         |a: usize| 1 + if a.is_multiple_of(p.group) { 5 } else { 0 } + if a.is_multiple_of(25) { 9 } else { 0 };
@@ -293,9 +356,12 @@ fn seed(p: &Params, cfg: &Config) -> Seeded {
         .collect();
     let total_weight = *cumulative.last().unwrap();
     let mut rng = Rng(0x5eed_1234_abcd_u64);
-    let start = setup + 60_000;
-    let span = 90 * 60_000;
+    let start = setup + 3_600_000;
+    let span = 30 * 86_400_000;
     let mut last: HashMap<usize, (String, i64, usize)> = HashMap::new();
+    let mut drain_secs = 0f64;
+    let mut by_kind: BTreeMap<&str, (u64, f64)> = BTreeMap::new();
+    let mut totals: BTreeMap<&str, (u64, f64)> = BTreeMap::new();
     conn.execute_batch("BEGIN").unwrap();
     let mut done = 0usize;
     for n in 0..p.ops {
@@ -310,24 +376,24 @@ fn seed(p: &Params, cfg: &Config) -> Seeded {
         let known = last.get(&sp).cloned();
         let acct_id = accts[a].id.clone();
         let (kind, scope, entity, payload): (&str, String, String, Value) = match (roll, known) {
-            (0..=4, _) => {
+            (0..=1, _) => {
                 let id = new_id(at as u64, rand::random());
                 let e = json!([{"subject_type": "member", "subject_id": who, "level": "front", "is_primary": true}]);
                 ("front.switch", format!("account:{acct_id}"), id, json!({"entries": e}))
             }
-            (5..=14, Some((id, mat, _))) => (
+            (2..=11, Some((id, mat, _))) => (
                 "read.mark",
                 space.scope.clone(),
                 String::new(),
                 json!({"channel_id": space.channel, "message_id": id, "message_at": mat, "reader_member_id": ""}),
             ),
-            (15..=24, Some((id, _, _))) => (
+            (12..=21, Some((id, _, _))) => (
                 "reaction.add",
                 space.scope.clone(),
                 id.clone(),
                 json!({"target_type": "message", "target_id": id, "emoji": "💜", "member_id": who}),
             ),
-            (25..=29, Some((id, _, author))) if author == a => {
+            (22..=26, Some((id, _, author))) if author == a => {
                 ("message.edit", space.scope.clone(), id, json!({"text": "edited", "entities": []}))
             }
             _ => {
@@ -343,18 +409,43 @@ fn seed(p: &Params, cfg: &Config) -> Seeded {
             }
         };
         let entity = (!entity.is_empty()).then_some(entity);
+        let one = Instant::now();
         let (ack, acc) =
             ingest::op_as(&conn, &acct_id, ingest::SERVER_DEVICE, kind, &scope, entity.as_deref(), payload, at, None)
                 .unwrap();
+        let e = by_kind.entry(kind).or_insert((0u64, 0f64));
+        e.0 += 1;
+        let secs = one.elapsed().as_secs_f64();
+        e.1 += secs;
+        let total = totals.entry(kind).or_insert((0, 0.0));
+        total.0 += 1;
+        total.1 += secs;
         assert!(acc.is_some(), "seeding {kind} was refused: {:?}", ack.error);
         done += 1;
         if n % 2000 == 1999 {
+            drain_notifier(&conn, at + 3_600_000, &mut drain_secs);
             conn.execute_batch("COMMIT; BEGIN").unwrap();
+        }
+        if n % 20_000 == 19_999 {
+            let line: Vec<String> =
+                by_kind.iter().map(|(k, (c, s))| format!("{k} {:.2} ms", s * 1000.0 / (*c).max(1) as f64)).collect();
+            println!(
+                "seeding {} ops ({:.0} s, notifier drain so far {drain_secs:.0} s): mean over the last 20k {}",
+                n + 1,
+                t.elapsed().as_secs_f64(),
+                line.join(", ")
+            );
+            by_kind.clear();
         }
         if n % 200_000 == 199_999 {
             println!("seeded {n} of {} ops ({:.0} s)", p.ops, t.elapsed().as_secs_f64());
         }
     }
+    for (kind, (n, secs)) in &totals {
+        println!("  seed {kind:<14} {n:>9} ops {:>8.1} s {:>8.3} ms each", secs, secs * 1000.0 / *n as f64);
+    }
+    drain_notifier(&conn, chorus_server::now_ms(), &mut drain_secs);
+    println!("  seed notifier   {drain_secs:>8.1} s (delivering what the ops queued, in virtual time)");
     conn.execute_batch("COMMIT").unwrap();
     let total: i64 = conn.query_row("SELECT count(*) FROM op", [], |r| r.get(0)).unwrap();
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
@@ -486,7 +577,7 @@ enum Cmd {
     Connect,
     Drop(oneshot::Sender<()>),
     Send { scope: String, channel: String, member: String, text: String },
-    Recheck,
+    PauseInbound(bool),
     Report(oneshot::Sender<Report>),
 }
 
@@ -521,6 +612,7 @@ struct Device {
     reported: bool,
     ops_in: u64,
     got: HashSet<String>,
+    inbound_paused: bool,
 }
 
 impl Device {
@@ -653,10 +745,7 @@ impl Device {
                 let out = self.engine.pump(&self.store);
                 self.send(out).await;
             }
-            Cmd::Recheck => {
-                let out = self.engine.recheck(&self.store);
-                self.send(out).await;
-            }
+            Cmd::PauseInbound(paused) => self.inbound_paused = paused,
             Cmd::Report(to) => {
                 let _ = to.send(Report {
                     pending: self.store.pending.len() - self.store.rejected.len(),
@@ -671,7 +760,11 @@ impl Device {
 
 async fn next_message(
     stream: &mut Option<futures_util::stream::SplitStream<Ws>>,
+    paused: bool,
 ) -> Option<Result<Message, tokio_tungstenite::tungstenite::Error>> {
+    if paused {
+        return std::future::pending().await;
+    }
     match stream {
         Some(s) => s.next().await,
         None => std::future::pending().await,
@@ -694,12 +787,13 @@ fn spawn_device(world: Arc<World>, idx: usize, device_id: &str, token: String) -
         reported: false,
         ops_in: 0,
         got: HashSet::new(),
+        inbound_paused: false,
     };
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 cmd = rx.recv() => match cmd { Some(c) => d.command(c).await, None => break },
-                msg = next_message(&mut d.stream) => d.on_message(msg).await,
+                msg = next_message(&mut d.stream, d.inbound_paused) => d.on_message(msg).await,
             }
         }
     });
@@ -895,6 +989,7 @@ impl Rig {
         ));
         row.extra.push(("catchup_ops_sent".into(), grew("chorus_catchup_ops_sent_total")));
         row.extra.push(("ops_accepted".into(), grew("chorus_ops_total{result=\"accepted\"}")));
+        println!("scenario {}: {:.2} s, latency p95 {:.1} ms", row.name, row.wall_s, row.lat[1]);
     }
 
     async fn wait_caught(&mut self, n: usize, what: &str) -> Vec<(f64, u64)> {
@@ -947,6 +1042,98 @@ impl Rig {
             out.push(w.await.unwrap());
         }
         out
+    }
+
+    /// Empty outboxes only prove that authors received their acks. Other sockets may still be
+    /// draining catch-up or fan-out. Compare every replica to a consistent server snapshot, and
+    /// require two matching rounds with the same server generation. Do not pull/reconnect here:
+    /// that would hide a missing live delivery behind a successful catch-up.
+    async fn settle(&self) -> usize {
+        let conn = rusqlite::Connection::open_with_flags(
+            self.server.data.last().unwrap().join("chorus.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        conn.busy_timeout(Duration::from_secs(30)).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        let start = Instant::now();
+        let mut generation = None;
+        let mut expected = Vec::new();
+        let mut matched = false;
+        let mut rounds = 0;
+        let mut lagged = 0;
+        loop {
+            let reports =
+                tokio::time::timeout_at(deadline, self.report()).await.expect("settle: device report timed out");
+            conn.execute_batch("BEGIN").unwrap();
+            let seq: i64 = conn.query_row("SELECT coalesce(max(seq), 0) FROM op", [], |r| r.get(0)).unwrap();
+            let unchanged = generation == Some(seq);
+            if !unchanged {
+                expected.clear();
+                for a in &self.seeded.accts {
+                    let scopes = ingest::scopes_of(&conn, &a.id).unwrap();
+                    let digests: BTreeMap<String, Digest> = scopes
+                        .into_iter()
+                        .map(|s| {
+                            let d = chorus_server::visibility::visible_digest_in(&conn, &a.id, &s, None).unwrap();
+                            (s, d)
+                        })
+                        .collect();
+                    expected.push(digests);
+                }
+                generation = Some(seq);
+            }
+            conn.execute_batch("COMMIT").unwrap();
+            let mut pending = 0;
+            let mut different = 0;
+            let mut first = String::new();
+            for (d, r) in reports.iter().enumerate() {
+                assert_eq!(r.rejected, 0, "device {d} had ops rejected");
+                assert_eq!(r.repairs, 0, "device {d}: a digest check failed and the scope was repaired");
+                pending += r.pending;
+                let target = &expected[self.owner[d]];
+                if r.scopes != *target {
+                    different += 1;
+                    if first.is_empty() {
+                        let scope =
+                            target.keys().chain(r.scopes.keys()).find(|s| r.scopes.get(*s) != target.get(*s)).unwrap();
+                        first = format!(
+                            "device {d}, account {}, {scope}: {:?} != server {:?}",
+                            self.owner[d],
+                            r.scopes.get(scope),
+                            target.get(scope)
+                        );
+                    }
+                }
+            }
+            rounds += 1;
+            let complete = pending == 0 && different == 0;
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "convergence deadline: {pending} pending, {different} devices differ; {first}"
+            );
+            if complete && matched && unchanged {
+                assert_eq!(
+                    self.world.unexpected_closes.load(Relaxed),
+                    0,
+                    "the server closed sockets it shouldn't have"
+                );
+                let checked: usize = expected.iter().map(BTreeMap::len).sum();
+                println!(
+                    "verified every device against {checked} (account, scope) server digests, stable across two rounds; settle {:.2} s, {rounds} rounds, {lagged} lagging rounds (no pulls)",
+                    start.elapsed().as_secs_f64()
+                );
+                return lagged;
+            }
+            matched = complete;
+            if !complete {
+                lagged += 1;
+                if lagged <= 3 {
+                    println!("settle round {rounds}: {pending} pending, {different} devices differ; {first}");
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// One tick's worth of messages from random online devices into shared spaces and DMs.
@@ -1025,15 +1212,45 @@ async fn reads(
 
 // ─── the run ─────────────────────────────────────────────────────────────────
 
-async fn run(p: Params) {
+async fn run(p: Params, exercise_delayed_inbound: bool) {
     let t_all = Instant::now();
     let mut cfg = Config::default();
     let root = p.dir.clone();
-    std::fs::create_dir_all(&root).unwrap();
+    // Never overwrite a previous run or accidentally copy a kept seed onto itself.
+    std::fs::create_dir(&root).expect("CHORUS_LOAD_DIR must be a new run directory");
     let data = root.join("data");
     std::fs::create_dir_all(&data).unwrap();
     cfg.server.data_dir = data.clone();
-    let seeded = seed(&p, &cfg);
+    let seeded = match std::env::var("CHORUS_LOAD_SEED_DIR").map(PathBuf::from) {
+        // a pristine seeded database kept between runs: copied into this run's directory, so the
+        // run's own writes never touch it, and later runs start from the same data
+        Ok(keep) => {
+            let meta = keep.join("seeded.json");
+            if !meta.exists() {
+                let mut seed_cfg = Config::default();
+                seed_cfg.server.data_dir = keep.join("data");
+                assert!(!seed_cfg.db_path().exists(), "a seed database without seeded.json must not be overwritten");
+                std::fs::create_dir_all(&seed_cfg.server.data_dir).unwrap();
+                let s = seed(&p, &seed_cfg);
+                std::fs::write(&meta, s.to_json().to_string()).unwrap();
+            } else {
+                println!("reusing the seeded database in {}", keep.display());
+            }
+            let s = Seeded::from_json(&serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap());
+            assert_eq!(s.accts.len(), p.accounts, "seed account count differs from this run");
+            assert_eq!(
+                s.accts.iter().map(|a| a.devices.len()).sum::<usize>(),
+                p.devices,
+                "seed device count differs from this run"
+            );
+            std::fs::copy(keep.join("data").join("chorus.db"), data.join("chorus.db")).unwrap();
+            s
+        }
+        Err(_) => seed(&p, &cfg),
+    };
+    if std::env::var("CHORUS_LOAD_SEED_ONLY").is_ok() {
+        return;
+    }
 
     let mut server = ServerProc::with_data(root.clone(), data.clone(), "metrics = true\n");
     server.start().await;
@@ -1259,51 +1476,33 @@ async fn run(p: Params) {
     rig.fill(&mut row, &before, &after);
     rig.rows.push(row);
 
-    // convergence: nothing lost, nothing repaired, every outbox empty
-    let end = Instant::now() + Duration::from_secs(60);
-    let reports = loop {
-        for d in rig.devs.iter() {
-            d.send(Cmd::Recheck).unwrap();
-        }
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let reports = rig.report().await;
-        let pending: usize = reports.iter().map(|r| r.pending).sum();
-        // a fresh recheck round must also have settled: compare accounts' devices below
-        if pending == 0 || Instant::now() > end {
-            break reports;
-        }
-    };
-    assert_eq!(rig.world.unexpected_closes.load(Relaxed), 0, "the server closed sockets it shouldn't have");
-    for (d, r) in reports.iter().enumerate() {
-        assert_eq!(r.pending, 0, "device {d} still has unsent ops");
-        assert_eq!(r.rejected, 0, "device {d} had ops rejected");
-        assert_eq!(r.repairs, 0, "device {d}: a digest check failed and the scope was repaired");
-    }
-    // devices of one account agree
-    let mut by_account: HashMap<usize, &Report> = HashMap::new();
-    for (d, r) in reports.iter().enumerate() {
-        let a = rig.owner[d];
-        let first = by_account.entry(a).or_insert(r);
-        assert_eq!(first.scopes, r.scopes, "devices of account {a} disagree");
-    }
-    if rig.p.verify {
-        let conn =
-            rusqlite::Connection::open_with_flags(data.join("chorus.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .unwrap();
-        conn.busy_timeout(Duration::from_secs(30)).unwrap();
-        let mut checked = 0;
-        for (a, r) in &by_account {
-            for (scope, digest) in &r.scopes {
-                let server =
-                    chorus_server::visibility::visible_digest_in(&conn, &rig.seeded.accts[*a].id, scope, None).unwrap();
-                assert_eq!(
-                    *digest, server,
-                    "account {a}, {scope}: the device's replica differs from what the server says it may see"
-                );
-                checked += 1;
+    if exercise_delayed_inbound {
+        // Reproduce the old false success condition on a tiny real-server run: all authors have
+        // their acks, but a recipient has not consumed the fan-out. Commands still run while its
+        // inbound stream is paused. A later resume delivers the op without a pull or reconnect.
+        rig.devs[0].send(Cmd::PauseInbound(true)).unwrap();
+        rig.report().await;
+        rig.send_some_from(1);
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let reports = rig.report().await;
+            if reports.iter().all(|r| r.pending == 0) {
+                assert_ne!(reports[0].scopes, reports[1].scopes, "paused recipient should be behind its sibling");
+                println!("regression: every outbox empty while a recipient is missing a live op");
+                break;
             }
+            assert!(Instant::now() < end, "regression: author never received its ack");
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        println!("verified {checked} (account, scope) digests against the server's database");
+        let recipient = rig.devs[0].clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            recipient.send(Cmd::PauseInbound(false)).unwrap();
+        });
+    }
+    let lagged = rig.settle().await;
+    if exercise_delayed_inbound {
+        assert!(lagged > 0, "settle must observe the missing inbound op before passing");
     }
 
     let after = rig.scrape().await;
@@ -1312,7 +1511,7 @@ async fn run(p: Params) {
     print_table(&rig, &after, rss, rss_cold, t_all.elapsed().as_secs_f64());
     drop(rig.devs);
     rig.server.kill();
-    if rig.p.full || std::env::var("CHORUS_LOAD_KEEP").is_err() {
+    if std::env::var("CHORUS_LOAD_KEEP").is_err() {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
@@ -1428,6 +1627,8 @@ fn print_table(rig: &Rig, last: &BTreeMap<String, f64>, rss: Option<f64>, rss_co
             "name": r.name, "wall_s": r.wall_s, "lat_ms": r.lat, "busy_pct": r.busy_pct,
             "wait_ms": [r.wait_p50_ms, r.wait_p95_ms, r.wait_p99_ms], "hold_p95_ms": r.hold_p95_ms,
             "digest_filtered": [r.digests_filtered.0, r.digests_filtered.1], "digest_plain": [r.digests_plain.0, r.digests_plain.1],
+            "fanout": {"count": r.fanout.0, "mean_ms": r.fanout.1, "mean_peers": r.fanout.2},
+            "queue_high_water": r.queue_high,
             "by_class": r.by_class.iter().map(|c| json!({"class": c.0, "hold_s": c.1, "wait_p95_ms": c.2, "hold_p95_ms": c.3, "holds": c.4})).collect::<Vec<_>>(),
             "extra": r.extra.iter().map(|(k, v)| json!({k: v})).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
@@ -1443,15 +1644,22 @@ fn print_table(rig: &Rig, last: &BTreeMap<String, f64>, rss: Option<f64>, rss_co
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn load_small() {
-    let mut p = params(false);
-    let root = p.dir.clone();
-    p.full = false;
-    run(p).await;
-    let _ = std::fs::remove_dir_all(root);
+    run(params(false), false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn load_full() {
-    run(params(true)).await;
+    run(params(true), false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settle_waits_for_inbound_with_empty_outboxes() {
+    let mut p = params(false);
+    p.accounts = 3;
+    p.devices = 6;
+    p.ops = 60;
+    p.seconds = 0;
+    p.dir = common::http_test_dir("load-delayed");
+    run(p, true).await;
 }
