@@ -163,16 +163,6 @@ async function importEcdhPoint(point: Bytes): Promise<CryptoKey> {
   }
 }
 
-export async function exportSpki(key: CryptoKey): Promise<Bytes> {
-  return new Uint8Array(await crypto.subtle.exportKey('spki', key));
-}
-
-/** The 65-byte uncompressed point of a P-256 SPKI (91 DER bytes, §4.9). */
-export function pointOfSpki(spki: Bytes): Bytes {
-  if (spki.length !== 91 || spki[26] !== 0x04) throw new SealError('bad_point');
-  return spki.slice(26);
-}
-
 /**
  * The 65-byte uncompressed public point of a key pair. WebCrypto exports no SPKI for a private
  * key, so the point is rebuilt from the JWK's `x` and `y`; the key must have been imported
