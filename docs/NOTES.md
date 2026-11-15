@@ -1449,7 +1449,15 @@ The normal client repair protocol for stale data already held before connecting 
 place; staging never uses scope removal as a general reset and cannot discard pending restore
 copies. Restore reconciliation hellos skip building an unused prefix and retain their old flow.
 
-Next numbered step: bound the live socket queue in bytes and ops, close stalled consumers, and
+Before completing step 2, settle the pre-existing-cache case with the owner: if a reconnecting
+client already holds a confirmed op hidden during pagination, the existing frames only evict
+it through digest repair or scope removal. Scope removal also drops restore copies. The staged
+prefix tests start with an empty replica; they prove no new divergence is introduced by pages,
+but do not prove no-repair eviction from an already populated replica. An optional `ops` reset
+flag could start a confirmed-only sweep using the existing repair eviction machinery without
+an extra pull or discarding pending history; no such wire change is implemented or approved yet.
+
+Then the next numbered step bounds the live socket queue in bytes and ops, closes stalled consumers, and
 measure true enqueue peaks. The typed live queue is still unbounded here; no load acceptance
 claim has been made. Then implement the scope fan-out index and run both kept-seed shapes under
 the machine-wide lock, including private memory and working-set peaks.
