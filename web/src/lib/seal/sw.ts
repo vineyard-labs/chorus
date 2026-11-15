@@ -1,0 +1,341 @@
+// The service worker's half of content sealing: just enough to open a pushed copy of a record.
+//
+// A service worker cannot load or instantiate the wasm core, so this file is plain TypeScript
+// with its own base64url, canonical JSON for bound values, padding check and envelope parse. It
+// imports nothing — not the module's other files, not the app — and stays small because it ships
+// inside the worker. Its job: build the associated data of §3.3, parse an envelope (§3.1), open a
+// `k` envelope under the key it holds, and open a `w` envelope by unwrapping the content key under
+// one of the audience keys it holds (or, for a sync replay, unwrap that one level alone).
+//
+// The `fixtures.test.ts` run holds every `ad_*`, `envelope_check_*`, `envelope_open_*`,
+// `multi_envelope_open_*` and `wrap_unwrap_*` vector to this file as well as to the main one.
+
+export const SW_CODES = [
+  'bad_base64',
+  'bad_input',
+  'bad_length',
+  'bad_padding',
+  'bad_envelope',
+  'newer_version',
+  'no_key',
+  'open_failed',
+  'bad_point',
+  'too_long',
+] as const;
+
+export class SwError extends Error {
+  readonly code: (typeof SW_CODES)[number];
+
+  constructor(code: (typeof SW_CODES)[number]) {
+    super(code);
+    this.name = 'SwError';
+    this.code = code;
+  }
+}
+
+/** A byte string backed by a plain ArrayBuffer: what WebCrypto's BufferSource accepts. */
+type Bytes = Uint8Array<ArrayBuffer>;
+
+const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+const VALUES = new Map<string, number>([...ALPHABET].map((c, i) => [c, i]));
+const encoder = new TextEncoder();
+const decoder = new TextDecoder('utf-8', { fatal: true });
+
+function utf8(text: string): Bytes {
+  return encoder.encode(text);
+}
+
+function b64url(bytes: Bytes): string {
+  let out = '';
+  let i = 0;
+  for (; i + 3 <= bytes.length; i += 3) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+    out += ALPHABET[(n >> 18) & 63] + ALPHABET[(n >> 12) & 63] + ALPHABET[(n >> 6) & 63] + ALPHABET[n & 63];
+  }
+  const rest = bytes.length - i;
+  if (rest === 1) out += ALPHABET[(bytes[i] >> 2) & 63] + ALPHABET[(bytes[i] << 4) & 63];
+  else if (rest === 2) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8);
+    out += ALPHABET[(n >> 18) & 63] + ALPHABET[(n >> 12) & 63] + ALPHABET[(n >> 6) & 63];
+  }
+  return out;
+}
+
+function unb64url(text: string): Bytes {
+  if (text.length % 4 === 1) throw new SwError('bad_base64');
+  const out = new Uint8Array(Math.floor((text.length * 6) / 8));
+  let acc = 0;
+  let bits = 0;
+  let o = 0;
+  for (let i = 0; i < text.length; i++) {
+    const v = VALUES.get(text[i]);
+    if (v === undefined) throw new SwError('bad_base64');
+    acc = (acc << 6) | v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out[o++] = (acc >> bits) & 0xff;
+    }
+  }
+  if (bits > 0 && (acc & ((1 << bits) - 1)) !== 0) throw new SwError('bad_base64');
+  return out;
+}
+
+function concat(...parts: Bytes[]): Bytes {
+  let total = 0;
+  for (const part of parts) total += part.length;
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const part of parts) {
+    out.set(part, at);
+    at += part.length;
+  }
+  return out;
+}
+
+function lp(bytes: Bytes): Bytes {
+  if (bytes.length > 0xffff) throw new SwError('too_long');
+  return concat(new Uint8Array([(bytes.length >> 8) & 0xff, bytes.length & 0xff]), bytes);
+}
+
+function lpText(text: string): Bytes {
+  return lp(utf8(text));
+}
+
+function compareText(a: string, b: string): number {
+  if (a === b) return 0;
+  const ab = encoder.encode(a);
+  const bb = encoder.encode(b);
+  const n = Math.min(ab.length, bb.length);
+  for (let i = 0; i < n; i++) if (ab[i] !== bb[i]) return ab[i] - bb[i];
+  return ab.length - bb.length;
+}
+
+/** Canonical JSON text for the bound values of §3.3: strings, integers, lists and `null`. */
+function canonicalJson(value: unknown): string {
+  if (value === null) return 'null';
+  switch (typeof value) {
+    case 'boolean':
+      return value ? 'true' : 'false';
+    case 'number':
+      if (!Number.isInteger(value)) throw new SwError('bad_input');
+      return String(value);
+    case 'string':
+      return JSON.stringify(value);
+    case 'object': {
+      if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+      const entries = Object.entries(value as Record<string, unknown>);
+      entries.sort(([a], [b]) => compareText(a, b));
+      return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
+    }
+    default:
+      throw new SwError('bad_input');
+  }
+}
+
+export interface SwAdInput {
+  scope: string;
+  table: string;
+  row: string;
+  path: string;
+  bound?: [string, unknown][] | null;
+}
+
+/** `AD = "chorus-seal/1" 0x00 lp(scope) lp(table) lp(row) lp(path) u16be(m) ‖ (lp(name) lp(value))×m`. */
+export function buildAd(input: SwAdInput): Bytes {
+  const parts: Bytes[] = [utf8('chorus-seal/1'), new Uint8Array([0])];
+  for (const text of [input.scope, input.table, input.row, input.path]) {
+    if (typeof text !== 'string') throw new SwError('bad_input');
+    parts.push(lpText(text));
+  }
+  const bound = input.bound ?? [];
+  if (!Array.isArray(bound)) throw new SwError('bad_input');
+  parts.push(new Uint8Array([(bound.length >> 8) & 0xff, bound.length & 0xff]));
+  for (const pair of bound) {
+    if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string') throw new SwError('bad_input');
+    parts.push(lpText(pair[0]), lpText(canonicalJson(pair[1])));
+  }
+  return concat(...parts);
+}
+
+/** Strip trailing `0x00` bytes, then one `0x80`; anything else is `bad_padding` (§3.4). */
+function unpad(padded: Bytes): Bytes {
+  let end = padded.length - 1;
+  while (end >= 0 && padded[end] === 0) end--;
+  if (end < 0 || padded[end] !== 0x80) throw new SwError('bad_padding');
+  return padded.slice(0, end);
+}
+
+const KID_LEN = 16;
+const NONCE_LEN = 12;
+const TAG_LEN = 16;
+const KEY_WRAP_LEN = NONCE_LEN + 32 + TAG_LEN;
+const ENVELOPE_KEYS = new Set(['$s', 'c', 'k', 'n', 'w']);
+
+export interface SwWrap {
+  kidText: string;
+  wrap: Bytes;
+}
+
+export type SwEnvelope =
+  | { form: 'k'; nonce: Bytes; ct: Bytes; kid: string }
+  | { form: 'w'; nonce: Bytes; ct: Bytes; wraps: SwWrap[] };
+
+/** Parse an envelope (§3.1), in core's order: version, keys, nonce, ciphertext, sealer. */
+export function parseEnvelope(value: unknown): SwEnvelope {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new SwError('bad_envelope');
+  const o = value as Record<string, unknown>;
+  const version = o['$s'];
+  if (typeof version !== 'number' || !Number.isInteger(version) || version < 0) throw new SwError('bad_envelope');
+  if (version !== 1) throw new SwError('newer_version');
+  for (const key of Object.keys(o)) if (!ENVELOPE_KEYS.has(key)) throw new SwError('bad_envelope');
+  const text = (key: string): string => {
+    const v = o[key];
+    if (typeof v !== 'string') throw new SwError('bad_envelope');
+    return v;
+  };
+  const nonce = unb64url(text('n'));
+  if (nonce.length !== NONCE_LEN) throw new SwError('bad_length');
+  const ct = unb64url(text('c'));
+  if (ct.length < TAG_LEN) throw new SwError('bad_length');
+  const hasK = o.k !== undefined;
+  const hasW = o.w !== undefined;
+  if (hasK && hasW) throw new SwError('bad_envelope');
+  if (!hasK && !hasW) throw new SwError('bad_envelope');
+  if (hasK) {
+    const kid = unb64url(text('k'));
+    if (kid.length !== KID_LEN) throw new SwError('bad_length');
+    return { form: 'k', nonce, ct, kid: b64url(kid) };
+  }
+  const list = o.w;
+  if (!Array.isArray(list)) throw new SwError('bad_envelope');
+  if (list.length === 0) throw new SwError('bad_envelope');
+  const wraps: SwWrap[] = [];
+  let prev: string | null = null;
+  for (const item of list) {
+    if (!Array.isArray(item) || item.length !== 2 || typeof item[0] !== 'string' || typeof item[1] !== 'string') {
+      throw new SwError('bad_envelope');
+    }
+    const kid = unb64url(item[0]);
+    if (kid.length !== KID_LEN) throw new SwError('bad_length');
+    if (prev !== null && prev >= item[0]) throw new SwError('bad_envelope');
+    prev = item[0];
+    const wrap = unb64url(item[1]);
+    if (wrap.length !== KEY_WRAP_LEN) throw new SwError('bad_length');
+    wraps.push({ kidText: item[0], wrap });
+  }
+  return { form: 'w', nonce, ct, wraps };
+}
+
+/** `seal_envelope_check` without wasm: form, key ids and, for `k`, the nonce and ciphertext length. */
+export function checkEnvelope(value: unknown):
+  | { form: 'k'; kids: string[]; nonce: string; ct_len: number }
+  | { form: 'w'; kids: string[] } {
+  const e = parseEnvelope(value);
+  if (e.form === 'k') return { form: 'k', kids: [e.kid], nonce: b64url(e.nonce), ct_len: e.ct.length };
+  return { form: 'w', kids: e.wraps.map((w) => w.kidText) };
+}
+
+async function hkdfLabel(input: Bytes, label: string): Promise<Bytes> {
+  const base = await crypto.subtle.importKey('raw', input, 'HKDF', false, ['deriveBits']);
+  const info = utf8(label);
+  const bits = await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info }, base, 256);
+  return new Uint8Array(bits);
+}
+
+async function aesOpen(key: Bytes, nonce: Bytes, sealed: Bytes, ad: Bytes): Promise<Bytes> {
+  try {
+    const k = await crypto.subtle.importKey('raw', key, 'AES-GCM', false, ['decrypt']);
+    return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce, additionalData: ad, tagLength: 128 }, k, sealed));
+  } catch {
+    throw new SwError('open_failed');
+  }
+}
+
+/** The symmetric unwrap of §4.9, one level: the secret a wrap carries under `key`. */
+export async function unwrap(
+  keyB64: string,
+  wrappedB64: string,
+  what: string,
+  to: string,
+  contextB64: string,
+): Promise<Bytes> {
+  const key = unb64url(keyB64);
+  if (key.length !== 32) throw new SwError('bad_input');
+  const wrapped = unb64url(wrappedB64);
+  if (wrapped.length < NONCE_LEN + TAG_LEN) throw new SwError('bad_length');
+  const context = contextB64 === '' ? new Uint8Array(0) : unb64url(contextB64);
+  const ad = concat(utf8('chorus-wrap/1'), new Uint8Array([0]), lpText(what), lpText(to), lp(context));
+  return aesOpen(await hkdfLabel(key, 'chorus/v1/wrap'), wrapped.slice(0, NONCE_LEN), wrapped.slice(NONCE_LEN), ad);
+}
+
+async function openValue(padded: Bytes): Promise<unknown> {
+  const plain = unpad(padded);
+  try {
+    return JSON.parse(decoder.decode(plain));
+  } catch {
+    throw new SwError('bad_input');
+  }
+}
+
+/** Open a `k` envelope under one held key: the value (§3.1), or `bad_padding`/`open_failed`. */
+export async function openK(envelope: unknown, key: Bytes, ad: Bytes): Promise<unknown> {
+  const e = parseEnvelope(envelope);
+  if (e.form !== 'k') throw new SwError('bad_envelope');
+  const k = await hkdfLabel(key, 'chorus/v1/seal');
+  return openValue(await aesOpen(k, e.nonce, e.ct, ad));
+}
+
+/** Open a `w` envelope: the content key under the first held audience key that unwraps (§3.5). */
+export async function openW(envelope: unknown, keys: Bytes[], ad: Bytes): Promise<unknown> {
+  const e = parseEnvelope(envelope);
+  if (e.form !== 'w') throw new SwError('bad_envelope');
+  const kids = await Promise.all(keys.map((k) => hkdfLabel(k, 'chorus/v1/kid').then((x) => b64url(x.slice(0, 16)))));
+  const held = new Map<string, Bytes[]>();
+  kids.forEach((kid, i) => held.set(kid, [...(held.get(kid) ?? []), keys[i]]));
+  let named = false;
+  for (const wrap of e.wraps) {
+    const candidates = held.get(wrap.kidText);
+    if (!candidates) continue;
+    named = true;
+    for (const key of candidates) {
+      let content: Bytes;
+      try {
+        content = await unwrap(b64url(key), b64url(wrap.wrap), 'env', `key:${wrap.kidText}`, b64url(ad));
+      } catch (err) {
+        if (err instanceof SwError && err.code === 'open_failed') continue;
+        throw err;
+      }
+      const k = await hkdfLabel(content, 'chorus/v1/seal');
+      return openValue(await aesOpen(k, e.nonce, e.ct, ad));
+    }
+  }
+  throw new SwError(named ? 'open_failed' : 'no_key');
+}
+
+/** Open either form with any key held, the way the worker opens a pushed copy. */
+export async function open(envelope: unknown, keys: Bytes[], ad: Bytes): Promise<unknown> {
+  const e = parseEnvelope(envelope);
+  if (e.form === 'k') {
+    for (const key of keys) {
+      const kid = b64url((await hkdfLabel(key, 'chorus/v1/kid')).slice(0, 16));
+      if (kid === e.kid) return openK(envelope, key, ad);
+    }
+    throw new SwError('no_key');
+  }
+  return openW(envelope, keys, ad);
+}
+
+// The functions the fixture run needs, with the module's base64url interface.
+export const swFixtureApi = {
+  ad: (input: SwAdInput): string => b64url(buildAd(input)),
+  checkEnvelope: (envelope: unknown) => checkEnvelope(envelope),
+  open: async (envelope: unknown, keysB64: string[], adB64: string): Promise<unknown> =>
+    open(
+      envelope,
+      keysB64.map((k) => unb64url(k)),
+      adB64 === '' ? new Uint8Array(0) : unb64url(adB64),
+    ),
+  unwrap: async (keyB64: string, wrappedB64: string, what: string, to: string, contextB64: string): Promise<string> =>
+    b64url(await unwrap(keyB64, wrappedB64, what, to, contextB64)),
+};
