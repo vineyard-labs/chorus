@@ -255,38 +255,46 @@ Learned so far:
 
 *(lane B keeps this current: slice, next concrete step, files touched, what is half-done)*
 
-- **E0b: revised; its independent review has not run.** The revision is committed (8615c78b
-  the triage finished, 9afc99b4 the revision with D-220 to D-232 and D-170 to D-179 amended,
-  cdc13159), by the lane's Claude Opus. On 2026-11-15 at 20:20 both Codex (back at 23:05) and
-  Antigravity ("quota for this period") ran out as the reviews started; nothing was written, and
-  `gpt-6-astra` is still untried. A T3 scheduled task wakes lane B's thread at 23:10 to start the
-  review on Codex `gpt-6-astra` (high), read-only, in four parts of under 500 lines: (1) §3,
-  §4.9, §11.2; (2) §4.1 to §4.8, §4.10, §4.11; (3) §1, §5, §13; (4) §6.2, §6.9, §7 to §9, §11.3.
-  The four briefs are in lane B's thread (the failed "Review E0b part 1" to "part 4" children).
-  Findings go to `F:/DunBuild/revisit-scratch/reviews/encryption-e0b-part<n>.md`, then into
-  `encryption-review-triage.md`, whose last section says where this stands. E0b is ticked only
-  after that.
-- The orchestrator's own check of §3, §4.9, §4.11 and §11.2 found seven byte-layout faults,
-  fixed in 76f3f447 (the triage file lists them).
-- **E1 started early, on the part that check covered**, so the lane is not idle for three hours.
-  E1 goes in pieces, one writer at a time:
-  - **E1a (running, the lane's Claude Opus):** the layouts and ciphers of §3 and §4.9 in
-    `chorus-core` (`seal`, `keys`), the cipher half behind the `seal` feature, and
-    `fixtures/crypto/` for hkdf, kid, ad, padme, envelope, multi_envelope, wrap, ecies, mac, sig,
-    code, fingerprint, file, recovery_code and shamir, checked in Rust. Vectors are written by a
-    generator, so a layout the review changes is a small change and a regeneration.
+- **E0b round 2 is running** (2026-11-16, 00:50). The first revision (9afc99b4 and its
+  neighbours, D-220 to D-232) was reviewed by Codex `gpt-6-astra` (high) once Codex came back:
+  `F:/DunBuild/revisit-scratch/reviews/encryption-e0b-review-a.md` (19 findings) and
+  `-review-b.md` (11), about 25 distinct, nine rated as breaking the claim. The orchestrator
+  checked the quotations and chose a mechanism for each; the lane's Claude Opus is writing them
+  into `docs/ENCRYPTION.md` in five groups, committing after each (layout fixes; authenticated
+  root records and boundaries; the space chain anchored in each account's `key.sealed`
+  checkpoint; secret comparison codes and an anchored recovery; item keys, key views and the
+  claim's wording), then the triage table and D-233 onward. The full brief is that child's first
+  message in lane B's thread ("REVISIT E0b round 2"). If it dies part-way: `git log` shows which
+  groups landed; redo the rest from the brief.
+- **After it:** read the diff; a bounded re-review of the changed sections (Gemini 4 Hydrogen
+  xHigh, under 500 lines a task, findings double-checked; or `gpt-6-astra` when Codex is free);
+  tick E0b with `board.py done`; `READY`.
+- **E1 in pieces, one writer per path at a time** (owner, 2026-11-16: DeepSeek V4.1 Flash on
+  OpenCode builds, with exact instructions; Gemini 4 Hydrogen xHigh reviews, bounded and
+  double-checked):
+  - **E1a-1 (running, DeepSeek V4.1 Flash, `variant: high`):** `crates/chorus-core/src/seal/`
+    `enc`, `padme`, `shamir`, `recovery_code`, their `api.rs` functions and `fixtures/crypto/`
+    cases. The brief gives every signature and known answers computed independently in Python;
+    it is the calibration task for this model. The first full gate on lane B's Cargo target is
+    cold and slow.
+  - E1a-2: associated data, the envelope (parse and write, `k` and `w`), statement builders
+    for wraps, MACs and signatures, the file layout. After round 2 lands, since the statements
+    change.
+  - E1a-3: the `seal` feature with the ciphers (aes-gcm 0.10, hkdf 0.12, hmac 0.12, p256 0.14),
+    anchored on published known answers; vectors for hkdf, kid, envelope, multi_envelope, wrap,
+    ecies, mac, sig, file.
   - E1b: wasm exports and `web/src/lib/seal/` on WebCrypto, written from the document and not
     from the Rust code, with vitest on the same vectors; the service worker's AD builder and
     one-level unwrap.
   - E1c: UniFFI exports with `seal` on and the Android JVM tests on the same vectors.
   - E1d: `op::SEALED` and the classes test, `seal::coordinates`, plan, finish, open and check,
-    `authors` and `attachments` in `REVISE_IMMUTABLE_FIELDS`, the fuzzers
-    (`classes.json`, `plan.json`, `check.json`).
-  - E1e: `keys::due`, the chains, the race (`fixtures/keys/`). The most likely to change with
-    the review of §4.11, so it waits for it.
+    `authors` and `attachments` in `REVISE_IMMUTABLE_FIELDS`, the fuzzers.
+  - E1e: `keys::due`, the chains, the race (`fixtures/keys/`).
   - E1f: §10's measurements into NOTES; `READY`.
-- Passed to lane A as `ASK`, unverified: restore pushes are validated leniently outside the
-  restore window (`ingest::accept_op`).
+- The earlier E1a child (Opus) died of the Claude rate limit before writing anything.
+- From lane A: migration 0026 is taken (lane B's first is 0027 or later, numbered at the
+  rebase before `READY`); a new op kind that changes which earlier ops an account can see must
+  invalidate in `digests.rs` (send `CONTRACT`); the restore-window fix is merged (f809eadb).
 
 ## 8a. Lane A's parallel DeepSeek lanes (2026-11-16)
 
