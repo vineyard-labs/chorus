@@ -87,7 +87,7 @@ Checked against the code; each is fixed in the section named.
 
 | Who | Can | Cannot |
 | --- | --- | --- |
-| **The operator** (runs the server; has the database, backups, logs, the admin CLI; ships the web app and the Android in-app update, D-060) | See all metadata (§1.2). Withhold, delay or replay ops and views (availability, and an older value of a field). Make invites and a device in any account (it gets no keys). Hand a device a false key for an account it has not exchanged keys with before (trust on first use, §4.7), and so read what that device then shares with that account; comparing fingerprints shows it. Before an account or a chat is first sealed, add a follower or a member, who then gets keys like the others; the follower and member lists show it (§4.11). Tell a device that has never held its account's keys, or never seen a chat sealed, that they are plain (§9.2). Ship a changed web app or APK (next row). | Read sealed values in the database, backups, logs, push payloads or exports. Recover anyone's content. Make a device, recovery key, token, follower, bucket member or space member that receives keys, or a key that devices then seal with: every record that decides a grant is authenticated by the account or by the space's members (§4.11). |
+| **The operator** (runs the server; has the database, backups, logs, the admin CLI; ships the web app and the Android in-app update, D-060) | See all metadata (§1.2). Withhold, delay or replay ops and views (availability, and an older value of a field). Show a device an older state of its own account's records, such as a removal or a restatement withheld (freshness): the design does not prevent it (§4.11). Make invites and a device in any account (it gets no keys). Hand a device a false key for an account it has not exchanged keys with before (trust on first use, §4.7), and so read what that device then shares with that account; comparing fingerprints shows it. Before an account or a chat is first sealed, add a follower or a member, who then gets keys like the others; the follower and member lists show it (§4.11). Tell a device that has never held its account's keys, or never seen a chat sealed, that they are plain (§9.2). Ship a changed web app or APK (next row). | Read sealed values in the database, backups, logs, push payloads or exports. Recover anyone's content. Make a device, recovery key, token, follower, bucket member or space member that receives keys, or a key that devices then seal with: every record that decides a grant is authenticated by the account or by the space's members (§4.11). |
 | **A database or backup thief** | Everything the operator can see at rest. Offsite copies are also wrapped with the owner's `age` key (D-165). | Read sealed values or files. |
 | **A network observer** | Timing and sizes. Push services (Google, Mozilla, Apple, ntfy) see timing and size of RFC 8291 records (D-061). | Read anything: TLS to the server, RFC 8291 to push services, and the inner payload is sealed again. |
 | **Whoever controls a client build** (the operator for the web app, served on every load; whoever signs the in-app Android update, installed silently on Android 12+, D-060) | Once a device runs the changed build: take its keys, and so read everything its account can open, history included. | Read accounts none of whose devices ran it. Change a phone that installed the release-signed APK from GitHub (D-072): it refuses an update signed with another key. |
@@ -479,8 +479,13 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   `"chorus/v1/keyring"`), `Kmacₑ` (the account's MAC key, `"chorus/v1/account-mac"`, §4.11).
 - A new root epoch starts at: setup (1), signing a device out, revoking a content token,
   recovery when the old devices are signed out, and a reset (§5.9). Its record carries `prev`:
-  `RKₑ₋₁` wrapped under `RKₑ`, so the newest root opens every older one, and `chain`: a
-  signature over the new epoch's public keys by the previous epoch's signing key (§4.7).
+  `RKₑ₋₁` wrapped under `RKₑ`, so the newest root opens every older one, and its **statement**
+  (§4.9): the account, epoch, `kid(RKₑ)`, `p = kid(Pₑ)`, both public keys, the reason and `at`, the
+  HLC the writing device gives the record (stated in the payload, so it is covered). Three
+  authenticators cover that one statement: `self`, a signature by `Gₑ` itself (always present: it
+  binds `Xₑ`, `p` and `at` to `Gₑ`); `chain`, a signature by the previous epoch's signing key (null
+  only at epoch 1 or a reset); and `mac` under `Kmacₑ`, which the account's own devices check with
+  the root they hold (§4.7, §4.11).
 - **Revoking changes.** A root change with reason `signout`, `token` or `recovery`, or a `reset`
   that the person has accepted (§4.7), is a **revoking** change: something that held the old root
   (a device, a token) no longer may. Every rule below that rotates another key because a member
@@ -501,8 +506,9 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
 - **Signing key pair** `Gₑ` (P-256 ECDSA), made with each root epoch the same way. It signs what
   other accounts must check: the next root (`chain`) and space epochs and grants (§4.11). Track
   F's account signing key (plan §5, F1) is this key.
-- `GET /accounts/{id}/keys` → `{epochs: [{epoch, kid, exchange_public, sign_public, chain,
-  reason, at}]}` for any signed-in caller, every epoch since the last reset.
+- `GET /accounts/{id}/keys` → `{epochs: [{epoch, kid, p, exchange_public, sign_public, reason,
+  at, self, chain}]}` for any signed-in caller, every epoch since the last reset (and the epochs
+  before it, for verifying old signatures, §4.7).
 - **Recovery keys**: two P-256 key pairs, made once, not per epoch. The **code key**: its private
   half wrapped under `Krec = HKDF(code secret, "chorus/v1/recovery-code")`; the **share key**
   (the friends' one, set up only if wanted): its private half wrapped under `Kf`, 32 random bytes
@@ -622,18 +628,40 @@ one per (space or none, subject). `card` is sealed and opens to:
 ### 4.7 Other accounts' keys
 
 A device wrapping to account B uses B's current exchange key from `GET /accounts/{id}/keys` (or
-B's account view). The first time, it pins the first epoch of B it is shown, by its signing key
-(trust on first use). A later epoch is taken quietly only when its `chain` verifies epoch by
-epoch from the pinned one: each `key.root` after the first is signed by the signing key of the
-epoch before (§4.9, purpose `root`), which only B's devices hold, so the operator can't make one.
-A `reset`, a gap the device can't fill from `GET /accounts/{id}/keys`, or a chain that doesn't
-verify shows "@b's keys changed" before anything is wrapped to B, and the old pin stays until the
-person accepts the new key. Signatures by B (space epochs and grants, §4.11) are checked with the
-signing key of the newest epoch of B the device has verified.
+B's account view), and only from a **verified statement** (§4.9): one whose `self` signature
+verifies under the signing key it names. So an exchange key the operator substitutes under B's
+genuine signing key fails, since the operator can't sign for that key.
 
-Advanced shows each account's 60-digit fingerprint of its pinned signing key (§4.9), to compare
-in person (open point 9). Comparing it is what shows a key the operator swapped before the first
-pin; nothing else can (§1.3).
+- **Pinning.** The first time, the device pins the whole verified statement of the first epoch
+  of B it is shown (signing key, exchange key, `p`, reason, `at` together; trust on first use),
+  never the signing key alone. For an epoch it has pinned or verified it refuses any different
+  statement ("@b's keys changed").
+- **Later epochs.** A later epoch is taken quietly only when its statement verifies (`self`) and
+  its `chain` verifies epoch by epoch from the pinned one: each `key.root` after the first is
+  signed by the signing key of the epoch before (§4.9, purpose `root`), which only B's devices
+  hold, so the operator can't make one. A `reset`, a gap the device can't fill from
+  `GET /accounts/{id}/keys`, or a statement or chain that doesn't verify shows "@b's keys changed"
+  before anything is wrapped to B, and the old pin stays until the person accepts the new key. A
+  reset the person accepts is pinned the same way, from its own verified statement.
+- **Signatures by B** (`{by, e, s}` on space epochs and grants, §4.11) are checked with the
+  signing key of B's root epoch `e`, taken from B's verified chain, never with the newest. Every
+  signed statement carries `at`, the signer's HLC, inside its signed fields (§4.9); a signature by
+  epoch `e` counts only if its `at` is earlier than the authenticated `at` of B's root `e + 1`,
+  when the device has verified one. So a record B signed before rotating still verifies on a
+  device that rebuilds the space after the rotation, and a signing key B has rotated away from
+  can't sign anything dated after the rotation. It can still sign something dated before it: a
+  device B signed out, with the operator, can backdate a statement. What that gains is bounded by
+  §4.11 (a backdated space epoch conflicts with the epoch that holders already accept and is
+  refused) and by what the operator withholds (§1.1, freshness).
+
+Advanced shows each account's 60-digit fingerprint (§4.9) of the signing key of the newest epoch
+the device has verified from its pin, with that epoch's number; the account's own devices show
+their current one. Compared in person at the same epoch (open point 9), equal fingerprints mean
+the pin was genuine, and with it every exchange key since: each is bound to its signing key by
+`self`, and each signing key to the one before by `chain`. So the fingerprint stays over the
+signing key alone. Comparing it is what shows a key the operator swapped before the first pin;
+nothing else can (§1.3). It shows nothing about who is in a list, or about a chat a device was
+told is not sealed (§1.3).
 
 ### 4.8 The records
 
@@ -644,12 +672,12 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 
 | Kind (scope) | Payload | Row key | Server checks |
 | --- | --- | --- | --- |
-| `key.root` (account) | `{epoch, kid, p, exchange_public, exchange_private, sign_public, sign_private, prev, chain, reason}`; `p` = kid(`Pₑ`), so the server can tell the account's current private key (§8.2); the public halves are SPKI; the private halves PKCS#8 wrapped under `Ringₑ`; `prev` = `RKₑ₋₁` wrapped under `RKₑ`; `chain` = signature by `Gₑ₋₁` (§4.9, `root`); `prev` and `chain` null only at epoch 1 or `reset`; `reason` ∈ `setup`, `signout`, `token`, `recovery`, `reset` | epoch | `epoch` = latest + 1, else `conflict` (first wins); `p` 22 characters, projected as (account, epoch) → private kid; both SPKIs parse as P-256; `prev` and `chain` both null or both set, and `chain.e` = `epoch` − 1; sizes; drops the account's unused link invites. |
+| `key.root` (account) | `{epoch, kid, p, exchange_public, exchange_private, sign_public, sign_private, reason, at, prev, chain, self, mac}`; `p` = kid(`Pₑ`), so the server can tell the account's current private key (§8.2); the public halves are SPKI; the private halves PKCS#8 wrapped under `Ringₑ`; `reason` ∈ `setup`, `signout`, `token`, `recovery`, `reset`; `at` = the writing device's HLC for the record (26 characters, equal to the op's own HLC when written); `prev` = `RKₑ₋₁` wrapped under `RKₑ`; `self` = signature by `Gₑ` (§4.9, `root-self`); `chain` = signature by `Gₑ₋₁` (`root`); `mac` under `Kmacₑ` (`root`); `prev` and `chain` null only at epoch 1 or `reset` | epoch | `epoch` = latest + 1, else `conflict` (first wins); `p` 22 characters, projected as (account, epoch) → private kid; both SPKIs parse as P-256; `at` a valid HLC; `self` present with `self.e` = `epoch`; `prev` and `chain` both null or both set, and `chain.e` = `epoch` − 1; `mac` 43 characters; sizes; drops the account's unused link invites. |
 | `key.wrap` (account) | `{kid, to, c}`; `to` = `device:<id>`, `recovery:<rid>` or `token:<id>` | `kid\|to` | `kid` is one of the account's applied roots; the device is the account's, active and has a `key.device` record (the server can't check its MAC; devices do); the recovery or token exists; `c` is 167 (ECIES) or 80 (symmetric) characters. |
 | `key.device` (account) | `{device_id, epoch, seal_public, mac}`; `mac` under `Kmac` of `epoch` (§4.9, `device`) | device | Active device of the account; `seal_public` equals its registered `seal_key`; `epoch` is an applied root; `mac` 43 characters. |
 | `key.recovery` (account) | `{rid, kind: code \| shares, public, private, threshold?, holders?, epoch, mac}`; `private` = the PKCS#8 private half wrapped under `Krec` or `Kf`; `mac` under `Kmac` of `epoch` (`recovery`) | kind | P-256 public; `private` well formed; shares: 2 ≤ threshold ≤ holders ≤ 10, each holder an account (§5.8); `epoch` an applied root; `mac` 43 characters. |
 | `key.token` (account) | `{token_id, root, ring, revoked, mac}`; `ring` = the token key `TK` (§6.9) wrapped under the `Ring` of `root`; `mac` under `Kmac` of `root` (`token`) | `token_id` | The token is the account's and has content access; `root` is an applied root. |
-| `key.audience` (account) | `{family, epoch, kid, root, ring, prev, members, mac, open?}`; `root` = the kid of the root whose `Ring` seals `ring`; `members` = account ids, sorted (empty for `open` and the card families); `mac` under `Kmac` of `root` (`audience`) | `family\|epoch` | Family valid and the author's (`followers`, `friends`, `following`, `open`, `bucket:<own live bucket>`, `card`, `card:<space it is in>`); `epoch` = latest + 1, else `conflict`; `root` an applied root; `members` within the family as the server's rows have it; `open` (the secret, plain) on family `open` only, which has one epoch. |
+| `key.audience` (account) | `{family, epoch, kid, root, ring, prev, members, as_of, mac, open?}`; `root` = the kid of the root whose `Ring` seals `ring`; `members` = account ids, sorted (empty for `open` and the card families); `as_of` = the HLC (26 characters) up to which `members` counts the family's additions and removals: the writing device's HLC for the record; `mac` under `Kmac` of `root` (`audience`) | `family\|epoch` | Family valid and the author's (`followers`, `friends`, `following`, `open`, `bucket:<own live bucket>`, `card`, `card:<space it is in>`); `epoch` = latest + 1, else `conflict`; `root` an applied root; `members` within the family as the server's rows have it; `open` (the secret, plain) on family `open` only, which has one epoch. |
 | `key.grant` (account) | `{kid, to, c}`; `to` = `account:<id>/<exchange kid>` or `key:<kid>` | `kid\|to` | `kid` is the author's applied audience or card epoch; an account recipient is in that family now (follows, buckets) and `to` names one of its exchange keys; a key recipient is one of the author's current family keys. Delivered to the recipient account as a `key` view. |
 | `key.share` (account) | `{rid, to, x, c}` | `rid\|x` | The recipient follows or is followed by the author; `x` ≤ holders. Delivered to the holder as a `key` view. |
 | `key.sealed` (account) | `{scope, epoch, mac}`; `mac` under `Kmac` of `epoch` (`sealed`) | scope | A space the account is or was in; `epoch` an applied root. |
@@ -793,11 +821,12 @@ mac = b64(HMAC-SHA256(Kmacₑ, "chorus-mac/1" 0x00 lp(purpose) lp(account id) �
 
 | Purpose | Carried in | Fields |
 | --- | --- | --- |
+| `root` | `key.root.mac` | the root fields (below) |
 | `device` | `key.device.mac` | lp(device_id) lp(SPKI(seal key)) |
 | `recovery` | `key.recovery.mac` | lp(rid) lp(kind) lp(SPKI(public)) lp(private) u8(threshold, 0 if none) ls(holders, sorted) |
 | `token` | `key.token.mac` | lp(token_id) lp(root) lp(ring) u8(revoked: 1 or 0) |
 | `sealed` | `key.sealed.mac` | lp(scope) |
-| `audience` | `key.audience.mac` | lp(family) u32be(epoch) lp(kid) lp(root) lp(ring) lp(prev, empty if null) ls(members, sorted) lp(open, empty if absent) |
+| `audience` | `key.audience.mac` | lp(family) u32be(epoch) lp(kid) lp(root) lp(ring) lp(prev, empty if null) ls(members, sorted) lp(as_of) lp(open, empty if absent) |
 | `op` | an op's `auth.m` (§4.11) | lp(id) lp(kind) lp(scope) lp(entity_id, empty if none) lp(hlc, its 26-character text) lp32(canonical payload) |
 | `follow` | a follow request's `auth.m` | lp(target account id) u64be(at) |
 
@@ -817,9 +846,19 @@ carried as {"by": <account id>, "e": <e>, "s": b64(r ‖ s)}     r and s 32 byte
 
 | Purpose | Signed by | Fields |
 | --- | --- | --- |
-| `root` (`key.root.chain`) | `Gₑ₋₁` of the account | u32be(epoch) lp(kid) lp(SPKI(Xₑ)) lp(SPKI(Gₑ)) lp(reason) |
-| `space-epoch` (`key.space_epoch.sig`) | the writing account | lp(space id) u32be(epoch) lp(kid) lp(reason) covers ls(members, sorted) |
-| `space-grant` (`key.space_grant.sig`) | the granting account | lp(space id) lp(kid) lp(to) lp(c) |
+| `root` (`key.root.chain`) | `Gₑ₋₁` of the account | the root fields |
+| `root-self` (`key.root.self`) | `Gₑ` of the account (so `e` = `epoch`) | the root fields |
+| `space-epoch` (`key.space_epoch.sig`) | the writing account | lp(space id) u32be(epoch) lp(kid) lp(reason) covers ls(members, sorted) lp(at) |
+| `space-grant` (`key.space_grant.sig`) | the granting account | lp(space id) lp(kid) lp(to) lp(c) lp(at) |
+
+The **root fields**, one statement for `self`, `chain` and `mac`:
+
+```
+u32be(epoch) lp(kid) lp(p) lp(SPKI(Xₑ)) lp(SPKI(Gₑ)) lp(reason) lp(at)
+```
+
+The account id is in the frame (`lp(account id)` of the MAC or the signature). `at` in every
+statement is the 26-character HLC text, and a record carries it as that text.
 
 `covers` is `u8(0)`, or `u8(1) u64be(from) u64be(until)` for a history epoch. Verifiers accept
 either `s` or its negation (WebCrypto doesn't normalise). Core signs deterministically (RFC
@@ -902,25 +941,41 @@ through §4.7) where other accounts act on it.
   `follow.request` op; the asking account's devices read it in their `follow` view. A request
   counts only if its `at` is later than the last end of a follow between the same two accounts
   that the device has seen, so an old request the server writes again doesn't re-add anyone.
-- On a device, an op of those kinds in its sealed account scope whose HLC is later than the
-  account's first `key.root` is a **failed** record (§8.3) unless its `auth` verifies under root
-  epoch `e` and its HLC is earlier than the HLC of `key.root` `e + 1`, if there is one: kept, not
-  projected, listed in Sync issues as "Not written by this account's devices". So a signed-out
-  device, which holds only older roots, can only write ops dated before its sign-out. Ops from
-  before the first `key.root` are history and stand.
+- **Boundaries.** Every rule here that compares with the time of a `key.root` uses that root's
+  authenticated `at` (§4.9), never the HLC on the op as delivered. A device that holds a root
+  verifies each `key.root` before using its `at`: by its `mac` for an epoch it can open, else by
+  `self` and `chain`. A device without a verified record of the account's first root (epoch 1, or
+  the reset its chain starts from) treats every op of these kinds as written after sealing.
+- On a device, an op of those kinds in its sealed account scope whose HLC is later than the `at`
+  of the account's first `key.root` is a **failed** record (§8.3) unless its `auth` verifies under
+  root epoch `e` and its HLC (which the `op` MAC covers) is earlier than the `at` of `key.root`
+  `e + 1`, if there is one: kept, not projected, listed in Sync issues as "Not written by this
+  account's devices". So a signed-out device, which holds only older roots, can only write ops
+  dated before its sign-out. Ops dated before the first `key.root` are history: they project for
+  display, and are never authority for sealing (below).
 - **Family membership** (§4.3) is the `members` of the family's newest epoch record whose MAC
-  verifies, plus accounts added since by authenticated ops whose `auth.e` is at least the root
-  epoch that record names, minus accounts removed since. Removals (`follow.end`,
-  `bucket.unassign`, blocks) need no `auth`: a forged one only takes access away (availability).
-  So a signed-out device, which holds only older roots, can't add anyone after the rotation.
-- **Audiences.** A device seals a value for the audience in effect from those ops. At setup
-  (§5.1) and after every root rotation (§5.6) the device that wrote the new root restates the
-  account's audiences: one authenticated op per member, group, field, relationship, list, feed
-  and member state that has an audience field, carrying the values in effect, in batches. So an
-  op dated before the rotation, from history or from a signed-out device, can't change an
-  audience afterwards: the restated one is newer. Posts are not restated; instead `keys::due`
-  never adds a wrap to a post, and a post's audience widens only when the person's device writes
-  `post.set_visibility` and the new `keys` in one push.
+  verifies, plus accounts added by authenticated ops whose MAC-covered HLC is later than that
+  record's `as_of` and whose `auth.e` is at least the root epoch that record names, minus
+  accounts removed since. An old addition replayed after a snapshot that left the account out is
+  dated before `as_of` and doesn't count. Removals (`follow.end`, `bucket.unassign`, blocks) need
+  no `auth`: a forged one only takes access away (availability). So a signed-out device, which
+  holds only older roots, can't add anyone after the rotation. An addition a device made offline
+  and pushed after a newer snapshot that left it out doesn't count either; that device, which
+  holds the person's action, writes it again when it sees so.
+- **Audiences.** A device seals a value for an audience wider than private only on the strength
+  of an op whose `auth` verifies (as above). A field or entity whose newest verifying audience op
+  is missing (it has only history from before sealing, or nothing) is sealed under `P`, and its
+  audience shows "Only us" until an authenticated op sets it. History still projects for display
+  but never widens what a device seals for, so a server that hides authenticated ops only
+  narrows. At setup (§5.1) and after every root rotation (§5.6) the device that wrote the new root
+  restates the account's audiences: one authenticated op per member, group, field, relationship,
+  list, feed and member state that has an audience field, and at setup also per post, carrying
+  the values in effect, in batches. The setup restatement is what gives every entity its
+  authenticated audience. After a rotation the restated op is newer than any op dated before it,
+  from history or from a signed-out device, so those can't change an audience afterwards. Posts
+  are not restated after a rotation; instead `keys::due` never adds a wrap to a post, and a post's
+  audience widens only when the person's device writes `post.set_visibility` and the new `keys`
+  in one push.
 - **Root recipients.** Root wraps go only to devices certified by `key.device`, recovery keys of
   `key.recovery` and tokens of `key.token` (not revoked) whose MAC verifies under the current
   root epoch. A rotation writes the live ones again under the new epoch.
@@ -1577,7 +1632,11 @@ as SPKI.
   and whether it needs `auth` (§4.11).
 - `plan.json`: a sample op of each family through plan and finish, and `auth` after it.
 - `check.json`: reader rules, accepted and refused, an unauthenticated op that must fail among
-  them.
+  them; a newly linked device with the genuine root whose first `key.root` is delivered with a
+  later HLC and an unauthenticated audience change dated between: the change is history and
+  seals nothing wider than `P`; an entity whose only audience op is history sealed under `P`.
+- `audience.json`: a family snapshot with `as_of`; an authenticated addition dated before
+  `as_of` and missing from `members` (a replayed accept) not counted; one dated after counted.
 
 `fixtures/keys/`:
 
@@ -1587,8 +1646,11 @@ as SPKI.
   old root; a join without a holder's grant; a space epoch or grant signed by a non-holder or an
   old signing key; `key.recovery` or `key.token` without a valid MAC; a `reset` root seen by a
   device holding a root) giving no grant, wrap or seal.
-- `chain.json`: other accounts' root chains accepted and refused (§4.7), and space chains accepted
-  and refused (§4.11); the account's own roots taken by a device that missed two rotations (root 3's
+- `chain.json`: other accounts' root chains accepted and refused (§4.7): a genuine signing key
+  with a substituted exchange key refused (its `self` fails), a second statement for a pinned
+  epoch refused, a space epoch signed by epoch 1's key verified after the signer rotated to epoch
+  2, and one by epoch 1's key dated after root 2's `at` refused; and space chains accepted and
+  refused (§4.11); the account's own roots taken by a device that missed two rotations (root 3's
   wrap arriving first: it waits, then adopts 2 and 3).
 - `race.json`: two devices writing the same epoch; the loser's dependents refused and rewritten.
 
@@ -1631,8 +1693,10 @@ UniFFI (Android JVM tests through the host DLL, NOTES), and the SW's JS (the fil
   database (a `follow.accept`, `bucket.assign`, `post.set_visibility` or `member.set` widening an
   audience without `auth` or under an old root; a `space.join` with no holder's grant; a
   `key.space_epoch` and grants under a key the test knows; a `key.recovery` or `key.token`
-  without a valid MAC; a `reset` root), the clients' `keys::due` and sealing write no grant, wrap
-  or envelope that the test's keys open.
+  without a valid MAC; a `reset` root; a genuine first `key.root` re-dated later with an audience
+  change slipped in before it; an old `follow.accept` replayed after a snapshot that left it out;
+  a genuine signing key published with the test's exchange key), the clients' `keys::due` and
+  sealing write no grant, wrap or envelope that the test's keys open.
 - a48 A friend-recovery request notifies the account's own devices, and a cancelled one gets no
   release; a holder who types a wrong code releases nothing.
 - a49 A device that has seen a space sealed writes nothing plain into it after the test strips
@@ -1718,3 +1782,8 @@ Each with the default this design uses until the owner says otherwise.
     accepting an admin's epoch 1 only after the owner confirms it.
 22. **The README names the first-contact limit** (D-232, §1.4). Alternative: leave it in this
     document and the fingerprint screen only.
+23. **"Only us" until an audience is authenticated** (D-242, §4.11): in a sealed account, a field
+    or entity whose audience comes only from before sealing is sealed for the account alone and
+    shows "Only us" until it is set again on a device; the setup restatement sets every one, so
+    people see it only when an op is withheld. Alternative: follow the history's audience, which
+    lets the server choose it.
