@@ -3,6 +3,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -16,6 +17,8 @@ use crate::app::AppState;
 use crate::{auth, now_ms};
 
 const CHUNK_MAX: usize = 4 * 1024 * 1024;
+/// Bytes read per frame of a download body. A download's memory is this plus one buffer.
+const STREAM_CHUNK: usize = 256 * 1024;
 
 #[derive(Debug)]
 pub struct BlobError(StatusCode, &'static str);
@@ -401,6 +404,47 @@ pub(crate) fn read_range(h: &HeaderMap, size: u64) -> Result<Option<(u64, u64)>,
     Ok(Some((start, end)))
 }
 
+/// The body of a download: `length` bytes from the file's current position, read in
+/// [`STREAM_CHUNK`] pieces on the blocking pool (`tokio::fs`), so neither the async worker nor the
+/// download's memory grows with the file (SCALING §2). The bytes served and the download's
+/// duration are counted as the client takes them; a client that leaves stops both.
+fn stream_body(file: tokio::fs::File, length: u64, started: std::time::Instant) -> axum::body::Body {
+    struct Reads {
+        file: tokio::fs::File,
+        left: u64,
+        started: std::time::Instant,
+    }
+    impl Drop for Reads {
+        fn drop(&mut self) {
+            crate::metrics::get().blob_seconds.since(self.started);
+        }
+    }
+    axum::body::Body::from_stream(futures_util::stream::unfold(
+        Reads { file, left: length, started },
+        |mut reads| async move {
+            use tokio::io::AsyncReadExt;
+            if reads.left == 0 {
+                return None;
+            }
+            let want = reads.left.min(STREAM_CHUNK as u64) as usize;
+            let mut buf = vec![0u8; want];
+            match reads.file.read_exact(&mut buf).await {
+                Ok(_) => {
+                    reads.left -= want as u64;
+                    crate::metrics::get().blob_bytes.fetch_add(want as u64, Ordering::Relaxed);
+                    Some((Ok::<_, std::io::Error>(Bytes::from(buf)), reads))
+                }
+                Err(e) => {
+                    // a short read means the stored file lost bytes after it was completed; the
+                    // promise in Content-Length can't be kept, so the connection ends with an error
+                    reads.left = 0;
+                    Some((Err(e), reads))
+                }
+            }
+        },
+    ))
+}
+
 pub async fn get_blob(
     State(s): State<AppState>,
     Path(hash): Path<String>,
@@ -408,29 +452,32 @@ pub async fn get_blob(
 ) -> Result<Response, BlobError> {
     let started = std::time::Instant::now();
     let dest = path(&s, &hash)?;
-    let conn = s.db.write(crate::metrics::current_class());
-    let me = authenticate(&s, &conn, &h)?;
-    let mut r = row(&conn, &hash)?.ok_or(BlobError(StatusCode::NOT_FOUND, "not_found"))?;
-    recover_complete(&conn, &hash, &dest, &mut r)?;
-    if !can_read(&conn, &me.account_id, &hash, &r.uploader)? {
-        return Err(BlobError(StatusCode::NOT_FOUND, "not_found"));
-    }
-    if !r.complete || !dest.is_file() {
-        return Err(BlobError(StatusCode::NOT_FOUND, "not_found"));
-    }
-    let range = read_range(&h, r.size)?;
-    drop(conn);
+    // the access check and `recover_complete` are the writer's business; the guard ends with this
+    // block, before the file is opened, so no database lock is held across an await
+    let (r, range) = {
+        let conn = s.db.write(crate::metrics::current_class());
+        let me = authenticate(&s, &conn, &h)?;
+        let mut r = row(&conn, &hash)?.ok_or(BlobError(StatusCode::NOT_FOUND, "not_found"))?;
+        recover_complete(&conn, &hash, &dest, &mut r)?;
+        if !can_read(&conn, &me.account_id, &hash, &r.uploader)? {
+            return Err(BlobError(StatusCode::NOT_FOUND, "not_found"));
+        }
+        if !r.complete || !dest.is_file() {
+            return Err(BlobError(StatusCode::NOT_FOUND, "not_found"));
+        }
+        let range = read_range(&h, r.size)?;
+        (r, range)
+    };
     let (start, end) = range.unwrap_or((0, r.size.saturating_sub(1)));
-    let mut f = fs::File::open(&dest).map_err(internal)?;
-    f.seek(SeekFrom::Start(start)).map_err(internal)?;
-    let mut data = Vec::new();
-    f.take(if range.is_some() { end - start + 1 } else { r.size }).read_to_end(&mut data).map_err(internal)?;
-    let sent = data.len() as u64;
-    let mut response =
-        (if range.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK }, data).into_response();
-    let m = crate::metrics::get();
-    m.blob_bytes.fetch_add(sent, std::sync::atomic::Ordering::Relaxed);
-    m.blob_seconds.since(started);
+    // the same bytes as a whole-file read answered: everything, or the requested span
+    let length = if r.size == 0 { 0 } else { end - start + 1 };
+    let mut file = tokio::fs::File::open(&dest).await.map_err(internal)?;
+    if start > 0 {
+        use tokio::io::AsyncSeekExt;
+        file.seek(SeekFrom::Start(start)).await.map_err(internal)?;
+    }
+    let mut response = stream_body(file, length, started).into_response();
+    *response.status_mut() = if range.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
@@ -442,6 +489,9 @@ pub async fn get_blob(
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; sandbox"));
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    // set here, not left to the body's size hint: the body is a stream, and the response must
+    // still be one Content-Length message rather than a chunked one
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
     if range.is_some() {
         headers.insert(
             header::CONTENT_RANGE,
