@@ -6,13 +6,12 @@ design's first independent review. Its full text (23 findings) is not committed:
 `thread:delegated-task:command%3Amcp%3A94cad3e5-95a7-4085-a4e0-2492e5fbe351%3Adelegate-task%3A3a81d77a-d6ca-4e37-9971-6e0bda298cae`.
 Its line numbers do not match the file; find each place by section.
 
-This file records what was checked, so nobody re-checks it. **Confirmed** = I read the section and
-the finding follows from the text (or the code). **Wrong** / **Overstated** = checked and it does
-not hold as written. **Not checked** = only the review says so; whoever revises the design checks
-it first. The rows lane A left as Not checked or Partly were checked by claude-opus-5.5 for E0b
-(lane B) on 2026-11-15. Nothing here has been fixed. The revision is board row E0b and is lane B's, before E1:
-E1's fixtures fix the associated data, key-id length and wrap contexts, which three findings
-change.
+This file records what was checked, so nobody re-checks it, and (last section) where the
+revision closes each finding. **Confirmed** = I read the section and the finding follows from the
+text (or the code). **Wrong** / **Overstated** = checked and it does not hold as written. **Not
+checked** = only the review says so; whoever revises the design checks it first. The rows lane A
+left as Not checked or Partly were checked by claude-opus-5.5 for E0b (lane B) on 2026-11-15. The
+revision (board row E0b, lane B, before E1) is done: see the last section.
 
 ## Break the claim of §1.3 as the design is written
 
@@ -71,3 +70,33 @@ cannot guess it offline (§4.2, §5.7); the link secret in the URL fragment (§5
 One of 23 findings was false against the code and one overstated its cost; all eight it rated as
 breaking the central claim were confirmed. Worth using again on designs; every finding still has
 to be checked.
+
+## Where the revision closes each finding (E0b, 2026-11-15)
+
+Sections are `docs/ENCRYPTION.md`'s; decisions are in `docs/DECISIONS.md`.
+
+| # | Closed by | Where |
+| --- | --- | --- |
+| 1 | Grants follow only authenticated structure: `auth` (a MAC under the root) on the ops that add a member or set an audience, audience epochs listing their members, audiences restated at each rotation; space epochs and grants signed in a chain from the owner | §4.3, §4.4, §4.8, §4.11, §5.3 to §5.5; D-221, D-222 |
+| 2 | An account signing key per root epoch; each new root signed by the previous one, checked from a pin | §4.2, §4.7, §4.9; D-220 |
+| 12 | `key.recovery` MACed under the root; root wraps only to MAC-verified recipients; the request shown, and cancellable, on the account's own devices | §4.8, §4.11, §5.8; D-221, D-223 |
+| 14, 15 | 80-bit codes (16 characters), typed on the other device | §4.9, §5.1 step 7, §5.8 step 5; D-224 |
+| 3 | Seals may replace file fields with uploaded sealed blobs; unreferenced plain blobs deleted | §9.4; D-225 |
+| 4 | `secure_delete`, checkpoint (truncate), `VACUUM`, a scan of free pages and WAL, a45 on raw bytes | §9.5, §11.3; D-225 |
+| 6 | Sealed scopes remembered in the keyring and in `key.sealed`; no plain writes into them, or into the account scope by a device with the root | §9.2, §5.2; D-226. What can't be closed is stated in §1.3 |
+| 5 | Bound values (author account, channel, authors, attachments, snapshots, blob hashes) in the associated data | §3.3; D-227 |
+| 13 | `key.token` holds the token key under the keyring, MACed | §4.8, §6.9; D-223 |
+| 19 | A `pending_seal` queue the sender never reads | §3.7; D-230 |
+| 20 | Epoch check skipped only inside the restore window, for ops from before it | §8.2; D-230 |
+| 7 | A resealed op is opened and compared before the stored copy is replaced | §9.4; D-230 |
+| 11 | 16-byte key ids | §4.9; D-227 |
+| 17 | Kept as open point 5, default as built; §1.1 states it | §1.1, §13; D-232 |
+| 8 | Epochs pushed alone; dependents name their epoch; refused when it isn't applied | §4.8; D-229 |
+| 9 | The SW opens one level of wraps; payloads carry attachment ids | §6.2; D-231 |
+| 16 | Narrowed in words: later members with old ciphertext | §1.1, §1.3, §4.3; D-232 |
+| 22 | `Attached` rule; post attachments under the post's item key made first; checked when the listing item arrives; cards only under the card key | §2.1, §2.2, §3.5, §8.2; D-228 |
+| 23 | Release wrap defined; share bytes `x ‖ y`; subset search | §4.9, §5.8 step 7; D-227 |
+| 18 | §1.2 and §1.4 list votes, handles, public names, flags | §1.2, §1.4; D-232 |
+| 10 | §4.10 says what non-extractable keys don't do | §4.10; D-232 |
+| Forged space epoch (found while checking) | The space chain | §4.11; D-222 |
+| Forged reset root (found while checking) | A device holding a root never adopts a reset, and checks `prev` and `chain` | §4.2; D-220 |
