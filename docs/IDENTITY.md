@@ -523,7 +523,7 @@ field the server's stages read is plain. Unless said otherwise, ingest validatio
 | `front.define` v2 | `follow_layers`: sparse `{<layer id>: {front, layer} or null}` | LWW per key (clock `follow:<layer id>`), as `purpose_layers` | own fronts (Body is the account id); no link to itself; cycles accepted (held by the resolver if they don't settle) | plain |
 | `front.lock` (new; entity: the front) | `{subject_type, subject_id, layer_id, strength: none/lock/stuck}` | LWW per (front, subject, layer) by HLC, the smaller id winning an equal clock (canonical, like `front.review_resolve`) | subject owned; values | plain |
 | `front.review_resolve` v2 | `{review_id: "held:<item>", resolution: apply/discard/hold/replaced, by?: [op ids]}` | LWW per `review_id`, canonical (HLC, id), as v1 | prefix and item shape (§8.5); `by` only with `replaced`, ≤ 100 ids of this account's ops | plain |
-| `remap.create` (new; entity: the remap) | `{effective_at, until_at?, scope: full/partial/local, root?, entries: [{id, from: [ids], to: [ids], mode, past, counts, handles}], maintainer?, note?}` | APP: immutable once made (a second create for the id is refused, like a message's); changes are a reversal plus a new remap | ≤ 500 entries; ids own (unknown ones pass, offline); a member in at most one `from`; `to` empty exactly for dormant, unknown and ended; `counts` equal across entries sharing an heir; `until_at` > `effective_at`; `scope: full` names every live member the server knows | plain; `note` sealed (Private) |
+| `remap.create` (new; entity: the remap) | `{effective_at, until_at?, scope: full/partial/local, root?, entries: [{id, from: [ids], to: [ids], mode, past, counts, handles}], maintainer?, visibility?, note?}` | APP: immutable once made (a second create for the id is refused, like a message's); changes are a reversal plus a new remap | ≤ 500 entries; ids own (unknown ones pass, offline); a member in at most one `from`; `to` empty exactly for dormant, unknown and ended; `counts` equal across entries sharing an heir; `until_at` > `effective_at`; `scope: full` names every live member the server knows | plain, visibility default Private; `note` sealed (Private) |
 | `remap.reverse` (new; entity: the remap) | `{reversed: bool}` | LWW by canonical (HLC, id) | the remap is this account's | plain |
 | `view.rule` (new; entity: the rule; an upsert like `feed.set`) and `view.delete`, `view.restore` | `target`, `enabled`, `name`, `condition`, `result`, `mode`, `on_unknown`, `sort_key` | LWW-F per field; delete is a tombstone (SYNC §5.4a) | shape only on the server (the rest is sealed): `target` in the set, `enabled` a bool; devices check the grammar (§9.2) | `target`, `enabled` plain; the rest sealed (Private): the server never reads them |
 | `pref.set` `chat_exclude:<channel>` (new key) | `[member ids]` or null | LWW (pref) | own members (D-119, like `member_status:`) | plain (the server reads it; add it to ENCRYPTION §2.2's list of server-read keys) |
@@ -641,12 +641,13 @@ Applicable remaps: not reversed (§4.7), not held (§8), in the total order (`ef
 ```
 lineage::resolve(l, id, written_at, at, reading) -> Heirs:
   ids := [id]
+  recorded_as := None
   for each applicable remap R, in order:
       ids := ids with every x named in some entry e of R replaced, all at once, by:
           reading = Record and written_at < R.effective_at:  keep → [x], heirs → heirs(e), both → [x] ++ heirs(e)
           otherwise:                                         heirs(e)
-          (and if written_at ≥ R.effective_at: recorded_as := x)
   dedupe ids keeping first positions; ended := ids is empty
+  recorded_as := if ids = [id] then None else Some(id)
 ```
 
 - **Epochs.** Between two applicable remaps that touch an id, its reading doesn't change: a date
@@ -656,7 +657,15 @@ lineage::resolve(l, id, written_at, at, reading) -> Heirs:
 - **Across remaps** the steps compose in the total order: a finite fold, so no fixed point and no
   limit is needed. "Cycles" across remaps (A → B, later B → A) are just two steps.
 - **Time-bounded mappings** stop at `until_at`: after it, a record of A reads as A again; records
-  written as the heir meanwhile stay the heir's.
+  written as the heir meanwhile stay the heir's. This bounds query time `at`, for both readings,
+  not the record's epoch. Example: A→B on [100,200), B→C from 200; at 250 a stored A reads A,
+  a stored B reads C. Before 200 A reads B. It does not retain an expired A→B step to reach C.
+  This conservative default, rather than a permanent transfer of the bounded epoch, is §15.24.
+- **Provenance.** `recorded_as` is the original input id, decided once after the fold, never an
+  intermediate heir. A→B then B→C gives `[C], recorded_as: A`, including a record from before
+  A→B with `past: heirs`. A swap back to the original gives no badge, but `why` and the stored
+  reference still expose the full path to our devices. All are finite ordered substitutions;
+  neither arrival order nor wall-clock state is an input.
 - **`Reading::Current`** answers "who is this now" (access, current presence); **`Record`** answers
   "whose is this record" (authorship, history, reactions, votes) and honours `past`.
 
@@ -704,11 +713,11 @@ A reference is **dangling** when its Current reading is nobody (an `ended` entry
     says "Kai is no longer present";
   - a D-098 chat whose kept set on our side becomes empty is **closed for us**: hidden, nobody of
     ours may speak (the server refuses), no pings. Its `member_ids` are never edited, because an
-    empty list would make it an ordinary DM that the whole system sees (§0.12). The remapping
-    device writes one system message there: `message.send {kind: "system", authors: [], text}`
-    with the text "<shown name> is no longer present" (sealed like any message text), shown
-    centred on both sides. `validate_new` gains: `kind: "system"` needs `authors: []` and no poll,
-    handover or attachments.
+    empty list would make it an ordinary DM that the whole system sees (§0.12). Our timeline
+    derives a centred notice, "<shown name> is no longer present", linked to the remap and chat;
+    it is not a `message.send` op. The other side receives that notice only through §4.8's
+    released identity view, with the member name only if all required ends may be shown; otherwise
+    no notice. It grants no chat or history access. The private source remains in the log.
 - **Reviving** the lineage later (a new remap mapping the ended member, or reversing) reopens what
   was closed; nothing else needs writing.
 
@@ -747,39 +756,83 @@ since stays and reads through the earlier lineage again (interview); members the
 stay (they are ordinary members now), and the device offers to unarchive those it archived
 (ordinary ops). `reversed: false` re-applies it (LWW). Poll tallies are recounted (§4.9).
 
+Heir selectors, derived closure notices and grouped counts depend on the active mapping, so
+reversal withdraws/replaces them in the same released revision (§4.8); readers never use a stale
+heir card merely because they still hold its ciphertext. New members, copied audiences, group
+edits and passed handles are ordinary user-approved ops, and remain: reversal is mapping-only
+(R02). The confirmation lists them and offers compensating unarchives/handle transfers, subject
+to today's handle conflict checks, never automatic overwrites. The closure notice is absent once
+the channel reopens, with its private historical explanation still inspectable. All dependency
+checks use the canonical remap/reverse LWW fold; no physical deletion is needed.
+
 ### 4.8 What other accounts see, and when
 
 - **A remap sends nothing.** No notification, no follower or space view change at the remap's real
   time (R08).
-- **Records** (messages, posts, reactions, relationships of entries with `past` `heirs` or
-  `both`): other accounts see the current state (owner: Account Y sees Aa sent the message). Our
-  devices write a **heir card** for the old id: `card.set {of_type: member, of_id: A, variant:
-  "heir", as_ids: [Aa], counts, card}` (E4 cards, ENCRYPTION §4.5; `variant`, `as_ids`, `counts`
-  plain, `card` sealed with the heir's shown name, glyph, handle and avatar key), and one per space
-  where A has a space card, together with the heir's own space card there (ENCRYPTION §4.5's list
-  of which space cards exist gains "is the heir of a member who has one"). It is delivered to an
-  account only if that account would get both A's card and every heir's card (lineage with a
-  hidden end is not shown, R08); everyone else keeps A's own card. A reader shows a record of A with the heir card when it holds one. If I3 lands before
-  E4's cards, the same three fields ride on today's server-built author cards (`spaces::authors`,
-  post authors) under the same rule.
+- **Records**: after release, other accounts see the current reading (owner: Account Y sees Aa
+  sent the message), respecting each record's `written_at` and each remap's `past`. A **heir card
+  selector** is an extension of E4's cards, not an overwrite of A's ordinary card. Our device
+  writes `card.set {space_id?, of_type: member, of_id: A, variant: <opaque selector id>,
+  read_from, read_until?, written_from?, written_until?, as_ids, counts, card}`. Intervals are
+  half-open; missing bounds are infinite. A selector's `as_ids` is the composed Record answer
+  for that rectangle of query time × written time, not just one remap's `to`. `both` names the
+  original and heirs in order. Devices partition at all effective/until and record-time
+  boundaries of applicable remaps, so chained and bounded mappings have disjoint selectors;
+  uncovered rectangles use A. `card` seals the shown cards for the selected ids; it contains no
+  composition, raw remap id or reason. Plain selectors have source provenance privately, so the
+  server validates their eligible mapping and scope before release. Invalid/stale selectors are
+  withheld, never used as an authorization fallback. Every endpoint and every mapping on the
+  path must be shared to that viewer by the remap's `visibility` (default only us) and have an
+  otherwise eligible ordinary card. A hidden end or private mapping gives A's ordinary card.
+  Space selectors additionally require member names on and current membership/history access;
+  they never create a card grant by themselves.
+  Track E's card key is extended to `(space, of_type, of_id, variant)` (`base` for existing
+  cards); this tuple is also the AD row key. The sealed `card` path stays `card`. Selectors are
+  staged in the owner's account, never forwarded raw as ops to another account. Delivery,
+  replacement and null eviction are atomic at §10.2's identity release, as are author-card REST
+  answers, post cards and offline view sync. The external reader selects only within the last
+  released revision, at that revision's query time; local clock passage cannot expire/reveal a
+  mapping early. Effective/until boundaries schedule new facts at the server. Reversal replaces
+  the selector manifest, including nulls, at a reveal. Cached old selectors are ineligible then.
+  These are explicit amendments to ENCRYPTION §3.3/§4.5, not features E4 already supplies.
+  Before E4 the same selector manifest is served on today's author-card views, under the same
+  release rule; it never carries plain content before E3 (§13).
 - **Follower and space front views**: a remap of a fronting member is queued like a policy change
   (§10.2) and due no sooner than settle + the ceiling's delay after the server accepted it (the
   D-159 `states_due` rule); the revealed entry names the heir only if the heir is announced to
   that follower, else follows `hidden_subjects`.
-- **Profiles and directories**: the heir shows under its own audiences; an archived member as
-  today.
+- **Profiles and directories**: the heir shows under its own audiences, but an identity-derived
+  creation/archive/visibility change is held to the same release, including counts, avatars,
+  errors, validators and view-seq updates. No new card or copied public profile can bypass it.
+  Widening can wait indefinitely if the viewer has no permitted reveal (§15.25).
 
 ### 4.9 Poll tallies (D-086) and merged or split counting
 
 - `polls::after_op` also runs for `remap.create`, `remap.reverse` and their held resolutions:
   every **open** poll with a vote by a member of a converging group is recounted. A closed poll's
   last tally stays final (D-136).
-- A **converging group** is the from-members of the entries sharing an heir, plus that heir.
-  **Merged**: the group's votes count as one, the one with the greatest HLC. **Split**: each counts,
-  as today. `poll::tally_grouped(poll, votes: &[(group, Hlc, Vec<String>)]) -> Tally` replaces the
-  per-row count; with no remap every vote is its own group, so tallies are unchanged.
+- A **converging group** is a partition of actual vote rows, not of raw remap entries. First
+  resolve each row's voter with `Record(voter, vote.written_at, at)`; votes retaining their old
+  id under `past: keep` have no link to an heir merely because the entry lists them. For each
+  final heir H, choose the last applicable entry in (`effective_at`, HLC, remap id, entry id)
+  order whose `to` resolves Current to H; its `counts` sets H's merge policy. With none, split.
+  A vote whose resolved ids include a merged H links to token H (including a vote written as H).
+  Connected components of this bipartite vote/token graph are the groups; rows with no token
+  are singletons. This handles an A vote resolving to both H and J without duplicating it; a
+  bridge may merge several components, which the preview lists (§15.26). A later split policy
+  disables that heir token, not a vote's retained original authorship. **Merged**: retain one
+  ballot per component, greatest `(HLC, op id)`; **Split**: each original vote row counts once.
+  Account-only ballots retain their account key and never merge with member ballots. With no
+  applicable mapping the graph has no tokens and today's tally is identical. The sorted finite
+  graph and total tie order are pure functions of the same ops, independent of arrival order.
+  `poll::tally_grouped` consumes this partition; no HLC-only tie or duplicate vote for a split.
 - **Reactions** have no server tally. Our devices count a merged group once per (target, emoji);
-  other accounts' devices do the same only through a heir card's `counts`.
+  use the same partition over active reaction rows and their written times. Other accounts use
+  only released, wholly visible selectors and their merge policies. The server computes their
+  open-poll tally view from that same released partition; ordinary voting still updates it, but
+  an unreleased/private mapping cannot change a public count or version early. Our own grouped
+  tally can differ until release; the external default remains recorded votes (§15.27). A closed
+  poll freezes its last external partition and result; reversal never reopens it (D-136).
 
 ### 4.10 Offline devices writing with old ids
 
@@ -790,12 +843,18 @@ stay (they are ordinary members now), and the device offers to unarchive those i
   "recorded as A before the remap reached this device" (`Heirs.recorded_as`); several heirs or none
   → held `lineage` (§8), to be placed by us (owner, R09). **Space records** (messages, reactions,
   votes) are never held, because other accounts already have them: they read through lineage (one
-  heir → the heir, marked; otherwise A, marked).
+  heir → the heir, marked; `past: both` → original and heirs; an ambiguous post-remap old-id write
+  with no unique author stays A, marked). External readings always use the released selectors,
+  never our live remap. An op does not change its stored author or ballot key.
 - **An offline remap that arrives late**: if switches recorded meanwhile name its `from` members
   after its `effective_at`, the remap is held `late`. Its options are the owner's: **apply** (full
   temporal reconcile: those switches read through lineage, and any with no single heir become held
   `lineage`), **apply up to the remap** (apply it and discard those switches into Trash, never
   dropped: the agent's reading of "drops all succeeding operations"), or **discard the remap**.
+  "Up to" writes a `front.change {action: retract, target_op_id}` (or legacy `front.retract`)
+  for each affected switch, alongside the remap's apply resolution. The preview lists those ids;
+  the original ops and retracts remain. Trash restores with unretract, then any still-applicable
+  lineage/lock hold is shown. It does not pretend a previously ordinary switch was already held.
 
 ---
 
@@ -813,7 +872,7 @@ an ordinary type the account can edit.
 | `directional` | the row is read from → to (each end has a role); `forward`/`back` are meaningful. A type that is neither symmetric nor directional has asymmetric labels (`name`/`inverse_name`) but its effects apply both ways |
 | `reciprocal` | a pair counts only when a row of this type exists in each direction between them |
 | `transitive` | the type's edges chain: paths may use any number of them (§5.3) |
-| `exclusive` | a member is in at most one live row of this type; the oldest by (`seq`, id) wins, the others are set aside, not deleted |
+| `exclusive` | an unexpanded `(kind, id)` endpoint is claimed by at most one live row of this type; canonical greedy selection in §5.3, others set aside, not deleted |
 | `arity` | `pair` (exactly two ends) or `group` (any number) |
 | `priority` | which type decides an effect when several relations on one pair set it (higher wins) |
 | `ends` | which kinds each role may be: `member`, `group` (its present, active members), `state` (members whose recorded entries carry that blend state as `blend_id`, §6.1) |
@@ -851,12 +910,20 @@ when present, and writers keep both in one batch.
 At time `at`:
 
 1. **Live rows**: not deleted, not held (§8), `certain`, in force at `at`, condition true on
-   stage 2's recorded presence, type live; every end read through lineage (Current) and expanded
-   to the account's own active members (a group to its present active members, excluding a Contains
-   row's own `from`). A row with an end that reads as nobody is inactive.
-2. **Exclusive types**: for each member, among its live rows of an exclusive type, keep the one
-   with the smallest (`seq`, id) (pending rows last, by HLC); the rest go to
-   `Counted.exclusive_set_aside` and show "set aside: Moss is already in a Duality".
+   stage 2's recorded presence, type live; member ends read through lineage (Current), retaining
+   `(kind, id)` keys for group/state ends without expanding their contents. A member end reading
+   as nobody makes the row inactive. Others' display first applies §1.6's viewer eligibility.
+2. **Exclusive types**: visit rows by (first accepted creation seq, row id), pending last by
+   (creation HLC, row id). For each type start an empty claimed-endpoint set. Keep a row iff none
+   of its unexpanded endpoints was claimed; then claim all of them. Otherwise set it aside and
+   claim none. A–B, B–C, C–D keeps the first and third. Groups/states claim their own keys, never
+   their parts: Contains M→G reserves M and G, so a part may be in many subsystems and a subsystem
+   may itself be a part. Unknown creation seq is tentative until the complete prefix arrives.
+   Now expand surviving ends in stored end order, members sorted by id within each group/state,
+   retaining first occurrences; groups use active direct memberships, Contains excludes its own
+   `from`. Empty expanded ends make the row inactive but do not restart exclusivity selection.
+   The ordered greedy pass is deterministic, and set-aside rows stay in the log and appear in
+   `Counted.exclusive_set_aside` with their winning endpoint, never as deleted rows.
 3. **Pairs**: a directional row gives every from × to pair; a symmetric or peer row every ordered
    pair of distinct ends. `reciprocal` types keep a pair only if rows exist both ways.
 4. **Priority**: for each ordered pair (x, y) and effect, the row with the highest priority (the
@@ -870,15 +937,18 @@ At time `at`:
    reaches y** when a path from x to y uses at most one N edge. Overseers therefore apply once;
    Contains and Equivalent chain to any depth.
    - `see`: the kept set of a chat listing L is everyone who reaches some member of L; it shows when
-     a kept member is here (§5.7 for exclusions).
+     a kept member is in `present[access]`, seeded by recorded `here` (§5.7 for exclusions).
    - `act`: the speakers of a D-098 chat are everyone who reaches a listed member through `act`
      edges, minus exclusions.
    - `side`: members who reach a speaker.
-   - `shown`, `present`: members with an edge to someone in a front or pool (same path rule).
+   - `shown`, `present`: members that reach someone in the recorded front or purpose pool by
+     the same path rule, preserving the original seeds first, inferred ids in canonical order.
    - `posts`: a profile M lists posts by everyone M reaches.
    - `inseparable`: classes of the undirected closure.
    - `listed`: direct edges only.
-6. **`one_shown`**: Φ₃ (§1.6).
+6. **`one_shown`**: resolve unordered pairs per scope in step 4, then Φ₃'s suppression pass
+   (§1.6), not a walk of raw rows. Opposite directed pair choices are not separate constraints:
+   this effect is symmetric even on a directional type.
 
 ### 5.4 The shipped templates
 
@@ -909,7 +979,7 @@ With A–B a Duality and B–C an Equivalent (R03's example), Chorus infers only
 give: A reaches C through one Duality step and then the transitive Equivalent, so A sees and may
 act where C may, because B is C. It never infers that A and C are equivalent or inseparable
 (`inseparable` classes use only inseparable edges, and Duality has none, so A can still be
-excluded alone), that A and C are a duality (`one_shown` is per row: A and C may show together),
+excluded alone), that A and C are a duality (`one_shown` pairs are direct: A and C may show together),
 that an uncertain relation does anything, or that a relation reaches another account.
 
 ### 5.5 Technical and semantic changes
@@ -957,6 +1027,13 @@ that an uncertain relation does anything, or that a relation reaches another acc
 lineage (Current) and closed under `inseparable`. **An exclusion beats any inclusion**: the chat is
 hidden while any excluded member is **here**, whoever else is. Matched against who is here
 (recorded presence in the `access` pool), not the expanded `see` set. "Read as" doesn't bypass it.
+
+Inclusion uses `present[access]`; exclusions still use recorded `here` only, as the owner's Xa
+example does. Inferred presence can open a chat but never invent an excluded member's actual
+arrival. In D-098 `member_dm` pings, require both this same channel-visibility/exclusion guard
+and the member rule evaluated against `present[chat_alerts]` at the message time; `see` alone
+does not synthesize alert-purpose presence. This conservative split is §15.28. With no new
+`present` effects, both pools equal their recorded seeds and existing behavior stays identical.
 
 - **Hard in D-098 chats** (DM spaces, D-155): the server leaves excluded members out of the
   speakers (`may_speak`), sends no `member_dm` ping while one is here, and hides the chat from
@@ -1048,12 +1125,18 @@ history with both present is a non-standard state with a note, never an error (�
 
 ### 6.4 Audience and alerts, computed on our side
 
-Evaluated by the server for each viewer when it reads and when it plans a reveal, from plain
-fields (§0.9), in core (`blend::visible`, `blend::policy`), so devices compute the same:
+Computed from plain fields in core (`blend::visible`, `blend::policy`). Our account reads current
+structure; other accounts read their released identity revision (§10.2), including directory,
+profile, avatar, search/card and cached view answers. Live computation plans the next reveal;
+it never grants an early read. A new blend or a widening of its effective audience, even without
+a pending switch, queues a silent fact release. At delivery recheck current restrictions: loss
+of access withdraws/withholds immediately, but a new entitlement still waits for its reveal.
 
 - **Who may see X's profile** (D-101's `Viewer::allows`, profile parts then narrowing as usual):
   - `narrow`: `allows(X.visibility) ∧ allows(p.visibility)` for every part p;
   - `widen`: `allows(X.visibility) ∨ allows(p.visibility)` for some part p.
+  Once that gate opens, profile parts use **X's own** field audiences, narrowing its effective
+  profile audience as D-101 does. No part's profile fields are copied, intersected or exposed.
 - **X's announce policy** (NOTIFICATIONS §2 step 4), over the operands X's own `notify_policy` and
   each part's:
   - `announce`, ordered `nobody` < `buckets[…]` < `everyone`: `tighten` takes the meet (`everyone`
@@ -1080,6 +1163,14 @@ fields (§0.9), in core (`blend::visible`, `blend::policy`), so devices compute 
   (nested composites multiply, in per-mille integer arithmetic, floored), capped at 1000‰.
   `attributed_ms = Σ interval_ms × share_pm / 1000` over composite time not overlapping the member's
   own presence. A member present beside X is therefore counted once (owner: once per member).
+  Start one traversal at each directly present composite, once across all its layers. When a
+  path reaches a composite Y that is itself directly present, stop that path before contributing
+  to Y or descending: Y's root traversal supplies its own shares. Other paths multiply shares
+  using integers, flooring each multiplication. Attribution is defined for every member,
+  composites included; direct presence always wins at 1000‰. Thus X=(Y 500, A 500),
+  Y=(B 500, C 500), both X and Y present: X=1000, Y=1000, A=500, B=C=500, not 750.
+  The active direct-root set and dated acyclic graph are the same on every replica; finite
+  sorted traversal, the same depth bound and integer arithmetic make the result identical.
 - Exports and analysis views get both (§11.3).
 
 ### 6.6 Blends of blends
@@ -1093,7 +1184,8 @@ nesting depth of the account's limit.
 A friend who may see X but not its parts sees X like any member (interview): no sign it is a blend,
 no part count, no "with someone". `composition` never appears in a view, card, profile, directory,
 notification, history, stat, export of another account, feed or SSE event (privacy case a57). With
-`widen`, a viewer who may see a part but not X's own audience sees X: the person chose that.
+`widen`, a viewer who may see a part but not X's own audience sees X after the permitted release:
+the person chose that. Before release, no directory count, card grant or response validator changes.
 
 ### 6.8 Acting
 
