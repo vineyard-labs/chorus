@@ -723,6 +723,161 @@ regressions. The eight-window harness passed a three-window smoke run and its ch
 operation or push was run, and no dependency was added. DECISIONS.md remained untouched as
 instructed; the suggested §Versions replacement is in "Server and SQLite" above.
 
+### VPS-shaped baseline (G3 first half, before incremental digests)
+
+2026-11-15, gpt-6.1-sol. G2 review fixes are `497453f2`; optional worker count and load shape
+are `9e791784` (preserved as WIP during the session pause; both runs below have since passed). Same preserved 500k seed, 500 accounts / 1,500 devices, cold waves of
+100, eight concurrent REST samplers and eight b/d windows, 30 s at 100 messages/s. The whole
+`verify.py --changed=HEAD` gate and a small VPS-shaped load passed before these runs. No build,
+gate or other load ran beside either measurement. Both full runs converged twice against the
+full server reference with no repairs, rejected ops or unexpected closes, and deleted their run
+copies after saving the JSON/logs under `F:/DunBuild/revisit-scratch`.
+
+**These VPS-shaped numbers are the baseline that counts from here on.** The real server remains
+a child process; `worker_threads=1` selects one async worker, and the harness sets Windows
+process affinity to mask **1** for the server and **4094** for all harness threads. The Linux
+path uses `taskset -apc` to apply disjoint allowed CPU lists to every existing thread (not run
+on this Windows machine). This is one logical CPU, loopback and a Windows working-set peak in
+decimal MB; it is not a production VPS measurement or a RAM cap. Memory is printed against its
+955 MB. The PC-shaped run keeps default workers/affinity for comparison with G1/G2. Linux peak
+RSS reporting is now decimal MB too (previously it divided KiB by 1024 and labelled that MB).
+
+Seed schema is 25 here; no migration was required. Startup is reported separately below. Seed
+SHA-256 before and after both runs remained
+`131072401d411267eb9bd008c48fae3ab4e2285faa324b0ee0b3910fa37fd8d3`.
+F: was checked before each full run and stayed above the 5 GB stop floor. Histogram quantiles
+are bucket estimates; latency quantiles are harness samples. Queue high-water is still sampled
+at dequeue and cumulative, not a bounded-queue guarantee.
+
+#### VPS-shaped baseline (run9-vps)
+
+Peak server memory **1377.0 MB / 955 MB (144.2%)**; after cold sync 1375.5 MB. Final DB 951,308,288 bytes. Startup including copied-DB upgrade: 0.528 s.
+
+| Scenario | Wall s | p50 ms | p95 ms | p99 ms | Max ms | Writer busy % | Writer wait p95 ms | Hold p95 ms | Filtered count × mean ms | Plain count × mean ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cold | 279.12 | 15796.4 | 23748.8 | 24920.6 | 24970.8 | 93.8 | 0.05 | 500.00 | 5490 × 14.340 | 4500 × 0.759 |
+| a | 80.53 | 42637.2 | 76466.8 | 79805.5 | 80388.4 | 99.0 | 0.05 | 100.00 | 5490 × 12.638 | 4500 × 0.661 |
+| c | 30.02 | 54.6 | 567.8 | 1065.0 | 1401.0 | 77.6 | 0.05 | 25.00 | 0 × 0.000 | 0 × 0.000 |
+| b | 9.56 | 829.0 | 1393.5 | 1393.5 | 1393.5 | 89.7 | 0.05 | 25.00 | 40 × 11.746 | 24 × 7.591 |
+| d:channel_page | 9.56 | 106.1 | 531.5 | 581.5 | 585.3 | 0.0 | 0.00 | 0.00 | 0 × 0.000 | 0 × 0.000 |
+| d:follower_view | 9.56 | 118.7 | 468.2 | 577.6 | 578.2 | 0.0 | 0.00 | 0.00 | 0 × 0.000 | 0 × 0.000 |
+| d:profile | 9.56 | 118.7 | 408.4 | 511.7 | 516.4 | 0.0 | 0.00 | 0.00 | 0 × 0.000 | 0 × 0.000 |
+| e | 123.31 | 82607.1 | 118987.5 | 122349.9 | 123045.5 | 98.8 | 0.05 | 250.00 | 5490 × 18.817 | 4500 × 1.082 |
+
+REST samplers (8 concurrent; eight fresh-replica catch-ups):
+
+| Route | Idle p50 / p95 ms | During p50 / p95 ms | Idle / during samples |
+| --- | ---: | ---: | ---: |
+| channel_page | 12.9 / 39.9 | 106.1 / 531.5 | 240 / 186 |
+| follower_view | 4.3 / 17.4 | 118.7 / 468.2 | 240 / 147 |
+| profile | 7.7 / 21.6 | 118.7 / 408.4 | 240 / 165 |
+
+Writer and reader leases (wall windows are the main table above; d is included in b):
+
+| Scenario | Connection / class | Hold s | Wait p95 ms | Hold p95 ms | Leases |
+| --- | --- | ---: | ---: | ---: | ---: |
+| cold | writer / catchup | 261.560 | 0.05 | 500.00 | 1500 |
+| cold | writer / notifier | 0.008 | 0.05 | 0.25 | 56 |
+| cold | writer / other | 0.271 | 0.05 | 500.00 | 1 |
+| cold | reader / other | 0.000 | 0.05 | 0.25 | 1 |
+| a | writer / catchup | 79.506 | 0.05 | 100.00 | 1500 |
+| a | writer / notifier | 0.001 | 0.05 | 0.25 | 16 |
+| a | writer / other | 0.202 | 0.05 | 250.00 | 1 |
+| a | reader / other | 0.000 | 0.05 | 0.50 | 1 |
+| c | writer / ingest | 22.973 | 0.05 | 25.00 | 3000 |
+| c | writer / notifier | 0.325 | 0.05 | 250.00 | 6 |
+| c | reader / other | 0.519 | 0.05 | 0.25 | 3001 |
+| b | writer / catchup | 1.867 | 0.05 | 500.00 | 8 |
+| b | writer / ingest | 6.668 | 0.05 | 25.00 | 950 |
+| b | writer / notifier | 0.042 | 0.05 | 25.00 | 2 |
+| b | reader / rest_read | 1.025 | 0.05 | 10.00 | 498 |
+| b | reader / other | 0.335 | 0.05 | 0.25 | 959 |
+| e | writer / catchup | 119.281 | 0.05 | 500.00 | 1500 |
+| e | writer / ingest | 2.251 | 0.05 | 25.00 | 300 |
+| e | writer / notifier | 0.010 | 0.05 | 0.25 | 25 |
+| e | writer / other | 0.230 | 0.05 | 250.00 | 1 |
+| e | reader / other | 0.035 | 0.05 | 0.25 | 301 |
+
+| Scenario | Hello mean ms | Catch-up ops queued | Accepted ops | Fan-outs | Fan-out mean ms | Mean peers visited | Queue high-water frames |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cold | 174.37 | 3639924 | 0 | 0 | 0.000 | 0.0 | 20 |
+| a | 53.00 | 0 | 0 | 0 | 0.000 | 0.0 | 20 |
+| c | 0.00 | 0 | 3000 | 3000 | 4.440 | 1500.0 | 20 |
+| b | 233.43 | 75872 | 950 | 950 | 4.375 | 1500.9 | 20 |
+| e | 79.51 | 3558 | 300 | 300 | 4.490 | 987.9 | 20 |
+
+#### PC-shaped baseline beside it (run10-pc)
+
+Peak server memory **1488.2 MB / 955 MB (155.8%)**; after cold sync 1485.7 MB. Final DB 950,759,424 bytes. Startup including copied-DB upgrade: 0.516 s.
+
+| Scenario | Wall s | p50 ms | p95 ms | p99 ms | Max ms | Writer busy % | Writer wait p95 ms | Hold p95 ms | Filtered count × mean ms | Plain count × mean ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cold | 191.41 | 10698.6 | 12676.6 | 13513.0 | 14795.7 | 99.8 | 2500.00 | 250.00 | 5490 × 10.598 | 4500 × 0.549 |
+| a | 69.09 | 35438.3 | 65789.7 | 68398.0 | 69023.0 | 100.2 | 1000.00 | 100.00 | 5490 × 10.891 | 4500 × 0.615 |
+| c | 30.01 | 26.3 | 79.9 | 105.1 | 212.1 | 79.9 | 100.00 | 25.00 | 0 × 0.000 | 0 × 0.000 |
+| b | 6.55 | 516.8 | 917.3 | 917.3 | 917.3 | 105.9 | 500.00 | 25.00 | 40 × 12.198 | 24 × 7.288 |
+| d:channel_page | 6.55 | 17.3 | 176.5 | 442.5 | 564.5 | 0.0 | 0.00 | 0.00 | 0 × 0.000 | 0 × 0.000 |
+| d:follower_view | 6.55 | 3.0 | 125.0 | 218.2 | 405.2 | 0.0 | 0.00 | 0.00 | 0 × 0.000 | 0 × 0.000 |
+| d:profile | 6.55 | 10.2 | 162.6 | 316.1 | 462.9 | 0.0 | 0.00 | 0.00 | 0 × 0.000 | 0 × 0.000 |
+| e | 72.55 | 35180.5 | 68450.6 | 71619.4 | 72432.2 | 100.2 | 1000.00 | 100.00 | 5490 × 11.041 | 4500 × 0.620 |
+
+REST samplers (8 concurrent; eight fresh-replica catch-ups):
+
+| Route | Idle p50 / p95 ms | During p50 / p95 ms | Idle / during samples |
+| --- | ---: | ---: | ---: |
+| channel_page | 11.1 / 19.4 | 17.3 / 176.5 | 240 / 499 |
+| follower_view | 1.4 / 4.5 | 3.0 / 125.0 | 240 / 463 |
+| profile | 6.6 / 12.5 | 10.2 / 162.6 | 240 / 481 |
+
+Writer and reader leases (wall windows are the main table above; d is included in b):
+
+| Scenario | Connection / class | Hold s | Wait p95 ms | Hold p95 ms | Leases |
+| --- | --- | ---: | ---: | ---: | ---: |
+| cold | writer / catchup | 190.722 | 2500.00 | 250.00 | 1500 |
+| cold | writer / notifier | 0.003 | 2500.00 | 0.25 | 38 |
+| cold | writer / other | 0.205 | 0.05 | 250.00 | 1 |
+| cold | reader / other | 0.000 | 0.05 | 0.25 | 1 |
+| a | writer / catchup | 69.030 | 1000.00 | 100.00 | 1500 |
+| a | writer / notifier | 0.001 | 1000.00 | 0.25 | 14 |
+| a | writer / other | 0.217 | 0.05 | 250.00 | 1 |
+| a | reader / other | 0.000 | 0.05 | 0.50 | 1 |
+| c | writer / ingest | 23.747 | 100.00 | 25.00 | 3000 |
+| c | writer / notifier | 0.236 | 50.00 | 100.00 | 6 |
+| c | reader / other | 0.536 | 0.25 | 0.25 | 3001 |
+| b | writer / catchup | 1.844 | 100.00 | 500.00 | 8 |
+| b | writer / ingest | 5.067 | 500.00 | 25.00 | 650 |
+| b | writer / notifier | 0.026 | 25.00 | 50.00 | 1 |
+| b | reader / rest_read | 3.141 | 10.00 | 10.00 | 1443 |
+| b | reader / other | 0.292 | 10.00 | 0.25 | 659 |
+| e | writer / catchup | 70.272 | 1000.00 | 100.00 | 1500 |
+| e | writer / ingest | 2.244 | 1000.00 | 10.00 | 300 |
+| e | writer / notifier | 0.014 | 1000.00 | 25.00 | 15 |
+| e | writer / other | 0.197 | 25.00 | 250.00 | 1 |
+| e | reader / other | 0.023 | 0.05 | 0.25 | 301 |
+
+| Scenario | Hello mean ms | Catch-up ops queued | Accepted ops | Fan-outs | Fan-out mean ms | Mean peers visited | Queue high-water frames |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cold | 1416.43 | 3639924 | 0 | 0 | 0.000 | 0.0 | 20 |
+| a | 545.70 | 0 | 0 | 0 | 0.000 | 0.0 | 20 |
+| c | 0.00 | 0 | 3000 | 3000 | 5.024 | 1500.0 | 20 |
+| b | 265.25 | 75854 | 650 | 650 | 4.924 | 1500.9 | 20 |
+| e | 493.38 | 3381 | 300 | 300 | 4.694 | 1076.9 | 20 |
+
+The single async worker removes most measured mutex waiting by running the SQL holders one
+at a time, but it also prevents unrelated handlers from being polled during each catch-up.
+Small lock-wait histograms therefore do not establish small request tails. Catch-up is still
+built and queued under the writer, every warm reconnect still scans each scope for its digest,
+and memory remains above 955 MB. G3's second half still owns scheduling, paging and backpressure.
+
+#### For the second half of G3
+
+- Keep the writer's ordering through the catch-up tail / peer registration, while paging from a
+  read snapshot on blocking threads. Nearly all current sync SQL still blocks async workers.
+- Bound the socket queue and measure its true enqueue peak: the current sampled dequeue depth
+  does not explain or cap the process's memory peak.
+- Fan-out still visits every peer and rechecks scopes per device; blobs and pushes are untouched.
+- The existing invalid named-front-cache export snapshot issue (Server and SQLite above) remains.
+
 ## Security
 
 - D-133's history rule (`visibility::history_sql`) is evaluated per message row. A late joiner's
