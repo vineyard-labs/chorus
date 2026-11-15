@@ -15,11 +15,13 @@ The plan's order is G, E, I, F. Three things in it are real dependencies, and th
 - **E3 before I3.** From I3 on, identity records hold content, and no identity record is ever
   stored plain (plan §1). I1 holds only flags and screens, so it does not wait.
 
-Everything else is free. Track E is the longest chain and E1 needs nothing from G, so it starts now.
+Everything else is free. Track E is the longest chain and its first steps need nothing from G, so
+it starts now. E1 does not start before E0b: the review of the design (`encryption-review-triage.md`)
+confirmed holes that change what E1's fixtures fix (associated data, key-id length, wrap contexts).
 
 | Phase | Lane A: server, then identity | Lane B: encryption |
 | --- | --- | --- |
-| 1 | G1 baseline, G2, I0 accepted (review, D-180 to D-195, board) | E1 |
+| 1 | G1 baseline, G2, I0 accepted (review, D-180 to D-195, board) | E0b (the design revised for its review), then E1 |
 | 2, after `MERGED G2` | G3, G4 | E2 |
 | 3 | I1, then I2 once E2 is merged | E3, E4 |
 | 4 | I3 to I7 once E3 is merged; G5 before F | E5 to E8 |
@@ -125,13 +127,20 @@ each a review before a build, and record here what it was good at.
   database is kept in `F:\DunBuild\revisit-scratch\seed-500k`.
 - I0: a full draft of `docs/IDENTITY.md` is committed as `wip:` on `t3/identity-model-design-i0`
   (4dc2dbc). Not reviewed; its D-180 to D-195 are not in DECISIONS.md.
-- E0: done (D-170 to D-179).
+- E0: written (D-170 to D-179), then reviewed by Gemini 4 Argon on 2026-11-15. Seven findings
+  that break the document's own claim were confirmed against its text
+  (`encryption-review-triage.md`). Board row E0b is the revision.
+- G1: done (4c38350). The server peaked at 1 477 MB on the 500 k run; the VPS has 955 MB.
 
 ## 8. Lane B: next step
 
 *(lane B keeps this current: slice, next concrete step, files touched, what is half-done)*
 
-- E1 not started.
+- E0b not started: revise `docs/ENCRYPTION.md` for `encryption-review-triage.md`. Check the
+  "Not checked" rows first. Design with Opus, then have the revision reviewed by a model that is
+  not Claude or Gemini 4 Argon's own draft (Codex `gpt-6-astra` at high is untried here and a fair
+  first use). Record changed decisions in D-220 onward and amend D-170 to D-179 where they change.
+  Then E1.
 
 ## 9. Starting lane B
 
@@ -142,6 +151,7 @@ of §2, full access. First message:
 > `docs/handoff/revisit-lanes.md` on branch `t3/decisions-revisit-rearchitecture`: it is your
 > contract. In this worktree run `git switch -c t3/revisit-lane-e t3/decisions-revisit-rearchitecture`.
 > Write your thread id into §2 of that file, commit, and send `HELLO` to lane A (thread
-> `43388fe1-ceab-4225-8c03-4c7e4d0f9a42`) with `t3_thread_send`. Then build track E from E1 in the
-> order of `docs/handoff/revisit-plan.md` §3.3 against `docs/ENCRYPTION.md`, delegating as §5 of the
+> `43388fe1-ceab-4225-8c03-4c7e4d0f9a42`) with `t3_thread_send`. Then do what §8 of the contract
+> says: first E0b, the revision of `docs/ENCRYPTION.md` for `docs/handoff/encryption-review-triage.md`,
+> then track E from E1 in the order of `docs/handoff/revisit-plan.md` §3.3, delegating as §5 of the
 > contract says. Do not edit `crates/chorus-server/` until lane A sends `MERGED G2`. Do not deploy.
