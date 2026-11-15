@@ -13,3 +13,4 @@ a9c3c2e docs/handoff/` lists them).
 | `opus-remote-2.md` | export bundle design (D-068, `export_job.rs`) in its appendix |
 | `opus-remote-5.md` | paused PluralSpec implementation plan R30–R34 (D-077) |
 | `revisit-plan.md` | draft plan from `docs/DECISIONS_REVISIT.md`: groundwork, encryption, identity model, federation; needs the owner's approval per phase |
+| `revisit-lanes.md` | the REVISIT build split into two orchestrator lanes: who owns which tracks, files and D-numbers, how slices are merged, which model does what |
