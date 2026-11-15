@@ -255,11 +255,20 @@ Learned so far:
 
 *(lane B keeps this current: slice, next concrete step, files touched, what is half-done)*
 
-- **E0b in progress** (lane B up 2026-11-15, thread in §2). Step 1: check the triage's "Not
-  checked" rows (8, 9, 16, 22, 23, 18, 10) against `docs/ENCRYPTION.md`. Step 2: the revision,
-  by the lane's own Claude Opus (the document is too long for Antigravity, §5). Step 3: a review
-  by Codex `gpt-6-astra` at high, findings verified. Decisions go in D-220 onward; D-170 to D-179
-  are amended where they change. Then E1. Nothing is half-done yet; no files touched.
+- **E0b: revised, under review** (2026-11-15). The revision is committed (8615c78b the triage
+  finished, 9afc99b4 the revision with D-220 to D-232 and D-170 to D-179 amended, cdc13159), by
+  the lane's Claude Opus. Two read-only Codex `gpt-6-astra` (high) reviews are running: A on §2
+  to §4, §10, §11.2 (what E1 builds), B on the claim, flows and migration. They append to
+  `F:\DunBuild\revisit-scratch\reviews\encryption-e0b-review-a.md` and `-b.md`.
+- **Next:** verify each finding against the text, fix the confirmed ones in `docs/ENCRYPTION.md`
+  (the orchestrator for small ones, Opus again for a mechanism), record them in the triage file,
+  tick E0b with `board.py done`, send `READY`. Then E1 in pieces, one writer at a time:
+  (a) `chorus_core::seal` and the cipher half of `keys` behind the `seal` feature, with
+  `fixtures/crypto/` generated and checked in Rust; (b) wasm exports and `web/src/lib/seal/` on
+  WebCrypto with vitest on the same vectors; (c) UniFFI exports and the Android JVM tests;
+  (d) `keys::due`, the chains and `fixtures/keys/`; (e) §10's measurements into NOTES.
+- Passed to lane A as `ASK`, unverified: restore pushes are validated leniently outside the
+  restore window (`ingest::accept_op`).
 
 ## 8a. Lane A's parallel DeepSeek lanes (2026-11-16)
 
