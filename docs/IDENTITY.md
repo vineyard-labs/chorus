@@ -516,7 +516,7 @@ field the server's stages read is plain. Unless said otherwise, ingest validatio
 
 | Record | Payload | Merge, and why it converges | Validation at ingest | Classes |
 | --- | --- | --- | --- | --- |
-| `reltype.set` v2 (entity: the type) | sparse: `arity` (`pair`/`group`), `directional`, `reciprocal`, `transitive`, `exclusive` (bools), `priority` (int −1000…1000), `ends` (`{from: [kinds], to: [kinds]}` or `{peer: [kinds]}`, kinds ⊆ `member`, `group`, `state`), one key per effect: `see`, `act`, `side`, `shown`, `listed`, `posts` (a direction, §1.4, or null), `inseparable` (bool/null), `one_shown` (null/`off`/`{scopes}`), `present` (null/`off`/`{dir, purposes}`), `template` (shipped rows only) | LWW-F per field (SYNC §5.1) on the existing `relationship_type` row: each effect is its own field, so two devices editing different effects both survive | a symmetric type (`is_symmetric`, v1) has `peer` ends, directions only `both`/`off`, `directional` false; values from §1.4; `present.purposes` ⊆ the five purposes | all plain; `name`, `inverse_name`, `icon` stay sealed (v1) |
+| `reltype.set` v2 (entity: the type) | sparse: `arity` (`pair`/`group`), `directional`, `reciprocal`, `transitive`, `exclusive` (bools), `priority` (int −1000…1000), `ends` (`{from: [kinds], to: [kinds]}` or `{peer: [kinds]}`, kinds ⊆ `member`, `group`, `state`), one key per effect: `see`, `act`, `side`, `shown`, `listed`, `posts` (a direction, §1.4, or null), `inseparable` (bool/null), `one_shown` (null/`off`/`{scopes}`), `present` (null/`off`/`{dir, purposes}`), `template` (shipped rows only) | LWW-F per field (SYNC §5.1) on the existing `relationship_type` row: each effect is its own field, so two devices editing different effects both survive | a symmetric type (`is_symmetric`, v1) has `peer` ends, every direction with `forward` equal to `back`, `directional` false; values from §1.4; `present.purposes` ⊆ the five purposes | all plain; `name`, `inverse_name`, `icon` stay sealed (v1) |
 | `relationship.set` v2 (entity: the row) | sparse: `ends` (≤ 32 `{role: from/to/peer, kind, id}`), `since_at`, `until_at`, `certain` (bool), `priority` (int or null = the type's), `condition` (§9.2, the presence subset), effect overrides (same keys as the type), `supersedes` (a row id); and, only for rows with no v1 form, `type_id`, `note`, `visibility` | LWW-F per field; `ends` as a whole | every end id is the author's own (effects are intra-account; a relation to another account's member stays v1 and descriptive); end kinds allowed by the type; directional types need a `from` and a `to`, symmetric ones `peer` only; `since_at` < `until_at`; condition ≤ 64 nodes, depth ≤ 8. Not refused at ingest: exclusivity, reciprocity, settling (the resolver decides them the same everywhere, §1.6, §5.3) | all plain; `note`, `to_label` sealed (Audience `visibility`), as v1 |
 | `member.set` v2 | `composition`: §6.2, or null | LWW-F on the field; every version stays in the log, and history reads the one in force (§6.2) | parts are own members; ≤ 64; `share_pm` 1–1000, sum ≤ 1000; no part is the member itself | plain |
 | `state.set` v2 | `composition` (forms `state`, `preset`) | as `member.set` | as `member.set` | plain |
@@ -606,7 +606,8 @@ No effect overrides: the type's defaults equal today (§5.6). The pref stays.
 
 The migration records `migration_source`, the exact pref op copied. It is a materialized fallback,
 with **no new link clock**: its effective link value/clock is the current winning pref, not its
-own creation HLC. A later-arriving old pref edit therefore still wins. Do not manufacture a
+own creation HLC. An old device may still edit while the account needs no identity level (§11.1);
+a later-arriving old pref edit therefore still wins. Do not manufacture a
 user edit to repair a stale migration; the projected row follows the pref while it is fallback.
 
 New clients **write both** on an explicit link/unlink: an ordinary (non-migration) ends edit or
@@ -853,8 +854,8 @@ checks use the canonical remap/reverse LWW fold; no physical deletion is needed.
 - Once updated, its queued ops go up unchanged (they are never rewritten). A **front op** naming A
   with an effective time at or after a remap that maps A: one heir → it folds as the heir, marked
   "recorded as A before the remap reached this device" (`Heirs.recorded_as`); several heirs or none
-  → held `lineage` (§8), to be placed by us (owner, R09). **Space records** (messages, reactions,
-  votes) are never held, because other accounts already have them: they read through lineage (one
+  → held `lineage` (§8), to be placed by us (owner, R09). **Messages, reactions and votes** are never held, because they reach other accounts
+  (directly, or through tallies): they read through lineage (one
   heir → the heir, marked; `past: both` → original and heirs; an ambiguous post-remap old-id write
   with no unique author stays A, marked). External readings always use the released selectors,
   never our live remap. An op does not change its stored author or ballot key.
@@ -1131,9 +1132,10 @@ v2 entries, so its switching arrives with I6 (it can be defined from I5).
 When X goes into a front where one of its parts is present (or a part goes in beside X), the switch
 sheet asks "Take Moss and Wren out?" with **Take out**, **Keep both** and "Don't ask again for
 Ember" (writes `on_overlap`). Nothing is refused (interview). Take out is one transaction (an add
-of X and removes of the parts, v1 or v2 as the account uses), undone together. Kept together, the front card says
-"with Moss" quietly and send-as offers X first. `take_out` and `keep` skip the question. Old
-history with both present is a non-standard state with a note, never an error (§7.7).
+of X and removes of the parts, v1 or v2 as the account uses), undone together. Kept together, the
+front card says "with Moss" quietly and send-as offers X first. `take_out` and `keep` skip the
+question. Old history with both present is a non-standard state with a note, never an error
+(§7.7).
 
 ### 6.4 Audience and alerts, computed on our side
 
