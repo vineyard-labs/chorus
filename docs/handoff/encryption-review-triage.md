@@ -103,12 +103,7 @@ Sections are `docs/ENCRYPTION.md`'s; decisions are in `docs/DECISIONS.md`.
 
 ## The revision's own review (E0b)
 
-The independent review of the revision has not run yet: on 2026-11-15 both Codex and Antigravity
-ran out of quota as the reviews started, and nothing was written. It is scheduled for when Codex
-returns (the lane contract, §8). E0b is not ticked until it has run and its findings are triaged
-here.
-
-Meanwhile the lane B orchestrator (claude-fable-5.2, the same family as the reviser, so this is
+Before the independent review, the lane B orchestrator (claude-fable-5.2, the same family as the reviser, so this is
 not the independent review) read §3, §4.9, §4.11 and §11.2 for what E1's vectors fix. Seven
 places were ambiguous or wrong, all fixed in the document the same day:
 
@@ -121,3 +116,76 @@ places were ambiguous or wrong, all fixed in the document the same day:
 | §3.4 | "the JSON text of the value"; whether the examples are of `len` or of `len + 1`; how a reader unpads | Canonical JSON; examples are of `len`; strip `0x00` bytes, then one `0x80` |
 | §4.9, ECIES | "a fresh ephemeral key from the passed-in randomness": WebCrypto cannot make a key pair from given bytes | The caller makes the key (native: 32 bytes as a scalar, redrawn if out of range; web: `generateKey`); vectors give the ephemeral private key to import |
 | §4.9, signatures | Which epoch the `e` of a `chain` is | The signing key's, so `e` − 1 of the root it signs |
+
+## The revision's independent review (round 2)
+
+Codex gpt-6-astra (High) reviewed the revised `docs/ENCRYPTION.md` read-only in two independent
+tasks on 2026-11-15 and 2026-11-16. Their texts are not committed:
+`F:\DunBuild\revisit-scratch\reviews\encryption-e0b-review-a.md` (A1 to A19) and
+`F:\DunBuild\revisit-scratch\reviews\encryption-e0b-review-b.md` (B1 to B11). Both quote the
+text they attack, so each finding can be found by section. The lane B orchestrator checked the
+quotations and chose the mechanisms; claude-opus-5.5 checked each finding against the text again
+while writing them in (2026-11-16) and found none wrong or overstated.
+
+| # | Finding | Verdict | Closed by |
+| --- | --- | --- | --- |
+| A1 | Pinned signing key does not authenticate the first exchange key | Confirmed | §4.2, §4.7, §4.8, §4.9 (`root-self`); D-240, D-241 |
+| A2 | Authentication cutoffs use unauthenticated root HLCs | Confirmed | §4.8 (`at`), §4.9 (root fields), §4.11 Boundaries; D-240 |
+| A3 | Newest-key-only signature checks break the space chain after a rotation | Confirmed | §4.7 Signatures by B, §4.9 (`at` in signed fields); D-244 |
+| A4 | A release's AD needs `x`, which only the ciphertext holds | Confirmed | §5.8 steps 6 and 7, `recovery_release`; D-235 |
+| A5 | Wrap list order, duplicates and failed wraps undefined | Confirmed | §3.1, §3.5, §4.6, §4.9 Wrap lists; D-233 |
+| A6 | Snapshot ordering outside the MAC lets an old add count again | Confirmed | §4.8, §4.9 (`as_of`), §4.11 Family membership; §1.1 freshness; D-243 |
+| A7 | A race winner that stops before its grants strands the others | Confirmed | §4.8 (`wraps`, `grants`, Epochs go alone); `race.json`; D-248 |
+| A8 | Recovery authenticates the recovery key, not the root it opens | Confirmed | §4.2, §4.9 (recovery secret), §5.7 step 3; D-250 |
+| A9 | Approving an existing keyless device contradicts the first-root rule | Confirmed | §4.2, §4.9 (`proof`), §5.1 step 7; D-249 |
+| A10 | Post item keys survive a revocation and open later edits | Confirmed | §4.6, §2.2 (`post.edit.keys`), a50; D-251 |
+| A11 | A history epoch lets a removed member write the next live epoch | Confirmed | §4.4 The live chain, §4.8 (`after`), §4.11; D-246 |
+| A12 | No sequential adoption rule for a device that missed roots | Confirmed (wording) | §4.2; `chain.json`; D-234 |
+| A13 | The operator chooses both code inputs; the 2⁸⁰ bound doesn't hold | Confirmed | §4.9 Comparison codes (secret `a`, HMAC tag); D-249 |
+| A14 | Push copies omit values their AD binds | Confirmed | §6.2; `push.json`; D-236 |
+| A15 | The space chain is anchored in an unauthenticated creator record | Confirmed | §4.11 Checkpoints, rules (a) to (c), and their limit; D-245 |
+| A16 | The file-key plaintext has no JSON shape | Confirmed | §3.6; D-233 |
+| A17 | `seal_sig` outside any defined signature layout | Confirmed | §4.1; `sig.json`; D-233 |
+| A18 | Redeem asks for a signature over a device id not yet assigned | Confirmed (`auth.rs`, `redeem`, draws the id) | §4.1, §5.2 step 4: registered by `PUT` after redeem; D-233 |
+| A19 | The ECIES shared x has no fixed width | Confirmed | §4.9 ECIES; `ecies.json`; D-233 |
+| B1 | A substituted first exchange key passes the fingerprint check | Duplicate of A1 | as A1 |
+| B2 | Account rotation invalidates the signatures that rebuild a space | Duplicate of A3 | as A3 |
+| B3 | Grant evidence hidden from the members who must verify it | Confirmed | §4.8 (`key.space_grant` to every member), §7; D-247 |
+| B4 | The server can move the unsigned-history boundary past forged audience changes | Confirmed (A2 is its first half) | §4.11 Boundaries and Audiences (only authenticated ops widen sealing; "Only us"); D-240, D-242 |
+| B5 | Token revocation and recovery don't trigger cross-account rotations | Confirmed | §4.2 Revoking changes, §4.3 to §4.5, a40; D-238 |
+| B6 | Audience epoch views disclose other followers and bucket members | Confirmed | §4.8, §5.3, §6.3 (filtered view), §7, a51; D-252 |
+| B7 | The server can't identify the current account-private key | Confirmed | §4.8 (`key.root.p`), §8.2; D-237 |
+| B8 | The public claim omits active steps conceded elsewhere | Confirmed (wording) | §1.1, §1.3, §1.4, open point 22; D-253 |
+| B9 | Recovery authenticates the recovery key, not the root | Duplicate of A8 | as A8 (friends: §5.8 step 7) |
+| B10 | Plain export bundles survive the seal scan | Confirmed (`export_job.rs`: `data/exports/<id>.zip.part`) | §9.4 Exports, §9.5 step 3, a45; D-239 |
+| B11 | Push payloads omit post and card AD values | Duplicate of A14 | as A14 |
+
+Where the revision departs from the orchestrator's brief, and why:
+
+- **The recovery request's tag binds the keyless device's id, not the request id**, under its own
+  label (`chorus-recovery-request/1`). The server draws the request id after the request is sent,
+  so binding it would need a second call; the device id is known before the device asks and fixes
+  the same thing (the seal key the releases go to). The separate label keeps an approval tag from
+  ever reading as a recovery tag.
+- **`key.sealed` names its root by kid (`root`)**, as `key.audience` does, and its `epoch` is the
+  space's; devices read the verified checkpoint with the **highest** epoch, not the last written,
+  since the server orders rows.
+- **Rule (c) of the space chain applies only to a join that arrived after the device's first full
+  sync.** As briefed ("no checkpoint for the space"), a server withholding every checkpoint from a
+  new device could re-stamp an old join with an account it made. The narrower rule leaves only the
+  case §4.11 states: an old chat shown as a new invitation, which the device names and the
+  account's other devices refuse.
+- **A device that already accepts a chain takes a checkpoint outside it as a conflict**, so one
+  misled device can't carry a false chain to the account's others.
+- **A space card key also rotates on a revoking change** (§4.5), not only on a leave, or a revoked
+  device would keep opening new space cards.
+- **The setup restatement covers posts too** (once, not after each rotation), so "Only us" doesn't
+  fall on every post written before sealing. Posts are still not restated after a rotation; what
+  is left (a signed-out device with the operator setting an older post's audience by an op dated
+  before its sign-out) is stated in §1.1.
+- **The fingerprint is shown for the newest verified epoch, with its number**, and an account's own
+  devices show their current one, so both sides compare the same key.
+
+Still open after this round, for the next review and not blocking E1's layouts: freshness (§1.1)
+is stated, not solved; rule (c) trusts the inviter the server names for a join new to a device; a
+signed-out device with the operator can still act within its old epoch's dates.
