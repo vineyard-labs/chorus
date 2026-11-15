@@ -161,3 +161,23 @@ its case by hand. Only the three permitted documentation checks ran; nothing was
   handoff still applies.
 - Not settled here: the space-revision rule (§15.33) delays every member of a space to its
   strictest member; the owner may prefer today's switch-like timing. Nothing was built or run.
+
+## Final check (2026-11-16)
+
+A last review of the round-two revision (`identity-r3-AE.md`, `identity-r3-BC.md`,
+`identity-r3-D.md`, not committed) found ten non-blocking points. Each was checked by hand
+against the text and the code it cites; all ten hold. No worked example's answer changed; no
+new decision number was needed (D-205, D-207 and D-208 were amended to match).
+
+| # | Finding | Outcome |
+| --- | --- | --- |
+| AE.1 | The E.3 gate rewrite sends an account to ident4 when an I1 device writes the shipped Contains template or a Contains row with default effects | Held (a regression from E.3). Fixed in §§11.1, 11.2, 13: the unchanged template and the stable legacy link beside its pref set no level; Contains overrides or any other Contains row set ident1; ident4 is a changed Contains template, a Contains row with I4 fields, or any non-Contains functional type or row. The I1 gate must exist before any ident1 write |
+| AE.2 | `Released.front` and `Surface::Reveal` carry no front id, so a `present` condition about one front is read against another; a blend state in a condition is not made ineligible | Held. Fixed in §§1.3, 1.6: `Released.front` is keyed by front, `Reveal` names its front; a test on front X reads the planned view when X is the revealed front, else X's released view; a condition naming a blend state makes the row ineligible externally |
+| AE.3 | A space reader whose follow permits no reveal gives the space revision an infinite due | Held. Fixed in §10.2: only paths that permit a reveal count; such a follow adds no due, and a front-sharing space is itself a permitted path for its readers |
+| AE.4 | Before the first I6 record U(S, t) could use D-080's cut while U(S + o, t) uses Φ₂, so the first I6 op is held for a pre-existing whole-front cycle | Held (an ambiguity). Fixed in §1.6: U is always Φ₂ over the mixed graph, for S and S + o |
+| BC.1 | No precedence between `discard` and `replaced` (or two `by` lists) across one op's items; a lineage item can appear in Waiting for an op already in Trash | Held. Fixed in §§8.1, 8.3, 8.6: precedence discard > waiting/hold > replaced > apply, the greatest (resolution HLC, item id) choosing among `by` lists; a new item on a trashed op starts in Trash; Restore writes `hold` for every discarded item of the op |
+| BC.2 | A selector is checked only against the remaps in its `source`, so a later remap leaves a stale selector released | Held. Fixed in §§3.2, 4.8: the check uses every applicable remap naming an id on A's path; no boundary may fall inside the rectangle, and the constant Record answer must equal `as_ids` with `source` exact |
+| BC.3 | A directional group row can collapse to H→H after a merge; an unreciprocated unit of a reciprocal + exclusive type reaches step 3 | Held, both. Fixed in §5.3: fewer than two distinct keys is degenerate; directional pairs never x→x; a unit without each direction is set aside before step 3, whose reciprocity for exclusive types counts only the kept unit |
+| BC.4 | §5.2's v1 mirror for a two-member pair contradicts refusing a v1 patch on a `form: "v2"` row | Held. Fixed in §5.2: the mirror applies only to rows without the marker; a marked row stays v2-only |
+| D.1 | A v2 Update naming layers replaces the subject's whole layer list but is not subject-wide in the overlap rule | Held (§7.1: update "sets what is given"). Fixed in §8.2: any Update is subject-wide |
+| D.2 | A `replaces` op folds on arrival, so a state, policy, space or `@front` path can reveal it before its resolution and without the target's constraints | Held (those paths read `current`: ingest.rs state/policy/space hooks). Fixed in §§8.1, 8.3, 8.5: a replacement stays out of every fold until §8.1's combination selects it |
