@@ -928,6 +928,13 @@ measurements call for it. Follows, buckets, profile/sharing policies and notifie
 REST/views, not the raw-op visibility predicates; their account-scope ops increment normally.
 Future physical op rewrites or compaction must invalidate/update this cache in their transaction.
 
+The 500k old-seed migration probe took 65.013 s including pre-migration backup and backfill.
+The first post-change full load consequently hit the helper's 30 s socket-start deadline before
+measuring a scenario; its disposable copy was removed, with the pristine seed unchanged.
+`load.rs` now detects a pending migration and runs/times the normal `migrate` CLI on the copy
+before waiting for the socket. Startup/upgrade costs remain outside scenario timings and are
+printed separately; no reconnect or request budget was relaxed.
+
 The property test found and shrank one missed dependency to three ops: two creates of the
 same thread naming different unknown parents, then the first parent arriving in another scope.
 The current channel row named only the second parent, but `visible_with` tests each historical

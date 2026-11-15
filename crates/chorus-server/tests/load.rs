@@ -1358,6 +1358,23 @@ async fn run(p: Params, exercise_delayed_inbound: bool) {
     let extra = if p.vps { "metrics = true\nworker_threads = 1\n" } else { "metrics = true\n" };
     let mut server = ServerProc::with_data(root.clone(), data.clone(), extra);
     let startup = Instant::now();
+    let pending = {
+        let copy =
+            rusqlite::Connection::open_with_flags(data.join("chorus.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        chorus_server::db::pending_migrations(&copy).unwrap() > 0
+    };
+    if pending {
+        // Upgrade the disposable copy before the socket-start deadline. Large old seeds need
+        // a real pre-migration backup; its cost is reported separately from all scenarios.
+        let upgrade = Instant::now();
+        let result = server.cli(&["migrate"]);
+        println!(
+            "copied database migration including backup/backfill: {:.3} s; {}",
+            upgrade.elapsed().as_secs_f64(),
+            result.trim()
+        );
+    }
     server.start().await;
     println!("server startup including copied-database upgrade: {:.3} s", startup.elapsed().as_secs_f64());
     if p.vps {

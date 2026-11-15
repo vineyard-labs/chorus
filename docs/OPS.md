@@ -260,8 +260,10 @@ The harness sets the child's process affinity with PowerShell on Windows or `tas
 Linux, and confines its own existing threads to the remaining allowed CPUs. At least two CPUs
 must be available. The effective affinity is printed; a failure fails the test. This does not
 limit RAM: the same tables print peak server memory in decimal MB against the live VPS's 955 MB.
-Keep a default PC-shaped run beside it for comparison with G1/G2. Startup including any migration
-of the seed copy is timed separately. Do not run a gate/build beside either measurement.
+Keep a default PC-shaped run beside it for comparison with G1/G2. A pending migration is run on the disposable copy through the normal CLI (including its
+backup) before waiting for the socket, and timed separately. A large old seed can take longer
+than the test server's 30 s socket-start deadline to migrate. Startup including that upgrade is
+also reported, outside every scenario timing. Do not run a gate/build beside either measurement.
 `[server] worker_threads` is optional in normal installations too; a positive number overrides
 Tokio's default in both the CLI server and Chorus Home's service/restart loop.
 
