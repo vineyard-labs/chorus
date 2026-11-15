@@ -63,6 +63,13 @@ implementation can rebuild the same public keys and signatures; core signs deter
 | `seal_file_seal` | `{file_key, thumb, prefix, plain}` (JSON text) | `{blob, size, hash}`, `hash` the SHA-256 of the blob |
 | `seal_file_open` | `{file_key, thumb, blob}` (JSON text) | The plain file; `open_failed` when a chunk does not open, `bad_header`/`bad_size`/`bad_file` for a malformed blob |
 
+A `seal_ecies_wrap` input also carries the ephemeral key in the two forms a platform can import
+(§4.9: "a vector gives the ephemeral private key (PKCS#8 and JWK), which every platform
+imports"): `ephemeral_pkcs8` (base64url of the PKCS#8) and `ephemeral_jwk` (the JWK object) for
+the same scalar as `ephemeral`. WebCrypto cannot import a raw scalar, so the web reads the PKCS#8;
+native code can keep using `ephemeral`. The Rust entry point ignores the two extra fields, so
+`expect` is unchanged.
+
 The `envelope_` files also cover the refusals of §3.1: a newer `$s` is `newer_version` whatever
 else the object holds, and both of `k` and `w`, neither of them, an unknown key, an unsorted `w`
 list, a repeated key id and a wrong-length nonce are `bad_envelope` or `bad_length`. The

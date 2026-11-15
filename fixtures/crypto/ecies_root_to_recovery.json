@@ -1,6 +1,6 @@
 {
   "args": [
-    "{\"ephemeral\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM\",\"nonce\":\"srKysrKysrKysrKy\",\"recipient_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXgHd1UQ247QQCk9msafdDDbun2t5jzpgimeBLedInhz0Q\",\"secret\":\"ERERERERERERERERERERERERERERERERERERERERERE\",\"to\":\"recovery:r1\",\"what\":\"0sZvhVnrQKNe6Dgp8XsBgQ\"}"
+    "{\"ephemeral\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM\",\"ephemeral_jwk\":{\"crv\":\"P-256\",\"d\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM\",\"kty\":\"EC\",\"x\":\"Xsvk0aYzCkTI9--VHUvxZebGtyHvramF-0FmG8bn_Ww\",\"y\":\"hzRkDEmY_343SwbOGmSi7NgqsDY4T7g9mnmxJ6J9UDI\"},\"ephemeral_pkcs8\":\"MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOhRANCAARey-TRpjMKRMj375UdS_Fl5sa3Ie-tqYX7QWYbxuf9bIc0ZAxJmP9-N0sGzhpkouzYKrA2OE-4PZp5sSeifVAy\",\"nonce\":\"srKysrKysrKysrKy\",\"recipient_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXgHd1UQ247QQCk9msafdDDbun2t5jzpgimeBLedInhz0Q\",\"secret\":\"ERERERERERERERERERERERERERERERERERERERERERE\",\"to\":\"recovery:r1\",\"what\":\"0sZvhVnrQKNe6Dgp8XsBgQ\"}"
   ],
   "description": "a root wrapped to a recovery key",
   "expect": "BF7L5NGmMwpEyPfvlR1L8WXmxrch762phftBZhvG5_1shzRkDEmY_343SwbOGmSi7NgqsDY4T7g9mnmxJ6J9UDKysrKysrKysrKysrICnYDq8WPMl0TvImFt7eZGaC_Nn4UkK6AnWYzIXzl719Ua1Kb4iMkw1BWU-AspcKo",
