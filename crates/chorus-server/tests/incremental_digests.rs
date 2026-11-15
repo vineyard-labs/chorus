@@ -252,6 +252,11 @@ fn upgrade_restore_and_purge_start_correct_or_empty() {
     db::set_meta(&conn, "schema_version", &previous.to_string()).unwrap();
     assert_eq!(db::migrate(&mut conn).unwrap(), 1);
     assert_eq!(digests::verify(&conn).unwrap(), 0, "a fresh migration starts with no rows");
+    // The use-order migration replaces the disposable table, twice if it is ever replayed.
+    let (_, use_order) = db::MIGRATIONS.iter().find(|(name, _)| *name == "0027_digest_use_order").unwrap();
+    conn.execute_batch(use_order).unwrap();
+    conn.execute_batch(use_order).unwrap();
+    assert_eq!(digests::verify(&conn).unwrap(), 0, "a replayed migration leaves an empty cache");
     setup(&conn);
     apply(&conn, 1, 10, "message.send", &id(40), json!({"channel_id":id(20),"text":"purge me"}), 99);
     // A migrated database's first rows are filled, not carried; comparing after an append is what
@@ -309,34 +314,97 @@ fn readonly_miss_does_not_fill_and_writer_fill_is_reused() {
 }
 
 #[test]
-fn window_replacement_is_bounded_and_keeps_full_rows() {
+fn two_window_cutoffs_stay_warm_across_alternating_reads() {
     let mut conn = db::open_memory().unwrap();
     db::migrate(&mut conn).unwrap();
     setup(&conn);
-    assert_eq!(warm(&conn, &[None, Some(0)]), 12);
-    check(&conn, &[None, Some(0)]);
-    for (i, window) in [0, 200, 5, -1].into_iter().enumerate() {
-        // Asking for another cutoff must not lose the full row, and the window row is warm
-        // before the append below has to update it.
-        assert_eq!(warm(&conn, &[None, Some(window)]), 12);
-        check(&conn, &[None, Some(window)]);
+    // A phone at cutoff 0 and a browser at cutoff 30 of the same account: both rows and every
+    // full row exist before the first append.
+    assert_eq!(warm(&conn, &[None, Some(0), Some(30)]), 18);
+    check(&conn, &[None, Some(0), Some(30)]);
+    for n in 0..3u64 {
+        // Alternating reads of the two cutoffs must not evict either one...
+        check(&conn, &[Some(0)]);
+        check(&conn, &[Some(30)]);
         apply(
             &conn,
             1,
             10,
             "message.send",
-            &id(120 + i as u8),
+            &id(120 + n as u8),
             json!({"channel_id":id(20),"text":"windowed append"}),
-            400 + i as u64,
+            400 + n,
         );
-        assert_eq!(digests::verify(&conn).unwrap(), 12, "appends preserve both rows");
-        check(&conn, &[None, Some(window)]);
+        // ...and the append updated both rows, each by its own cutoff.
+        assert_eq!(digests::verify(&conn).unwrap(), 18, "both cutoffs and every full row survived");
+        check(&conn, &[None, Some(0), Some(30)]);
+    }
+    for account in ACCOUNTS {
+        for space in SPACES {
+            assert!(digests::cached(&conn, &id(account), &scope(space)).unwrap().is_some());
+        }
+    }
+}
+
+#[test]
+fn a_fifth_cutoff_evicts_the_least_recently_used_one() {
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    setup(&conn);
+    assert_eq!(warm(&conn, &[None]), 6);
+    let fill = |conn: &Connection, cutoff: i64| {
         for account in ACCOUNTS {
             for space in SPACES {
-                assert!(digests::cached(&conn, &id(account), &scope(space)).unwrap().is_some());
+                digests::digest_in(conn, &id(account), &scope(space), Some(cutoff)).unwrap();
+            }
+        }
+    };
+    for cutoff in [11, 12, 13, 14] {
+        fill(&conn, cutoff);
+    }
+    assert_eq!(digests::verify(&conn).unwrap(), 30, "every full row plus four cutoffs for it");
+    check(&conn, &[None, Some(11), Some(12), Some(13), Some(14)]);
+    // 11 and 12 are used again, so 13 is now each pair's least recently used cutoff.
+    check(&conn, &[Some(11)]);
+    check(&conn, &[Some(12)]);
+    fill(&conn, 15);
+    assert_eq!(digests::verify(&conn).unwrap(), 30, "the fifth cutoff evicted exactly one row");
+    check(&conn, &[None, Some(11), Some(12), Some(14), Some(15)]);
+    for account in ACCOUNTS {
+        for space in SPACES {
+            assert!(!stored(&conn, &id(account), &scope(space), Some(13)), "the least recently used cutoff gave way");
+            assert!(stored(&conn, &id(account), &scope(space), Some(15)), "the newest cutoff stayed");
+        }
+    }
+}
+
+#[test]
+fn window_churn_never_evicts_the_full_row() {
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    setup(&conn);
+    assert_eq!(warm(&conn, &[None]), 6);
+    for cutoff in 0..12 {
+        for account in ACCOUNTS {
+            for space in SPACES {
+                digests::digest_in(&conn, &id(account), &scope(space), Some(cutoff)).unwrap();
             }
         }
     }
+    assert_eq!(digests::verify(&conn).unwrap(), 30, "a pair never holds more than four cutoffs");
+    for account in ACCOUNTS {
+        for space in SPACES {
+            assert!(
+                digests::cached(&conn, &id(account), &scope(space)).unwrap().is_some(),
+                "window churn never evicts the full row"
+            );
+            for cutoff in 8..12 {
+                assert!(stored(&conn, &id(account), &scope(space), Some(cutoff)), "the four newest stay");
+            }
+            assert!(!stored(&conn, &id(account), &scope(space), Some(7)), "the oldest went");
+        }
+    }
+    check(&conn, &[None, Some(8), Some(9), Some(10), Some(11)]);
 }
 
 #[test]

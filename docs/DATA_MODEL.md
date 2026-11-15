@@ -83,15 +83,18 @@ Rules:
 - `rejected` ops (permission/validation failure) stay in the log for debugging, are sent back to
   the originating device with a reason, and are never forwarded.
 
-### Derived scope digests (migration 0026, D-164/G3)
+### Derived scope digests (migration 0026, D-164/G3; use order in 0027)
 
-`scope_digest(scope, account_id, window_at, op_count, xor, at_seq)`, primary key `(scope, account_id, window_at)`
-`WITHOUT ROWID`. `xor` is a 16-byte blob, `op_count` the nonnegative readable applied-op count,
-and `at_seq` the scope's last log seq represented (including hidden ops). This table is disposable:
-a missing/stale row causes a full visibility refold. A writer fills it lazily; read-only snapshots
-can use it or refold without writing. Ingest advances warmed rows inside its projection savepoint;
-changes to older visibility invalidate space rows (SYNC §6.4). `window_at` is `i64::MIN` for full replicas; a pair can additionally keep one D-075 cutoff.
-Changing the cutoff replaces only that pair's window row after refolding. Appends update each row
+`scope_digest(scope, account_id, window_at, used_at, op_count, xor, at_seq)`, primary key
+`(scope, account_id, window_at)` `WITHOUT ROWID`. `xor` is a 16-byte blob, `op_count` the
+nonnegative readable applied-op count, and `at_seq` the scope's last log seq represented
+(including hidden ops). This table is disposable: a missing/stale row causes a full visibility
+refold. A writer fills it lazily; read-only snapshots can use it or refold without writing. Ingest
+advances warmed rows inside its projection savepoint; changes to older visibility invalidate space
+rows (SYNC §6.4). `window_at` is `i64::MIN` for full replicas; a pair can additionally keep up to
+four D-075 cutoffs. `used_at` (migration 0027) is a per-pair use counter: a fill and a windowed hit
+bump it, an ordinary append leaves it alone, and storing a fifth cutoff evicts the pair's row with
+the smallest `used_at`. The full row is never evicted by window rows. Appends update each row
 with the same visibility and window rules as catch-up. Rebuild clears it rather than refilling it; restore verification permits
 that empty cache, and restore and purge explicitly clear it. It contains no new authoritative data.
 The migration also indexes `op`'s `$.target_id` references and thread parent ids, so detecting a

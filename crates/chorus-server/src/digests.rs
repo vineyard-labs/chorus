@@ -2,6 +2,9 @@
 //!
 //! Ordinary appends update every warmed account row in the projection's transaction. Anything
 //! that may alter older visibility drops space rows before projecting, so a miss always refolds.
+//! A pair keeps its full row plus up to [`WINDOWS_PER_PAIR`] D-075 cutoffs: a device that asks
+//! for another one refolds it and stores it beside the rest, and a cutoff beyond the cap evicts
+//! the pair's least recently used one. The full row is never evicted by a window row.
 //! Space invalidation is deliberately conservative across scopes: attachments can be reused and
 //! an offline reference can predate its target in another scope. Plain account/server rows survive.
 use std::sync::atomic::Ordering::Relaxed;
@@ -18,6 +21,9 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Digest, i64)> {
 
 /// Read a usable row without filling a missing one (also usable on a read-only snapshot).
 const FULL: i64 = i64::MIN;
+
+/// How many D-075 cutoffs one pair keeps beside its full row (the full row does not count).
+pub const WINDOWS_PER_PAIR: usize = 4;
 
 pub fn cached(conn: &Connection, account: &str, scope: &str) -> anyhow::Result<Option<Digest>> {
     cached_in(conn, account, scope, FULL)
@@ -36,12 +42,17 @@ fn cached_in(conn: &Connection, account: &str, scope: &str, window: i64) -> anyh
     Ok(entry)
 }
 
-/// Same wire digest as the reference. Each pair keeps its full row plus at most one window
-/// cutoff: changing the cutoff replaces only that pair's window row, never its full row.
+/// Same wire digest as the reference. Each pair keeps its full row plus up to
+/// [`WINDOWS_PER_PAIR`] window cutoffs: a new cutoff is refolded and stored beside the others,
+/// and the least recently used one makes room for it. The full row is never evicted.
 pub fn digest_in(conn: &Connection, account: &str, scope: &str, window: Option<i64>) -> anyhow::Result<Digest> {
     let cutoff = if scope.starts_with("space:") { window.unwrap_or(FULL) } else { FULL };
     if let Some(digest) = cached_in(conn, account, scope, cutoff)? {
         metrics::get().digests_cached.fetch_add(1, Relaxed);
+        // A device just asked for this cutoff: it must outlive the pair's other windows.
+        if cutoff != FULL {
+            touch(conn, account, scope, cutoff)?;
+        }
         return Ok(digest);
     }
     metrics::get().digests_recomputed.fetch_add(1, Relaxed);
@@ -55,14 +66,11 @@ pub fn digest_in(conn: &Connection, account: &str, scope: &str, window: Option<i
     conn.execute_batch("SAVEPOINT fill_scope_digest")?;
     let result = (|| {
         let digest = visibility::visible_digest_in(conn, account, scope, window)?;
-        if cutoff != FULL {
-            let n = conn.execute(
-                "DELETE FROM scope_digest WHERE scope=?1 AND account_id=?2 AND window_at<>?3",
-                params![scope, account, FULL],
-            )?;
-            metrics::get().digests_dropped.fetch_add(n as u64, Relaxed);
-        }
         store(conn, account, scope, cutoff, &digest, oplog::max_seq(conn, scope)?)?;
+        if cutoff != FULL {
+            touch(conn, account, scope, cutoff)?;
+            evict(conn, account, scope)?;
+        }
         Ok(digest)
     })();
     if result.is_err() {
@@ -70,6 +78,37 @@ pub fn digest_in(conn: &Connection, account: &str, scope: &str, window: Option<i
     }
     conn.execute_batch("RELEASE fill_scope_digest")?;
     result
+}
+
+/// Mark one window row as used now. Recency is a per-pair counter (`used_at` = the pair's largest
+/// value plus one), so no clock or global state decides which cutoff goes; a read-only snapshot
+/// cannot record the use and simply leaves the order alone. The full row never needs one.
+fn touch(conn: &Connection, account: &str, scope: &str, window: i64) -> anyhow::Result<()> {
+    if conn.is_readonly("main")? || conn.pragma_query_value(None, "query_only", |r| r.get::<_, bool>(0))? {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE scope_digest
+            SET used_at = (SELECT coalesce(max(used_at), 0) + 1 FROM scope_digest
+                            WHERE scope = ?1 AND account_id = ?2)
+          WHERE scope = ?1 AND account_id = ?2 AND window_at = ?3",
+        params![scope, account, window],
+    )?;
+    Ok(())
+}
+
+/// Keep the pair's full row and its [`WINDOWS_PER_PAIR`] most recently used cutoffs.
+fn evict(conn: &Connection, account: &str, scope: &str) -> anyhow::Result<()> {
+    let n = conn.execute(
+        "DELETE FROM scope_digest
+          WHERE scope = ?1 AND account_id = ?2 AND window_at <> ?3
+            AND window_at NOT IN (SELECT window_at FROM scope_digest
+                                   WHERE scope = ?1 AND account_id = ?2 AND window_at <> ?3
+                                   ORDER BY used_at DESC, window_at DESC LIMIT ?4)",
+        params![scope, account, FULL, i64::try_from(WINDOWS_PER_PAIR)?],
+    )?;
+    metrics::get().digests_dropped.fetch_add(n as u64, Relaxed);
+    Ok(())
 }
 
 fn store(conn: &Connection, account: &str, scope: &str, window: i64, digest: &Digest, seq: i64) -> anyhow::Result<()> {

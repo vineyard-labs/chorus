@@ -889,9 +889,11 @@ and memory remains above 955 MB. G3's second half still owns scheduling, paging 
 
 ### Incremental digest implementation and invalidation audit (G3a)
 
-`digests.rs` keeps the full `scope_digest` row for each (scope, account), plus at most one
-D-075 window cutoff beside it. Migration 0026 creates the disposable table and three narrow
-indexes (`op_target_ref`, `op_parent_ref`, `channel_parent_message`) used to detect late sends. A miss refolds
+`digests.rs` keeps the full `scope_digest` row for each (scope, account), plus up to four D-075
+window cutoffs beside it (a phone and a browser of one account usually ask with different ones).
+Migration 0026 creates the disposable table and three narrow
+indexes (`op_target_ref`, `op_parent_ref`, `channel_parent_message`) used to detect late sends;
+migration 0027 adds `used_at`, the per-pair counter that orders those cutoffs. A miss refolds
 with the unchanged `visibility::visible_digest_in` reference, inside a savepoint on the writer.
 A read-only snapshot can read or refold but never fill. Every row carries the scope's max seq:
 a stale watermark is a miss, never an answer. The SQLite integer count is checked when written
@@ -915,7 +917,7 @@ Visibility cases traced from `visibility.rs`, `perms.rs`, `project.rs` and `inge
 | A send/forward with attachments; `message.edit`, delete/restore and other message changes | Invalidate space rows before changing the message or its attachment links. Accounts can gain/lose earlier attachment ops and thread descendants when a message's visibility, channel, parent, received time or links change. Conservative even for text-only edits or LWW losers. |
 | Completely new send/forward without files or earlier references | Increment warmed rows exactly; no invalidation. A connect/reconnect itself also never invalidates. The storm regression checks that ordinary sends retain every warmed row. |
 | Message pin/unpin/poll tally; reaction, read, attachment metadata, handover/checklist ops | Append using `op_visible_to`. Those projections do not alter the message/channel/member/history/link lookups for earlier ops. A later target/channel/link arrival is covered above. Own ops always remain readable; others' read marks remain excluded. |
-| D-075 cutoff unchanged / changed (forward or backward) | Update both warmed full and window rows on append. A new cutoff replaces only that pair's previous window row after a reference refold; full rows survive and arbitrary cutoffs cannot accumulate rows. Non-space digests are never window-filtered. |
+| D-075 cutoff unchanged / changed (forward or backward) | Update every warmed full and window row on append, each by its own cutoff. A new cutoff is refolded and stored beside the pair's other ones after a reference refold; a fifth evicts the pair's least recently used cutoff, so rows stay bounded and the full row is never evicted. Non-space digests are never window-filtered. |
 | Purge | Clear all rows in the same transaction as payload erasure, before the rebuild. Keeping op ids keeps plain/own counts and XORs, but erasing message projections can change another account's filtered subset, so retaining its old digest would be wrong. |
 | Upgrade, in-place or swapped rebuild, restore | Migration starts empty. Rebuild clears the table and skips cache maintenance while replaying, ending empty. Restore verification permits the disposable cache to differ from its emptied rebuild; it still compares the authoritative projections, and opening the restore window clears the restored cache. Replayed ops then follow normal maintenance. |
 
@@ -997,6 +999,25 @@ the same message in `entity_id` too.
 The proptest also found that `message.edit` cannot change a message's `visibility` (it is in
 `REVISE_IMMUTABLE_FIELDS`), but it can change `attachments`, which is what the `message.*` rule
 protects: a linked file makes an earlier `attachment.create` reachable.
+
+#### Several window cutoffs per pair (G3b)
+
+A pair used to keep one window row, so a phone and a browser of one account evicted each other's
+row on every connect and pull, and each one refolded the log again. It now keeps its full row plus
+four cutoffs. Which cutoff to evict cannot be read off the table: it is `WITHOUT ROWID` and holds
+no insertion order, and the watermark (`at_seq`) is the same for every row of a pair. Process
+memory was the alternative and was rejected: rows outlive the process, and a restart would have to
+guess the order. Migration 0027 therefore adds `used_at`, a counter that only moves per pair
+(`max(used_at) + 1`, so no clock and no global state decides), and both a fill and a windowed hit
+record it; an ordinary append leaves it alone, so ops do not reorder what the devices actually
+asked for. A fifth cutoff deletes the row with the smallest `used_at` (ties by cutoff); the full
+row (`window_at = i64::MIN`) is excluded from eviction. A windowed cache hit pays one point
+UPDATE for this, which a read-only snapshot skips; a full-row hit costs nothing extra.
+
+The tests cover it: two cutoffs of one pair stay warm across alternating reads and stay equal to
+the reference after further appends; a fifth evicts exactly the least recently used; and twelve
+cutoffs in a row leave the full row and the four newest windows, every one still equal to an
+independent refold.
 
 ### After incremental digests
 
