@@ -486,7 +486,10 @@ user action
    `reconcile-status` shows every device back, or 7 days after the restore at the latest, D-067),
    the server keeps a restore-pushed op's original
    author, device and times and only assigns a new `seq`; known ids are no-ops that return the
-   stored stamp. Outside the window, restore pushes are treated as fresh ops from the pusher. The claimed
+   stored stamp. Outside the window, unseen restore pushes are treated as fresh ops from the pusher,
+   including `validate_new` and its current value rules. An old shape that no longer passes those
+   rules gets a non-retryable `bad_request`; an already-known id still returns its stored stamp.
+   The claimed
    author still passes the ownership checks (scope, payload references, speaker, private asides;
    D-123); only the checks that depend on current state are skipped.
 4. Device pulls each scope from zero; ops it already holds are replaced by the server's copies.

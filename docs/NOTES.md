@@ -164,6 +164,15 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   before starting the batch (there was no such check in ingest). The expiry-promotion regression
   gives the reader a live credential, waits for its lease to return, then expires it while the
   writer remains held, so a reader-side rejection cannot pass the test.
+- G3a restore-flag validation follow-up (2026-11-15, gpt-6.1-sol): the additional finding held.
+  `ingest::accept_op` now decides whether the restore window is open before choosing structural
+  versus new-write validation. A `restore: true` flag outside the window no longer bypasses
+  `validate_new`. Inside the bounded window, old confirmed history still uses the lenient shape
+  check and retains its author/device/times, as SYNC §7.3 requires. Outside it, an unseen old-shape
+  op that fails today's value rules gets `bad_request`, `retry:false`; an already-stored id remains
+  idempotently acknowledged. Tests cover closed and expired windows, legitimate open-window
+  history and a duplicate after closure. The final whole query-only gate passed without exposing
+  another misclassified read site beyond health (not merely through its load tests).
 - Pool cleanup no longer expects a live transaction: it rolls back only when needed, restores
   query-only state, and replaces an unrepairable connection. Even if reopening itself fails, an
   empty slot is returned and a waiter notified; acquisition retries that slot rather than losing

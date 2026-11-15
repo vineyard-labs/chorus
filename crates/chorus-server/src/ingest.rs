@@ -101,12 +101,14 @@ fn accept_op(
     if let Some(existing) = oplog::by_id(conn, &o.id)? {
         return Ok((AckResult::ok(&existing), None));
     }
-    // restore pushes re-send history, which only has to be what was valid when it was written
-    let checked = if restore { op::validate(&o) } else { op::validate_new(&o) };
+    // History may retain an old shape only inside the bounded restore window (SYNC §7.3).
+    // The wire flag alone must not let a fresh write bypass today's value rules.
+    let restoring = restore && restore_open(conn, now)?;
+    let checked = if restoring { op::validate(&o) } else { op::validate_new(&o) };
     if let Err(e) = checked {
         return Ok((AckResult::err(o.id, e.code(), e.to_string(), false), None));
     }
-    let preserved = restore && restore_open(conn, now)? && o.account_id.is_some() && o.occurred_at.is_some();
+    let preserved = restoring && o.account_id.is_some() && o.occurred_at.is_some();
     let author = if preserved { o.account_id.clone().unwrap_or_default() } else { s.account_id.clone() };
     let allowed = Scope::parse(&o.scope).is_some()
         && can_write(conn, &author, &o.scope)?

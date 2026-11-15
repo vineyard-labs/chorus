@@ -213,6 +213,46 @@ fn server_scope_is_admin_only() {
 }
 
 #[test]
+fn restore_flag_cannot_bypass_new_write_validation_outside_the_window() {
+    let (c, a, _) = setup();
+    let shared = format!("space:{}", new_id(1, [9; 10]));
+    ingest::grant(&c, &a, &shared).unwrap();
+    let mut old = op(
+        81,
+        "message.send",
+        &shared,
+        json!({"channel_id":"c","text":"hi","entities":[{"type":"bold","offset":0,"length":9}]}),
+        NOW - 1000,
+    );
+    old.account_id = Some(a.clone());
+    old.device_id = Some("old-phone".into());
+    old.occurred_at = Some(NOW - 1000);
+    old.received_at = Some(NOW - 999);
+    assert!(chorus_core::op::validate(&old).is_ok());
+    assert!(chorus_core::op::validate_new(&old).is_err());
+    for expired in [false, true] {
+        if expired {
+            chorus_server::reconcile::start(&c, NOW - chorus_server::reconcile::WINDOW_MS - 1).unwrap();
+        }
+        let (ack, accepted) = ingest::accept(&c, &session(&a, 0), old.clone(), NOW, true).unwrap();
+        let error = ack.error.unwrap();
+        assert_eq!(error.code, "bad_request");
+        assert!(!error.retry);
+        assert!(accepted.is_none());
+        assert!(oplog::by_id(&c, &old.id).unwrap().is_none());
+    }
+    // A real restore opens the window before devices reconcile old, already-confirmed history.
+    chorus_server::reconcile::start(&c, NOW).unwrap();
+    let (ack, accepted) = ingest::accept(&c, &session(&a, 0), old.clone(), NOW, true).unwrap();
+    assert!(ack.error.is_none(), "{:?}", ack.error);
+    assert!(accepted.is_some());
+    assert_eq!(ack.device_id.as_deref(), Some("old-phone"));
+    chorus_server::reconcile::close(&c).unwrap();
+    // Known historical ids still return their stored stamp after closure, without a new write.
+    assert_eq!(ingest::accept(&c, &session(&a, 0), old, NOW, true).unwrap().0, ack);
+}
+
+#[test]
 fn restore_window_preserves_stamps_only_while_open() {
     let (c, a, b) = setup();
     ingest::grant(&c, &a, "space:shared").ok();
