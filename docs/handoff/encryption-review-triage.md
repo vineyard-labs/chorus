@@ -208,3 +208,10 @@ acceptance.
 | P2-6 | Holders taken in order of signed `at` break under clock skew | Confirmed | §4.11 Holders (least set closed under signed grants); D-254 |
 | P2-7 | Hiding a newer narrowing op widens sealing back to an older op | Confirmed | §4.11 Authority, Restatement, What hiding does; §1.1, §1.3 step 3 state the limit; D-254 |
 | P2-9 | Empty families skipped at rotation keep `auth.e` at the old root | Confirmed | §4.3, §4.11 Restatement (every family, empty ones included), §5.6 step 3; D-254 |
+| P2-1 | Withheld checkpoints with an invented join poison later devices | Confirmed | §4.11 Checkpoints (count only under the current root; `gen`; one chain or a conflict), Invitations (the person opens it); D-256 |
+| P2-2 | An invitation met during a new device's first sync is refused | Confirmed | §4.11 Invitations (no condition on when the join arrived); D-256 |
+| P2-3 | A member invited back after leaving can never accept | Confirmed | §4.11 Where a device starts (only checkpoints newer than the latest join), Invitations; D-256 |
+| P2-4 | A joiner without an exchange key: §5.5 step 3 and rule (c) disagree | Confirmed | §4.11 Invitations (iii) (a grant from any holder), §5.5 steps 1 and 3; D-256 |
+| P2-5 | Two successors of one epoch split joiners and an account's devices | Confirmed | §4.8 (`conflict` on a second successor), §4.11 (b) and Checkpoints (only accepted, acknowledged epochs), §5.6 steps 3 and 4 (who rotates); D-255, D-256 |
+| P2-8 | Clock skew between an account's devices voids honest signatures and checkpoints | Confirmed | §4.7 (no rule reads `at`; B's floor), §4.8 (`stale_key` on a signature not by the current root), §4.11 Authority and Checkpoints; D-254, D-255 |
+| P2-10 | Card keys left out of other accounts' repairs; removed-member powers understated | Confirmed | §5.6 step 4 (card keys), §4.11 What is left (three powers listed); D-255 |
