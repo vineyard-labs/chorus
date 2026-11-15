@@ -1,0 +1,249 @@
+// Every vector in `fixtures/crypto/` through the web implementation (E1b).
+//
+// The folder is read at test time — the file list is never written down, so a vector added by the
+// Rust side is a case here on the next run. Each `fn` maps explicitly to the implementation that
+// runs it: a wasm layout export, the WebCrypto module, or the service worker's own code. A `fn`
+// with no entry fails; at the end the number of cases run must equal the number of files found,
+// so a silently skipped file is a failure too.
+//
+// Two deviations, both in the table with their reason: `seal_sign` (WebCrypto's ECDSA is
+// randomised, so its bytes are checked by verifying them) and `seal_keypair` (WebCrypto has no
+// "key from a scalar", so the vector's JWK is imported and exported instead).
+
+import { readdirSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { loadCore } from '../core';
+import { b64, unb64 } from './bytes';
+import { isSealCode, SealError } from './errors';
+import * as seal from './index';
+import { SwError, swFixtureApi } from './sw';
+
+interface Fixture {
+  description: string;
+  fn: string;
+  args: unknown[];
+  expect: unknown;
+}
+
+const dir = fileURLToPath(new URL('../../../../fixtures/crypto/', import.meta.url));
+const files = readdirSync(dir)
+  .filter((f) => f.endsWith('.json'))
+  .sort();
+
+const obj = (fixture: Fixture): Record<string, unknown> => JSON.parse(String(fixture.args[0])) as Record<string, unknown>;
+
+beforeAll(async () => {
+  await loadCore(readFileSync(fileURLToPath(new URL('../core/pkg/chorus_wasm_bg.wasm', import.meta.url))));
+});
+
+type Impl = 'wasm' | 'webcrypto';
+
+interface Entry {
+  impl: Impl;
+  run: (fixture: Fixture) => Promise<unknown> | unknown;
+}
+
+const table: Record<string, Entry> = {
+  // Layouts: the wasm exports of chorus_core::api, re-exported through ./layout.
+  seal_padded_len: { impl: 'wasm', run: (f) => seal.sealPaddedLen(f.args[0] as number) },
+  seal_is_padded_len: { impl: 'wasm', run: (f) => seal.sealIsPaddedLen(f.args[0] as number) },
+  seal_pad: { impl: 'wasm', run: (f) => seal.sealPad(f.args[0] as string) },
+  seal_unpad: { impl: 'wasm', run: (f) => seal.sealUnpad(f.args[0] as string) },
+  seal_ad: { impl: 'wasm', run: (f) => seal.sealAd(obj(f) as unknown as seal.SealAdInput) },
+  seal_envelope_check: { impl: 'wasm', run: (f) => seal.sealEnvelopeCheck(JSON.parse(String(f.args[0]))) },
+  seal_wrap_ad: {
+    impl: 'wasm',
+    run: (f) => seal.sealWrapAd(f.args[0] as string, f.args[1] as string, f.args[2] as string),
+  },
+  seal_mac_statement: {
+    impl: 'wasm',
+    run: (f) => seal.sealMacStatement(f.args[0] as string, f.args[1] as string, f.args[2] as string),
+  },
+  seal_sig_statement: {
+    impl: 'wasm',
+    run: (f) => seal.sealSigStatement(f.args[0] as string, f.args[1] as string, f.args[2] as number, f.args[3] as string),
+  },
+  seal_kid_public: { impl: 'wasm', run: (f) => seal.sealKidPublic(f.args[0] as string) },
+  seal_recovery_code: { impl: 'wasm', run: (f) => seal.sealRecoveryCode(f.args[0] as string) },
+  seal_recovery_code_decode: { impl: 'wasm', run: (f) => seal.sealRecoveryCodeDecode(f.args[0] as string) },
+  seal_shamir_split: {
+    impl: 'wasm',
+    run: (f) =>
+      seal.sealShamirSplit(f.args[0] as string, f.args[1] as number, f.args[2] as number, f.args[3] as string),
+  },
+  seal_shamir_combine: { impl: 'wasm', run: (f) => seal.sealShamirCombine(JSON.parse(String(f.args[0])) as string[]) },
+  seal_file_plan: { impl: 'wasm', run: (f) => seal.sealFilePlan(f.args[0] as number, f.args[1] as string) },
+
+  // Ciphers: ./index on WebCrypto. `seal_file_seal`/`seal_file_open` use the plan in ./file (the
+  // chunk offsets a blob already in memory needs) and the same AES-GCM and padding as the rest.
+  seal_hkdf: { impl: 'webcrypto', run: (f) => seal.hkdfLabel(f.args[0] as string, f.args[1] as string) },
+  seal_kid: { impl: 'webcrypto', run: (f) => seal.kid(f.args[0] as string) },
+  // Native-only parts: see runKeypair's note. The check imports the vector's JWK instead.
+  seal_keypair: { impl: 'webcrypto', run: (f) => runKeypair(f) },
+  seal_seal: { impl: 'webcrypto', run: (f) => seal.seal(obj(f) as unknown as seal.SealKInput) },
+  seal_seal_multi: { impl: 'webcrypto', run: (f) => seal.sealMulti(obj(f) as unknown as seal.SealWInput) },
+  seal_open: { impl: 'webcrypto', run: (f) => seal.open(obj(f) as unknown as seal.OpenInput) },
+  seal_wrap: { impl: 'webcrypto', run: (f) => seal.wrap(obj(f) as unknown as seal.WrapInput) },
+  seal_unwrap: { impl: 'webcrypto', run: (f) => seal.unwrap(obj(f) as unknown as seal.UnwrapInput) },
+  seal_ecies_wrap: { impl: 'webcrypto', run: (f) => seal.eciesWrap(obj(f) as unknown as seal.EciesWrapInput) },
+  seal_ecies_unwrap: {
+    impl: 'webcrypto',
+    run: (f) => seal.eciesUnwrap(obj(f) as unknown as seal.EciesUnwrapInput),
+  },
+  seal_mac: { impl: 'webcrypto', run: (f) => seal.mac(f.args[0] as string, f.args[1] as string) },
+  seal_mac_verify: {
+    impl: 'webcrypto',
+    run: (f) => seal.macVerify(f.args[0] as string, f.args[1] as string, f.args[2] as string),
+  },
+  // WebCrypto's ECDSA is randomised, so the bytes differ from core's RFC 6979 signature; the check
+  // verifies the vector's signature with this module's verify, then signs and verifies its own.
+  seal_sign: { impl: 'webcrypto', run: (f) => runSign(f) },
+  seal_verify: {
+    impl: 'webcrypto',
+    run: (f) => seal.verify(f.args[0] as string, f.args[1] as string, f.args[2] as string),
+  },
+  seal_file_seal: { impl: 'webcrypto', run: (f) => seal.fileSeal(obj(f) as unknown as seal.FileSealInput) },
+  seal_file_open: { impl: 'webcrypto', run: (f) => seal.fileOpen(obj(f) as unknown as seal.FileOpenInput) },
+};
+
+const swTable: Record<string, (fixture: Fixture) => Promise<unknown> | unknown> = {
+  seal_ad: (f) => swFixtureApi.ad(obj(f) as unknown as Parameters<typeof swFixtureApi.ad>[0]),
+  seal_envelope_check: (f) => swFixtureApi.checkEnvelope(JSON.parse(String(f.args[0]))),
+  seal_open: (f) => {
+    const o = obj(f) as { envelope: unknown; keys: string[]; ad: string };
+    return swFixtureApi.open(o.envelope, o.keys, o.ad);
+  },
+  seal_unwrap: (f) => {
+    const o = obj(f) as { key: string; wrapped: string; what: string; to: string; context?: string | null };
+    return swFixtureApi.unwrap(o.key, o.wrapped, o.what, o.to, o.context ?? '');
+  },
+};
+
+function expectedError(value: unknown): string | null {
+  if (value && typeof value === 'object' && (value as { error?: unknown }).error === true) {
+    return String((value as { message?: unknown }).message);
+  }
+  return null;
+}
+
+function codeOf(e: unknown): string {
+  if (e instanceof SealError) return e.code;
+  if (e instanceof SwError) return e.code;
+  if (e instanceof Error && isSealCode(e.message)) return e.message;
+  throw e;
+}
+
+async function expectCode(run: () => Promise<unknown>, code: string): Promise<void> {
+  try {
+    await run();
+  } catch (e) {
+    expect(codeOf(e)).toBe(code);
+    return;
+  }
+  throw new Error(`expected ${code}, but the call succeeded`);
+}
+
+const ECDSA = { name: 'ECDSA', namedCurve: 'P-256' } as const;
+
+/**
+ * The SPKI of a key pair from its private key: WebCrypto exports no SPKI for a private key, so the
+ * public JWK is rebuilt from `x` and `y` and exported.
+ */
+async function spkiOfPrivate(key: CryptoKey): Promise<string> {
+  const jwk = (await crypto.subtle.exportKey('jwk', key)) as { x?: string; y?: string };
+  const publicKey = await crypto.subtle.importKey(
+    'jwk',
+    { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y },
+    ECDSA,
+    true,
+    ['verify'],
+  );
+  return b64(new Uint8Array(await crypto.subtle.exportKey('spki', publicKey)));
+}
+
+/** `seal_keypair`: import the vector's JWK, export SPKI, and compare the private numbers. */
+async function runKeypair(fixture: Fixture): Promise<void> {
+  const error = expectedError(fixture.expect);
+  if (error) {
+    // Native-only, by design: core refuses a scalar that is zero or at or above the curve order
+    // with `redraw` and draws again. WebCrypto has no "key from a scalar" — a browser generates
+    // its own keys — so there is no web code that could produce this refusal. The Rust fixture
+    // run (`cargo test -p chorus-core --features seal`) covers `keypair_scalar_zero`.
+    expect(error).toBe('redraw');
+    return;
+  }
+  const want = fixture.expect as {
+    jwk: { d: string; x: string; y: string };
+    jwk_public: { x: string; y: string };
+    spki: string;
+  };
+  const privateKey = await crypto.subtle.importKey('jwk', { ...want.jwk, kty: 'EC', crv: 'P-256' }, ECDSA, true, [
+    'sign',
+  ]);
+  expect(await spkiOfPrivate(privateKey)).toBe(want.spki);
+  const exported = (await crypto.subtle.exportKey('jwk', privateKey)) as { d?: string; x?: string; y?: string };
+  expect({ d: exported.d, x: exported.x, y: exported.y }).toEqual({ d: want.jwk.d, x: want.jwk.x, y: want.jwk.y });
+  const publicKey = await crypto.subtle.importKey(
+    'jwk',
+    { ...want.jwk_public, kty: 'EC', crv: 'P-256' },
+    ECDSA,
+    true,
+    ['verify'],
+  );
+  expect(b64(new Uint8Array(await crypto.subtle.exportKey('spki', publicKey)))).toBe(want.spki);
+}
+
+/** `seal_sign`: the vector's signature verifies, and a fresh one from WebCrypto verifies too. */
+async function runSign(fixture: Fixture): Promise<void> {
+  const [privatePkcs8, statement] = fixture.args as [string, string];
+  const expected = fixture.expect as string;
+  const privateKey = await crypto.subtle.importKey('pkcs8', unb64(privatePkcs8), ECDSA, true, ['sign']);
+  const spki = await spkiOfPrivate(privateKey);
+  expect(await seal.verify(spki, statement, expected)).toBe(true);
+  const mine = await seal.sign(privatePkcs8, statement);
+  expect(unb64(mine).length).toBe(64);
+  expect(await seal.verify(spki, statement, mine)).toBe(true);
+}
+
+const counts: Record<string, number> = { wasm: 0, webcrypto: 0, sw: 0 };
+let ran = 0;
+
+describe('fixtures/crypto through the web module', () => {
+  for (const file of files) {
+    const fixture = JSON.parse(readFileSync(dir + file, 'utf8')) as Fixture;
+    it(`${file}: ${fixture.description}`, async () => {
+      ran++;
+      const entry = table[fixture.fn];
+      if (!entry) throw new Error(`no implementation for fn ${fixture.fn}`);
+      counts[entry.impl]++;
+      // The two deviations do their own checking (and their own error handling).
+      if (fixture.fn === 'seal_keypair' || fixture.fn === 'seal_sign') return entry.run(fixture);
+      const error = expectedError(fixture.expect);
+      if (error) return expectCode(async () => entry.run(fixture), error);
+      expect(await entry.run(fixture)).toEqual(fixture.expect);
+    });
+  }
+
+  it('ran a case for every file in the folder', () => {
+    expect(ran).toBe(files.length);
+    expect(counts.wasm + counts.webcrypto).toBe(files.length);
+  });
+});
+
+// §5's cross-check: the service worker, which cannot load wasm, must agree on its own.
+const swFiles = files.filter((f) => /^(ad_|envelope_check_|envelope_open_|multi_envelope_open_|wrap_unwrap_)/.test(f));
+
+describe('fixtures/crypto through the service worker code', () => {
+  for (const file of swFiles) {
+    const fixture = JSON.parse(readFileSync(dir + file, 'utf8')) as Fixture;
+    it(`${file}: ${fixture.description}`, async () => {
+      const run = swTable[fixture.fn];
+      if (!run) throw new Error(`no service worker implementation for fn ${fixture.fn}`);
+      counts.sw++;
+      const error = expectedError(fixture.expect);
+      if (error) return expectCode(async () => run(fixture), error);
+      expect(await run(fixture)).toEqual(fixture.expect);
+    });
+  }
+});

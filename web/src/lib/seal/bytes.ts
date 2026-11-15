@@ -1,0 +1,126 @@
+// Byte strings as ENCRYPTION.md §4.9 writes them: base64url without padding, `u16be`/`u32be`,
+// `lp`, `lp32` and `ls`. Decoding is strict — every byte string has exactly one text — so a
+// value that is not canonical base64url is `bad_base64` and never silently accepted.
+
+import { SealError } from './errors';
+
+const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+const VALUES = new Map<string, number>([...ALPHABET].map((c, i) => [c, i]));
+
+/** A byte string backed by a plain ArrayBuffer: what WebCrypto's BufferSource accepts. */
+export type Bytes = Uint8Array<ArrayBuffer>;
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder('utf-8', { fatal: true });
+
+export function utf8(text: string): Bytes {
+  return encoder.encode(text);
+}
+
+/** UTF-8 text of bytes; invalid UTF-8 is `bad_input` (core refuses it the same way). */
+export function fromUtf8(bytes: Bytes): string {
+  try {
+    return decoder.decode(bytes);
+  } catch {
+    throw new SealError('bad_input');
+  }
+}
+
+export function b64(bytes: Bytes): string {
+  let out = '';
+  let i = 0;
+  for (; i + 3 <= bytes.length; i += 3) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+    out += ALPHABET[(n >> 18) & 63] + ALPHABET[(n >> 12) & 63] + ALPHABET[(n >> 6) & 63] + ALPHABET[n & 63];
+  }
+  const rest = bytes.length - i;
+  if (rest === 1) {
+    const n = bytes[i] << 16;
+    out += ALPHABET[(n >> 18) & 63] + ALPHABET[(n >> 12) & 63];
+  } else if (rest === 2) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8);
+    out += ALPHABET[(n >> 18) & 63] + ALPHABET[(n >> 12) & 63] + ALPHABET[(n >> 6) & 63];
+  }
+  return out;
+}
+
+/**
+ * Strict base64url: the RFC 4648 alphabet with `-` and `_`, no `=`, no whitespace, and the unused
+ * low bits of the last character zero (`bad_base64` otherwise). A length of 4n+1 is impossible.
+ */
+export function unb64(text: string): Bytes {
+  const n = text.length;
+  const rest = n % 4;
+  if (rest === 1) throw new SealError('bad_base64');
+  const out = new Uint8Array(Math.floor((n * 6) / 8));
+  let acc = 0;
+  let bits = 0;
+  let o = 0;
+  for (let i = 0; i < n; i++) {
+    const v = VALUES.get(text[i]);
+    if (v === undefined) throw new SealError('bad_base64');
+    acc = (acc << 6) | v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out[o++] = (acc >> bits) & 0xff;
+    }
+  }
+  if (bits > 0 && (acc & ((1 << bits) - 1)) !== 0) throw new SealError('bad_base64');
+  return out;
+}
+
+export function concat(...parts: Bytes[]): Bytes {
+  let total = 0;
+  for (const part of parts) total += part.length;
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const part of parts) {
+    out.set(part, at);
+    at += part.length;
+  }
+  return out;
+}
+
+export function u16be(n: number): Bytes {
+  return new Uint8Array([(n >>> 8) & 0xff, n & 0xff]);
+}
+
+export function u32be(n: number): Bytes {
+  return new Uint8Array([(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]);
+}
+
+/** `lp(x) = u16be(byte length of x) ‖ x`; core never truncates, so a longer part is `too_long`. */
+export function lp(bytes: Bytes): Bytes {
+  if (bytes.length > 0xffff) throw new SealError('too_long');
+  return concat(u16be(bytes.length), bytes);
+}
+
+export function lpText(text: string): Bytes {
+  return lp(utf8(text));
+}
+
+/** `lp32(x) = u32be(byte length of x) ‖ x` for a payload, which may be up to 256 KiB. */
+export function lp32(bytes: Bytes): Bytes {
+  if (bytes.length > 0xffffffff) throw new SealError('too_long');
+  return concat(u32be(bytes.length), bytes);
+}
+
+/** `ls(xs) = u16be(count) ‖ lp(x₁) ‖ …`; the caller sorts where the document says so. */
+export function ls(items: string[]): Bytes {
+  if (items.length > 0xffff) throw new SealError('too_long');
+  return concat(u16be(items.length), ...items.map(lpText));
+}
+
+/** Whether two byte strings are equal, without an early exit. */
+export function bytesEqual(a: Bytes, b: Bytes): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+/** Base64url text of a SHA-256 digest. */
+export async function sha256(bytes: Bytes): Promise<Bytes> {
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+}
