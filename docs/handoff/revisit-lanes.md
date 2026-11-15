@@ -144,6 +144,25 @@ Learned so far:
   lanes share it. So one Codex task at a time across both lanes on the critical path, commits
   after every numbered step, and a design pass that can go to the lane's own Opus goes there
   while the orchestrator is only waiting (an unused Claude window is lost at its reset).
+- **DeepSeek V4.1 Flash** (OpenCode, `opencode-go/deepseek-v4.1-flash`, variant `high`; added
+  by the owner 2026-11-16 for implementation and execution). Measured in three steps:
+  (1) five line-exact edits: done as written, and where the brief was wrong (a helper it said
+  other code used had no other caller, which fails clippy) it kept the function, allowed the
+  warning and said so; (2) outcomes without code (make the digest tests fail when the cache is
+  wrong, prove it by deleting each invalidation rule in turn; keep four window cutoffs per
+  pair): it found the twelve rules itself, found two that no client-shaped op could reach and
+  wrote the payload-only shapes that do, chose a migration over a hack and said why, and
+  updated DATA_MODEL because it would otherwise disagree. Both passed the gate and review by
+  reading. It is fast (level 2 took about an hour including two gates) and its reports are
+  honest about what went wrong. (3) three small features with the design left to it is running.
+  How to brief it: say what must be true and how it will be judged, name the files it must not
+  touch, give the exact build and commit commands, and tell it to stop and report after two
+  failed attempts. It has not yet been tried on concurrency-critical code.
+- **One writer per checkout, enforced by asking.** Codex resumed by itself at its limit reset
+  while DeepSeek was working in the same checkout; it noticed the uncommitted file and asked.
+  A task that resumes on a timer must be told who else may be in the checkout. A second
+  implementer gets its own worktree and its own build directory
+  (`F:\DunBuild\chorus-env-revisit-c.ps1`) and is merged by the orchestrator.
 - **`gpt-6.1-sol`, high, on a design revision** (I0b, 2026-11-15): went through 29 findings,
   rejected one as wrong and one as overstated with reasons, redesigned five rules instead of
   patching them, in about an hour.
