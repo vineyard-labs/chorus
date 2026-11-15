@@ -107,6 +107,19 @@ orchestration and judgement, and the other subscriptions carry the building.
 `gpt-6-astra`, `gemini-4-argon` and `gemini-4-hydrogen` have not built anything in this repo. Give
 each a review before a build, and record here what it was good at.
 
+Learned so far:
+
+- **`gpt-6.1-sol`, high** (G1, 2026-11-15): found the load harness race from the digest XOR,
+  wrote a regression test, recorded the baseline with its caveats. Reliable on a long brief.
+- **`gemini-4-argon-high`** (review of ENCRYPTION.md, 2026-11-15): eight findings that break the
+  design's claim, all confirmed; one of 23 false against the code. Its line numbers were wrong;
+  find places by section.
+- **Antigravity dies when a task reads too much**: "context summarization: checkpoint summary
+  exceeded the max output token limit" after about 190 steps, and the work is lost (the first
+  review of the 1 800-line IDENTITY.md). Give it at most about 500 lines of document per task,
+  tell it to read source in ranges, and have it append findings to a file under
+  `F:\DunBuild\revisit-scratch\reviews\` as it goes.
+
 ## 6. The machine
 
 - 12 threads, 48 GB RAM: two Cargo builds at once are fine. **Disk is the limit.** F: had 22.7 GB
