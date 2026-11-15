@@ -255,46 +255,68 @@ Learned so far:
 
 *(lane B keeps this current: slice, next concrete step, files touched, what is half-done)*
 
-- **E0b round 2 is running** (2026-11-16, 00:50). The first revision (9afc99b4 and its
-  neighbours, D-220 to D-232) was reviewed by Codex `gpt-6-astra` (high) once Codex came back:
-  `F:/DunBuild/revisit-scratch/reviews/encryption-e0b-review-a.md` (19 findings) and
-  `-review-b.md` (11), about 25 distinct, nine rated as breaking the claim. The orchestrator
-  checked the quotations and chose a mechanism for each; the lane's Claude Opus is writing them
-  into `docs/ENCRYPTION.md` in five groups, committing after each (layout fixes; authenticated
-  root records and boundaries; the space chain anchored in each account's `key.sealed`
-  checkpoint; secret comparison codes and an anchored recovery; item keys, key views and the
-  claim's wording), then the triage table and D-233 onward. The full brief is that child's first
-  message in lane B's thread ("REVISIT E0b round 2"). If it dies part-way: `git log` shows which
-  groups landed; redo the rest from the brief.
-- **After it:** read the diff; a bounded re-review of the changed sections (Gemini 4 Hydrogen
-  xHigh, under 500 lines a task, findings double-checked; or `gpt-6-astra` when Codex is free);
-  tick E0b with `board.py done`; `READY`.
-- **E1 in pieces, one writer per path at a time** (owner, 2026-11-16: DeepSeek V4.1 Flash on
-  OpenCode builds, with exact instructions; Gemini 4 Hydrogen xHigh reviews, bounded and
-  double-checked):
-  - **E1a-1 (running, DeepSeek V4.1 Flash, `variant: high`):** `crates/chorus-core/src/seal/`
-    `enc`, `padme`, `shamir`, `recovery_code`, their `api.rs` functions and `fixtures/crypto/`
-    cases. The brief gives every signature and known answers computed independently in Python;
-    it is the calibration task for this model. The first full gate on lane B's Cargo target is
-    cold and slow.
-  - E1a-2: associated data, the envelope (parse and write, `k` and `w`), statement builders
-    for wraps, MACs and signatures, the file layout. After round 2 lands, since the statements
-    change.
-  - E1a-3: the `seal` feature with the ciphers (aes-gcm 0.10, hkdf 0.12, hmac 0.12, p256 0.14),
-    anchored on published known answers; vectors for hkdf, kid, envelope, multi_envelope, wrap,
-    ecies, mac, sig, file.
-  - E1b: wasm exports and `web/src/lib/seal/` on WebCrypto, written from the document and not
-    from the Rust code, with vitest on the same vectors; the service worker's AD builder and
-    one-level unwrap.
-  - E1c: UniFFI exports with `seal` on and the Android JVM tests on the same vectors.
+- **E0b round 3 is running** (2026-11-16, 05:50). History: the first revision (D-220 to D-232)
+  was reviewed by Codex `gpt-6-astra` (30 findings; `encryption-e0b-review-a.md` and `-b.md`
+  under `F:/DunBuild/revisit-scratch/reviews/`); round 2 (13e75591 to 6ca58c7c before the
+  rebase, D-233 to D-253) closed them; Gemini 4 Hydrogen xHigh re-reviewed round 2 in three
+  bounded parts (`encryption-r2-part1.md` to `part3.md`, 24 findings, two rated as breaking the
+  claim). The orchestrator read all three and judged them sound: round 2 compared device clock
+  values across devices and let a device accept a chat's first key with no person involved, and
+  both fail in ordinary use. Round 3 (the lane's Claude Opus, `docs/` only, D-254 to D-259,
+  which uses up lane B's range) removes clock comparisons from every authority rule (authority
+  only from ops under the current root, everything restated after a rotation; signatures bounded
+  by a per-member root-epoch floor, not by time), makes first acceptance of a chat's keys the
+  person opening the invitation, keeps checkpoints to one chain, gives `key.root` its own wrap
+  checks and a `revoked` list, and reorders recovery (one code per friend, each recovery key
+  anchored where it is made). The brief is that child's first message in lane B's thread
+  ("REVISIT E0b round 3"); it commits after each of five groups.
+- **After it:** read the diff; one more bounded re-review of §4.11 and §5.5 to §5.8 (Hydrogen
+  xHigh, double-checked); tick E0b with `board.py done`; `READY`. If a fourth round is needed
+  for the space chain, consider cutting scope instead: build E2 to E4 (account-private data and
+  audiences), which do not need the space chain, and settle spaces before E5.
+- **E1, built so far** (all through the full gate on 2026-11-16, 05:30, before the rebase):
+  - 227fa23c* `seal` and `keys` in `chorus-core`, ciphers behind the `seal` feature, anchored on
+    published answers (Opus). (*hashes changed at the rebase; `git log --grep E1a`.)
+  - 9a6e4331*, f3d56683* the api layer (31 functions), `tests/seal_known_answers.rs` against
+    values computed independently in Python, 97 vectors in `fixtures/crypto/`, `seal` on in
+    `chorus-ffi` (DeepSeek V4.1 Flash; no independent answer disagreed with the core).
+  - Android unit tests need the generated UniFFI bindings (`scripts/build-android-core.ps1`,
+    output ignored by git); a fresh worktree fails `:core-bridge:compileDebugUnitTestKotlin`
+    without them.
+- **E1, running: E1b (DeepSeek V4.1 Flash):** wasm exports of the layout functions,
+  `web/src/lib/seal/` on WebCrypto written from the document and the vectors (it is told not to
+  read `seal/cipher.rs` or `keys/crypto.rs`), a vitest that runs every file of
+  `fixtures/crypto/`, and the service worker's own small opener. Its list of vectors it could
+  not reproduce from the document is the independent check of §3 and §4.9.
+- **E1, next, one writer per path at a time:**
+  - E1c: UniFFI exports and Android JVM tests on the same vectors (DeepSeek).
+  - E1a-3: what round 2 and 3 changed in §4.9: the MAC and signature purposes with their
+    fields, root statements, `seal_sig`, secret codes with tags and proof, the recovery secret
+    layout, fingerprints, release records; vectors `mac_*`, `sig_*`, `code_*`, `recovery_*`,
+    `fingerprint_*`, `release_*`. After round 3 lands.
   - E1d: `op::SEALED` and the classes test, `seal::coordinates`, plan, finish, open and check,
     `authors` and `attachments` in `REVISE_IMMUTABLE_FIELDS`, the fuzzers.
-  - E1e: `keys::due`, the chains, the race (`fixtures/keys/`).
+  - E1e: `keys::due`, the chains, the race (`fixtures/keys/`). Only when the space chain is
+    settled; the account half can go first.
   - E1f: §10's measurements into NOTES; `READY`.
-- The earlier E1a child (Opus) died of the Claude rate limit before writing anything.
-- From lane A: migration 0026 is taken (lane B's first is 0027 or later, numbered at the
-  rebase before `READY`); a new op kind that changes which earlier ops an account can see must
-  invalidate in `digests.rs` (send `CONTRACT`); the restore-window fix is merged (f809eadb).
+- **Models, as lane B has found them:** DeepSeek V4.1 Flash followed a 30-function api
+  contract over someone else's code, wrote and read back 97 vectors, found and fixed the
+  missing generated bindings that broke the Android stage, and reported its own slip; it asks
+  before overwriting another writer's files. Gemini 4 Hydrogen xHigh, given under 400 lines and
+  a list of findings to re-attack, returned 24 concrete findings with steps, of which the
+  orchestrator found none wrong on reading. `gpt-6-astra` (high) reviewed the whole document in
+  two tasks without trouble and its findings were the most fundamental.
+- **From lane A:** migrations 0026 and 0027 are taken (lane B's first is 0028 or later, numbered
+  at the rebase before `READY`); a new op kind that changes which earlier ops an account can see
+  must invalidate in `digests.rs` (send `CONTRACT`); `crates/chorus-server/src/app/sync.rs` is
+  being rewritten, so `hello`/`caps` work for E2 needs `CONTRACT` and lane A's `MERGED` first;
+  IDENTITY.md needs `card.set` to carry a heir selector (plain) and a row key that tells
+  selectors apart, and `front.change` v2 seals `annotation` at
+  `entries.<subject_type>:<subject_id>.annotation` (IDENTITY §3.2, §4.8): take these into
+  ENCRYPTION §2.2, §3.3 and §4.5 before E4, and answer with `CONTRACT` if §3.3's row key
+  disagrees.
+- The Claude Foxglove window lasts about 45 minutes with one Opus child and the orchestrator
+  working; it was empty from about 01:15 to 05:30 on 2026-11-16.
 
 ## 8a. Lane A's parallel DeepSeek lanes (2026-11-16)
 
