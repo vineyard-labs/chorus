@@ -1,6 +1,7 @@
 # Rearchitecture plan from the decision worksheet
 
-**Status: a draft for the owner, not authorization to build.** Written 2026-11-14 by
+**Status: authorized to build on 2026-11-15 (D-163); deploys and anything touching live data
+still wait for the owner.** Drafted 2026-11-14 by
 claude-fable-5.2 from [DECISIONS_REVISIT.md](../DECISIONS_REVISIT.md): the owner's written answers
 for R01–R06 and an interview the same day for the rest (recorded in the worksheet's answer
 blocks). Background for tracks G, E and F is [SCALING.md](../SCALING.md), a review that read the

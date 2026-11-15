@@ -22,9 +22,9 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 
 ## Now
 
-- **In progress:** UI21
-- **Owner:** claude-fable-5.2, 2026-11-15
-- **Next concrete step:** Wave 8 is live (0.1.1048). Next: a look at wave 8 on a device or the emulator and in a browser in light theme (nothing has been seen on Android; web was seen in headless Chrome, dark only); the owner's answers to the readings marked chosen in D-159, D-160 and D-162; then the web leftovers in ui21-web-plan.md section 6.
+- **In progress:** G1
+- **Owner:** claude-fable-5.2 (orchestrating; Sonnet/Opus agents implement), 2026-11-15
+- **Next concrete step:** G1: add /metrics and the many-devices load mode, record a baseline in NOTES. Then G2. Build env: dot-source F:/DunBuild/chorus-env-revisit.ps1 (own Cargo target dir). UI21's leftovers (device looks, D-159/D-160/D-162 readings, ui21-web-plan.md section 6) are unchanged and still open.
 - **Notes:** Wave 8 built 2026-11-14/15: D-137, D-138 (D-159), D-133 (D-160), D-132 (D-162), custom emoji and the tablet panes on Android. Known follow-ups: a REST page from before a join is slow with history denied (a floor in messages::list would fix it); opaque member ids still reach other accounts with member names off (D-160); Android draws animated custom emoji as their first frame; chorus_core::emoji::valid_name is not in the FFI (Android has a regex copy). Before a gate or deploy from the main checkout: dot-source F:/DunBuild/chorus-env.ps1 first. Plan: docs/handoff/ui21-plan.md.
 
 ### SEC1: what is done and what is left
@@ -85,7 +85,47 @@ Deployed 2026-11-06; the live-DB audit found nothing. Left: the
 ## Board
 
 - [x] DOC-REVISIT Owner decision worksheet: docs/DECISIONS_REVISIT.md (2026-11-12). Linked from OPEN_QUESTIONS; UI21 Now handoff preserved.
-- [ ] REVISIT Rearchitecture from the worksheet (owner, 2026-11-14): draft plan `docs/handoff/revisit-plan.md` with four tracks in the owner's order: G groundwork (R12), E encryption (R10), I identity model (R01–R06, R08, R09), F federation (R11); automation (R07) parked. **Not authorized to build:** the owner approves each phase's D-entries first (plan §9). Starts after UI21.
+- [~] REVISIT Rearchitecture from the worksheet (owner, 2026-11-14; told to build 2026-11-15, D-163). Plan `docs/handoff/revisit-plan.md`, four tracks in the owner's order; automation (R07) parked. Branch `t3/decisions-revisit-rearchitecture` (worktree `C:/Users/pcuser/.t3/worktrees/Chorus/t3-3804a7ea-b3108edbfb0de0fa`; build env `F:/DunBuild/chorus-env-revisit.ps1`). Each phase writes its D-entries first; deploys and anything touching live data wait for the owner. Rows below.
+
+### REVISIT — track G groundwork (R12, D-164 to D-167)
+
+- [~] G1 `/metrics` and a many-devices load mode in the chaos harness; a baseline run recorded in NOTES (plan §2).
+- [ ] G2 `Db` handle: one writer plus a pool of read-only WAL connections; `app.rs` split into sync, HTTP and jobs modules.
+- [ ] G3 Incremental digests per (scope, account), fan-out indexed by scope, bounded socket queue with paged catch-up, streamed blob downloads, concurrent pushes with a timeout; G1's numbers recorded again.
+- [ ] G4 Offsite encrypted backups with a monthly restore check (D-165); per-account file quotas, disk alarm, `LimitNOFILE`, account suspension (D-167).
+- [ ] G5 Cold archive for superseded read marks and prefs (D-166): `scope.compact`, `archive/ops-<year>.db`, rebuild equality.
+
+### REVISIT — track E encryption (R10)
+
+- [ ] E0 `docs/ENCRYPTION.md`: threat model, field table, key tree, the honest claim; D-entries.
+- [ ] E1 Core: envelope, key derivation, wrap and unwrap; test vectors through Rust, wasm, UniFFI and WebCrypto.
+- [ ] E2 Root key, device wraps, Link a device, recovery phrase, the version gate.
+- [ ] E3 Account-private data sealed for new writes; device-side exports.
+- [ ] E4 Views on devices (SYNC §4.3) plus audience keys; notifications rendered on the device.
+- [ ] E5 Space keys: DMs and shared spaces, epochs on removal, files.
+- [ ] E6 Seal in place; FTS removed; old plain backups deleted by the owner after a sealed backup is verified.
+- [ ] E7 Trusted-friend recovery.
+- [ ] E8 Tokens with content access and the helper.
+
+### REVISIT — track I identity (R01–R06, R08, R09)
+
+- [ ] I0 `docs/IDENTITY.md`: the resolver contract and record shapes; D-entries.
+- [ ] I1 Resolver skeleton with containment; per-subsystem effect switches; a subsystem's profile lists its parts' posts; status line beside names.
+- [ ] I2 Version gate and the held list.
+- [ ] I3 Remap: lineage in core, preview, export prompt, maintainer, reverse, tallies.
+- [ ] I4 Relations with effects, wired into the server.
+- [ ] I5 Blends.
+- [ ] I6 Multi-layer presence, locks, per-layer following, held offline switches, the widget.
+- [ ] I7 View conditions.
+
+### REVISIT — track F federation (R11)
+
+- [ ] F0 `docs/FEDERATION.md`, a two-server demo harness, D-entries.
+- [ ] F1 Portable identity and account moves.
+- [ ] F2 Peering: operator list, per-account allowlist, signed server-to-server requests.
+- [ ] F3 Remote follows.
+- [ ] F4 Remote DMs and shared spaces.
+- [ ] F5 Re-homing a space.
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` to do · `[-]` dropped (say why in log)
 
