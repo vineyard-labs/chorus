@@ -17,7 +17,7 @@ for the implementing slices. Only the three permitted documentation checks run i
 | --- | --- | --- | --- |
 | 1.1 | Φ₃ (`one_shown`, §1.6) has an "unhide" step, so two ordinary rows sharing a member (A–B at a higher priority, B–C with C absent) flip B between hidden and shown every round and are reported `Unsettled` | Fixed in §1.6: held; one suppression pass over priority-resolved pairs, no unhide or false Unsettled | The same rule answers 2.5 and 2.7; finite ordered pairs prove termination |
 | 1.2 | "Config ops are judged in `seq` order … at its `received_at`" (§1.6): presence at that time can be changed by a later backdated or amended switch; fields are won by HLC, not `seq`; `Config` includes chats from space scopes a windowed device may not hold | Fixed in §1.6: partly; complete account-prefix ingest ledger freezes presence, resolutions and LWW field winners | Seq is judgment order, not field precedence; chats excluded; missing stamps and tentative local ops specified |
-| 1.3, 3.10 | "A v2 op carries only what is new in v2. `validate_new` refuses a v1 field in a v2 op" (§3.1) against `front.change` v2 and `front.review_resolve` v2 (§3.2), which carry their v1 fields. Also: an old core skips a v2 op as opaque, so §7.1's claim that old readers still see the switch through `layer_id` is false | Fixed in §§3.1/7.1: held; full v2 events exempt from sparse entity patches, no claim that an old core projects them | 3.10 also covers slice ordering and decision crosswalk, completed with §§12–15 |
+| 1.3, 3.10 | "A v2 op carries only what is new in v2. `validate_new` refuses a v1 field in a v2 op" (§3.1) against `front.change` v2 and `front.review_resolve` v2 (§3.2), which carry their v1 fields. Also: an old core skips a v2 op as opaque, so §7.1's claim that old readers still see the switch through `layer_id` is false | Fixed in §§3.1/7.1: held; full v2 events exempt from sparse entity patches, no claim that an old core projects them | Also fixed annotation coordinates and view.active in §3.2; §§12–15 rederive examples, order gates and list amended decisions |
 | 2.1 | `lineage::resolve` (§4.2) sets `recorded_as` inside the loop and only when `written_at ≥ effective_at`: a second remap overwrites it with the intermediate member, and a record from before a remap read as its heirs gets none. §4.4 promises "the original is always inspectable" | Partly: provenance bug held, fixed in §4.2 (original id after fold). until_at already explicitly bounded query time; retained, illustrated and flagged for owner | Chained and pre-remap reads retain original; no permanent epoch transfer inferred |
 | 2.4 | §5.3 expands a group end to its members in step 1, before the `exclusive` test of step 2, and Contains is `exclusive` (§5.4): a part can be in one subsystem only, against R05. The per-member wording is also ambiguous on a chain of rows | Fixed in §5.3: held; greedy unexpanded-endpoint reservation before expansion, with creation-seq order and overlap-chain result | Parts may belong to several subsystems; a rejected row reserves nothing. Folded in 4c7f4df; its end wording alone still expanded groups too early |
 | 3.1 | The `late` test (§8.2) has no time window, and ops the server makes for a token (`POST /front/switch`) carry `seen_seq: 0` (`ingest.rs:650`), so every token switch is held once any device has ever switched | Fixed in §8.2: held; serialized server/token creation takes current scope seq, not zero | Checked ingest.rs::make_op/op_as and existing SYNC §5.7 |
@@ -47,13 +47,25 @@ for the implementing slices. Only the three permitted documentation checks run i
 | 2.9 | A poll's converging group is defined on remap entries, not on what each vote resolves to | Fixed in §4.9: held; partition actual Record-resolved ballots by merged-heir tokens and connected components; deterministic latest policy and vote ties; external counts wait for release |
 | 2.10 | Nested blends double-count a part when the inner blend is also present itself | Fixed in §6.5: held; stop nested traversal at a directly present composite; all-member attribution and 500/500 example specified |
 | 3.9 | Per-layer following: how layers combine into one presence per subject, overrides on `remove`/`update`, mixing with front-level following | Fixed in §§1.6/7.5: held; combined front/layer graph, canonical metadata assembly, write-prefix touched layers and baseline copies, unavailable contributions excluded from purposes |
-| 3.10 | `view.active` missing from §3.2; slices I1, I3, I4 test things later slices build; §14 does not list D-011, D-080, D-085, D-097, D-098/D-155, D-102, D-122, D-133/D-160 as amended; the sealed `annotation` has no stable path for its associated data | Not checked |
+| 3.10 | `view.active` missing from §3.2; slices I1, I3, I4 test things later slices build; §14 does not list D-011, D-080, D-085, D-097, D-098/D-155, D-102, D-122, D-133/D-160 as amended; the sealed `annotation` has no stable path for its associated data | Fixed in §§3.2/11.5/12–14: held; full event exemption, canonical subject annotation AD, sealed view.active, I1 gate and staged fixture/slice prerequisites; E3 before content, I6 before state ends; checked amendment crosswalk and D-196–D-203. D-011 itself does not explicitly prescribe one primary |
 
 ## What the reviews checked and found sound
 
-Not re-checked here. Part 1: the code named in §0 and §2 exists and does what the draft says
+Not re-checked here. Historical review notes only: Part 1 said the code named in §0 and §2 exists and does what the draft says
 (the `front_system`, `speaker`, `reading`, `notify`, `subsystems`, `perms` paths, and the web and
-Android files); Φ₁ and Φ₂ terminate. Part 2: swaps inside one remap; closing a private chat when
+Android files). Its Φ₁/Φ₂ claim names algorithms absent from this draft; §1.6 now states the actual
+termination and deterministic fallback rules. The runtime properties below remain slice gates. Part 2: swaps inside one remap; closing a private chat when
 a lineage ends; late switches to Trash; the transitive path rule; chat exclusions; blend notify
 policy under the ceiling. Part 3: view conditions cannot grant or remove access; any-layer
 durations; the widget's five-second commit; the worked example of §7.9.
+
+Revision handoff (GPT-6.1-sol, I0b): all 29 numbered findings checked against 4dc2dbc and current
+code; 4c7f4df folded in, retaining its AGENTS spec row. The main non-findings are 1.9 (absent
+types) and the per-send design quoted in 1.7; 2.1's until_at criticism and 2.2's ordinary-op rollback
+claim were overstated. Sections 7.9/12 were re-derived; 12.5's unknown fallback was also corrected.
+D-180–D-195 keep their numbers; D-196–D-203 and §15.23–32 record new mechanics/conservative choices.
+No builds, runtime tests or benchmarks ran. Only the requested token, projection and API checks
+ran before commits. Before building, integrate §14's amendments into DECISIONS, DATA_MODEL, SYNC,
+NOTIFICATIONS, ENCRYPTION, FRONTS, POLLS, API, SPEC, DESIGN and CLIENTS, and update revisit-plan §4;
+this task deliberately leaves those files untouched. A second independent review is still the
+orchestrator's I0b gate, not claimed complete by this revision.
