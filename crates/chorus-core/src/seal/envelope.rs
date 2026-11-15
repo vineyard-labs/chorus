@@ -1,0 +1,247 @@
+//! The envelope that replaces a plain JSON value at its path (ENCRYPTION.md §3.1).
+//!
+//! ```json
+//! {"$s":1,"c":"…","k":"<kid, 22>","n":"<nonce, 16>"}
+//! {"$s":1,"c":"…","n":"…","w":[["<kid>","<wrap, 80>"],…]}
+//! ```
+//!
+//! Parsing is strict: no other keys, exactly one of `k` and `w`, every length checked. A `$s`
+//! this build doesn't know is [`Error::NewerVersion`], which a reader shows as "needs a newer
+//! Chorus" instead of failing the record.
+
+use serde_json::{Map, Value, json};
+
+use super::enc::{b64, unb64, unb64_arr};
+use super::error::{Error, Result};
+
+pub const VERSION: u64 = 1;
+pub const KID_LEN: usize = 16;
+pub const NONCE_LEN: usize = 12;
+pub const TAG_LEN: usize = 16;
+/// A symmetric wrap of a 32-byte content key: nonce, key, tag.
+pub const KEY_WRAP_LEN: usize = NONCE_LEN + 32 + TAG_LEN;
+
+/// Who can open an envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sealer {
+    /// `k`: sealed under the key with this id.
+    Key([u8; KID_LEN]),
+    /// `w`: a content key wrapped once per audience key, `(kid, wrap)` sorted by the kid's
+    /// base64url text ascending, no kid twice.
+    Wraps(Vec<([u8; KID_LEN], [u8; KEY_WRAP_LEN])>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Envelope {
+    pub nonce: [u8; NONCE_LEN],
+    /// Ciphertext with its 16-byte tag appended.
+    pub ct: Vec<u8>,
+    pub sealer: Sealer,
+}
+
+fn bad(m: &str) -> Error {
+    Error::BadEnvelope(m.to_string())
+}
+
+/// Whether a plain JSON value is shaped as an envelope (an object holding `$s`): `validate_new`
+/// refuses such plain values so they can't pass for sealed ones.
+pub fn looks_sealed(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| o.contains_key("$s"))
+}
+
+impl Envelope {
+    /// Parse a JSON value. The version is checked first, so a later layout is reported as
+    /// [`Error::NewerVersion`] whatever its other keys are.
+    pub fn from_value(v: &Value) -> Result<Envelope> {
+        let o = v.as_object().ok_or_else(|| bad("an envelope is a JSON object"))?;
+        match o.get("$s") {
+            None => return Err(bad("no $s")),
+            Some(s) => match s.as_u64() {
+                Some(VERSION) => {}
+                Some(other) => return Err(Error::NewerVersion(other)),
+                None => return Err(bad("$s is not a version number")),
+            },
+        }
+        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "$s" | "c" | "k" | "n" | "w")) {
+            return Err(bad(&format!("unknown key {k:?}")));
+        }
+        let text = |key: &str| -> Result<&str> {
+            o.get(key)
+                .ok_or_else(|| bad(&format!("no {key}")))?
+                .as_str()
+                .ok_or_else(|| bad(&format!("{key} is not a string")))
+        };
+        let nonce = unb64_arr::<NONCE_LEN>(text("n")?, "nonce")?;
+        let ct = unb64(text("c")?, "ciphertext")?;
+        if ct.len() < TAG_LEN {
+            return Err(Error::BadLength { what: "ciphertext", got: ct.len() });
+        }
+        let sealer = match (o.get("k"), o.get("w")) {
+            (Some(_), Some(_)) => return Err(bad("both k and w")),
+            (None, None) => return Err(bad("neither k nor w")),
+            (Some(_), None) => Sealer::Key(unb64_arr(text("k")?, "key id")?),
+            (None, Some(w)) => {
+                let list = w.as_array().ok_or_else(|| bad("w is not a list"))?;
+                if list.is_empty() {
+                    return Err(bad("w is empty"));
+                }
+                let mut wraps = Vec::with_capacity(list.len());
+                let mut prev: Option<&str> = None;
+                for item in list {
+                    let pair =
+                        item.as_array().filter(|p| p.len() == 2).ok_or_else(|| bad("w holds [kid, wrap] pairs"))?;
+                    let (Some(kid), Some(wrap)) = (pair[0].as_str(), pair[1].as_str()) else {
+                        return Err(bad("w holds [kid, wrap] pairs of strings"));
+                    };
+                    let kid_bytes = unb64_arr::<KID_LEN>(kid, "key id")?;
+                    // sorted by kid text, strictly: a duplicate or an unsorted list is refused
+                    if prev.is_some_and(|p: &str| p >= kid) {
+                        return Err(bad("w is not sorted by kid, or lists a key twice"));
+                    }
+                    prev = Some(kid);
+                    wraps.push((kid_bytes, unb64_arr::<KEY_WRAP_LEN>(wrap, "wrap")?));
+                }
+                Sealer::Wraps(wraps)
+            }
+        };
+        Ok(Envelope { nonce, ct, sealer })
+    }
+
+    pub fn from_json(s: &str) -> Result<Envelope> {
+        let v: Value = serde_json::from_str(s).map_err(|e| bad(&format!("not JSON: {e}")))?;
+        Envelope::from_value(&v)
+    }
+
+    pub fn to_value(&self) -> Value {
+        let mut o = Map::new();
+        o.insert("$s".into(), json!(VERSION));
+        o.insert("c".into(), json!(b64(&self.ct)));
+        o.insert("n".into(), json!(b64(&self.nonce)));
+        match &self.sealer {
+            Sealer::Key(k) => {
+                o.insert("k".into(), json!(b64(k)));
+            }
+            Sealer::Wraps(w) => {
+                let list: Vec<Value> = w.iter().map(|(k, wrap)| json!([b64(k), b64(wrap)])).collect();
+                o.insert("w".into(), Value::Array(list));
+            }
+        }
+        Value::Object(o)
+    }
+
+    /// Core's canonical JSON: compact, keys sorted bytewise (`$s`, `c`, `k`, `n` / `$s`, `c`, `n`, `w`).
+    pub fn to_json(&self) -> String {
+        canonical(&self.to_value())
+    }
+}
+
+/// Core's canonical JSON text of a value: compact, object keys sorted bytewise (serde_json's map
+/// is a `BTreeMap`; no crate in the workspace turns on `preserve_order`).
+pub fn canonical(v: &Value) -> String {
+    serde_json::to_string(v).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn k_env() -> Envelope {
+        Envelope { nonce: [7; 12], ct: vec![1; 48], sealer: Sealer::Key([9; 16]) }
+    }
+
+    #[test]
+    fn writes_sorted_compact_and_reads_back() {
+        let e = k_env();
+        let s = e.to_json();
+        assert!(s.starts_with(r#"{"$s":1,"c":""#), "{s}");
+        let keys: Vec<&str> = ["\"$s\"", "\"c\"", "\"k\"", "\"n\""].to_vec();
+        let pos: Vec<usize> = keys.iter().map(|k| s.find(k).unwrap()).collect();
+        assert!(pos.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(Envelope::from_json(&s).unwrap(), e);
+        let w = Envelope { sealer: Sealer::Wraps(vec![([1; 16], [2; 60]), ([3; 16], [4; 60])]), ..k_env() };
+        let unsorted = Envelope { sealer: Sealer::Wraps(vec![([3; 16], [4; 60]), ([1; 16], [2; 60])]), ..k_env() };
+        assert_eq!(Envelope::from_json(&unsorted.to_json()).unwrap_err().code(), "bad_envelope");
+        let twice = Envelope { sealer: Sealer::Wraps(vec![([1; 16], [2; 60]), ([1; 16], [2; 60])]), ..k_env() };
+        assert_eq!(Envelope::from_json(&twice.to_json()).unwrap_err().code(), "bad_envelope");
+        let s = w.to_json();
+        assert!(s.find("\"n\"").unwrap() < s.find("\"w\"").unwrap());
+        assert_eq!(Envelope::from_json(&s).unwrap(), w);
+        // order on input doesn't matter
+        let v: Value = serde_json::from_str(&e.to_json()).unwrap();
+        let shuffled = format!(r#"{{"n":{},"k":{},"c":{},"$s":1}}"#, v["n"], v["k"], v["c"]);
+        assert_eq!(Envelope::from_json(&shuffled).unwrap(), e);
+    }
+
+    #[test]
+    fn refusals() {
+        let ok: Value = serde_json::from_str(&k_env().to_json()).unwrap();
+        let with = |f: &dyn Fn(&mut Map<String, Value>)| {
+            let mut v = ok.clone();
+            f(v.as_object_mut().unwrap());
+            Envelope::from_value(&v).unwrap_err().code()
+        };
+        assert_eq!(
+            with(&|o| {
+                o.insert("$s".into(), json!(2));
+            }),
+            "newer_version"
+        );
+        assert_eq!(
+            with(&|o| {
+                o.insert("$s".into(), json!("1"));
+            }),
+            "bad_envelope"
+        );
+        assert_eq!(
+            with(&|o| {
+                o.remove("$s");
+            }),
+            "bad_envelope"
+        );
+        assert_eq!(
+            with(&|o| {
+                o.insert("x".into(), json!(1));
+            }),
+            "bad_envelope"
+        );
+        assert_eq!(
+            with(&|o| {
+                o.insert("w".into(), json!([]));
+            }),
+            "bad_envelope"
+        );
+        assert_eq!(
+            with(&|o| {
+                o.remove("k");
+            }),
+            "bad_envelope"
+        );
+        assert_eq!(
+            with(&|o| {
+                o.insert("k".into(), json!(b64(&[0; 8])));
+            }),
+            "bad_length"
+        );
+        assert_eq!(
+            with(&|o| {
+                o.insert("n".into(), json!(b64(&[0; 16])));
+            }),
+            "bad_length"
+        );
+        assert_eq!(
+            with(&|o| {
+                o.insert("c".into(), json!(b64(&[0; 15])));
+            }),
+            "bad_length"
+        );
+        assert_eq!(
+            with(&|o| {
+                o.insert("c".into(), json!("a+b"));
+            }),
+            "bad_base64"
+        );
+        // a newer version wins over unknown keys
+        assert_eq!(Envelope::from_json(r#"{"$s":2,"z":1}"#).unwrap_err().code(), "newer_version");
+        assert!(looks_sealed(&ok) && !looks_sealed(&json!({"s": 1})));
+    }
+}
