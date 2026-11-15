@@ -450,6 +450,10 @@ dependencies = [
 name = "chorus-core"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
+ "p256",
  "proptest",
  "serde",
  "serde_json",

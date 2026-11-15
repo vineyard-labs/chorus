@@ -1,0 +1,185 @@
+//! Sealing and opening (feature `seal`): `k` and `w` envelopes (ENCRYPTION.md §3.1 to §3.5) and
+//! file blobs (§3.6), over the layouts of the sibling modules and the primitives of
+//! `keys::crypto`.
+
+use super::enc::b64;
+use super::envelope::{Envelope, KEY_WRAP_LEN, KID_LEN, NONCE_LEN, Sealer};
+use super::error::{Error, Result};
+use super::file::{self, CHUNK_AD};
+use super::pad::{pad, unpad};
+use crate::keys::crypto::{
+    KEY_LEN, Label, WrapFor, aes_open, aes_seal, hkdf, kid_secret, kid_secret_bytes, unwrap, wrap,
+};
+
+/// `what` of a `w` envelope's wraps (§4.9).
+pub const ENV_WHAT: &str = "env";
+
+/// `to` of a wrap under a key: `key:<kid>`.
+pub fn key_to(s: &[u8]) -> String {
+    format!("key:{}", kid_secret(s))
+}
+
+/// Seal `plain` (a value's canonical JSON text) under `s`: a `k` envelope.
+pub fn seal_k(s: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], ad: &[u8], plain: &[u8]) -> Envelope {
+    let ct = aes_seal(&hkdf(s, Label::Seal), nonce, ad, &pad(plain));
+    Envelope { nonce: *nonce, ct, sealer: Sealer::Key(kid_secret_bytes(s)) }
+}
+
+/// One audience of a `w` envelope: its key and the nonce of its wrap.
+#[derive(Debug, Clone, Copy)]
+pub struct Audience<'a> {
+    pub key: &'a [u8; KEY_LEN],
+    pub wrap_nonce: &'a [u8; NONCE_LEN],
+}
+
+/// Seal `plain` for several audiences: a content key `d` (from the caller's CSPRNG) seals the
+/// value, and is wrapped under each audience key with `what = env`, `to = key:<kid>` and the
+/// envelope's associated data as `context` (§3.5); the list is sorted by kid text.
+pub fn seal_w(
+    d: &[u8; KEY_LEN],
+    nonce: &[u8; NONCE_LEN],
+    audiences: &[Audience<'_>],
+    ad: &[u8],
+    plain: &[u8],
+) -> Result<Envelope> {
+    if audiences.is_empty() {
+        return Err(Error::BadInput("a w envelope needs at least one audience".into()));
+    }
+    let mut wraps = Vec::with_capacity(audiences.len());
+    for a in audiences {
+        let kid = kid_secret_bytes(a.key);
+        if wraps.iter().any(|(k, _)| *k == kid) {
+            return Err(Error::BadInput("an audience key listed twice".into()));
+        }
+        let to = key_to(a.key);
+        let w = wrap(a.key, a.wrap_nonce, d, WrapFor { what: ENV_WHAT, to: &to, context: ad })?;
+        let mut arr = [0u8; KEY_WRAP_LEN];
+        arr.copy_from_slice(&w);
+        wraps.push((kid, arr));
+    }
+    // the list is written sorted by kid text (§3.1); readers refuse any other order
+    wraps.sort_by_cached_key(|(kid, _)| b64(kid));
+    let ct = aes_seal(&hkdf(d, Label::Seal), nonce, ad, &pad(plain));
+    Ok(Envelope { nonce: *nonce, ct, sealer: Sealer::Wraps(wraps) })
+}
+
+/// Open an envelope with the keys a reader holds (`held` maps a 16-byte kid to its key). For a
+/// `w` envelope the first listed key the reader holds is used. Returns the value's canonical
+/// JSON text, unpadded.
+pub fn open(env: &Envelope, held: impl Fn(&[u8; KID_LEN]) -> Option<[u8; KEY_LEN]>, ad: &[u8]) -> Result<Vec<u8>> {
+    let content = match &env.sealer {
+        Sealer::Key(kid) => held(kid).ok_or(Error::NoKey)?,
+        Sealer::Wraps(wraps) => {
+            let (key, w) = wraps.iter().find_map(|(kid, w)| held(kid).map(|k| (k, w))).ok_or(Error::NoKey)?;
+            let to = key_to(&key);
+            let d = unwrap(&key, w, WrapFor { what: ENV_WHAT, to: &to, context: ad })?;
+            <[u8; KEY_LEN]>::try_from(d.as_slice()).map_err(|_| Error::OpenFailed)?
+        }
+    };
+    let padded = aes_open(&hkdf(&content, Label::Seal), &env.nonce, ad, &env.ct)?;
+    Ok(unpad(&padded)?.to_vec())
+}
+
+/// A `held` lookup over a list of keys.
+pub fn held_in(keys: &[[u8; KEY_LEN]]) -> impl Fn(&[u8; KID_LEN]) -> Option<[u8; KEY_LEN]> + '_ {
+    move |kid| keys.iter().find(|k| kid_secret_bytes(*k) == *kid).copied()
+}
+
+/// The blob or thumbnail key of a file key `F`.
+pub fn file_key(f: &[u8; KEY_LEN], thumb: bool) -> [u8; KEY_LEN] {
+    hkdf(f, if thumb { Label::Thumb } else { Label::File })
+}
+
+/// Seal a plain file under `F` (blob or thumbnail key) with the caller's 7-byte prefix.
+pub fn file_seal(f: &[u8; KEY_LEN], thumb: bool, prefix: &[u8; file::PREFIX_LEN], plain: &[u8]) -> Result<Vec<u8>> {
+    let key = file_key(f, thumb);
+    let padded = pad(plain);
+    let plan = file::plan(plain.len() as u64, prefix)?;
+    let mut blob = Vec::with_capacity(plan.blob_len as usize);
+    blob.extend_from_slice(&file::header(prefix));
+    for c in &plan.chunks {
+        blob.extend_from_slice(&aes_seal(
+            &key,
+            &c.nonce,
+            CHUNK_AD,
+            &padded[c.plain.start as usize..c.plain.end as usize],
+        ));
+    }
+    Ok(blob)
+}
+
+/// Open a blob: every chunk must open with its counter and last flag, so a blob cut short,
+/// reordered or with a moved last flag fails ([`Error::OpenFailed`]).
+pub fn file_open(f: &[u8; KEY_LEN], thumb: bool, blob: &[u8]) -> Result<Vec<u8>> {
+    let key = file_key(f, thumb);
+    let (_, chunks) = file::parse(blob)?;
+    let mut padded = Vec::with_capacity(chunks.last().map_or(0, |c| c.plain.end as usize));
+    for c in &chunks {
+        padded.extend(aes_open(&key, &c.nonce, CHUNK_AD, &blob[c.blob.start as usize..c.blob.end as usize])?);
+    }
+    Ok(unpad(&padded)?.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seal::pad::is_padded_len;
+
+    const S: [u8; 32] = [1; 32];
+    const T: [u8; 32] = [2; 32];
+
+    #[test]
+    fn k_envelope() {
+        let env = seal_k(&S, &[3; 12], b"ad", br#""hi""#);
+        assert!(is_padded_len(env.ct.len() as u64 - 16));
+        let back = Envelope::from_json(&env.to_json()).unwrap();
+        assert_eq!(open(&back, held_in(&[T, S]), b"ad").unwrap(), br#""hi""#);
+        assert_eq!(open(&back, held_in(&[T]), b"ad").unwrap_err(), Error::NoKey);
+        assert_eq!(open(&back, held_in(&[S]), b"ae").unwrap_err(), Error::OpenFailed);
+        let mut bad = back.clone();
+        bad.ct[0] ^= 1;
+        assert_eq!(open(&bad, held_in(&[S]), b"ad").unwrap_err(), Error::OpenFailed);
+        // a wrong key that claims the right id
+        assert_eq!(open(&back, |_| Some(T), b"ad").unwrap_err(), Error::OpenFailed);
+    }
+
+    #[test]
+    fn w_envelope() {
+        let aud = [Audience { key: &S, wrap_nonce: &[4; 12] }, Audience { key: &T, wrap_nonce: &[5; 12] }];
+        let env = seal_w(&[9; 32], &[3; 12], &aud, b"ad", b"[]").unwrap();
+        let back = Envelope::from_json(&env.to_json()).unwrap();
+        assert_eq!(open(&back, held_in(&[T]), b"ad").unwrap(), b"[]");
+        assert_eq!(open(&back, held_in(&[S]), b"ad").unwrap(), b"[]");
+        assert_eq!(open(&back, held_in(&[[7; 32]]), b"ad").unwrap_err(), Error::NoKey);
+        // the wrap is bound to the envelope's AD
+        assert_eq!(open(&back, held_in(&[S]), b"ae").unwrap_err(), Error::OpenFailed);
+        let dup = [aud[0], aud[0]];
+        assert!(seal_w(&[9; 32], &[3; 12], &dup, b"ad", b"1").is_err());
+    }
+
+    #[test]
+    fn files() {
+        let p = [7u8; 7];
+        for len in [0usize, 10, 65_535, 150_000] {
+            let plain: Vec<u8> = (0..len).map(|i| (i % 253) as u8).collect();
+            let blob = file_seal(&S, false, &p, &plain).unwrap();
+            assert_eq!(blob.len() as u64, file::plan(len as u64, &p).unwrap().blob_len);
+            assert_eq!(file_open(&S, false, &blob).unwrap(), plain);
+            assert_eq!(file_open(&S, true, &blob).unwrap_err(), Error::OpenFailed);
+        }
+        let plain = vec![1u8; 150_000];
+        let blob = file_seal(&S, false, &p, &plain).unwrap();
+        let sealed = 65_552;
+        // truncated at a chunk boundary: the new last chunk was sealed without the flag
+        assert_eq!(file_open(&S, false, &blob[..11 + 2 * sealed]).unwrap_err(), Error::OpenFailed);
+        // chunks 0 and 1 swapped
+        let mut swapped = blob[..11].to_vec();
+        swapped.extend_from_slice(&blob[11 + sealed..11 + 2 * sealed]);
+        swapped.extend_from_slice(&blob[11..11 + sealed]);
+        swapped.extend_from_slice(&blob[11 + 2 * sealed..]);
+        assert_eq!(file_open(&S, false, &swapped).unwrap_err(), Error::OpenFailed);
+        let mut header = blob.clone();
+        header[3] = b'2';
+        assert_eq!(file_open(&S, false, &header).unwrap_err(), Error::BadHeader);
+    }
+}
