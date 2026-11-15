@@ -74,6 +74,7 @@ struct Params {
     wave: usize,
     group: usize,
     rest_trials: usize,
+    vps: bool,
     dir: PathBuf,
 }
 
@@ -87,6 +88,7 @@ fn params(full: bool) -> Params {
     let ops = pick("CHORUS_LOAD_OPS", 3_000, 2_000_000);
     Params {
         accounts,
+        vps: std::env::var("CHORUS_LOAD_VPS").is_ok_and(|v| v == "1"),
         devices: pick("CHORUS_LOAD_DEVICES", 36, 1_500).max(accounts),
         ops,
         seconds: pick("CHORUS_LOAD_SECONDS", 2, 30) as u64,
@@ -932,8 +934,59 @@ fn peak_rss_mb(pid: u32) -> Option<f64> {
     {
         let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
         let kb: f64 = status.lines().find(|l| l.starts_with("VmHWM:"))?.split_whitespace().nth(1)?.parse().ok()?;
-        Some(kb / 1024.0)
+        Some(kb * 1024.0 / 1e6)
     }
+}
+
+/// Restrict only the real server to one logical CPU; put all harness threads on the rest.
+/// This is a CPU shape, not a RAM limit: exceeding the VPS's 955 MB remains visible.
+fn pin_vps(server: u32) {
+    let harness = std::process::id();
+    #[cfg(windows)]
+    let mut cmd = {
+        let script = format!(
+            r#"
+            $ErrorActionPreference='Stop'
+            $h=Get-Process -Id {harness}
+            $s=Get-Process -Id {server}
+            $allowed=[int64]$h.ProcessorAffinity
+            $one=$allowed -band (-$allowed)
+            $rest=$allowed -bxor $one
+            if ($rest -eq 0) {{ throw 'VPS load needs at least two available CPUs' }}
+            $s.ProcessorAffinity=[IntPtr]$one
+            $h.ProcessorAffinity=[IntPtr]$rest
+            if ([int64]$s.ProcessorAffinity -ne $one -or [int64]$h.ProcessorAffinity -ne $rest) {{ throw 'affinity did not stick' }}
+            Write-Output "VPS affinity: server=$one, harness=$rest"
+        "#
+        );
+        let mut c = std::process::Command::new("powershell");
+        c.args(["-NoProfile", "-Command", &script]);
+        c
+    };
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let allowed =
+            status.lines().find(|l| l.starts_with("Cpus_allowed_list:")).unwrap().split_whitespace().nth(1).unwrap();
+        let mut cpus = Vec::new();
+        for range in allowed.split(',') {
+            let (lo, hi) = range.split_once('-').unwrap_or((range, range));
+            cpus.extend(lo.parse::<u32>().unwrap()..=hi.parse::<u32>().unwrap());
+        }
+        assert!(cpus.len() > 1, "VPS load needs at least two available CPUs");
+        let one = cpus.remove(0).to_string();
+        let rest = cpus.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        let out = std::process::Command::new("taskset").args(["-apc", &rest, &harness.to_string()]).output().unwrap();
+        assert!(out.status.success(), "taskset harness: {}", String::from_utf8_lossy(&out.stderr));
+        let mut c = std::process::Command::new("taskset");
+        c.args(["-apc", &one, &server.to_string()]);
+        c
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    compile_error!("VPS-shaped load affinity is implemented on Windows and Linux");
+    let out = cmd.output().expect("set VPS processor affinity");
+    assert!(out.status.success(), "VPS affinity failed: {}", String::from_utf8_lossy(&out.stderr));
+    println!("{}", String::from_utf8_lossy(&out.stdout).trim());
 }
 
 impl Rig {
@@ -1295,8 +1348,14 @@ async fn run(p: Params, exercise_delayed_inbound: bool) {
         return;
     }
 
-    let mut server = ServerProc::with_data(root.clone(), data.clone(), "metrics = true\n");
+    let extra = if p.vps { "metrics = true\nworker_threads = 1\n" } else { "metrics = true\n" };
+    let mut server = ServerProc::with_data(root.clone(), data.clone(), extra);
+    let startup = Instant::now();
     server.start().await;
+    println!("server startup including copied-database upgrade: {:.3} s", startup.elapsed().as_secs_f64());
+    if p.vps {
+        pin_vps(server.child.as_ref().unwrap().id());
+    }
     let http = reqwest::Client::builder().timeout(Duration::from_secs(120)).pool_max_idle_per_host(4).build().unwrap();
     let (events_tx, events) = mpsc::unbounded_channel();
     let world = Arc::new(World {
@@ -1606,6 +1665,12 @@ impl Rig {
 
 fn print_table(rig: &Rig, last: &BTreeMap<String, f64>, rss: Option<f64>, rss_cold: Option<f64>, total_s: f64) {
     let p = &rig.p;
+    println!(
+        "shape: {}; peak server memory {:.1} / 955 MB ({:.1}%)",
+        if p.vps { "VPS (one worker, one logical CPU)" } else { "PC (default workers/affinity)" },
+        rss.unwrap_or(0.0),
+        rss.unwrap_or(0.0) / 955.0 * 100.0
+    );
     println!();
     println!(
         "LOAD baseline: {} accounts, {} devices, {} ops seeded, {} s steady at {} msg/s; total {:.0} s; server peak RSS {} MB at the end, {} MB after the cold sync",
@@ -1700,6 +1765,7 @@ fn print_table(rig: &Rig, last: &BTreeMap<String, f64>, rss: Option<f64>, rss_co
     }
     let json = json!({
         "params": {"accounts": p.accounts, "devices": rig.owner.len(), "ops": rig.seeded.ops, "seconds": p.seconds, "rate": p.rate, "wave": p.wave, "rest_trials": p.rest_trials},
+        "shape": if p.vps { "vps" } else { "pc" },
         "peak_rss_mb": rss, "peak_rss_after_cold_mb": rss_cold,
         "db_bytes": last.get("chorus_db_bytes"),
         "scenarios": rig.rows.iter().map(|r| json!({

@@ -62,9 +62,10 @@ pub fn serve_until_stopped(config: &std::path::Path) -> anyhow::Result<()> {
         let conn = open_and_migrate(&cfg)?;
         auth::backfill_self_members(&conn, now_ms())?;
         handover::backfill(&conn, now_ms())?;
+        let runtime = cfg.server.runtime()?;
         let state = app::Shared::new(conn, cfg)?;
         // a fresh runtime each time: dropping it ends the last run's background tasks
-        tokio::runtime::Runtime::new()?.block_on(app::serve(state))?;
+        runtime.block_on(app::serve(state))?;
         if !home::take_restart() {
             return Ok(());
         }

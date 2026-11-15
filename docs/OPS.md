@@ -64,6 +64,7 @@ distributor; no second ntfy.
 listen = "127.0.0.1:5250"
 # lan_listen = "0.0.0.0:5251"             # Chorus Home only (D-071, HOME.md): TLS for phones on the wifi
 # metrics = true                          # GET /api/v1/metrics for an admin session (§7); off by default
+# worker_threads = 1                      # optional; default: one async worker per available CPU
 # db_readers = 2                          # read-only WAL pool, 1..16; 2 MiB page cache per reader
 public_url = "https://chorus.vayne.garden"
 data_dir = "C:/Users/pcuser/selfhost/chorus/data"
@@ -244,6 +245,16 @@ cargo test --profile gate -p chorus-server --test load load_full -- --ignored --
 devices, 2 000 000 history ops), but the recorded baseline used 500 000 history ops (509 826
 including setup): seeding took 1 568.7 s, about half of it in the notifier. See NOTES "Load
 baseline" for the per-kind costs, results and budgets still missed; 2 M remains the target.
+
+**VPS-shaped load.** Set `CHORUS_LOAD_VPS=1` for one async server worker and one logical CPU.
+The harness sets the child's process affinity with PowerShell on Windows or `taskset -apc` on
+Linux, and confines its own existing threads to the remaining allowed CPUs. At least two CPUs
+must be available. The effective affinity is printed; a failure fails the test. This does not
+limit RAM: the same tables print peak server memory in decimal MB against the live VPS's 955 MB.
+Keep a default PC-shaped run beside it for comparison with G1/G2. Startup including any migration
+of the seed copy is timed separately. Do not run a gate/build beside either measurement.
+`[server] worker_threads` is optional in normal installations too; a positive number overrides
+Tokio's default in both the CLI server and Chorus Home's service/restart loop.
 
 Every run compares **every device** to the server's visibility-filtered digests, in two rounds
 with no intervening server writes, within 120 s. Empty outboxes alone do not prove convergence:

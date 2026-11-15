@@ -39,6 +39,8 @@ pub struct Server {
     pub metrics: bool,
     /// Read-only WAL connections beside the single writer (D-164), 1..=16.
     pub db_readers: usize,
+    /// Async worker count; omitted uses Tokio's one worker per available CPU default.
+    pub worker_threads: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -150,6 +152,7 @@ impl Default for Server {
             android_dir: None,
             metrics: false,
             db_readers: 2,
+            worker_threads: None,
         }
     }
 }
@@ -234,5 +237,30 @@ mod tests {
         let limits = c.security.sync_limits();
         assert_eq!((limits.per_account, limits.per_address), (20, 30));
         assert_eq!((limits.frame_burst, limits.frames_per_second), (200.0, 50.0));
+    }
+}
+
+impl Server {
+    pub fn runtime(&self) -> anyhow::Result<tokio::runtime::Runtime> {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        if let Some(n) = self.worker_threads {
+            anyhow::ensure!(n > 0, "server.worker_threads must be positive");
+            builder.worker_threads(n);
+        }
+        Ok(builder.enable_all().build()?)
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+    #[test]
+    fn worker_count_is_optional_and_zero_is_rejected() {
+        let mut server = Server::default();
+        assert!(server.worker_threads.is_none());
+        server.worker_threads = Some(0);
+        assert!(server.runtime().is_err());
+        server.worker_threads = Some(1);
+        assert_eq!(server.runtime().unwrap().metrics().num_workers(), 1);
     }
 }

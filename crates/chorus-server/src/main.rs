@@ -208,7 +208,7 @@ fn main() -> anyhow::Result<()> {
             }
             let state = chorus_server::app::Shared::new(conn, cfg.clone())?;
             // a fresh runtime each time: dropping it ends the last run's background tasks
-            tokio::runtime::Runtime::new()?.block_on(chorus_server::app::serve(state))?;
+            cfg.server.runtime()?.block_on(chorus_server::app::serve(state))?;
             if !chorus_server::home::take_restart() {
                 break;
             }
