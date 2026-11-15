@@ -60,6 +60,10 @@ message first.
 - **`Cargo.lock`, `docs/DATA_MODEL.md`, `docs/SYNC.md`, `docs/API.md`, `fixtures/`.** Edit your own
   section or folder. On a `Cargo.lock` conflict take the integration branch's file and let Cargo
   add your crates again.
+- **The gate.** `verify.py --changed` compares against `main`, and these branches already differ
+  from it in `scripts/` and the server, so it selects every stage, Android included. Lane A's
+  uncommitted work uses `--changed=HEAD`; lane B uses
+  `--changed=t3/decisions-revisit-rearchitecture` and says so in each `READY`.
 - **The web opening budget** is 300 KB and stood at 291 KB (D-116, D-156). E1 and I1 both add core
   code. Each `READY` states the measured size; whoever would break the budget fixes it before
   sending.
