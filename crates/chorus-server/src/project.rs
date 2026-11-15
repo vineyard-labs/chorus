@@ -20,6 +20,18 @@ use crate::{ingest, oplog};
 
 /// Re-project everything `o` touches. Runs inside the ingest transaction.
 pub fn after_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+    let rebuilding = REBUILDING.with(|r| r.get());
+    if !rebuilding {
+        crate::digests::before_project(conn, o)?;
+    }
+    project_insert(conn, o)?;
+    if !rebuilding {
+        crate::digests::after_project(conn, o)?;
+    }
+    Ok(())
+}
+
+fn project_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     let Ok(Known::Yes(spec)) = op::validate(o) else {
         if o.kind.starts_with("front.") && !REBUILDING.with(|r| r.get()) {
             crate::fronts::after_op(conn, o)?;
@@ -1605,6 +1617,7 @@ fn read_state_scan(
 const RETAINED: &[&str] = &["post_revision"];
 
 pub(crate) const DERIVED: &[&str] = &[
+    "scope_digest",
     "system",
     "member",
     "member_group",

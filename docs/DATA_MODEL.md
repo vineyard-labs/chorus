@@ -74,13 +74,28 @@ Rules:
 
 - Ops are never updated except `status`. Never deleted except by an explicit purge from the
   server CLI only (`chorus-server purge`, `purge.rs`; logged to `data/purge.log`): it rewrites
-  the payloads of purged ops to `{"purged":true}` and keeps their ids, so sync digests don't
-  change. Core treats such an op as opaque (`op::is_purged`): stored, never projected, on the
+  the payloads of purged ops to `{"purged":true}` and keeps their ids, so plain digests retain
+  those ids. Filtered per-account digests can change when projections disappear; their cache is
+  cleared with the purge. Core treats such an op as opaque (`op::is_purged`): stored, never projected, on the
   server and on every device that receives it. Apps cannot purge (D-053).
 - Unknown `kind` or newer `v` from a newer client: stored and forwarded, projection skips it
   (forward compatibility). Older `v` is upcast in `chorus-core` before projection.
 - `rejected` ops (permission/validation failure) stay in the log for debugging, are sent back to
   the originating device with a reason, and are never forwarded.
+
+### Derived scope digests (migration 0026, D-164/G3)
+
+`scope_digest(scope, account_id, window_at, op_count, xor, at_seq)`, primary key `(scope, account_id, window_at)`
+`WITHOUT ROWID`. `xor` is a 16-byte blob, `op_count` the nonnegative readable applied-op count,
+and `at_seq` the scope's last log seq represented (including hidden ops). This table is disposable:
+a missing/stale row causes a full visibility refold. A writer fills it lazily; read-only snapshots
+can use it or refold without writing. Ingest advances warmed rows inside its projection savepoint;
+changes to older visibility invalidate space rows (SYNC §6.4). `window_at` is `i64::MIN` for full replicas; a pair can additionally keep one D-075 cutoff.
+Changing the cutoff replaces only that pair's window row after refolding. Appends update each row
+with the same visibility and window rules as catch-up. Rebuild clears it rather than refilling it; restore verification permits
+that empty cache, and restore and purge explicitly clear it. It contains no new authoritative data.
+The migration also indexes `op`'s `$.target_id` references and thread parent ids, so detecting a
+late send does not walk history on the ordinary append path.
 
 ### 2.1 Op envelope (wire + core type)
 

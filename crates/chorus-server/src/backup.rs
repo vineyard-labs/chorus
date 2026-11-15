@@ -141,6 +141,9 @@ fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
             // state's running parts are bookkeeping (migration 0004), not the position itself.
             let cols = match *table {
                 "front_daily" => continue,
+                // A lazy cache may be empty after rebuild; restore clears it after validating
+                // the authoritative projections rather than requiring identical cache warmth.
+                "scope_digest" => continue,
                 "front_review" => "id, account_id, switch_a, switch_b, resolution, resolved_at",
                 "read_state" => "channel_id, account_id, reader_member_id, last_read_message_id, last_read_message_at",
                 _ => "*",

@@ -171,6 +171,9 @@ pub struct Metrics {
     pub queue_depth_high: AtomicU64,
     pub digest_filtered: Hist,
     pub digest_plain: Hist,
+    pub digests_cached: AtomicU64,
+    pub digests_recomputed: AtomicU64,
+    pub digests_dropped: AtomicU64,
     pub fanout_seconds: Hist,
     pub fanout_peers: Hist,
     pub notify_lag: Hist,
@@ -201,6 +204,9 @@ static METRICS: Metrics = Metrics {
     queue_depth_high: AtomicU64::new(0),
     digest_filtered: Hist::time(),
     digest_plain: Hist::time(),
+    digests_cached: AtomicU64::new(0),
+    digests_recomputed: AtomicU64::new(0),
+    digests_dropped: AtomicU64::new(0),
     fanout_seconds: Hist::time(),
     fanout_peers: Hist::counts(),
     notify_lag: Hist::time(),
@@ -342,6 +348,12 @@ pub fn render(live: &Live) -> String {
     );
     m.digest_filtered.write(&mut o, "chorus_digest_seconds", "kind=\"filtered\"");
     m.digest_plain.write(&mut o, "chorus_digest_seconds", "kind=\"plain\"");
+    header(&mut o, "chorus_digests_total", "Table answers, full refolds and invalidated digest rows.", "counter");
+    for (result, counter) in
+        [("cached", &m.digests_cached), ("recomputed", &m.digests_recomputed), ("dropped", &m.digests_dropped)]
+    {
+        let _ = writeln!(&mut o, "chorus_digests_total{{result=\"{result}\"}} {}", counter.load(Relaxed));
+    }
 
     header(&mut o, "chorus_fanout_seconds", "Fan-out of one accepted batch to connected devices.", "histogram");
     m.fanout_seconds.write(&mut o, "chorus_fanout_seconds", "");

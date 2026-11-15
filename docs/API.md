@@ -619,6 +619,10 @@ session token as the bearer (Prometheus `authorization.credentials`); a session 
 a scrape every minute keeps it alive. It is the same token check as `/admin/health`, so a public
 server never serves it to an ordinary account or an anonymous caller.
 
+Digest cache counters: `chorus_digests_total{result="cached"|"recomputed"|"dropped"}` count
+table responses, full refolds (including changed D-075 cutoffs), and actual rows invalidated.
+They have fixed aggregate labels only; reference digest timers count refolds (OPS §7).
+
 `restore_window` is `{open, closes_at, devices: [{account, name, platform, last_seen_at,
 back_at}]}` (SYNC.md §7.3, D-067): `open` while restored devices may still hand back ops with
 their original authors, `closes_at` when it closes by itself, and every signed-in device (API

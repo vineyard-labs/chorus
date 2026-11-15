@@ -184,6 +184,15 @@ chorus-server migrate                   # run pending schema migrations (also au
   Blob GET/HEAD also retain the writer because they can repair upload completion metadata.
   Front/search/feed/stream reads that can rebuild a stale named-front cache also use the writer.
 
+- Digest cache counters: `chorus_digests_total{result="cached"|"recomputed"|"dropped"}` count
+  digest responses from the table, full refolds (including new window cutoffs), and actual
+  rows invalidated, respectively. A miss fills on the writer; a read-only snapshot refolds without
+  filling. Drops count rows, not invalidation events, and include conservative space invalidation,
+  window replacement, restore and purge. Like other process counters they can include work later rolled back; they
+  describe attempted work, not durable-log cardinality. The existing filtered/plain digest timers
+  now measure reference computations only. Look for hits and near-zero refolds during a warm
+  full-replica storm; cold fills and changed window cutoffs still refold.
+
 ## 8. Dev setup (for agents)
 
 - `cargo run -p chorus-server -- serve --dev` → data in `./data-dev`, port 5251, relaxed auth

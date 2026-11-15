@@ -991,6 +991,15 @@ impl World {
                     self.flush_uploads(d).await;
                 }
             }
+            {
+                let path = self.server.db(self.server.generation());
+                let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+                conn.busy_timeout(Duration::from_secs(5)).unwrap();
+                conn.execute_batch("BEGIN").unwrap();
+                chorus_server::digests::verify(&conn)
+                    .expect("every step: cached digests equal full visibility refolds");
+                conn.execute_batch("COMMIT").unwrap();
+            }
         }
         if !self.server.up() {
             self.server.start().await;

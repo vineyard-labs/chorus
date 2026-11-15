@@ -1059,6 +1059,10 @@ impl Rig {
         ));
         row.extra.push(("catchup_ops_sent".into(), grew("chorus_catchup_ops_sent_total")));
         row.extra.push(("ops_accepted".into(), grew("chorus_ops_total{result=\"accepted\"}")));
+        for result in ["cached", "recomputed", "dropped"] {
+            row.extra
+                .push((format!("digests_{result}"), grew(&format!("chorus_digests_total{{result=\"{result}\"}}"))));
+        }
         println!("scenario {}: {:.2} s, latency p95 {:.1} ms", row.name, row.wall_s, row.lat[1]);
     }
 
@@ -1140,6 +1144,9 @@ impl Rig {
             let unchanged = generation == Some(seq);
             if !unchanged {
                 expected.clear();
+                let verified =
+                    chorus_server::digests::verify(&conn).expect("load: stored digests must equal full recomputes");
+                println!("verified {verified} stored scope/account digests against full recomputes at seq {seq}");
                 for a in &self.seeded.accts {
                     let scopes = ingest::scopes_of(&conn, &a.id).unwrap();
                     let digests: BTreeMap<String, Digest> = scopes

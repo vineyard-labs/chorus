@@ -12,6 +12,7 @@ pub mod backup;
 pub mod blobs;
 pub mod config;
 pub mod db;
+pub mod digests;
 pub mod drain;
 pub mod export_job;
 pub mod exports;

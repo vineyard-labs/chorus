@@ -140,11 +140,7 @@ fn catch_up(
     let to = oplog::max_seq(conn, scope)?;
     send(
         tx,
-        Frame::Caught {
-            scope: scope.into(),
-            to,
-            digest: crate::visibility::visible_digest_in(conn, account, scope, window)?,
-        },
+        Frame::Caught { scope: scope.into(), to, digest: crate::digests::digest_in(conn, account, scope, window)? },
     );
     Ok(())
 }
@@ -568,7 +564,7 @@ pub(crate) fn fan_out(
         }
         for scope in rechecked.iter().filter(|sc| p.scopes.contains(**sc)) {
             let to = oplog::max_seq(conn, scope)?;
-            let digest = crate::visibility::visible_digest_in(conn, &p.account, scope, p.window)?;
+            let digest = crate::digests::digest_in(conn, &p.account, scope, p.window)?;
             send(&p.tx, Frame::Caught { scope: (*scope).into(), to, digest });
         }
     }

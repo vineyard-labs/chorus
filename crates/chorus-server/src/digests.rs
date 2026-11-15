@@ -1,0 +1,189 @@
+//! Rebuildable per-(scope, account) digests. The reference implementation stays in visibility.
+//!
+//! Ordinary appends update every warmed account row in the projection's transaction. Anything
+//! that may alter older visibility drops space rows before projecting, so a miss always refolds.
+//! Space invalidation is deliberately conservative across scopes: attachments can be reused and
+//! an offline reference can predate its target in another scope. Plain account/server rows survive.
+use std::sync::atomic::Ordering::Relaxed;
+
+use chorus_core::{op::Op, sync::Digest};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::{metrics, oplog, visibility};
+
+fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Digest, i64)> {
+    Ok((Digest { count: r.get::<_, i64>(0)? as u64, xor: r.get(1)? }, r.get(2)?))
+}
+
+/// Read a usable row without filling a missing one (also usable on a read-only snapshot).
+const FULL: i64 = i64::MIN;
+
+pub fn cached(conn: &Connection, account: &str, scope: &str) -> anyhow::Result<Option<Digest>> {
+    cached_in(conn, account, scope, FULL)
+}
+
+fn cached_in(conn: &Connection, account: &str, scope: &str, window: i64) -> anyhow::Result<Option<Digest>> {
+    let entry = conn
+        .prepare_cached(
+            "SELECT op_count, xor, at_seq FROM scope_digest WHERE scope=?1 AND account_id=?2 AND window_at=?3",
+        )?
+        .query_row(params![scope, account, window], row)
+        .optional()?;
+    Ok(match entry {
+        Some((digest, seq)) if seq == oplog::max_seq(conn, scope)? => Some(digest),
+        _ => None,
+    })
+}
+
+/// Same wire digest as the reference. Each pair keeps its full row plus at most one window
+/// cutoff: changing the cutoff replaces only that pair's window row, never its full row.
+pub fn digest_in(conn: &Connection, account: &str, scope: &str, window: Option<i64>) -> anyhow::Result<Digest> {
+    let cutoff = if scope.starts_with("space:") { window.unwrap_or(FULL) } else { FULL };
+    if let Some(digest) = cached_in(conn, account, scope, cutoff)? {
+        metrics::get().digests_cached.fetch_add(1, Relaxed);
+        return Ok(digest);
+    }
+    metrics::get().digests_recomputed.fetch_add(1, Relaxed);
+    let readonly: bool =
+        conn.is_readonly("main")? || conn.pragma_query_value(None, "query_only", |r| r.get::<_, bool>(0))?;
+    if readonly {
+        return visibility::visible_digest_in(conn, account, scope, window);
+    }
+    // The first fill may be at hello, outside a batch. Protect its whole refold and insertion
+    // with a snapshot, including when the caller already owns an ingest transaction.
+    conn.execute_batch("SAVEPOINT fill_scope_digest")?;
+    let result = (|| {
+        let digest = visibility::visible_digest_in(conn, account, scope, window)?;
+        if cutoff != FULL {
+            let n = conn.execute(
+                "DELETE FROM scope_digest WHERE scope=?1 AND account_id=?2 AND window_at<>?3",
+                params![scope, account, FULL],
+            )?;
+            metrics::get().digests_dropped.fetch_add(n as u64, Relaxed);
+        }
+        store(conn, account, scope, cutoff, &digest, oplog::max_seq(conn, scope)?)?;
+        Ok(digest)
+    })();
+    if result.is_err() {
+        conn.execute_batch("ROLLBACK TO fill_scope_digest")?;
+    }
+    conn.execute_batch("RELEASE fill_scope_digest")?;
+    result
+}
+
+fn store(conn: &Connection, account: &str, scope: &str, window: i64, digest: &Digest, seq: i64) -> anyhow::Result<()> {
+    conn.prepare_cached("INSERT INTO scope_digest(scope,account_id,window_at,op_count,xor,at_seq) VALUES (?1,?2,?3,?4,?5,?6)
+        ON CONFLICT(scope,account_id,window_at) DO UPDATE SET op_count=excluded.op_count,xor=excluded.xor,at_seq=excluded.at_seq")?
+        .execute(params![scope, account, window, i64::try_from(digest.count)?, digest.xor, seq])?;
+    Ok(())
+}
+
+pub fn clear(conn: &Connection) -> anyhow::Result<()> {
+    let n = conn.execute("DELETE FROM scope_digest", [])?;
+    metrics::get().digests_dropped.fetch_add(n as u64, Relaxed);
+    Ok(())
+}
+
+/// Called after insertion but BEFORE changing projections, in the same accept savepoint.
+pub(crate) fn before_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+    if !o.scope.starts_with("space:")
+        || !conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM scope_digest WHERE scope GLOB 'space:*')")?
+            .query_row([], |r| r.get::<_, bool>(0))?
+    {
+        return Ok(());
+    }
+    let risky = if o.kind.starts_with("space.") || o.kind.starts_with("channel.") {
+        true
+    } else if matches!(o.kind.as_str(), "message.send" | "message.forward") {
+        // A completely new message without files cannot alter any old lookup. The indexed
+        // checks include all scopes, out-of-order reactions/edits, and threads before parents.
+        let id = o.entity().unwrap_or("");
+        let seq = o.seq.unwrap_or(i64::MAX);
+        !o.payload.get("attachments").and_then(|v| v.as_array()).is_none_or(|v| v.is_empty())
+            || conn
+                .prepare_cached(
+                    "SELECT
+                EXISTS(SELECT 1 FROM op WHERE entity_id=?1 AND seq<?2)
+                OR EXISTS(SELECT 1 FROM op WHERE json_extract(payload,'$.message_id')=?1 AND seq<?2)
+                OR EXISTS(SELECT 1 FROM op WHERE json_extract(payload,'$.target_id')=?1 AND seq<?2)
+                OR EXISTS(SELECT 1 FROM op WHERE json_extract(payload,'$.parent_message_id')=?1 AND seq<?2)
+                OR EXISTS(SELECT 1 FROM channel WHERE parent_message_id=?1)",
+                )?
+                .query_row(params![id, seq], |r| r.get::<_, bool>(0))?
+    } else {
+        o.kind.starts_with("message.")
+            && !matches!(o.kind.as_str(), "message.pin" | "message.unpin" | "message.poll_tally")
+    };
+    if risky {
+        let n = conn.execute("DELETE FROM scope_digest WHERE scope GLOB 'space:*'", [])?;
+        metrics::get().digests_dropped.fetch_add(n as u64, Relaxed);
+    }
+    Ok(())
+}
+
+/// After all projections for this op; hidden appends still advance the row's watermark.
+pub(crate) fn after_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+    let rows = conn
+        .prepare_cached("SELECT account_id,op_count,xor,at_seq,window_at FROM scope_digest WHERE scope=?1")?
+        .query_map([&o.scope], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                Digest { count: r.get::<_, i64>(1)? as u64, xor: r.get(2)? },
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let Some(seq) = o.seq else {
+        let n = conn.execute("DELETE FROM scope_digest WHERE scope=?1", [&o.scope])?;
+        metrics::get().digests_dropped.fetch_add(n as u64, Relaxed);
+        return Ok(());
+    };
+    let previous: i64 = conn
+        .prepare_cached("SELECT coalesce(max(seq),0) FROM op WHERE scope=?1 AND seq<?2")?
+        .query_row(params![o.scope, seq], |r| r.get(0))?;
+    for (account, mut digest, at, window) in rows {
+        if at != previous {
+            let n = conn.execute(
+                "DELETE FROM scope_digest WHERE scope=?1 AND account_id=?2 AND window_at=?3",
+                params![o.scope, account, window],
+            )?;
+            metrics::get().digests_dropped.fetch_add(n as u64, Relaxed);
+            continue;
+        }
+        if !chorus_core::sync::outside_window(o, (window != FULL).then_some(window))
+            && visibility::op_visible_to(conn, &account, o)?
+        {
+            digest.add(&o.id);
+        }
+        store(conn, &account, &o.scope, window, &digest, seq)?;
+    }
+    Ok(())
+}
+
+/// Test/harness invariant: every usable stored row equals a full independent refold. Call from
+/// one SQLite snapshot so a live writer cannot move the reference between the two reads.
+pub fn verify(conn: &Connection) -> anyhow::Result<usize> {
+    let rows = conn
+        .prepare("SELECT scope,account_id,op_count,xor,at_seq,window_at FROM scope_digest")?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                Digest { count: r.get::<_, i64>(2)? as u64, xor: r.get(3)? },
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (scope, account, actual, at, window) in &rows {
+        anyhow::ensure!(*at == oplog::max_seq(conn, scope)?, "stale digest row for {scope}/{account}");
+        let full = visibility::visible_digest_in(conn, account, scope, (*window != FULL).then_some(*window))?;
+        anyhow::ensure!(*actual == full, "cached digest differs for {scope}/{account}: {actual:?} != {full:?}");
+    }
+    Ok(rows.len())
+}

@@ -369,6 +369,25 @@ applied, readable ops. Order-independent and incrementally maintainable on both 
 and XORs match, invariant 3 guarantees identical projections. A **full projection hash** (sha256
 of canonical JSON rows) is available in Developer settings for debugging.
 
+The server keeps a rebuildable `scope_digest` row per (scope, account), filled by the same full
+visibility refold on a miss. Accepted ops update warmed rows inside their own writer transaction
+(and savepoint): count/XOR include the op only when the account can read it; the watermark moves
+even for hidden ops. Duplicate or rolled-back ops do not contribute. Hello, catch-up and rechecks
+read those rows, with no change to `caught` or any other frame.
+
+Projection changes that can alter older visibility invalidate space rows before projecting:
+space/channel and permission/history/membership changes, message changes, late referenced sends
+and attachment links. This is conservative across spaces because files can be reused and offline
+references can precede targets. Ordinary new-message appends retain the rows, including across a
+connect/reconnect storm; account and server rows survive space invalidations. A stale watermark is
+a miss. A windowed space digest (D-075) is cached at its cutoff too, with at most one window row beside
+that pair's full-replica row. Moving the cutoff replaces only that window row with a fresh refold;
+ordinary appends update both rows according to their cutoffs. Window-specific rows cannot grow
+without bound. Upgrade,
+rebuild, restore and purge leave rows correct or empty. The reference implementation remains
+independent, and property tests, every chaos step (§9.3) and load final verification compare stored
+rows with it. Aggregate hit/recompute/drop counters are in OPS §7.
+
 ### 6.5 Client engine
 
 **Held ops (D-076).** An ack error with `retry: true` and `retry_after_ms` holds that op: `pump`
@@ -575,7 +594,8 @@ optimization.
 directory and six headless devices on the real `ClientEngine` over real WebSockets: three
 accounts (two systems and a person), two devices each. Setup: B and C follow A, A makes a shared
 space with both and a DM with C, and shares one channel of its internal space with C (a guest).
-Then a seeded run of steps; each picks a device and an action:
+Then a seeded run of steps; every step checks stored scope/account digests against full
+visibility refolds in one SQLite snapshot, and picks a device and an action:
 
 - ops of every chat kind, chosen from what the device's own projection offers (like its UI):
   sends (replies, `system_only` asides, attachments with a real blob upload), edits, deletes and

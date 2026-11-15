@@ -1,8 +1,8 @@
 //! `chorus-server purge`: the only true erase (D-053, DATA_MODEL.md §2, SPEC §5).
 //!
 //! Purged ops keep their ids, seq and scope, but their payload becomes `{"purged":true}` (an op
-//! no longer valid, so every projection drops it). Keeping the ids means sync digests don't
-//! change, so devices don't re-send what they hold. Projections are then rebuilt, which removes
+//! no longer valid, so every projection drops it). Plain digests retain those ids; filtered
+//! subsets may change when their message/channel lookups disappear. Projections are rebuilt, removing
 //! the content from every derived table and the search index; a purged message's attachment
 //! files are deleted when nothing else uses them. Devices that already synced the original keep
 //! their copy, and existing backup snapshots keep theirs: a purge can't reach into either. Each
@@ -147,6 +147,7 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
     }
     {
         let tx = conn.transaction()?;
+        crate::digests::clear(&tx)?;
         {
             let mut st = tx.prepare("UPDATE op SET payload = ?2 WHERE id = ?1")?;
             for id in &ids {

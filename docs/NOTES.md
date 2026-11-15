@@ -887,6 +887,63 @@ and memory remains above 955 MB. G3's second half still owns scheduling, paging 
 - Fan-out still visits every peer and rechecks scopes per device; blobs and pushes are untouched.
 - The existing invalid named-front-cache export snapshot issue (Server and SQLite above) remains.
 
+### Incremental digest implementation and invalidation audit (G3a)
+
+`digests.rs` keeps the full `scope_digest` row for each (scope, account), plus at most one
+D-075 window cutoff beside it. Migration 0026 creates the disposable table and three narrow
+indexes (`op_target_ref`, `op_parent_ref`, `channel_parent_message`) used to detect late sends. A miss refolds
+with the unchanged `visibility::visible_digest_in` reference, inside a savepoint on the writer.
+A read-only snapshot can read or refold but never fill. Every row carries the scope's max seq:
+a stale watermark is a miss, never an answer. The SQLite integer count is checked when written
+and converted back to the core's u64 on read; the schema enforces a nonnegative count and a
+16-byte XOR. No dependency was added.
+
+`project::after_insert` surrounds projection with invalidation and incremental maintenance, so
+normal ingest, server-derived ops (including poll tallies), imports and restore accepts use the
+same path. The op, its projection and the digest changes share the existing writer transaction
+and per-op savepoint: duplicates contribute nothing and a failed/rolled-back op undoes its cache
+changes too. After an ordinary append, each warmed row adds the id iff the exact visibility and
+window rules allow it, and advances its watermark even when it excludes the op.
+
+Visibility cases traced from `visibility.rs`, `perms.rs`, `project.rs` and `ingest.rs`:
+
+| Later change / dependency | Cache treatment |
+| --- | --- |
+| `space.create`, `space.set`, `space.join`, `space.leave`, `space.set_role`, `space.set_roles`, `space.set_permission`, `space.set_sharing` | Invalidate space rows. Includes membership vs guest status, scope grants/removals, custom/base role permissions, whole-space `view`/`history`, the current stretch's `joined_at` (D-133), and owner/kind dependent rules. Sharing/renames are conservatively included even when they only affect views. |
+| Every `channel.*` kind | Invalidate space rows. Includes creation of an unknown channel, inherited thread permissions and its parent, overrides granting/revoking guest access, special owner-only channels, archive/delete/restore and renames. |
+| A late `message.send` / `message.forward`, duplicate create or existing subject; earlier edits, reactions, handovers/checklists or threads under its id | Invalidate space rows. Global indexed `entity_id`, `$.message_id`, `$.target_id`, `$.parent_message_id` and projected thread-parent checks find the earlier dependencies before projection, including refs accepted while their target was unknown (`backfill_for_public_send` and more). |
+| A send/forward with attachments; `message.edit`, delete/restore and other message changes | Invalidate space rows before changing the message or its attachment links. Accounts can gain/lose earlier attachment ops and thread descendants when a message's visibility, channel, parent, received time or links change. Conservative even for text-only edits or LWW losers. |
+| Completely new send/forward without files or earlier references | Increment warmed rows exactly; no invalidation. A connect/reconnect itself also never invalidates. The storm regression checks that ordinary sends retain every warmed row. |
+| Message pin/unpin/poll tally; reaction, read, attachment metadata, handover/checklist ops | Append using `op_visible_to`. Those projections do not alter the message/channel/member/history/link lookups for earlier ops. A later target/channel/link arrival is covered above. Own ops always remain readable; others' read marks remain excluded. |
+| D-075 cutoff unchanged / changed (forward or backward) | Update both warmed full and window rows on append. A new cutoff replaces only that pair's previous window row after a reference refold; full rows survive and arbitrary cutoffs cannot accumulate rows. Non-space digests are never window-filtered. |
+| Purge | Clear all rows in the same transaction as payload erasure, before the rebuild. Keeping op ids keeps plain/own counts and XORs, but erasing message projections can change another account's filtered subset, so retaining its old digest would be wrong. |
+| Upgrade, in-place or swapped rebuild, restore | Migration starts empty. Rebuild clears the table and skips cache maintenance while replaying, ending empty. Restore verification permits the disposable cache to differ from its emptied rebuild; it still compares the authoritative projections, and opening the restore window clears the restored cache. Replayed ops then follow normal maintenance. |
+
+Invalidation deliberately crosses space boundaries: attachment ids can be reused in another
+space by their owner, and an offline reference can precede a target created elsewhere. Clearing
+space rows is conservative and safe; account/server rows survive. Ordinary sends and storms do
+not perform that clearing. This first version favors exactness over retaining unaffected space
+rows during permission/history/visibility churn; narrowing those invalidations can follow if
+measurements call for it. Follows, buckets, profile/sharing policies and notifier releases change
+REST/views, not the raw-op visibility predicates; their account-scope ops increment normally.
+Future physical op rewrites or compaction must invalidate/update this cache in their transaction.
+
+The property test found and shrank one missed dependency to three ops: two creates of the
+same thread naming different unknown parents, then the first parent arriving in another scope.
+The current channel row named only the second parent, but `visible_with` tests each historical
+create's own payload. Late sends must therefore check `$.parent_message_id` in the log as well
+as the projected channel. Migration 0026 adds that index; the minimized sequence is a named
+regression and a saved proptest seed. This was an implementation defect caught before commit.
+
+Proof: every chaos step checks stored rows against independent full refolds in one SQLite
+snapshot, including window rows; final load settling checks stored rows and still compares every
+device to full reference digests. A shrinking property test covers random arrival/HLC orders,
+asides, late edits/sends/forwards, attachments, threads, reactions, channel/space permission and
+history changes, roles, joins/leaves and deletion/restoration. Lifecycle regressions exercise
+migration, read-only misses, window replacement, transaction rollback, backup/restore, purge and
+both rebuild paths. Aggregate `chorus_digests_total` counters expose table answers, refolds and
+actual rows dropped; like other process counters they include attempted work later rolled back.
+
 ## Security
 
 - D-133's history rule (`visibility::history_sql`) is evaluated per message row. A late joiner's
