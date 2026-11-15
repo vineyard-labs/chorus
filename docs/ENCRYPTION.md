@@ -130,9 +130,9 @@ Those steps, without changing an app:
 2. **A device that knows nothing yet.** A device that has never held its account's keys, or a new
    one before it has synced a chat's checkpoint, can be told the chat is not sealed (§9.2). A
    brand-new device enrolled by an admin invite, which carries no key, can be told the whole
-   account is not sealed yet (§5.7, §9.2). Any
-   device can be shown a chat as a new invitation from an account the operator made: the person
-   sees an inviter they don't know, and nothing in the chat is opened until they open it (§4.11).
+   account is not sealed yet (§5.7, §9.2). Any device can be shown a chat as a new invitation
+   from an account the operator made: the person sees an inviter they don't know, and nothing in
+   the chat is opened until they open it (§4.11).
 3. **An older state.** Any device can be shown an older state of its account's records or of a
    chat's keys: a removal, a restatement, a checkpoint or a rotation withheld (§4.11). Between
    rotations, hiding a newer narrowing of an audience leaves the older, wider one in force on that
@@ -142,9 +142,8 @@ Those steps, without changing an app:
 5. **With a signed-out device or a removed member.** Together with a device signed out of the
    account, or a member removed from a chat, and an older state withheld from the device it
    targets: use that device's or member's old keys against a device not yet shown the removal or
-   the rotation (§4.7, §4.11),
-   and against a device recovering the account, forge its continuation until a new recovery code
-   is made (§5.7).
+   the rotation (§4.7, §4.11), and against a device recovering the account, forge its
+   continuation unless a new recovery code was made at the sign-out (§5.6 step 6, §5.7).
 
 Changing an app is the other way: a changed build shows by its hash (open point 16). Not claimed
 either: that metadata is hidden (§1.2); that what was once sealed for an audience stays out of
