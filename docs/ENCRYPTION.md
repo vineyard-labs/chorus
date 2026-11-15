@@ -453,8 +453,9 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
 - Android: a software key (`KeyPairGenerator("EC")`, as `WebPushCrypto` does), its PKCS#8 bytes
   wrapped by a non-exportable Keystore AES-GCM key `chorus-seal-wrap-v1` in `noBackupFilesDir`,
   the pattern of `DatabaseKey`; erased with the copy (D-152). ECDH runs in core through UniFFI.
-- Registered by `PUT /devices/seal-key {seal_key, seal_sig}` (`device.seal_key`,
-  `device.seal_sig`), always after enrolment, never inside `POST /auth/redeem`: the server draws
+- Registered by `PUT /devices/seal-key {seal_key, seal_sig, approve?}` (`device.seal_key`,
+  `device.seal_sig`; `approve` the tag of a device waiting to be approved, §4.9, shown to the
+  account's devices beside the seal key), always after enrolment, never inside `POST /auth/redeem`: the server draws
   the device id inside redeem (`auth.rs`, `redeem`) and the device learns it only from the
   answer. `seal_key` is `b64(SPKI(seal key))`.
 
@@ -498,8 +499,10 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   root it has, and the server refuses what it writes under it (`stale_key`) until it catches up. It never adopts a `reset` root: a device
   that sees one while it holds a root shows "This account started over on another device" and
   writes nothing more until it is restored or signed out (a real reset signs every old device
-  out, §5.9). A keyless device gets its first root from a Link (§5.2) or a recovery key (§5.7),
-  whose secrets the person carries, never from a wrap alone.
+  out, §5.9). A keyless device gets its first root from a Link (§5.2), an approval whose code
+  the person typed (§5.1 step 7: the root comes with a proof made from that code), or a recovery
+  key, whose secret holds the account's anchor (§5.7); in each the person carries the secret,
+  and never from a wrap alone.
 - **Exchange key pair** `Xₑ` (P-256 ECDH), made with each root epoch; the private half (PKCS#8)
   sealed under `Ringₑ` in the root record, the public half plain. Other accounts wrap grants to
   it.
@@ -512,7 +515,9 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
 - **Recovery keys**: two P-256 key pairs, made once, not per epoch. The **code key**: its private
   half wrapped under `Krec = HKDF(code secret, "chorus/v1/recovery-code")`; the **share key**
   (the friends' one, set up only if wanted): its private half wrapped under `Kf`, 32 random bytes
-  split among friends (§5.8). Devices keep only the public halves; every new root is wrapped to
+  split among friends (§5.8). What `Krec` or `Kf` protects is the private half together with the
+  account's **anchor**: the root epoch `e₀` current when the recovery key was made and
+  `SPKI(G_e₀)` (§4.9), so a recovering device accepts only roots that descend from it (§5.7). Devices keep only the public halves; every new root is wrapped to
   both (`key.wrap to recovery:<rid>`) while their `key.recovery` records carry a valid MAC
   (§4.11). Neither rotates when devices change.
 
@@ -681,7 +686,7 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 | Kind (scope) | Payload | Row key | Server checks |
 | --- | --- | --- | --- |
 | `key.root` (account) | `{epoch, kid, p, exchange_public, exchange_private, sign_public, sign_private, reason, at, prev, chain, self, mac, wraps}`; `wraps` = a wrap list (§4.9) of `[to, c]`, the new root wrapped to every device certified under the previous root, every recovery key and live token whose record verifies (rows of `key.wrap`; at setup, the writing device and the code key); later recipients get a `key.wrap`; `p` = kid(`Pₑ`), so the server can tell the account's current private key (§8.2); the public halves are SPKI; the private halves PKCS#8 wrapped under `Ringₑ`; `reason` ∈ `setup`, `signout`, `token`, `recovery`, `reset`; `at` = the writing device's HLC for the record (26 characters, equal to the op's own HLC when written); `prev` = `RKₑ₋₁` wrapped under `RKₑ`; `self` = signature by `Gₑ` (§4.9, `root-self`); `chain` = signature by `Gₑ₋₁` (`root`); `mac` under `Kmacₑ` (`root`); `prev` and `chain` null only at epoch 1 or `reset` | epoch | `epoch` = latest + 1, else `conflict` (first wins); `p` 22 characters, projected as (account, epoch) → private kid; both SPKIs parse as P-256; `at` a valid HLC; `self` present with `self.e` = `epoch`; `prev` and `chain` both null or both set, and `chain.e` = `epoch` − 1; `mac` 43 characters; each `wraps` entry passes `key.wrap`'s checks; sizes; drops the account's unused link invites. |
-| `key.wrap` (account) | `{kid, to, c}`; `to` = `device:<id>`, `recovery:<rid>` or `token:<id>` | `kid\|to` | `kid` is one of the account's applied roots; the device is the account's, active and has a `key.device` record (the server can't check its MAC; devices do); the recovery or token exists; `c` is 167 (ECIES) or 80 (symmetric) characters. |
+| `key.wrap` (account) | `{kid, to, c, proof?}`; `to` = `device:<id>`, `recovery:<rid>` or `token:<id>`; `proof` (§4.9) only on a wrap to a device approved by its code (§5.1 step 7) | `kid\|to` | `kid` is one of the account's applied roots; the device is the account's, active and has a `key.device` record (the server can't check its MAC; devices do); the recovery or token exists; `c` is 167 (ECIES) or 80 (symmetric) characters; `proof`, if present, 43 characters and `to` a device. |
 | `key.device` (account) | `{device_id, epoch, seal_public, mac}`; `mac` under `Kmac` of `epoch` (§4.9, `device`) | device | Active device of the account; `seal_public` equals its registered `seal_key`; `epoch` is an applied root; `mac` 43 characters. |
 | `key.recovery` (account) | `{rid, kind: code \| shares, public, private, threshold?, holders?, epoch, mac}`; `private` = the PKCS#8 private half wrapped under `Krec` or `Kf`; `mac` under `Kmac` of `epoch` (`recovery`) | kind | P-256 public; `private` well formed; shares: 2 ≤ threshold ≤ holders ≤ 10, each holder an account (§5.8); `epoch` an applied root; `mac` 43 characters. |
 | `key.token` (account) | `{token_id, root, ring, revoked, mac}`; `ring` = the token key `TK` (§6.9) wrapped under the `Ring` of `root`; `mac` under `Kmac` of `root` (`token`) | `token_id` | The token is the account's and has content access; `root` is an applied root. |
@@ -764,6 +769,7 @@ these 22-character ids.
 | `chorus/v1/ecies` | ECDH x-coordinate (salt = ephemeral ‖ recipient public, uncompressed) | ECIES key |
 | `chorus/v1/link` | the Link secret `L` (16 bytes) | link key |
 | `chorus/v1/recovery-code` | the code's 16 secret bytes | `Krec` |
+| `chorus/v1/approve` | a comparison code's 10 secret bytes `a` | `Ka` (HMAC-SHA256 key) |
 | `chorus/v1/token` | a token's key part `T` (32 bytes) | token key `TK` |
 | `chorus/v1/file`, `chorus/v1/thumb` | a file key `F` | blob and thumbnail keys |
 
@@ -809,11 +815,19 @@ wrap in this design, with its `what`, `to` and `context` (empty unless given):
 | an item key in `keys` | under the audience key | kid(`I`) | `key:<audience kid>` | `post:<id>` |
 | a `w` envelope's content key | under the audience key | `env` | `key:<audience kid>` | the envelope's AD bytes (§3.3) |
 | a token key's `ring` | under the `Ring` of `root` | `token:<id>` | `ring:<root>` | |
-| a recovery private half (PKCS#8) | under `Krec` or `Kf` | `recovery:<rid>` | `code` or `shares` | |
+| a recovery secret (below: the private half and the anchor) | under `Krec` or `Kf` | `recovery:<rid>` | `code` or `shares` | |
 | a share to its holder | ECIES to its exchange key | `share:<rid>:<x>` | `account:<id>/<exchange kid>` | |
 | a release to the recovering device | ECIES to that device's seal key | `release:<request id>:<x>` | `device:<id>` | |
 
-A share's or a release's secret is `u8(x) ‖ y` (33 bytes, 168 characters ECIES).
+A share's or a release's secret is `u8(x) ‖ y` (33 bytes, 168 characters ECIES). A recovery
+secret, the plaintext `key.recovery.private` wraps:
+
+```
+"chorus-recovery-key/1" 0x00 lp(account id) u32be(e₀) lp(SPKI(G_e₀)) lp(PKCS#8 of the private half)
+```
+
+`e₀` is the root epoch current when the recovery key was made (or remade, §5.6, §5.9) and `G_e₀`
+that epoch's signing key: the anchor of §5.7.
 
 **Wrap lists.** Where a record carries several wraps of one secret (an envelope's `w`, each list
 in a post's `keys`, `key.root.wraps`, `key.space_epoch.grants`), the list is a JSON array of
@@ -882,17 +896,32 @@ either `s` or its negation (WebCrypto doesn't normalise). Core signs determinist
 6979), so its signatures are fixed bytes in the vectors; WebCrypto's are random and are checked
 by verifying them.
 
-**Comparison codes** (§5.1 step 7, §5.8 step 5):
+**Comparison codes** (§5.1 step 7, §5.2 step 6, §5.8 step 5). The code is a secret, not a hash
+of public values. The device being approved, or the recovering device, draws 10 random bytes `a`,
+shows them as the code and never sends them:
 
 ```
-approve = SHA-256("chorus-approve/1" 0x00 lp(account id) lp(device id) lp(SPKI(seal key)))[0..10]
-request = SHA-256("chorus-recovery-request/1" 0x00 lp(account id) lp(request id) lp(SPKI(seal key)))[0..10]
+code     = Crockford base32 of a, 16 characters shown XXXX-XXXX-XXXX-XXXX
+Ka       = HKDF(a, "chorus/v1/approve")
+approve  = b64(HMAC-SHA256(Ka, "chorus-approve/1" 0x00 lp(account id) lp(device id) lp(SPKI(seal key))))
+request  = b64(HMAC-SHA256(Ka, "chorus-recovery-request/1" 0x00 lp(account id) lp(device id) lp(SPKI(seal key))))
+proof    = b64(HMAC-SHA256(Ka, "chorus-approved/1" 0x00 lp(account id) lp(device id) lp(kid(RKₑ)) lp(SPKI(Gₑ))))
 ```
 
-Crockford base32 of the 10 bytes, 16 characters shown `XXXX-XXXX-XXXX-XXXX`, read on the device
-being approved or recovering and typed on the other, decoded as the recovery code is. The
-operator chooses the ids and keys, so to make another device or request with the same code it
-must search about 2⁸⁰ hashes, against the minutes to days a code is live.
+Each is 43 characters; `device id` is the requesting device's (for a recovery request, the
+keyless device N's, which it knows before it asks); `kid(RKₑ)` is its 22-character text. The
+device publishes its tag with its request (`approve` with `PUT /devices/seal-key`, `request` with
+`POST /recovery/requests`). The device the person types the code on decodes `a` (as the recovery
+code is decoded), recomputes the tag over the record the server shows it and refuses on a
+mismatch. The operator sees the tag but not `a`, so it can't make a matching record for its own
+key; grinding `a` from a tag offline takes about 2⁸⁰ HMACs, against the minutes to days the code
+is live. The approving device also writes `proof` beside the root wrap (§4.8, `key.wrap.proof`),
+and the approved device adopts that root only if `proof` verifies with its own `a` over the
+root's kid and signing key (and the root record verifies), so the root it starts from is the one
+the person's other device holds. The root itself is still wrapped by ECIES to the seal key, never
+under a key derived from the code: a wrap under an 80-bit key could be ground offline for ever,
+while a tag or a proof only has to hold while the code is live. A device keeps `a` until it is
+approved or recovered, or draws a new one when the person asks for a new code.
 
 **Fingerprints** (§4.7):
 
@@ -1079,11 +1108,13 @@ once per sign-out.
    members (their records list the followers and bucket members the server shows now, §4.11),
    the card key and grants to whoever has an exchange key; the restated audiences (§4.11); cards
    for every subject delivered to someone; DMs whose other side is sealed (§9.2).
-7. The account's other devices that already have `seal1` show "Approve this device on your
-   other device" and a 16-character code (§4.9, `approve`). On D the person types that code; D
-   certifies the pending device whose code it is (`key.device` and a root wrap) and says "No
-   device here has that code" otherwise. To slip in its own device the operator would need one
-   with the same code, about 2⁸⁰ tries. Devices without `seal1` stay read-only until updated.
+7. The account's other devices that already have `seal1` draw a code (§4.9), publish its
+   `approve` tag with their seal key, and show "Approve this device on your other device" and
+   the 16 characters. On D the person types that code; D finds the pending device whose tag it
+   matches and certifies it (`key.device`, and a root wrap with its `proof`), and says "No device
+   here has that code" otherwise. The approved device checks `proof` before it adopts the root.
+   To slip in its own device, or its own root, the operator would need the code. Devices without
+   `seal1` stay read-only until updated.
 
 ### 5.2 Link a device
 
@@ -1174,17 +1205,33 @@ once per sign-out.
 5. D3 learns it was signed out at renewal and erases its copy, keys included, at `wipe_at`
    (D-152). If D1 stops part-way, any remaining device finishes: a sign-out newer than the
    current root is due.
+6. The sign-out screen offers "Make a new recovery code" (and a new split among friends, if set
+   up): a device signed out after the recovery code was made, together with the operator, could
+   forge a continuation of the account that a recovering device would take (§5.7). A new code
+   anchors at the new root. It is offered, not forced: on by default when the device is marked
+   lost or stolen.
 
 ### 5.7 Recovery with the code
 
 1. A device gets into the account without keys: an admin device invite
    (`scripts/invite.ps1 -Kind device -Account <id>`), or a Link whose secret was lost.
 2. It syncs the account scope and shows "Restore your keys" (code or friends).
-3. The code → `Krec` → the code key's private half → every `key.wrap` to `recovery:<rid>` →
-   every root → `prev` links → everything.
+3. The code → `Krec` → the recovery secret (§4.9): the code key's private half and the anchor
+   (`e₀`, `G_e₀`). The device accepts root `e₀`'s record only if its signing key is `G_e₀` and its
+   `self` verifies; each later root only if its `self` verifies and its `chain` verifies from the
+   root before; for each accepted root it opens the wrap to `recovery:<rid>` (a `key.wrap` or a
+   `wraps` entry) and requires the opened root's kid to be the record's, and then its `mac`
+   verifies. A wrap whose root doesn't descend from the anchor is ignored, however well it opens.
+   The newest root so reached is the device's; roots before `e₀` come from `prev`, and with them
+   everything.
 4. It certifies itself and wraps the root to itself.
 5. It asks "Sign out your other devices?" (on by default after an admin invite, when they are
    presumably lost); yes runs §5.6 with `reason: recovery`.
+
+What the anchor doesn't stop: a device signed out after the code was made still holds a signing
+key of the chain, so with the operator (which withholds the real later roots) it could give a
+recovering device a forged continuation. Hence §5.6 step 6. After an approved reset (§5.9) the
+old recovery keys get no more wraps and new ones are made, anchored at the reset.
 
 ### 5.8 Recovery with friends (default any 2 of 3)
 
@@ -1199,15 +1246,16 @@ Setting up:
 
 Recovering:
 
-4. A's new keyless device N: `POST /recovery/requests {seal_key}` → the server stores
-   `recovery_request (id, account, device, seal_key, created_at, expires_at = +7 days)` and
+4. A's new keyless device N draws a code (§4.9) and asks: `POST /recovery/requests {seal_key,
+   tag}` (`tag` the `request` tag) → the server stores `recovery_request (id, account, device,
+   seal_key, tag, created_at, expires_at = +7 days)` and
    notifies each holder (kind `recovery`, naming A's plain handle) and A's own devices (kind
    `recovery_request`: "Someone asked your recovery friends to restore this account. Not you?
    Cancel it."). Any of A's devices holding the root can cancel (`DELETE
    /recovery/requests/{id}`); the holders' devices then show it as cancelled.
-5. N shows a 16-character code (§4.9, `request`). A holder approves only by typing the code the
-   person reads to them: its device computes the code from the request it was sent and refuses
-   on a mismatch ("Only approve if @a asked you themselves. Call them and type the code they read
+5. N shows the 16-character code. A holder approves only by typing the code the person reads to
+   them: its device recomputes the `request` tag from the code and the request it was sent
+   (account, device, seal key) and refuses on a mismatch ("Only approve if @a asked you themselves. Call them and type the code they read
    you.").
 6. A holder approves: its device opens its share with its exchange key and wraps `u8(x) ‖ y` to
    N's seal key (ECIES, `what = release:<request id>:<x>`, `to = device:<N's device id>`, §4.9),
@@ -1224,12 +1272,13 @@ Recovering:
    release whose `x` it already kept is dropped. With `threshold` releases it combines `Kf` and
    opens the share key's private half. If that fails (a bad release), it tries the other
    combinations of `threshold` releases, at most 252 with ten holders. Then it goes on as §5.7 step 3, `DELETE /recovery/requests/{id}`, and §5.7 step 5;
-   it offers a fresh split.
+   it offers a fresh split. The recovery secret under `Kf` holds the same anchor as the code's,
+   and N accepts roots from it as §5.7 step 3 says.
 
 The server holds the shares (each sealed to its holder), the requests and the releases (each
 sealed to the new device). None of it opens anything. The operator can make a device in A's
-account and ask; it would need a request whose code equals the one N shows, about 2⁸⁰ tries
-(§4.9), A's own devices are told, and the screen says so.
+account and ask; it would need N's code to make a request whose tag matches (§4.9), A's own
+devices are told, and the screen says so.
 
 ### 5.9 Every device lost, no code, no friends
 
@@ -1237,7 +1286,8 @@ account and ask; it would need a request whose code equals the one N shows, abou
 2. N offers "Start over". It says plainly that this account's private content, its posts and its
    profile, as sealed so far, stay unreadable to it for good.
 3. N writes `key.root {reason: reset, prev: null}` with a new exchange key, makes a new recovery
-   code (required), new epochs everywhere, and signs every old device out.
+   code (required, anchored at the reset; a friends' split, if wanted, is made again too), new
+   epochs everywhere, and signs every old device out.
 4. Other accounts see the reset (no `chain`, so "@a started over with new keys", §4.7); once
    their people accept it, their devices grant their audience keys and space epochs again, by
    the usual rules, so A gets its shared chats back as far as `history` allows and reads its
@@ -1677,7 +1727,13 @@ as SPKI.
   same with `s` negated (also valid), and a wrong statement refused; every platform verifies them
   and verifies its own. Also a `seal_sig` (§4.1) by a fixed device key: the statement's bytes, a
   signature to verify, and a wrong device id refused (verify only where signing is random).
-- `code.json`: `approve` and `request` codes, their 16 characters, and decoding with typos.
+- `code.json`: from fixed `a`: the 16 characters, `Ka`, an `approve` tag, a `request` tag and a
+  `proof`; decoding with case and I/L/O aliases; a record with another seal key, device id or
+  account refused; a proof over another root kid or signing key refused.
+- `recovery.json`: a recovery secret (layout of §4.9) under `Krec` and under `Kf`; a recovering
+  device given the genuine wrapped private half and a root chain from the anchor accepts it; the
+  genuine private half with a substituted root (its own `self`, a valid wrap to the recovery key)
+  refused; a root that chains from the anchor but whose wrap opens to another kid refused.
 - `fingerprint.json`: two accounts' fingerprints as 12 groups.
 - `file.json`: one-chunk and three-chunk, an empty file, truncation and reordering refused.
 - `recovery_code.json`: encode, decode with typos, the check.
@@ -1835,10 +1891,11 @@ Each with the default this design uses until the owner says otherwise.
 18. **Track I and F**: identity records follow §2 from their first version (plan §1); federation
     (F4) moves ciphertext and grants between servers, so remote operators see what ours does.
     F1's account signing key is §4.2's `Gₑ`.
-19. **Comparison codes** (D-224): 16 characters, typed on the other device (§5.1, §5.8).
-    Alternative: a commit-then-reveal exchange through the server with a 6-digit code compared on
-    both screens; shorter, but both devices must be online together and the friend flow needs a
-    fresh exchange per holder.
+19. **Comparison codes** (D-224, D-249): 16 characters, a secret drawn by the device being
+    approved or recovering and typed on the other device (§4.9, §5.1, §5.8). Alternative: a
+    commit-then-reveal exchange through the server with a 6-digit code compared on both screens;
+    shorter, but both devices must be online together and the friend flow needs a fresh exchange
+    per holder.
 20. **A recovery request is shown on the account's own devices**, with Cancel (D-223, §5.8).
     Alternative: tell only the holders.
 21. **Sealing an existing shared space is the owner's**, after seeing who will hold its keys;
@@ -1851,3 +1908,6 @@ Each with the default this design uses until the owner says otherwise.
     shows "Only us" until it is set again on a device; the setup restatement sets every one, so
     people see it only when an op is withheld. Alternative: follow the history's audience, which
     lets the server choose it.
+24. **A new recovery code offered at sign-out** (D-250, §5.6 step 6), on by default when the
+    device is marked lost or stolen. Alternative: only a note in Settings that an old recovery code
+    trusts the devices that existed when it was made.
