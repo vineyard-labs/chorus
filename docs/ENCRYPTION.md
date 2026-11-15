@@ -87,12 +87,12 @@ Checked against the code; each is fixed in the section named.
 
 | Who | Can | Cannot |
 | --- | --- | --- |
-| **The operator** (runs the server; has the database, backups, logs, the admin CLI; ships the web app and the Android in-app update, D-060) | See all metadata (§1.2). Withhold, delay or replay ops and views (availability, and an older value of a field). Show a device an older state of its own account's records, such as a removal or a restatement withheld (freshness): the design does not prevent it (§4.11). Make invites and a device in any account (it gets no keys). Hand a device a false key for an account it has not exchanged keys with before (trust on first use, §4.7), and so read what that device then shares with that account; comparing fingerprints shows it. Before an account or a chat is first sealed, add a follower or a member, who then gets keys like the others; the follower and member lists show it (§4.11). Tell a device that has never held its account's keys, or never seen a chat sealed, that they are plain (§9.2). Ship a changed web app or APK (next row). | Read sealed values in the database, backups, logs, push payloads or exports. Recover anyone's content. Make a device, recovery key, token, follower, bucket member or space member that receives keys, or a key that devices then seal with: every record that decides a grant is authenticated by the account or by the space's members (§4.11). |
+| **The operator** (runs the server; has the database, backups, logs, the admin CLI; ships the web app and the Android in-app update, D-060) | See all metadata (§1.2). Withhold, delay or replay ops and views (availability, and an older value of a field). Show a device an older state of its account's records or of a chat's keys, such as a removal, a restatement, a checkpoint or a rotation withheld (freshness): the design does not prevent it (§4.11). Make invites and a device in any account (it gets no keys). Hand a device a false key for an account it has not exchanged keys with before (trust on first use, §4.7), and so read what that device then shares with that account; comparing fingerprints shows it. At the moment an account or a chat is first sealed, choose who is in its follower, bucket and member lists, who then get keys like the others; the lists show it (§4.11). Tell a device that has never held its account's keys, or a new one that hasn't yet synced a chat's checkpoint, that the chat is plain, or show such a device a chat it is in as a new invitation from an account the operator made, which the device names (§4.11, §9.2). With a device that was signed out or a member that was removed: the next row. Ship a changed web app or APK (the row after). | Read sealed values in the database, backups, logs, push payloads or exports. Recover anyone's content. Otherwise than the column beside says, make a device, recovery key, token, follower, bucket member or space member that receives keys, or a key that devices then seal with: every record that decides a grant is authenticated by the account or by the space's members (§4.11). |
 | **A database or backup thief** | Everything the operator can see at rest. Offsite copies are also wrapped with the owner's `age` key (D-165). | Read sealed values or files. |
 | **A network observer** | Timing and sizes. Push services (Google, Mozilla, Apple, ntfy) see timing and size of RFC 8291 records (D-061). | Read anything: TLS to the server, RFC 8291 to push services, and the inner payload is sealed again. |
 | **Whoever controls a client build** (the operator for the web app, served on every load; whoever signs the in-app Android update, installed silently on Android 12+, D-060) | Once a device runs the changed build: take its keys, and so read everything its account can open, history included. | Read accounts none of whose devices ran it. Change a phone that installed the release-signed APK from GitHub (D-072): it refuses an update signed with another key. |
 | **Other accounts** (followers, co-members) | Read what they are given, as today, and keep it. A removed member keeps what it already had. A later member of an audience, given old ciphertext by the operator, can open what was sealed for that audience before it joined, items since narrowed or deleted included (§4.3). A guest of one internal channel holds the key of the whole internal space (§4.4, open point 5). With the operator's help, a member of a space can make a sealed message read as another member's to the rest (they share its key). | Read content written after their removal (new epochs), or before they joined a space without `history` (join epochs). |
-| **A signed-out or stolen device** | Read its local copy (as today: SQLCipher on Android; the browser profile on the web). Until another device rotates, decrypt new ciphertext if someone gives it some; with the operator hiding the rotation from other accounts, act as its account toward them until they learn of it (§4.7). | Fetch anything: its session is gone at once (D-152). |
+| **A signed-out or stolen device** | Read its local copy (as today: SQLCipher on Android; the browser profile on the web). Until another device rotates, decrypt new ciphertext if someone gives it some; with the operator hiding the rotation from other accounts, act as its account toward them until they learn of it (§4.7). With the operator, and against a device that isn't shown what came after: use its old keys for ops and signatures dated before its sign-out (§4.7, §4.11), such as an older post's audience or a chat's false continuation on a new device; and give a device recovering the account a forged continuation, until a new recovery code is made (§5.6 step 6, §5.7). A removed member, with the operator, can do the same in a chat for a device new to its account. | Fetch anything: its session is gone at once (D-152). Write anything dated after its sign-out that devices accept. |
 | **Recovery friends** | Any 2 of them (the threshold) together can recover the account's keys, by design. | Fewer than the threshold learn nothing (Shamir). |
 
 ### 1.2 What stays visible
@@ -117,36 +117,59 @@ readable by the operator, who can make an account.
 
 ### 1.3 The claim
 
-"The operator cannot read your content in the database or the backups. Reading it would take an
-active change to the app, or an active attack on the keys of an account you share with, and a
-careful person could detect either: a changed build by its hash (open point 16), a swapped key by
-comparing fingerprints (§4.7)."
+"What your devices seal, they seal for the people they have authenticated, and the operator
+cannot read it in the database, the backups, the logs, push payloads or exports. Every way the
+operator could still come to read it is an active step against particular devices, not a quiet
+look at stored data."
 
-Not claimed: that the operator can never read it; that metadata is hidden; that the followers and
-members present when an account or a chat is first sealed were chosen by the person rather than
-taken from the server (§4.11); that a device which has never held its account's keys, or never
-seen a chat sealed, can tell that it must seal (§9.2); that what was once sealed for an audience
-stays out of reach of that audience's later members if the operator hands it to them (§4.3).
+Those steps, without changing an app:
+
+1. **The lists at first sealing.** When an account or a chat is first sealed, its followers,
+   bucket members and space members are the ones the server shows then (§4.11); the person sees
+   them in those lists.
+2. **A device that knows nothing yet.** A device that has never held its account's keys, or a new
+   one before it has synced a chat's checkpoint, can be told the chat is not sealed, or be shown a
+   chat it is in as a new invitation from an account the operator made, which it names (§4.11,
+   §9.2).
+3. **An older state.** Any device can be shown an older state of its account's records or of a
+   chat's keys: a removal, a restatement, a checkpoint or a rotation withheld (§4.11).
+4. **First contact.** The first time a device meets another account, the operator can give it a
+   false key for that account (§4.7). Comparing fingerprints in person shows this, and only this.
+5. **With a signed-out device or a removed member.** Together with a device signed out of the
+   account, or a member removed from a chat, and an older state withheld from the device it
+   targets: use that device's or member's old keys, dated before it was removed (§4.7, §4.11),
+   and against a device recovering the account, forge its continuation until a new recovery code
+   is made (§5.7).
+
+Changing an app is the other way: a changed build shows by its hash (open point 16). Not claimed
+either: that metadata is hidden (§1.2); that what was once sealed for an audience stays out of
+reach of that audience's later members if the operator hands it to them (§4.3); that a guest of
+one internal channel can't read the rest of the internal space (open point 5).
 
 ### 1.4 README wording
 
 Replaces "It runs on a server you control. Nobody else has your data." in README.md (add with E3,
-when it first becomes true for new writes; say "being rolled out" until E6). The paragraph about
-first contact is the agent's proposal, for the owner to confirm (D-232):
+when it first becomes true for new writes; say "being rolled out" until E6). The whole paragraph
+is the agent's proposal, for the owner to confirm (D-232, D-253, open point 22); it says in
+ordinary words what §1.3 says:
 
 > **Who can read what.** Your devices encrypt what you write (messages, posts, names, bios,
-> profile fields, notes and files) with keys the server never has, so whoever runs your Chorus
-> server can't read it in the database or the backups. They can still see who talks to whom and
-> when, how big things are, how people voted, and when switches happen, against member ids (and
-> against the names and handles you made public). Three limits. The server also delivers the web
-> app and Android updates, so an operator who changed that code could read your content from the
-> moment you used the changed app: a deliberate change someone could notice, not a quiet look at
-> stored data. The first time your device meets another account it takes that account's key from
-> the server; an operator who swapped it could read what you then share with that account, and
-> comparing key fingerprints (Settings › Advanced) is what would show it. And if you lose every
-> device, your recovery key, or enough of the friends you chose, is the only way back: nobody,
-> the operator included, can recover your content without it. Anything you share with everyone on
-> the server stays readable to the operator.
+> profile fields, notes and files) for the people they share it with, using keys the server never
+> has, so whoever runs your Chorus server can't read it in the database or the backups. They can
+> still see who talks to whom and when, how big things are, how people voted, and when switches
+> happen, against member ids (and against the names and handles you made public). Anything you
+> share with everyone on the server stays readable to them. Anything more would take a deliberate
+> step against your devices, not a quiet look at stored data. They deliver the web app and the
+> Android updates, so a changed app could read what you write from the moment you use it. The
+> first time your device meets another account they could give it a false key for that account;
+> comparing key fingerprints (Settings › Advanced) shows that. When you first turn encryption on,
+> or first encrypt a chat, the followers and members your device shares keys with are the ones the
+> server lists then, so check those lists. A brand-new device can be told a chat isn't encrypted
+> yet, and any device can be shown an older state of your account. With a device you signed out,
+> they could pretend to be your account to a device you are recovering, so make a new recovery
+> key after signing out a device you don't trust. And if you lose every device, your recovery
+> key, or enough of the friends you chose, is the only way back: nobody, the operator included,
+> can recover your content without it.
 
 ---
 
@@ -214,7 +237,7 @@ replaces it. Kinds with no payload fields (`*.archive`, `*.unarchive`, `*.delete
 | `post.attachment` (account) | as `attachment.create` | as `attachment.create`, under the item key of the post that will list it (Item); the device makes the post's id and `I` before writing the files | Checked when the post arrives (§8.2). |
 | `attachment.set` | `is_spoiler` | *`alt_text` (Attached)* | — |
 | `post.create` | `kind`, `authors`, `reply_to`, `quote`, `repost_of`, `attachments`, `visibility`, `alerts`, `poll.options[].id`, `poll.multiple`, `poll.closes_at`, new `mentions`, new `keys` (item-key wraps, §4.6) | *`title`, `text`, `entities`, `mood`, `tags`, `cw`, `poll.question`, `poll.options.<id>.text`, new `author_cards` (only for everyone here, §4.5) (Item)* | Post FTS (`post_fts`, `GET /search/posts`), author names (`posts::for_viewer`) and the alert text → devices. Readability (`posts::readable_sql`) reads `visibility`. |
-| `post.edit` | `post_id`, `mentions` | *`title`, `text`, `entities`, `mood`, `tags`, `cw` (Item)* | Diffs (`post_history.rs`) → stored whole, diffed on devices (§6.6). |
+| `post.edit` | `post_id`, `mentions`, new `keys` (only when the edit makes a new item key, §4.6) | *`title`, `text`, `entities`, `mood`, `tags`, `cw` (Item)* | Diffs (`post_history.rs`) → stored whole, diffed on devices (§6.6). |
 | `post.set_visibility` | `visibility`, new `keys` | — | `POST_SET_FIELDS` gains `keys`. Carries `auth` (§4.11). |
 | `post.react`/`unreact`, `highlight.*`, `poll.vote`, `poll.nudge`, `*.poll_tally`, `*.poll_close` | all | — | Tallies count option ids (D-086). |
 | `draft.set` | `context`, `authors` | *`text`, `entities` (Private)* | — |
@@ -634,6 +657,12 @@ one per (space or none, subject). `card` is sealed and opens to:
   P; `buckets` → each bucket; `open` for everyone here). `post.set_visibility` carries new `keys`
   covering every item key of the post, and `auth`; only the person's device widens a post
 (§4.11). Narrowing also makes a new item key for later edits.
+  **After a revocation**, an edit makes a new item key `I′`, with wraps for the post's current
+  audience in the edit's own `keys`, whenever any key that wraps the post's current item key is
+  no longer the current epoch of its family (a follower removed, a device signed out, a token
+  revoked) or, for a private post, no longer the current `P`. The edit and later ones seal under
+  `I′`; earlier revisions stay under the key they were sealed with. A post's `keys` is the union
+  by item key id of its ops' `keys`, a later op's list for an item key replacing an earlier one.
   A quote's own audience is its own; it borrows the quoted post's only for reading (D-127).
 - **Files**: §3.6. Avatars and banners carry their key in the sealed `avatar_key`/`banner_key`
   beside the plain hash, and in the member's cards.
@@ -690,7 +719,7 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 | `key.device` (account) | `{device_id, epoch, seal_public, mac}`; `mac` under `Kmac` of `epoch` (§4.9, `device`) | device | Active device of the account; `seal_public` equals its registered `seal_key`; `epoch` is an applied root; `mac` 43 characters. |
 | `key.recovery` (account) | `{rid, kind: code \| shares, public, private, threshold?, holders?, epoch, mac}`; `private` = the PKCS#8 private half wrapped under `Krec` or `Kf`; `mac` under `Kmac` of `epoch` (`recovery`) | kind | P-256 public; `private` well formed; shares: 2 ≤ threshold ≤ holders ≤ 10, each holder an account (§5.8); `epoch` an applied root; `mac` 43 characters. |
 | `key.token` (account) | `{token_id, root, ring, revoked, mac}`; `ring` = the token key `TK` (§6.9) wrapped under the `Ring` of `root`; `mac` under `Kmac` of `root` (`token`) | `token_id` | The token is the account's and has content access; `root` is an applied root. |
-| `key.audience` (account) | `{family, epoch, kid, root, ring, prev, members, as_of, mac, open?}`; `root` = the kid of the root whose `Ring` seals `ring`; `members` = account ids, sorted (empty for `open` and the card families); `as_of` = the HLC (26 characters) up to which `members` counts the family's additions and removals: the writing device's HLC for the record; `mac` under `Kmac` of `root` (`audience`) | `family\|epoch` | Family valid and the author's (`followers`, `friends`, `following`, `open`, `bucket:<own live bucket>`, `card`, `card:<space it is in>`); `epoch` = latest + 1, else `conflict`; `root` an applied root; `members` within the family as the server's rows have it; `open` (the secret, plain) on family `open` only, which has one epoch. |
+| `key.audience` (account) | Whole only in the account's own scope. A grant's recipient receives, in its `key` view, the filtered record `{family, epoch, kid, prev}` (and `open` for the `open` family): never `members`, `ring`, `root`, `as_of` or `mac`, which would show it the other followers and bucket members. `{family, epoch, kid, root, ring, prev, members, as_of, mac, open?}`; `root` = the kid of the root whose `Ring` seals `ring`; `members` = account ids, sorted (empty for `open` and the card families); `as_of` = the HLC (26 characters) up to which `members` counts the family's additions and removals: the writing device's HLC for the record; `mac` under `Kmac` of `root` (`audience`) | `family\|epoch` | Family valid and the author's (`followers`, `friends`, `following`, `open`, `bucket:<own live bucket>`, `card`, `card:<space it is in>`); `epoch` = latest + 1, else `conflict`; `root` an applied root; `members` within the family as the server's rows have it; `open` (the secret, plain) on family `open` only, which has one epoch. |
 | `key.grant` (account) | `{kid, to, c}`; `to` = `account:<id>/<exchange kid>` or `key:<kid>` | `kid\|to` | `kid` is the author's applied audience or card epoch; an account recipient is in that family now (follows, buckets) and `to` names one of its exchange keys; a key recipient is one of the author's current family keys. Delivered to the recipient account as a `key` view. |
 | `key.share` (account) | `{rid, to, x, c}` | `rid\|x` | The recipient follows or is followed by the author; `x` ≤ holders. Delivered to the holder as a `key` view. |
 | `key.sealed` (account) | The account's checkpoint of a sealed scope (§4.11): `{scope, epoch, kid, root, at, mac}`; `epoch` and `kid` = the newest live epoch of the space a device of the account accepts; `root` = the kid of the root whose `Kmac` makes `mac`; `at` = the writing device's HLC; `mac` (`sealed`) | scope (the server's row is the last written; devices read every one in the log) | A space the account is or was in; `epoch` an applied live epoch of it whose kid is `kid`; `root` an applied root; `mac` 43 characters. |
@@ -1149,7 +1178,8 @@ once per sign-out.
    `auth`), A's devices grant `following` (and `friends`) once B's acceptance shows in A's
    `follow` view.
 3. The server checks B is in each family and delivers the grants to B as `key` views, with A's
-   `key.audience` records for those families (their `prev` links) and the card key's
+   `key.audience` records for those families, filtered to `{family, epoch, kid, prev}` (§4.8),
+   and the card key's
    key-addressed grants.
 4. B's devices open the grants with `X_B`, walk `prev` for older epochs, open the card key, and
    now open the cards, posts and profile parts the server sends them.
@@ -1360,7 +1390,8 @@ the socket (`{"t":"views", "records": [...], "to": view_seq}`), the device store
 row evicts. Kinds: `member` (a profile: only the parts the viewer may see, as `profiles.rs`
 decides now), `card`, `post` (with revisions and `keys`), `relationship`, `list`, `feed`,
 `field_def`, `front` (`follower_front_view`), `key` (grants, shares and the `key.audience`
-records of the viewer's families), `follow` (follows where the viewer is the follower, which
+records of the viewer's families, filtered to `{family, epoch, kid, prev}` by the server when it
+builds the view, §4.8), `follow` (follows where the viewer is the follower, which
 its own scope doesn't hold), `account` (handle, display name, avatar, kind, exchange keys).
 `view_log(account_id, view_seq, kind, id)` and regeneration on demand, as §4.3 sketched. REST
 reads (`/accounts/{id}/members`, `/posts`, `/follows/{id}/view`…) keep their shapes with sealed
@@ -1461,6 +1492,13 @@ which is what moving servers needs.
 
 One new, small side channel: a grant or epoch written by A's device shows another account that
 one of A's devices was online then. It says nothing about fronting.
+
+A follower or bucket member holds the epochs of A's families it is in, so it sees when one
+changes: that someone left that family, or that A signed out a device or revoked a token (§4.3),
+and when, though not who (its view has no `members`). That is new compared with today, where a
+follower learns nothing of other followers; it is small, says nothing about fronting, and the
+epoch is written when the change happens, never at a switch (rule 3 above). It can't be avoided
+without leaving the removed account able to read what comes after.
 
 Space grants now reach every member of the space (§4.8), so members see which account was given
 which epoch and when. Who is in the space, with which role and permissions (`history`
@@ -1752,7 +1790,9 @@ as SPKI.
 
 `fixtures/keys/`:
 
-- `due/*.json`: follow accepted, removed, bucket move, join with and without history, a keyless
+- `due/*.json`: follow accepted, removed, bucket move, an edit of an existing post after a
+  follower is removed, after a device is signed out and after a content token is revoked (each
+  making a new item key), join with and without history, a keyless
   joiner, leave, sign-out (with the restated audiences), reset, card delivery inputs; and each
   forged input of a47 (unauthenticated accept, assign or audience change; a backdated op under an
   old root; a join without a holder's grant; a space epoch or grant signed by a non-holder or an
@@ -1821,6 +1861,10 @@ UniFFI (Android JVM tests through the host DLL, NOTES), and the SW's JS (the fil
   release; a holder who types a wrong code releases nothing.
 - a49 A device that has seen a space sealed writes nothing plain into it after the test strips
   the epochs from what the server sends it.
+- a50 After a follower is removed, a device signed out, or a content token revoked, an edit of an
+  existing post opens with none of the keys the removed account, device or token held.
+- a51 A follower can't list another follower or bucket member from key records: its `key` view
+  holds no `members`, `ring`, `root`, `as_of` or `mac`, and no other account's grant.
 
 ---
 
@@ -1901,8 +1945,10 @@ Each with the default this design uses until the owner says otherwise.
 21. **Sealing an existing shared space is the owner's**, after seeing who will hold its keys;
     admins can't (D-222, §9.2). Alternative: let admins seal too, with the owner's devices
     accepting an admin's epoch 1 only after the owner confirms it.
-22. **The README names the first-contact limit** (D-232, §1.4). Alternative: leave it in this
-    document and the fingerprint screen only.
+22. **The claim and the README name every active step left** (D-232, D-253, §1.3, §1.4): the
+    lists at first sealing, a device that knows nothing yet, an older state, first contact, and a
+    signed-out device against recovery. Alternative: name only first contact in the README and
+    leave the rest in this document.
 23. **"Only us" until an audience is authenticated** (D-242, §4.11): in a sealed account, a field
     or entity whose audience comes only from before sealing is sealed for the account alone and
     shows "Only us" until it is set again on a device; the setup restatement sets every one, so
