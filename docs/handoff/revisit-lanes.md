@@ -164,6 +164,15 @@ Learned so far:
   (4dc2dbc); its D-180 to D-195 are not in DECISIONS.md. Reviewed in three parts by Gemini 4 Argon
   on 2026-11-15: 29 findings, 13 rated blocking, 9 of those confirmed so far
   (`identity-review-triage.md`). Board row I0b is the revision, lane A's.
+  **Revised** by `gpt-6.1-sol` on branch `t3/revise-identity-review` (dff2c95, 2 305 lines, every
+  finding given a verdict in that branch's triage file; D-196 to D-203 added). **Re-reviewed** in
+  five parts by Gemini 4 Hydrogen (`F:\DunBuild\revisit-scratch\reviews\identity-r2-partA.md` to
+  `partE.md`): of the 29 first findings most are resolved and nine partly; 26 new findings, six
+  rated blocking, three of those checked and confirmed (the clash test's branch uses unamended
+  times, `late` and `lineage` holds share one item id, a `one_shown` row's presence condition
+  reaches a follower's reveal). Next: one more revision pass on that branch for these 26, a
+  re-review of the changed rules only, then merge and record D-180 to D-203. After that the
+  rules are tested by each slice's fixtures, not by another whole-document review. Not merged.
 - E0: written (D-170 to D-179), then reviewed by Gemini 4 Argon on 2026-11-15. Seven findings
   that break the document's own claim were confirmed against its text
   (`encryption-review-triage.md`). Board row E0b is the revision.
