@@ -230,10 +230,6 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   consequences for G3: database work has to run on blocking threads, so the one core is
   time-sliced between a catch-up and a read; and the load harness needs a VPS-shaped mode (the
   server under test limited to one worker and one core) whose numbers are the ones that count.
-- Out of G2's scope: `exports::named_rows` calls `fronts::current` on exports' own read-only
-  snapshot. If its named-front cache is invalid, that existing lazy repair can attempt a write
-  and fail. Normal startup backfills caches, but the invalid-cache export case was not repaired
-  here; `exports.rs` and its connection opening were explicitly left alone.
 - Migrations must be idempotent (`IF NOT EXISTS`, delete-then-fill): restore tests rerun them by
   lowering `schema_version`. SQLite has no `ADD COLUMN IF NOT EXISTS`, so three `tests/posts.rs`
   cases that lower it to 17 also drop `bucket.icon` (0019); undo any new `ADD COLUMN` there too.
@@ -265,6 +261,38 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
 - `account` (handles, kind) is a server-owned table, not derived: rebuilds keep manual changes,
   so back it up before editing it on the server.
 - HTTP push/pull sync fallback is specified in SYNC.md but not implemented.
+- G3b side work (blobs, pushes, export repair; 2026-11-16, DeepSeek V4.1 Flash): three of the
+  hot paths in SCALING §2 were closed together because each is small and independent.
+  **Blobs.** `get_blob` streams: the file is read in 256 KiB pieces on the blocking pool
+  (`tokio::fs`, as `export_download` already did) into `Body::from_stream`, so a download holds
+  one piece plus a buffer instead of up to `max_blob_mb`, and the async worker never touches the
+  disk. `Content-Length` is written by the handler rather than left to the body's size hint:
+  hyper frames a response by an explicit `Content-Length` even when the body is a stream
+  (`proto/h1/role.rs`, `Encoder::length(existing_con_len)`), so the response stays one
+  non-chunked message and a client sees the same status, headers, range handling and bytes as
+  before. `blob_bytes` counts each piece as the client takes it and `blob_download_seconds` is
+  observed when the body ends **or is dropped**, so a client that leaves stops both; there is no
+  `Drop`-vs-`Content-Length` mismatch because a short file read is an error frame (the connection
+  ends) rather than a silently truncated body. `recover_complete` still repairs under the writer.
+  A `Drop` guard in an `async fn` is a rustc trap worth remembering: `drop(guard)` before an
+  `await` does **not** make the future `Send` — the error is a `Handler` bound failure, and the
+  `conn ... maybe used later` note only appears when the future is checked for `Send` directly.
+  Ending the guard's scope in a block (`let x = { let conn = …; x };`) does work. **Pushes.**
+  `push::deliver` replaces the notifier's one-at-a-time loop: one *group* per device (a device's
+  pushes keep the order they were decided in — a later notification must never overtake an
+  earlier one to the same phone), groups at `push.concurrency` at once (default 4, 1..=64), and
+  `tokio::time::timeout(push.timeout_seconds)` per push (default 10, 1..=300). A timeout becomes
+  `Sent::Failed` — the failure an unreachable endpoint already gets, so `push_failures` grows and
+  the next notification retries; it is also counted separately as
+  `chorus_push_timeouts_total{transport}` while `chorus_push_total{transport,outcome="failed"}`
+  keeps its meaning. Outcomes are still recorded per push on the writer after its send, so no
+  database guard crosses an await. **Export repair.** `exports::named_rows` asked
+  `fronts::current` whether the account has named fronts; `current` repairs a stale cache by
+  writing, which fails on an export's `read_snapshot` (the export answered 500). It now asks the
+  new `fronts::configured`, which folds the same question from the account's ops without
+  touching the cache, so the export is one consistent snapshot, identical rows either way, and
+  nothing is written through it. `fronts::current` is unchanged, so the HTTP routes that
+  deliberately take the writer keep repairing. The old "Out of G2's scope" bullet is gone.
 
 ## Load baseline
 

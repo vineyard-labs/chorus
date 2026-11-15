@@ -221,7 +221,9 @@ fn named_rows(conn: &Connection, account: &str, name: &str, now: i64) -> anyhow:
         "named_front_intervals" => NAMED_INTERVAL_COLUMNS,
         _ => return Ok(None),
     };
-    if crate::fronts::current(conn, account)?.is_none() {
+    // Ask whether the account has named fronts at all, not `fronts::current`: that repairs a
+    // stale cache by writing, and this runs on the export's read-only snapshot (G3b).
+    if !crate::fronts::configured(conn, account)? {
         return Ok(Some((columns, Vec::new())));
     }
     let folded = chorus_core::front_history::fold(account, &crate::fronts::account_ops(conn, account)?);
