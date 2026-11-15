@@ -742,6 +742,425 @@ impl JsonReplica {
     }
 }
 
+// ---- sealing (docs/ENCRYPTION.md §3, §4.9) ----
+//
+// Track E's layouts and ciphers, for the FFI and wasm wrappers and the vectors in
+// `fixtures/crypto/`. Byte strings cross as base64url without padding; an `Error` becomes its
+// stable code (`seal::error::Error::code`), and malformed input is `"bad_input"`.
+// The ciphers are behind the `seal` feature; the layouts are always compiled.
+
+use crate::seal::{ad, enc, envelope, file, pad};
+
+/// An `Error`'s stable code, the only error text these entry points return for one.
+fn code_err(e: crate::seal::Error) -> String {
+    e.code().to_string()
+}
+
+/// Malformed input: bad JSON, a missing field, a wrong type or a number out of range.
+fn bad_input() -> String {
+    "bad_input".to_string()
+}
+
+/// A JSON object argument; anything else is `bad_input`.
+fn in_obj(json: &str) -> Result<Value, String> {
+    let v: Value = serde_json::from_str(json).map_err(|_| bad_input())?;
+    if v.is_object() { Ok(v) } else { Err(bad_input()) }
+}
+
+/// A required string member.
+fn text(v: &Value, key: &str) -> Result<String, String> {
+    v.get(key).and_then(Value::as_str).map(str::to_string).ok_or_else(bad_input)
+}
+
+/// A required base64url member, decoded.
+#[cfg(feature = "seal")]
+fn bytes(v: &Value, key: &str) -> Result<Vec<u8>, String> {
+    enc::unb64(&text(v, key)?, "input").map_err(code_err)
+}
+
+/// Like [`bytes`], but an absent member (or `null`) is no bytes: an empty wrap `context`.
+#[cfg(feature = "seal")]
+fn bytes_or_empty(v: &Value, key: &str) -> Result<Vec<u8>, String> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(_) => bytes(v, key),
+    }
+}
+
+/// A required boolean member.
+#[cfg(feature = "seal")]
+fn flag(v: &Value, key: &str) -> Result<bool, String> {
+    v.get(key).and_then(Value::as_bool).ok_or_else(bad_input)
+}
+
+/// A required member of any JSON type.
+#[cfg(feature = "seal")]
+fn value_at<'a>(v: &'a Value, key: &str) -> Result<&'a Value, String> {
+    v.get(key).ok_or_else(bad_input)
+}
+
+/// A required array member.
+#[cfg(feature = "seal")]
+fn list<'a>(v: &'a Value, key: &str) -> Result<&'a Vec<Value>, String> {
+    v.get(key).and_then(Value::as_array).ok_or_else(bad_input)
+}
+
+/// The padded length of a plaintext of `len` bytes (§3.4).
+pub fn seal_padded_len(len: u32) -> String {
+    js(&pad::padded_len(u64::from(len)))
+}
+
+/// Whether `n` is a length padding can produce (§3.4).
+pub fn seal_is_padded_len(n: u32) -> String {
+    js(&pad::is_padded_len(u64::from(n)))
+}
+
+/// Padded bytes: the plaintext, `0x80`, then `0x00` up to the padded length (§3.4).
+pub fn seal_pad(plain_b64: &str) -> Result<String, String> {
+    let plain = enc::unb64(plain_b64, "plaintext").map_err(code_err)?;
+    Ok(js(&enc::b64(&pad::pad(&plain))))
+}
+
+/// The plaintext of padded bytes; anything but `0x80` then zeros is `bad_padding` (§3.4).
+pub fn seal_unpad(padded_b64: &str) -> Result<String, String> {
+    let padded = enc::unb64(padded_b64, "padded").map_err(code_err)?;
+    Ok(js(&enc::b64(pad::unpad(&padded).map_err(code_err)?)))
+}
+
+/// Associated data (§3.3): `{"scope","table","row","path","bound":[[name, value], …]}`, each bound
+/// value taken as its canonical JSON text.
+pub fn seal_ad(input_json: &str) -> Result<String, String> {
+    let o = in_obj(input_json)?;
+    let (scope, table, row, path) = (text(&o, "scope")?, text(&o, "table")?, text(&o, "row")?, text(&o, "path")?);
+    let mut bound: Vec<(String, String)> = Vec::new();
+    if let Some(b) = o.get("bound").filter(|b| !b.is_null()) {
+        for item in b.as_array().ok_or_else(bad_input)? {
+            let pair = item.as_array().filter(|p| p.len() == 2).ok_or_else(bad_input)?;
+            let name = pair[0].as_str().ok_or_else(bad_input)?;
+            bound.push((name.to_string(), envelope::canonical(&pair[1])));
+        }
+    }
+    let at = ad::Coordinates { scope: &scope, table: &table, row: &row, path: &path };
+    Ok(js(&enc::b64(&ad::ad(&at, &bound).map_err(code_err)?)))
+}
+
+/// Parse an envelope (§3.1) and report its form, key ids and nonce: `{"form":"k","kids":[…],
+/// "nonce":b64,"ct_len":n}` or `{"form":"w","kids":[…]}` in list order.
+pub fn seal_envelope_check(envelope_json: &str) -> Result<String, String> {
+    let v: Value = serde_json::from_str(envelope_json).map_err(|_| bad_input())?;
+    let e = envelope::Envelope::from_value(&v).map_err(code_err)?;
+    match &e.sealer {
+        envelope::Sealer::Key(k) => Ok(js(&serde_json::json!({
+            "form": "k",
+            "kids": [enc::b64(k)],
+            "nonce": enc::b64(&e.nonce),
+            "ct_len": e.ct.len(),
+        }))),
+        envelope::Sealer::Wraps(w) => {
+            let kids: Vec<String> = w.iter().map(|(k, _)| enc::b64(k)).collect();
+            Ok(js(&serde_json::json!({"form": "w", "kids": kids})))
+        }
+    }
+}
+
+/// A wrap's associated data: `"chorus-wrap/1" 0x00 lp(what) lp(to) lp(context)` (§4.9).
+pub fn seal_wrap_ad(what: &str, to: &str, context_b64: &str) -> Result<String, String> {
+    let context = enc::unb64(context_b64, "context").map_err(code_err)?;
+    Ok(js(&enc::b64(&crate::keys::statement::wrap_ad(what, to, &context).map_err(code_err)?)))
+}
+
+/// A MAC statement: `"chorus-mac/1" 0x00 lp(purpose) lp(account) ‖ fields` (§4.9).
+pub fn seal_mac_statement(purpose: &str, account: &str, fields_b64: &str) -> Result<String, String> {
+    let fields = enc::unb64(fields_b64, "fields").map_err(code_err)?;
+    Ok(js(&enc::b64(&crate::keys::statement::mac_statement(purpose, account, &fields).map_err(code_err)?)))
+}
+
+/// A signature statement: `"chorus-sig/1" 0x00 lp(purpose) lp(account) u32be(e) ‖ fields` (§4.9).
+pub fn seal_sig_statement(purpose: &str, account: &str, e: u32, fields_b64: &str) -> Result<String, String> {
+    let fields = enc::unb64(fields_b64, "fields").map_err(code_err)?;
+    Ok(js(&enc::b64(&crate::keys::statement::sig_statement(purpose, account, e, &fields).map_err(code_err)?)))
+}
+
+/// `kid(Q) = b64(SHA-256(SPKI(Q))[0..16])`, 22 characters (§4.9).
+pub fn seal_kid_public(spki_b64: &str) -> Result<String, String> {
+    let spki = enc::unb64(spki_b64, "spki").map_err(code_err)?;
+    Ok(js(&crate::keys::code::kid_public(&spki)))
+}
+
+/// The recovery code for its 16 secret bytes, `XXXX-XXXX-…` (§4.9).
+pub fn seal_recovery_code(secret_b64: &str) -> Result<String, String> {
+    let raw = enc::unb64(secret_b64, "secret").map_err(code_err)?;
+    let secret: [u8; 16] = raw.as_slice().try_into().map_err(|_| bad_input())?;
+    Ok(js(&crate::keys::code::recovery_code(&secret)))
+}
+
+/// A typed recovery code back to its 16 secret bytes: `typo` or `bad_code` when it isn't one.
+pub fn seal_recovery_code_decode(typed: &str) -> Result<String, String> {
+    Ok(js(&enc::b64(&crate::keys::code::decode_recovery_code(typed).map_err(code_err)?)))
+}
+
+/// Shamir's split of a 32-byte secret into `n` shares, any `t` of which recover it (§4.9).
+pub fn seal_shamir_split(secret_b64: &str, t: u32, n: u32, random_b64: &str) -> Result<String, String> {
+    let raw = enc::unb64(secret_b64, "secret").map_err(code_err)?;
+    let secret: [u8; 32] = raw.as_slice().try_into().map_err(|_| bad_input())?;
+    if t > 255 || n > 255 {
+        return Err(bad_input());
+    }
+    let rand = enc::unb64(random_b64, "randomness").map_err(code_err)?;
+    let shares = crate::keys::shamir::split(&secret, t as u8, n as u8, &rand).map_err(code_err)?;
+    Ok(js(&shares.iter().map(|s| enc::b64(s)).collect::<Vec<_>>()))
+}
+
+/// Shamir's combine over exactly the shares given (a JSON array of base64url shares).
+pub fn seal_shamir_combine(shares_json: &str) -> Result<String, String> {
+    let v: Value = serde_json::from_str(shares_json).map_err(|_| bad_input())?;
+    let list = v.as_array().ok_or_else(bad_input)?;
+    let mut shares = Vec::with_capacity(list.len());
+    for item in list {
+        let text = item.as_str().ok_or_else(bad_input)?;
+        let raw = enc::unb64(text, "share").map_err(code_err)?;
+        shares.push(crate::keys::shamir::share_from(&raw).map_err(code_err)?);
+    }
+    Ok(js(&enc::b64(&crate::keys::shamir::combine(&shares).map_err(code_err)?)))
+}
+
+/// The file layout of a plain file of `len` bytes with a 7-byte prefix (§3.6).
+pub fn seal_file_plan(len: u32, prefix_b64: &str) -> Result<String, String> {
+    let prefix = enc::unb64_arr::<{ file::PREFIX_LEN }>(prefix_b64, "prefix").map_err(code_err)?;
+    let p = file::plan(u64::from(len), &prefix).map_err(code_err)?;
+    let chunks: Vec<Value> = p
+        .chunks
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "index": c.index,
+                "last": c.last,
+                "nonce": enc::b64(&c.nonce),
+                "plain": [c.plain.start, c.plain.end],
+                "blob": [c.blob.start, c.blob.end],
+            })
+        })
+        .collect();
+    Ok(js(&serde_json::json!({"padded_len": p.padded_len, "blob_len": p.blob_len, "chunks": chunks})))
+}
+
+/// The ciphers of track E (feature `seal`): the same argument and result shapes as above.
+#[cfg(feature = "seal")]
+mod seal_crypto_api {
+    use super::*;
+    use crate::keys::crypto::{self, Label, WrapFor};
+    use crate::seal::cipher::{self, Audience};
+    use crate::seal::envelope::Envelope;
+    use sha2::{Digest, Sha256};
+
+    /// A 32-byte key argument.
+    fn key_arg(s: &str) -> Result<[u8; 32], String> {
+        let raw = enc::unb64(s, "key").map_err(code_err)?;
+        crypto::key32(&raw, "key").map_err(code_err)
+    }
+
+    /// A 12-byte nonce argument.
+    fn nonce_arg(s: &str) -> Result<[u8; 12], String> {
+        let raw = enc::unb64(s, "nonce").map_err(code_err)?;
+        crypto::nonce12(&raw).map_err(code_err)
+    }
+
+    /// `HKDF-SHA256(ikm = input, salt = empty, info = label)`, 32 bytes (§4.9).
+    pub fn seal_hkdf(input_b64: &str, label: &str) -> Result<String, String> {
+        let input = enc::unb64(input_b64, "input").map_err(code_err)?;
+        let label = Label::parse(label).map_err(code_err)?;
+        Ok(js(&enc::b64(&crypto::hkdf(&input, label))))
+    }
+
+    /// `kid(S) = b64(HKDF(S, "chorus/v1/kid")[0..16])`, 22 characters (§4.9).
+    pub fn seal_kid(secret_b64: &str) -> Result<String, String> {
+        let secret = enc::unb64(secret_b64, "secret").map_err(code_err)?;
+        Ok(js(&crypto::kid_secret(&secret)))
+    }
+
+    /// A P-256 key pair from its 32-byte scalar: PKCS#8, SPKI, the point and both JWK forms.
+    pub fn seal_keypair(scalar_b64: &str) -> Result<String, String> {
+        let raw = enc::unb64(scalar_b64, "scalar").map_err(code_err)?;
+        let sk = crypto::secret_from_scalar(&raw).map_err(code_err)?;
+        let pk = sk.public_key();
+        Ok(js(&serde_json::json!({
+            "pkcs8": enc::b64(&crypto::pkcs8(&sk)),
+            "spki": enc::b64(&crypto::spki(&pk)),
+            "point": enc::b64(&crypto::point(&pk)),
+            "jwk": crypto::jwk(&sk),
+            "jwk_public": crypto::jwk_public(&pk),
+        })))
+    }
+
+    /// Seal a JSON value under a key: `{"key","nonce","ad","value"}` gives the `k` envelope (§3.1).
+    pub fn seal_seal(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let key = key_arg(&text(&o, "key")?)?;
+        let nonce = nonce_arg(&text(&o, "nonce")?)?;
+        let ad = bytes(&o, "ad")?;
+        let plain = envelope::canonical(value_at(&o, "value")?);
+        Ok(js(&cipher::seal_k(&key, &nonce, &ad, plain.as_bytes()).to_value()))
+    }
+
+    /// Seal a JSON value for several audiences: `{"content_key","nonce","ad","value","audiences":
+    /// [{"key","wrap_nonce"}, …]}` gives the `w` envelope (§3.5).
+    pub fn seal_seal_multi(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let content_key = key_arg(&text(&o, "content_key")?)?;
+        let nonce = nonce_arg(&text(&o, "nonce")?)?;
+        let ad = bytes(&o, "ad")?;
+        let plain = envelope::canonical(value_at(&o, "value")?);
+        let mut keys: Vec<[u8; 32]> = Vec::new();
+        let mut nonces: Vec<[u8; 12]> = Vec::new();
+        for item in list(&o, "audiences")? {
+            keys.push(key_arg(&text(item, "key")?)?);
+            nonces.push(nonce_arg(&text(item, "wrap_nonce")?)?);
+        }
+        let audiences: Vec<Audience<'_>> =
+            keys.iter().zip(&nonces).map(|(key, wrap_nonce)| Audience { key, wrap_nonce }).collect();
+        let env = cipher::seal_w(&content_key, &nonce, &audiences, &ad, plain.as_bytes()).map_err(code_err)?;
+        Ok(js(&env.to_value()))
+    }
+
+    /// Open an envelope with any of the keys held: `{"envelope","keys":[b64, …],"ad"}` gives the
+    /// value itself; `no_key` when none is held and `open_failed` when one is wrong.
+    pub fn seal_open(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let env = Envelope::from_value(value_at(&o, "envelope")?).map_err(code_err)?;
+        let mut held: Vec<[u8; 32]> = Vec::new();
+        for item in list(&o, "keys")? {
+            held.push(key_arg(item.as_str().ok_or_else(bad_input)?)?);
+        }
+        let ad = bytes(&o, "ad")?;
+        let plain = cipher::open(&env, cipher::held_in(&held), &ad).map_err(code_err)?;
+        let text = String::from_utf8(plain).map_err(|_| bad_input())?;
+        let value: Value = serde_json::from_str(&text).map_err(|_| bad_input())?;
+        Ok(js(&value))
+    }
+
+    /// A symmetric wrap of a secret: `{"key","nonce","secret","what","to","context"}` (§4.9).
+    pub fn seal_wrap(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let key = key_arg(&text(&o, "key")?)?;
+        let nonce = nonce_arg(&text(&o, "nonce")?)?;
+        let secret = bytes(&o, "secret")?;
+        let (what, to) = (text(&o, "what")?, text(&o, "to")?);
+        let context = bytes_or_empty(&o, "context")?;
+        let w = crypto::wrap(&key, &nonce, &secret, WrapFor { what: &what, to: &to, context: &context })
+            .map_err(code_err)?;
+        Ok(js(&enc::b64(&w)))
+    }
+
+    /// Open a symmetric wrap; `open_failed` when the `what`, `to` or `context` differs (§4.9).
+    pub fn seal_unwrap(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let key = key_arg(&text(&o, "key")?)?;
+        let wrapped = bytes(&o, "wrapped")?;
+        let (what, to) = (text(&o, "what")?, text(&o, "to")?);
+        let context = bytes_or_empty(&o, "context")?;
+        let secret =
+            crypto::unwrap(&key, &wrapped, WrapFor { what: &what, to: &to, context: &context }).map_err(code_err)?;
+        Ok(js(&enc::b64(&secret)))
+    }
+
+    /// An ECIES wrap to a public key: `{"ephemeral","nonce","recipient_spki","secret","what","to",
+    /// "context"}` (§4.9).
+    pub fn seal_ecies_wrap(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let raw = enc::unb64(&text(&o, "ephemeral")?, "ephemeral").map_err(code_err)?;
+        let e = crypto::secret_from_scalar(&raw).map_err(code_err)?;
+        let q = crypto::public_from_spki(&bytes(&o, "recipient_spki")?).map_err(code_err)?;
+        let nonce = nonce_arg(&text(&o, "nonce")?)?;
+        let secret = bytes(&o, "secret")?;
+        let (what, to) = (text(&o, "what")?, text(&o, "to")?);
+        let context = bytes_or_empty(&o, "context")?;
+        let w = crypto::ecies_wrap(&e, &q, &nonce, &secret, WrapFor { what: &what, to: &to, context: &context })
+            .map_err(code_err)?;
+        Ok(js(&enc::b64(&w)))
+    }
+
+    /// Open an ECIES wrap with the recipient's PKCS#8 private key; `bad_point` for a bad `E`.
+    pub fn seal_ecies_unwrap(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let d = crypto::secret_from_pkcs8(&bytes(&o, "private_pkcs8")?).map_err(code_err)?;
+        let wrapped = bytes(&o, "wrapped")?;
+        let (what, to) = (text(&o, "what")?, text(&o, "to")?);
+        let context = bytes_or_empty(&o, "context")?;
+        let secret = crypto::ecies_unwrap(&d, &wrapped, WrapFor { what: &what, to: &to, context: &context })
+            .map_err(code_err)?;
+        Ok(js(&enc::b64(&secret)))
+    }
+
+    /// `HMAC-SHA256(key, statement)`, 32 bytes (§4.9).
+    pub fn seal_mac(key_b64: &str, statement_b64: &str) -> Result<String, String> {
+        let key = enc::unb64(key_b64, "key").map_err(code_err)?;
+        let statement = enc::unb64(statement_b64, "statement").map_err(code_err)?;
+        Ok(js(&enc::b64(&crypto::mac(&key, &statement))))
+    }
+
+    /// Whether a MAC tag matches, in constant time.
+    pub fn seal_mac_verify(key_b64: &str, statement_b64: &str, tag_b64: &str) -> Result<String, String> {
+        let key = enc::unb64(key_b64, "key").map_err(code_err)?;
+        let statement = enc::unb64(statement_b64, "statement").map_err(code_err)?;
+        let tag = enc::unb64(tag_b64, "tag").map_err(code_err)?;
+        Ok(js(&crypto::mac_verify(&key, &statement, &tag)))
+    }
+
+    /// ECDSA P-256/SHA-256 over a signature statement, deterministic: `r ‖ s`, 64 bytes (§4.9).
+    pub fn seal_sign(private_pkcs8_b64: &str, statement_b64: &str) -> Result<String, String> {
+        let raw = enc::unb64(private_pkcs8_b64, "private key").map_err(code_err)?;
+        let g = crypto::secret_from_pkcs8(&raw).map_err(code_err)?;
+        let statement = enc::unb64(statement_b64, "statement").map_err(code_err)?;
+        Ok(js(&enc::b64(&crypto::sign(&g, &statement))))
+    }
+
+    /// Whether a signature verifies (either `s` or its negation): `false` when it does not, and
+    /// `bad_point`/`bad_signature` for a malformed key or signature.
+    pub fn seal_verify(spki_b64: &str, statement_b64: &str, sig_b64: &str) -> Result<String, String> {
+        let q = crypto::public_from_spki(&enc::unb64(spki_b64, "spki").map_err(code_err)?).map_err(code_err)?;
+        let statement = enc::unb64(statement_b64, "statement").map_err(code_err)?;
+        let sig = enc::unb64(sig_b64, "signature").map_err(code_err)?;
+        if sig.len() != 64 {
+            return Err(code_err(crate::seal::Error::BadSignature));
+        }
+        match crypto::verify(&q, &statement, &sig) {
+            Ok(()) => Ok(js(&true)),
+            // a well-formed signature over another statement is a `false`, not an error
+            Err(crate::seal::Error::BadSignature) => Ok(js(&false)),
+            Err(e) => Err(code_err(e)),
+        }
+    }
+
+    /// Seal a whole file: `{"file_key","thumb","prefix","plain"}` gives `{"blob","size","hash"}`
+    /// with `hash` the SHA-256 of the blob (§3.6).
+    pub fn seal_file_seal(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let f = key_arg(&text(&o, "file_key")?)?;
+        let thumb = flag(&o, "thumb")?;
+        let prefix = enc::unb64_arr::<{ file::PREFIX_LEN }>(&text(&o, "prefix")?, "prefix").map_err(code_err)?;
+        let plain = bytes(&o, "plain")?;
+        let blob = cipher::file_seal(&f, thumb, &prefix, &plain).map_err(code_err)?;
+        let hash = Sha256::digest(&blob);
+        Ok(js(&serde_json::json!({
+            "blob": enc::b64(&blob),
+            "size": blob.len(),
+            "hash": enc::b64(&hash),
+        })))
+    }
+
+    /// Open a whole file: `{"file_key","thumb","blob"}` gives the plain file (§3.6).
+    pub fn seal_file_open(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let f = key_arg(&text(&o, "file_key")?)?;
+        let thumb = flag(&o, "thumb")?;
+        let blob = bytes(&o, "blob")?;
+        Ok(js(&enc::b64(&cipher::file_open(&f, thumb, &blob).map_err(code_err)?)))
+    }
+}
+
+#[cfg(feature = "seal")]
+pub use seal_crypto_api::*;
+
 #[cfg(test)]
 mod tests {
     use super::*;
