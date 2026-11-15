@@ -87,13 +87,13 @@ Checked against the code; each is fixed in the section named.
 
 | Who | Can | Cannot |
 | --- | --- | --- |
-| **The operator** (runs the server; has the database, backups, logs, the admin CLI; ships the web app and the Android in-app update, D-060) | See all metadata (§1.2). Withhold, delay or replay ops and views (availability, and an older value of a field). Show a device an older state of its account's records or of a chat's keys, such as a removal, a restatement, a checkpoint or a rotation withheld (freshness): the design does not prevent it (§4.11). Between rotations that includes hiding a newer narrowing of an audience from a device, which then goes on sealing new edits for the older, wider one; after a rotation only restated values count, and a hidden restatement leaves "Only us" (§4.11). Make invites and a device in any account (it gets no keys). Hand a device a false key for an account it has not exchanged keys with before (trust on first use, §4.7), and so read what that device then shares with that account; comparing fingerprints shows it. At the moment an account or a chat is first sealed, choose who is in its follower, bucket and member lists, who then get keys like the others; the lists show it (§4.11). Tell a device that has never held its account's keys, or a new one that hasn't yet synced a chat's checkpoint, that the chat is plain (§9.2). Show any device a chat as a new invitation from an account the operator made, which the person sees named and must open before anything there is opened or sealed (§4.11). With a device that was signed out or a member that was removed: the next row. Ship a changed web app or APK (the row after). | Read sealed values in the database, backups, logs, push payloads or exports. Recover anyone's content. Otherwise than the column beside says, make a device, recovery key, token, follower, bucket member or space member that receives keys, or a key that devices then seal with: every record that decides a grant is authenticated by the account or by the space's members (§4.11). |
+| **The operator** (runs the server; has the database, backups, logs, the admin CLI; ships the web app and the Android in-app update, D-060) | See all metadata (§1.2). Withhold, delay or replay ops and views (availability, and an older value of a field). Show a device an older state of its account's records or of a chat's keys, such as a removal, a restatement, a checkpoint or a rotation withheld (freshness): the design does not prevent it (§4.11). Between rotations that includes hiding a newer narrowing of an audience from a device, which then goes on sealing new edits for the older, wider one; after a rotation only restated values count, and a hidden restatement leaves "Only us" (§4.11). Make invites and a device in any account (it gets no keys). Hand a device a false key for an account it has not exchanged keys with before (trust on first use, §4.7), and so read what that device then shares with that account; comparing fingerprints shows it. At the moment an account or a chat is first sealed, choose who is in its follower, bucket and member lists, who then get keys like the others; the lists show it (§4.11). Tell a device that has never held its account's keys, or a new one that hasn't yet synced a chat's checkpoint, that the chat is plain, and a brand-new device enrolled by an admin invite that the whole account is not sealed yet (§9.2). Show any device a chat as a new invitation from an account the operator made, which the person sees named and must open before anything there is opened or sealed (§4.11). With a device that was signed out or a member that was removed: the next row. Ship a changed web app or APK (the row after). | Read sealed values in the database, backups, logs, push payloads or exports. Recover anyone's content. Otherwise than the column beside says, make a device, recovery key, token, follower, bucket member or space member that receives keys, or a key that devices then seal with: every record that decides a grant is authenticated by the account or by the space's members (§4.11). |
 | **A database or backup thief** | Everything the operator can see at rest. Offsite copies are also wrapped with the owner's `age` key (D-165). | Read sealed values or files. |
 | **A network observer** | Timing and sizes. Push services (Google, Mozilla, Apple, ntfy) see timing and size of RFC 8291 records (D-061). | Read anything: TLS to the server, RFC 8291 to push services, and the inner payload is sealed again. |
 | **Whoever controls a client build** (the operator for the web app, served on every load; whoever signs the in-app Android update, installed silently on Android 12+, D-060) | Once a device runs the changed build: take its keys, and so read everything its account can open, history included. | Read accounts none of whose devices ran it. Change a phone that installed the release-signed APK from GitHub (D-072): it refuses an update signed with another key. |
 | **Other accounts** (followers, co-members) | Read what they are given, as today, and keep it. A removed member keeps what it already had. A later member of an audience, given old ciphertext by the operator, can open what was sealed for that audience before it joined, items since narrowed or deleted included (§4.3). A guest of one internal channel holds the key of the whole internal space (§4.4, open point 5). With the operator's help, a member of a space can make a sealed message read as another member's to the rest (they share its key). | Read content written after their removal (new epochs), or before they joined a space without `history` (join epochs). |
 | **A signed-out or stolen device** | Read its local copy (as today: SQLCipher on Android; the browser profile on the web). Until another device rotates, decrypt new ciphertext if someone gives it some; with the operator hiding the rotation from other accounts, act as its account toward them until they learn of it (§4.7). With the operator, against a device that hasn't been shown the rotation: write ops under the root it held, which such a device still counts (§4.11); on a chat's epoch that was current at its sign-out, sign a fork or a grant, which misleads only a device that hasn't accepted the true successor (§4.7, §4.11); and give a device recovering the account a forged continuation, unless a new recovery code was made at the sign-out (§5.6 step 6, §5.7). A removed member, with the operator, can do the same in a chat for a device new to its account. | Fetch anything: its session is gone at once (D-152). Write anything that counts on a device that has adopted the rotation, whatever date it carries. |
-| **Recovery friends** | Any 2 of them (the threshold) together can recover the account's keys, by design. | Fewer than the threshold learn nothing (Shamir). |
+| **Recovery friends** | Any 2 of them (the threshold) together can recover the account's keys, by design. | Fewer than the threshold learn nothing (Shamir). One dishonest friend, even with the operator, knows only the code read to it, which no other friend's device accepts (§4.9). |
 
 ### 1.2 What stays visible
 
@@ -128,7 +128,9 @@ Those steps, without changing an app:
    bucket members and space members are the ones the server shows then (§4.11); the person sees
    them in those lists.
 2. **A device that knows nothing yet.** A device that has never held its account's keys, or a new
-   one before it has synced a chat's checkpoint, can be told the chat is not sealed (§9.2). Any
+   one before it has synced a chat's checkpoint, can be told the chat is not sealed (§9.2). A
+   brand-new device enrolled by an admin invite, which carries no key, can be told the whole
+   account is not sealed yet (§5.7, §9.2). Any
    device can be shown a chat as a new invitation from an account the operator made: the person
    sees an inviter they don't know, and nothing in the chat is opened until they open it (§4.11).
 3. **An older state.** Any device can be shown an older state of its account's records or of a
@@ -552,10 +554,17 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   half wrapped under `Krec = HKDF(code secret, "chorus/v1/recovery-code")`; the **share key**
   (the friends' one, set up only if wanted): its private half wrapped under `Kf`, 32 random bytes
   split among friends (§5.8). What `Krec` or `Kf` protects is the private half together with the
-  account's **anchor**: the root epoch `e₀` current when the recovery key was made and
-  `SPKI(G_e₀)` (§4.9), so a recovering device accepts only roots that descend from it (§5.7). Devices keep only the public halves; every new root is wrapped to
-  both (`key.wrap to recovery:<rid>`) while their `key.recovery` records carry a valid MAC
-  (§4.11). Neither rotates when devices change.
+  account's **anchor**: the root epoch `e₀` current when that recovery key was made and
+  `SPKI(G_e₀)` (§4.9), so a recovering device accepts only roots that descend from it (§5.7).
+  Each key anchors where it is made: a split made after the code has its own anchor, never the
+  code's. Devices keep only the public halves; every new root is wrapped to both
+  (`key.wrap to recovery:<rid>`) while their `key.recovery` records carry a valid MAC (§4.11).
+  Neither rotates when devices change. Replacing a code or a split retires the old
+  `key.recovery`: the root it is made with, or else the next root, names its rid in `revoked`,
+  and it gets no more wraps; until then it still opens the roots it was given. If a root's
+  `wraps` name a recovery rid whose `key.recovery` never arrives (the device that made it stopped
+  and lost it), the account's devices show "Finish setting up your recovery code" and the person
+  makes a new one.
 
 ### 4.3 Audience keys
 
@@ -889,8 +898,9 @@ secret, the plaintext `key.recovery.private` wraps:
 "chorus-recovery-key/1" 0x00 lp(account id) u32be(e₀) lp(SPKI(G_e₀)) lp(PKCS#8 of the private half)
 ```
 
-`e₀` is the root epoch current when the recovery key was made (or remade, §5.6, §5.9) and `G_e₀`
-that epoch's signing key: the anchor of §5.7.
+`e₀` is the root epoch current when this recovery key was made, and `G_e₀` that epoch's signing
+key: the anchor of §5.7. A key made together with a new root (at setup, at a sign-out, at a reset,
+§5.1, §5.6, §5.9) anchors at that root; a split made later anchors at the root current then.
 
 **Wrap lists.** Where a record carries several wraps of one secret (an envelope's `w`, each list
 in a post's `keys`, `key.root.wraps`, `key.space_epoch.grants`), the list is a JSON array of
@@ -963,20 +973,32 @@ by verifying them.
 
 **Comparison codes** (§5.1 step 7, §5.2 step 6, §5.8 step 5). The code is a secret, not a hash
 of public values. The device being approved, or the recovering device, draws 10 random bytes `a`,
-shows them as the code and never sends them:
+shows them as the code and never sends them. A recovering device draws one `a` per holder of the
+split (below):
 
 ```
 code     = Crockford base32 of a, 16 characters shown XXXX-XXXX-XXXX-XXXX
 Ka       = HKDF(a, "chorus/v1/approve")
 approve  = b64(HMAC-SHA256(Ka, "chorus-approve/1" 0x00 lp(account id) lp(device id) lp(SPKI(seal key))))
-request  = b64(HMAC-SHA256(Ka, "chorus-recovery-request/1" 0x00 lp(account id) lp(device id) lp(SPKI(seal key))))
+request  = b64(HMAC-SHA256(Ka_h, "chorus-recovery-request/1" 0x00 lp(account id) lp(device id) lp(SPKI(seal key)) lp(holder account id)))
 proof    = b64(HMAC-SHA256(Ka, "chorus-approved/1" 0x00 lp(account id) lp(device id) lp(kid(RKₑ)) lp(SPKI(Gₑ))))
 ```
 
 Each is 43 characters; `device id` is the requesting device's (for a recovery request, the
 keyless device N's, which it knows before it asks); `kid(RKₑ)` is its 22-character text. The
 device publishes its tag with its request (`approve` with `PUT /devices/seal-key`, `request` with
-`POST /recovery/requests`). The device the person types the code on decodes `a` (as the recovery
+`POST /recovery/requests`).
+
+**One code per friend.** A recovering device reads the holders from the account's
+`key.recovery {kind: shares}`, draws a separate 10-byte `a_h` for each holder h (in the order of
+`holders`, sorted), and shows a short list, "For @b: XXXX-XXXX-XXXX-XXXX", one line per holder.
+`Ka_h = HKDF(a_h, "chorus/v1/approve")`, and h's `request` tag is computed under `Ka_h` with h's
+account id last in its statement, as above. The request carries `tags`, a JSON array of
+`[holder account id, tag]` pairs sorted by the account id's text, one per holder, none twice. A
+holder's device checks only its own entry: it decodes the code typed on it, recomputes the tag
+over the request it is shown and its own account id, and refuses on a mismatch or a missing entry.
+A dishonest friend learns only its own code, so it can't make a request that another friend's
+device would approve, even with the operator's help. The device the person types the code on decodes `a` (as the recovery
 code is decoded), recomputes the tag over the record the server shows it and refuses on a
 mismatch. The operator sees the tag but not `a`, so it can't make a matching record for its own
 key; grinding `a` from a tag offline takes about 2⁸⁰ HMACs, against the minutes to days the code
@@ -1250,7 +1272,10 @@ once per sign-out.
    stays plain.
 4. D pushes `key.root {epoch: 1, reason: setup}` (with `X₁` and `G₁`, its `self` and `mac`, and
    `wraps` of `RK₁` to D and to the code key) alone (§4.8), then: `key.recovery {kind: code}`,
-   `key.device` for D, `key.audience {family: open}`, each with its MAC.
+   `key.device` for D, `key.audience {family: open}`, each with its MAC. D keeps all of these
+   locally until each is applied; a D that stops between them pushes the rest when it next
+   starts (§4.2: if the code key's private half was lost, "Finish setting up your recovery
+   code").
 5. The server, accepting the first `key.root`, sets `account.sealed_at` and `needs = [seal1]`
    (§9.1).
 6. D's repair: internal space epoch 1 with a grant to the account; audience families that have
@@ -1364,11 +1389,19 @@ once per sign-out.
 5. D3 learns it was signed out at renewal and erases its copy, keys included, at `wipe_at`
    (D-152). If D1 stops part-way, any remaining device finishes: after any root change, what is
    not yet stated under the current root is due (§4.11, restatement), whichever step D1 reached.
-6. The sign-out screen offers "Make a new recovery code" (and a new split among friends, if set
-   up): a device signed out after the recovery code was made, together with the operator, could
-   forge a continuation of the account that a recovering device would take (§5.7). A new code
-   anchors at the new root. It is offered, not forced: on by default when the device is marked
-   lost or stolen.
+6. Before step 2, the sign-out screen offers "Make a new recovery code" (and a new split among
+   friends, if set up): a device signed out after the recovery code was made, together with the
+   operator, could forge a continuation of the account that a recovering device would take
+   (§5.7). It is offered, not forced: on by default when the device is marked lost or stolen. If
+   the person takes it, D1 makes the new code and has the person confirm it (as at setup, §5.1
+   step 3) before it writes the rotation; it draws the new root first, so the new key anchors at
+   it (§4.9). Step 2's root then already wraps to the new recovery key and names the old one in
+   `revoked`, and D1 pushes the new `key.recovery` (and the new shares) right after the root is
+   applied. A device that stops between these records finishes from what it kept locally when it
+   next starts; if it lost the new key's private half with them, the account's other devices show
+   "Finish setting up your recovery code" (§4.2). If the person declines, the screen says what
+   that leaves open: "A device you signed out could still, with whoever runs the server, fool a
+   device you recover this account on later. Make a new recovery code to close that." (§1.3).
 
 ### 5.7 Recovery with the code
 
@@ -1389,8 +1422,9 @@ once per sign-out.
 
 What the anchor doesn't stop: a device signed out after the code was made still holds a signing
 key of the chain, so with the operator (which withholds the real later roots) it could give a
-recovering device a forged continuation. Hence §5.6 step 6. After an approved reset (§5.9) the
-old recovery keys get no more wraps and new ones are made, anchored at the reset.
+recovering device a forged continuation. Hence §5.6 step 6. A replaced code or split is retired
+by the root it is made with, or by the next root (§4.2). After an approved reset (§5.9) the old
+recovery keys get no more wraps and new ones are made, anchored at the reset.
 
 ### 5.8 Recovery with friends (default any 2 of 3)
 
@@ -1405,17 +1439,19 @@ Setting up:
 
 Recovering:
 
-4. A's new keyless device N draws a code (§4.9) and asks: `POST /recovery/requests {seal_key,
-   tag}` (`tag` the `request` tag) → the server stores `recovery_request (id, account, device,
-   seal_key, tag, created_at, expires_at = +7 days)` and
+4. A's new keyless device N draws one code per holder (§4.9, One code per friend) and asks:
+   `POST /recovery/requests {seal_key, tags}` (`tags` the `[holder, request tag]` pairs) → the
+   server stores `recovery_request (id, account, device, seal_key, tags, created_at, expires_at =
+   +7 days)` and
    notifies each holder (kind `recovery`, naming A's plain handle) and A's own devices (kind
    `recovery_request`: "Someone asked your recovery friends to restore this account. Not you?
    Cancel it."). Any of A's devices holding the root can cancel (`DELETE
    /recovery/requests/{id}`); the holders' devices then show it as cancelled.
-5. N shows the 16-character code. A holder approves only by typing the code the person reads to
-   them: its device recomputes the `request` tag from the code and the request it was sent
-   (account, device, seal key) and refuses on a mismatch ("Only approve if @a asked you themselves. Call them and type the code they read
-   you.").
+5. N shows one 16-character code per holder ("For @b: …", "For @c: …"). A holder approves only by
+   typing the code the person reads to that holder: its device recomputes its own `request` tag
+   from the code, the request it was sent (account, device, seal key) and its own account id, and
+   refuses on a mismatch ("Only approve if @a asked you themselves. Call them and type the code
+   they read you.").
 6. A holder approves: its device opens its share with its exchange key and wraps `u8(x) ‖ y` to
    N's seal key (ECIES, `what = release:<request id>:<x>`, `to = device:<N's device id>`, §4.9),
    `POST /recovery/requests/{id}/release {rid, x, c}`. The server stores it as
@@ -1430,23 +1466,32 @@ Recovering:
    half under the combined `Kf` is what authenticates the result). It counts distinct `x` only: a
    release whose `x` it already kept is dropped. With `threshold` releases it combines `Kf` and
    opens the share key's private half. If that fails (a bad release), it tries the other
-   combinations of `threshold` releases, at most 252 with ten holders. Then it goes on as §5.7 step 3, `DELETE /recovery/requests/{id}`, and §5.7 step 5;
-   it offers a fresh split. The recovery secret under `Kf` holds the same anchor as the code's,
-   and N accepts roots from it as §5.7 step 3 says.
+   combinations of `threshold` releases, at most 252 with ten holders. Then, in this order: it
+   opens the recovery secret and its anchor (the split's own, §4.9); accepts and adopts roots from
+   that anchor as §5.7 step 3 says; certifies itself and wraps the root to itself (§5.7 step 4);
+   and keeps the root in its keyring. Only then does it `DELETE /recovery/requests/{id}`, so a
+   stop before that loses no release; then it asks §5.7 step 5's question and offers a fresh split
+   (which anchors at the root current then and retires the old one, §4.2).
 
 The server holds the shares (each sealed to its holder), the requests and the releases (each
 sealed to the new device). None of it opens anything. The operator can make a device in A's
-account and ask; it would need N's code to make a request whose tag matches (§4.9), A's own
-devices are told, and the screen says so.
+account and ask; it would need, for each holder it asks, that holder's code, which only the
+person reads out (§4.9), and one dishonest holder knows only its own. A's own devices are told of
+a request as a courtesy (step 4); the operator can withhold that notice, and nothing here relies
+on it.
 
 ### 5.9 Every device lost, no code, no friends
 
 1. An admin device invite → a keyless device N.
 2. N offers "Start over". It says plainly that this account's private content, its posts and its
    profile, as sealed so far, stay unreadable to it for good.
-3. N writes `key.root {reason: reset, prev: null}` with a new exchange key, makes a new recovery
-   code (required, anchored at the reset; a friends' split, if wanted, is made again too), new
-   epochs everywhere, and signs every old device out.
+3. N first makes a new recovery code and has the person confirm it, as at setup (§5.1 step 3);
+   it is required, and anchors at the reset root N has drawn. Then N writes `key.root {reason:
+   reset, prev: null}` with a new exchange key, `wraps` to itself and the new code key, and
+   `revoked` naming every earlier device, token and recovery key of the account; then the new
+   `key.recovery` (a friends' split, if wanted, is made again too), new epochs everywhere, and
+   signs every old device out. A stop between these records is finished from what N kept
+   locally, as at setup.
 4. Other accounts see the reset (no `chain`, so "@a started over with new keys", §4.7); once
    their people accept it, their devices grant their audience keys and space epochs again, by
    the usual rules, so A gets its shared chats back as far as `history` allows and reads its

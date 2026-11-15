@@ -221,3 +221,9 @@ acceptance.
 | P1-4 | Signatures from before a reset contradict first pinning | Confirmed | §4.2 (`GET /accounts/{id}/keys` since the last reset), §4.7 Pinning and Before a reset, §4.11 Older epochs are for reading; D-256, D-257 |
 | P1-5 | The server lets `prev` and `chain` be null on an ordinary rotation | Confirmed | §4.8 `key.root` server checks; D-257 |
 | P3-6 | A rotation between redeem and certificate strands a linked device | Confirmed | §5.2 step 5 (approval instead of a certificate under the older root); D-257 |
+| P3-2 | An interrupted sign-out isn't finished, since its root is already current | Confirmed | §4.11 Restatement (what isn't stated under the current root is due), §5.6 step 5; D-254 |
+| P3-1 | One dishonest friend and the operator break the threshold | Confirmed | §4.9 One code per friend, §5.8 steps 4 and 5; D-258 |
+| P3-3 | Friend recovery skips certifying the new device and deletes the request too early | Confirmed | §5.8 step 7 (order); D-258 |
+| P3-4 | A split takes the code's anchor; replaced recovery keys still get wraps | Confirmed | §4.2 Recovery keys, §4.9 recovery secret, §5.6 steps 2 and 6, §5.8 step 7; D-257 (`revoked`), D-258 |
+| P3-5 | A new code comes after the rotation; a reset or setup can stop before its code | Confirmed | §5.1 step 4, §5.6 step 6 (before step 2), §5.9 step 3, §4.2 ("Finish setting up your recovery code"); D-258 |
+| P3-7 | §5.8 counts a notice the operator can withhold; an admin-invited device can be told the account is plain | Confirmed (wording) | §5.8 last paragraph, §1.1, §1.3 step 2; D-258 |
