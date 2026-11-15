@@ -100,7 +100,7 @@ async fn status(
     local_only(&peer, &headers)?;
     let cfg = &s.cfg;
     let needs_setup = {
-        let conn = s.db();
+        let conn = s.db.read(crate::metrics::current_class());
         conn.query_row("SELECT count(*) = 0 FROM account", [], |r| r.get::<_, bool>(0)).map_err(anyhow::Error::from)?
     };
     let lan = cfg.server.lan_listen.as_deref();
@@ -125,7 +125,7 @@ async fn setup(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     local_only(&peer, &headers)?;
-    let conn = s.db();
+    let conn = s.db.write(crate::metrics::current_class());
     let empty: bool =
         conn.query_row("SELECT count(*) = 0 FROM account", [], |r| r.get(0)).map_err(anyhow::Error::from)?;
     if !empty {
@@ -165,7 +165,7 @@ async fn settings(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     local_only(&peer, &headers)?;
     {
-        let conn = s.db();
+        let conn = s.db.write(crate::metrics::current_class());
         let token = crate::auth::bearer(&headers)
             .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "unauthorized", "sign in first".into()))?;
         let who =

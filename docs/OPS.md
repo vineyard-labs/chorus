@@ -64,6 +64,7 @@ distributor; no second ntfy.
 listen = "127.0.0.1:5250"
 # lan_listen = "0.0.0.0:5251"             # Chorus Home only (D-071, HOME.md): TLS for phones on the wifi
 # metrics = true                          # GET /api/v1/metrics for an admin session (§7); off by default
+# db_readers = 2                          # read-only WAL pool, 1..16; 2 MiB page cache per reader
 public_url = "https://chorus.vayne.garden"
 data_dir = "C:/Users/pcuser/selfhost/chorus/data"
 
@@ -168,10 +169,19 @@ chorus-server migrate                   # run pending schema migrations (also au
 - Optional Prometheus `GET /api/v1/metrics` (Advanced; `[server] metrics = true`, off by default and
   then a 404). Same guard as `/admin/health`: an admin device's session token as the bearer, so
   Caddy can stay public and no ordinary account or anonymous caller reads it. Aggregates only (API.md §8
-  lists them): database lock wait and hold by class, peers and sockets, catch-up time and size,
+  lists them): database writer wait and hold by class, reader pool wait and snapshot hold by class,
+  peers and sockets, catch-up time and size,
   socket queue depth, digest, fan-out and push timings, ingest counters, blob bytes, memory, disk.
   The counters are always collected (a few atomic adds per event); the setting only serves them.
   `curl -s -H "Authorization: Bearer $TOKEN" https://host/api/v1/metrics`.
+  The existing `chorus_db_lock_{wait,hold}_seconds` histograms measure the writer; the new
+  `chorus_db_reader_{wait,hold}_seconds` histograms measure pooled readers, with the same fixed
+  `class` labels. An in-memory database has no WAL pool and reports its reads on the writer.
+  Catch-up/registration/fan-out stay on the writer in G2. Session refreshes (once a minute) and
+  every API-token use still write bookkeeping: those requests take the writer and revalidate
+  credentials after returning their initial reader, retaining the writer for their remaining DB work.
+  Blob GET/HEAD also retain the writer because they can repair upload completion metadata.
+  Front/search/feed/stream reads that can rebuild a stale named-front cache also use the writer.
 
 ## 8. Dev setup (for agents)
 

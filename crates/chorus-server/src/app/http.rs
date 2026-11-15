@@ -213,7 +213,7 @@ struct RedeemIn {
 
 async fn redeem(State(s): State<AppState>, Json(b): Json<RedeemIn>) -> Result<Response, ApiError> {
     let e = {
-        let mut conn = s.db();
+        let mut conn = s.db.write(crate::metrics::current_class());
         auth::redeem(&mut conn, &b.code, &b.device, b.account.as_ref(), now_ms(), s.session_ttl())?
     };
     Ok((StatusCode::CREATED, Json(e)).into_response())
@@ -227,7 +227,7 @@ struct PeekIn {
 /// What an invite is for, before using it (D-093): onboarding asks "system or just you?" only for
 /// new accounts. Under the sign-in rate limit, like redeeming.
 async fn peek_invite(State(s): State<AppState>, Json(b): Json<PeekIn>) -> Result<Json<serde_json::Value>, ApiError> {
-    let peek = auth::peek_invite(&s.db(), &b.code, now_ms())?;
+    let peek = auth::peek_invite(&s.db.read(crate::metrics::current_class()), &b.code, now_ms())?;
     let mut out = json!({ "kind": peek.kind });
     // a device link names its account (D-153), so a signed-out device can tell it is its own
     if let Some(account) = peek.account_id {
@@ -242,7 +242,7 @@ struct ChallengeIn {
 }
 
 async fn challenge(State(s): State<AppState>, Json(b): Json<ChallengeIn>) -> Result<Json<serde_json::Value>, ApiError> {
-    let nonce = auth::challenge(&s.db(), &b.device_id, now_ms())?;
+    let nonce = auth::challenge(&s.db.write(crate::metrics::current_class()), &b.device_id, now_ms())?;
     Ok(Json(json!({"nonce": nonce, "instance_id": s.instance_id})))
 }
 
@@ -256,7 +256,8 @@ struct SessionIn {
 async fn session(State(s): State<AppState>, Json(b): Json<SessionIn>) -> Result<Response, ApiError> {
     let ttl = s.session_ttl();
     let now = now_ms();
-    let token = match auth::verify(&s.db(), &b.device_id, &b.nonce, &b.signature, &s.instance_id, now, ttl) {
+    let conn = s.db.write(crate::metrics::current_class());
+    let token = match auth::verify(&conn, &b.device_id, &b.nonce, &b.signature, &s.instance_id, now, ttl) {
         Ok(token) => token,
         // D-152: the error, plus when it was signed out and when it erases its copy
         Err(e @ AuthError::SignedOut { at, wipe_at }) => {
@@ -268,8 +269,7 @@ async fn session(State(s): State<AppState>, Json(b): Json<SessionIn>) -> Result<
         }
         Err(e) => return Err(e.into()),
     };
-    let is_admin: bool = s
-        .db()
+    let is_admin: bool = conn
         .query_row(
             "SELECT a.is_admin FROM account a JOIN device d ON d.account_id = a.id WHERE d.id = ?1",
             [&b.device_id],
@@ -289,8 +289,8 @@ async fn emoji_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    auth::authenticate(&conn, bearer(&headers)?, now_ms(), s.session_ttl())?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    s.authenticate(&mut conn, bearer(&headers)?, now_ms())?;
     let mut stmt = conn
         .prepare(
             "SELECT id, name, aliases, category, blob_hash, is_animated FROM custom_emoji
@@ -321,8 +321,8 @@ async fn device_invite(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let now = now_ms();
-    let conn = s.db();
-    let who = auth::authenticate(&conn, bearer(&headers)?, now, s.session_ttl())?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let who = s.authenticate(&mut conn, bearer(&headers)?, now)?;
     let code = auth::create_invite(
         &conn,
         auth::InviteKind::Device,
@@ -359,8 +359,8 @@ async fn device_revoke(
     } else {
         serde_json::from_slice(&body).map_err(|e| ApiError(StatusCode::BAD_REQUEST, "bad_request", e.to_string()))?
     };
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     if id == me.device_id {
         return Err(ApiError(StatusCode::BAD_REQUEST, "bad_request", "this is the device you're using".into()));
     }
@@ -397,16 +397,16 @@ impl From<FollowError> for ApiError {
     }
 }
 
-fn who(s: &AppState, conn: &Connection, headers: &axum::http::HeaderMap) -> Result<auth::Authed, ApiError> {
-    Ok(auth::authenticate(conn, bearer(headers)?, now_ms(), s.session_ttl())?)
+fn who(s: &AppState, conn: &mut db::Guard<'_>, headers: &axum::http::HeaderMap) -> Result<auth::Authed, ApiError> {
+    Ok(s.authenticate(conn, bearer(headers)?, now_ms())?)
 }
 
 async fn follows_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     Ok(Json(follows::list(&conn, &me.account_id)?))
 }
 
@@ -421,8 +421,8 @@ async fn follow_request(
     headers: axum::http::HeaderMap,
     Json(b): Json<FollowIn>,
 ) -> Result<Response, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     let asked = follows::ask(&conn, &me.account_id, &b.target, now_ms())?;
     if let Some(o) = asked.op {
         fan_out(&s, &conn, &[o], None)?;
@@ -438,8 +438,8 @@ async fn follow_prefs(
     Path(id): Path<String>,
     Json(prefs): Json<serde_json::Value>,
 ) -> Result<StatusCode, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     let o = follows::set_prefs(&conn, &me.account_id, &id, prefs, now_ms())?;
     fan_out(&s, &conn, &[o], None)?;
     Ok(StatusCode::NO_CONTENT)
@@ -451,8 +451,8 @@ async fn follow_view(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     crate::notifier::view_of_follower(&conn, &me.account_id, &id)?
         .map(Json)
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "not one of your followers".into()))
@@ -463,8 +463,8 @@ async fn follow_end(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     if let Some(o) = follows::end(&conn, &me.account_id, &id, now_ms())? {
         fan_out(&s, &conn, &[o], None)?;
     }
@@ -477,7 +477,7 @@ async fn push_register(
     headers: axum::http::HeaderMap,
     Json(b): Json<crate::push::Registration>,
 ) -> Result<StatusCode, ApiError> {
-    who(&s, &s.db(), &headers)?;
+    who(&s, &mut s.db.read(crate::metrics::current_class()), &headers)?;
     if let Some(token) = b.endpoint.trim().strip_prefix("fcm:") {
         // an FCM token, sent through Google's API, never as a URL (fcm.rs)
         if crate::fcm::get().is_none() {
@@ -496,8 +496,8 @@ async fn push_register(
         .await
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, "bad_request", e))?;
     }
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     crate::push::register(&conn, &me.device_id, &b)
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, "bad_request", e.to_string()))?;
     Ok(StatusCode::NO_CONTENT)
@@ -505,12 +505,12 @@ async fn push_register(
 
 /// The server's VAPID public key, for a browser's `pushManager.subscribe` (push.rs).
 async fn push_vapid(State(s): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
-    Ok(Json(json!({"public_key": crate::push::vapid_public(&s.db())?})))
+    Ok(Json(json!({"public_key": crate::push::vapid_public(&s.db.write(crate::metrics::current_class()))?})))
 }
 
 async fn push_unregister(State(s): State<AppState>, headers: axum::http::HeaderMap) -> Result<StatusCode, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     crate::push::unregister(&conn, &me.device_id)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -518,8 +518,8 @@ async fn push_unregister(State(s): State<AppState>, headers: axum::http::HeaderM
 /// Send a test notification to this device only (push.rs `prepare_test`).
 async fn push_test(State(s): State<AppState>, headers: axum::http::HeaderMap) -> Result<StatusCode, ApiError> {
     let outbound = {
-        let conn = s.db();
-        let me = who(&s, &conn, &headers)?;
+        let mut conn = s.db.write(crate::metrics::current_class());
+        let me = who(&s, &mut conn, &headers)?;
         crate::push::prepare_test(&conn, &me.account_id, &me.device_id)?
     };
     let Some(o) = outbound else {
@@ -527,7 +527,7 @@ async fn push_test(State(s): State<AppState>, headers: axum::http::HeaderMap) ->
         return Err(ApiError(StatusCode::CONFLICT, "no_push", message));
     };
     let sent = crate::push::send(&o, s.cfg.security.webhook_targets(), s.cfg.push.ntfy_url.as_deref()).await;
-    crate::push::record(&s.db(), &o.device_id, &sent)?;
+    crate::push::record(&s.db.write(crate::metrics::current_class()), &o.device_id, &sent)?;
     match sent {
         crate::push::Sent::Ok => Ok(StatusCode::NO_CONTENT),
         crate::push::Sent::Gone => {
@@ -592,15 +592,15 @@ impl From<crate::api_data::DataError> for ApiError {
 
 fn principal(
     s: &AppState,
-    conn: &Connection,
+    conn: &mut db::Guard<'_>,
     headers: &axum::http::HeaderMap,
 ) -> Result<crate::api_data::Principal, ApiError> {
-    Ok(crate::api_data::principal(conn, bearer(headers)?, now_ms(), s.session_ttl())?)
+    Ok(s.principal(conn, bearer(headers)?, now_ms())?)
 }
 
 /// Admin endpoints take a signed-in device of an admin account (not API tokens).
-fn require_admin(s: &AppState, conn: &Connection, headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
-    let who = auth::authenticate(conn, bearer(headers)?, now_ms(), s.session_ttl())?;
+fn require_admin(s: &AppState, conn: &mut db::Guard<'_>, headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
+    let who = s.authenticate(conn, bearer(headers)?, now_ms())?;
     let is_admin: bool = conn
         .query_row("SELECT is_admin FROM account WHERE id=?1", [&who.account_id], |r| r.get(0))
         .map_err(anyhow::Error::from)?;
@@ -614,12 +614,16 @@ async fn admin_health(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let mut health = {
-        let conn = s.db();
-        require_admin(&s, &conn, &headers)?;
-        let connected = s.peers.lock().unwrap_or_else(|e| e.into_inner()).len();
-        crate::health::snapshot(&conn, &s.cfg, connected)?
-    };
+    let worker = s.clone();
+    let class = crate::metrics::current_class();
+    let mut health = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, ApiError> {
+        let mut conn = worker.db.read(class);
+        require_admin(&worker, &mut conn, &headers)?;
+        let connected = worker.peers.lock().unwrap_or_else(|e| e.into_inner()).len();
+        Ok(crate::health::snapshot(&conn, &worker.cfg, connected)?)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
     if let Some(url) = &s.cfg.push.ntfy_url {
         let reachable = reqwest::Client::new()
             .head(url)
@@ -641,12 +645,13 @@ async fn metrics_text(State(s): State<AppState>, headers: axum::http::HeaderMap)
         return Err(ApiError(StatusCode::NOT_FOUND, "not_found", "no such route".into()));
     }
     let peers = s.peers.lock().unwrap_or_else(|e| e.into_inner()).len();
-    let live = {
-        let conn = s.db_as(Class::Other);
-        require_admin(&s, &conn, &headers)?;
+    // Counting a large op log belongs on the blocking pool, like the existing export reads.
+    let live = tokio::task::spawn_blocking(move || -> Result<crate::metrics::Live, ApiError> {
+        let mut conn = s.db.read(Class::Other);
+        require_admin(&s, &mut conn, &headers)?;
         let size = |p: std::path::PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
         let db_path = s.cfg.db_path();
-        crate::metrics::Live {
+        Ok(crate::metrics::Live {
             peers,
             queue_max: s
                 .queues
@@ -662,8 +667,10 @@ async fn metrics_text(State(s): State<AppState>, headers: axum::http::HeaderMap)
                 .query_row("SELECT count(*) FROM op WHERE status='applied'", [], |r| r.get(0))
                 .map_err(anyhow::Error::from)?,
             disk_free: crate::export_job::free_space(&s.cfg.server.data_dir),
-        }
-    };
+        })
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
     let body = crate::metrics::render(&live);
     Ok(([(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], body).into_response())
 }
@@ -673,8 +680,8 @@ async fn admin_reconcile_close(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<StatusCode, ApiError> {
-    let conn = s.db();
-    require_admin(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    require_admin(&s, &mut conn, &headers)?;
     crate::reconcile::close(&conn)?;
     tracing::info!("restore window closed from the admin view");
     Ok(StatusCode::NO_CONTENT)
@@ -682,8 +689,8 @@ async fn admin_reconcile_close(
 
 async fn export_ops(State(s): State<AppState>, headers: axum::http::HeaderMap) -> Result<Response, ApiError> {
     let p = {
-        let conn = s.db();
-        let p = principal(&s, &conn, &headers)?;
+        let mut conn = s.db.read(crate::metrics::current_class());
+        let p = principal(&s, &mut conn, &headers)?;
         if !p.allows("export") {
             return Err(crate::api_data::DataError::Scope("export").into());
         }
@@ -713,8 +720,8 @@ async fn export_csv(
     Path(name): Path<String>,
 ) -> Result<Response, ApiError> {
     let p = {
-        let conn = s.db();
-        let p = principal(&s, &conn, &headers)?;
+        let mut conn = s.db.read(crate::metrics::current_class());
+        let p = principal(&s, &mut conn, &headers)?;
         if !p.allows("export") {
             return Err(crate::api_data::DataError::Scope("export").into());
         }
@@ -757,8 +764,8 @@ async fn export_start(
         return Err(ApiError(StatusCode::BAD_REQUEST, "bad_request", "kind must be \"full\"".into()));
     }
     let (id, account) = {
-        let conn = s.db();
-        let p = principal(&s, &conn, &headers)?;
+        let mut conn = s.db.write(crate::metrics::current_class());
+        let p = principal(&s, &mut conn, &headers)?;
         if !p.allows("export") {
             return Err(crate::api_data::DataError::Scope("export").into());
         }
@@ -778,8 +785,9 @@ async fn export_start(
         let jid = job.clone();
         let built = tokio::task::spawn_blocking(move || {
             let reader = crate::exports::read_snapshot(&worker.cfg.db_path())?;
-            let mut progress =
-                |p: &crate::export_job::Progress| crate::export_job::report(&worker.db(), &jid, p).unwrap_or(false);
+            let mut progress = |p: &crate::export_job::Progress| {
+                crate::export_job::report(&worker.db.write(crate::metrics::current_class()), &jid, p).unwrap_or(false)
+            };
             crate::export_job::build(&worker.cfg, &reader, &jid, &account, now_ms(), &mut progress)
         })
         .await;
@@ -791,7 +799,9 @@ async fn export_start(
         if let Err(e) = &outcome {
             tracing::warn!(job = %job, error = %e, "export failed");
         }
-        if let Err(e) = crate::export_job::finish(&st.db(), &job, outcome, now_ms()) {
+        if let Err(e) =
+            crate::export_job::finish(&st.db.write(crate::metrics::current_class()), &job, outcome, now_ms())
+        {
             tracing::error!(job = %job, error = %e, "export: can't record the outcome");
         }
     });
@@ -800,8 +810,8 @@ async fn export_start(
 
 /// The account's latest export job (the web page picks up where it was), or 204.
 async fn export_latest(State(s): State<AppState>, headers: axum::http::HeaderMap) -> Result<Response, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     if !p.allows("export") {
         return Err(crate::api_data::DataError::Scope("export").into());
     }
@@ -816,8 +826,8 @@ async fn job_get(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     if !p.allows("export") {
         return Err(crate::api_data::DataError::Scope("export").into());
     }
@@ -832,8 +842,8 @@ async fn job_delete(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     if !p.allows("export") {
         return Err(crate::api_data::DataError::Scope("export").into());
     }
@@ -859,7 +869,7 @@ async fn export_download(
     headers: axum::http::HeaderMap,
 ) -> Response {
     use axum::http::{HeaderValue, header};
-    let found = crate::export_job::download(&s.db(), &s.cfg, &id, &q.key);
+    let found = crate::export_job::download(&s.db.read(crate::metrics::current_class()), &s.cfg, &id, &q.key);
     let Ok(Some((path, name))) = found else {
         return ApiError(StatusCode::NOT_FOUND, "not_found", "no such export (or it has expired)".into())
             .into_response();
@@ -902,7 +912,11 @@ async fn export_download(
                 Ok(_) => {
                     let left = left - buf.len() as u64;
                     if left == 0 && whole_tail {
-                        let _ = crate::export_job::downloaded(&st.db(), &job, now_ms());
+                        let _ = crate::export_job::downloaded(
+                            &st.db.write(crate::metrics::current_class()),
+                            &job,
+                            now_ms(),
+                        );
                     }
                     Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)), (file, left)))
                 }
@@ -930,8 +944,8 @@ async fn export_download(
 
 async fn export_sqlite(State(s): State<AppState>, headers: axum::http::HeaderMap) -> Result<Response, ApiError> {
     let p = {
-        let conn = s.db();
-        let p = principal(&s, &conn, &headers)?;
+        let mut conn = s.db.read(crate::metrics::current_class());
+        let p = principal(&s, &mut conn, &headers)?;
         if !p.allows("export") {
             return Err(crate::api_data::DataError::Scope("export").into());
         }
@@ -967,8 +981,8 @@ async fn tokens_create(
     headers: axum::http::HeaderMap,
     Json(b): Json<TokenIn>,
 ) -> Result<Response, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     let v = crate::api_data::create_token(&conn, &p, &b.name, &b.scopes, now_ms())?;
     Ok((StatusCode::CREATED, Json(v)).into_response())
 }
@@ -977,8 +991,8 @@ async fn tokens_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     Ok(Json(crate::api_data::list_tokens(&conn, &p)?))
 }
 
@@ -987,8 +1001,8 @@ async fn tokens_revoke(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     crate::api_data::revoke_token(&conn, &p, &id, now_ms())?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1007,8 +1021,9 @@ async fn front_now(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    // fronts::current may repair a stale named-front projection.
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     Ok(Json(crate::api_data::current_front(&conn, &p)?))
 }
 
@@ -1017,8 +1032,9 @@ async fn front_switches(
     headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<crate::api_fronts::SwitchQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    // fronts::current may repair a stale named-front projection.
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     Ok(Json(crate::api_fronts::switches(&conn, &p, &q)?))
 }
 
@@ -1027,8 +1043,9 @@ async fn front_intervals(
     headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<crate::api_fronts::IntervalQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    // fronts::current may repair a stale named-front projection.
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     Ok(Json(crate::api_fronts::intervals(&conn, &p, &q)?))
 }
 
@@ -1036,8 +1053,8 @@ async fn members_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     Ok(Json(crate::api_data::members(&conn, &p)?))
 }
 
@@ -1046,8 +1063,9 @@ async fn search_messages(
     headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<crate::search::MessageQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    // fronts::current may repair a stale named-front projection.
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     Ok(Json(crate::search::messages(&conn, &p, &q)?))
 }
 
@@ -1056,8 +1074,8 @@ async fn search_posts(
     headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<crate::posts::PostSearch>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     Ok(Json(crate::posts::search(&conn, &p, &q)?))
 }
 
@@ -1066,8 +1084,8 @@ async fn feeds_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     Ok(Json(crate::feeds::list(&conn, &p)?))
 }
 
@@ -1077,8 +1095,9 @@ async fn feed_items(
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<crate::feeds::ItemsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    // fronts::current may repair a stale named-front projection.
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     crate::feeds::items(&conn, &p, &id, &q)?.map(Json).ok_or_else(|| not_found("feed"))
 }
 
@@ -1087,8 +1106,9 @@ async fn search_message(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    // fronts::current may repair a stale named-front projection.
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     let message = crate::search_view::CurrentView::new(&conn, &p)?
         .card(&id)?
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "message unavailable".into()))?;
@@ -1104,8 +1124,8 @@ async fn space_channels(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     Ok(Json(crate::messages::channels(&conn, &p, &id)?.ok_or_else(|| not_found("space"))?))
 }
 
@@ -1115,8 +1135,8 @@ async fn channel_messages(
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<crate::messages::Page>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     Ok(Json(crate::messages::list(&conn, &p, &id, &q)?.ok_or_else(|| not_found("channel"))?))
 }
 
@@ -1126,8 +1146,8 @@ async fn channel_reads(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     let body = crate::receipts::reads(&conn, &p, &id)?.ok_or_else(|| not_found("channel"))?;
     Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
 }
@@ -1138,8 +1158,8 @@ async fn message_thread(
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<crate::messages::Page>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     Ok(Json(crate::messages::thread(&conn, &p, &id, &q)?.ok_or_else(|| not_found("message"))?))
 }
 
@@ -1148,8 +1168,8 @@ async fn message_revisions(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     Ok(Json(crate::messages::revisions(&conn, &p, &id)?.ok_or_else(|| not_found("message"))?))
 }
 
@@ -1159,8 +1179,8 @@ async fn channel_send(
     Path(id): Path<String>,
     Json(b): Json<crate::messages::MessageIn>,
 ) -> Result<Response, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     let o = crate::messages::send(&conn, &p, &id, &b, now_ms())?.ok_or_else(|| not_found("channel"))?;
     fan_out(&s, &conn, std::slice::from_ref(&o), None)?;
     let message = crate::messages::one(&conn, &p, o.entity().unwrap_or_default())?;
@@ -1173,7 +1193,7 @@ async fn channel_send(
 /// Posts a device can read, or (API tokens with `read:posts`) the token's own account's.
 fn posts_principal(
     s: &AppState,
-    conn: &Connection,
+    conn: &mut db::Guard<'_>,
     headers: &axum::http::HeaderMap,
 ) -> Result<crate::api_data::Principal, ApiError> {
     let p = principal(s, conn, headers)?;
@@ -1188,8 +1208,8 @@ async fn posts_list(
     headers: axum::http::HeaderMap,
     axum::extract::Query(mut q): axum::extract::Query<crate::posts::PostQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = posts_principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = posts_principal(&s, &mut conn, &headers)?;
     if !p.is_device() {
         if q.account.as_deref().is_some_and(|a| a != p.account_id) {
             return Ok(Json(json!({"items": []})));
@@ -1212,8 +1232,8 @@ async fn posts_activity(
     headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<ActivityQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = posts_principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = posts_principal(&s, &mut conn, &headers)?;
     if !p.is_device() {
         return Ok(Json(json!({"items": [], "reply_counts": {}, "reactions": {}})));
     }
@@ -1231,8 +1251,8 @@ async fn post_one(
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<PostDetailQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = posts_principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = posts_principal(&s, &mut conn, &headers)?;
     let own_only = !p.is_device();
     let mut item = crate::posts::one(&conn, &p.account_id, &id)?
         .filter(|item| !own_only || item["account_id"].as_str() == Some(p.account_id.as_str()))
@@ -1282,8 +1302,8 @@ async fn post_revisions(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = posts_principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = posts_principal(&s, &mut conn, &headers)?;
     let own_only = !p.is_device();
     let item = crate::posts::one(&conn, &p.account_id, &id)?
         .filter(|item| !own_only || item["account_id"].as_str() == Some(p.account_id.as_str()))
@@ -1318,8 +1338,8 @@ async fn profile_one(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     crate::api_journal::profile(&conn, &p, &id)?.map(Json).ok_or_else(|| not_found("member"))
 }
 
@@ -1327,8 +1347,8 @@ async fn lists_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     Ok(Json(crate::api_journal::lists(&conn, &p)?))
 }
 
@@ -1338,8 +1358,8 @@ async fn list_timeline(
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<crate::api_journal::TimelineQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     crate::api_journal::list_timeline(&conn, &p, &id, &q)?.map(Json).ok_or_else(|| not_found("list"))
 }
 
@@ -1349,8 +1369,8 @@ async fn front_switch(
     headers: axum::http::HeaderMap,
     Json(b): Json<crate::api_writes::SwitchIn>,
 ) -> Result<Response, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     let o = crate::api_writes::switch(&conn, &p, &b, now_ms())?;
     fan_out(&s, &conn, std::slice::from_ref(&o), None)?;
     let mut v = json!({"switch_id": o.entity_id, "op_id": o.id, "occurred_at": o.occurred_at});
@@ -1391,8 +1411,8 @@ async fn spaces_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     Ok(Json(crate::spaces::list(&conn, &me.account_id)?))
 }
 
@@ -1401,8 +1421,8 @@ async fn spaces_create(
     headers: axum::http::HeaderMap,
     Json(b): Json<SpaceIn>,
 ) -> Result<Response, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     let (id, ops) = crate::spaces::create(&conn, &me.account_id, &b.kind, b.name.as_deref(), &b.accounts, now_ms())?;
     let created = !ops.is_empty();
     fan_out(&s, &conn, &ops, None)?;
@@ -1416,8 +1436,8 @@ async fn spaces_add(
     Path(id): Path<String>,
     Json(b): Json<AccountsIn>,
 ) -> Result<StatusCode, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     let ops = crate::spaces::add(&conn, &me.account_id, &id, &b.accounts, now_ms())?;
     fan_out(&s, &conn, &ops, None)?;
     Ok(StatusCode::NO_CONTENT)
@@ -1428,8 +1448,8 @@ async fn spaces_leave(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     let ops = crate::spaces::leave(&conn, &me.account_id, &id, now_ms())?;
     fan_out(&s, &conn, &ops, None)?;
     Ok(StatusCode::NO_CONTENT)
@@ -1440,8 +1460,8 @@ async fn spaces_authors(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     Ok(Json(crate::spaces::authors(&conn, &me.account_id, &id)?))
 }
 
@@ -1451,16 +1471,16 @@ async fn spaces_fronts(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     Ok(Json(crate::space_fronts::list(&conn, &me.account_id, &id)?))
 }
 
 // ─── more reads (api_reads.rs) ───────────────────────────────────────────────
 
 async fn me(State(s): State<AppState>, headers: axum::http::HeaderMap) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     Ok(Json(crate::api_reads::me(&conn, &p)?))
 }
 
@@ -1469,8 +1489,8 @@ async fn member_one(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     crate::api_reads::member(&conn, &p, &id)?
         .map(Json)
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "no such member".into()))
@@ -1480,8 +1500,8 @@ async fn groups_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     Ok(Json(crate::api_reads::groups(&conn, &p)?))
 }
 
@@ -1489,8 +1509,8 @@ async fn fields_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     Ok(Json(crate::api_reads::fields(&conn, &p)?))
 }
 
@@ -1498,8 +1518,8 @@ async fn states_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     Ok(Json(crate::api_reads::states(&conn, &p)?))
 }
 
@@ -1508,8 +1528,9 @@ async fn front_daily(
     headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<crate::api_fronts::DailyQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    // fronts::current may repair a stale named-front projection.
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     Ok(Json(crate::api_fronts::daily(&conn, &p, &q, now_ms())?))
 }
 
@@ -1518,8 +1539,9 @@ async fn front_reviews(
     headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<crate::api_fronts::ReviewQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    // fronts::current may repair a stale named-front projection.
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     Ok(Json(crate::api_fronts::reviews(&conn, &p, &q)?))
 }
 
@@ -1532,10 +1554,11 @@ async fn stream(
 ) -> Result<Response, ApiError> {
     use axum::response::sse::{Event, KeepAlive, Sse};
     let (account, first) = {
-        let conn = s.db();
+        // fronts::current may repair a stale named-front projection.
+        let mut conn = s.db.write(crate::metrics::current_class());
         let p = match q.token.as_deref() {
-            Some(t) => crate::api_data::principal(&conn, t, now_ms(), s.session_ttl())?,
-            None => principal(&s, &conn, &headers)?,
+            Some(t) => s.principal(&mut conn, t, now_ms())?,
+            None => principal(&s, &mut conn, &headers)?,
         };
         if !p.allows("stream") {
             return Err(crate::api_data::DataError::Scope("stream").into());
@@ -1616,8 +1639,8 @@ async fn notifications(
     headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<NotificationsQ>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     Ok(Json(crate::notifier::list_for(&conn, &me.account_id, Some(&me.device_id), q.after.unwrap_or(0), 100)?))
 }
 
@@ -1627,8 +1650,8 @@ async fn account_view(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     crate::notifier::follower_view(&conn, &me.account_id, &id)?
         .map(Json)
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "you don't follow this account".into()))
@@ -1640,8 +1663,8 @@ async fn account_members(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     Ok(Json(crate::profiles::members(&conn, &me.account_id, &id)?))
 }
 
@@ -1649,8 +1672,8 @@ async fn relationship_targets(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     Ok(Json(crate::profiles::targets(&conn, &me.account_id)?))
 }
 
@@ -1660,8 +1683,8 @@ async fn account_member(
     headers: axum::http::HeaderMap,
     Path((id, member)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     let mut profile = crate::profiles::profile(&conn, &me.account_id, &id, &member)?
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "this profile isn't shared with you".into()))?;
     // whether this account hears about the member's posts (D-106)
@@ -1694,8 +1717,8 @@ async fn alert_request(
     headers: axum::http::HeaderMap,
     Path((id, member)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     let status = crate::post_alerts::request(&conn, &me.account_id, &id, &member, now_ms())?;
     Ok(Json(json!({"post_alerts": status})))
 }
@@ -1706,8 +1729,8 @@ async fn alert_cancel(
     headers: axum::http::HeaderMap,
     Path((_id, member)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     crate::post_alerts::cancel(&conn, &me.account_id, &member)?;
     Ok(Json(json!({"post_alerts": crate::post_alerts::status(&conn, &me.account_id, &member)?})))
 }
@@ -1724,8 +1747,8 @@ async fn person_alerts(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     let member = person_member_of(&conn, &me.account_id, &id)?;
     let status = crate::post_alerts::status(&conn, &me.account_id, &member)?;
     Ok(Json(json!({"member_id": member, "post_alerts": status})))
@@ -1737,8 +1760,8 @@ async fn person_alert_request(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     let member = person_member_of(&conn, &me.account_id, &id)?;
     let status = crate::post_alerts::request(&conn, &me.account_id, &id, &member, now_ms())?;
     Ok(Json(json!({"member_id": member, "post_alerts": status})))
@@ -1749,8 +1772,8 @@ async fn person_alert_cancel(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     let member = person_member_of(&conn, &me.account_id, &id)?;
     crate::post_alerts::cancel(&conn, &me.account_id, &member)?;
     Ok(Json(json!({"member_id": member, "post_alerts": crate::post_alerts::status(&conn, &me.account_id, &member)?})))
@@ -1761,8 +1784,8 @@ async fn alerts_incoming(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     Ok(Json(crate::post_alerts::incoming(&conn, &me.account_id)?))
 }
 
@@ -1772,8 +1795,8 @@ async fn alert_approve(
     headers: axum::http::HeaderMap,
     Path((member, account)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     crate::post_alerts::decide(&conn, &me.account_id, &account, &member, true, now_ms())?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1784,8 +1807,8 @@ async fn alert_decline(
     headers: axum::http::HeaderMap,
     Path((member, account)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    let conn = s.db();
-    let me = who(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let me = who(&s, &mut conn, &headers)?;
     crate::post_alerts::decide(&conn, &me.account_id, &account, &member, false, now_ms())?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1808,8 +1831,8 @@ async fn webhooks_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.read(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     Ok(Json(crate::webhooks::list(&conn, &p)?))
 }
 
@@ -1823,8 +1846,8 @@ async fn webhooks_create(
         .await
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, "bad_request", e))?
         .url;
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     let v = crate::webhooks::create(&conn, &p, url.as_str(), &b.events, now_ms())?;
     Ok((StatusCode::CREATED, Json(v)).into_response())
 }
@@ -1835,8 +1858,8 @@ async fn webhooks_update(
     Path(id): Path<String>,
     Json(b): Json<WebhookPatch>,
 ) -> Result<StatusCode, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     crate::webhooks::update(&conn, &p, &id, b.enabled, b.events.as_deref())?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1846,8 +1869,8 @@ async fn webhooks_remove(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let conn = s.db();
-    let p = principal(&s, &conn, &headers)?;
+    let mut conn = s.db.write(crate::metrics::current_class());
+    let p = principal(&s, &mut conn, &headers)?;
     crate::webhooks::remove(&conn, &p, &id)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1860,8 +1883,8 @@ async fn webhooks_test(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let d = {
-        let conn = s.db();
-        let p = principal(&s, &conn, &headers)?;
+        let mut conn = s.db.write(crate::metrics::current_class());
+        let p = principal(&s, &mut conn, &headers)?;
         crate::webhooks::test(&conn, &p, &id, now_ms())?
     };
     let outcome = crate::webhooks::send(&d, s.cfg.security.webhook_targets(), now_ms()).await;
@@ -1869,7 +1892,7 @@ async fn webhooks_test(
         Ok(st) => (Some(*st), None),
         Err((st, e)) => (*st, Some(e.clone())),
     };
-    s.db()
+    s.db.write(crate::metrics::current_class())
         .execute(
             "UPDATE webhook SET last_status = ?2, last_error = ?3 WHERE id = ?1",
             rusqlite::params![d.webhook_id, status, error],

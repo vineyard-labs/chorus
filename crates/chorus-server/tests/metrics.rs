@@ -1,6 +1,8 @@
 //! `GET /api/v1/metrics` (docs/OPS.md §7): off by default, admin sessions only, aggregate numbers
 //! that move with traffic, and nothing per-user in them.
 
+mod common;
+
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -14,6 +16,166 @@ use futures_util::{SinkExt, StreamExt};
 use p256::pkcs8::EncodePublicKey;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_rest_reads_bypass_the_writer_and_bookkeeping_still_writes() {
+    let dir = common::http_test_dir("metrics-wal");
+    let mut cfg = Config::default();
+    cfg.server.metrics = true;
+    cfg.server.data_dir = dir.clone();
+    let mut conn = db::open(&cfg.db_path()).unwrap();
+    db::migrate(&mut conn).unwrap();
+    let state = app::Shared::new(conn, cfg).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = listener.local_addr().unwrap().to_string();
+    let router = app::router(state.clone());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    let s = Server { base, state };
+    let admin = enrol(&s, 90, "poolowner").await;
+    let token = admin["session"].as_str().unwrap();
+    let before = metrics::parse(&scrape(&s, token).await.text().await.unwrap());
+    let http = reqwest::Client::new();
+    let members = format!("http://{}/api/v1/members", s.base);
+    {
+        // A deliberately held catch-up writer cannot prevent a fresh-session REST response.
+        let _writer = s.state.db.write(metrics::Class::Catchup);
+        let response = tokio::time::timeout(Duration::from_secs(2), http.get(&members).bearer_auth(token).send())
+            .await
+            .expect("REST reads must not wait for the writer")
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let _ = response.bytes().await.unwrap();
+    }
+    let ttl = s.state.cfg.limits.session_days as i64 * 86_400_000;
+    {
+        let writer = s.state.db.write(metrics::Class::Other);
+        writer
+            .execute(
+                "UPDATE session SET expires_at=?2 WHERE token_hash=?1",
+                rusqlite::params![auth::hash(token), chorus_server::now_ms() + ttl - 61_000],
+            )
+            .unwrap();
+        writer.execute("UPDATE device SET last_seen_at=0 WHERE id=?1", [admin["device_id"].as_str().unwrap()]).unwrap();
+    }
+    assert_eq!(http.get(&members).bearer_auth(token).send().await.unwrap().status(), 200);
+    {
+        let reader = s.state.db.read(metrics::Class::Other);
+        let seen: i64 = reader
+            .query_row("SELECT last_seen_at FROM device WHERE id=?1", [admin["device_id"].as_str().unwrap()], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(seen > 0, "a due refresh still writes the device touch");
+        let expires: i64 = reader
+            .query_row("SELECT expires_at FROM session WHERE token_hash=?1", [auth::hash(token)], |r| r.get(0))
+            .unwrap();
+        assert!(expires > chorus_server::now_ms() + ttl - 5_000);
+    }
+    let created = http
+        .post(format!("http://{}/api/v1/tokens", s.base))
+        .bearer_auth(token)
+        .json(&json!({"name":"test", "scopes":["read:members"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let api: Value = created.json().await.unwrap();
+    assert_eq!(http.get(&members).bearer_auth(api["token"].as_str().unwrap()).send().await.unwrap().status(), 200);
+    {
+        let reader = s.state.db.read(metrics::Class::Other);
+        let used: Option<i64> = reader
+            .query_row("SELECT last_used_at FROM api_token WHERE id=?1", [api["id"].as_str().unwrap()], |r| r.get(0))
+            .unwrap();
+        assert!(used.is_some(), "API-token reads retain last_used_at writes");
+    }
+    {
+        // Releasing a writer held across an await must not depend on Tokio's timer driver:
+        // the request intentionally blocks one async worker while promoting its reader.
+        let state = s.state.clone();
+        let credential = token.to_owned();
+        let (ready_tx, ready) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let writer = state.db.write(metrics::Class::Other);
+            let expires = chorus_server::now_ms() + 250;
+            writer
+                .execute(
+                    "UPDATE session SET expires_at=?2 WHERE token_hash=?1",
+                    rusqlite::params![auth::hash(&credential), expires],
+                )
+                .unwrap();
+            let before = metrics::get().reader_hold[metrics::Class::RestRead as usize].count();
+            ready_tx.send(()).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while metrics::get().reader_hold[metrics::Class::RestRead as usize].count() == before
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let returned = metrics::get().reader_hold[metrics::Class::RestRead as usize].count() > before;
+            while chorus_server::now_ms() <= expires {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(writer);
+            returned
+        });
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let expired = http.get(&members).bearer_auth(token).send().await.unwrap();
+        assert_eq!(expired.status(), 401, "expiry is rechecked after the writer wait");
+        let _ = expired.bytes().await.unwrap();
+        assert!(holder.join().unwrap(), "the refresh returned its reader before waiting for the writer");
+        s.state
+            .db
+            .write(metrics::Class::Other)
+            .execute(
+                "UPDATE session SET expires_at=?2 WHERE token_hash=?1",
+                rusqlite::params![auth::hash(token), chorus_server::now_ms() + ttl],
+            )
+            .unwrap();
+    }
+    {
+        let writer = s.state.db.write(metrics::Class::Other);
+        writer
+            .execute(
+                "INSERT INTO front_system_cache(account_id,projection_version,last_front_seq,projection,append_guard)
+             VALUES(?1,0,0,'{}','{}')",
+                [admin["account_id"].as_str().unwrap()],
+            )
+            .unwrap();
+    }
+    let front = http.get(format!("http://{}/api/v1/front", s.base)).bearer_auth(token).send().await.unwrap();
+    assert_eq!(front.status(), 200, "front reads retain their lazy cache repair");
+    let _ = front.bytes().await.unwrap();
+    {
+        let reader = s.state.db.read(metrics::Class::Other);
+        let stale: i64 = reader
+            .query_row("SELECT count(*) FROM front_system_cache WHERE projection_version=0", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stale, 0, "the invalid derived cache was repaired on the writer");
+    }
+    let text = scrape(&s, token).await.text().await.unwrap();
+    let after = metrics::parse(&text);
+    for metric in ["chorus_db_reader_wait_seconds", "chorus_db_reader_hold_seconds"] {
+        let count = format!("{metric}_count{{class=\"rest_read\"}}");
+        assert!(after[&count] > before[&count]);
+        assert_eq!(after[&format!("{metric}_bucket{{class=\"rest_read\",le=\"+Inf\"}}")], after[&count]);
+    }
+    for secret in [token, "poolowner", admin["account_id"].as_str().unwrap(), api["token"].as_str().unwrap()] {
+        assert!(!text.contains(secret));
+    }
+    drop(http);
+    s.state.shutdown();
+    stop.send(()).unwrap();
+    server.await.unwrap();
+    common::release(s.state, &dir).await;
+}
 
 struct Server {
     base: String,

@@ -5,6 +5,9 @@ use std::path::Path;
 use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension, params};
 
+mod pool;
+pub use pool::{Db, Guard};
+
 /// Forward-only migrations, applied in order. Never edit one that has shipped; add a new one.
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001_init", include_str!("../migrations/0001_init.sql")),

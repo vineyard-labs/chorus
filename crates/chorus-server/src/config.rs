@@ -37,6 +37,8 @@ pub struct Server {
     /// Serve `GET /api/v1/metrics` (Prometheus text, aggregate numbers only) to an admin
     /// account's session (OPS.md §7). Off by default: the route answers 404.
     pub metrics: bool,
+    /// Read-only WAL connections beside the single writer (D-164), 1..=16.
+    pub db_readers: usize,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -147,6 +149,7 @@ impl Default for Server {
             web_dir: None,
             android_dir: None,
             metrics: false,
+            db_readers: 2,
         }
     }
 }

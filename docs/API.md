@@ -606,8 +606,10 @@ POST /admin/reconcile/close             admin device session only; close the res
 POST /admin/rebuild                     rebuild projections from the op log (maintenance mode)
 ```
 
-`/metrics` answers `text/plain; version=0.0.4`: histograms of the database lock's wait and hold
-time by class (`catchup`, `ingest`, `rest_read`, `rest_write`, `notifier`, `blob`, `other`),
+`/metrics` answers `text/plain; version=0.0.4`: histograms of the database writer's wait and hold
+time (`chorus_db_lock_wait_seconds`, `chorus_db_lock_hold_seconds`) and the read pool's wait and
+snapshot hold time (`chorus_db_reader_wait_seconds`, `chorus_db_reader_hold_seconds`), each by
+class (`catchup`, `ingest`, `rest_read`, `rest_write`, `notifier`, `blob`, `other`),
 connected peers and open sockets (signed in or not), hello and catch-up duration and size, socket
 queue depth, digest time, fan-out time and peers visited, notification lag and push delivery time by
 transport (`fcm`, `webpush`, `ntfy`), ops accepted, duplicate and rejected, ingest batch time, blob

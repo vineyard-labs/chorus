@@ -351,6 +351,23 @@ pub(crate) fn bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
 }
 
 pub fn authenticate(conn: &Connection, token: &str, now: i64, ttl_ms: i64) -> Result<Authed, AuthError> {
+    let (who, touch) = check_session(conn, token, now, ttl_ms)?;
+    if touch {
+        conn.execute("UPDATE session SET expires_at = ?2 WHERE token_hash = ?1", params![hash(token), now + ttl_ms])?;
+        conn.execute("UPDATE device SET last_seen_at = ?2 WHERE id = ?1", params![who.device_id, now])?;
+    }
+    Ok(who)
+}
+
+/// Read-only credential check, including whether its existing sliding expiry needs refreshing.
+/// Shared-state readers use this before releasing their snapshot and taking the writer; the
+/// writer revalidates with `authenticate` so a revocation cannot race the promotion.
+pub(crate) fn check_session(
+    conn: &Connection,
+    token: &str,
+    now: i64,
+    ttl_ms: i64,
+) -> Result<(Authed, bool), AuthError> {
     let row: Option<(String, String, i64, Option<i64>)> = conn
         .query_row(
             "SELECT d.id, d.account_id, s.expires_at, d.revoked_at FROM session s JOIN device d ON d.id = s.device_id
@@ -368,11 +385,7 @@ pub fn authenticate(conn: &Connection, token: &str, now: i64, ttl_ms: i64) -> Re
     }
     // two writes on every request (most of them reads) only to move these on by a few seconds:
     // once a minute is as fresh as "last seen" and a sliding expiry need to be
-    if expires_at - ttl_ms <= now - TOUCH_EVERY_MS {
-        conn.execute("UPDATE session SET expires_at = ?2 WHERE token_hash = ?1", params![hash(token), now + ttl_ms])?;
-        conn.execute("UPDATE device SET last_seen_at = ?2 WHERE id = ?1", params![device_id, now])?;
-    }
-    Ok(Authed { account_id, device_id })
+    Ok((Authed { account_id, device_id }, expires_at - ttl_ms <= now - TOUCH_EVERY_MS))
 }
 
 /// How often a session's use moves its expiry and its device's `last_seen_at` on.

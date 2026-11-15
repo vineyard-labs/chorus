@@ -38,16 +38,17 @@ permissions) and devices take on content and reading.
 The live server held 2,571 ops on 2026-11-06, so none of this is felt today. Each row below grows
 with users, history or connected devices.
 
-The root is one connection behind one lock: `Shared.db: Mutex<Connection>`
-(`Shared` in `crates/chorus-server/src/app.rs`). DECISIONS §Versions already says "revisit with a writer
-thread + read pool if it contends".
+G1 measured the original single connection behind one lock. G2 replaces `Shared.db` with `Db`
+(`db/pool.rs`): one writer and a configurable read-only WAL pool. Catch-up, registration and
+fan-out deliberately retain the writer together; the remaining rows are G3 work. The historical
+DECISIONS §Versions note is closed by D-164/G2 (its text is owned by the orchestrator).
 
 | Where | What happens | Change |
 | --- | --- | --- |
-| `Shared` (`app.rs`), about 109 `s.db()` call sites | Every REST read, blob check, push, catch-up and notifier tick waits on one lock, taken on async worker threads (only 5 `spawn_blocking` uses) | One writer connection plus a pool of read-only WAL connections, behind a `Db` handle with `read(..)` and `write(..)` |
+| **Done, G2:** `Shared.db` (`app.rs`, `db/pool.rs`), 107 acquisitions | 47 reader sites and 60 writer sites; fresh-session REST reads use short consistent WAL snapshots; expiry refreshes, token-use bookkeeping, named-front cache repair and blob completion repair retain writer access | Two read-only readers by default, 2 MiB page cache each. The WAL HTTP regression completes `GET /members` while a catch-up writer is held; full-load comparison follows G1 in NOTES |
 | `visibility::visible_digest_in` (`visibility.rs:397`), `oplog::digest` (`oplog.rs:158`) | Every connect recomputes each scope's digest by walking that scope's whole op log. Cost is history × reconnects, and phones reconnect constantly | Keep digests incrementally per (scope, account), invalidated by the op kinds that already trigger a recheck |
 | `fan_out` (`app/sync.rs`, `fan_out`) | Every push loops over every connected device, with a `scopes_of` query per connected account and an `op_visible_to` query per (device, op) | Index peers by scope; recompute scopes only when a batch changes them; decide visibility once per account |
-| `run_socket` (`app/sync.rs`), `hello` (`app/sync.rs`) | A new device's whole catch-up is built into an unbounded queue while the lock is held, so every other request waits and memory is unbounded | Bounded channel; page the catch-up from a read snapshot; take the lock only for the tail and the peer registration |
+| `run_socket` (`app/sync.rs`), `hello` (`app/sync.rs`) | A new device's whole catch-up is built into an unbounded queue while the writer is held, so other writes wait and memory is unbounded | Bounded channel; page the catch-up from a read snapshot; take the lock only for the tail and the peer registration |
 | `get_blob` (`blobs.rs:425`) | A download reads the whole file (up to `max_blob_mb`, 100 MB) into memory with blocking IO | Stream the file |
 | `run_notifier` (`app/jobs.rs`) | Pushes are sent one at a time inside the 5 s tick; one slow endpoint delays the rest | Bounded concurrency with a timeout |
 
@@ -55,10 +56,12 @@ The incremental digest is the one to design carefully. An op's visibility can ch
 fact (a public send makes earlier edits readable, `backfill_for_public_send`), so the cache needs
 checking against a full recompute in the chaos test (SYNC §9.3).
 
-**Measure before changing anything.** OPS §7 lists an optional `/metrics`, but nothing in the
-server implements it. Wanted: lock wait and hold time, connected peers, catch-up duration, socket
-queue depth, push latency. `tests/perf.rs` covers only ingest and rebuild; add a many-devices
-load mode to the chaos harness.
+**Measurements.** G1 implemented `/metrics` and `tests/load.rs`; its preserved-seed 500k-op,
+500-account/1,500-device baseline is in NOTES, "Load baseline". G2 adds reader pool wait and
+snapshot hold metrics by class alongside the unchanged writer series. Health/metrics op-log
+counts now use `spawn_blocking`, like the existing exports; most other SQLite handlers still
+run on async workers. No pooled guard crosses an await. G2's repeated run belongs immediately
+after that baseline; the 2 M-op D-164 target remains for G3.
 
 **Structure (G2).** Shared state stays in `app.rs`; the router and HTTP handlers are in
 `app/http.rs`, the sync socket and ordered fan-out in `app/sync.rs`, and background jobs and

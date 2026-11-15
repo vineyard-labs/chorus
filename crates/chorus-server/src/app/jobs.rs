@@ -28,11 +28,16 @@ pub(super) fn run_webhooks(state: AppState, mut rx: mpsc::UnboundedReceiver<crat
             for d in due {
                 let state = state.clone();
                 tokio::spawn(async move {
-                    if !crate::webhooks::still_enabled(&state.db(), &d.webhook_id) {
+                    if !crate::webhooks::still_enabled(&state.db.read(crate::metrics::current_class()), &d.webhook_id) {
                         return;
                     }
                     let outcome = crate::webhooks::send(&d, state.cfg.security.webhook_targets(), now_ms()).await;
-                    match crate::webhooks::record(&state.db(), &d, &outcome, now_ms()) {
+                    match crate::webhooks::record(
+                        &state.db.write(crate::metrics::current_class()),
+                        &d,
+                        &outcome,
+                        now_ms(),
+                    ) {
                         Ok(Some(retry)) => {
                             let _ = state.hooks.send(retry);
                         }
@@ -59,7 +64,7 @@ fn run_notifier(state: AppState) {
             }
             let Some(state) = weak.upgrade() else { break };
             let pushes = {
-                let conn = state.db_as(Class::Notifier);
+                let conn = state.db.write(Class::Notifier);
                 // finished exports past their time (export_job.rs)
                 if let Err(e) = crate::export_job::expire(&conn, &state.cfg, now_ms()) {
                     tracing::error!(error = %e, "export expiry failed");
@@ -78,7 +83,7 @@ fn run_notifier(state: AppState) {
                 let started = std::time::Instant::now();
                 let sent = crate::push::send(&o, targets, ntfy.as_deref()).await;
                 crate::push::note_metrics(&o, &sent, started.elapsed());
-                if let Err(e) = crate::push::record(&state.db_as(Class::Notifier), &o.device_id, &sent) {
+                if let Err(e) = crate::push::record(&state.db.write(Class::Notifier), &o.device_id, &sent) {
                     tracing::error!(error = %e, "push: can't record outcome");
                 }
             }

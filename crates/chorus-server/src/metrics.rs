@@ -159,6 +159,8 @@ const OUTCOMES: [&str; 3] = ["ok", "gone", "failed"];
 pub struct Metrics {
     pub lock_wait: [Hist; 7],
     pub lock_hold: [Hist; 7],
+    pub reader_wait: [Hist; 7],
+    pub reader_hold: [Hist; 7],
     pub peers_unsigned: AtomicI64,
     pub peers_signed: AtomicI64,
     /// Whole `hello`s: authentication through the last catch-up page.
@@ -188,6 +190,8 @@ use std::sync::OnceLock;
 static METRICS: Metrics = Metrics {
     lock_wait: [const { Hist::time() }; 7],
     lock_hold: [const { Hist::time() }; 7],
+    reader_wait: [const { Hist::time() }; 7],
+    reader_hold: [const { Hist::time() }; 7],
     peers_unsigned: AtomicI64::new(0),
     peers_signed: AtomicI64::new(0),
     hello_seconds: Hist::time(),
@@ -274,15 +278,24 @@ pub fn render(live: &Live) -> String {
     header(
         &mut o,
         "chorus_db_lock_wait_seconds",
-        "Time spent waiting for the database lock, by what asked.",
+        "Time spent waiting for the database writer, by what asked.",
         "histogram",
     );
     for (c, name) in CLASSES {
         m.lock_wait[c as usize].write(&mut o, "chorus_db_lock_wait_seconds", &format!("class=\"{name}\""));
     }
-    header(&mut o, "chorus_db_lock_hold_seconds", "Time the database lock was held, by what held it.", "histogram");
+    header(&mut o, "chorus_db_lock_hold_seconds", "Time the database writer was held, by what held it.", "histogram");
     for (c, name) in CLASSES {
         m.lock_hold[c as usize].write(&mut o, "chorus_db_lock_hold_seconds", &format!("class=\"{name}\""));
+    }
+
+    header(&mut o, "chorus_db_reader_wait_seconds", "Time waiting for a pooled WAL reader, by class.", "histogram");
+    for (c, name) in CLASSES {
+        m.reader_wait[c as usize].write(&mut o, "chorus_db_reader_wait_seconds", &format!("class=\"{name}\""));
+    }
+    header(&mut o, "chorus_db_reader_hold_seconds", "Time a pooled WAL snapshot was held, by class.", "histogram");
+    for (c, name) in CLASSES {
+        m.reader_hold[c as usize].write(&mut o, "chorus_db_reader_hold_seconds", &format!("class=\"{name}\""));
     }
 
     gauge(&mut o, "chorus_peers", "Devices registered for live sync.", live.peers);
@@ -402,12 +415,12 @@ pub fn parse(text: &str) -> std::collections::BTreeMap<String, f64> {
 }
 
 // The lock class of the work the current task is doing (set per request by `app`'s middleware;
-// sockets and background tasks name theirs with `db_as`).
+// sockets and background tasks pass theirs to `Db::read` / `Db::write`).
 tokio::task_local! {
     pub static CLASS: Class;
 }
 
-/// The class in effect for [`crate::app::Shared::db`].
+/// The class in effect for a request's [`crate::db::Db`] access.
 pub fn current_class() -> Class {
     CLASS.try_with(|c| *c).unwrap_or(Class::Other)
 }

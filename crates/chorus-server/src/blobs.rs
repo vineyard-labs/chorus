@@ -258,7 +258,7 @@ pub async fn head_blob(
     h: HeaderMap,
 ) -> Result<Response, BlobError> {
     let dest = path(&s, &hash)?;
-    let conn = s.db();
+    let conn = s.db.write(crate::metrics::current_class());
     let me = authenticate(&s, &conn, &h)?;
     let Some(mut r) = row(&conn, &hash)? else { return Ok(StatusCode::NOT_FOUND.into_response()) };
     recover_complete(&conn, &hash, &dest, &mut r)?;
@@ -301,7 +301,7 @@ pub async fn put_blob(
     if total > limit {
         return Err(BlobError(StatusCode::PAYLOAD_TOO_LARGE, "blob_too_large"));
     }
-    let conn = s.db();
+    let conn = s.db.write(crate::metrics::current_class());
     let me = authenticate(&s, &conn, &h)?;
     let mut current = row(&conn, &hash)?;
     if let Some(r) = &mut current {
@@ -408,7 +408,7 @@ pub async fn get_blob(
 ) -> Result<Response, BlobError> {
     let started = std::time::Instant::now();
     let dest = path(&s, &hash)?;
-    let conn = s.db();
+    let conn = s.db.write(crate::metrics::current_class());
     let me = authenticate(&s, &conn, &h)?;
     let mut r = row(&conn, &hash)?.ok_or(BlobError(StatusCode::NOT_FOUND, "not_found"))?;
     recover_complete(&conn, &hash, &dest, &mut r)?;

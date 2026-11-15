@@ -140,6 +140,63 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   compiling a router inventory, so their source paths moved too (assertions unchanged).
   The §Versions Server libs row in DECISIONS still points at `app.rs`; the G2 implementer was
   explicitly forbidden to edit that file. Its ordering reference should now be `app/sync.rs`.
+- G2 `Db` (2026-11-15, gpt-6.1-sol): `db/pool.rs` owns one writer plus a condition-variable
+  pool of actual `SQLITE_OPEN_READ_ONLY` connections, also `query_only=ON`. File-backed DBs
+  must already use WAL. A reader lease begins a deferred read transaction and rolls it back
+  before returning the connection, so permission checks and results share one snapshot;
+  the next lease sees prior committed writes. Guards are !Send, like the old writer guard.
+  Catch-up (including pulls), peer registration and fan-out still take the writer without a gap.
+  G3's paged/snapshot catch-up was deliberately not started. Backups, exports' own snapshots
+  and CLI connection opening remain unchanged.
+- In-memory G2 tests keep their private database: `Connection::path()` is empty for private
+  memory/temporary databases, so `Db::read` falls back to its writer there. There is no claim of
+  WAL or read-only enforcement in that mode, and existing tests need no alternate database.
+  `Db::lock().unwrap()` is a compatibility writer entry point for existing test/setup code;
+  production uses only explicitly classified `read`/`write` acquisitions.
+- Default `[server] db_readers = 2` (accepted 1..16). Every shared connection deliberately sets
+  `cache_size=-2048` (2 MiB). Readers set `mmap_size=0`; their configured page-cache budget is
+  **4 MiB by default, 32 MiB at the maximum**, plus the writer's 2 MiB. The writer retains its
+  existing 256 MiB mmap setting. This is not a hard bound on total SQLite memory: connection
+  structs, up to 256 cached statements each, SQL-dependent temp tables/results and application
+  buffers are additional. No dependency was added. The full process peak is measured below.
+- A GET is not necessarily a DB read. `auth::authenticate` refreshes session expiry and device
+  last-seen once a minute; `api_data::principal` writes API-token `last_used_at` every use.
+  Shared-state credential helpers first validate on a reader. When a refresh is due, they
+  return the snapshot **before** waiting for the writer, revalidate on the writer (including
+  revocation and expiry at the time the writer is acquired), then retain it for the rest of the
+  handler. A regression expires a session while its refresh waits for the writer and requires
+  a 401 after that wait. Tokens always promote. No reader
+  writes are swallowed or deferred; auth errors and bookkeeping semantics are unchanged.
+  Thus fresh-session REST reads bypass catch-up, but refresh/token requests can still wait.
+  `push_vapid`/push preparation can create VAPID keys; blob GET/HEAD can call `recover_complete`
+  to repair metadata after a crash: those intentionally remain writer sites.
+- `fronts::current` can rebuild a stale named-front cache, including writes to derived tables.
+  Nine HTTP front/search/feed/stream acquisitions that can call it intentionally use the writer,
+  even on GET. The new file-backed HTTP regression also checks lazy repair of an invalid cache.
+  Channel pages, follower views and profiles do not use that repair path and remain pooled reads.
+- G2 acquisition audit: HTTP 45 read / 46 write; sync 0 / 6; jobs 1 / 3; blobs 0 / 3;
+  Home 1 / 2 = **47 read / 60 write (107 total)**. The original 108 sites became 107 because
+  session creation and its following admin-bit query now share one writer guard. HTTP reads
+  may promote for the bookkeeping above. Push registration's preliminary auth check releases
+  its reader before DNS/await and reauthenticates on the writer; export/report/download and
+  push/webhook completion records also reacquire writers after IO. No SQL transaction spans
+  those waits, and none reads a just-written value from an earlier pooled snapshot.
+  `metrics_text` and `admin_health` move their large log counts to `spawn_blocking`; other
+  handlers retain their previous async/blocking placement. The new WAL tests cover real reader
+  isolation, read-only flags/query-only, exhaustion/return, memory fallback, a REST response
+  with the writer held, expiry refreshes, API-token bookkeeping and the new metric series.
+  The expiry-race test must release its deliberately held writer from an OS thread: waiting
+  for a Tokio timer while the promoting request blocks an async worker stranded the test.
+  Production lock holders still release synchronously without awaits; G2 does not widen that
+  existing async SQLite pattern. The test also consumes responses before graceful shutdown.
+- Suggested §Versions Server libs replacement for the orchestrator (DECISIONS is read-only in
+  this task): "D-164/G2: `Db` has one writer and a configurable read-only WAL pool (default 2,
+  2 MiB page cache each). Catch-up + peer registration + fan-out still share the writer, keeping
+  per-connection order = seq order (`app/sync.rs`); private memory DBs serialize on the writer."
+- Out of G2's scope: `exports::named_rows` calls `fronts::current` on exports' own read-only
+  snapshot. If its named-front cache is invalid, that existing lazy repair can attempt a write
+  and fail. Normal startup backfills caches, but the invalid-cache export case was not repaired
+  here; `exports.rs` and its connection opening were explicitly left alone.
 - Migrations must be idempotent (`IF NOT EXISTS`, delete-then-fill): restore tests rerun them by
   lowering `schema_version`. SQLite has no `ADD COLUMN IF NOT EXISTS`, so three `tests/posts.rs`
   cases that lower it to 17 also drop `bucket.icon` (0019); undo any new `ADD COLUMN` there too.

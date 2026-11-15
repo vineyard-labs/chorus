@@ -67,7 +67,7 @@ struct Sockets {
 }
 
 pub struct Shared {
-    pub db: Mutex<Connection>,
+    pub db: db::Db,
     pub cfg: Config,
     pub instance_id: String,
     peers: Mutex<HashMap<String, Peer>>,
@@ -91,32 +91,6 @@ pub struct Shared {
 
 pub type AppState = Arc<Shared>;
 
-/// The database lock, held; records how long on drop.
-pub(crate) struct DbGuard<'a> {
-    guard: std::sync::MutexGuard<'a, Connection>,
-    class: Class,
-    got: std::time::Instant,
-}
-
-impl std::ops::Deref for DbGuard<'_> {
-    type Target = Connection;
-    fn deref(&self) -> &Connection {
-        &self.guard
-    }
-}
-
-impl std::ops::DerefMut for DbGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Connection {
-        &mut self.guard
-    }
-}
-
-impl Drop for DbGuard<'_> {
-    fn drop(&mut self) {
-        crate::metrics::get().lock_hold[self.class as usize].since(self.got);
-    }
-}
-
 impl Shared {
     pub fn new(conn: Connection, cfg: Config) -> anyhow::Result<AppState> {
         let instance_id = db::meta(&conn, "instance_id")?.unwrap_or_default();
@@ -131,7 +105,7 @@ impl Shared {
         crate::export_job::fail_interrupted(&conn, &cfg, now_ms())?;
         Ok(Arc::new(Shared {
             limiter: crate::ratelimit::Limiter::new(burst, per_second),
-            db: Mutex::new(conn),
+            db: db::Db::new(conn, cfg.server.db_readers)?,
             cfg,
             instance_id,
             peers: Mutex::new(HashMap::new()),
@@ -147,20 +121,42 @@ impl Shared {
         }))
     }
 
-    /// The database, locked. Every site goes through here (or [`Shared::db_as`]), so the wait for
-    /// the lock and the time it is held are measured in one place (metrics.rs). The class comes
-    /// from the request (the middleware sets it); sockets and background tasks use `db_as`.
-    pub(crate) fn db(&self) -> DbGuard<'_> {
-        self.db_as(crate::metrics::current_class())
+    /// Read-only session checks stay on their snapshot. A due expiry refresh takes the writer
+    /// for the rest of the handler and revalidates after releasing that snapshot.
+    pub(crate) fn authenticate(
+        &self,
+        conn: &mut db::Guard<'_>,
+        token: &str,
+        now: i64,
+    ) -> Result<auth::Authed, AuthError> {
+        if conn.is_reader() {
+            let (who, touch) = auth::check_session(conn, token, now, self.session_ttl())?;
+            if !touch {
+                return Ok(who);
+            }
+            conn.promote();
+            // The writer may have been busy with catch-up: expiry is checked at acquisition,
+            // just as it was when every request took the writer before authenticating.
+            return auth::authenticate(conn, token, now_ms(), self.session_ttl());
+        }
+        auth::authenticate(conn, token, now, self.session_ttl())
     }
 
-    pub(crate) fn db_as(&self, class: Class) -> DbGuard<'_> {
-        let asked = std::time::Instant::now();
-        let guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
-        let got = std::time::Instant::now();
-        let m = crate::metrics::get();
-        m.lock_wait[class as usize].observe_time(got - asked);
-        DbGuard { guard, class, got }
+    /// API tokens record last_used_at on every use, so their whole handler uses the writer.
+    fn principal(
+        &self,
+        conn: &mut db::Guard<'_>,
+        token: &str,
+        now: i64,
+    ) -> Result<crate::api_data::Principal, crate::api_data::DataError> {
+        if token.starts_with("chorus_") {
+            let promoted = conn.is_reader();
+            conn.promote();
+            crate::api_data::principal(conn, token, if promoted { now_ms() } else { now }, self.session_ttl())
+        } else {
+            let who = self.authenticate(conn, token, now).map_err(|_| crate::api_data::DataError::Unauthenticated)?;
+            Ok(crate::api_data::Principal::owner(&who.account_id))
+        }
     }
 
     /// Stop the background tasks started with this state ([`router`], [`serve`]), so they drop

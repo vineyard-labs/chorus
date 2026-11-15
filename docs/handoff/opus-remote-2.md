@@ -6,7 +6,7 @@ Batch R1 is merged into `main` (merge `210886c`) and was very good: every change
 the report said exactly what ran and what didn't, and the `REPLAYED_UPTO` fix was a real
 correctness bug found while doing perf work. Two things from the audit:
 
-- **Merge fix in `app.rs`:** `a_socket_over_its_frame_budget_is_closed` failed 2 runs in 3 on
+- **Merge fix in `app/sync.rs`:** `a_socket_over_its_frame_budget_is_closed` failed 2 runs in 3 on
   Windows. Closing a TCP socket with unread incoming data resets it there, and the client lost
   the `rate_limited` frame. `run_socket` now gets the sink back from the writer task, sends
   Close, and drains the stream for up to 2 s before dropping. Keep that if you touch the socket.

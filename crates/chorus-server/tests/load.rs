@@ -892,6 +892,7 @@ struct Row {
     wait_p99_ms: f64,
     hold_p95_ms: f64,
     by_class: Vec<(String, f64, f64, f64, f64)>,
+    readers_by_class: Vec<(String, f64, f64, f64, f64)>,
     digests_filtered: (f64, f64),
     digests_plain: (f64, f64),
     fanout: (f64, f64, f64),
@@ -966,6 +967,19 @@ impl Rig {
             }
             wait_all = wait_all.plus(&w);
             hold_all = hold_all.plus(&h);
+            let w = H::of(after, "chorus_db_reader_wait_seconds", &l).minus(&H::of(
+                before,
+                "chorus_db_reader_wait_seconds",
+                &l,
+            ));
+            let h = H::of(after, "chorus_db_reader_hold_seconds", &l).minus(&H::of(
+                before,
+                "chorus_db_reader_hold_seconds",
+                &l,
+            ));
+            if h.count > 0.0 || w.count > 0.0 {
+                row.readers_by_class.push((c.into(), h.sum, w.q(0.95) * 1000.0, h.q(0.95) * 1000.0, h.count));
+            }
         }
         row.busy_pct = if row.wall_s > 0.0 { hold_all.sum / row.wall_s * 100.0 } else { 0.0 };
         row.wait_p50_ms = wait_all.q(0.5) * 1000.0;
@@ -1197,6 +1211,9 @@ async fn reads(
     let mut rounds = 0;
     while !stop.load(Relaxed) || rounds < min_rounds {
         for (name, path) in &urls {
+            if stop.load(Relaxed) && rounds >= min_rounds {
+                break;
+            }
             let t = Instant::now();
             let r = http.get(format!("http://{base}/api/v1{path}")).bearer_auth(&token).send().await.unwrap();
             let status = r.status();
@@ -1206,6 +1223,29 @@ async fn reads(
         }
         rounds += 1;
         tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    out
+}
+
+/// Eight independent samplers give the short b/d overlap enough observations for a useful
+/// tail. Idle uses the same concurrency. During b there is no minimum after the stop signal:
+/// only requests begun while b is running (plus their in-flight completions) count.
+async fn parallel_reads(
+    http: reqwest::Client,
+    base: String,
+    token: String,
+    urls: Vec<(&'static str, String)>,
+    stop: Arc<AtomicBool>,
+    min_rounds: usize,
+) -> BTreeMap<&'static str, Vec<f64>> {
+    let tasks: Vec<_> = (0..8)
+        .map(|_| tokio::spawn(reads(http.clone(), base.clone(), token.clone(), urls.clone(), stop.clone(), min_rounds)))
+        .collect();
+    let mut out: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for task in tasks {
+        for (route, samples) in task.await.unwrap() {
+            out.entry(route).or_default().extend(samples);
+        }
     }
     out
 }
@@ -1372,7 +1412,8 @@ async fn run(p: Params, exercise_delayed_inbound: bool) {
     };
     let reader = rig.seeded.accts[1].devices[0].1.clone();
     let idle_stop = Arc::new(AtomicBool::new(true));
-    let mut idle = reads(rig.http.clone(), rig.server.base(), reader.clone(), urls.clone(), idle_stop, 30).await;
+    let mut idle =
+        parallel_reads(rig.http.clone(), rig.server.base(), reader.clone(), urls.clone(), idle_stop, 30).await;
     let heavy = rig.seeded.accts[0].devices[0].1.clone();
     let code: Value = rig
         .http
@@ -1402,7 +1443,7 @@ async fn run(p: Params, exercise_delayed_inbound: bool) {
     );
     let before = rig.scrape().await;
     let stop = Arc::new(AtomicBool::new(false));
-    let read_task = tokio::spawn(reads(rig.http.clone(), rig.server.base(), reader, urls, stop.clone(), 3));
+    let read_task = tokio::spawn(parallel_reads(rig.http.clone(), rig.server.base(), reader, urls, stop.clone(), 0));
     let t = Instant::now();
     new_dev.send(Cmd::Connect).unwrap();
     // others stay live: traffic until the new device has caught up
@@ -1445,6 +1486,7 @@ async fn run(p: Params, exercise_delayed_inbound: bool) {
         row.lat = [pct(dur, 0.5), pct(dur, 0.95), pct(dur, 0.99), pct(dur, 1.0)];
         row.extra.push(("idle_p50_ms".into(), pct(idle_v, 0.5)));
         row.extra.push(("idle_p95_ms".into(), pct(idle_v, 0.95)));
+        row.extra.push(("n_idle".into(), idle_v.len() as f64));
         row.extra.push(("n_during".into(), dur.len() as f64));
         rig.rows.push(row);
     }
@@ -1608,6 +1650,17 @@ fn print_table(rig: &Rig, last: &BTreeMap<String, f64>, rss: Option<f64>, rss_co
         );
     }
     for r in &rig.rows {
+        if !r.readers_by_class.is_empty() {
+            println!(
+                "  {} readers by class (hold total s, pool wait p95 ms, hold p95 ms, holds): {}",
+                r.name,
+                r.readers_by_class
+                    .iter()
+                    .map(|c| format!("{} {:.2}/{:.1}/{:.1}/{:.0}", c.0, c.1, c.2, c.3, c.4))
+                    .collect::<Vec<_>>()
+                    .join("  ")
+            );
+        }
         let extras: Vec<String> = r.extra.iter().map(|(k, v)| format!("{k}={v:.1}")).collect();
         println!(
             "  {}: fan-outs {:.0} (mean {:.2} ms, {:.0} peers), queue high-water {:.0}, {}",
@@ -1630,6 +1683,7 @@ fn print_table(rig: &Rig, last: &BTreeMap<String, f64>, rss: Option<f64>, rss_co
             "fanout": {"count": r.fanout.0, "mean_ms": r.fanout.1, "mean_peers": r.fanout.2},
             "queue_high_water": r.queue_high,
             "by_class": r.by_class.iter().map(|c| json!({"class": c.0, "hold_s": c.1, "wait_p95_ms": c.2, "hold_p95_ms": c.3, "holds": c.4})).collect::<Vec<_>>(),
+            "readers_by_class": r.readers_by_class.iter().map(|c| json!({"class": c.0, "hold_s": c.1, "wait_p95_ms": c.2, "hold_p95_ms": c.3, "holds": c.4})).collect::<Vec<_>>(),
             "extra": r.extra.iter().map(|(k, v)| json!({k: v})).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
     });
