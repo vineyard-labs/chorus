@@ -617,7 +617,7 @@ async fn admin_health(
     let worker = s.clone();
     let class = crate::metrics::current_class();
     let mut health = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, ApiError> {
-        let mut conn = worker.db.read(class);
+        let mut conn = worker.db.write(class);
         require_admin(&worker, &mut conn, &headers)?;
         let connected = worker.peers.lock().unwrap_or_else(|e| e.into_inner()).len();
         Ok(crate::health::snapshot(&conn, &worker.cfg, connected)?)

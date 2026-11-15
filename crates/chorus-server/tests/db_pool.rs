@@ -77,7 +77,31 @@ fn private_memory_uses_the_same_connection() {
     let conn = db::open_memory().unwrap();
     conn.execute_batch("CREATE TABLE value(n INTEGER); INSERT INTO value VALUES(1)").unwrap();
     let db = db::Db::new(conn, 2).unwrap();
-    assert_eq!(value(&db.read(Class::RestRead)), 1);
+    {
+        let reader = db.read(Class::RestRead);
+        assert!(!reader.is_autocommit());
+        assert!(reader.execute("UPDATE value SET n=9", []).is_err());
+        assert_eq!(value(&reader), 1);
+    }
     db.write(Class::RestWrite).execute("UPDATE value SET n=4", []).unwrap();
     assert_eq!(value(&db.read(Class::RestRead)), 4);
+}
+
+#[test]
+fn ended_snapshot_and_unwinding_never_lose_a_reader() {
+    let (dir, db) = file_db(1);
+    for _ in 0..3 {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let reader = db.read(Class::RestRead);
+            reader.execute_batch("ROLLBACK; PRAGMA query_only=OFF").unwrap();
+            panic!("caller panic after ending snapshot");
+        }));
+        assert!(result.is_err());
+        let reader = db.read(Class::RestRead);
+        assert!(!reader.is_autocommit());
+        assert_eq!(reader.pragma_query_value(None, "query_only", |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(value(&reader), 1);
+    }
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
 }

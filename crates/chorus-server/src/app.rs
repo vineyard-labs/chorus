@@ -151,6 +151,9 @@ impl Shared {
     ) -> Result<crate::api_data::Principal, crate::api_data::DataError> {
         if token.starts_with("chorus_") {
             let promoted = conn.is_reader();
+            if promoted {
+                crate::api_data::check_token(conn, token)?;
+            }
             conn.promote();
             crate::api_data::principal(conn, token, if promoted { now_ms() } else { now }, self.session_ttl())
         } else {

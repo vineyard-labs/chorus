@@ -20,7 +20,8 @@ pub struct Db {
 }
 
 struct Readers {
-    idle: Mutex<Vec<Connection>>,
+    idle: Mutex<Vec<Option<Connection>>>,
+    path: std::path::PathBuf,
     available: Condvar,
 }
 
@@ -39,19 +40,9 @@ impl Db {
             anyhow::ensure!(journal.eq_ignore_ascii_case("wal"), "Db readers require WAL journal mode");
             let mut idle = Vec::with_capacity(count);
             for _ in 0..count {
-                let reader = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-                reader.set_prepared_statement_cache_capacity(256);
-                reader.execute_batch(
-                    "PRAGMA query_only = ON;
-                     PRAGMA foreign_keys = ON;
-                     PRAGMA busy_timeout = 5000;
-                     PRAGMA temp_store = MEMORY;
-                     PRAGMA mmap_size = 0;",
-                )?;
-                reader.pragma_update(None, "cache_size", -CACHE_KIB)?;
-                idle.push(reader);
+                idle.push(Some(open_reader(std::path::Path::new(path))?));
             }
-            Some(Readers { idle: Mutex::new(idle), available: Condvar::new() })
+            Some(Readers { idle: Mutex::new(idle), available: Condvar::new(), path: path.into() })
         };
         Ok(Self { writer: Mutex::new(conn), readers })
     }
@@ -68,19 +59,43 @@ impl Db {
     /// A short consistent snapshot. Never retain it across an await; returning the guard ends
     /// the transaction before releasing its connection. Memory databases use the writer.
     pub fn read(&self, class: Class) -> Guard<'_> {
-        let Some(pool) = &self.readers else { return self.write(class) };
+        let Some(pool) = &self.readers else {
+            let mut guard = self.write(class);
+            let Some(Held::Writer(conn)) = guard.held.take() else { unreachable!() };
+            guard.held = Some(Held::MemoryReader(conn));
+            guard.execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED").expect("memory reader snapshot");
+            return guard;
+        };
         let asked = Instant::now();
         let mut idle = pool.idle.lock().unwrap_or_else(|e| e.into_inner());
         let conn = loop {
-            if let Some(conn) = idle.pop() {
-                break conn;
+            if let Some(slot) = idle.pop() {
+                break slot;
             }
             idle = pool.available.wait(idle).unwrap_or_else(|e| e.into_inner());
         };
         drop(idle);
         let got = Instant::now();
         metrics::get().reader_wait[class as usize].observe_time(got - asked);
-        conn.execute_batch("BEGIN DEFERRED").expect("idle reader must be outside a transaction");
+        let conn = conn.filter(|c| reset_reader(c).is_ok());
+        let ready = (|| -> anyhow::Result<Connection> {
+            let conn = match conn {
+                Some(c) => c,
+                None => open_reader(&pool.path)?,
+            };
+            conn.execute_batch("BEGIN DEFERRED")?;
+            Ok(conn)
+        })();
+        let conn = match ready {
+            Ok(conn) => conn,
+            Err(error) => {
+                // Keep the slot even when reopening fails (e.g. temporarily unavailable file).
+                // The next acquisition retries; no waiter loses capacity or notification.
+                pool.idle.lock().unwrap_or_else(|e| e.into_inner()).push(None);
+                pool.available.notify_one();
+                panic!("cannot acquire SQLite reader: {error}");
+            }
+        };
         Guard { db: self, held: Some(Held::Reader(conn)), class, got }
     }
 
@@ -92,6 +107,7 @@ impl Db {
 }
 
 enum Held<'a> {
+    MemoryReader(MutexGuard<'a, Connection>),
     Writer(MutexGuard<'a, Connection>),
     Reader(Connection),
 }
@@ -107,7 +123,7 @@ pub struct Guard<'a> {
 
 impl Guard<'_> {
     pub(crate) fn is_reader(&self) -> bool {
-        matches!(self.held, Some(Held::Reader(_)))
+        matches!(self.held, Some(Held::Reader(_) | Held::MemoryReader(_)))
     }
 
     /// Session expiry refreshes and API-token use bookkeeping are writes even on GET. Release
@@ -126,10 +142,26 @@ impl Guard<'_> {
                 metrics::get().lock_hold[self.class as usize].since(self.got);
                 drop(conn);
             }
+            Some(Held::MemoryReader(conn)) => {
+                if !conn.is_autocommit()
+                    && let Err(error) = conn.execute_batch("ROLLBACK")
+                {
+                    tracing::error!(%error, "cannot end memory read snapshot");
+                }
+                if let Err(error) = conn.pragma_update(None, "query_only", false) {
+                    tracing::error!(%error, "cannot restore memory writer");
+                }
+                metrics::get().lock_hold[self.class as usize].since(self.got);
+            }
             Some(Held::Reader(conn)) => {
-                conn.execute_batch("ROLLBACK").expect("reader must retain its snapshot transaction");
+                let Some(pool) = self.db.readers.as_ref() else { return };
+                let conn = if reset_reader(&conn).is_ok() {
+                    Some(conn)
+                } else {
+                    // Drop must not panic, especially while another panic is unwinding.
+                    open_reader(&pool.path).ok()
+                };
                 metrics::get().reader_hold[self.class as usize].since(self.got);
-                let pool = self.db.readers.as_ref().expect("reader belongs to a pool");
                 pool.idle.lock().unwrap_or_else(|e| e.into_inner()).push(conn);
                 pool.available.notify_one();
             }
@@ -142,7 +174,7 @@ impl Deref for Guard<'_> {
     type Target = Connection;
     fn deref(&self) -> &Connection {
         match self.held.as_ref().expect("guard holds a connection") {
-            Held::Writer(conn) => conn,
+            Held::Writer(conn) | Held::MemoryReader(conn) => conn,
             Held::Reader(conn) => conn,
         }
     }
@@ -151,7 +183,7 @@ impl Deref for Guard<'_> {
 impl DerefMut for Guard<'_> {
     fn deref_mut(&mut self) -> &mut Connection {
         match self.held.as_mut().expect("guard holds a connection") {
-            Held::Writer(conn) => conn,
+            Held::Writer(conn) | Held::MemoryReader(conn) => conn,
             Held::Reader(conn) => conn,
         }
     }
@@ -160,5 +192,61 @@ impl DerefMut for Guard<'_> {
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+// A released lease may have ended its transaction itself. Restore all reader invariants;
+// reopening replaces a connection whose transaction/pragma state cannot be repaired.
+fn reset_reader(conn: &Connection) -> rusqlite::Result<()> {
+    if !conn.is_autocommit() {
+        conn.execute_batch("ROLLBACK")?;
+    }
+    conn.pragma_update(None, "query_only", true)
+}
+
+fn open_reader(path: &std::path::Path) -> anyhow::Result<Connection> {
+    let reader = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    reader.set_prepared_statement_cache_capacity(256);
+    reader.execute_batch(
+        "PRAGMA query_only = ON; PRAGMA foreign_keys = ON;
+        PRAGMA busy_timeout = 5000; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 0;",
+    )?;
+    reader.pragma_update(None, "cache_size", -CACHE_KIB)?;
+    Ok(reader)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_promotion_restores_writer_and_ends_snapshot() {
+        let db = Db::new(Connection::open_in_memory().unwrap(), 1).unwrap();
+        let mut reader = db.read(Class::RestRead);
+        assert!(reader.is_reader());
+        assert!(reader.execute_batch("CREATE TABLE forbidden(n)").is_err());
+        reader.promote();
+        assert!(!reader.is_reader());
+        assert!(reader.is_autocommit());
+        reader.execute_batch("CREATE TABLE allowed(n)").unwrap();
+    }
+
+    #[test]
+    fn missing_slot_is_replaced_and_dirty_idle_transaction_is_repaired() {
+        let path = std::env::temp_dir().join(format!("chorus-reader-recovery-{}.db", std::process::id()));
+        let conn = crate::db::open(&path).unwrap();
+        let db = Db::new(conn, 1).unwrap();
+        let pool = db.readers.as_ref().unwrap();
+        *pool.idle.lock().unwrap() = vec![None];
+        drop(db.read(Class::Other));
+        {
+            let idle = pool.idle.lock().unwrap();
+            let conn = idle[0].as_ref().unwrap();
+            conn.execute_batch("BEGIN DEFERRED").unwrap();
+        }
+        drop(db.read(Class::Other));
+        assert_eq!(pool.idle.lock().unwrap().len(), 1);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
     }
 }

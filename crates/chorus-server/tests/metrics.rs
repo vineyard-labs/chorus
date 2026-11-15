@@ -54,6 +54,40 @@ async fn wal_rest_reads_bypass_the_writer_and_bookkeeping_still_writes() {
         assert_eq!(response.status(), 200);
         let _ = response.bytes().await.unwrap();
     }
+    {
+        let _writer = s.state.db.write(metrics::Class::Catchup);
+        let response =
+            tokio::time::timeout(Duration::from_secs(2), http.get(&members).bearer_auth("chorus_made_up").send())
+                .await
+                .expect("invalid API tokens must not wait for the writer")
+                .unwrap();
+        assert_eq!(response.status(), 401);
+        let _ = response.bytes().await.unwrap();
+    }
+    for at in [None, Some(chorus_server::now_ms() - chorus_server::reconcile::WINDOW_MS - 1)] {
+        {
+            let writer = s.state.db.write(metrics::Class::Other);
+            db::set_meta(&writer, "restore_open", "1").unwrap();
+            writer.execute("DELETE FROM server_meta WHERE key='restore_at'", []).unwrap();
+            if let Some(at) = at {
+                db::set_meta(&writer, "restore_at", &at.to_string()).unwrap();
+            }
+        }
+        let response =
+            http.get(format!("http://{}/api/v1/admin/health", s.base)).bearer_auth(token).send().await.unwrap();
+        assert_eq!(response.status(), 200, "health persists restore-window maintenance");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["restore_window"]["open"], at.is_none());
+        if at.is_some() {
+            let reader = s.state.db.read(metrics::Class::Other);
+            assert_eq!(db::meta(&reader, "restore_open").unwrap().as_deref(), Some("0"));
+            assert_eq!(
+                chorus_server::reconcile::closes_at(&reader, 0).unwrap(),
+                None,
+                "clock rollback cannot reopen it"
+            );
+        }
+    }
     let ttl = s.state.cfg.limits.session_days as i64 * 86_400_000;
     {
         let writer = s.state.db.write(metrics::Class::Other);
@@ -104,7 +138,7 @@ async fn wal_rest_reads_bypass_the_writer_and_bookkeeping_still_writes() {
         let (ready_tx, ready) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
             let writer = state.db.write(metrics::Class::Other);
-            let expires = chorus_server::now_ms() + 250;
+            let expires = chorus_server::now_ms() + 60_000;
             writer
                 .execute(
                     "UPDATE session SET expires_at=?2 WHERE token_hash=?1",
@@ -120,9 +154,9 @@ async fn wal_rest_reads_bypass_the_writer_and_bookkeeping_still_writes() {
                 std::thread::sleep(Duration::from_millis(1));
             }
             let returned = metrics::get().reader_hold[metrics::Class::RestRead as usize].count() > before;
-            while chorus_server::now_ms() <= expires {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            // Only expire after the request returned its reader to promote. The live
+            // timestamp above is far ahead, so reader-side rejection cannot pass this test.
+            writer.execute("UPDATE session SET expires_at=0 WHERE token_hash=?1", [auth::hash(&credential)]).unwrap();
             drop(writer);
             returned
         });

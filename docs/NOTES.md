@@ -148,11 +148,29 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   Catch-up (including pulls), peer registration and fan-out still take the writer without a gap.
   G3's paged/snapshot catch-up was deliberately not started. Backups, exports' own snapshots
   and CLI connection opening remain unchanged.
-- In-memory G2 tests keep their private database: `Connection::path()` is empty for private
-  memory/temporary databases, so `Db::read` falls back to its writer there. There is no claim of
-  WAL or read-only enforcement in that mode, and existing tests need no alternate database.
-  `Db::lock().unwrap()` is a compatibility writer entry point for existing test/setup code;
-  production uses only explicitly classified `read`/`write` acquisitions.
+- G3 review fixes (2026-11-15, gpt-6.1-sol): private-memory `Db::read` now uses
+  `query_only=ON` and a deferred transaction on the serialized writer, undoing both on drop
+  and promotion. It is a reader for auth decisions even though its wait/hold metrics still
+  describe the physically held writer. This makes the ordinary in-memory HTTP suite fail on
+  writes through a classified read, as file-backed production does.
+- The whole `verify.py --changed=HEAD` gate passed with query-only memory readers; no
+  additional misclassified read site was exposed beyond health. File-backed regressions cover
+  both restore timestamp branches and invalid-token requests while the writer is held.
+- All six G2 review findings held. `admin_health` now deliberately takes the writer: its
+  restore-window snapshot can initialize a missing restore timestamp or persist expiry, and
+  expiry must stay closed after a clock rollback. API tokens are checked on the snapshot before
+  promotion and rechecked on the writer before recording use. Socket frame revocation checks,
+  typing receive and disconnect use readers; `push` now rechecks revocation under its writer
+  before starting the batch (there was no such check in ingest). The expiry-promotion regression
+  gives the reader a live credential, waits for its lease to return, then expires it while the
+  writer remains held, so a reader-side rejection cannot pass the test.
+- Pool cleanup no longer expects a live transaction: it rolls back only when needed, restores
+  query-only state, and replaces an unrepairable connection. Even if reopening itself fails, an
+  empty slot is returned and a waiter notified; acquisition retries that slot rather than losing
+  capacity permanently. Cleanup does not panic during caller unwinding. Tests cover unwinding
+  after an ended transaction, dirty idle snapshots, replacement slots, memory write refusal and
+  promotion restoring the writer. Permanent file/open failures still fail acquisition, with
+  capacity and notification preserved.
 - Default `[server] db_readers = 2` (accepted 1..16). Every shared connection deliberately sets
   `cache_size=-2048` (2 MiB). Readers set `mmap_size=0`; their configured page-cache budget is
   **4 MiB by default, 32 MiB at the maximum**, plus the writer's 2 MiB. The writer retains its

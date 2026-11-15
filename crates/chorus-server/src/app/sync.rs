@@ -181,7 +181,7 @@ impl SocketSession {
     ) -> anyhow::Result<SocketStep> {
         // a device signed out from another one stops here, even mid-connection
         if let Some(sess) = &self.me
-            && !auth::device_active(&s.db.write(crate::metrics::current_class()), &sess.device_id)
+            && !auth::device_active(&s.db.read(crate::metrics::current_class()), &sess.device_id)
         {
             send(tx, Frame::Error { code: "unauthenticated".into(), message: "this device was signed out".into() });
             return Ok(SocketStep::Close);
@@ -289,7 +289,7 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
         let text = text.to_string();
         if serde_json::from_str::<serde_json::Value>(&text).ok().is_some_and(|v| v["t"] == "typing") {
             if let Some(sess) = &session.me {
-                let conn = s.db.write(crate::metrics::current_class());
+                let conn = s.db.read(crate::metrics::current_class());
                 let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
                 if auth::device_active(&conn, &sess.device_id)
                     && peers.get(&sess.device_id).is_some_and(|p| p.tx.same_channel(&tx))
@@ -325,7 +325,7 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
     }
     if let Some(sess) = &session.me {
         // the device may have connected again meanwhile: leave its newer socket registered
-        let conn = s.db.write(crate::metrics::current_class());
+        let conn = s.db.read(crate::metrics::current_class());
         let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
         if peers.get(&sess.device_id).is_some_and(|p| p.tx.same_channel(&tx)) {
             typing::disconnect(&conn, &mut peers, &sess.device_id, now_ms());
@@ -431,6 +431,10 @@ fn push(
 ) -> anyhow::Result<()> {
     let now = now_ms();
     let mut conn = s.db.write(Class::Ingest);
+    if !auth::device_active(&conn, &sess.device_id) {
+        send(tx, Frame::Error { code: "unauthenticated".into(), message: "this device was signed out".into() });
+        return Ok(());
+    }
     let batch_started = std::time::Instant::now();
     let t = conn.transaction()?;
     let mut results = Vec::with_capacity(ops.len());
