@@ -562,7 +562,11 @@ sending a reply; a mapping with no unique eligible member supplies no suggestion
 - **A v2 entity patch carries only new fields.** `validate_new` refuses a v1 field in a v2
   entity patch (`member.set`, `state.set`, `front.define`, `reltype.set`, `system.set`, v1-compatible
   `relationship.set`). A device editing both versions' fields writes two patches in one batch.
-  A relation with no v1 form carries `type_id`, `note` and `visibility` in its v2 patch.
+  A relation with no v1 form (n-ary, group or state ends) carries `type_id`, `note`, `to_label`
+  and `visibility` in its v2 patches, each with the plain marker `form: "v2"`; `validate_new`
+  refuses those four in a v2 patch without the marker, so the test needs no table lookup. The
+  server also refuses the marker on a row that has a v1 patch, and a v1 patch on a marked row. The
+  four merge with any v1 values by LWW-F per field, as one column each.
   **Event ops** `front.change` and `front.review_resolve` v2 carry their complete action or
   resolution, including v1 fields, and are never split or shadowed with a duplicate v1 event.
   Old cores store those events opaque and cannot display them (§11.2); `layer_id` is only an
@@ -584,15 +588,16 @@ field the server's stages read is plain. Unless said otherwise, ingest validatio
 | Record | Payload | Merge, and why it converges | Validation at ingest | Classes |
 | --- | --- | --- | --- | --- |
 | `reltype.set` v2 (entity: the type) | sparse: `arity` (`pair`/`group`), `directional`, `reciprocal`, `transitive`, `exclusive` (bools), `priority` (int −1000…1000), `ends` (`{from: [kinds], to: [kinds]}` or `{peer: [kinds]}`, kinds ⊆ `member`, `group`, `state`), one key per effect: `see`, `act`, `side`, `shown`, `listed`, `posts` (a direction, §1.4, or null), `inseparable` (bool/null), `one_shown` (null/`off`/`{scopes}`), `present` (null/`off`/`{dir, purposes}`), `template` (shipped rows only) | LWW-F per field (SYNC §5.1) on the existing `relationship_type` row: each effect is its own field, so two devices editing different effects both survive | a symmetric type (`is_symmetric`, v1) has `peer` ends, every direction with `forward` equal to `back`, `directional` false; values from §1.4; `present.purposes` ⊆ the five purposes | all plain; `name`, `inverse_name`, `icon` stay sealed (v1) |
-| `relationship.set` v2 (entity: the row) | sparse: `ends` (≤ 32 `{role: from/to/peer, kind, id}`), `since_at`, `until_at`, `certain` (bool), `priority` (int or null = the type's), `condition` (§9.2, the presence subset), effect overrides (same keys as the type), `supersedes` (a row id); and, only for rows with no v1 form, `type_id`, `note`, `visibility` | LWW-F per field; `ends` as a whole | every end id is the author's own (effects are intra-account; a relation to another account's member stays v1 and descriptive); end kinds allowed by the type; directional types need a `from` and a `to`, symmetric ones `peer` only; `since_at` < `until_at`; condition ≤ 64 nodes, depth ≤ 8. Not refused at ingest: exclusivity, reciprocity, settling (the resolver decides them the same everywhere, §1.6, §5.3) | all plain; `note`, `to_label` sealed (Audience `visibility`), as v1 |
+| `relationship.set` v2 (entity: the row) | sparse: `ends` (≤ 32 `{role: from/to/peer, kind, id}`), `since_at`, `until_at`, `certain` (bool), `priority` (int or null = the type's), `condition` (§9.2, the presence subset), effect overrides (same keys as the type), `supersedes` (a row id); and, only for rows with no v1 form and with `form: "v2"` (§3.1), `type_id`, `note`, `to_label`, `visibility` | LWW-F per field; `ends` as a whole | every end id is the author's own (effects are intra-account; a relation to another account's member stays v1 and descriptive); end kinds allowed by the type; directional types need a `from` and a `to`, symmetric ones `peer` only; `since_at` < `until_at`; condition ≤ 64 nodes, depth ≤ 8. Not refused at ingest: exclusivity, reciprocity, settling (the resolver decides them the same everywhere, §1.6, §5.3) | all plain; `note`, `to_label` sealed (Audience `visibility`), as v1 |
 | `member.set` v2 | `composition`: §6.2, or null | LWW-F on the field; every version stays in the log, and history reads the one in force (§6.2) | parts are own members; ≤ 64; `share_pm` 1–1000, sum ≤ 1000; no part is the member itself | plain |
 | `state.set` v2 | `composition` (forms `state`, `preset`) | as `member.set` | as `member.set` | plain |
 | `front.change` v2 (entity: the front) | v1 actions with v2 entries `{subject_type, subject_id, layer_id, layer_ids?, is_primary, blend_id?, annotation?}`; `remove` takes `layer_ids?`; `resume` takes `layer_id?`; every presence action takes `break_locks`, `break_stuck` (bools) | TL (SYNC §5.6) with write-ordered controls, as v1 (FRONTS "Event contract"); v2 semantics in §7.1 | `front_history::validate_new` extended: `layer_ids` 1–16 unique, first = `layer_id`; `blend_id` an own state; `annotation` a string ≤ 200 (readers check an envelope's length); subjects owned (`fronts::write_denied`) | plain; `note`, `annotation` sealed (Private) |
 | `front.define` v2 | `follow_layers`: sparse `{<layer id>: {front, layer} or null}` | LWW per key (clock `follow:<layer id>`), as `purpose_layers` | own fronts (Body is the account id); no link to itself; cycles accepted (held by the resolver if they don't settle) | plain |
 | `front.lock` (new; entity: the front) | `{subject_type, subject_id, layer_id, strength: none/lock/stuck}` | LWW per (front, subject, layer) by HLC, the smaller id winning an equal clock (canonical, like `front.review_resolve`) | subject owned; values | plain |
 | `front.review_resolve` v2 | `{review_id: "held:<item>", resolution: apply/discard/hold/replaced, by?: [op ids]}` | LWW per `review_id`, canonical (HLC, id), as v1 | prefix and item shape (§8.5); `by` only with `replaced`, ≤ 100 ids of this account's ops | plain |
-| `remap.create` (new; entity: the remap) | `{effective_at, until_at?, scope: full/partial/local, root?, entries: [{id, from: [ids], to: [ids], mode, past, counts, handles}], maintainer?, visibility?, note?}` | APP: immutable once made (a second create for the id is refused, like a message's); changes are a reversal plus a new remap | ≤ 500 entries; ids own (unknown ones pass, offline); a member in at most one `from`; `to` empty exactly for dormant, unknown and ended; `counts` equal across entries sharing an heir; `until_at` > `effective_at`; `scope: full` names every live member the server knows | plain, visibility default Private; `note` sealed (Private) |
+| `remap.create` (new; entity: the remap) | `{effective_at, until_at?, scope: full/partial/local, root?, entries: [{id, from: [ids], to: [ids], mode, past, counts, handles}], maintainer?, visibility?, note?}` | APP: immutable once made (a second create for the id is refused, like a message's); changes are a reversal plus a new remap | ≤ 500 entries; ids own (unknown ones pass, offline); a member in at most one `from`; `to` empty exactly for dormant, unknown and ended, and `past` is `keep` for those three (they have no separate heir, so an earlier record never reads as nobody); `counts` equal across entries sharing an heir; `until_at` > `effective_at`; `scope: full` names every live member the server knows | plain, visibility default Private; `note` sealed (Private) |
 | `remap.reverse` (new; entity: the remap) | `{reversed: bool}` | LWW by canonical (HLC, id) | the remap is this account's | plain |
+| `card.set` (E4's kind, next version; heir selectors, §4.8) | E4's fields plus `variant` (an opaque id), `read_from`, `read_until?`, `written_from?`, `written_until?`, `as_ids` (≤ 32, in order), `source` (`[{remap, entry}]`, the mappings the selector composes); `card` null evicts | LWW-F per field on the row keyed `(space, of_type, of_id, variant)`, length-prefixed (§4.8); a variant absent keeps E4's three-field key | `of_type: member`; `of_id`, `as_ids` and every `source` remap are the author's; half-open intervals with `from < until`; at release the server recomputes `as_ids` from the plain remap rows named in `source` and withholds a selector that disagrees (§4.8) | `card` sealed (Card, as E4); the rest plain, `source` read only by the server and never forwarded |
 | `view.rule` (new; entity: the rule; an upsert like `feed.set`) and `view.delete`, `view.restore` | `target`, `enabled`, `name`, `condition`, `result`, `mode`, `on_unknown`, `sort_key` | LWW-F per field; delete is a tombstone (SYNC §5.4a) | shape only on the server (the rest is sealed): `target` in the set, `enabled` a bool; devices check the grammar (§9.2) | `target`, `enabled` plain; the rest sealed (Private): the server never reads them |
 | `pref.set` `chat_exclude:<channel>` (new key) | `[member ids]` or null | LWW (pref) | own members (D-119, like `member_status:`) | plain (the server reads it; add it to ENCRYPTION §2.2's list of server-read keys) |
 | `pref.set` `identity.limit` (new key) | integer 1–32 | LWW (pref) | range | plain |
@@ -861,13 +866,15 @@ checks use the canonical remap/reverse LWW fold; no physical deletion is needed.
   sent the message), respecting each record's `written_at` and each remap's `past`. A **heir card
   selector** is an extension of E4's cards, not an overwrite of A's ordinary card. Our device
   writes `card.set {space_id?, of_type: member, of_id: A, variant: <opaque selector id>,
-  read_from, read_until?, written_from?, written_until?, as_ids, counts, card}`. Intervals are
+  read_from, read_until?, written_from?, written_until?, as_ids, source, card}` (§3.2). Intervals are
   half-open; missing bounds are infinite. A selector's `as_ids` is the composed Record answer
   for that rectangle of query time × written time, not just one remap's `to`. `both` names the
   original and heirs in order. Devices partition at all effective/until and record-time
   boundaries of applicable remaps, so chained and bounded mappings have disjoint selectors;
   uncovered rectangles use A. `card` seals the shown cards for the selected ids; it contains no
-  composition, raw remap id or reason. Plain selectors have source provenance privately, so the
+  composition, raw remap id or reason. A selector carries no merge policy: a policy is a property
+  of each final heir, decided per viewer (§4.9), and a scalar on a selector naming several heirs
+  could not carry it. Plain selectors have source provenance privately, so the
   server validates their eligible mapping and scope before release. Invalid/stale selectors are
   withheld, never used as an authorization fallback. Every endpoint and every mapping on the
   path must be shared to that viewer by the remap's `visibility` (default only us) and have an
@@ -908,8 +915,11 @@ checks use the canonical remap/reverse LWW fold; no physical deletion is needed.
   socket digest, webhook or global counter. Upgraded readers prefer their eligible tally view;
   older readers retain recorded totals, without receiving lineage they cannot interpret. This
   is an explicit D-086 extension, not a new client-computed authoritative tally.
-- A **converging group** is a partition of actual vote rows, not of raw remap entries. First
-  resolve each row's voter with `Record(voter, vote.written_at, at)`; votes retaining their old
+- A **converging group** is a partition of active ballots, not of raw remap entries. A ballot is
+  a register's current vote (one per poll and member, or account), kept only if `poll::tally`
+  would count it: a withdrawn (`choices: []`) or invalid vote is dropped **before** the graph is
+  built, so it neither links to a token nor competes for a component's winner. First
+  resolve each ballot's voter with `Record(voter, vote.written_at, at)`; votes retaining their old
   id under `past: keep` have no link to an heir merely because the entry lists them. For each
   final heir H, choose the last applicable entry in (`effective_at`, HLC, remap id, entry id)
   order whose `to` resolves Current to H; its `counts` sets H's merge policy. With none, split.
@@ -926,9 +936,14 @@ checks use the canonical remap/reverse LWW fold; no physical deletion is needed.
   Tally projection retains the winning vote op id and written timestamp alongside HLC for these
   rules; it does not filter a vote because its recorded member is now archived/deleted (D-161).
 - **Reactions** have no server tally. Our devices count a merged group once per (target, emoji);
-  use the same partition over active reaction rows and their written times. Other accounts use
-  only released, wholly visible selectors and their merge policies. The server computes their
-  open-poll tally view from that same released partition; ordinary voting still updates it, but
+  use the same partition over active reaction rows and their written times. For another account
+  the same rule runs on that viewer's released revision: the released selectors resolve the
+  ballots, and each final heir's policy comes from the last entry, in the same order, among only
+  the mappings released and eligible for that viewer (every endpoint and the mapping shared). A
+  private later entry therefore neither changes that viewer's policy nor withholds an earlier
+  visible mapping's selector. The revision carries the resulting `merged_heirs` set; the viewer's
+  devices count reactions with it, and the server computes that viewer's
+  open-poll tally view from the same released partition; ordinary voting still updates it, but
   an unreleased/private mapping cannot change a public count or version early. Our own grouped
   tally can differ until release; the external default remains recorded votes (§15.27). A closed
   poll freezes its last external partition and result; reversal never reopens it (D-136).
@@ -1578,11 +1593,21 @@ excludes it. A lock-only edit changes none of this, and stuck changes only a lat
 | --- | --- | --- | --- |
 | `late` | a late offline presence change that clashes (§8.2); a remap that arrives after switches recorded meanwhile name its members (§4.10); the later of two concurrent remaps (§4.3) | `held:<op id>` | at ingest, final |
 | `locked` | the part of a live change that a lock or stuck mark kept out (§7.3) | `held:<op id>#<subject_type>:<subject_id>:<layer_id>` | in the fold |
-| `unsettled` | a judged op (§1.6's list: layer or I6 whole-front link, Resume, lock, limit, composition, remap or its reversal) that causes stage 2 nodes to become unsettled or closes a composition cycle (§1.6); an already unsettled, unrelated component never holds it; `one_shown` cannot cause this | `held:<op id>` | original ingest ledger judgment, final; explicit resolution may release it |
-| `lineage` | a front op naming a member with no single heir at its time (§4.10) | `held:<op id>` | at ingest, or when a held remap is applied |
+| `unsettled` | a judged op (§1.6's list: layer or I6 whole-front link, Resume, lock, limit, composition, remap or its reversal) that causes stage 2 nodes to become unsettled or closes a composition cycle (§1.6); an already unsettled, unrelated component never holds it; `one_shown` cannot cause this | `held:<op id>#unsettled` | original ingest ledger judgment, final; explicit resolution may release it |
+| `lineage` | a front op naming a member with no single heir at its time (§4.10) | `held:<op id>#lineage` | at ingest, or when a held remap is applied |
 
 Nothing else is held: messages, posts, reactions and votes live in spaces or reach other accounts,
 so they read through lineage instead (§4.10).
+
+One op may carry several items: a late switch that also names a member with two heirs is both
+`held:<op id>` (`late`) and `held:<op id>#lineage`; a late remap that would also unsettle is
+`held:<op id>` and `held:<op id>#unsettled`. Each item is judged, stored and resolved on
+its own, so neither verdict hides the other. The op folds as itself only when every whole-op item
+on it (`late`, `unsettled`, `lineage`) is resolved `apply`; any `discard` keeps it out, and any
+`replaced` means its replacement ops fold instead. Since `lineage` offers no `apply`, an op with a
+lineage item never folds under its old id. `locked` items are per key and only bypass a guard.
+Each item's state is an LWW register over its own resolutions, and the combination is a fixed
+function of those registers, so the result does not depend on the order they arrive in.
 
 ### 8.2 The clash test (replaces D-037's window)
 
@@ -1679,11 +1704,13 @@ resolved ops in its generator (case a51).
 - **Actions** (owner): **Apply all**, **Apply <device>'s** (one per device), **Discard all** ("Keep
   the last online switch and set these aside?", confirmed), and per item.
 - **Record**: `front.review_resolve` v2 `{review_id: "held:<item>", resolution}`, one per item, in
-  one batch; LWW per item like v1.
+  one batch; LWW per item like v1. One op's items show as one card with every reason ("arrived
+  late, and Kit is now Kb and Kc"); "Place this change" on it writes `replaced` with the same `by`
+  for each of that op's waiting whole-op items, since the user has seen them together.
 
 | Resolution | `late` | `locked` | `unsettled` | `lineage` |
 | --- | --- | --- | --- | --- |
-| `apply` | the op enters the fold at its own time | bypass the guard only for this item's `(subject, layer)`, never the whole op | recheck the candidate against the resolution's frozen prefix via `check_write`; apply only if settled | not offered directly; "Place this change" chooses any own active member(s), or drops the ended entry, writing a `history_only` replacement at the original time and `replaced` with `by` |
+| `apply` | the op enters the fold at its own time, once no other whole-op item on it waits (§8.1) | bypass the guard only for this item's `(subject, layer)`, never the whole op | recheck the candidate against the resolution's frozen prefix via `check_write`; apply only if settled | not offered directly; "Place this change" chooses any own active member(s), or drops the ended entry, writing a `history_only` replacement at the original time and `replaced` with `by` |
 | `discard` | out, into Trash | the lock wins | out, into Trash | out, into Trash |
 | `hold` | back to waiting (from Trash) | back to waiting | back to waiting | back to waiting |
 | `replaced` | done by the ops in `by` | done for this item by the ops in `by` | edited replacement config ops in `by` | done by the ops in `by` (may be empty only for explicitly dropping an ended entry) |
@@ -2021,7 +2048,7 @@ represented as Kb and Kc.
 | m1, our devices and Y's (Y gets A2's and Ash's cards in that DM) | "Ash", with "recorded as Ash (import)" on inspection |
 | m2 | Kit's, unchanged |
 | p's tally | before `{tea: 1, coffee: 1}`, voters 2; after `{tea: 0, coffee: 1}`, voters 1 |
-| m3's 👍 | 2 → 1 on our devices; 1 on Y's (heir card, `counts: merged`) |
+| m3's 👍 | 2 → 1 on our devices; 1 on Y's (A2's released selector reads A, and Y's revision has `merged_heirs: [A]` from e1) |
 | c1 | kept and speakers `[Kb, Kc]`; the preview warns "Kb and Kc will read and speak in the chat with @y" |
 | c2 | lists A (through lineage) |
 | The old phone's Replace [K] at 10:30 | held `lineage` (two heirs), for us to place |
@@ -2032,11 +2059,14 @@ represented as Kb and Kc.
 For the external rows, explicitly share R to Y and both source/heir cards; before Y's release,
 m1 still shows A2 and p/m3 remain 2. After the release the table's external results apply. With
 R's default private visibility, Y keeps A2 and the two recorded votes/reactions. Our two old-phone
-rows assume no unseen competing presence op or lock beyond R: [K] is held for two heirs; [A2]
-maps uniquely. Reversing R returns our m1 to A2 and our open-poll tally to two votes; Y's matching
+rows assume no unseen competing presence op or lock beyond R: [K] is held as
+`held:<op>#lineage` for two heirs (a clash as well would add a separate `late` item on the same
+card); [A2] maps uniquely. Reversing R returns our m1 to A2 and our open-poll tally to two votes; Y's matching
 selector and count view revert only at its next identity release. Original ballot/op ids stay.
 Derivation: m1's `Record` is `[A]`, `recorded_as=A2`; m2's is `[K]`, provenance unchanged. Both
-poll rows reach merged token A, hence one component with h2's coffee; K's pre-remap records do
+poll rows are active ballots and reach merged token A, hence one component with h2's coffee (had
+A2 withdrawn its vote before the remap, only A's tea would remain, `{tea: 1}`, voters 1); for Y
+the policy comes from e1 alone, the only released mapping, and gives the same; K's pre-remap records do
 not link to Kb/Kc. If both converging entries instead used `past: keep`, their earlier distinct
 votes would remain separate. A→B→C also retains `recorded_as=A`, as §4.2's fold shows.
 
@@ -2246,6 +2276,7 @@ what the agent chose. D-163 lets the work proceed on these until the owner says 
 | D-202 | **Layer composition and held causes (I0b; §§7.1, 7.3, 7.5, 8).** A mixed whole-front/layer dependency graph, canonical per-layer assembly and write-prefix override baselines preserve unrelated followed members; unavailable fallback is display only. Purpose then viewer filtering precedes external assembly. Unseen locks and surviving earlier deltas participate in frozen clash checks; per-device append metadata prevents batch masking. Resolutions preserve target cause constraints, permit edits/placement, and bypass only the selected guarded key. | Spec (GPT-6.1-sol), defaults in §15.29/32 |
 | D-203 | **Slices have explicit prerequisites (I0b; §13).** I1 installs the minimal gate before non-default effects; I2 builds held framework, I3 remap/selector release, I4 member/group relations and time schedule, I5 compositions, I6 blend-state presence/state ends and mixed layers, I7 sealed manual views. Gates test only available features. Runtime content writing waits for E3, and E4-specific behavior waits for E4; beforehand only inert flags/screens. SPEC §9 budgets include incremental ledger/release work and remain shipping requirements. | Spec (GPT-6.1-sol) |
 | D-204 | **Suppression per front, per list and per viewer; holds only for what an op causes (I0c, 2026-11-16; IDENTITY §§1.2, 1.3, 1.6, 5.2).** `one_shown` answers are kept per front (`hidden_fronts`) and for our lists (`hidden_lists`); for other accounts they are computed per viewer and surface (reveal or directory) from that viewer's released revision, never stored as one set. A group end is visible externally only with the group and every expanded member; a state end never. Chats leave `Config` and are cached by space scope. The ingest ledger, `check_write` and `unsettled` holds share one list of judged ops (links, Resume, locks, limit, compositions, remaps and reversals) and hold an op only when it makes a settled dependency node unsettled or closes a composition cycle at one instant. | Spec (claude-opus-5.5, I0c) |
+| D-205 | **Merge policies per heir and viewer; one item per hold reason (I0c, 2026-11-16; IDENTITY §§3.1–3.2, 4.8–4.9, 8.1, 8.5).** Heir selectors carry no merge policy; each final heir's policy is the last applicable entry's `counts`, and for another account only entries released and eligible for that viewer count, served as the revision's `merged_heirs`. Grouping counts only active, valid ballots (as `poll::tally`). Dormant, unknown and ended entries keep `past: keep`. `late`, `lineage` and `unsettled` holds of one op are separate items (`held:<op>`, `#lineage`, `#unsettled`); the op folds only when all are applied. The selector extension of `card.set` and the `form: "v2"` marker for relations with no v1 form are specified in §3. | Spec (claude-opus-5.5, I0c) |
 
 **Settled-decision amendments.** This is the crosswalk to record with the D-entries, checked
 against the actual decision text, not inferred just from the review's list:

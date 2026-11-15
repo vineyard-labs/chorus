@@ -92,3 +92,15 @@ its case by hand. Only the three permitted documentation checks ran; nothing was
 | 1.2 (partly) | | Its remaining gap is A.2; fixed there |
 | 1.7 (partly) | | Its remaining gap is A.4; fixed there |
 | 2.7 (partly) | | Its remaining gap is A.1 and A.3; fixed there |
+
+### Part B (§3, §4, §12.1)
+
+| # | Finding | Outcome |
+| --- | --- | --- |
+| B.1 | A scalar `counts` on a `card.set` selector cannot carry mixed per-heir policies (A→[H,J] merged, later B→H split) and couples a visible selector to a later private remap | Held (worked: our devices give 3 ballots, a scalar gives 1 or 4; a private split R2 would flip Y's count or withhold R1's selector). Fixed in §§3.2, 4.8, 4.9: selectors carry no policy; each viewer's per-heir policy comes from released eligible entries only, served as `merged_heirs` |
+| B.2 | `late` and `lineage` share `held:<op id>` and one reason, so applying the late item folds an op naming a two-heir member, or placing it hides the clash | Held. Fixed in §§8.1, 8.5: `lineage` is `held:<op>#lineage` (and `unsettled` `#unsettled`, since a late remap can also unsettle); the op folds only when every whole-op item is applied; one card per op, Place resolves all its waiting items |
+| B.3 | Withdrawn (`choices: []`) or invalid votes enter the converging-group graph and can win a merged component | Held (`poll::tally` skips both, poll.rs:118; A2's withdrawal would erase A's tea). Fixed in §4.9: only active valid ballots enter the graph; §12.1 notes the case |
+| B.4 | Minor: `past` other than `keep` on an `ended` entry reads earlier records as nobody; `card.set` selector fields not in §3.2; v2-only relation fields need a row lookup and omit `to_label` | Held, all three. Fixed in §§3.1, 3.2: `past: keep` for dormant, unknown and ended; a `card.set` selector row (variant key, intervals, `as_ids`, `source` provenance checked at release); a plain `form: "v2"` marker makes the v2-only field test op-local, with `to_label` |
+| 2.3 (partly) | | Its remaining gap is B.1; fixed there |
+| 2.9 (partly) | | Its remaining gaps are B.1 and B.3; fixed there |
+| 3.4 (partly) | | Its remaining lineage gap is B.2; fixed there |
