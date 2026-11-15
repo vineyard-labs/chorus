@@ -8,15 +8,16 @@ and number, as `2.4`.
 
 **Confirmed** = I read the section (and the code where one is named) and the finding follows.
 **Partly** = some of it holds. **Not checked** = only the review says so; the revision checks it
-first. Nothing here has been fixed. The revision is board row I0b, lane A's, before I0 is ticked.
+first. I0b revision outcomes below replace the initial verdicts; build and runtime checks remain
+for the implementing slices. Only the three permitted documentation checks run in this checkout.
 
 ## Rated "blocks building" by the review
 
 | # | Finding | Verdict | Notes |
 | --- | --- | --- | --- |
-| 1.1 | Φ₃ (`one_shown`, §1.6) has an "unhide" step, so two ordinary rows sharing a member (A–B at a higher priority, B–C with C absent) flip B between hidden and shown every round and are reported `Unsettled` | Confirmed | Read simultaneously, as §1.6 says the rounds are, it never settles; read in sequence the lower row undoes the higher. Needs a rule with no unhide |
-| 1.2 | "Config ops are judged in `seq` order … at its `received_at`" (§1.6): presence at that time can be changed by a later backdated or amended switch; fields are won by HLC, not `seq`; `Config` includes chats from space scopes a windowed device may not hold | Partly | The text does restrict the judgment to smaller `seq`s, which is deterministic if presence is folded from that prefix too. It does not say so, and says nothing about a device that holds only part of a space |
-| 1.3, 3.10 | "A v2 op carries only what is new in v2. `validate_new` refuses a v1 field in a v2 op" (§3.1) against `front.change` v2 and `front.review_resolve` v2 (§3.2), which carry their v1 fields. Also: an old core skips a v2 op as opaque, so §7.1's claim that old readers still see the switch through `layer_id` is false | Confirmed | The rule fits the LWW `*.set` kinds only |
+| 1.1 | Φ₃ (`one_shown`, §1.6) has an "unhide" step, so two ordinary rows sharing a member (A–B at a higher priority, B–C with C absent) flip B between hidden and shown every round and are reported `Unsettled` | Fixed in §1.6: held; one suppression pass over priority-resolved pairs, no unhide or false Unsettled | The same rule answers 2.5 and 2.7; finite ordered pairs prove termination |
+| 1.2 | "Config ops are judged in `seq` order … at its `received_at`" (§1.6): presence at that time can be changed by a later backdated or amended switch; fields are won by HLC, not `seq`; `Config` includes chats from space scopes a windowed device may not hold | Fixed in §1.6: partly; complete account-prefix ingest ledger freezes presence, resolutions and LWW field winners | Seq is judgment order, not field precedence; chats excluded; missing stamps and tentative local ops specified |
+| 1.3, 3.10 | "A v2 op carries only what is new in v2. `validate_new` refuses a v1 field in a v2 op" (§3.1) against `front.change` v2 and `front.review_resolve` v2 (§3.2), which carry their v1 fields. Also: an old core skips a v2 op as opaque, so §7.1's claim that old readers still see the switch through `layer_id` is false | Partly fixed in §3.1: held for event payloads; full v2 events are exempt from sparse entity patches | Remaining 3.10 slice and decision work follows in its section group |
 | 2.1 | `lineage::resolve` (§4.2) sets `recorded_as` inside the loop and only when `written_at ≥ effective_at`: a second remap overwrites it with the intermediate member, and a record from before a remap read as its heirs gets none. §4.4 promises "the original is always inspectable" | Confirmed | Also asks what `until_at` bounds; not checked |
 | 2.4 | §5.3 expands a group end to its members in step 1, before the `exclusive` test of step 2, and Contains is `exclusive` (§5.4): a part can be in one subsystem only, against R05. The per-member wording is also ambiguous on a chain of rows | Confirmed | Test `exclusive` on the unexpanded ends, in row order |
 | 3.1 | The `late` test (§8.2) has no time window, and ops the server makes for a token (`POST /front/switch`) carry `seen_seq: 0` (`ingest.rs:650`), so every token switch is held once any device has ever switched | Confirmed | Server-made ops need the scope's current `seq` as `seen_seq` |
@@ -32,11 +33,11 @@ first. Nothing here has been fixed. The revision is board row I0b, lane A's, bef
 
 | # | Finding | Verdict |
 | --- | --- | --- |
-| 1.4 | The `member_subsystem:` migration stamps the current HLC on the migrated row and so beats a newer edit made on an old device (§3.6) | Not checked |
-| 1.5, 1.6 | Call sites missing from §2: `handover` (core and server), `feeds::Fronts`, `api_data::current_front`, `api_fronts`, three `activity.rs` paths; Android `ChatPresentation`, `ChatVisibility`, `LockFront`, `Model.current` | Not checked |
-| 1.7 | `resolve` recomputes stages 1 and 2 for every chat scope, and the server would load the whole `Config` from SQL on every send | Not checked |
-| 1.8 | `search_view::CurrentView::audience` "unchanged" leaves member-only messages unreadable to a remapped member's heirs | Not checked |
-| 1.9 | `Relation.clock` is one HLC while the row merges per field; `FrontDef.purpose_layers` against v1's separate fields | Not checked |
+| 1.4 | The `member_subsystem:` migration stamps the current HLC on the migrated row and so beats a newer edit made on an old device (§3.6) | Fixed in §3.6: held; migration is a pref-backed materialization with source provenance, never a new user clock |
+| 1.5, 1.6 | Call sites missing from §2: `handover` (core and server), `feeds::Fronts`, `api_data::current_front`, `api_fronts`, three `activity.rs` paths; Android `ChatPresentation`, `ChatVisibility`, `LockFront`, `Model.current` | Fixed in §2: held; verified and listed handovers, feeds, current/history APIs, activity branches and four Android consumers; current app/http.rs, app/sync.rs, app/jobs.rs cited |
+| 1.7 | `resolve` recomputes stages 1 and 2 for every chat scope, and the server would load the whole `Config` from SQL on every send | Partly: cited Scope/per-send SQL design is absent; §§1.2–1.3 already cache Config and query stage 4 lazily. Clarified cache keys, timed expiry and per-account reuse in §1.7; no measured violation established |
+| 1.8 | `search_view::CurrentView::audience` "unchanged" leaves member-only messages unreadable to a remapped member's heirs | Fixed in §2: held for raw SQL/member-id checks; lineage-read lists without relation expansion, author filters and pre-LIMIT guards listed. Preserved unconfigured activity fallback; suggested see expansion rejected |
+| 1.9 | `Relation.clock` is one HLC while the row merges per field; `FrontDef.purpose_layers` against v1's separate fields | Wrong for this draft: neither Relation.clock nor FrontDef exists in §1.2. No conflicting purpose_layers shape or row-clock rule to fix; §3.2 already uses per-field LWW |
 | 2.2 | Reversing a remap leaves its heir cards, passed handles and the closure message in place | Not checked |
 | 2.3 | An heir card has no dates or `past` mode, and writing it at remap time tells a shared space before the reveal | Not checked |
 | 2.5 | Φ₃ walks rows, not priority-resolved pairs, so a higher row's `one_shown: off` does not suppress a lower one; tie order differs between §1.6 and §5.3 | Not checked |

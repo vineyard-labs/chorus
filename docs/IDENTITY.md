@@ -48,12 +48,12 @@ Checked against the code; each is fixed in the section named.
 2. **One subject once per front.** `front_system::normalize` keeps each subject once and one
    primary, `front_history::apply` treats Add as a move, and `System::resolve` normalizes `own`
    again. Several layers and several primaries need a v2 entry shape (`layer_ids`, with `layer_id`
-   kept as the first so older readers still work), v2 Add/Remove that add or take away layers, and
+   kept as the first for adapters on upgraded readers), v2 Add/Remove that add or take away layers, and
    a per-front marker so `resolve` does not strip a second primary (§7.1).
 3. **New fields can't ride on existing ops.** `op::validate` refuses an unknown field on Create/Set
    kinds and `model::apply_op` then counts the whole op as opaque, so an old core would lose every
    field of a `member.set` that also carried `composition`. `op::CURRENT_V` is global. New fields
-   go in separate ops at `v: 2`, which carry only new fields, and `KindSpec` gets a per-kind
+   go in separate entity patches at `v: 2`; timeline events carry complete payloads. `KindSpec` gets a per-kind
    version (§3.1).
 4. **The SYNC §5.3 cycle guard stays.** It cuts `parent_id` cycles so the group tree, subsystem
    units and D-126 handle paths have a tree. It is not about effects and the bounded iteration
@@ -117,6 +117,14 @@ Checked against the code; each is fixed in the section named.
     remap" is how that held remap is applied (§4.10).
 23. **Tallies need lineage.** `polls::recount` counts one vote per `poll_vote` row; merged groups
     need lineage, and a closed poll's last tally stays final (D-136) (§4.9).
+24. **The first draft's `one_shown` unhide step oscillated on ordinary overlaps.** It is a
+    terminating suppression pass over priority-resolved pairs, not a fixed point (§1.6).
+25. **An ingest judgment needs a frozen account prefix.** Arrival order on a replica is not
+    server sequence order; field winners inside a prefix still use LWW, and chat windows cannot
+    participate in the judgment (§1.6, §8.2).
+26. **External identity changes need their own reveal state.** Replanning an old switch alone
+    either discloses a new fact early or never discloses it. Cards, directories, tallies and space
+    status use the same delayed identity revision (§4.8, §10.2).
 
 ---
 
@@ -151,6 +159,7 @@ inputs give byte-identical output on the server, Android and the web.
 /// Everything the resolver reads about one account: structure only, all plain (ENCRYPTION §2).
 pub struct Config {
     pub account_id: String,
+    pub time_rules: TimeRules,                  // explicit account offset transitions, below
     pub limit: u8,                               // pref `identity.limit`, 1..=32, default 8
     pub members: BTreeMap<String, Member>,
     pub groups: BTreeMap<String, Group>,
@@ -158,7 +167,7 @@ pub struct Config {
     pub types: BTreeMap<String, RelType>,         // §5.1, templates included
     pub relations: Vec<Relation>,                // §5.2, live and tombstoned, sorted by id
     pub lineage: lineage::Lineage,               // §4
-    pub chats: BTreeMap<String, Chat>,
+    pub chats: BTreeMap<String, Chat>,           // stage 4 only; never an ingest-settling input
     pub prefs: Prefs,                            // the pref values below, with their HLCs
     pub held: BTreeSet<String>,                  // config op ids held (§8.1), already left out
 }
@@ -195,6 +204,15 @@ label, so stages 1–4 work on sealed accounts.
 already refolds presence as it stood then, and the same refold feeds `Moment.presence`. Rows with
 `since_at`/`until_at` (relations, compositions, remaps) are filtered by `at` inside the resolver.
 Lineage also takes `written_at`, the record's own time (§4.2).
+
+**Time rules.** Callers supply `TimeRules { version, transitions: [(utc_ms, offset_min)] }`, an
+account-scoped, plain, versioned schedule, covering the requested interval. Devices write the
+schedule with `system.set` alongside `timezone`; equal ops select the same schedule by LWW-F.
+Core converts UTC with these integers, never with an OS time-zone database. Missing coverage
+makes a relationship's time test false (unknown for a device view); no local-zone fallback.
+`zone: device` is allowed only in stage 5, whose caller supplies its own schedule in `view::Ctx`.
+Changing the account schedule invalidates timed results; transition boundaries are explicit
+cache expiry inputs. This adds a structural field to track E's field table (§14).
 
 ### 1.3 The five stages
 
@@ -306,7 +324,7 @@ pub enum Settle<T> {
 }
 ```
 
-**What is iterated.** Only the two non-monotone parts:
+**What is iterated.** Layer following alone uses bounded rounds:
 
 - **Φ₂, layer following** (stage 2). State: the effective entries of every layer that follows
   another (§7.5). Round 0: every layer's own entries. Round k+1, for every following layer L
@@ -315,24 +333,33 @@ pub enum Settle<T> {
   keep their own entries. All layers read round k (simultaneous), so the order of fronts and
   layers can't change the result; the trace lists the layer just written first in each round, as
   the owner described ("the dependent layer first").
-- **Φ₃, `one_shown`** (stage 3). State: the hidden set per scope. Round 0: empty. Round k+1, for
-  each `one_shown` row in order (priority descending, relation id): let V be the row's ends that
-  are present and not hidden in round k; if V has more than one, hide all but `pick(V)`; if V is
-  empty and some end is present, unhide `pick` of the present ends. `pick`: the first primary in
-  front order, else the first in front order, else the first end in the row. The `fronts` and
-  `lists` scopes run once on our presence. For `others`, the server runs it when it queues a
-  follower's or a space's reveal, counting in V only the ends that view could show, so its result
-  reaches them at the reveal like every other change; directories and profiles of other accounts
-  never use presence and show the row's first end (the **lead half**).
+- **Φ₃, `one_shown`** (stage 3) is a single suppression pass. First resolve each unordered pair
+  and scope by §5.3's priority (priority descending, type id, row id ascending). Null defers;
+  `off` or a value omitting that scope wins with no suppression. Each winning on-pair is visited
+  in that same order, then by its canonical member-id pair. Start with no hidden members. If both
+  ends are candidates and neither is hidden, keep `pick` and hide the other; otherwise do nothing.
+  Never unhide. `pick` prefers the first primary in front order, then first present in front
+  order, then the row's expanded end order (stored end order, member ids sorted within an end).
+  Thus A–B keeping A followed by B–C with C absent hides B once and stops; a higher A–B `off`
+  leaves both. Suppression is pairwise: an overridden pair may both show even in a larger row.
+  Every pair is visited once over finite inputs, so this always terminates, independent of
+  arrival order; it cannot produce `Unsettled` and consumes no iteration budget.
+  Our `fronts` and `lists` candidates use our presence. For `others`, discard a whole row before
+  priority resolution unless its audience and every end are visible to that viewer (§5.2).
+  Reveal candidates then include only the members and layers the ceiling allows; suppressed
+  entries count as absent. Directories/profiles never use real presence: use all otherwise
+  open members as candidates and the expanded end order as `pick` (the **lead half**). They use
+  the viewer's released identity revision (§10.2). A private row or hidden end suppresses nobody
+  externally, and cannot influence which visible row wins. These conservative choices are §15.23.
 
-Order: Φ₂ to its fixed point, then Φ₃ on that result. Stage 1 composes (no fixed point, §4.2).
+Order: Φ₂ to its fixed point, then the Φ₃ pass on that result. Stage 1 composes (no fixed point, §4.2).
 The closures of `see`, `act`, `side`, `shown`, `present`, `posts` and `inseparable` are monotone
 reachability over finite graphs: they always settle, at any depth, so the limit does not apply to
 them (D-012: any depth; today's `with_parts` has no limit). A cycle found there is reported as a
 closed cycle, never as an error.
 
 **The limit.** `identity.limit`, an account pref, integer 1–32, default 8 (owner, R01, R02, R05).
-The same limit serves both maps.
+The limit bounds Φ₂, not the suppression pass or monotone closures.
 
 **Stable.** Round k+1 equals round k: entries compared as ordered lists, sets as sorted lists.
 Settled when that happens within the limit; a follow cycle that settled is a **closed cycle**
@@ -347,20 +374,30 @@ Fronting: Kai. Round 2: Body's Fronting follows Inner's: Moss. Round 3: …"). T
 compositions (cycles are refused outright, §6.6) and remaps (through the preview).
 
 **Two valid offline writes that together don't settle.** Neither could be refused when written.
-Every replica decides the same way: config ops are judged in `seq` order; an op whose
-acceptance would make the resolution `Unsettled` at its `received_at` (an envelope field every
-replica holds) is **held** with reason `unsettled` and left out of `Config` (§8.1). Because the
-judgment reads only ops with a smaller `seq`, it is final at ingest. Ops not yet acked (no `seq`)
-are applied provisionally on the device that wrote them, after every acked op, in HLC order.
+Every replica uses an **ingest ledger** over the complete account-scope prefix, in ascending
+`seq`. To judge op o, reconstruct only ops with `seq < o.seq`, including resolutions and
+corrections in that prefix; compute their field winners by the usual LWW-F `(HLC, id)` replay,
+not by seq. Retain each earlier judgment in this ledger, rather than re-testing it against
+today's held set. Tentatively add o and run stages 1–3 at `t(o)` (effective time, else
+`occurred_at`, else `device_at`) and the prefix's greatest t, with presence and configuration
+both from this prefix plus o. Composition cycles are checked structurally. Chats and other
+space-scope records are excluded. If unsettled, hold o and exclude it; otherwise keep it.
+This is a finite induction on the same ordered ops, using explicit timestamps and LWW winners,
+so later backdates, remap reversals, resolutions or a restored op without `received_at` cannot
+change an original judgment. It is not a guarantee for every future historical query: fallback
+still applies below. A device must have a complete account prefix through o's cursor before
+making a final judgment; space windows are irrelevant. Partial prefixes and unacked ops show
+tentative own-account results only. Pending ops follow acked ones by `(HLC, id)` and never decide
+an acked hold. A prefix correction invalidates ledger checkpoints from that seq onward.
 
 **Always a usable state.** Three guarantees: (1) a held config op is simply absent, so the rest is
 what was settled before; (2) if a state is still unsettled (the limit was lowered later, or a
 history-only correction changed a layer's own entries inside a closed cycle), the fallback is
-deterministic: Φ₂ cuts, in each unsettled cycle, the follow link with the highest (clock, front
-id, layer id), exactly as `front_system::resolve` cuts front cycles, and the cut layer uses its
-own entries; Φ₃ hides every end of an unsettled row in the `others` scope (fewer names for other
-accounts is the safe side) and shows them all in our own scopes with the note "these relations
-don't settle"; (3) every other stage is total. So `resolve` returns a `Resolution` for any input,
+deterministic: Φ₂ cuts the active follow link with the highest (clock, front id, layer id) in
+each still-changing dependency component and reruns, until settled (also for an acyclic chain
+longer than the limit). A cut layer displays its own entries with an issue and supplies no purpose
+candidates, as an unavailable front does today. Each cut removes a link, so fallback terminates.
+Φ₃ always terminates; (3) every other stage is total. So `resolve` returns a `Resolution` for any input,
 and an `Unsettled` carries a value consumers use as is.
 
 ### 1.7 Cost and caching
@@ -369,6 +406,15 @@ The resolver runs on send and switch paths (SPEC §9). Edges change only with co
 `Config` and the edge graph before conditions are cached (server: `identity_cache`; devices: per
 projection revision, as `FrontHistoryCache`); a presence change re-runs stages 2–4 only. Budgets and
 the 500-member bench are in §13.
+
+`resolve` computes stages 1–3 once per (account config revision, presence revision, evaluation
+time interval), for all fronts. Stage 4 is a lazy channel query over that immutable result;
+different channels and notification recipients do not rerun the account resolver. Cache channel
+lists separately by their scope revision, outside the account-only settling cache. Timed rows
+and account offset transitions bound the cache interval. Server SQL assembly happens on cache
+invalidation, never once per send or recipient. Historical folds are explicit reads; current
+paths use the maintained projection. This makes the existing cache contract explicit, without
+claiming a measured budget (§13).
 
 ---
 
@@ -391,8 +437,8 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 | server `perms::kept_to` (`listed_in`, `with_parts`) | who a D-098 chat is kept to, parts included | stage 4 `ChatAccess.kept` (lineage-read list, reached back through `see`) | D-098; D-110 recursion, never upward; D-155 DM spaces only; active members only |
 | server `perms::private_chat` | who may speak in a D-098 chat; only an account changes its own listed members | stage 4 `may_speak` (reached back through `act`, minus exclusions) | the `member_ids` editing rule; refusal text |
 | server `perms::write_denied` | calls `private_chat` in `dm` spaces | unchanged gate | D-155 |
-| server `search_view::CurrentView::channel` | current-front search, cards, blob reads | stage 4 `ChatAccess.visible` with `here` from `api_data::current_front` | recorded front, never Read as (D-155); malformed membership never unrestricted (UI11b) |
-| server `search_view::CurrentView::audience` | message `members` audiences | unchanged (after a remap its list reads through lineage, §4.4) | never expanded |
+| server `search_view::CurrentView::channel` | current-front search, cards, blob reads | stage 4 `ChatAccess.visible`, using Body's resolved `present[access]` | never Read as (D-155); malformed membership never unrestricted (UI11b) |
+| server `search_view::CurrentView::audience`, `selection`, `message_sql`; `search.rs` author filter | message `members` audiences and `from:` | lineage-read audience ids (Current), matched only against lineage-read recorded front/cocon; author ids use Record at message time; identical mapping before SQL LIMIT and in context/card guards | never `see` or `present` expansion; no cross-account asides; callers `search.rs`, `blobs.rs`, `webhooks.rs` keep the same guard |
 | server `activity.rs` (`kept_to`, `member_rule`, `fronting`) | `member_dm` pings | stage 4 `kept` + stage 3 `present[chat_alerts]` at the message's time | D-098 rule defaults; D-147 only what sync would send; D-085 configuration at message time |
 | server `activity.rs` `kept_to(…).first()` | title "· for Kai", `reply_as` | first listed member, through lineage | D-098 wording |
 | server `activity::mentioned`, `fronting_at` (`@front`) | who `@front` reaches | stage 3 `present[mentions]` at message time | mentions rule (R22.3) |
@@ -405,6 +451,11 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 | server `polls::recount` | tallies | merged groups (§4.9) | final after close (D-136) |
 | server `ingest::foreign_reference` | payload ids must be the author's | also relation ends, composition parts, remap members, exclusions, `follow_layers` | D-119 |
 | server `ingest::accept_op`, `store_and_project` | ingest order | gate `upgrade_required` (§11.1); held fold after insert (§8) | D-123 ownership checks inside the restore window |
+| core `handover.rs` `delivered_at`, `last_fronted`, `acked`; server `handover.rs` `body_intervals` | next-switch delivery, last here, non-author acknowledgment | held-filtered effective Body intervals, exact `front`/`cocon` layers; authors and acknowledgers lineage-read as records | D-132 delivery times; no relation/blend equivalence grants an acknowledgment; no new layer purpose implied |
+| server `feeds.rs` `Fronts::any` | own/revealed `fronting:` filter | own held-filtered stage 2 history, lineage-read authors; other accounts' released views only | D-069 exact `front` layer, no `shown`/`present` inference |
+| core `front_effective.rs`; server `api_data.rs` `current_front`, `api_fronts.rs` `switches`, `intervals`, `daily`, `reviews` | owner current, saved/effective history and stats | identity fold, own/effective distinction and any-layer helper in I6 | owner data only; `current_front` is all effective layers, not the `access` pool |
+| server `app/http.rs` front routes, `app/sync.rs` live front SSE; `webhooks.rs` front events; `app/jobs.rs` due jobs | current/front event delivery and scheduled reveals | owner current through `api_data`; jobs release §10.2 snapshots | follower events never contain owner current or unreleased identity revisions |
+| server `activity.rs` `poll_nudge`, `named_front_text`, `own_switch_text`, inline `notify_chat.reply_as_mentioned` branch | poll reminders, own switch text, reply member | lineage/count grouping; held-filtered stage 2 (own display may use `shown`); unique active mapped reply member only if `may_speak`, else no suggested reply | external text uses released cards; server still validates inline replies; `reply_as_mentioned` is a pref branch, not a function |
 | Android `data/Subsystems.kt` `including` | D-110 chat membership | stage 4 through UniFFI | recursion, never upward, active only |
 | Android `data/Subsystems.kt` `expand` (via `ChatPresentation.aligned`) | bubble side | stage 4 `side` | D-102/D-103: anyone inside a speaker that is a subsystem |
 | Android `data/ChatOrganize.kt` `privateVisible`, `shown` | which chats show | stage 4 + the built-in view rule (§9.6) | D-097 Read as; D-098 never by Read as, ignores `hide_private` |
@@ -414,12 +465,20 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 | Android `ui/Members.kt`, `ui/MemberProfile.kt`, `ui/SubsystemSheet.kt`, `data/MemberDirectory.kt` | subsystem labels, parts, linking | Contains rows (§5.6) with the pref as fallback | D-092 refusal of loops in Basic flows |
 | Android `widget/QuickSwitchWidget.kt`, `data/Front.kt` `tap` | widget switch | unchanged; on an I6 account writes v2 equivalents | D-013, D-014, D-058 |
 | Android `widget/FrontWidget.kt` | F3.8 front widget | gains the cycling option (§7.8) | D-058 |
+| Android `data/ChatPresentation.kt` `presence`, `recorded`, `aligned` | room presence, recorded speaker candidates, alignment | stage 2 recorded entries; purpose-specific stage 3 speakers; stage 4 side | recorded and shown entries remain distinct |
+| Android `data/ChatVisibility.kt` `memberVisible` | chosen-member messages | lineage-read lists and recorded front/cocon, as `CurrentView::audience` | no relation expansion; shared-space audience rules unchanged |
+| Android `data/LockFront.kt` `layers`; `data/Model.kt` `current`, `frontLabel` | ongoing own front notification and canonical Body | stage 2 with v2 adapter; own display suppression only at rendering | all layers retained in model; no follower data from own display |
 | web `lib/subsystems.ts` `chatMembers`, `expandFront` | D-110 membership; side (`ui/Chat.svelte` `alignedIds`) | stage 4 through wasm | as Android |
 | web `lib/chat-list.ts` `privateVisible`, `isPrivate`, `hereIn`; `lib/chat-visible.ts` `chatShown`; `ui/ChatList.svelte`; `ui/HomeDashboard.svelte` | which chats show | stage 4 + built-in view rule | as Android |
 | web `lib/search-view.ts` `searchView` | local search guard | stage 4 | server owns delivery |
 | web `lib/hidden.ts` `activeViewers`, `memberVisible` | message audiences | unchanged (lists read through lineage after a remap) | recorded front/cocon |
 | web `lib/front-view.ts` `bodyPresence`, `bodyAuthors`; `lib/channel-front.ts`; `lib/room-speakers.ts` | Body presence, authorship pool, room speakers | stage 2 and stage 3 `present` | as core |
 | web `lib/member-directory.ts`, `ui/SubsystemSheet.svelte` | subsystem labels, linking | Contains rows with the pref as fallback | as Android |
+
+Compatibility note: `activity.rs::fronting` currently ignores `at` on its unconfigured SQL
+fallback (`end_at IS NULL`); preserve that branch for accounts not on the model. Configured
+accounts use the message-time pool. `reply_as_mentioned` is checked both when suggesting and when
+sending a reply; a mapping with no unique eligible member supplies no suggestion.
 
 ---
 
@@ -431,11 +490,15 @@ for an account with no new record; the fixtures named in §11.5 prove it.
   projects for the kind; `op::validate` returns `Known::Opaque` when `op.v > spec.v` instead of
   comparing with the global `CURRENT_V`. Kinds at v2 after this track: `front.change`,
   `front.define`, `front.review_resolve`, `member.set`, `state.set`, `relationship.set`,
-  `reltype.set`. New kinds start at v1.
-- **A v2 op carries only what is new in v2.** `validate_new` refuses a v1 field in a v2 op, so an
-  old core that skips it as opaque (DATA_MODEL §2) loses nothing it could have shown. A device that
-  changes both writes two ops in one batch. One exception: a relation that has no v1 form (§3.2)
-  carries `type_id`, `note` and `visibility` in its v2 op.
+  `reltype.set`, `system.set`. New kinds start at v1.
+- **A v2 entity patch carries only new fields.** `validate_new` refuses a v1 field in a v2
+  entity patch (`member.set`, `state.set`, `front.define`, `reltype.set`, `system.set`, v1-compatible
+  `relationship.set`). A device editing both versions' fields writes two patches in one batch.
+  A relation with no v1 form carries `type_id`, `note` and `visibility` in its v2 patch.
+  **Event ops** `front.change` and `front.review_resolve` v2 carry their complete action or
+  resolution, including v1 fields, and are never split or shadowed with a duplicate v1 event.
+  Old cores store those events opaque and cannot display them (§11.2); `layer_id` is only an
+  adapter for upgraded readers. `validate_new` dispatches these rules by kind and version.
 - **Stable ids.** `identity::stable_id(account, name)`: a UUIDv8 from the first 16 bytes of
   SHA-256 of `chorus.identity:<account id>:<name>`, with the version and variant bits set (`sha2`
   is already a core dependency; `id::is_valid_id` accepts any UUID). Names: `reltype:duality`,
@@ -467,6 +530,18 @@ field the server's stages read is plain. Unless said otherwise, ingest validatio
 | `pref.set` `identity.limit` (new key) | integer 1–32 | LWW (pref) | range | plain |
 | `pref.set` `identity.hold_late` (new key) | bool: hold late offline switches (§8.2) | LWW (pref) | a bool | plain (the server's clash test reads it) |
 | `pref.set` `member_subsystem:<member>` (existing) | group id or null | LWW (pref) | unchanged | plain (already in E §2.2) |
+| `pref.set` `view.active` (I7) | list of manual-view names | LWW (pref) | envelope on server; devices check list of strings | sealed (Private); fixed key, never names in keys |
+| `system.set` (v2 structural patch) | `time_rules: {version, transitions: [[utc_ms, offset_min]]}` | LWW-F, one whole schedule | sorted unique UTC boundaries, bounded integer offsets; explicit coverage | plain; §1.2, no local time-zone lookup |
+
+`relationship.set` v2 also permits `migration_source: <pref op id>` for §3.6's materialization,
+plain and immutable on that materialization; it is not an explicit user link edit. `front.change`
+annotation coordinates are independent of action shape: table `front_entry`, row
+`<front>|<subject_type>:<subject_id>`, path `annotation`, account scope. `seal::coordinates`
+maps `entries[i].annotation`, `entry.annotation` and update `annotation` to those same bytes.
+Projected and historical entries retain these coordinates through following (the originating
+front is retained privately for opening); no op id or shifting array index is required. An
+annotation is never copied to a different subject's coordinates: devices reseal it when needed.
+Cards' new mapping variants and their coordinates are specified in §4.8.
 
 What replaces the `member_subsystem:` pref is a Contains relation row (§5.6), not a new kind.
 
@@ -517,11 +592,19 @@ v1 and v2 ops, if absent) and the row `relationship.set` v2 `{type_id, ends: [{r
 member, id: m}, {role: to, kind: group, id: G}]}` at id `stable_id(account, "contains:" + m)`.
 No effect overrides: the type's defaults equal today (§5.6). The pref stays.
 
-From then on new clients **write both**: a link change updates the row and mirrors the group id
-into the pref, so old read-only devices still show it. **Reading**: whichever of the pref and the
-row's `ends` was written later (HLC) decides the link. An old device that edits the pref (possible
-before I2's gate) therefore wins, and the next new device rewrites the row to match, keeping its
-switches. Deterministic on every replica; nothing is lost.
+The migration records `migration_source`, the exact pref op copied. It is a materialized fallback,
+with **no new link clock**: its effective link value/clock is the current winning pref, not its
+own creation HLC. A later-arriving old pref edit therefore still wins. Do not manufacture a
+user edit to repair a stale migration; the projected row follows the pref while it is fallback.
+
+New clients **write both** on an explicit link/unlink: an ordinary (non-migration) ends edit or
+tombstone/restore and the matching pref value in one batch. Among explicit row link controls
+(ends, delete, restore) and pref writes, select the latest `(HLC, op id)`; an unlink yields null.
+Migration controls never compete. Keep effect overrides independently by LWW-F; an old pref edit
+does not erase them. Concurrent migrations all reference the same stable row; their source ids
+are provenance only. From the same ops these candidates and their total order are identical;
+arrival order and the migrating device's clock cannot replace a newer user intent. Additional
+Contains rows are ordinary rows; this bridge applies only to the stable legacy link.
 
 ---
 
