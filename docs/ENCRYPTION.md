@@ -154,27 +154,41 @@ one internal channel can't read the rest of the internal space (open point 5).
 ### 1.4 README wording
 
 Replaces "It runs on a server you control. Nobody else has your data." in README.md (add with E3,
-when it first becomes true for new writes; say "being rolled out" until E6). The whole paragraph
-is the agent's proposal, for the owner to confirm (D-232, D-253, open point 22); it says in
-ordinary words what §1.3 says:
+when it first becomes true for new writes; say "being rolled out" until E6). The whole text is
+the agent's proposal, for the owner to confirm (D-232, D-253, D-259, open point 22); it says in
+ordinary words every step §1.3 lists and everything §1.3 doesn't claim:
 
 > **Who can read what.** Your devices encrypt what you write (messages, posts, names, bios,
 > profile fields, notes and files) for the people they share it with, using keys the server never
-> has, so whoever runs your Chorus server can't read it in the database or the backups. They can
+> has. So whoever runs your Chorus server can't read it in the database or the backups. They can
 > still see who talks to whom and when, how big things are, how people voted, and when switches
 > happen, against member ids (and against the names and handles you made public). Anything you
 > share with everyone on the server stays readable to them. Anything more would take a deliberate
-> step against your devices, not a quiet look at stored data. They deliver the web app and the
-> Android updates, so a changed app could read what you write from the moment you use it. The
-> first time your device meets another account they could give it a false key for that account;
-> comparing key fingerprints (Settings › Advanced) shows that. When you first turn encryption on,
-> or first encrypt a chat, the followers and members your device shares keys with are the ones the
-> server lists then, so check those lists. A brand-new device can be told a chat isn't encrypted
-> yet, and any device can be shown an older state of your account. With a device you signed out,
-> they could pretend to be your account to a device you are recovering, so make a new recovery
-> key after signing out a device you don't trust. And if you lose every device, your recovery
-> key, or enough of the friends you chose, is the only way back: nobody, the operator included,
-> can recover your content without it.
+> step against your devices, not a quiet look at stored data. These are the steps they could take:
+>
+> - They deliver the web app and the Android updates. A changed app could read what you write
+>   from the moment you use it.
+> - The first time your device meets another account, they could give it a false key for that
+>   account. Comparing key fingerprints (Settings › Advanced) shows that.
+> - When you first turn encryption on, or first encrypt a chat, your device shares keys with the
+>   followers and members the server lists then. Check those lists.
+> - A brand-new device can be told a chat isn't encrypted yet. A device added with an admin
+>   invite can be told your whole account isn't.
+> - Any of your devices can be shown a chat as a new invitation from an account they made. You
+>   would see an inviter you don't know. Nothing in the chat opens until you open it.
+> - Any device can be shown an older state of your account or of a chat's keys. Then someone
+>   removed from a chat could keep reading what that device writes there. A post or field you
+>   made more private could stay readable to the wider group from that device until your keys
+>   next change, which happens when you sign a device out.
+> - With a device you signed out, they could act as your account toward a device that hasn't
+>   heard of the sign-out. They could also fool a device you later recover your account on. Make
+>   a new recovery code when you sign out a device you don't trust.
+>
+> Two more things to know. People who join an audience later can open your earlier posts for that
+> audience, even ones you deleted or made more private, if the server hands them over. And a guest
+> in one channel of your internal space holds the key to the whole internal space. If you lose
+> every device, your recovery code, or enough of the friends you chose, is the only way back:
+> nobody, the operator included, can recover your content without it.
 
 ---
 
@@ -573,7 +587,8 @@ Families of account A: `followers`, `friends`, `following`, `bucket:<id>` (one p
 
 - Each family has epochs `AK(f, n)`, 32 random bytes; `key.audience` carries `ring` (the key
   sealed under A's `Ring` of the root it names), `prev` (`AK(f, n−1)` wrapped under `AK(f, n)`),
-  the family's `members` when it was written, and a MAC (§4.8). New members get the current
+  the family's `members` when it was written, `as_of` (the HLC up to which `members` counts the
+  family's additions and removals, §4.11), and a MAC over all of them (§4.8, §4.9). New members get the current
   epoch and read older ones through `prev`, as a new follower reads older posts today.
 - Granted to each account in the family (`key.grant` to its exchange key). Who is in a family
   comes only from authenticated structure (§4.11): followers = accounts with A's authenticated
@@ -1901,12 +1916,12 @@ Record the measurements in NOTES.md; if a budget fails, E1 says what to change b
 | Phase | Work | Done when |
 | --- | --- | --- |
 | **E1** Core | `chorus_core::seal` (classes, coordinates, bound values, AD, Padmé, envelope plan/finish/open/check) and `chorus_core::keys` (keyring, `due` with §4.11's rules, the space chain, recovery code, comparison codes, fingerprints, Shamir, wraps, MAC and signature statements, file layout); `authors` and `attachments` added to `REVISE_IMMUTABLE_FIELDS`; the `seal` feature with the ciphers (aes-gcm 0.10, hkdf 0.12, hmac 0.12, sha2 0.10, p256 0.14 `ecdh`+`ecdsa`+`pkcs8`; all already in the lockfile); wasm exports of the layouts and statements; UniFFI exports of the whole; `web/src/lib/seal/` on WebCrypto; the SW's AD builder and one-level unwrap | Every vector in `fixtures/crypto/` and `fixtures/keys/` passes on Rust, wasm in Node, UniFFI in the Android JVM tests and WebCrypto in vitest (the SW's JS on `ad.json`, `envelope.json`, `wrap.json`, `multi_envelope.json`); the fuzzers generate envelopes and never fail a projection; §10's measurements are in NOTES |
-| **E2** Root and devices | Seal keys registered after redeem, `key.root` with signing keys, `p`, `at`, `self`, `chain`, `mac` and `wraps`, sequential adoption, `key.wrap`, `key.device`, `key.recovery {code}`, `key.sealed`; the own-root checks (§4.2); Link with the fragment secret (the QR encoder moved into core); approving an existing device by the typed secret code with its tag and proof; recovery anchored in the code's secret; the new recovery code offered at sign-out; setup with the code; restore with the code; sign-out rotation of the root; `op.auth` stored and forwarded; `caps` and the gate | On the emulator and the web against an isolated demo server: a second device links by QR and reads; with both signed out, a third restores with the code; a build without `seal1` gets no envelope and its push is refused; privacy_audit a32, a37, and a47's root and device cases |
+| **E2** Root and devices | Seal keys registered after redeem, `key.root` with signing keys, `p`, `at`, `self`, `chain`, `mac`, `wraps` (with their own server checks) and `revoked`, adoption by the `prev` chain, re-certification by the certifier, `key.wrap`, `key.device`, `key.recovery {code}`, `key.sealed`; the own-root checks (§4.2); Link with the fragment secret (the QR encoder moved into core); approving an existing device by the typed secret code with its tag and proof; recovery anchored in the code's secret; the new recovery code offered at sign-out, made before the rotation; restatement after a root change by rule (`keys::due`), and only current-root ops counting; setup with the code; restore with the code; sign-out rotation of the root; `op.auth` stored and forwarded; `caps` and the gate | On the emulator and the web against an isolated demo server: a second device links by QR and reads; with both signed out, a third restores with the code; a build without `seal1` gets no envelope and its push is refused; privacy_audit a32, a37, and a47's root and device cases |
 | **E3** Private data | `P`; the internal space's epochs with grants to the account itself (`key.space_epoch`, `key.space_grant`); private posts (item keys under `P`), asides, members-only messages, `mentions`, prefs, drafts, stages, front notes, the private names (§2.2), private profile parts, sort keys, sigils, proxy tags; **files** of everything sealed here; `must_seal`/`stale_key`; device-side exports; the server's exports refused for sealed data | A scan of the demo database after writing a private entry, aside, pref, note and photo on a sealed account finds no canary text and no plain file bytes; a device's export equals the server's export of the same data on a plain copy of the account (fixture); privacy_audit a38, a44 |
 | **E4** Views and audiences | Views (§6.3), with `key.audience` filtered for other accounts; audience snapshots with `as_of`; "Only us" for an audience with no authenticated op; new item keys on an edit after a revocation; audience families with `members`, card keys, grants, `keys::due`; `auth` on the ops of §4.11 and on `POST /follows`; restated audiences; cards; posts' item keys; default handles from owning devices; feeds' three values; notifications rendered on devices (Android, web push, inbox) | privacy_audit a33–a35, a42, a46, a47's account cases and the extended reveal property test pass; a friend's profile and posts open offline; a follower's switch notification from a sealed account shows names on Android and in web push |
-| **E5** Spaces | Signed space epochs (start, leave, join without history, revoke) with their `after` and `grants`, grants delivered to every member, the checkpoints and chain of §4.11, space card keys, the owner's Seal now with its list, sealed-scope memory, guests, files in spaces | Two accounts chat on an isolated demo with the server holding only ciphertext (scan); a removed member's keys don't open a message written after; a joiner without `history` can't open earlier ciphertext of that epoch; privacy_audit a36, a47's space cases, a49; the chaos test (SYNC §9.3) runs with key ops and envelopes |
+| **E5** Spaces | Signed space epochs (start, leave, join without history, revoke) with their `after` and `grants`, grants delivered to every member, the checkpoints (with `gen`) and chain of §4.11, floors, the server's `conflict` and `stale_key` on epochs and grants, invitations opened by the person, lazy successors after another member's revoking change, space card keys, the owner's Seal now with its list, sealed-scope memory, guests, files in spaces | Two accounts chat on an isolated demo with the server holding only ciphertext (scan); a removed member's keys don't open a message written after; a joiner without `history` can't open earlier ciphertext of that epoch; privacy_audit a36, a47's space cases, a49; the chaos test (SYNC §9.3) runs with key ops and envelopes |
 | **E6** Seal in place | `/ops/{id}/seal`, `/ops/seal` with files, `resealed` frames and cursor with the compare, history epochs, projections regenerated, FTS dropped, plain blobs deleted, `secure_delete`, checkpoint and `VACUUM`, `seal-status` with `--scan`, the deletion script | On a copy of the live database: the run completes, the scan finds no plain content for sealed accounts, no free pages and an empty WAL, and lists the rest; a backup taken after is restored and scanned; the owner runs the deletion; privacy_audit a39, a45 |
-| **E7** Friends | `key.recovery {shares}`, `key.share`, requests and releases (`recovery_release` records, their wrap and the subset search), the typed secret code and its `request` tag, the anchor under `Kf`, the request shown and cancellable on the account's own devices | A restore with 2 of 3 friends on a demo; releases open only on the new device; privacy_audit a41, a48 |
+| **E7** Friends | `key.recovery {shares}`, `key.share`, requests and releases (`recovery_release` records, their wrap and the subset search), one typed secret code per holder and the `tags` list, the split's own anchor, the recovery order of §5.8 step 7, the request shown and cancellable on the account's own devices | A restore with 2 of 3 friends on a demo; releases open only on the new device; privacy_audit a41, a48 |
 | **E8** Tokens | Content tokens with `key.token`, `chorus-open`, the overlay fragment key, webhooks and SSE with envelopes | A webhook consumer reads a message through the helper; the overlay shows names; revoking the token rotates; privacy_audit a40, a43 |
 
 ### 11.2 Fixtures (`fixtures/crypto/`, `fixtures/keys/`, `fixtures/notify/`)
@@ -1927,25 +1942,34 @@ as SPKI.
 - `multi_envelope.json`: `w` envelopes, their wraps with the AD as context; three wraps given out
   of order and the sorted list with its nonces in sorted order; a duplicated key id refused; a
   held key whose wrap fails followed by a held key whose wrap opens.
-- `wrap.json`: one symmetric wrap for each symmetric row of §4.9's wrap table.
+- `wrap.json`: one symmetric wrap for each symmetric row of §4.9's wrap table, the older space
+  epoch under a newer one (`context` = `space:<id>`) included.
 - `ecies.json`: one ECIES wrap for each ECIES row (device, recovery, account grant, space grant,
   share, release), with the 33-byte share secret; one whose shared x starts with a zero byte.
 - `release.json`: releases opened from their `recovery_release` records; two releases with the
   same `x` counted once; a release whose decrypted `x` differs from its record's refused.
 - `push.json`: payloads of §6.2 opened from the payload and the keys alone: a post with
   attachments, a card with a non-null avatar, a space card.
-- `mac.json`: one MAC for each purpose of §4.9, with the canonical payload bytes for `op`.
+- `mac.json`: one MAC for each purpose of §4.9, with the canonical payload bytes for `op`; `root`
+  with an empty `revoked` and with two names (`ls` in sorted order), and `sealed` with `gen` 0 and
+  `gen` 3.
 - `sig.json`: for each signature purpose, a signature made by core (RFC 6979, so fixed bytes), the
   same with `s` negated (also valid), and a wrong statement refused; every platform verifies them
   and verifies its own. Also a `seal_sig` (§4.1) by a fixed device key: the statement's bytes, a
   signature to verify, and a wrong device id refused (verify only where signing is random).
-- `code.json`: from fixed `a`: the 16 characters, `Ka`, an `approve` tag, a `request` tag and a
-  `proof`; decoding with case and I/L/O aliases; a record with another seal key, device id or
-  account refused; a proof over another root kid or signing key refused.
-- `recovery.json`: a recovery secret (layout of §4.9) under `Krec` and under `Kf`; a recovering
-  device given the genuine wrapped private half and a root chain from the anchor accepts it; the
-  genuine private half with a substituted root (its own `self`, a valid wrap to the recovery key)
-  refused; a root that chains from the anchor but whose wrap opens to another kid refused.
+- `code.json`: from fixed `a`: the 16 characters, `Ka`, an `approve` tag and a `proof`; for a
+  recovery request with three holders, three fixed `a_h`, their codes, and the `tags` list with
+  each `request` tag (holder account id last in its statement) in sorted order; decoding with case
+  and I/L/O aliases; a record with another seal key, device id or account refused; a proof over
+  another root kid or signing key refused; a holder checking its tag with another holder's code,
+  or with its own code over another holder's id, refused; a request with no entry for the holder
+  refused.
+- `recovery.json`: a recovery secret (layout of §4.9) under `Krec` and under `Kf`, the split's
+  anchored at a later epoch than the code's; a recovering device given the genuine wrapped private
+  half and a root chain from the anchor accepts it; the genuine private half with a substituted
+  root (its own `self`, a valid wrap to the recovery key) refused; a root that chains from the
+  anchor but whose wrap opens to another kid refused; a split's secret with the code's (older)
+  anchor and a root forged from that anchor by a signed-out device's key refused.
 - `fingerprint.json`: two accounts' fingerprints as 12 groups.
 - `file.json`: one-chunk and three-chunk, an empty file, truncation and reordering refused.
 - `recovery_code.json`: encode, decode with typos, the check.
@@ -1958,33 +1982,64 @@ as SPKI.
 - `check.json`: reader rules, accepted and refused, an unauthenticated op that must fail among
   them; a newly linked device with the genuine root whose first `key.root` is delivered with a
   later HLC and an unauthenticated audience change dated between: the change is history and
-  seals nothing wider than `P`; an entity whose only audience op is history sealed under `P`.
+  seals nothing wider than `P`; an entity whose only audience op is history sealed under `P`; an
+  op under root 1 applied after the device adopted root 2, with any HLC: projected, sealing under
+  `P`, the device's verified copy unchanged; an op under a root the device doesn't hold yet
+  waiting; an op whose `auth` verifies under no held root failed.
 - `audience.json`: a family snapshot with `as_of`; an authenticated addition dated before
-  `as_of` and missing from `members` (a replayed accept) not counted; one dated after counted.
+  `as_of` and missing from `members` (a replayed accept) not counted; one dated after counted;
+  an addition under an older root, dated after `as_of`, not counted; a snapshot naming an older
+  root not counted (the family is due).
 
 `fixtures/keys/`:
 
 - `due/*.json`: follow accepted, removed, bucket move, an edit of an existing post after a
   follower is removed, after a device is signed out and after a content token is revoked (each
   making a new item key), join with and without history, a keyless
-  joiner, leave, sign-out (with the restated audiences), reset, card delivery inputs; and each
-  forged input of a47 (unauthenticated accept, assign or audience change; a backdated op under an
-  old root; a join without a holder's grant; a space epoch or grant signed by a non-holder or an
-  old signing key; `key.recovery` or `key.token` without a valid MAC; a `reset` root seen by a
-  device holding a root) giving no grant, wrap or seal.
+  joiner, leave, sign-out (a new epoch of every family, an empty one included, the restated
+  audiences, the checkpoints again, and `revoked`), a sign-out whose writer stopped right after
+  its root, finished by another device from the same rule; a post edited after a rotation (its
+  audience written again first, from the verified copy); a device's own op under the older root
+  that still wins, written again by it, and another device's not written again by anyone; a
+  device certified under root 1 and missed by two rotations, certified again and wrapped root 3
+  by its certifier only; another member's revoking change above its floor, with the successor
+  written before the next sealed write; a recovery rid wrapped by a root with no `key.recovery`
+  ("Finish setting up your recovery code"); reset; card delivery inputs; and each forged input
+  of a47 (unauthenticated accept, assign or audience change; an op under an old root; a join
+  without a holder's grant; a space epoch or grant signed by a non-holder or below its signer's
+  floor; `key.recovery` or `key.token` without a valid MAC; a `reset` root seen by a device holding
+  a root; a certificate under an old root for a device no remaining device certified; a revoked
+  device the server lists as active) giving no grant, wrap or seal.
 - `chain.json`: other accounts' root chains accepted and refused (§4.7): a genuine signing key
   with a substituted exchange key refused (its `self` fails), a second statement for a pinned
   epoch refused, a space epoch signed by epoch 1's key verified after the signer rotated to epoch
-  2, and one by epoch 1's key dated after root 2's `at` refused; and space chains accepted and
-  refused (§4.11); the account's own roots taken by a device that missed two rotations (root 3's
-  wrap arriving first: it waits, then adopts 2 and 3); space chains: a fresh device with genuine
-  account keys but a replaced creator and a valid chain signed by the replacing account refused
-  (its checkpoint names another kid); a removed member, holder of a history epoch, writing the
-  next live epoch refused; A granting C epoch 1, then C writing epoch 2, accepted by B; a
-  checkpoint naming an epoch outside a device's chain taken as a conflict.
+  2; a chain with a reset first shown to a new device pinned at the reset with no "keys changed";
+  B's signature on a successor of space epoch n by an epoch below B's floor for n refused,
+  whatever its `at`, and one at the floor accepted however skewed its `at`; the account's own
+  roots taken by a device that missed two rotations (only root 3's wrap: it walks `prev` 3 → 2 → 1
+  and adopts 3; a walk ending at another root, or through a record that differs from one it saw,
+  refused); a root record whose `revoked` names a device, and a later wrap to it never written.
+  Space chains (§4.11): a fresh device with genuine account keys but a replaced creator and a
+  valid chain signed by the replacing account refused (its checkpoint names another kid); a
+  removed member, holder of a history epoch, writing the next live epoch refused; A granting C
+  epoch 1, then C writing epoch 2, accepted by B; holders computed from grants whose `at` order is
+  the reverse of their reach (A → B → C with C's grant dated earlier): C a holder; a checkpoint
+  naming an epoch outside a device's chain taken as a conflict; checkpoints on one chain, the
+  furthest taken; checkpoints with equal top `gen` on two chains a conflict, settled by "Use this
+  device's copy" (`gen` one higher); a checkpoint under an older root not counted; a checkpoint
+  older than the latest join giving an invitation; invitations: nothing accepted before the
+  person opens it; on opening, the newest live epoch that lists the account and is signed by the
+  inviter, reached by a grant from another holder; one met during a first sync, one after leaving
+  and coming back, and one from before sealing, all the same; the warning when the inviter's
+  signature is below a revoking change of the inviter; two live successors of one epoch, the one
+  a checkpoint builds on taken, else the lower kid.
 - `race.json`: two devices writing the same epoch; the loser's dependents refused and rewritten;
   for a root, an audience epoch and a space epoch, the winner stops right after its epoch is
-  applied and the loser and every other holder adopt it from the record alone.
+  applied and the loser and every other holder adopt it from the record alone; a second live
+  successor of one space epoch refused `conflict`, and a space epoch or grant signed under an
+  older root refused `stale_key`; a device writing no checkpoint for its own epoch before the
+  server acknowledges it; a newly linked device that finds a root newer than its Link's asking
+  for approval instead of certifying itself.
 
 `fixtures/notify/describe.json`.
 
@@ -2031,14 +2086,31 @@ UniFFI (Android JVM tests through the host DLL, NOTES), and the SW's JS (the fil
   re-stamped with the test's account and a full chain it signs, shown to a new device of a member
   account), the clients' `keys::due` and
   sealing write no grant, wrap or envelope that the test's keys open.
-- a48 A friend-recovery request notifies the account's own devices, and a cancelled one gets no
-  release; a holder who types a wrong code releases nothing.
+- a48 A friend-recovery request notifies the account's own devices (a courtesy), and a cancelled
+  one gets no release; a holder who types a wrong code, or another holder's, releases nothing.
 - a49 A device that has seen a space sealed writes nothing plain into it after the test strips
   the epochs from what the server sends it.
 - a50 After a follower is removed, a device signed out, or a content token revoked, an edit of an
   existing post opens with none of the keys the removed account, device or token held.
 - a51 A follower can't list another follower or bucket member from key records: its `key` view
   holds no `members`, `ring`, `root`, `as_of` or `mac`, and no other account's grant.
+- a52 Withheld checkpoints with an invented join: a new device of an account already in S, shown
+  none of its account's checkpoints and a `space.join` the test wrote with an account it made and
+  a chain that account signs, opens and seals nothing in S until the person opens the invitation,
+  and the invitation names the test's account.
+- a53 Conflicting checkpoints: given two counting checkpoints on different chains, a new device
+  seals nothing in S and lists it in Sync issues; a checkpoint the test writes with a high `gen`
+  under an older root moves no device.
+- a54 An old-root op after a rotation: a `post.set_visibility`, `bucket.assign` or `follow.accept`
+  under the old root, written by the test after the rotation with any HLC, gives no grant, wrap or
+  envelope the test's keys open.
+- a55 An empty family after a rotation has a new epoch under the new root; an addition under the
+  old root dated between its last snapshot and the rotation counts for nothing.
+- a56 One dishonest friend with the operator: the test, holding the server and one holder's code,
+  makes a request for a device of its own; no other holder's device releases to it.
+- a57 A signed-out device named active by the server: the test marks a revoked device active and
+  writes, with the old root, a certificate for a device of its own; no device wraps the current
+  root to either.
 
 ---
 
@@ -2064,20 +2136,27 @@ with their own epoch's key, D-245 space checkpoints in each account, D-246 the l
 `after`, D-247 grants to every member, D-248 epoch records with their own wraps, D-249 secret
 comparison codes and the approval proof, D-250 the recovery anchor, D-251 new item keys after a
 revocation, D-252 filtered key views, D-253 the claim's steps named. D-242, D-249, D-250 and D-253
-change what people see and are the agent's proposals (open points 23, 19, 24, 22).
+change what people see and are the agent's proposals (open points 23, 19, 24, 22). E0b round 3
+(2026-11-16, for the re-review of round 2): D-254 authority from the account's current root,
+D-255 the space chain without clocks, D-256 invitations and checkpoint generations, D-257 root
+records and devices, D-258 recovery codes per friend, anchors and order, D-259 the wording. D-256,
+D-258 and D-259 change what people see and are the agent's proposals (open points 25, 19, 24, 22).
 
 Docs each phase updates: DATA_MODEL §2–§4 (classes, new kinds and tables including `key.token`
-and `key.sealed` as a checkpoint, `key.root`'s `p`, `at`, `self`, `mac` and `wraps`, `key.space_epoch`'s
+and `key.sealed` as a checkpoint with `gen`, `key.root`'s `p`, `at`, `self`, `mac`, `wraps` and `revoked`, `key.space_epoch`'s
 `after`, `grants` and `at`, `key.audience.as_of`, `key.wrap.proof`, `recovery_release`, `post.edit.keys`, `op.auth`, `mentions`, `keys`, the bound values, `REVISE_IMMUTABLE_FIELDS`),
 SYNC §1 invariant 4, §2 (the op's optional `auth`), §4.2, §4.3 (the `follow` view carries a
 request's `auth`), §6.2 (`caps`, `reseal`, `resealed`, views), §7.3 (the epoch check inside the
 restore window), §8, §9.1, API (§2 seal keys registered after redeem with `approve` tags, links,
-`GET /accounts/{id}/keys` with `p`, `at` and `self`, recovery requests with `tag` and release
-records, keys with signing keys and `chain`,
+`GET /accounts/{id}/keys` with `p`, `at` and `self` since the last reset, recovery requests with
+`tags` (one per holder) and release records, keys with signing keys and `chain`, the server's
+`conflict` and `stale_key` on space epochs and grants,
 `POST /follows` with `auth`, recovery requests cancelled by the account, seal endpoints with
 files, exports, tokens), NOTIFICATIONS §1, §5, §7 (payloads with `attachments`, card copies with their coordinates and
 avatar hash, the `recovery_request` kind; §5 notes that a follower sees an audience epoch change), CLIENTS (keyring storage, pins, sealed scopes, setup, typed codes,
-recovery screens, "Only us", the new recovery code at sign-out), OPS (seal-status `--scan` with
+recovery screens with one code per friend, "Only us", the new recovery code at sign-out and its
+warning when declined, chat invitations as the first acceptance, "Use this device's copy of this
+chat", "Finish setting up your recovery code"), OPS (seal-status `--scan` with
 the exports directory, `secure_delete`, the vacuum, backups), SPEC (§1
 exclusions: E2E no longer excluded), README (§1.4).
 
@@ -2123,28 +2202,33 @@ Each with the default this design uses until the owner says otherwise.
 18. **Track I and F**: identity records follow §2 from their first version (plan §1); federation
     (F4) moves ciphertext and grants between servers, so remote operators see what ours does.
     F1's account signing key is §4.2's `Gₑ`.
-19. **Comparison codes** (D-224, D-249): 16 characters, a secret drawn by the device being
-    approved or recovering and typed on the other device (§4.9, §5.1, §5.8). Alternative: a
-    commit-then-reveal exchange through the server with a 6-digit code compared on both screens;
-    shorter, but both devices must be online together and the friend flow needs a fresh exchange
-    per holder.
+19. **Comparison codes** (D-224, D-249, D-258): 16 characters, a secret drawn by the device being
+    approved or recovering and typed on the other device (§4.9, §5.1, §5.8); a recovering device
+    shows one code per friend ("For @b: …"), so a friend who passes its code on can't approve for
+    another. Alternative: a commit-then-reveal exchange through the server with a 6-digit code
+    compared on both screens; shorter, but both devices must be online together and the friend
+    flow needs a fresh exchange per holder.
 20. **A recovery request is shown on the account's own devices**, with Cancel (D-223, §5.8).
     Alternative: tell only the holders.
 21. **Sealing an existing shared space is the owner's**, after seeing who will hold its keys;
     admins can't (D-222, §9.2). Alternative: let admins seal too, with the owner's devices
     accepting an admin's epoch 1 only after the owner confirms it.
-22. **The claim and the README name every active step left** (D-232, D-253, §1.3, §1.4): the
-    lists at first sealing, a device that knows nothing yet, an older state, first contact, and a
-    signed-out device against recovery. Alternative: name only first contact in the README and
-    leave the rest in this document.
+22. **The claim and the README name every active step left** (D-232, D-253, D-259, §1.3, §1.4):
+    the lists at first sealing, a device that knows nothing yet (an admin-invited one told the
+    whole account isn't sealed), a chat shown as a new invitation from an account the operator
+    made, an older state (a removed member reading what a misled device writes, a narrowed audience
+    still in force there), first contact, a signed-out device against other devices and recovery,
+    later audience members opening earlier posts, and internal-channel guests. Alternative: name
+    only first contact in the README and leave the rest in this document.
 23. **"Only us" until an audience is authenticated** (D-242, §4.11): in a sealed account, a field
     or entity whose audience comes only from before sealing is sealed for the account alone and
     shows "Only us" until it is set again on a device; the setup restatement sets every one, so
     people see it only when an op is withheld. Alternative: follow the history's audience, which
     lets the server choose it.
-24. **A new recovery code offered at sign-out** (D-250, §5.6 step 6), on by default when the
-    device is marked lost or stolen. Alternative: only a note in Settings that an old recovery code
-    trusts the devices that existed when it was made.
+24. **A new recovery code offered at sign-out** (D-250, D-258, §5.6 step 6), on by default when
+    the device is marked lost or stolen, made and confirmed before the rotation; declining it shows
+    what stays open. Alternative: only a note in Settings that an old recovery code trusts the
+    devices that existed when it was made.
 25. **Opening an invitation is what confirms a chat's first keys** (D-256, §4.11): a device whose
     account has no checkpoint for a chat newer than its join shows the chat as "@x added you to
     S" (in a DM, "@x started a chat with you"), says whether @x's fingerprint was compared, warns

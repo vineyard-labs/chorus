@@ -227,3 +227,54 @@ acceptance.
 | P3-4 | A split takes the code's anchor; replaced recovery keys still get wraps | Confirmed | §4.2 Recovery keys, §4.9 recovery secret, §5.6 steps 2 and 6, §5.8 step 7; D-257 (`revoked`), D-258 |
 | P3-5 | A new code comes after the rotation; a reset or setup can stop before its code | Confirmed | §5.1 step 4, §5.6 step 6 (before step 2), §5.9 step 3, §4.2 ("Finish setting up your recovery code"); D-258 |
 | P3-7 | §5.8 counts a notice the operator can withhold; an admin-invited device can be told the account is plain | Confirmed (wording) | §5.8 last paragraph, §1.1, §1.3 step 2; D-258 |
+| P2-11 | `as_of` missing from §4.3's list of what `key.audience` carries | Confirmed (wording) | §4.3; D-259 |
+| P3-8 | §1.4's README text omits limits §1.3 lists | Confirmed (wording; B8 again) | §1.4 (every step and non-claim of §1.3, in short sentences), open point 22; D-259 |
+
+All 24 confirmed; none wrong or overstated. Where round 3 departs from the orchestrator's brief,
+and why:
+
+- **A device certified under an older root is certified again only by the device that certified
+  it** (§4.2), not by any device. As briefed, a device signed out since, still holding the old
+  root, could write a certificate under it for a device the operator made in the account; `revoked`
+  names only the signed-out device, so every honest device would then wrap the current root to the
+  operator's. The certificate is its certifier's own op, which D-254 already lets only its author
+  write again. A device whose certifier is gone, or that certified itself (a Link), is approved
+  again with a code; so is a newly linked device that finds a newer root (§5.2), instead of
+  certifying itself under the Link's root and waiting.
+- **A sign-out's root wraps to the devices in the writer's copy as it stood when the person chose
+  the sign-out**, closing the window between `POST /devices/{id}/revoke` and the rotation in which
+  the signed-out device could still certify a device.
+- **Checkpoints count only under the current root, and are restated after a root change.** Without
+  this, a signed-out device could write a checkpoint under the old root with a high `gen` that a
+  new device would prefer. A device whose only checkpoints newer than the join are under an older
+  root waits for the restatement, or the person opens the chat as an invitation.
+- **"Newer than the latest join" is the server log's order.** It is the one place a rule orders a
+  checkpoint against a join; the server choosing it can only make a device ask the person or stay
+  at an older epoch it was given, never take a key from anyone new.
+- **An invitation can also be a grant.** A joiner with `history` is not in the live epoch's
+  `members`; it is made a holder by an account-addressed grant signed by the inviter, so (i)
+  accepts that too.
+- **An invitation whose signature is by an epoch of the inviter below a revoking change the device
+  has verified carries a warning, not a refusal.** A refusal could strand a joiner when another
+  member's lazy successor came before the inviter's own rotation; the warning keeps the person in
+  the loop against a signed-out device of the inviter making invitations in its name.
+- **`revoked` is in the MAC only**, after the root fields, not in the statement `self` and `chain`
+  sign: other accounts don't need it, and `GET /accounts/{id}/keys` doesn't serve it. A reset root
+  names every earlier device, token and recovery key.
+- **The verified copy** is defined as what counted on a device while the root before was its
+  current one; ops under that root that reach it later never change it. Restatement (by any device,
+  the root's writer at once, others after §4.8's random wait) and a post's lazy restatement write
+  from it.
+- **The recovery request keeps its label** (`chorus-recovery-request/1`) with the holder's account
+  id appended; the E1a `request` vector must be made again.
+- **A code replaced outside a sign-out** keeps opening the roots it was given until the next root
+  change, which revokes it; §4.2 says so rather than forcing a rotation.
+
+Outside this lane's files: `docs/API.md` (recovery requests with `tags`; the `conflict` and
+`stale_key` answers on space epochs and grants), `docs/DATA_MODEL.md` (`key.root.revoked`,
+`key.sealed.gen`) and `fixtures/crypto/` (the `request` vector, `mac.json`'s `root` and `sealed`)
+need the round-3 shapes when E1 and E2 take them up (§12 lists them).
+
+Still open after round 3: freshness (§1.1) is stated, not solved; on the epoch current at a
+sign-out, the signed-out device keeps signing power until a successor exists; a device shown an
+older state restates what it was shown, and its restatement can win elsewhere.
