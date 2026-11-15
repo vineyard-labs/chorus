@@ -209,6 +209,13 @@ impl SocketSession {
             }
             (Some(sess), Frame::Pull { scope, after }) => {
                 let conn = s.db.write(Class::Catchup);
+                if !auth::device_active(&conn, &sess.device_id) {
+                    send(
+                        tx,
+                        Frame::Error { code: "unauthenticated".into(), message: "this device was signed out".into() },
+                    );
+                    return Ok(SocketStep::Close);
+                }
                 if ingest::can_access(&conn, &sess.account_id, &scope).unwrap_or(false) {
                     catch_up(&conn, tx, &sess.account_id, &scope, after, self.window)?;
                 }

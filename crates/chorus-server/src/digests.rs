@@ -11,6 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{metrics, oplog, visibility};
 
+#[allow(dead_code)] // no caller since cache reads dropped at_seq; kept for the other readers
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Digest, i64)> {
     Ok((Digest { count: r.get::<_, i64>(0)? as u64, xor: r.get(1)? }, r.get(2)?))
 }
@@ -25,14 +26,14 @@ pub fn cached(conn: &Connection, account: &str, scope: &str) -> anyhow::Result<O
 fn cached_in(conn: &Connection, account: &str, scope: &str, window: i64) -> anyhow::Result<Option<Digest>> {
     let entry = conn
         .prepare_cached(
-            "SELECT op_count, xor, at_seq FROM scope_digest WHERE scope=?1 AND account_id=?2 AND window_at=?3",
+            "SELECT op_count, xor FROM scope_digest WHERE scope=?1 AND account_id=?2 AND window_at=?3
+             AND at_seq = (SELECT coalesce(max(seq), 0) FROM op WHERE scope = ?1)",
         )?
-        .query_row(params![scope, account, window], row)
+        .query_row(params![scope, account, window], |r| {
+            Ok(Digest { count: r.get::<_, i64>(0)? as u64, xor: r.get(1)? })
+        })
         .optional()?;
-    Ok(match entry {
-        Some((digest, seq)) if seq == oplog::max_seq(conn, scope)? => Some(digest),
-        _ => None,
-    })
+    Ok(entry)
 }
 
 /// Same wire digest as the reference. Each pair keeps its full row plus at most one window

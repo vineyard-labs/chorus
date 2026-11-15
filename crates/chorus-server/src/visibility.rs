@@ -474,7 +474,7 @@ pub fn visible_digest_in(conn: &Connection, account: &str, scope: &str, window: 
     if !scope.starts_with("space:")
         || (window.is_none()
             && !conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM op WHERE scope=?1 AND status='applied' AND account_id<>?2)",
+                "SELECT EXISTS(SELECT 1 FROM op WHERE scope=?1 AND status='applied' AND account_id IS NOT ?2)",
                 params![scope, account],
                 |r| r.get::<_, bool>(0),
             )?)
