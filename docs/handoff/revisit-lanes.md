@@ -118,7 +118,9 @@ Learned so far:
   exceeded the max output token limit" after about 190 steps, and the work is lost (the first
   review of the 1 800-line IDENTITY.md). Give it at most about 500 lines of document per task,
   tell it to read source in ranges, and have it append findings to a file under
-  `F:\DunBuild\revisit-scratch\reviews\` as it goes.
+  `F:\DunBuild\revisit-scratch\reviews\` as it goes. Three such reviews of IDENTITY.md then all
+  finished. For the same reason a revision of a long document does not go to Antigravity, its
+  Opus included: use Codex or the lane's own Claude Opus.
 
 ## 6. The machine
 
@@ -139,7 +141,9 @@ Learned so far:
   section are uncommitted in lane A's worktree; no baseline is in NOTES yet. A 500 k-op seeded
   database is kept in `F:\DunBuild\revisit-scratch\seed-500k`.
 - I0: a full draft of `docs/IDENTITY.md` is committed as `wip:` on `t3/identity-model-design-i0`
-  (4dc2dbc). Not reviewed; its D-180 to D-195 are not in DECISIONS.md.
+  (4dc2dbc); its D-180 to D-195 are not in DECISIONS.md. Reviewed in three parts by Gemini 4 Argon
+  on 2026-11-15: 29 findings, 13 rated blocking, 9 of those confirmed so far
+  (`identity-review-triage.md`). Board row I0b is the revision, lane A's.
 - E0: written (D-170 to D-179), then reviewed by Gemini 4 Argon on 2026-11-15. Seven findings
   that break the document's own claim were confirmed against its text
   (`encryption-review-triage.md`). Board row E0b is the revision.
