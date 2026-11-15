@@ -100,3 +100,24 @@ Sections are `docs/ENCRYPTION.md`'s; decisions are in `docs/DECISIONS.md`.
 | 10 | §4.10 says what non-extractable keys don't do | §4.10; D-232 |
 | Forged space epoch (found while checking) | The space chain | §4.11; D-222 |
 | Forged reset root (found while checking) | A device holding a root never adopts a reset, and checks `prev` and `chain` | §4.2; D-220 |
+
+## The revision's own review (E0b)
+
+The independent review of the revision has not run yet: on 2026-11-15 both Codex and Antigravity
+ran out of quota as the reviews started, and nothing was written. It is scheduled for when Codex
+returns (the lane contract, §8). E0b is not ticked until it has run and its findings are triaged
+here.
+
+Meanwhile the lane B orchestrator (claude-fable-5.2, the same family as the reviser, so this is
+not the independent review) read §3, §4.9, §4.11 and §11.2 for what E1's vectors fix. Seven
+places were ambiguous or wrong, all fixed in the document the same day:
+
+| Where | What | Fix |
+| --- | --- | --- |
+| §4.9, MAC purpose `op` | The canonical payload had a 16-bit length, and a payload may be 256 KiB (`op::MAX_PAYLOAD_BYTES`); `post.create` needs `auth` and carries the sealed text | `lp32`, a 32-bit length, for the payload; core refuses any other input over 65 535 bytes rather than truncating |
+| §3.1 | "Keys appear in the order shown" (`$s`, `k`, `n`, `c`) against §4.9's canonical payload, whose keys are sorted (serde_json without `preserve_order`) | Envelopes are written in canonical form: `$s`, `c`, `k`, `n` |
+| §3.6 | "65 536-byte chunks (the last shorter)" does not say what ends a file whose padded length is a multiple of 65 536, and Padmé sizes of large files usually are | The last chunk holds 1 to 65 536 bytes and alone has the last flag; never an empty chunk |
+| §3.3 | `<i>` in a bound value's name | The element's index in decimal |
+| §3.4 | "the JSON text of the value"; whether the examples are of `len` or of `len + 1`; how a reader unpads | Canonical JSON; examples are of `len`; strip `0x00` bytes, then one `0x80` |
+| §4.9, ECIES | "a fresh ephemeral key from the passed-in randomness": WebCrypto cannot make a key pair from given bytes | The caller makes the key (native: 32 bytes as a scalar, redrawn if out of range; web: `generateKey`); vectors give the ephemeral private key to import |
+| §4.9, signatures | Which epoch the `e` of a `chain` is | The signing key's, so `e` − 1 of the root it signs |
