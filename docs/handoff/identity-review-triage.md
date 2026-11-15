@@ -104,3 +104,17 @@ its case by hand. Only the three permitted documentation checks ran; nothing was
 | 2.3 (partly) | | Its remaining gap is B.1; fixed there |
 | 2.9 (partly) | | Its remaining gaps are B.1 and B.3; fixed there |
 | 3.4 (partly) | | Its remaining lineage gap is B.2; fixed there |
+
+### Part C (§5, §6, §12.2–§12.4)
+
+| # | Finding | Outcome |
+| --- | --- | --- |
+| C.1 | Group/state ends: viewer eligibility for `others` runs before expansion, so a hidden member inside a group end is not seen, or the row claims an endpoint before being discarded | Partly: groups do carry `visibility` (`GROUP_FIELDS`), but a hidden member inside a group was unaddressed and the order of eligibility and claims was unstated. Fixed in §§1.6, 5.2 (with A.3) and §5.3 step 1: eligibility expands group ends only to test that every member is visible, before claims; claims still use unexpanded keys; state ends are never eligible. §5.9's shared Contains row follows the same test |
+| C.2 | Exclusive rows that expand to nothing, collapse under a merge, or are unreciprocated still claim endpoints | Partly. Held for the collapsed pair (Duality(A,B) read as H–H blocks a later Duality(H,C)) and for reciprocal+exclusive types, which could never keep any pair (the reverse row is always set aside). Fixed in §5.3: degenerate rows claim nothing; a reciprocal row and its reverse are one unit that claims only when both directions exist. Wrong for the empty-group case: claims deliberately depend on rows, not group contents, so adding a member never moves a subsystem; §5.3 now says why. Two Contains rows merged onto one heir are already a preview conflict |
+| C.3 | Nested blends read a composite part's raw `visibility` and `notify_policy` | Held (Y private through B, X narrow over Y reads Y's raw `followers`). Fixed in §6.4: a composite part contributes its effective audience and policy, recursively, memoized over the acyclic graph in force |
+| C.4 | `composition` is LWW-F on one field but read by a `since_at` fold; null has no `since_at`; ended or split parts undefined | Held, all three. Fixed in §§3.2, 3.3, 4.4, 6.2, 6.4, 6.5: one stored version per `since_at`; un-blend is empty `parts`; audience/policy operands are recorded parts (never moved by lineage, so a remap cannot widen a blend); time splits a part's share among heirs by integer division and leaves an ended part's share unattributed |
+| C.5 | `profiles::{names_for, pronouns_for, reaction_name_for, visible_card, targets, blob_visible}` and `posts::for_viewer`'s `AUTHOR` query are missing from §2 and read live `member.visibility` | Held (all exist: profiles.rs:340–516, posts.rs:134–168, callers blobs.rs:109, spaces.rs:346–350, post_alerts.rs:138). Fixed in §§2, 6.4: one §2 row routes them through the released revision |
+| C.6 | `Counted.here/shown/present` are `BTreeMap`s, losing seeds-first order | Held. Fixed in §§1.3, 5.3: ordered `Pool` lists |
+| C.7 | Minor: `present` is resolved per effect, not per purpose, and `{dir, purposes}` cannot defer per direction | Held. Fixed in §§1.4, 3.2, 5.3: `present` is a direction per purpose, each purpose resolved by priority on its own |
+| 2.4 (mostly) | | Its remaining gaps are C.1 and C.2; fixed there |
+| 2.6 (incomplete helpers) | | Its remaining gaps are C.3 and C.5; fixed there |

@@ -257,11 +257,15 @@ pub struct Heirs { pub ids: Vec<String>, pub recorded_as: Option<String>, pub en
 
 pub struct Fronts { pub fronts: BTreeMap<String, front_system::ResolvedFront> }  // + layer_follow, locks (§7)
 
+/// An ordered pool: recorded seeds first in front order, then inferred ids in canonical order
+/// (§5.3 step 5). A map keyed by id would put an inferred "aaron" before a fronting "moss".
+pub type Pool = Vec<(String, Vec<Reason>)>;
+
 pub struct Counted {
-    pub here: BTreeMap<String, Vec<Reason>>,         // Body's `access` pool, recorded
+    pub here: Pool,                                  // Body's `access` pool, recorded
     pub edges: BTreeMap<Effect, Vec<Edge>>,          // after priority resolution (§5.3)
-    pub shown: BTreeMap<String, Vec<Reason>>,        // own display: here ∪ `shown` edges
-    pub present: BTreeMap<String, BTreeMap<String, Vec<Reason>>>, // purpose → member → why
+    pub shown: Pool,                                 // own display: here, then `shown` edges
+    pub present: BTreeMap<String, Pool>,             // purpose → its pool
     pub hidden_fronts: BTreeMap<String, BTreeSet<String>>, // `one_shown` scope `fronts`: front id → hidden (§1.6)
     pub hidden_lists: BTreeSet<String>,              // `one_shown` scope `lists` (§1.6)
     pub exclusive_set_aside: Vec<String>,            // relation ids losing an `exclusive` tie (§5.3)
@@ -295,7 +299,8 @@ Each relation type (and each relationship, as an override) sets some of these. A
 value is `{forward, back}`, each `true`, `false` or null: forward is from → to, back is to → from,
 and null leaves that direction to the next relation by priority (nothing sets it → off). Short
 forms: `forward` = `{forward: true}`, `back` = `{back: true}`, `both` = both true, `off` = both
-false. In the table, an edge x → y carries the effect.
+false. `present` holds one such value per purpose, a missing purpose being null; its `off` sets
+every purpose off. In the table, an edge x → y carries the effect.
 
 | Effect | x → y means | Surfaces it changes | Never changes |
 | --- | --- | --- | --- |
@@ -305,7 +310,7 @@ false. In the table, an edge x → y carries the effect.
 | `one_shown` | of the row's ends, at most one is shown at once in each chosen scope: `fronts` (our front card, switcher, widget), `lists` (member list, pickers), `others` (follower views, space front views, directories, profiles of other accounts) | those scopes | recorded presence; who may speak or see |
 | `side` | x's messages sit on our side when y is a speaker | bubble alignment (D-103) | authorship |
 | `shown` | while y is in a front, x shows there with y, at y's layer, never primary, marked "with y" | our own front card, member list here badge, chat here strip, profile "fronting with" | follower and space front views, notifications |
-| `present` | while y is in a purpose pool, x is too (after y, never primary); its value names the purposes: `authorship`, `mentions`, `reading`, `chat_alerts`, `access` | default speaker, `@front`, per-member reads, "only while fronting" alerts, private-chat visibility | switch notifications and follower views (they keep recorded presence) |
+| `present` | while y is in a purpose pool, x is too (after y, never primary); its value is a `{forward, back}` per purpose: `authorship`, `mentions`, `reading`, `chat_alerts`, `access`, each resolved by priority on its own | default speaker, `@front`, per-member reads, "only while fronting" alerts, private-chat visibility | switch notifications and follower views (they keep recorded presence) |
 | `listed` | x is listed beside y under the type's name ("Overseer: Dawn") | y's profile and front card | anything another account sees outside the relationship's audience |
 | `posts` | x's profile lists y's posts beside its own | profile journal (own devices; others only for posts they can read and relations they may see) | post audiences |
 
@@ -515,6 +520,7 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 | server `notifier::front_presence`, `queue_front_change`, `policies`, `changes_policy` | follower views and reveals | stage 3 `one_shown_external` per follower (`Reveal`), blend policies, `stuck` on entries; more kinds re-plan (§10.2) | D-016, D-084, D-115, D-159 timing |
 | server `space_fronts::view_now` | space front views | as the row above, default ceiling | NOTIFICATIONS §5 rule 11 |
 | server `profiles::Viewer`, `members`, `profile`, `relationships` | directories, profiles, relationships | blend audience (§6.4); `one_shown` lead half (`one_shown_external(r, Surface::Directory)`); relations shown only with every end visible | D-101 parts narrow; D-107 hidden targets omit the relationship |
+| server `profiles::names_for`, `pronouns_for`, `reaction_name_for`, `visible_card`, `targets`, `blob_visible`; `posts::for_viewer` (its own `AUTHOR` audience query); callers `posts.rs`, `spaces.rs` author cards, `blobs.rs`, `post_alerts.rs` (`profiles::profile`) | names, pronouns, reaction names, cards, mention targets, avatar/banner blobs and post authors for another account | the viewer's released identity revision with §6.4's blend audience and §1.6's lead half, through one helper all of them call, instead of raw `member.visibility` | D-101, D-147 pronouns rule, D-160; a member not yet released reads as today's unknown author, never as a new name, avatar or count |
 | server `spaces::public_author_source`, `spaces::authors` | author cards | heir cards (§4.8) | D-147 pronouns rule; D-160 member names off |
 | server `polls::recount` | tallies | merged groups (§4.9) | final after close (D-136) |
 | server `ingest::foreign_reference` | payload ids must be the author's | also relation ends, composition parts, remap members, exclusions, `follow_layers` | D-119 |
@@ -587,9 +593,9 @@ field the server's stages read is plain. Unless said otherwise, ingest validatio
 
 | Record | Payload | Merge, and why it converges | Validation at ingest | Classes |
 | --- | --- | --- | --- | --- |
-| `reltype.set` v2 (entity: the type) | sparse: `arity` (`pair`/`group`), `directional`, `reciprocal`, `transitive`, `exclusive` (bools), `priority` (int −1000…1000), `ends` (`{from: [kinds], to: [kinds]}` or `{peer: [kinds]}`, kinds ⊆ `member`, `group`, `state`), one key per effect: `see`, `act`, `side`, `shown`, `listed`, `posts` (a direction, §1.4, or null), `inseparable` (bool/null), `one_shown` (null/`off`/`{scopes}`), `present` (null/`off`/`{dir, purposes}`), `template` (shipped rows only) | LWW-F per field (SYNC §5.1) on the existing `relationship_type` row: each effect is its own field, so two devices editing different effects both survive | a symmetric type (`is_symmetric`, v1) has `peer` ends, every direction with `forward` equal to `back`, `directional` false; values from §1.4; `present.purposes` ⊆ the five purposes | all plain; `name`, `inverse_name`, `icon` stay sealed (v1) |
+| `reltype.set` v2 (entity: the type) | sparse: `arity` (`pair`/`group`), `directional`, `reciprocal`, `transitive`, `exclusive` (bools), `priority` (int −1000…1000), `ends` (`{from: [kinds], to: [kinds]}` or `{peer: [kinds]}`, kinds ⊆ `member`, `group`, `state`), one key per effect: `see`, `act`, `side`, `shown`, `listed`, `posts` (a direction, §1.4, or null), `inseparable` (bool/null), `one_shown` (null/`off`/`{scopes}`), `present` (null, `off`, or `{<purpose>: direction}` with purposes from §1.4 and each direction as for the other effects), `template` (shipped rows only) | LWW-F per field (SYNC §5.1) on the existing `relationship_type` row: each effect is its own field, so two devices editing different effects both survive | a symmetric type (`is_symmetric`, v1) has `peer` ends, every direction with `forward` equal to `back`, `directional` false; values from §1.4; `present` keys ⊆ the five purposes | all plain; `name`, `inverse_name`, `icon` stay sealed (v1) |
 | `relationship.set` v2 (entity: the row) | sparse: `ends` (≤ 32 `{role: from/to/peer, kind, id}`), `since_at`, `until_at`, `certain` (bool), `priority` (int or null = the type's), `condition` (§9.2, the presence subset), effect overrides (same keys as the type), `supersedes` (a row id); and, only for rows with no v1 form and with `form: "v2"` (§3.1), `type_id`, `note`, `to_label`, `visibility` | LWW-F per field; `ends` as a whole | every end id is the author's own (effects are intra-account; a relation to another account's member stays v1 and descriptive); end kinds allowed by the type; directional types need a `from` and a `to`, symmetric ones `peer` only; `since_at` < `until_at`; condition ≤ 64 nodes, depth ≤ 8. Not refused at ingest: exclusivity, reciprocity, settling (the resolver decides them the same everywhere, §1.6, §5.3) | all plain; `note`, `to_label` sealed (Audience `visibility`), as v1 |
-| `member.set` v2 | `composition`: §6.2, or null | LWW-F on the field; every version stays in the log, and history reads the one in force (§6.2) | parts are own members; ≤ 64; `share_pm` 1–1000, sum ≤ 1000; no part is the member itself | plain |
+| `member.set` v2 | `composition`: §6.2 (empty `parts` un-blends from its `since_at`; null is refused, having no `since_at`) | **not** plain LWW-F: one version per `since_at`, the greatest (HLC, smaller op id) winning within it; the version in force at t is §6.2's fold, so a later technical edit of an earlier period never replaces a later one | parts are own members; ≤ 64; `share_pm` 1–1000, sum ≤ 1000; no part is the member itself | plain |
 | `state.set` v2 | `composition` (forms `state`, `preset`) | as `member.set` | as `member.set` | plain |
 | `front.change` v2 (entity: the front) | v1 actions with v2 entries `{subject_type, subject_id, layer_id, layer_ids?, is_primary, blend_id?, annotation?}`; `remove` takes `layer_ids?`; `resume` takes `layer_id?`; every presence action takes `break_locks`, `break_stuck` (bools) | TL (SYNC §5.6) with write-ordered controls, as v1 (FRONTS "Event contract"); v2 semantics in §7.1 | `front_history::validate_new` extended: `layer_ids` 1–16 unique, first = `layer_id`; `blend_id` an own state; `annotation` a string ≤ 200 (readers check an envelope's length); subjects owned (`fronts::write_denied`) | plain; `note`, `annotation` sealed (Private) |
 | `front.define` v2 | `follow_layers`: sparse `{<layer id>: {front, layer} or null}` | LWW per key (clock `follow:<layer id>`), as `purpose_layers` | own fronts (Body is the account id); no link to itself; cycles accepted (held by the resolver if they don't settle) | plain |
@@ -647,7 +653,7 @@ not the numbers.
 | I2 | `identity_held` | `front_held (account_id, item_id, op_id, front_id, reason CHECK IN ('late','locked','unsettled','lineage'), detail, resolution, resolved_hlc, PK (account_id, item_id))`; ledger checkpoints, extending I1's minimal gate and E2's account.needs |
 | I3 | `identity_remap` | `remap (id, account_id, effective_at, until_at, scope, root_id, maintainer_id, visibility, companion_ids, reversed_at, created_at, hlc, clocks)`; `remap_entry (remap_id, entry_id, mode, past, counts, handles)`; `remap_member (remap_id, entry_id, side CHECK IN ('from','to'), member_id, position)`; private ingest-ledger checkpoints; `identity_release` journal per (source account, viewer), staged/released snapshots, due floors and selector manifest; card variant keys and view-specific open-poll tally cache (§4.8–§4.9) |
 | I4 | `identity_time_rules` | system offset schedule (plain JSON, field clocks); release-journal support for relation and condition changes |
-| I5 | `identity_composition` | `member.composition`, `custom_state.composition` (JSON, the current value; history is read from the ops, as named-front history is) |
+| I5 | `identity_composition` | `composition_version (account_id, owner_kind CHECK IN ('member','state'), owner_id, since_at, op_id, hlc, composition, PK (account_id, owner_kind, owner_id, since_at))`, one row per `since_at` holding its winner (a null `since_at` stored as the minimum integer); readers select the row in force at `at`, never a "current" column |
 | I6 | `identity_layers` | `front_lock (account_id, front_id, subject_type, subject_id, layer_id, strength, hlc)` WITHOUT ROWID; `named_front_presence.layer_ids` (JSON, null = `[layer_id]`); `named_front_layer_follow (account_id, front_id, layer_id, source_front_id, source_layer_id, is_overridden)` |
 | I7 | `identity_views` | `view_rule (id, account_id, target, is_enabled, name, condition, result, mode, on_unknown, sort_key, deleted_at, clocks)` |
 
@@ -778,7 +784,8 @@ rewritten: every reference keeps the id it was written with and is read through 
 | Chat lists `member_ids` (D-097, D-098, D-110) | yes | Current | heirs see the chat, may speak where the list allows; dormant and unknown keep it; ended → §4.5 |
 | Chat exclusions (§5.7) | yes | Current | an ended member's exclusion drops |
 | Message-level `members` audiences | yes, the list only | Current | still matched against recorded presence, never expanded (§0.13) |
-| Relation ends and composition parts | yes | Current | an end resolving to nobody makes the row inactive (listed in the preview); never the maintainer |
+| Relation ends | yes | Current | an end resolving to nobody makes the row inactive (listed in the preview); never the maintainer |
+| Composition parts | for time and overlap only | Current | attribution and the overlap prompt read heirs (§6.5); a blend's audience and announce operands are its recorded parts, never heirs, as `visibility` and `notify_policy` never move (§6.4); never the maintainer |
 | Group membership (effects: `@group`, Contains parts, chats listing a subsystem) | yes | Current | the preview offers to add heirs to the groups for display and D-126 handle paths (real ops) |
 | Member lists (`list.*`) and feeds' `from:` | yes | Current | |
 | Sticky speakers (`autoproxy:` `member`/`members`), room speakers | yes | Current | |
@@ -1028,23 +1035,35 @@ At time `at`:
 1. **Live rows**: not deleted, not held (§8), `certain`, in force at `at`, condition true on
    stage 2's recorded presence, type live; member ends read through lineage (Current), retaining
    `(kind, id)` keys for group/state ends without expanding their contents. A member end reading
-   as nobody makes the row inactive. Others' display first applies §1.6's viewer eligibility.
+   as nobody makes the row inactive. A row whose ends, after lineage, name fewer distinct keys
+   than its arity needs (a pair reading as H–H after a merge) is **degenerate**: inactive, and it
+   claims nothing in step 2. Others' display first applies §1.6's viewer eligibility, before
+   step 2: for that test only, a group end's members are expanded to check that each is visible
+   (§5.2); the claims below still use unexpanded keys. So a row with a hidden member inside a
+   group end is gone before it can claim, and cannot set aside a visible row for that viewer.
 2. **Exclusive types**: visit rows by (first accepted creation seq, row id), pending last by
    (creation HLC, row id). For each type start an empty claimed-endpoint set. Keep a row iff none
    of its unexpanded endpoints was claimed; then claim all of them. Otherwise set it aside and
-   claim none. A–B, B–C, C–D keeps the first and third. Groups/states claim their own keys, never
+   claim none. A–B, B–C, C–D keeps the first and third. For a `reciprocal` type, a row and the
+   rows of that type naming the same endpoint set (its reverse) form one unit, visited at its
+   first row's position: the unit is kept or set aside whole, and only a unit with a row in each
+   direction claims anything, so A→B alone claims nothing and B→C with C→B is kept. Groups/states claim their own keys, never
    their parts: Contains M→G reserves M and G, so a part may be in many subsystems and a subsystem
    may itself be a part. Unknown creation seq is tentative until the complete prefix arrives.
    Now expand surviving ends in stored end order, members sorted by id within each group/state,
    retaining first occurrences; groups use active direct memberships, Contains excludes its own
-   `from`. Empty expanded ends make the row inactive but do not restart exclusivity selection.
+   `from`. Empty expanded ends make the row inactive but do not restart exclusivity selection:
+   claims depend on rows, never on group contents, so adding or removing a group member never
+   changes which row holds an endpoint (the set-aside row shows in Advanced, and a remap that
+   makes two rows collide is listed in its preview's conflicts).
    The ordered greedy pass is deterministic, and set-aside rows stay in the log and appear in
    `Counted.exclusive_set_aside` with their winning endpoint, never as deleted rows.
 3. **Pairs**: a directional row gives every from × to pair; a symmetric or peer row every ordered
    pair of distinct ends. `reciprocal` types keep a pair only if rows exist both ways.
 4. **Priority**: for each ordered pair (x, y) and effect, the row with the highest priority (the
    row's, else its type's) whose value for that direction is not null decides, ties by (type id,
-   row id) ascending. The direction is read relative to the row: `forward` when x is its `from`
+   row id) ascending. `present` is resolved per purpose: each of its five purposes is its own
+   effect here (§1.4), so a higher row can add `chat_alerts` or turn off `access` alone. The direction is read relative to the row: `forward` when x is its `from`
    and y its `to`, `back` the other way round, either for `peer` ends. A higher row whose condition
    is false or that is inactive decides nothing. An explicit `off` from a higher row removes what a
    lower row would give: that is how R01's "Ag keeps their chats to themselves while away" is
@@ -1059,6 +1078,8 @@ At time `at`:
    - `side`: members who reach a speaker.
    - `shown`, `present`: members that reach someone in the recorded front or purpose pool by
      the same path rule, preserving the original seeds first, inferred ids in canonical order.
+     `Counted` stores these pools as ordered lists (§1.3), so the order survives to the default
+     speaker and read marks.
    - `posts`: a profile M lists posts by everyone M reaches.
    - `inseparable`: classes of the undirected closure.
    - `listed`: direct edges only.
@@ -1228,7 +1249,9 @@ v2 entries, so its switching arrives with I6 (it can be defined from I5).
   rewriting that period. The composition at time t is, among X's composition ops with
   `since_at ≤ t` (null counts as −∞), the one with greatest since_at, then HLC, smaller op id
   breaking a tie: a fold over the
-  op set, so it converges.
+  op set, so it converges. Projection keeps every `since_at`'s winner (§3.3), never one latest
+  value, so this fold and the stored state agree for any arrival order. Un-blending is a version
+  with `parts: []`: from its `since_at` X is an ordinary member again.
 - Degree of blending is a note or a member state; no app support (owner).
 
 ### 6.3 Switching a blend in beside a part
@@ -1245,18 +1268,28 @@ question. Old history with both present is a non-standard state with a note, nev
 
 Computed from plain fields in core (`blend::visible`, `blend::policy`). Our account reads current
 structure; other accounts read their released identity revision (§10.2), including directory,
-profile, avatar, search/card and cached view answers. Live computation plans the next reveal;
+profile, avatar, search/card and cached view answers, through the helpers §2 lists for `profiles`
+and `posts`. Live computation plans the next reveal;
 it never grants an early read. A new blend or a widening of its effective audience, even without
 a pending switch, queues a silent fact release. At delivery recheck current restrictions: loss
 of access withdraws/withholds immediately, but a new entitlement still waits for its reveal.
 
+- **Operands.** The parts of the composition in force at the evaluated time, as recorded: a part
+  remapped or ended keeps its own `visibility` and `notify_policy` as an operand (they never move
+  through lineage, §4.4), so a remap can never widen a blend. A part that is itself a composite
+  (form member) contributes its **effective** audience and policy, computed by these same rules,
+  never its raw fields. The composition graph in force at one time is acyclic (§1.6, §6.6), so
+  this recursion ends; evaluate it memoized per member, children first, which makes it one pass
+  over finite sorted inputs and identical everywhere.
 - **Who may see X's profile** (D-101's `Viewer::allows`, profile parts then narrowing as usual):
-  - `narrow`: `allows(X.visibility) ∧ allows(p.visibility)` for every part p;
-  - `widen`: `allows(X.visibility) ∨ allows(p.visibility)` for some part p.
+  - `narrow`: `allows(X.visibility) ∧ visible(p)` for every part p;
+  - `widen`: `allows(X.visibility) ∨ visible(p)` for some part p;
+  where `visible(p)` is `allows(p.visibility)` for a plain part and the composite's own result
+  for a composite part.
   Once that gate opens, profile parts use **X's own** field audiences, narrowing its effective
   profile audience as D-101 does. No part's profile fields are copied, intersected or exposed.
 - **X's announce policy** (NOTIFICATIONS §2 step 4), over the operands X's own `notify_policy` and
-  each part's:
+  each part's (a composite part's effective policy):
   - `announce`, ordered `nobody` < `buckets[…]` < `everyone`: `tighten` takes the meet (`everyone`
     ∧ a = a; `buckets(a) ∧ buckets(b)` = `buckets(a ∩ b)`, empty = `nobody`; `nobody` ∧ a =
     `nobody`); `loosen` takes the join (`buckets(a) ∨ buckets(b)` = `buckets(a ∪ b)`; `everyone` if
@@ -1289,6 +1322,10 @@ of access withdraws/withholds immediately, but a new entitlement still waits for
   Y=(B 500, C 500), both X and Y present: X=1000, Y=1000, A=500, B=C=500, not 750.
   The active direct-root set and dated acyclic graph are the same on every replica; finite
   sorted traversal, the same depth bound and integer arithmetic make the result identical.
+- **Parts through lineage.** Time reads each part at the instant (Current, §4.4). A part with
+  k heirs gives each `share_pm / k`, the remainder to the first heir in order; an ended part
+  contributes to nobody (that share stays unattributed); an heir that is already a part adds its
+  shares, capped at 1000‰. So no split raises the total above what the composition gave.
 - Exports and analysis views get both (§11.3).
 
 ### 6.6 Blends of blends
@@ -2277,6 +2314,7 @@ what the agent chose. D-163 lets the work proceed on these until the owner says 
 | D-203 | **Slices have explicit prerequisites (I0b; §13).** I1 installs the minimal gate before non-default effects; I2 builds held framework, I3 remap/selector release, I4 member/group relations and time schedule, I5 compositions, I6 blend-state presence/state ends and mixed layers, I7 sealed manual views. Gates test only available features. Runtime content writing waits for E3, and E4-specific behavior waits for E4; beforehand only inert flags/screens. SPEC §9 budgets include incremental ledger/release work and remain shipping requirements. | Spec (GPT-6.1-sol) |
 | D-204 | **Suppression per front, per list and per viewer; holds only for what an op causes (I0c, 2026-11-16; IDENTITY §§1.2, 1.3, 1.6, 5.2).** `one_shown` answers are kept per front (`hidden_fronts`) and for our lists (`hidden_lists`); for other accounts they are computed per viewer and surface (reveal or directory) from that viewer's released revision, never stored as one set. A group end is visible externally only with the group and every expanded member; a state end never. Chats leave `Config` and are cached by space scope. The ingest ledger, `check_write` and `unsettled` holds share one list of judged ops (links, Resume, locks, limit, compositions, remaps and reversals) and hold an op only when it makes a settled dependency node unsettled or closes a composition cycle at one instant. | Spec (claude-opus-5.5, I0c) |
 | D-205 | **Merge policies per heir and viewer; one item per hold reason (I0c, 2026-11-16; IDENTITY §§3.1–3.2, 4.8–4.9, 8.1, 8.5).** Heir selectors carry no merge policy; each final heir's policy is the last applicable entry's `counts`, and for another account only entries released and eligible for that viewer count, served as the revision's `merged_heirs`. Grouping counts only active, valid ballots (as `poll::tally`). Dormant, unknown and ended entries keep `past: keep`. `late`, `lineage` and `unsettled` holds of one op are separate items (`held:<op>`, `#lineage`, `#unsettled`); the op folds only when all are applied. The selector extension of `card.set` and the `form: "v2"` marker for relations with no v1 form are specified in §3. | Spec (claude-opus-5.5, I0c) |
+| D-206 | **Ordered pools, per-purpose presence, sound exclusivity, dated compositions (I0c, 2026-11-16; IDENTITY §§1.3–1.4, 2, 3.2–3.3, 4.4, 5.3, 6.2–6.5).** `here`, `shown` and each `present` pool are ordered lists, recorded seeds first. `present` is a direction per purpose and each purpose is resolved by priority on its own. Exclusivity: degenerate rows (ends collapsing under lineage) and unreciprocated rows of a reciprocal type claim nothing; a reciprocal pair is one unit; claims never depend on group contents. Viewer eligibility expands group ends only to test visibility. Compositions are stored one version per `since_at` (empty parts un-blends); audience and policy use recorded parts, a composite part's effective values recursively; time splits a part's share among its heirs and gives an ended part's share to nobody. Every external name/card/blob helper reads the released revision. | Spec (claude-opus-5.5, I0c) |
 
 **Settled-decision amendments.** This is the crosswalk to record with the D-entries, checked
 against the actual decision text, not inferred just from the review's list:
