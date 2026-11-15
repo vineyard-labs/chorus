@@ -14,4 +14,5 @@ a9c3c2e docs/handoff/` lists them).
 | `opus-remote-5.md` | paused PluralSpec implementation plan R30–R34 (D-077) |
 | `revisit-plan.md` | draft plan from `docs/DECISIONS_REVISIT.md`: groundwork, encryption, identity model, federation; needs the owner's approval per phase |
 | `encryption-review-triage.md` | verdicts on the 2026-11-15 independent review of `docs/ENCRYPTION.md`; the input to board row E0b |
+| `identity-review-triage.md` | verdicts on the 2026-11-15 independent review of the `docs/IDENTITY.md` draft; the input to board row I0b |
 | `revisit-lanes.md` | the REVISIT build split into two orchestrator lanes: who owns which tracks, files and D-numbers, how slices are merged, which model does what |

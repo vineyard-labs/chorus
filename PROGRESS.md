@@ -112,6 +112,7 @@ Deployed 2026-11-06; the live-DB audit found nothing. Left: the
 ### REVISIT — track I identity (R01–R06, R08, R09)
 
 - [ ] I0 `docs/IDENTITY.md`: the resolver contract and record shapes; D-entries.
+- [ ] I0b The I0 draft (branch `t3/identity-model-design-i0`) revised for its 2026-11-15 review (`docs/handoff/identity-review-triage.md`, 29 findings, 13 rated blocking and 9 of those confirmed), the revision reviewed again in parts, then merged and its D-entries recorded. Before I0 is ticked.
 - [ ] I1 Resolver skeleton with containment; per-subsystem effect switches; a subsystem's profile lists its parts' posts; status line beside names.
 - [ ] I2 Version gate and the held list.
 - [ ] I3 Remap: lineage in core, preview, export prompt, maintainer, reverse, tallies.

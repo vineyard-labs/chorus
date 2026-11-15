@@ -1,0 +1,58 @@
+# IDENTITY.md review triage (2026-11-15, claude-fable-5.2, lane A)
+
+Gemini 4 Argon (High, via Antigravity) reviewed the draft `docs/IDENTITY.md` (branch
+`t3/identity-model-design-i0`, 4dc2dbc) read-only on 2026-11-15, in three parts. The full texts (29
+findings) are not committed: `F:\DunBuild\revisit-scratch\reviews\identity-part1.md` (§0 to §3),
+`identity-part2.md` (§4 to §6), `identity-part3.md` (§7 to §11, §13). A finding is named by part
+and number, as `2.4`.
+
+**Confirmed** = I read the section (and the code where one is named) and the finding follows.
+**Partly** = some of it holds. **Not checked** = only the review says so; the revision checks it
+first. Nothing here has been fixed. The revision is board row I0b, lane A's, before I0 is ticked.
+
+## Rated "blocks building" by the review
+
+| # | Finding | Verdict | Notes |
+| --- | --- | --- | --- |
+| 1.1 | Φ₃ (`one_shown`, §1.6) has an "unhide" step, so two ordinary rows sharing a member (A–B at a higher priority, B–C with C absent) flip B between hidden and shown every round and are reported `Unsettled` | Confirmed | Read simultaneously, as §1.6 says the rounds are, it never settles; read in sequence the lower row undoes the higher. Needs a rule with no unhide |
+| 1.2 | "Config ops are judged in `seq` order … at its `received_at`" (§1.6): presence at that time can be changed by a later backdated or amended switch; fields are won by HLC, not `seq`; `Config` includes chats from space scopes a windowed device may not hold | Partly | The text does restrict the judgment to smaller `seq`s, which is deterministic if presence is folded from that prefix too. It does not say so, and says nothing about a device that holds only part of a space |
+| 1.3, 3.10 | "A v2 op carries only what is new in v2. `validate_new` refuses a v1 field in a v2 op" (§3.1) against `front.change` v2 and `front.review_resolve` v2 (§3.2), which carry their v1 fields. Also: an old core skips a v2 op as opaque, so §7.1's claim that old readers still see the switch through `layer_id` is false | Confirmed | The rule fits the LWW `*.set` kinds only |
+| 2.1 | `lineage::resolve` (§4.2) sets `recorded_as` inside the loop and only when `written_at ≥ effective_at`: a second remap overwrites it with the intermediate member, and a record from before a remap read as its heirs gets none. §4.4 promises "the original is always inspectable" | Confirmed | Also asks what `until_at` bounds; not checked |
+| 2.4 | §5.3 expands a group end to its members in step 1, before the `exclusive` test of step 2, and Contains is `exclusive` (§5.4): a part can be in one subsystem only, against R05. The per-member wording is also ambiguous on a chain of rows | Confirmed | Test `exclusive` on the unexpanded ends, in row order |
+| 3.1 | The `late` test (§8.2) has no time window, and ops the server makes for a token (`POST /front/switch`) carry `seen_seq: 0` (`ingest.rs:650`), so every token switch is held once any device has ever switched | Confirmed | Server-made ops need the scope's current `seq` as `seen_seq` |
+| 3.5 | A purpose-pool row keeps all of an entry's `layer_ids`, and a follower view shows the subject "in the first of its layers the ceiling allows" (§7.1): a follower sees someone appear in a granted layer when they in fact entered one that is not granted or not notified | Confirmed (text) | Keep only the layers selected for that purpose on the row |
+| 3.6 | The lock register is read "as of L's HLC" (§7.3): an offline removal written before a lock, arriving after it, removes the locked member, and the lock then guards nothing | Confirmed (text) | Also contradicts the same paragraph's "read in write order" |
+| 3.7 | A relationship's condition may use `time` with `"zone": "device"` (§9.2), and relationship conditions run on the server and decide `unsettled` holds. Neither `Config` nor `Moment` has a time zone | Confirmed | Breaks §1.1's identical-output rule |
+| 3.8 | The gate: `ident4` excludes "the shipped templates' unchanged values", but Duality, Equivalent and Overseer set effects unchanged; `chat_exclude:*` is listed under `ident1` and built in I4; and "its outbox waits and is pushed unchanged after the update" (§11.2) is not what the client does with `retry: false` (it marks the op rejected and never sends it again, `sync.rs:677-688`) | Confirmed | |
+| 3.2 | Putting remaps in `notifier::changes_policy` replans a pending reveal from the earlier switch time (sooner than allowed), and updates nothing when no reveal is pending; `front.lock` runs the switch and handover hooks and is then dropped as no change | Not checked | Privacy invariant 6 if true |
+| 3.3 | Applying a held switch through `front.review_resolve` plans its reveal from now and loses the switch's own time, time zone and `notify` (silent, extra delay) | Not checked | |
+| 3.4 | Held changes: an offline op earlier in human time than a later delta is not held; `late` changes when an earlier op is later held or released; the append guard misses a clash in a two-op batch; `unsettled` can only ever be discarded; `ended` lineage has no heir to record as | Not checked | Five separate points |
+
+## Rated "fix before the slice that needs it" or minor
+
+| # | Finding | Verdict |
+| --- | --- | --- |
+| 1.4 | The `member_subsystem:` migration stamps the current HLC on the migrated row and so beats a newer edit made on an old device (§3.6) | Not checked |
+| 1.5, 1.6 | Call sites missing from §2: `handover` (core and server), `feeds::Fronts`, `api_data::current_front`, `api_fronts`, three `activity.rs` paths; Android `ChatPresentation`, `ChatVisibility`, `LockFront`, `Model.current` | Not checked |
+| 1.7 | `resolve` recomputes stages 1 and 2 for every chat scope, and the server would load the whole `Config` from SQL on every send | Not checked |
+| 1.8 | `search_view::CurrentView::audience` "unchanged" leaves member-only messages unreadable to a remapped member's heirs | Not checked |
+| 1.9 | `Relation.clock` is one HLC while the row merges per field; `FrontDef.purpose_layers` against v1's separate fields | Not checked |
+| 2.2 | Reversing a remap leaves its heir cards, passed handles and the closure message in place | Not checked |
+| 2.3 | An heir card has no dates or `past` mode, and writing it at remap time tells a shared space before the reveal | Not checked |
+| 2.5 | Φ₃ walks rows, not priority-resolved pairs, so a higher row's `one_shown: off` does not suppress a lower one; tie order differs between §1.6 and §5.3 | Not checked |
+| 2.6 | A blend's widened audience is evaluated "when it reads", so it shows on the members list at the real time of the edit, against plan §4.10 rule 3 | Not checked |
+| 2.7 | The "lead half" on other accounts' directories does not count only the ends the viewer may see | Not checked |
+| 2.8 | `present` with purpose `access` has no consumer: chat visibility reads recorded presence | Not checked |
+| 2.9 | A poll's converging group is defined on remap entries, not on what each vote resolves to | Not checked |
+| 2.10 | Nested blends double-count a part when the inner blend is also present itself | Not checked |
+| 3.9 | Per-layer following: how layers combine into one presence per subject, overrides on `remove`/`update`, mixing with front-level following | Not checked |
+| 3.10 | `view.active` missing from §3.2; slices I1, I3, I4 test things later slices build; §14 does not list D-011, D-080, D-085, D-097, D-098/D-155, D-102, D-122, D-133/D-160 as amended; the sealed `annotation` has no stable path for its associated data | Not checked |
+
+## What the reviews checked and found sound
+
+Not re-checked here. Part 1: the code named in §0 and §2 exists and does what the draft says
+(the `front_system`, `speaker`, `reading`, `notify`, `subsystems`, `perms` paths, and the web and
+Android files); Φ₁ and Φ₂ terminate. Part 2: swaps inside one remap; closing a private chat when
+a lineage ends; late switches to Trash; the transitive path rule; chat exclusions; blend notify
+policy under the ceiling. Part 3: view conditions cannot grant or remove access; any-layer
+durations; the widget's five-second commit; the worked example of §7.9.
