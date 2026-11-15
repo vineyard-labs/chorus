@@ -67,6 +67,16 @@ after that baseline; the 2 M-op D-164 target remains for G3.
 `app/http.rs`, the sync socket and ordered fan-out in `app/sync.rs`, and background jobs and
 server lifecycle in `app/jobs.rs`. The first G2 commit only moves code and adjusts paths.
 
+**G2 measured (NOTES, "After G2").** On the kept 500k seed / 1,500 devices, run8 converged
+twice with no repairs. The 1,095 REST reader leases over eight fresh-replica windows made zero
+writer acquisitions (G1: 12, writer wait p95 250 ms); reader pool wait p95 was 10 ms. This removes
+the catch-up writer lock from these reads, but **does not fix end-to-end HTTP tails**: p95 was
+289/212/297 ms for channel/follower/profile (382/344/369 samples), versus idle 23/4/15 ms under
+eight samplers. G1's four samples per route gave 90/147/255 ms and are not equal-pressure tail
+estimates. Cold sync was 193.79 s (G1 205.98), reconnect storm 72.73 s (73.27), peak server
+memory 1,470.7 MB (1,476.5; run7 instead peaked at 1,492.4). Scheduling/CPU delays, serialized
+catch-up/ingest and memory above the 955 MB VPS remain; G2 is not G3's load-target acceptance.
+
 ## 3. Running the VPS
 
 - **Backups are on the same disk as the data** (D-043: no offsite in v1). At hundreds of users

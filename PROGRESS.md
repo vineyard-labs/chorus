@@ -22,9 +22,9 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 
 ## Now
 
-- **In progress:** G2
-- **Owner:** claude-fable-5.2 (lane A orchestrator; gpt-6.1-sol implements), 2026-11-15
-- **Next concrete step:** Two lanes: read docs/handoff/revisit-lanes.md first (this block is lane A's). G2: split app.rs into sync, HTTP and jobs modules as a pure move, then the Db handle (one writer, read-only WAL pool); re-run the load on the kept seed and record it beside the G1 baseline (NOTES, Load baseline). For G3: the server peaked at 1 477 MB on the 500k run and the VPS has 955 MB, so G3's paged catch-up must bring peak memory under that. Build env: dot-source F:/DunBuild/chorus-env-revisit.ps1.
+- **In progress:** —
+- **Owner:** —
+- **Next concrete step:** claim the next unticked task on the board
 - **Notes:** Wave 8 built 2026-11-14/15: D-137, D-138 (D-159), D-133 (D-160), D-132 (D-162), custom emoji and the tablet panes on Android. Known follow-ups: a REST page from before a join is slow with history denied (a floor in messages::list would fix it); opaque member ids still reach other accounts with member names off (D-160); Android draws animated custom emoji as their first frame; chorus_core::emoji::valid_name is not in the FFI (Android has a regex copy). Before a gate or deploy from the main checkout: dot-source F:/DunBuild/chorus-env.ps1 first. Plan: docs/handoff/ui21-plan.md.
 
 ### SEC1: what is done and what is left
@@ -91,7 +91,7 @@ Deployed 2026-11-06; the live-DB audit found nothing. Left: the
 ### REVISIT — track G groundwork (R12, D-164 to D-167)
 
 - [x] G1 `/metrics` and a many-devices load mode in the chaos harness; a baseline run recorded in NOTES (plan §2).
-- [~] G2 `Db` handle: one writer plus a pool of read-only WAL connections; `app.rs` split into sync, HTTP and jobs modules.
+- [x] G2 `Db` handle: one writer plus a pool of read-only WAL connections; `app.rs` split into sync, HTTP and jobs modules.
 - [ ] G3 Incremental digests per (scope, account), fan-out indexed by scope, bounded socket queue with paged catch-up, streamed blob downloads, concurrent pushes with a timeout; G1's numbers recorded again.
 - [ ] G4 Offsite encrypted backups with a monthly restore check (D-165); per-account file quotas, disk alarm, `LimitNOFILE`, account suspension (D-167).
 - [ ] G5 Cold archive for superseded read marks and prefs (D-166): `scope.compact`, `archive/ops-<year>.db`, rebuild equality.
@@ -263,3 +263,4 @@ Newest last. Format: `YYYY-MM-DD agent — what happened (commit)`. Entries befo
 - 2026-11-15 claude-fable-5.2 — UI21 wave 8 deployed (8fc7e7c: server, web `index-CN0T9745.js`, Android 0.1.1048; migrations 0024 and 0025) after the full gate with --android passed. Rehearsed first on a snapshot of the live database (schema 23 to 25, integrity ok, nothing lost, 12 backfill ops, none on a second start); live shows the same: 3155 ops, 8 special channels (Handover and Notes for three systems, Notes for two persons), a pre-migrate backup taken, chorus and caddy active, /api/v1/android/latest at 1048. Not seen on a phone, emulator or with the owner's account. A deploy started without `chorus-env.ps1` fails at the wasm build and leaves a `target` folder in the repo on C: (deleted).
 - 2026-11-15 claude-fable-5.2 — REVISIT started (D-163: the owner said to build). E0 done by a claude-opus-5.5 agent in its own worktree (46f5823): docs/ENCRYPTION.md, the design for track E checked against the code, with D-170 to D-179 recorded. Notable corrections to the plan: device keys can only sign, so each device gets a second key; associated data is where a value lives, not its op; reaction emoji stay plain; accounts need exchange keys; the recovery key is not the root; joining a space without `history` starts a key epoch; names shown to other accounts travel in sealed cards; the version gate is a capability in `hello`. VPS checked (read-only): 1 vCPU, 955 MB RAM, 23 GB disk with 15 GB free, LimitNOFILE 65536.
 - 2026-11-15 gpt-6.1-sol — G1 500k history / 509826 total ops, 500 accounts / 1500 devices: cold 206s, reconnect p95 68.9s, steady 100 msg/s p95 85ms, peak server RSS 1477MB; passive convergence passed, baseline and missed budgets in NOTES.
+- 2026-11-15 gpt-6.1-sol — G2 Db and module split complete: REST writer acquisitions 12->0, reader wait p95 10 ms; HTTP tails remain 289/212/297 ms (382/344/369 samples). 500k/1500 run8 converged; cold 193.8 s, reconnect 72.7 s, peak 1471 MB. NOTES records both full runs and remaining G3 limits.

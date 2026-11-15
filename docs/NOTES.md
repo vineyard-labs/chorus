@@ -556,6 +556,145 @@ the newly enrolled device to an empty local store each time. Production code is 
 from `4d0baf8`; the following rerun strengthens the REST sample rather than adding idle
 requests after catch-up. G1's four-sample column remains explicitly labelled.
 
+#### Repeated-window full run (run8)
+
+G2, 2026-11-15, gpt-6.1-sol. Same machine, `gate` profile, preserved 500k seed,
+500 accounts, 1,500 devices, cold waves of 100, and 30 s at 100 messages/s. Default
+`db_readers=2`, 2 MiB page cache each, readers read-only/query-only with mmap disabled.
+No build or gate ran concurrently with the measurement. The seed DB SHA-256 was
+`131072401d411267eb9bd008c48fae3ab4e2285faa324b0ee0b3910fa37fd8d3` before and after.
+
+Eight concurrent REST samplers now run at idle and during b, replacing G1's single
+sampler. Idle has 240 samples per route; during b only requests started before its stop
+signal count (their in-flight responses finish). G1 had 30 idle and **only 4 during-b
+samples per route**, so its tail estimates and the two runs' sampler pressure differ.
+
+Server peak working set: **1469.4 MB after cold sync,
+1470.7 MB at the end** (decimal MB, Windows PeakWorkingSet64).
+Final DB size: **950,976,512 bytes**. Seeding was reused, not measured again.
+
+Full mode now uses eight empty-replica b/d windows of the same newly enrolled device.
+The b/d wall times sum active windows, and b latency quantiles are per catch-up (n=8).
+B metric deltas span those windows plus their in-flight completions and delivery checks;
+b has 750 accepted traffic ops, versus 100 in G1 and 50 in run7. Do not compare its aggregate
+wall/hold totals as a single catch-up. Cold/a/c/e keep their original fleet workloads.
+
+The scenario table (ms; digest columns are count × mean ms):
+
+```text
+scenario        wall s    p50 ms   p95 ms   p99 ms   max ms   busy%  waitp50  waitp95  waitp99  holdp95   dig-filt dig-plain
+cold            193.79   10683.6  13097.7  14170.0  15620.6     100  2500.00  2500.00  2500.00   250.00  5490x10.6 4500x 0.6
+a                70.48   35755.3  66993.0  69734.1  70379.9     100  1000.00  1000.00  1000.00   100.00  5490x11.1 4500x 0.6
+c                30.01      30.9    101.8    177.9    889.3      85     0.05   100.00   250.00    10.00     0x 0.0    0x 0.0
+b                 7.58     641.6   1120.5   1120.5   1120.5     110    25.00   500.00   500.00    10.00    40x13.7   24x 7.7
+d:channel_page    7.58      18.7    289.0    457.1    617.2       0     0.00     0.00     0.00     0.00     0x 0.0    0x 0.0
+d:follower_view   7.58       5.1    212.0    471.7    601.0       0     0.00     0.00     0.00     0.00     0x 0.0    0x 0.0
+d:profile         7.58      11.7    296.7    368.5    468.2       0     0.00     0.00     0.00     0.00     0x 0.0    0x 0.0
+e                72.73   35781.7  69261.4  71806.6  72599.2     100   500.00  1000.00  1000.00   100.00  5490x11.1 4500x 0.6
+```
+
+Writer lock by class (d is included in b; d rows are not independent metric deltas):
+
+| Scenario | Class | Hold total s | Wait p95 ms | Hold p95 ms | Holds |
+| --- | --- | ---: | ---: | ---: | ---: |
+| cold | catchup | 193.139 | 2500 | 250 | 1500 |
+| cold | notifier | 0.003 | 2500 | 0.25 | 38 |
+| cold | other | 0.186 | 0.05 | 250 | 1 |
+| a | catchup | 70.314 | 1000 | 100 | 1500 |
+| a | notifier | 0.001 | 1000 | 0.25 | 14 |
+| a | other | 0.195 | 0.05 | 250 | 1 |
+| c | ingest | 25.021 | 0.05 | 25 | 3000 |
+| c | notifier | 0.357 | 100 | 250 | 6 |
+| c | other | 0.136 | 100 | 0.1 | 3000 |
+| b | catchup | 1.976 | 100 | 500 | 8 |
+| b | ingest | 6.204 | 0.05 | 25 | 750 |
+| b | notifier | 0.09 | 250 | 100 | 2 |
+| b | other | 0.032 | 500 | 0.1 | 758 |
+| e | catchup | 70.365 | 1000 | 100 | 1500 |
+| e | ingest | 2.215 | 0.05 | 10 | 300 |
+| e | notifier | 0.016 | 1000 | 25 | 15 |
+| e | other | 0.211 | 1000 | 0.05 | 301 |
+
+Reader pool by class (a lease returned before a credential promotion also counts here):
+
+| Scenario | Class | Hold total s | Pool wait p95 ms | Hold p95 ms | Holds |
+| --- | --- | ---: | ---: | ---: | ---: |
+| cold | other | 0 | 0.05 | 0.25 | 1 |
+| a | other | 0 | 0.05 | 0.5 | 1 |
+| c | other | 0.218 | 0.05 | 250 | 1 |
+| b | rest_read | 2.446 | 10 | 10 | 1095 |
+| b | other | 0.213 | 0.05 | 250 | 1 |
+| e | other | 0 | 0.05 | 0.5 | 1 |
+
+Wait/hold percentiles remain histogram bucket estimates; the top finite bucket is 10 s.
+Writer busy% uses writer hold totals only. Reader holds can overlap each other and writes,
+so their summed duration is not writer busy time. Scrapes now use a pooled reader (with
+writer promotion for a due session refresh); window-boundary effects still apply.
+
+| Scenario | Server hello mean ms | Catch-up ops queued | Accepted ops | Fan-outs | Fan-out mean ms | Mean peers visited | Queue high-water frames | Filtered digests count × mean ms | Plain digests count × mean ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cold | 1440.8 | 3639924 | 0 | 0 | 0 | 0 | 20 | 5490 × 10.593 | 4500 × 0.567 |
+| a | 558.7 | 0 | 0 | 0 | 0 | 0 | 20 | 5490 × 11.114 | 4500 × 0.616 |
+| c | 0 | 0 | 3000 | 3000 | 5.34 | 1500 | 20 | 0 × 0 | 0 × 0 |
+| b | 290 | 75865 | 750 | 750 | 5.35 | 1500.9 | 20 | 40 × 13.712 | 24 × 7.745 |
+| e | 488.9 | 3516 | 300 | 300 | 4.65 | 1048.6 | 20 | 5490 × 11.084 | 4500 × 0.588 |
+
+Queue high-water is still cumulative and sampled at dequeue; G2 retains the unbounded queue.
+
+REST latency (ms); G1 during-b columns have **n=4** each:
+
+| Route | G1 idle p50 / p95 | G1 during p50 / p95 | G2 idle p50 / p95 (n) | G2 during p50 / p95 / p99 (n) |
+| --- | ---: | ---: | ---: | ---: |
+| channel_page | 5.226 / 6.581 | 49.5 / 89.5 | 12.249 / 23.34 (240) | 18.659 / 288.991 / 457.132 (382) |
+| follower_view | 0.334 / 0.497 | 54.3 / 146.7 | 1.301 / 3.845 (240) | 5.142 / 211.996 / 471.723 (344) |
+| profile | 0.843 / 1.228 | 64.6 / 255.2 | 7.349 / 14.726 (240) | 11.738 / 296.672 / 368.49 (369) |
+
+| Fleet measure | G1 | After G2 |
+| --- | ---: | ---: |
+| Cold wall s | 205.98 | 193.79 |
+| Connect storm wall s | 69.85 | 70.48 |
+| Fresh device catch-up ms | 656.79 | 641.6 |
+| Reconnect storm wall s | 73.27 | 72.73 |
+| Server peak MB | 1476.5 | 1470.7 |
+
+Run8 **passed in 410.17 s**. Every one of the 1,500 devices matched the server's 3,330
+(account, scope) digests twice at a stable seq, with zero pending/rejected ops, repairs,
+unexpected closes or lagging verification rounds; verification took 26.71 s. The harness
+removed `run8/`; `run8.log` / `run8.jsonl` remain beside run7's logs on F:. The preserved seed
+DB SHA-256 remained identical. F: finished with 24.5 GiB free, above the 5 GB floor throughout.
+
+**The lock split is demonstrated, not a tail-latency win.** Across eight b/d windows,
+**1,095 REST reader leases took zero writer acquisitions**, with **10 ms pool wait p95** and
+10 ms read hold p95. G1's 12 REST acquisitions waited on the writer (250 ms p95). The held-writer
+HTTP regression independently checks this isolation. Run8's REST medians are lower than G1,
+but its much better sampled HTTP tails are **worse**: p95 channel 289.0, follower 212.0,
+profile 296.7 ms (G1 89.5/146.7/255.2, with just four observations each). Idle p95 is now
+23.3/3.8/14.7 ms under eight samplers. Pool wait/hold is not the entire request; this does
+**not** establish that end-to-end REST reads are immune to a catch-up's scheduling/CPU effects.
+The leftover blocking async socket work is a follow-up; it was not moved into G3's snapshot
+catch-up or redesigned here. The owner/orchestrator should not read G2 completion as a claim
+that these HTTP tails meet the product budgets or that the cause of every delay was isolated.
+
+**Fleet comparison:** cold wall time was 193.79 s versus 205.98 s at G1 (run7 was 180.13 s,
+showing local run variation). Connect storm was slightly worse, 70.48 versus 69.85 s.
+Reconnect storm was effectively unchanged, 72.73 versus 73.27 s; its per-device p95 was
+69.26 versus 68.93 s. Eight fresh catch-ups had median **641.6 ms**, p95/max **1,120.5 ms**;
+G1 had a single 656.8 ms observation, so it supplies no comparable fresh-device tail.
+Steady message p95 remained worse (**101.8 versus 85.3 ms**), as did p99 (177.9 versus 134.7).
+Run8 peak memory was slightly lower (1,470.7 versus 1,476.5 MB), while run7 was higher
+(1,492.4 MB): there is no demonstrated consistent memory improvement, and every run exceeds
+the 955 MB VPS. Digest recomputation, per-device fan-out, unbounded queues, blob buffering
+and serial notification pushes remain G3 work. The full 2 M-op and UI/device budgets remain
+unverified; the reconnect budget is still missed in a fleet storm.
+
+Validation: the module move passed full non-Android `verify.py` (318 s). The Db implementation
+passed `verify.py --changed=HEAD` (164 s), including unchanged existing assertions plus the new
+real-WAL/read-only/snapshot/pool-exhaustion/memory-fallback and HTTP credential/expiry/cache-repair
+regressions. The eight-window harness passed a three-window smoke run and its changed gate
+(163 s). Both ignored full runs passed separately as above. No Android gate, deploy, live-server
+operation or push was run, and no dependency was added. DECISIONS.md remained untouched as
+instructed; the suggested §Versions replacement is in "Server and SQLite" above.
+
 ## Security
 
 - D-133's history rule (`visibility::history_sql`) is evaluated per message row. A late joiner's
