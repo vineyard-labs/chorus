@@ -654,7 +654,7 @@ GET /overlay/front                    the OBS overlay page (§6)
 
 Everything else outside `/api/v1` is the web app (its files, and `index.html` for any other path).
 
-`python scripts/api-check.py` (run by `verify.py`) fails when a route in `app.rs` isn't in this
+`python scripts/api-check.py` (run by `verify.py`) fails when a route in `app/http.rs` isn't in this
 file; `--list` prints the router's routes.
 
 

@@ -134,6 +134,12 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
 
 ## Server and SQLite
 
+- G2 module move (2026-11-15, gpt-6.1-sol): shared state remains in `app.rs`; HTTP/router,
+  sync/ordered fan-out, and background jobs/lifecycle moved to `app/http.rs`, `app/sync.rs`,
+  and `app/jobs.rs`. `api-check.py` and `tests/rest_fuzz.rs` read router source rather than
+  compiling a router inventory, so their source paths moved too (assertions unchanged).
+  The §Versions Server libs row in DECISIONS still points at `app.rs`; the G2 implementer was
+  explicitly forbidden to edit that file. Its ordering reference should now be `app/sync.rs`.
 - Migrations must be idempotent (`IF NOT EXISTS`, delete-then-fill): restore tests rerun them by
   lowering `schema_version`. SQLite has no `ADD COLUMN IF NOT EXISTS`, so three `tests/posts.rs`
   cases that lower it to 17 also drop `bucket.icon` (0019); undo any new `ADD COLUMN` there too.

@@ -39,17 +39,17 @@ The live server held 2,571 ops on 2026-11-06, so none of this is felt today. Eac
 with users, history or connected devices.
 
 The root is one connection behind one lock: `Shared.db: Mutex<Connection>`
-(`crates/chorus-server/src/app.rs:57`). DECISIONS §Versions already says "revisit with a writer
+(`Shared` in `crates/chorus-server/src/app.rs`). DECISIONS §Versions already says "revisit with a writer
 thread + read pool if it contends".
 
 | Where | What happens | Change |
 | --- | --- | --- |
-| `app.rs:57`, about 109 `s.db()` call sites | Every REST read, blob check, push, catch-up and notifier tick waits on one lock, taken on async worker threads (only 5 `spawn_blocking` uses) | One writer connection plus a pool of read-only WAL connections, behind a `Db` handle with `read(..)` and `write(..)` |
+| `Shared` (`app.rs`), about 109 `s.db()` call sites | Every REST read, blob check, push, catch-up and notifier tick waits on one lock, taken on async worker threads (only 5 `spawn_blocking` uses) | One writer connection plus a pool of read-only WAL connections, behind a `Db` handle with `read(..)` and `write(..)` |
 | `visibility::visible_digest_in` (`visibility.rs:397`), `oplog::digest` (`oplog.rs:158`) | Every connect recomputes each scope's digest by walking that scope's whole op log. Cost is history × reconnects, and phones reconnect constantly | Keep digests incrementally per (scope, account), invalidated by the op kinds that already trigger a recheck |
-| `fan_out` (`app.rs:2447`) | Every push loops over every connected device, with a `scopes_of` query per connected account and an `op_visible_to` query per (device, op) | Index peers by scope; recompute scopes only when a batch changes them; decide visibility once per account |
-| `run_socket` (`app.rs:2211`), `hello` (`app.rs:2356`) | A new device's whole catch-up is built into an unbounded queue while the lock is held, so every other request waits and memory is unbounded | Bounded channel; page the catch-up from a read snapshot; take the lock only for the tail and the peer registration |
+| `fan_out` (`app/sync.rs`, `fan_out`) | Every push loops over every connected device, with a `scopes_of` query per connected account and an `op_visible_to` query per (device, op) | Index peers by scope; recompute scopes only when a batch changes them; decide visibility once per account |
+| `run_socket` (`app/sync.rs`), `hello` (`app/sync.rs`) | A new device's whole catch-up is built into an unbounded queue while the lock is held, so every other request waits and memory is unbounded | Bounded channel; page the catch-up from a read snapshot; take the lock only for the tail and the peer registration |
 | `get_blob` (`blobs.rs:425`) | A download reads the whole file (up to `max_blob_mb`, 100 MB) into memory with blocking IO | Stream the file |
-| `run_notifier` (`app.rs:1975`) | Pushes are sent one at a time inside the 5 s tick; one slow endpoint delays the rest | Bounded concurrency with a timeout |
+| `run_notifier` (`app/jobs.rs`) | Pushes are sent one at a time inside the 5 s tick; one slow endpoint delays the rest | Bounded concurrency with a timeout |
 
 The incremental digest is the one to design carefully. An op's visibility can change after the
 fact (a public send makes earlier edits readable, `backfill_for_public_send`), so the cache needs
@@ -60,9 +60,9 @@ server implements it. Wanted: lock wait and hold time, connected peers, catch-up
 queue depth, push latency. `tests/perf.rs` covers only ingest and rebuild; add a many-devices
 load mode to the chaos harness.
 
-**Structure.** `app.rs` is 2,618 lines holding the router, every handler, the sync socket,
-fan-out and the background loops. The lock work is the moment to split it into sync, HTTP and
-jobs modules, since every `s.db()` call site is touched anyway.
+**Structure (G2).** Shared state stays in `app.rs`; the router and HTTP handlers are in
+`app/http.rs`, the sync socket and ordered fan-out in `app/sync.rs`, and background jobs and
+server lifecycle in `app/jobs.rs`. The first G2 commit only moves code and adjusts paths.
 
 ## 3. Running the VPS
 

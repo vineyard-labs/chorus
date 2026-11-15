@@ -252,7 +252,7 @@ blobs are verified by hash. The importer is separate work and not part of this p
   so nothing to do there. Guests: an account override allowing `view` to someone outside the
   space gives them the space's scope (`perms::refresh_guest`) but only that channel's ops;
   `GET /spaces` lists such spaces with `guest: true`. A permission change sends connected
-  devices the scope's digest (`app.rs` `fan_out`), and a device that lost a channel sweeps it
+  devices the scope's digest (`app/sync.rs` `fan_out`), and a device that lost a channel sweeps it
   (a **core change**: repair used to loop forever when a device held ops it may no longer see;
   SYNC §6.5, `Changes.removed`). **Sol:** Android `Store.save` should delete the ids in
   `changes.removed` (web does in `persist.ts`); without it an evicted op comes back after a

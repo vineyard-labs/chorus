@@ -1,4 +1,4 @@
-//! REST fuzzing (R28): every route the router serves (read from app.rs the way
+//! REST fuzzing (R28): every route the router serves (read from app/http.rs the way
 //! scripts/api-check.py reads it), called with random and malformed path ids, queries, bodies,
 //! huge values and wrong content types, as an anonymous caller, a device session, an API token of
 //! each scope, an admin and another account. Never a 5xx, never a panic, never a dropped
@@ -71,7 +71,7 @@ fn call_end(src: &[u8], open: usize) -> usize {
 }
 
 fn routes() -> Vec<(String, String)> {
-    let src = include_str!("../src/app.rs");
+    let src = include_str!("../src/app/http.rs");
     let b = src.as_bytes();
     // `let [mut] name = Router::new()` positions and `.nest("prefix", name)`
     let mut lets = Vec::new();
@@ -569,7 +569,7 @@ async fn every_route_survives_what_callers_can_throw_at_it() {
     let text = own(format!("/api/v1/channels/{a_chan}/messages"), "chorus_read_messages").await;
     assert!(text.contains("SECRETA-msg"), "A's read:messages token sees A's messages: {text}");
     let routes = routes();
-    assert!(routes.len() > 60, "found only {} routes in app.rs", routes.len());
+    assert!(routes.len() > 60, "found only {} routes in app/http.rs", routes.len());
     let mut r = Rng(seed_n);
     let mut problems = Vec::new();
     let mut sent = 0usize;

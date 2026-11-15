@@ -4,7 +4,7 @@
     python scripts/api-check.py          # self-test, then fail listing routes API.md doesn't document
     python scripts/api-check.py --list   # print every route the router serves
 
-Routes come from every `.route("…", get(…).post(…))` in crates/chorus-server/src/app.rs; a router
+Routes come from every `.route("…", get(…).post(…))` in crates/chorus-server/src/app/http.rs; a router
 bound with `let name = Router::new()…` and mounted with `.nest("/prefix", name)` gets the prefix.
 A route counts as documented when API.md mentions its method and path together: `GET /members/{id}`
 in a code block or in prose, `GET/POST /webhooks`, or further paths on the same line
@@ -16,7 +16,7 @@ import re
 import sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-APP = os.path.join(ROOT, 'crates', 'chorus-server', 'src', 'app.rs')
+APP = os.path.join(ROOT, 'crates', 'chorus-server', 'src', 'app', 'http.rs')
 DOC = os.path.join(ROOT, 'docs', 'API.md')
 API_PREFIX = '/api/v1'
 METHODS = ('GET', 'POST', 'PUT', 'DELETE', 'HEAD', 'PATCH')
@@ -126,7 +126,7 @@ def self_test():
     real = routes(open(APP, encoding='utf-8').read())
     for r in [('GET', '/api/v1/members/{id}'), ('HEAD', '/api/v1/blobs/{hash}'), ('POST', '/api/v1/channels/{id}/messages'),
               ('DELETE', '/api/v1/devices/push'), ('GET', '/overlay/front')]:
-        assert r in real, f'{r} not found in app.rs'
+        assert r in real, f'{r} not found in app/http.rs'
 
 
 def main():
@@ -138,7 +138,7 @@ def main():
         return
     missing = gaps(src, open(DOC, encoding='utf-8').read())
     if missing:
-        print('docs/API.md does not document these routes (crates/chorus-server/src/app.rs):', file=sys.stderr)
+        print('docs/API.md does not document these routes (crates/chorus-server/src/app/http.rs):', file=sys.stderr)
         for m in missing:
             print(f'  {m}', file=sys.stderr)
         sys.exit(1)

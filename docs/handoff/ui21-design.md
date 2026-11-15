@@ -68,7 +68,7 @@ over the socket**, like typing (D-087), never as ops:
   (never `internal`, guests included, the same as typing), both accounts can view the channel
   now (`perms::can(.., "view")` + `ingest::can_access`), and `share_reads` is on for both.
 
-**Endpoint** (`crates/chorus-server/src/api_reads.rs`, route in `app.rs` next to
+**Endpoint** (`crates/chorus-server/src/api_reads.rs`, route in `app/http.rs` next to
 `/channels/{id}/messages`):
 
 ```

@@ -1,0 +1,577 @@
+//! Sync socket, catch-up and ordered fan-out.
+
+use super::*;
+
+// ─── sync socket ─────────────────────────────────────────────────────────────
+
+/// How long a new sync socket may stay open without a Hello.
+const HELLO_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
+
+pub(super) async fn sync_ws(
+    State(s): State<AppState>,
+    headers: axum::http::HeaderMap,
+    extensions: axum::http::Extensions,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let peer = extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
+    let addr = crate::ratelimit::client_addr(&headers, peer);
+    let Some(slot) = Unsigned::take(&s, addr) else {
+        let message = "too many sync connections from this address that haven't signed in".to_string();
+        return ApiError(StatusCode::TOO_MANY_REQUESTS, "too_many_connections", message).into_response();
+    };
+    ws.max_message_size(8 << 20).on_upgrade(move |socket| run_socket(s, socket, slot))
+}
+
+/// A sync socket that hasn't signed in yet, counted against its address until it does (or goes).
+struct Unsigned {
+    s: AppState,
+    addr: Option<String>,
+}
+
+impl Unsigned {
+    /// `None` when the address already has as many unsigned sockets as it may.
+    fn take(s: &AppState, addr: String) -> Option<Unsigned> {
+        let limit = s.cfg.security.sync_limits().per_address;
+        // no address to tell clients apart (an embedded router): nothing to count
+        if limit == 0 || addr == "unknown" {
+            crate::metrics::get().peers_unsigned.fetch_add(1, Relaxed);
+            return Some(Unsigned { s: s.clone(), addr: None });
+        }
+        let mut sockets = s.sockets();
+        let n = sockets.unsigned.entry(addr.clone()).or_default();
+        if *n >= limit {
+            return None;
+        }
+        *n += 1;
+        crate::metrics::get().peers_unsigned.fetch_add(1, Relaxed);
+        Some(Unsigned { s: s.clone(), addr: Some(addr) })
+    }
+}
+
+impl Drop for Unsigned {
+    fn drop(&mut self) {
+        crate::metrics::get().peers_unsigned.fetch_sub(1, Relaxed);
+        let Some(addr) = self.addr.take() else { return };
+        let mut sockets = self.s.sockets();
+        if let Some(n) = sockets.unsigned.get_mut(&addr) {
+            *n -= 1;
+            if *n == 0 {
+                sockets.unsigned.remove(&addr);
+            }
+        }
+    }
+}
+
+/// A signed-in sync socket of an account; dropping it takes the socket off the account's list.
+struct Signed {
+    s: AppState,
+    account: String,
+    id: u64,
+}
+
+impl Signed {
+    /// Count a socket that just signed in; past the account's limit, the oldest are told to close.
+    fn add(s: &AppState, account: &str, close: Arc<tokio::sync::Notify>) -> Signed {
+        let limit = s.cfg.security.sync_limits().per_account;
+        let mut sockets = s.sockets();
+        sockets.next_id += 1;
+        crate::metrics::get().peers_signed.fetch_add(1, Relaxed);
+        let id = sockets.next_id;
+        let list = sockets.by_account.entry(account.to_string()).or_default();
+        list.push((id, close));
+        if limit > 0 && list.len() > limit {
+            for (_, oldest) in list.drain(..list.len() - limit) {
+                oldest.notify_one();
+            }
+        }
+        Signed { s: s.clone(), account: account.to_string(), id }
+    }
+}
+
+impl Drop for Signed {
+    fn drop(&mut self) {
+        crate::metrics::get().peers_signed.fetch_sub(1, Relaxed);
+        let mut sockets = self.s.sockets();
+        if let Some(list) = sockets.by_account.get_mut(&self.account) {
+            list.retain(|(id, _)| *id != self.id);
+            if list.is_empty() {
+                sockets.by_account.remove(&self.account);
+            }
+        }
+    }
+}
+
+fn send(tx: &mpsc::UnboundedSender<Outgoing>, f: Frame) {
+    let _ = tx.send(Outgoing::Sync(Box::new(f)));
+}
+
+/// Catch-up for one scope, queued on `tx` (caller holds the db lock, so nothing can interleave).
+fn catch_up(
+    conn: &Connection,
+    tx: &mpsc::UnboundedSender<Outgoing>,
+    account: &str,
+    scope: &str,
+    after: i64,
+    window: Option<i64>,
+) -> anyhow::Result<()> {
+    let mut cursor = after;
+    loop {
+        let ops = oplog::scope_after(conn, scope, cursor, PAGE_OPS)?;
+        let Some(last) = ops.last().and_then(|o| o.seq) else { break };
+        cursor = last;
+        let n = ops.len();
+        let visible = ops
+            .into_iter()
+            .filter(|o| !chorus_core::sync::outside_window(o, window))
+            .filter_map(|o| match crate::visibility::op_visible_to(conn, account, &o) {
+                Ok(true) => Some(Ok(o)),
+                Ok(false) => None,
+                Err(e) => Some(Err(e)),
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        if !visible.is_empty() {
+            crate::metrics::get().catchup_ops_sent.fetch_add(visible.len() as u64, Relaxed);
+            send(tx, Frame::Ops { scope: scope.into(), ops: visible, to: last });
+        }
+        if n < PAGE_OPS {
+            break;
+        }
+    }
+    let to = oplog::max_seq(conn, scope)?;
+    send(
+        tx,
+        Frame::Caught {
+            scope: scope.into(),
+            to,
+            digest: crate::visibility::visible_digest_in(conn, account, scope, window)?,
+        },
+    );
+    Ok(())
+}
+
+enum SocketStep {
+    Continue,
+    Close,
+}
+
+struct SocketSession {
+    unsigned: Option<Unsigned>,
+    signed: Option<Signed>,
+    me: Option<ingest::Session>,
+    window: Option<i64>,
+    close: Arc<tokio::sync::Notify>,
+}
+
+impl SocketSession {
+    fn new(unsigned: Unsigned) -> Self {
+        Self {
+            unsigned: Some(unsigned),
+            signed: None,
+            me: None,
+            window: None,
+            close: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    fn dispatch(
+        &mut self,
+        s: &AppState,
+        tx: &mpsc::UnboundedSender<Outgoing>,
+        frame: Frame,
+    ) -> anyhow::Result<SocketStep> {
+        // a device signed out from another one stops here, even mid-connection
+        if let Some(sess) = &self.me
+            && !auth::device_active(&s.db(), &sess.device_id)
+        {
+            send(tx, Frame::Error { code: "unauthenticated".into(), message: "this device was signed out".into() });
+            return Ok(SocketStep::Close);
+        }
+        match (&self.me, frame) {
+            (None, Frame::Hello { token, epoch, cursors, clock, outbox, window, .. }) => {
+                self.window = window;
+                match hello(s, tx, &token, HelloIn { epoch, cursors, clock, outbox, window }) {
+                    Ok(session) => {
+                        self.unsigned = None;
+                        self.signed = Some(Signed::add(s, &session.account_id, self.close.clone()));
+                        self.me = Some(session);
+                        Ok(SocketStep::Continue)
+                    }
+                    Err(e) => {
+                        let code = if matches!(e, AuthError::Internal(_)) { "internal" } else { "unauthenticated" };
+                        send(tx, Frame::Error { code: code.into(), message: e.to_string() });
+                        Ok(SocketStep::Close)
+                    }
+                }
+            }
+            (None, _) => {
+                send(tx, Frame::Error { code: "unauthenticated".into(), message: "send hello first".into() });
+                Ok(SocketStep::Close)
+            }
+            (Some(sess), Frame::Push { batch, ops, restore }) => {
+                push(s, tx, sess, batch, ops, restore)?;
+                Ok(SocketStep::Continue)
+            }
+            (Some(sess), Frame::Pull { scope, after }) => {
+                let conn = s.db_as(Class::Catchup);
+                if ingest::can_access(&conn, &sess.account_id, &scope).unwrap_or(false) {
+                    catch_up(&conn, tx, &sess.account_id, &scope, after, self.window)?;
+                }
+                Ok(SocketStep::Continue)
+            }
+            (Some(_), Frame::Ping { .. }) => {
+                send(tx, Frame::Pong { server_time: now_ms() });
+                Ok(SocketStep::Continue)
+            }
+            (Some(_), _) => Ok(SocketStep::Continue),
+        }
+    }
+}
+
+async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
+    use futures_util::{SinkExt, StreamExt};
+    let limits = s.cfg.security.sync_limits();
+    // every frame the device sends takes one from its budget (OPS.md §9)
+    let mut budget = crate::ratelimit::Bucket::full(limits.frame_burst, std::time::Instant::now());
+    let mut session = SocketSession::new(unsigned);
+    let (mut sink, mut stream) = socket.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Outgoing>();
+    let depth = Arc::new(AtomicUsize::new(0));
+    let queue_id = {
+        let mut queues = s.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let id = queues.keys().max().map_or(0, |m| m + 1);
+        queues.insert(id, depth.clone());
+        id
+    };
+    let writer = tokio::spawn(async move {
+        while let Some(f) = rx.recv().await {
+            // what is still waiting behind this frame
+            let waiting = rx.len();
+            depth.store(waiting, Relaxed);
+            crate::metrics::get().queue_seen(waiting);
+            let Ok(text) = serde_json::to_string(&f) else { continue };
+            if sink.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
+        }
+        sink
+    });
+
+    loop {
+        // on a public server anyone can open a socket: one that hasn't signed in with a Hello
+        // within HELLO_WITHIN is closed rather than held open
+        let next = if session.me.is_none() {
+            match tokio::time::timeout(HELLO_WITHIN, stream.next()).await {
+                Ok(n) => n,
+                Err(_) => break,
+            }
+        } else {
+            tokio::select! {
+                n = stream.next() => n,
+                // a newer socket of this account went over its limit: this one is the oldest
+                () = session.close.notified() => {
+                    let message = "too many open connections for this account; closing the oldest".into();
+                    send(&tx, Frame::Error { code: "too_many_connections".into(), message });
+                    break;
+                }
+            }
+        };
+        let Some(Ok(msg)) = next else { break };
+        if matches!(msg, Message::Close(_)) {
+            break;
+        }
+        if limits.frames_per_second > 0.0
+            && budget.take(limits.frame_burst, limits.frames_per_second, std::time::Instant::now()).is_err()
+        {
+            send(&tx, Frame::Error { code: "rate_limited".into(), message: "too many frames; slow down".into() });
+            break;
+        }
+        let Message::Text(text) = msg else { continue };
+        let text = text.to_string();
+        if serde_json::from_str::<serde_json::Value>(&text).ok().is_some_and(|v| v["t"] == "typing") {
+            if let Some(sess) = &session.me {
+                let conn = s.db();
+                let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
+                if auth::device_active(&conn, &sess.device_id)
+                    && peers.get(&sess.device_id).is_some_and(|p| p.tx.same_channel(&tx))
+                    && let Ok(frame) = serde_json::from_str::<typing::Input>(&text)
+                {
+                    typing::receive(
+                        &conn,
+                        &mut peers,
+                        &sess.device_id,
+                        frame,
+                        now_ms(),
+                        &mut s.typing_starts.lock().unwrap_or_else(|e| e.into_inner()),
+                    );
+                }
+            }
+            continue;
+        }
+        let frame: Frame = match serde_json::from_str(&text) {
+            Ok(f) => f,
+            Err(e) => {
+                send(&tx, Frame::Error { code: "bad_request".into(), message: format!("bad frame: {e}") });
+                continue;
+            }
+        };
+        match session.dispatch(&s, &tx, frame) {
+            Ok(SocketStep::Continue) => {}
+            Ok(SocketStep::Close) => break,
+            Err(e) => {
+                tracing::error!(error = %e, "sync error");
+                send(&tx, Frame::Error { code: "internal".into(), message: "internal error".into() });
+            }
+        }
+    }
+    if let Some(sess) = &session.me {
+        // the device may have connected again meanwhile: leave its newer socket registered
+        let conn = s.db();
+        let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
+        if peers.get(&sess.device_id).is_some_and(|p| p.tx.same_channel(&tx)) {
+            typing::disconnect(&conn, &mut peers, &sess.device_id, now_ms());
+            peers.remove(&sess.device_id);
+        }
+    }
+    drop(session);
+    drop(tx);
+    let writer = writer.await;
+    s.queues.lock().unwrap_or_else(|e| e.into_inner()).remove(&queue_id);
+    if let Ok(mut sink) = writer {
+        // Close politely and read until the client closes too: dropping a socket with unread
+        // data resets it (Windows), and the client loses the error frame that says why.
+        let _ = sink.send(Message::Close(None)).await;
+        let drain = async { while let Some(Ok(_)) = stream.next().await {} };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), drain).await;
+    }
+}
+
+/// What a `hello` says about the device's state.
+struct HelloIn {
+    epoch: Option<String>,
+    cursors: BTreeMap<String, i64>,
+    clock: chorus_core::sync::ClockReading,
+    outbox: usize,
+    window: Option<i64>,
+}
+
+fn hello(
+    s: &AppState,
+    tx: &mpsc::UnboundedSender<Outgoing>,
+    token: &str,
+    h: HelloIn,
+) -> Result<ingest::Session, AuthError> {
+    let HelloIn { epoch, cursors, clock, outbox, window } = h;
+    let now = now_ms();
+    let started = std::time::Instant::now();
+    let sent_before = crate::metrics::get().catchup_ops_sent.load(Relaxed);
+    let conn = s.db_as(Class::Catchup);
+    let who = auth::authenticate(&conn, token, now, s.session_ttl())?;
+    let scopes = ingest::scopes_of(&conn, &who.account_id)?;
+    let offset = now - clock.wall;
+    conn.execute("UPDATE device SET clock_offset_ms = ?2 WHERE id = ?1", rusqlite::params![who.device_id, offset])?;
+    let mut max_seq = BTreeMap::new();
+    for sc in &scopes {
+        max_seq.insert(sc.clone(), oplog::max_seq(&conn, sc)?);
+    }
+    let server_epoch = s.epoch(&conn);
+    let reconcile = epoch.as_ref().is_some_and(|e| *e != server_epoch)
+        || cursors.iter().any(|(sc, c)| *c > *max_seq.get(sc).unwrap_or(&0));
+    send(
+        tx,
+        Frame::Welcome {
+            server_time: now,
+            epoch: server_epoch,
+            account_id: who.account_id.clone(),
+            offset_ms: offset,
+            scopes: scopes.clone(),
+            max_seq,
+            reconcile,
+            core_min: "0.1.0".into(),
+        },
+    );
+    if !reconcile {
+        // after a restore: this device is back once it has nothing left to hand over
+        if let Err(e) = crate::reconcile::hello(&conn, &who.device_id, outbox, now) {
+            tracing::warn!(error = %e, "can't note a reconciled device");
+        }
+        for sc in &scopes {
+            catch_up(&conn, tx, &who.account_id, sc, *cursors.get(sc).unwrap_or(&0), window)?;
+        }
+    }
+    let m = crate::metrics::get();
+    m.hello_seconds.since(started);
+    m.hello_ops.observe(m.catchup_ops_sent.load(Relaxed).saturating_sub(sent_before));
+    // registered while still holding the db lock: live ops can't overtake the catch-up
+    let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
+    typing::disconnect(&conn, &mut peers, &who.device_id, now);
+    peers.insert(
+        who.device_id.clone(),
+        Peer {
+            account: who.account_id.clone(),
+            scopes: scopes.into_iter().collect(),
+            window,
+            typing: typing::DeviceTyping::default(),
+            tx: tx.clone(),
+        },
+    );
+    Ok(ingest::Session {
+        account_id: who.account_id,
+        device_id: who.device_id,
+        sample: ClockSample { server_time: now, mono: clock.mono, boot_id: clock.boot_id, offset_ms: offset },
+    })
+}
+
+fn push(
+    s: &AppState,
+    tx: &mpsc::UnboundedSender<Outgoing>,
+    sess: &ingest::Session,
+    batch: String,
+    ops: Vec<Op>,
+    restore: bool,
+) -> anyhow::Result<()> {
+    let now = now_ms();
+    let mut conn = s.db_as(Class::Ingest);
+    let batch_started = std::time::Instant::now();
+    let t = conn.transaction()?;
+    let mut results = Vec::with_capacity(ops.len());
+    let mut fresh: Vec<ingest::Accepted> = Vec::new();
+    for o in ops {
+        let (r, new) = ingest::accept(&t, sess, o, now, restore)?;
+        results.push(r);
+        fresh.extend(new);
+    }
+    t.commit()?;
+    crate::metrics::get().ingest_batch_seconds.since(batch_started);
+    send(tx, Frame::Ack { batch, results });
+    if fresh.is_empty() {
+        return Ok(());
+    }
+    fan_out(s, &conn, &fresh, Some(&sess.device_id))
+}
+
+fn emit_live_events(s: &AppState, conn: &Connection, fresh: &[Op]) {
+    // the owner's live stream: one front event per account that just changed
+    let changed: BTreeSet<&str> = fresh
+        .iter()
+        .filter(|o| o.kind.starts_with("front."))
+        .filter_map(|o| o.scope.strip_prefix("account:"))
+        .collect();
+    for account in changed {
+        if s.events.receiver_count() > 0
+            && let Ok(v) = crate::api_data::current_front(conn, &crate::api_data::Principal::owner(account))
+        {
+            let event = json!({"type": "front", "at": now_ms(), "front": v["front"], "since": v["since"]});
+            let _ = s.events.send((account.to_string(), event));
+        }
+    }
+    // and each of its own new messages (API.md §6), as its author sees them
+    if s.events.receiver_count() > 0 {
+        for o in fresh.iter().filter(|o| matches!(o.kind.as_str(), "message.send" | "message.forward")) {
+            let (Some(author), Some(id)) = (o.account_id.as_deref(), o.entity()) else { continue };
+            let owner = crate::api_data::Principal::owner(author);
+            if let Ok(Some(mut m)) = crate::messages::one(conn, &owner, id) {
+                m["type"] = json!("message");
+                m["at"] = m["occurred_at"].clone();
+                m["channel"] = conn
+                    .query_row(
+                        "SELECT name FROM channel WHERE id = ?1",
+                        [m["channel_id"].as_str().unwrap_or("")],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .ok()
+                    .flatten()
+                    .map_or(serde_json::Value::Null, |n| json!(n));
+                let _ = s.events.send((author.to_string(), m));
+            }
+        }
+    }
+}
+
+/// Send freshly accepted ops to every connected device that reads their scope (and tell devices
+/// whose scopes changed). Call it while still holding the db lock so per-connection order matches
+/// seq order. `skip` is the pushing device: it retains its inputs, but still needs derived ops.
+pub(crate) fn fan_out(
+    s: &AppState,
+    conn: &Connection,
+    accepted: &[ingest::Accepted],
+    skip: Option<&str>,
+) -> anyhow::Result<()> {
+    let started = std::time::Instant::now();
+    let fresh: Vec<Op> = accepted.iter().flat_map(|a| std::iter::once(&a.op).chain(&a.derived)).cloned().collect();
+    let fresh = fresh.as_slice();
+    emit_live_events(s, conn, fresh);
+    match crate::webhooks::deliveries_for(conn, fresh, now_ms()) {
+        Ok(ds) => ds.into_iter().for_each(|d| {
+            let _ = s.hooks.send(d);
+        }),
+        Err(e) => tracing::error!(error = %e, "webhooks: can't build deliveries"),
+    }
+    let mut deliver: BTreeMap<i64, Op> = fresh.iter().filter_map(|o| o.seq.map(|seq| (seq, o.clone()))).collect();
+    for o in fresh {
+        for earlier in crate::visibility::backfill_for_public_send(conn, o)? {
+            if let Some(seq) = earlier.seq {
+                deliver.entry(seq).or_insert(earlier);
+            }
+        }
+    }
+    // ops that change who may view which channel (perms.rs): connected devices get the scope's
+    // digest again, and one that gained or lost a channel repairs by re-pulling (SYNC.md §4.2)
+    let rechecked: BTreeSet<&str> = fresh
+        .iter()
+        .filter(|o| {
+            matches!(
+                o.kind.as_str(),
+                "channel.set_permission"
+                    | "space.set_permission"
+                    | "space.set_role"
+                    | "space.set_roles"
+                    | "space.join"
+                    | "space.leave"
+            )
+        })
+        .map(|o| o.scope.as_str())
+        .collect();
+    let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
+    // The caller holds the db lock, so scopes cannot change during this fan-out.
+    let mut scopes_by_account: HashMap<&str, BTreeSet<String>> = HashMap::new();
+    for (device, p) in peers.iter_mut() {
+        // scope changes (e.g. someone was added to a space)
+        let now_scopes = match scopes_by_account.entry(p.account.as_str()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(ingest::scopes_of(conn, &p.account)?.into_iter().collect())
+            }
+        };
+        if *now_scopes != p.scopes {
+            let add: Vec<String> = now_scopes.difference(&p.scopes).cloned().collect();
+            let remove: Vec<String> = p.scopes.difference(now_scopes).cloned().collect();
+            p.scopes = now_scopes.clone();
+            send(&p.tx, Frame::Scope { add, remove });
+        }
+        let mut by_scope: BTreeMap<&str, Vec<Op>> = BTreeMap::new();
+        for o in deliver.values().filter(|o| {
+            (skip != Some(device.as_str()) || o.device_id.as_deref() != skip)
+                && p.scopes.contains(&o.scope)
+                && !chorus_core::sync::outside_window(o, p.window)
+        }) {
+            if crate::visibility::op_visible_to(conn, &p.account, o)? {
+                by_scope.entry(o.scope.as_str()).or_default().push(o.clone());
+            }
+        }
+        for (scope, ops) in by_scope {
+            let to = ops.last().and_then(|o| o.seq).unwrap_or(0);
+            send(&p.tx, Frame::Ops { scope: scope.into(), ops, to });
+        }
+        for scope in rechecked.iter().filter(|sc| p.scopes.contains(**sc)) {
+            let to = oplog::max_seq(conn, scope)?;
+            let digest = crate::visibility::visible_digest_in(conn, &p.account, scope, p.window)?;
+            send(&p.tx, Frame::Caught { scope: (*scope).into(), to, digest });
+        }
+    }
+    // cross-account read receipts (D-131): live frames only, after the scopes above are current
+    reads::relay(conn, &peers, &mut s.read_sent.lock().unwrap_or_else(|e| e.into_inner()), fresh);
+    let m = crate::metrics::get();
+    m.fanout_peers.observe(peers.len() as u64);
+    m.fanout_seconds.since(started);
+    Ok(())
+}
