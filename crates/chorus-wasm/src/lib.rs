@@ -372,6 +372,101 @@ pub fn new_id(now_ms: f64, random: &[u8]) -> Result<String, JsError> {
     Ok(chorus_core::id::new_id(now_ms as u64, r))
 }
 
+// ---- sealing layouts (docs/ENCRYPTION.md §3, §4.9) ----
+//
+// The always-compiled half of `chorus_core::api`'s seal group: layouts and encodings, no cipher
+// (the `seal` feature stays off for wasm; the ciphers live in `web/src/lib/seal/`, on WebCrypto).
+
+/// The padded length of a plaintext of `len` bytes (§3.4).
+#[wasm_bindgen(js_name = sealPaddedLen)]
+pub fn seal_padded_len(len: u32) -> String {
+    api::seal_padded_len(len)
+}
+
+/// Whether `n` is a length padding can produce (§3.4).
+#[wasm_bindgen(js_name = sealIsPaddedLen)]
+pub fn seal_is_padded_len(n: u32) -> String {
+    api::seal_is_padded_len(n)
+}
+
+/// Padded bytes: the plaintext, `0x80`, then `0x00` up to the padded length (§3.4).
+#[wasm_bindgen(js_name = sealPad)]
+pub fn seal_pad(plain_b64: &str) -> Result<String, JsError> {
+    wrap(api::seal_pad(plain_b64))
+}
+
+/// The plaintext of padded bytes; `bad_padding` otherwise (§3.4).
+#[wasm_bindgen(js_name = sealUnpad)]
+pub fn seal_unpad(padded_b64: &str) -> Result<String, JsError> {
+    wrap(api::seal_unpad(padded_b64))
+}
+
+/// Associated data (§3.3): `{"scope","table","row","path","bound":[[name, value], …]}`.
+#[wasm_bindgen(js_name = sealAd)]
+pub fn seal_ad(input_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_ad(input_json))
+}
+
+/// Parse an envelope (§3.1): form, key ids and nonce, or the parse error's code.
+#[wasm_bindgen(js_name = sealEnvelopeCheck)]
+pub fn seal_envelope_check(envelope_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_envelope_check(envelope_json))
+}
+
+/// A wrap's associated data (§4.9).
+#[wasm_bindgen(js_name = sealWrapAd)]
+pub fn seal_wrap_ad(what: &str, to: &str, context_b64: &str) -> Result<String, JsError> {
+    wrap(api::seal_wrap_ad(what, to, context_b64))
+}
+
+/// A MAC statement (§4.9).
+#[wasm_bindgen(js_name = sealMacStatement)]
+pub fn seal_mac_statement(purpose: &str, account: &str, fields_b64: &str) -> Result<String, JsError> {
+    wrap(api::seal_mac_statement(purpose, account, fields_b64))
+}
+
+/// A signature statement (§4.9).
+#[wasm_bindgen(js_name = sealSigStatement)]
+pub fn seal_sig_statement(purpose: &str, account: &str, e: u32, fields_b64: &str) -> Result<String, JsError> {
+    wrap(api::seal_sig_statement(purpose, account, e, fields_b64))
+}
+
+/// `kid(Q)` = the first 16 bytes of SHA-256(SPKI) (§4.9).
+#[wasm_bindgen(js_name = sealKidPublic)]
+pub fn seal_kid_public(spki_b64: &str) -> Result<String, JsError> {
+    wrap(api::seal_kid_public(spki_b64))
+}
+
+/// The recovery code for its 16 secret bytes (§4.9).
+#[wasm_bindgen(js_name = sealRecoveryCode)]
+pub fn seal_recovery_code(secret_b64: &str) -> Result<String, JsError> {
+    wrap(api::seal_recovery_code(secret_b64))
+}
+
+/// A typed recovery code back to its 16 secret bytes (§4.9).
+#[wasm_bindgen(js_name = sealRecoveryCodeDecode)]
+pub fn seal_recovery_code_decode(typed: &str) -> Result<String, JsError> {
+    wrap(api::seal_recovery_code_decode(typed))
+}
+
+/// Shamir's split of a 32-byte secret (§4.9).
+#[wasm_bindgen(js_name = sealShamirSplit)]
+pub fn seal_shamir_split(secret_b64: &str, t: u32, n: u32, random_b64: &str) -> Result<String, JsError> {
+    wrap(api::seal_shamir_split(secret_b64, t, n, random_b64))
+}
+
+/// Shamir's combine over exactly the shares given (§4.9).
+#[wasm_bindgen(js_name = sealShamirCombine)]
+pub fn seal_shamir_combine(shares_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_shamir_combine(shares_json))
+}
+
+/// The chunk plan of a plain file of `len` bytes with a 7-byte prefix (§3.6).
+#[wasm_bindgen(js_name = sealFilePlan)]
+pub fn seal_file_plan(len: u32, prefix_b64: &str) -> Result<String, JsError> {
+    wrap(api::seal_file_plan(len, prefix_b64))
+}
+
 /// Stage plan (screenshot view): items + definition → `{"rows", "names"}`.
 #[wasm_bindgen(js_name = stagePlan)]
 pub fn stage_plan(items_json: &str, definition_json: &str) -> Result<String, JsError> {
