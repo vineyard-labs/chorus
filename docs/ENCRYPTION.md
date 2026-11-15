@@ -517,13 +517,22 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   that the person has accepted (§4.7), is a **revoking** change: something that held the old root
   (a device, a token) no longer may. Every rule below that rotates another key because a member
   account's root changed (§4.3, §4.4, §4.5) rotates on a revoking change and on no other.
-- **A device takes a newer root of its own account** one epoch at a time, lowest first, from the
-  wraps to itself (§4.8): it adopts root e + 1 only when its wrap to the device opens, `prev`
-  opens under it to the root e the device holds, and root e + 1's record verifies (§4.9). A
-  device that holds `RK₁` and is first shown a wrap of `RK₃` waits until it holds root 2's
-  record and wrap, adopts root 2, then root 3; it never skips an epoch. Meanwhile it keeps the
-  root it has, and the server refuses what it writes under it (`stale_key`) until it catches up. It never adopts a `reset` root: a device
-  that sees one while it holds a root shows "This account started over on another device" and
+- **A device takes a newer root of its own account** by the `prev` chain. Holding root a, it
+  opens a wrap to itself of a root c > a (a `wraps` entry or a `key.wrap`) and walks `prev` from c
+  down: each root record on the way verifies (its `mac` under that root, its `self`, and its
+  `chain` by the signing key of the root below), no record on the way differs from one the device
+  has already seen for that epoch, and the walk ends at exactly the root it holds. Then it adopts
+  c, and with it every root between; it needs no wrap of those. Meanwhile it keeps the root it
+  has, and the server refuses what it writes under it (`stale_key`) until it catches up.
+- **A device certified under an older root** since the last reset, still active and named in no
+  root record's `revoked`, is certified again under the current root, and wrapped it, by the
+  device that certified it: that certificate is the certifying device's own op, which it writes
+  again under the new root as §4.11 says, from its own record of it. No other device does this,
+  since a certificate under an older root could have been written by a device signed out since,
+  for a device the operator made. A device whose certifier is gone, or was the device itself
+  (a Link, §5.2), is approved again with a code (§5.1 step 7). No device ever wraps a root to a name revoked by any root record since the last
+  reset, whatever the server says is active.
+- **A device never adopts a `reset` root**: one that sees one while it holds a root shows "This account started over on another device" and
   writes nothing more until it is restored or signed out (a real reset signs every old device
   out, §5.9). A keyless device gets its first root from a Link (§5.2), an approval whose code
   the person typed (§5.1 step 7: the root comes with a proof made from that code), or a recovery
@@ -536,8 +545,9 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   other accounts must check: the next root (`chain`) and space epochs and grants (§4.11). Track
   F's account signing key (plan §5, F1) is this key.
 - `GET /accounts/{id}/keys` → `{epochs: [{epoch, kid, p, exchange_public, sign_public, reason,
-  at, self, chain}]}` for any signed-in caller, every epoch since the last reset (and the epochs
-  before it, for verifying old signatures, §4.7).
+  at, self, chain}]}` for any signed-in caller, every epoch since the last reset. A device that
+  pinned or verified epochs before a reset keeps its own copy of them; no other device needs them
+  (§4.7).
 - **Recovery keys**: two P-256 key pairs, made once, not per epoch. The **code key**: its private
   half wrapped under `Krec = HKDF(code secret, "chorus/v1/recovery-code")`; the **share key**
   (the friends' one, set up only if wanted): its private half wrapped under `Kf`, 32 random bytes
@@ -679,9 +689,16 @@ verifies under the signing key it names. So an exchange key the operator substit
 genuine signing key fails, since the operator can't sign for that key.
 
 - **Pinning.** The first time, the device pins the whole verified statement of the first epoch
-  of B it is shown (signing key, exchange key, `p`, reason, `at` together; trust on first use),
-  never the signing key alone. For an epoch it has pinned or verified it refuses any different
-  statement ("@b's keys changed").
+  of the chain the server presents as B's current one, the first since B's last reset (signing
+  key, exchange key, `p`, reason, `at` together; trust on first use), never the signing key alone.
+  For an epoch it has pinned or verified it refuses any different statement ("@b's keys
+  changed").
+- **Before a reset.** Epochs of B from before its last reset are used only by a device that had
+  pinned or verified them before the reset. Nothing in this design asks any other device to verify
+  a signature from before a reset: a newcomer to a space starts from its account's checkpoint or
+  from an invitation, and reads older epochs through grants (§4.11). A starting point its
+  account's checkpoint names (§4.11 (a)) needs no check of a signature its signer made before a
+  reset: the checkpoint vouches for it.
 - **Later epochs.** A later epoch is taken quietly only when its statement verifies (`self`) and
   its `chain` verifies epoch by epoch from the pinned one: each `key.root` after the first is
   signed by the signing key of the epoch before (§4.9, purpose `root`), which only B's devices
@@ -727,7 +744,7 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 
 | Kind (scope) | Payload | Row key | Server checks |
 | --- | --- | --- | --- |
-| `key.root` (account) | `{epoch, kid, p, exchange_public, exchange_private, sign_public, sign_private, reason, at, prev, chain, self, mac, wraps}`; `wraps` = a wrap list (§4.9) of `[to, c]`, the new root wrapped to every device certified under the previous root, every recovery key and live token whose record verifies (rows of `key.wrap`; at setup, the writing device and the code key); later recipients get a `key.wrap`; `p` = kid(`Pₑ`), so the server can tell the account's current private key (§8.2); the public halves are SPKI; the private halves PKCS#8 wrapped under `Ringₑ`; `reason` ∈ `setup`, `signout`, `token`, `recovery`, `reset`; `at` = the writing device's HLC for the record (26 characters, equal to the op's own HLC when written); `prev` = `RKₑ₋₁` wrapped under `RKₑ`; `self` = signature by `Gₑ` (§4.9, `root-self`); `chain` = signature by `Gₑ₋₁` (`root`); `mac` under `Kmacₑ` (`root`); `prev` and `chain` null only at epoch 1 or `reset` | epoch | `epoch` = latest + 1, else `conflict` (first wins); `p` 22 characters, projected as (account, epoch) → private kid; both SPKIs parse as P-256; `at` a valid HLC; `self` present with `self.e` = `epoch`; `prev` and `chain` both null or both set, and `chain.e` = `epoch` − 1; `mac` 43 characters; each `wraps` entry passes `key.wrap`'s checks; sizes; drops the account's unused link invites. |
+| `key.root` (account) | `{epoch, kid, p, exchange_public, exchange_private, sign_public, sign_private, reason, at, prev, chain, self, mac, wraps, revoked}`; `wraps` = a wrap list (§4.9) of `[to, c]`, the new root wrapped to every device certified in the writing device's copy (§4.11) and every recovery key and live token whose record verifies, except those `revoked` names (at setup, the writing device and the code key; a recovery key made with this root is named before its `key.recovery` exists, §5.6); later recipients get a `key.wrap`; `revoked` = the names this change retires (`device:<id>`, `token:<id>`, `recovery:<rid>`), sorted by ASCII text with none twice, empty at setup, covered by `mac` (§4.9); `p` = kid(`Pₑ`), so the server can tell the account's current private key (§8.2); the public halves are SPKI; the private halves PKCS#8 wrapped under `Ringₑ`; `reason` ∈ `setup`, `signout`, `token`, `recovery`, `reset`; `at` = the writing device's HLC for the record (26 characters, equal to the op's own HLC when written); `prev` = `RKₑ₋₁` wrapped under `RKₑ`; `self` = signature by `Gₑ` (§4.9, `root-self`); `chain` = signature by `Gₑ₋₁` (`root`); `mac` under `Kmacₑ` (`root`); `prev` and `chain` null only at epoch 1 or `reset` | epoch | `epoch` = latest + 1, else `conflict` (first wins); `p` 22 characters, projected as (account, epoch) → private kid; both SPKIs parse as P-256; `at` a valid HLC; `self` present with `self.e` = `epoch`; `prev` and `chain` both null if and only if `epoch` = 1 or `reason` = `reset`, otherwise both set with `chain.e` = `epoch` − 1; `mac` 43 characters; `wraps` has its own checks, not `key.wrap`'s: sorted by `to` with no `to` twice; each `c` 167 characters for `device:` and `recovery:`, 80 for `token:`; each `device:<id>` an active device of the account with a registered seal key; each `token:<id>` a live content token of the account; each `recovery:<rid>` the rid of an existing `key.recovery` of the account, or at epoch 1, at a reset, or when the device pushes the new `key.recovery` right after this root (§5.6 step 2), a rid no record has used yet; no `to` that `revoked` names; nothing requires the root's own kid to be applied already; `revoked` sorted with none twice, each name a device, content token or recovery rid of the account; sizes; drops the account's unused link invites. |
 | `key.wrap` (account) | `{kid, to, c, proof?}`; `to` = `device:<id>`, `recovery:<rid>` or `token:<id>`; `proof` (§4.9) only on a wrap to a device approved by its code (§5.1 step 7) | `kid\|to` | `kid` is one of the account's applied roots; the device is the account's, active and has a `key.device` record (the server can't check its MAC; devices do); the recovery or token exists; `c` is 167 (ECIES) or 80 (symmetric) characters; `proof`, if present, 43 characters and `to` a device. |
 | `key.device` (account) | `{device_id, epoch, seal_public, mac}`; `mac` under `Kmac` of `epoch` (§4.9, `device`) | device | Active device of the account; `seal_public` equals its registered `seal_key`; `epoch` is an applied root; `mac` 43 characters. |
 | `key.recovery` (account) | `{rid, kind: code \| shares, public, private, threshold?, holders?, epoch, mac}`; `private` = the PKCS#8 private half wrapped under `Krec` or `Kf`; `mac` under `Kmac` of `epoch` (`recovery`) | kind | P-256 public; `private` well formed; shares: 2 ≤ threshold ≤ holders ≤ 10, each holder an account (§5.8); `epoch` an applied root; `mac` 43 characters. |
@@ -749,8 +766,9 @@ Server tables (projections, rebuilt from the log; one migration): `key_root`, `k
 **Who writes what.** Every device runs one pure rule, `chorus_core::keys::due(state)`, over the
 structure it holds (its account scope, its spaces, `follow` and `key` views), counting only what
 §4.11 accepts, and writes what is due for keys it holds: root wraps for devices certified under
-the current root and for recovery keys and live tokens whose records verify; certificates and
-those records again after a rotation; new epochs; grants to authenticated members that have none;
+the current root and for recovery keys and live tokens whose records verify, never to a revoked
+name; after a rotation, the certificates and those records again, and a new certificate and wrap
+for each device this device itself certified under an older root (§4.2); new epochs; grants to authenticated members that have none;
 card rewrites; after a root change, whatever is not yet stated under the new root (§4.11:
 every family's new epoch, the restated audiences, a post's audience before it is edited, and the
 device's own ops under the older root that still win); values whose authenticated audience
@@ -855,6 +873,7 @@ wrap in this design, with its `what`, `to` and `context` (empty unless given):
 | an audience or card key to an account | ECIES to its exchange key | its kid | `account:<id>/<exchange kid>` | |
 | a card key to a family key | under the family key | kid(`CK`) | `key:<family kid>` | |
 | a space epoch to an account | ECIES to its exchange key | kid(`SK`) | `account:<id>/<exchange kid>` | `space:<id>` |
+| an older space epoch to a newer one (a key-addressed `key.space_grant`) | under `SK(s, n)` | kid of the older | `key:<kid(SK(s, n))>` | `space:<id>` |
 | a space card key to a space epoch | under `SK(s, n)` | kid(`CK`) | `key:<kid(SK)>` | `space:<id>` |
 | an item key in `keys` | under the audience key | kid(`I`) | `key:<audience kid>` | `post:<id>` |
 | a `w` envelope's content key | under the audience key | `env` | `key:<audience kid>` | the envelope's AD bytes (§3.3) |
@@ -895,7 +914,7 @@ mac = b64(HMAC-SHA256(Kmacₑ, "chorus-mac/1" 0x00 lp(purpose) lp(account id) �
 
 | Purpose | Carried in | Fields |
 | --- | --- | --- |
-| `root` | `key.root.mac` | the root fields (below) |
+| `root` | `key.root.mac` | the root fields (below), then ls(revoked, sorted) |
 | `device` | `key.device.mac` | lp(device_id) lp(SPKI(seal key)) |
 | `recovery` | `key.recovery.mac` | lp(rid) lp(kind) lp(SPKI(public)) lp(private) u8(threshold, 0 if none) ls(holders, sorted) |
 | `token` | `key.token.mac` | lp(token_id) lp(root) lp(ring) u8(revoked: 1 or 0) |
@@ -932,7 +951,9 @@ u32be(epoch) lp(kid) lp(p) lp(SPKI(Xₑ)) lp(SPKI(Gₑ)) lp(reason) lp(at)
 ```
 
 The account id is in the frame (`lp(account id)` of the MAC or the signature). `at` in every
-statement is the 26-character HLC text, and a record carries it as that text.
+statement is the 26-character HLC text, and a record carries it as that text. `revoked` is in the
+MAC only, not in the statement `self` and `chain` sign: other accounts never see it, and
+`GET /accounts/{id}/keys` doesn't return it.
 
 `covers` is `u8(0)`, or `u8(1) u64be(from) u64be(until)` for a history epoch. `grants` is
 `u16be(count) ‖ (lp(to) lp(c)) × count`, in the list's sorted order, `c` its base64url text. Verifiers accept
@@ -1098,7 +1119,11 @@ through §4.7) where other accounts act on it.
   an older state restates what it was shown, which is the same limit.
 - **Root recipients.** Root wraps go only to devices certified by `key.device`, recovery keys of
   `key.recovery` and tokens of `key.token` (not revoked) whose MAC verifies, and to no name a root
-  record has revoked (§4.2). A rotation writes the live ones again under the new epoch.
+  record since the last reset has revoked (§4.2). A new root's `wraps` go to the devices certified
+  in the writing device's copy; for a sign-out, its copy as it stood when the person chose the
+  sign-out, so a certificate a signed-out device writes in between is never wrapped to. A device
+  certified under an older root gets the current one only from its own certifier (§4.2). A
+  rotation writes the live records again under the new epoch.
 
 **In a space.**
 
@@ -1255,9 +1280,12 @@ once per sign-out.
    device id, `link` and `link_kid`, then registers its seal key (`PUT /devices/seal-key`, §4.1).
    D1 need not be online.
 5. D2 opens `RKₑ` with `L`, checks its kid, syncs its account scope and opens the rest; writes
-   `key.device` for itself and a root wrap to itself. A link with a `k` part tells D2 the account
-   is sealed, so even when the server's answer has no `link` D2 writes nothing plain (step 6,
-   §9.2).
+   `key.device` for itself and a root wrap to itself. If the account scope shows a root newer
+   than `RKₑ` (a rotation between steps 4 and 5), D2 writes no certificate under the older root:
+   it asks to be approved instead (§5.1 step 7, its code typed on a device that holds the current
+   root), and adopts the current root from that approval. A link with a `k` part tells D2 the
+   account is sealed, so even when the server's answer has no `link` D2 writes nothing plain
+   (step 6, §9.2).
 6. A rotation between steps 1 and 4 deletes the stored link (§4.8); D2 enrols without keys and
    is told "That link expired; make a new one, or approve this device from another one" (§5.1
    step 7).
@@ -1321,9 +1349,10 @@ once per sign-out.
 
 1. D1 calls `POST /devices/{id}/revoke`; the server ends D3's sessions as now.
 2. D1 rotates: `RKₑ₊₁`, `Xₑ₊₁`, `Gₑ₊₁`, `key.root {reason: signout, prev, chain, self, mac,
-   wraps}` pushed alone, its `wraps` to the remaining certified devices, the recovery keys and the
-   live content tokens; then their records again under the new epoch and new certificates; the
-   server drops unused link invites.
+   wraps, revoked}` pushed alone, `revoked` naming D3 (and the old recovery key, if a new code
+   was made, step 6), its `wraps` to the devices certified in D1's copy when the person chose the
+   sign-out, less D3, and to the recovery keys and the live content tokens; then their records
+   again under the new epoch and new certificates; the server drops unused link invites.
 3. D1 starts new epochs of every audience family (empty ones included), the card keys, and every
    space the account is in (`reason: revoke`), with their grants, and restates the account's
    audiences (§4.11). `P` changes with the root.

@@ -215,3 +215,9 @@ acceptance.
 | P2-5 | Two successors of one epoch split joiners and an account's devices | Confirmed | §4.8 (`conflict` on a second successor), §4.11 (b) and Checkpoints (only accepted, acknowledged epochs), §5.6 steps 3 and 4 (who rotates); D-255, D-256 |
 | P2-8 | Clock skew between an account's devices voids honest signatures and checkpoints | Confirmed | §4.7 (no rule reads `at`; B's floor), §4.8 (`stale_key` on a signature not by the current root), §4.11 Authority and Checkpoints; D-254, D-255 |
 | P2-10 | Card keys left out of other accounts' repairs; removed-member powers understated | Confirmed | §5.6 step 4 (card keys), §4.11 What is left (three powers listed); D-255 |
+| P1-1 | `key.root.wraps` can't pass `key.wrap`'s server checks | Confirmed | §4.8 `key.root` (its own `wraps` checks); D-257 |
+| P1-2 | The wraps table lacks the key-addressed space grant | Confirmed | §4.9 Wraps (new row, `context` = `space:<id>`); D-257 |
+| P1-3 | A late certificate across two rotations strands a device | Confirmed | §4.2 (adoption by the `prev` chain; re-certified by its certifier), §4.8 Who writes what, §4.11 Root recipients; D-257 |
+| P1-4 | Signatures from before a reset contradict first pinning | Confirmed | §4.2 (`GET /accounts/{id}/keys` since the last reset), §4.7 Pinning and Before a reset, §4.11 Older epochs are for reading; D-256, D-257 |
+| P1-5 | The server lets `prev` and `chain` be null on an ordinary rotation | Confirmed | §4.8 `key.root` server checks; D-257 |
+| P3-6 | A rotation between redeem and certificate strands a linked device | Confirmed | §5.2 step 5 (approval instead of a certificate under the older root); D-257 |
