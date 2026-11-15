@@ -292,21 +292,28 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
         let text = text.to_string();
         if serde_json::from_str::<serde_json::Value>(&text).ok().is_some_and(|v| v["t"] == "typing") {
             if let Some(sess) = &session.me {
-                let conn = s.db.read(crate::metrics::current_class());
-                let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
-                if auth::device_active(&conn, &sess.device_id)
-                    && peers.get(&sess.device_id).is_some_and(|p| p.tx.same_channel(&tx))
-                    && let Ok(frame) = serde_json::from_str::<typing::Input>(&text)
-                {
-                    typing::receive(
-                        &conn,
-                        &mut peers,
-                        &sess.device_id,
-                        frame,
-                        now_ms(),
-                        &mut s.typing_starts.lock().unwrap_or_else(|e| e.into_inner()),
-                    );
-                }
+                let device = sess.device_id.clone();
+                let sender = tx.clone();
+                let _ = s
+                    .db_task(Class::Other, WorkLane::Read, move |s| {
+                        let tx = sender;
+                        let conn = s.db.read(crate::metrics::current_class());
+                        let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
+                        if auth::device_active(&conn, &device)
+                            && peers.get(&device).is_some_and(|p| p.tx.same_channel(&tx))
+                            && let Ok(frame) = serde_json::from_str::<typing::Input>(&text)
+                        {
+                            typing::receive(
+                                &conn,
+                                &mut peers,
+                                &device,
+                                frame,
+                                now_ms(),
+                                &mut s.typing_starts.lock().unwrap_or_else(|e| e.into_inner()),
+                            );
+                        }
+                    })
+                    .await;
             }
             continue;
         }
@@ -317,7 +324,30 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                 continue;
             }
         };
-        match session.dispatch(&s, &tx, frame) {
+        let (class, lane) = match &frame {
+            Frame::Hello { .. } | Frame::Pull { .. } => (Class::Catchup, WorkLane::Catchup),
+            Frame::Push { .. } => (Class::Ingest, WorkLane::Write),
+            _ => (Class::Other, WorkLane::Read),
+        };
+        let sender = tx.clone();
+        let dispatched = s
+            .db_task(class, lane, move |s| {
+                let result = session.dispatch(&s, &sender, frame);
+                (session, result)
+            })
+            .await;
+        let (returned, result) = match dispatched {
+            Ok(result) => result,
+            Err(e) => {
+                tracing::error!(%e, "socket database task failed");
+                disconnect_socket(&s, &tx).await;
+                writer.abort();
+                s.queues.lock().unwrap_or_else(|e| e.into_inner()).remove(&queue_id);
+                return;
+            }
+        };
+        session = returned;
+        match result {
             Ok(SocketStep::Continue) => {}
             Ok(SocketStep::Close) => break,
             Err(e) => {
@@ -326,15 +356,7 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
             }
         }
     }
-    if let Some(sess) = &session.me {
-        // the device may have connected again meanwhile: leave its newer socket registered
-        let conn = s.db.read(crate::metrics::current_class());
-        let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
-        if peers.get(&sess.device_id).is_some_and(|p| p.tx.same_channel(&tx)) {
-            typing::disconnect(&conn, &mut peers, &sess.device_id, now_ms());
-            peers.remove(&sess.device_id);
-        }
-    }
+    disconnect_socket(&s, &tx).await;
     drop(session);
     drop(tx);
     let writer = writer.await;
@@ -346,6 +368,22 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
         let drain = async { while let Some(Ok(_)) = stream.next().await {} };
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), drain).await;
     }
+}
+
+async fn disconnect_socket(s: &AppState, tx: &mpsc::UnboundedSender<Outgoing>) {
+    let tx = tx.clone();
+    let _ = s
+        .db_task(Class::Other, WorkLane::Read, move |s| {
+            let conn = s.db.read(Class::Other);
+            let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<String> =
+                peers.iter().filter(|(_, p)| p.tx.same_channel(&tx)).map(|(id, _)| id.clone()).collect();
+            for id in ids {
+                typing::disconnect(&conn, &mut peers, &id, now_ms());
+                peers.remove(&id);
+            }
+        })
+        .await;
 }
 
 /// What a `hello` says about the device's state.

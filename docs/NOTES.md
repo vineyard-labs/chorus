@@ -1349,3 +1349,53 @@ and any deployment remain unverified. G3 is not marked done.
 ## 2026-11-08: an Android deploy can run the PC out of commit
 
 `deploy-linux.ps1 -Android` crashed the Gradle daemon ("insufficient memory", `hs_err_pid*.log` and `replay_pid*.log` left in `android/`; delete them) with about 4.5 GB of Windows commit free, though RAM was not full. It fails before anything is uploaded, and a retry passed. Lots of browser tabs and other apps are what eat the commit.
+
+## G3b step 1: blocking database work (2026-11-16)
+
+Socket dispatch (hello/pull/push and read-only frame checks), typing/disconnect, synchronous
+HTTP/Home handlers, the DB portions of async HTTP handlers, webhook bookkeeping and notifier
+preparation use `Shared::db_task`. It acquires admission asynchronously before `spawn_blocking`:
+two read tasks, one write task and one catch-up task per server. Independent lanes reserve read
+capacity when catch-ups/writes wait for the writer; four runnable tasks are deliberately small
+for the one-core host. Both direct exports and export-job builds use their separately bounded export slot.
+The permit lives inside the blocking closure, so cancelling its waiter cannot admit another
+catch-up while the cancelled task is still running. Task-local metric classes are installed on
+the blocking thread, and every DB guard is created and dropped there without an await.
+
+This step preserves the old writer-held catch-up/registration/fan-out ordering. Each socket waits
+for one dispatch result before processing its next frame. The single-worker WAL REST regression
+checks that a held catch-up writer does not stop a fresh-session read; an executor test checks
+that blocked/cancelled catch-up work leaves both a read lane and the runtime available. The push
+sending/recording loop and blob/export implementation files are owned by the other checkout and
+were deliberately left for that integration. No dependency or version change.
+
+Next numbered step: page catch-up from a read snapshot and reconcile old visibility changes at
+the atomic writer-held tail/registration handoff; the queue is still unbounded at this commit.
+
+Catch-up design constraint found while preparing step 2: directly publishing snapshot pages
+before the handoff can expose an old op that a concurrent permission/history/membership change
+has since hidden. A new-sequence tail cannot retract that page. Nor is `Scope` remove/add a safe
+general reset: `ClientStore::forget` removes historical copies queued for restore, so it could
+discard history the restored server has not received yet. Validate old visibility before
+publishing a snapshot prefix; ordinary concurrent appends must still be handled as a tail,
+without restarting every busy scope. Staging that unpublished prefix on disk is one candidate;
+retaining its typed ops would bring back the memory problem. This is a design note, not an
+implemented paging mechanism.
+
+For the next implementation, both hello and pull need the atomic prefix/tail/registration
+handoff. Pull already has a registered peer: simply taking it out while building one scope
+also suppresses live delivery of its other scopes, which must be reconciled on return. A
+read-only window digest hit deliberately skips `used_at`; a short final writer-held digest
+lookup can record use so moving most hellos to readers does not turn the four-cutoff LRU into
+insertion order. Do not narrow `digests::before_project` to implement the validation.
+
+The first step-1 gate stopped on the existing sparse-search timing test (157.3254 ms versus
+150 ms), and the next reached it at 264.2835 ms; other checkouts were building. No search code
+or budget was changed. The orchestrator added a machine-wide gate lock: from this point every
+gate must use `F:\DunBuild\chorus-gate.ps1 -EnvScript F:\DunBuild\chorus-env-revisit.ps1
+-Changed HEAD -Log <path> -Holder codex`. It drains compiles and keeps other builds out. If the
+quiet-machine sparse-search test still fails, report it without further retries. Gate logs are under
+`F:\DunBuild\revisit-scratch\g3b-step1-*.log`. For background commands use an explicit `pwsh -File`
+script that dot-sources the environment: a Windows PowerShell `-Command` attempt here reached
+Cargo without the SDK include paths or the intended target, while `pwsh -File` printed the
+correct `chorus-target-handles` and SDK environment. No environment script was edited.
