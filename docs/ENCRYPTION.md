@@ -827,7 +827,9 @@ through §4.7) where other accounts act on it.
   `list.set`, `feed.set`, `pref.set` of `member_status:*` when they carry one). The follow request
   is written by the server in the other account's scope, so `POST /follows` takes
   `auth = {e, m, at}` (purpose `follow`, `at` the device's time) and the server stores it on the
-  `follow.request` op; the asking account's devices read it in their `follow` view.
+  `follow.request` op; the asking account's devices read it in their `follow` view. A request
+  counts only if its `at` is later than the last end of a follow between the same two accounts
+  that the device has seen, so an old request the server writes again doesn't re-add anyone.
 - On a device, an op of those kinds in its sealed account scope whose HLC is later than the
   account's first `key.root` is a **failed** record (§8.3) unless its `auth` verifies under root
   epoch `e` and its HLC is earlier than the HLC of `key.root` `e + 1`, if there is one: kept, not
