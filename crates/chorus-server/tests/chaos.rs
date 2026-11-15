@@ -28,10 +28,8 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
 use chorus_core::hlc::HlcClock;
 use chorus_core::id::new_id;
 use chorus_core::model;
@@ -40,8 +38,8 @@ use chorus_core::projector::Projector;
 use chorus_core::sync::{ClientEngine, ClientStore, ClockReading, Frame, MemStore, outside_window};
 use chorus_core::time::TimeSource;
 use chorus_server::{db, ingest, oplog, project, visibility};
+use common::{Rng, ServerProc, pubkey, toml_path};
 use futures_util::{SinkExt, StreamExt};
-use p256::pkcs8::EncodePublicKey;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -49,146 +47,6 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n.max(1)
-    }
-    fn chance(&mut self, pct: u64) -> bool {
-        self.below(100) < pct
-    }
-    fn pick<T: Clone>(&mut self, v: &[T]) -> Option<T> {
-        if v.is_empty() { None } else { Some(v[self.below(v.len() as u64) as usize].clone()) }
-    }
-    fn bytes10(&mut self) -> [u8; 10] {
-        let a = self.next().to_le_bytes();
-        let b = self.next().to_le_bytes();
-        [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1]]
-    }
-}
-
-fn toml_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
-}
-
-fn pubkey(seed: u8) -> String {
-    let sk = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
-    base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().to_public_key_der().unwrap().as_bytes())
-}
-
-// ─── the server process ──────────────────────────────────────────────────────
-
-struct ServerProc {
-    root: PathBuf,
-    port: u16,
-    /// The data directory of each op log: a restore starts a new one.
-    data: Vec<PathBuf>,
-    child: Option<Child>,
-    starts: usize,
-}
-
-impl ServerProc {
-    fn new(root: PathBuf) -> ServerProc {
-        std::fs::create_dir_all(&root).unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let s = ServerProc { data: vec![root.join("data-0")], root, port, child: None, starts: 0 };
-        s.write_config();
-        s
-    }
-
-    /// Which op log the server is on (bumps with a restore).
-    fn generation(&self) -> usize {
-        self.data.len() - 1
-    }
-
-    fn config(&self) -> PathBuf {
-        self.root.join("chorus.toml")
-    }
-
-    fn db(&self, generation: usize) -> PathBuf {
-        self.data[generation].join("chorus.db")
-    }
-
-    fn write_config(&self) {
-        let toml = format!(
-            "[server]\nlisten = \"127.0.0.1:{port}\"\npublic_url = \"http://127.0.0.1:{port}\"\ndata_dir = \"{data}\"\n\
-             [backup]\ndir = \"{backups}\"\n\
-             [security]\nrate_per_second = 0\nsync_sockets_per_address = 0\nsync_frames_per_second = 0\n",
-            port = self.port,
-            data = toml_path(self.data.last().unwrap()),
-            backups = toml_path(&self.root.join("backups")),
-        );
-        std::fs::write(self.config(), toml).unwrap();
-    }
-
-    fn cli(&self, args: &[&str]) -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_chorus-server"))
-            .arg("--config")
-            .arg(self.config())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "chorus-server {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8(out.stdout).unwrap()
-    }
-
-    fn base(&self) -> String {
-        format!("127.0.0.1:{}", self.port)
-    }
-
-    async fn start(&mut self) {
-        assert!(self.child.is_none());
-        let log = std::fs::File::create(self.root.join(format!("server-{}.log", self.starts))).unwrap();
-        self.starts += 1;
-        let child = Command::new(env!("CARGO_BIN_EXE_chorus-server"))
-            .arg("--config")
-            .arg(self.config())
-            .arg("serve")
-            .env("RUST_LOG", "warn")
-            .stdout(Stdio::from(log.try_clone().unwrap()))
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap();
-        self.child = Some(child);
-        let http = reqwest::Client::new();
-        let url = format!("http://{}/api/v1/server", self.base());
-        let end = Instant::now() + Duration::from_secs(30);
-        loop {
-            if let Ok(r) = http.get(&url).send().await
-                && r.status().is_success()
-            {
-                return;
-            }
-            assert!(Instant::now() < end, "the server didn't come up (see {})", self.root.display());
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-
-    /// `kill -9` (TerminateProcess on Windows): no graceful shutdown, whatever it was writing.
-    fn kill(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-
-    fn up(&self) -> bool {
-        self.child.is_some()
-    }
-}
-
-impl Drop for ServerProc {
-    fn drop(&mut self) {
-        self.kill();
-    }
-}
 
 // ─── devices ─────────────────────────────────────────────────────────────────
 
