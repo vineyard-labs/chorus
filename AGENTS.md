@@ -25,6 +25,7 @@ of usage. Everything the next agent needs must therefore be **in the repo**, not
 | `docs/OPS.md` | Running on the owner's PC over Tailscale, backups |
 | `docs/POLLS.md` | Polls (UI3): poll definition, account-scoped votes, server-derived tallies (D-081, D-086) |
 | `docs/HOME.md` | Chorus Home: one-click install on a home PC, home-wifi transport (D-071) |
+| `docs/ENCRYPTION.md` | Encryption on the devices (track E, R10): threat model, plain and sealed fields, envelope, key tree and epochs, flows, sealing old history in place (D-170 to D-179) |
 | `spec/` | PSDS, the open data format for plural systems (draft); its own decisions live in `spec/DESIGN_NOTES.md` |
 
 If two docs disagree: DECISIONS > DATA_MODEL/SYNC (for data) > SPEC > the rest. Fix the loser in the
