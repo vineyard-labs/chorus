@@ -1915,7 +1915,8 @@ readers who left.
 - **`welcome.read_only`**: one string field, absent when the account may write. Its values are
   `"suspended"` (lane A's: the account is suspended) and `"upgrade_required"` (this gate: the
   device lacks a capability its sealed account needs, `account.needs`). When both apply it is
-  `"suspended"`. A client that doesn't know a value treats it as read-only. A device sent
+  `"upgrade_required"` (lane A, 2026-11-16: updating is the one thing the person can do, and a
+  device below the gate is sent no sealed ops; after it updates it is told `"suspended"`). A client that doesn't know a value treats it as read-only. A device sent
   `"upgrade_required"` may still push into a plain space; the server refuses only what lands in a
   sealed scope.
 
