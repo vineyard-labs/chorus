@@ -40,6 +40,10 @@ pub enum Error {
     /// Authentication failed: wrong key, wrong associated data, a changed byte.
     #[error("could not open: wrong key, wrong associated data or changed bytes")]
     OpenFailed,
+    /// A sealed path holds a plain value: inside a sealed scope every listed path is always an
+    /// envelope (ENCRYPTION.md §2.1, §8.2).
+    #[error("a sealed field is not an envelope")]
+    MustSeal,
     /// A key that is not valid for its use (a private key not on P-256, a zero key, …).
     #[error("invalid key: {0}")]
     BadKey(&'static str),
@@ -84,6 +88,7 @@ impl Error {
             Error::BadCode => "bad_code",
             Error::NoKey => "no_key",
             Error::OpenFailed => "open_failed",
+            Error::MustSeal => "must_seal",
             Error::BadKey(_) => "bad_key",
             Error::BadPoint => "bad_point",
             Error::Redraw => "redraw",

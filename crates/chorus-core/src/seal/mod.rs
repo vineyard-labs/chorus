@@ -13,6 +13,7 @@ pub mod enc;
 pub mod envelope;
 pub mod error;
 pub mod file;
+pub mod op;
 pub mod pad;
 
 pub use error::{Error, Result};
