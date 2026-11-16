@@ -80,8 +80,56 @@ pub fn digest_in(conn: &Connection, account: &str, scope: &str, window: Option<i
     result
 }
 
-/// Mark one window row as used now. Recency is a per-pair counter (`used_at` = the pair's largest
-/// value plus one), so no clock or global state decides which cutoff goes; a read-only snapshot
+/// The digest at the scope's current end, with that end, for a caller that must not refold under
+/// the writer (the catch-up handoff). A current row is returned as it is; a cold one is refolded in
+/// `oplog`-sized pages. Both read the end and the digest from the same snapshot, so the pair is
+/// consistent; the caller stores it with [`remember`] once it has proven the end is still current.
+pub fn digest_at(conn: &Connection, account: &str, scope: &str, window: Option<i64>) -> anyhow::Result<(i64, Digest)> {
+    let cutoff = if scope.starts_with("space:") { window.unwrap_or(FULL) } else { FULL };
+    let seq = oplog::max_seq(conn, scope)?;
+    match cached_in(conn, account, scope, cutoff)? {
+        Some(digest) => {
+            metrics::get().digests_cached.fetch_add(1, Relaxed);
+            Ok((seq, digest))
+        }
+        None => {
+            metrics::get().digests_recomputed.fetch_add(1, Relaxed);
+            Ok((seq, visibility::visible_digest_in(conn, account, scope, window)?))
+        }
+    }
+}
+
+/// Store a digest the caller computed itself at the scope's current end, when no current row is
+/// there (the catch-up handoff: a cold digest refolded outside the writer). It never overwrites a
+/// current row, so it cannot make a warm cache colder or staler.
+pub fn remember(
+    conn: &Connection,
+    account: &str,
+    scope: &str,
+    window: Option<i64>,
+    digest: Digest,
+) -> anyhow::Result<()> {
+    let cutoff = if scope.starts_with("space:") { window.unwrap_or(FULL) } else { FULL };
+    if cached_in(conn, account, scope, cutoff)?.is_some() {
+        // This device asked for this cutoff: it must outlive the pair's other windows.
+        if cutoff != FULL {
+            touch(conn, account, scope, cutoff)?;
+        }
+        return Ok(());
+    }
+    if conn.is_readonly("main")? || conn.pragma_query_value(None, "query_only", |r| r.get::<_, bool>(0))? {
+        return Ok(());
+    }
+    let seq = oplog::max_seq(conn, scope)?;
+    store(conn, account, scope, cutoff, &digest, seq)?;
+    if cutoff != FULL {
+        touch(conn, account, scope, cutoff)?;
+        evict(conn, account, scope)?;
+    }
+    Ok(())
+}
+
+/// Mark one window row as used now. Recency is a per-pair counter (`used_at` = the pair's largest/// value plus one), so no clock or global state decides which cutoff goes; a read-only snapshot
 /// cannot record the use and simply leaves the order alone. The full row never needs one.
 fn touch(conn: &Connection, account: &str, scope: &str, window: i64) -> anyhow::Result<()> {
     if conn.is_readonly("main")? || conn.pragma_query_value(None, "query_only", |r| r.get::<_, bool>(0))? {
