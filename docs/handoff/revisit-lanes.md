@@ -285,6 +285,30 @@ Learned so far:
   refusing an unsorted wrap list (the document is being changed to say so, D-305), and a
   repeated JSON member is not an error (the last one stands in every parser used). Astra's
   point that the web module must take `CryptoKey` handles, not raw secrets, is E2's first job.
+- **DeepSeek in parallel** (owner, 2026-11-16 11:20: use it for much more, it runs long without
+  help). Lane B's side worktrees are made by T3 (`delegate_task` with `isolation: "worktree"`)
+  and each has its own environment script: `F:\DunBuild\chorus-env-revisit-b2.ps1`, `-b3.ps1`,
+  `-b4.ps1` (b4 unused). Running or queued, each thread listed in lane B's thread:
+  - **b2:** the 16 review fixes (`reviews/briefs/e1-fixes.txt`), then, queued in the same
+    thread, E1g: the web seal module on `CryptoKey` handles with raw keys only in a vector
+    adapter (§4.10; Astra's integration finding).
+  - **b3:** E1d-1: `op::SEALED`, `PLAIN_PATHS`, the completeness test over `CATALOGUE` and the
+    fuzzers, `seal::coordinates`, `seal::bound_values`, `classes_*` vectors. It is told to add
+    only new files and one new block in `api.rs`, and to list every place where §2.2 and the op
+    catalogue disagree.
+  - **lane B's own checkout:** E1c, then, queued in the same thread, E1f: by-hand measurements
+    of sealing cost (5 000 envelopes in Rust and on WebCrypto, sizes before and after deflate,
+    files, library sizes) written to `F:\DunBuild\revisit-scratch\laneB-e1f-measurements.md`
+    for the orchestrator to copy into NOTES.
+  - **Merging:** each side worktree commits on its own branch; the orchestrator cherry-picks
+    onto `t3/revisit-lane-e` (b2 first, then b3; conflicts are expected only in `api.rs` and the
+    conformance tests' tables), runs the gate through the lock, and has the two reviewer
+    families look at b3's tables before `READY`. C: had 3.8 GB free when they started: each
+    worktree's `web/node_modules` costs about 0.4 GB; remove finished worktrees.
+  - **Next for DeepSeek once round 4 has landed and been reviewed:** E1a-3 (stage 1's
+    statements in code: the root statement with `self`, `chain`, `mac` and the roster, device,
+    recovery and link statements, approval tags and proof, the recovery secret layout,
+    `seal_sig`, fingerprints, with vectors), then E2's pieces.
 - **E1, built so far** (all through the full gate on 2026-11-16, 05:30, before the rebase):
   - 227fa23c* `seal` and `keys` in `chorus-core`, ciphers behind the `seal` feature, anchored on
     published answers (Opus). (*hashes changed at the rebase; `git log --grep E1a`.)
