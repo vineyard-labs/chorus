@@ -1466,7 +1466,62 @@ the history rule. After the acks, a restore copy of an op the account may no lon
 like any confirmed op (8 of 9 stayed in this run because those channels were still visible); it is
 never dropped before the server has acknowledged it.
 
-Then the next numbered step bounds the live socket queue in bytes and ops, closes stalled consumers, and
-measure true enqueue peaks. The typed live queue is still unbounded here; no load acceptance
-claim has been made. Then implement the scope fan-out index and run both kept-seed shapes under
-the machine-wide lock, including private memory and working-set peaks.
+## G3b: the bounded socket queue (2026-11-16)
+
+`app/queue.rs` replaces `mpsc::UnboundedSender<Outgoing>` behind each socket with an accounting
+gate in front of an unbounded channel: every sender (fan-out under the writer, the paged catch-up,
+the socket's own replies, typing, live read receipts) only counts and enqueues, and none of them can
+wait for a slow device. A frame that would take the queue past either bound is refused, the queue is
+marked overflowed (once, and counted), and `run_socket` closes that socket with
+`{"t":"error","code":"slow_consumer"}`. The device reconnects with its cursors and catches up through
+the paged path, so it ends complete and in order; a stalled device holds at most its bound plus one
+frame, and cannot slow another device, the writer or fan-out.
+
+**Bounds and arithmetic.** `[server] sync_queue_bytes` defaults to 131 072 (128 KiB) and
+`sync_queue_ops` to 512; 0 turns either off. 1 500 devices × 128 KiB = **196.6 MB, 20.6% of the
+955 MB budget**, and 1 500 × 512 = **768 000 queued ops** (at the 250–400 B an op serializes to,
+the byte bound is reached first for real messages; the op bound catches many tiny frames). One
+frame is always admitted into an empty queue, so a single op larger than the bound still makes
+progress — the same rule as `oplog::scope_page` — and the peak can exceed a bound by that one frame.
+
+**What is counted** is what the queue keeps in memory: an op frame's ops' serialized sizes (each
+computed once per fan-out, not once per device), a 64-byte allowance per frame, and a paged
+catch-up prefix at its *resident* size only (at most 64 KiB; the rest is already spilled to an
+unlinked file). That is why a cold replica of 3.6 M ops does not trip the bound: it is one spooled
+item, not queued payload. A prefix and the closing `slow_consumer` frame are admitted past the
+bound — the first because it is the catch-up the device needs and its memory is capped elsewhere,
+the second so the device learns why it is being closed.
+
+**Closing, not pausing.** Pausing a device's live stream and resuming from its cursor was rejected:
+resuming needs either the queued ops kept (exactly the memory the bound exists to cap) or a
+re-read from the log per device, and a permanently dead device would never resume, so its
+"complete" would never arrive. Closing reuses the existing vocabulary and the existing, already
+bounded catch-up. Per-connection order stays `seq` order because the queue is one FIFO fed under the
+writer (registration still happens after the prefix is queued); on reconnect the paged path
+re-delivers anything the device had not received, and ops are idempotent by id. No send is awaited
+anywhere, so nothing new holds a database guard across an await.
+
+**The close itself.** The socket's `select!` gains an overflow branch; the closing error frame is
+admitted past the bound, then the usual teardown runs with one change: the writer task is awaited for
+at most `CLOSE_WITHIN` (2 s) and then aborted, because a device that reads nothing would otherwise
+keep the task (and its socket) forever. A device that reads gets the error and a close frame; one
+that does not gets a dropped connection, which its reconnect handles.
+
+**Metrics.** `chorus_socket_queue_bytes` / `_ops` (totals now), `chorus_socket_queue_bytes_high_water`
+/ `_ops_high_water` (true peaks of one socket's queue, taken at admission, not sampled at dequeue),
+`chorus_socket_queue_closed_total` (devices closed for a bound), documented in API.md and OPS.md §7,
+plus the older dequeued-depth series. `python scripts/api-check.py` passes unchanged.
+
+**Tests.** `app::queue` unit tests prove the bound is enforced at enqueue, that a refused frame is
+not charged, that one frame is admitted into an empty queue, that the op bound binds on its own,
+and that 0 turns a bound off. `tests/sync_e2e.rs`
+`a_stalled_device_is_closed_at_its_queue_bound_and_catches_up_in_order` starts a server with
+96 KiB / 128 ops, sends a real hello from a raw socket that then never reads, and floods about 1 MB
+in 8 KiB messages while another device of the same account measures delivery: that device's p95 was
+**16.5 ms** (bound stated in the test: 2 s), 120 of 120 messages arrived, the stalled device was
+counted closed, one socket's queue peaked at **106 776 bytes** (98 304 + one admitted 8 KiB frame),
+and reconnecting with the real client engine ended with exactly the server's visible op ids, in
+`seq` order, with matching digests.
+
+Next numbered step: the scope fan-out index, then both kept-seed shapes under the machine-wide
+lock, including private memory and working-set peaks.

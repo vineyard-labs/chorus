@@ -169,6 +169,11 @@ pub struct Metrics {
     pub catchup_ops_sent: AtomicU64,
     pub queue_depth: Hist,
     pub queue_depth_high: AtomicU64,
+    /// The true peak of a socket's queued data, taken when a frame is admitted (queue.rs).
+    pub queue_bytes_high: AtomicU64,
+    pub queue_ops_high: AtomicU64,
+    /// Sockets closed because a device went past its queue bound.
+    pub queue_closed: AtomicU64,
     pub digest_filtered: Hist,
     pub digest_plain: Hist,
     pub digests_cached: AtomicU64,
@@ -202,6 +207,9 @@ static METRICS: Metrics = Metrics {
     catchup_ops_sent: AtomicU64::new(0),
     queue_depth: Hist::counts(),
     queue_depth_high: AtomicU64::new(0),
+    queue_bytes_high: AtomicU64::new(0),
+    queue_ops_high: AtomicU64::new(0),
+    queue_closed: AtomicU64::new(0),
     digest_filtered: Hist::time(),
     digest_plain: Hist::time(),
     digests_cached: AtomicU64::new(0),
@@ -244,7 +252,11 @@ impl Metrics {
 #[derive(Default)]
 pub struct Live {
     pub peers: usize,
+    /// The deepest single socket queue right now, in accounted queued ops.
     pub queue_max: usize,
+    /// Accounted bytes and ops queued across every open socket right now.
+    pub queue_bytes: usize,
+    pub queue_ops: usize,
     pub db_bytes: u64,
     pub wal_bytes: u64,
     pub op_count: i64,
@@ -338,6 +350,26 @@ pub fn render(live: &Live) -> String {
         "chorus_socket_queue_depth_high_water",
         "Deepest queue seen since start.",
         m.queue_depth_high.load(Relaxed),
+    );
+    gauge(&mut o, "chorus_socket_queue_bytes", "Accounted bytes queued for every open socket now.", live.queue_bytes);
+    gauge(&mut o, "chorus_socket_queue_ops", "Ops queued for every open socket now.", live.queue_ops);
+    gauge(
+        &mut o,
+        "chorus_socket_queue_bytes_high_water",
+        "Most accounted bytes one socket's queue held, taken when a frame was admitted.",
+        m.queue_bytes_high.load(Relaxed),
+    );
+    gauge(
+        &mut o,
+        "chorus_socket_queue_ops_high_water",
+        "Most ops one socket's queue held, taken when a frame was admitted.",
+        m.queue_ops_high.load(Relaxed),
+    );
+    counter(
+        &mut o,
+        "chorus_socket_queue_closed_total",
+        "Sockets closed because a device went past its queue bound (code slow_consumer).",
+        m.queue_closed.load(Relaxed),
     );
 
     header(

@@ -66,6 +66,11 @@ impl Prefix {
         Ok(())
     }
 
+    /// What this prefix keeps in RAM: once it spills, only the file handle and this (empty) list.
+    pub(super) fn resident_bytes(&self) -> usize {
+        self.memory.iter().map(String::len).sum()
+    }
+
     pub(super) async fn deliver<S>(mut self, sink: &mut S) -> Result<(), ()>
     where
         S: futures_util::Sink<Message> + Unpin,
@@ -228,9 +233,9 @@ pub(super) fn finish(
     Ok(Some(draft.prefix))
 }
 
-pub(super) fn enqueue(tx: &mpsc::UnboundedSender<Outgoing>, prefix: Prefix) {
+pub(super) fn enqueue(queue: &queue::Queue, prefix: Prefix) {
     let ops = prefix.ops;
-    if tx.send(Outgoing::Paged(prefix)).is_ok() {
+    if queue.paged(prefix) {
         crate::metrics::get().catchup_ops_sent.fetch_add(ops as u64, Relaxed);
     }
 }
@@ -321,6 +326,27 @@ mod tests {
             self.s.shutdown();
             // Connections are dropped with the fixture; tests remove the DB separately below.
         }
+    }
+
+    /// One queued item, released as the socket writer would: whether it was a paged prefix, and
+    /// its frames in order.
+    fn take(queue: &super::queue::Queue, rx: &mut mpsc::UnboundedReceiver<super::queue::Queued>) -> (bool, Vec<Frame>) {
+        let (item, written) = rx.try_recv().expect("an item is queued").take(queue);
+        written();
+        match item {
+            Outgoing::Paged(prefix) => (true, prefix.frames()),
+            Outgoing::Sync(frame) => (false, vec![*frame]),
+            _ => (false, Vec::new()),
+        }
+    }
+
+    /// Everything else queued, in order.
+    fn drain(queue: &super::queue::Queue, rx: &mut mpsc::UnboundedReceiver<super::queue::Queued>) -> Vec<Frame> {
+        let mut frames = Vec::new();
+        while !rx.is_empty() {
+            frames.extend(take(queue, rx).1);
+        }
+        frames
     }
 
     fn check(s: &AppState, scopes: Vec<String>, frames: Vec<Frame>, window: Option<i64>) {
@@ -510,7 +536,7 @@ mod tests {
         })
         .unwrap();
         let scopes = draft.scopes();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (queue, mut rx) = super::queue::Queue::new(0, 0);
         let conn = s.db.write(Class::Catchup);
         let prefix = finish(s, &conn, &id(2), None, draft).unwrap().unwrap();
         let worker = s.clone();
@@ -522,15 +548,14 @@ mod tests {
             super::super::sync::fan_out(&worker, &conn, &[ingest::Accepted { op, derived: vec![] }], None).unwrap();
         });
         started.recv().unwrap();
-        enqueue(&tx, prefix);
-        super::super::sync::register(s, &conn, &tx, &id(2), &id(200), scopes.clone(), None);
+        enqueue(&queue, prefix);
+        super::super::sync::register(s, &conn, &queue, &id(2), &id(200), scopes.clone(), None);
         drop(conn);
         pushing.join().unwrap();
-        let Outgoing::Paged(prefix) = rx.try_recv().unwrap() else { panic!("prefix must be first") };
-        let mut frames = prefix.frames();
-        while let Ok(Outgoing::Sync(frame)) = rx.try_recv() {
-            frames.push(*frame);
-        }
+        let (paged, first) = take(&queue, &mut rx);
+        assert!(paged, "the prefix must come before any live frame");
+        let mut frames = first;
+        frames.extend(drain(&queue, &mut rx));
         check(s, scopes, frames, None);
         let dir = fixture.dir.clone();
         drop(fixture);
@@ -626,8 +651,8 @@ mod tests {
         let conn = s.db.write(Class::Ingest);
         apply(&conn, 11, "space.join", id(11), json!({"account_id":id(2)}));
         let scopes = ingest::scopes_of(&conn, &id(2)).unwrap();
-        let (paused, mut paused_rx) = mpsc::unbounded_channel();
-        let (live, mut live_rx) = mpsc::unbounded_channel();
+        let (paused, mut paused_rx) = super::queue::Queue::new(0, 0);
+        let (live, mut live_rx) = super::queue::Queue::new(0, 0);
         super::super::sync::register(s, &conn, &paused, &id(2), &id(200), scopes.clone(), None);
         super::super::sync::register(s, &conn, &live, &id(2), &id(201), scopes, None);
         s.peers.lock().unwrap().get_mut(&id(200)).unwrap().paused.insert(scope(10));
@@ -645,17 +670,17 @@ mod tests {
             })
             .collect();
         super::super::sync::fan_out(s, &conn, &accepted, None).unwrap();
-        let received = |rx: &mut mpsc::UnboundedReceiver<Outgoing>| {
+        let received = |queue: &super::queue::Queue, rx: &mut mpsc::UnboundedReceiver<super::queue::Queued>| {
             let mut scopes = Vec::new();
-            while let Ok(Outgoing::Sync(frame)) = rx.try_recv() {
-                if let Frame::Ops { scope, .. } = *frame {
+            for frame in drain(queue, rx) {
+                if let Frame::Ops { scope, .. } = frame {
                     scopes.push(scope);
                 }
             }
             scopes
         };
-        assert_eq!(received(&mut paused_rx), [scope(11)]);
-        assert_eq!(received(&mut live_rx), [scope(10), scope(11)]);
+        assert_eq!(received(&paused, &mut paused_rx), [scope(11)]);
+        assert_eq!(received(&live, &mut live_rx), [scope(10), scope(11)]);
         drop(conn);
         let dir = fixture.dir.clone();
         drop(fixture);

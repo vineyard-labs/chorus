@@ -58,9 +58,11 @@ pub(super) fn relay(conn: &Connection, peers: &HashMap<String, Peer>, sent: &mut
             sent.0.insert(key, message_id.clone());
             for (device, p) in peers {
                 if p.account == viewer && p.scopes.contains(&scope) && crate::auth::device_active(conn, device) {
-                    let _ = p.tx.send(super::Outgoing::Read(
-                        json!({"t":"read", "channel":channel, "account":reader, "message_id":message_id, "at":at}),
-                    ));
+                    let _ = p.queue.value(|| {
+                        super::Outgoing::Read(
+                            json!({"t":"read", "channel":channel, "account":reader, "message_id":message_id, "at":at}),
+                        )
+                    });
                 }
             }
         }
@@ -79,7 +81,7 @@ mod tests {
     struct Fixture {
         conn: Connection,
         peers: HashMap<String, Peer>,
-        rx: HashMap<String, mpsc::UnboundedReceiver<super::super::Outgoing>>,
+        rx: HashMap<String, (super::super::queue::Queue, mpsc::UnboundedReceiver<super::super::queue::Queued>)>,
         sent: Sent,
     }
 
@@ -115,7 +117,8 @@ mod tests {
                     params![device, account],
                 )
                 .unwrap();
-                let (tx, receiver) = mpsc::unbounded_channel();
+                let (queue, receiver) = super::super::queue::Queue::new(0, 0);
+                let handle = queue.clone();
                 peers.insert(
                     device.into(),
                     Peer {
@@ -124,10 +127,10 @@ mod tests {
                         scopes: ["space:sp".into()].into(),
                         window: None,
                         typing: super::super::typing::DeviceTyping::default(),
-                        tx,
+                        queue,
                     },
                 );
-                rx.insert(device.into(), receiver);
+                rx.insert(device.into(), (handle, receiver));
             }
             let f = Self { conn, peers, rx, sent: Sent::default() };
             f.share("a", true, EARLY);
@@ -163,8 +166,11 @@ mod tests {
         }
         fn take(&mut self, device: &str) -> Vec<serde_json::Value> {
             let mut out = Vec::new();
-            while let Ok(frame) = self.rx.get_mut(device).unwrap().try_recv() {
-                out.push(serde_json::to_value(frame).unwrap());
+            let (queue, rx) = self.rx.get_mut(device).unwrap();
+            while let Ok(queued) = rx.try_recv() {
+                let (item, written) = queued.take(queue);
+                written();
+                out.push(serde_json::to_value(&item).unwrap());
             }
             out
         }

@@ -708,6 +708,7 @@ async fn metrics_text(State(s): State<AppState>, headers: axum::http::HeaderMap)
         return Err(ApiError(StatusCode::NOT_FOUND, "not_found", "no such route".into()));
     }
     let peers = s.peers.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let sockets: Vec<queue::Queue> = s.queues.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
     // Counting a large op log belongs on the blocking pool, like the existing export reads.
     let live = s
         .clone()
@@ -718,14 +719,9 @@ async fn metrics_text(State(s): State<AppState>, headers: axum::http::HeaderMap)
             let db_path = s.cfg.db_path();
             Ok(crate::metrics::Live {
                 peers,
-                queue_max: s
-                    .queues
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .values()
-                    .map(|d| d.load(Relaxed))
-                    .max()
-                    .unwrap_or(0),
+                queue_max: sockets.iter().map(|q| q.queued_ops()).max().unwrap_or(0),
+                queue_bytes: sockets.iter().map(|q| q.queued_bytes()).sum(),
+                queue_ops: sockets.iter().map(|q| q.queued_ops()).sum(),
                 db_bytes: size(db_path.clone()),
                 wal_bytes: size(db_path.with_extension("db-wal")),
                 op_count: conn

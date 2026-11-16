@@ -2874,3 +2874,190 @@ async fn a_hidden_confirmed_op_is_evicted_by_the_digest_repair() {
     assert_eq!(held_in(&laptop, &scope), visible);
     s.state.shutdown();
 }
+
+/// G3b step 2: a device that stops reading is closed at its queue bound, without slowing any other
+/// device, and ends complete and in order when it reconnects and catches up.
+///
+/// The bound here is 96 KiB / 128 ops (the defaults are `[server] sync_queue_bytes = 131072` and
+/// `sync_queue_ops = 512`). The device under test sends a real hello and then never reads its socket
+/// again, while another device of the same account watches delivery latency. Kernel socket buffers
+/// take a while to fill, so the flood is about 1 MB in 8 KiB messages.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_device_is_closed_at_its_queue_bound_and_catches_up_in_order() {
+    use std::sync::{Arc, Mutex};
+
+    let mut cfg = Config::default();
+    cfg.server.metrics = true;
+    cfg.server.sync_queue_bytes = 96 * 1024;
+    cfg.server.sync_queue_ops = 128;
+    let s = start_with(cfg).await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 161, "stars").await;
+    let acct = sys["account_id"].as_str().unwrap().to_string();
+    let healthy_e = enrol(&s, auth::InviteKind::Device, Some(&acct), 162, "").await;
+    let stalled_e = enrol(&s, auth::InviteKind::Device, Some(&acct), 163, "").await;
+    let http = reqwest::Client::new();
+    let scrape = |token: String| {
+        let http = http.clone();
+        let base = s.base.clone();
+        async move {
+            let text = http
+                .get(format!("http://{base}/api/v1/metrics"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            chorus_server::metrics::parse(&text)
+        }
+    };
+    let admin = sys["session"].as_str().unwrap().to_string();
+    let before = scrape(admin.clone()).await;
+
+    let mut sender = Device::new(&sys, 161);
+    let mut healthy = Device::new(&healthy_e, 162);
+    sender.connect(&s).await;
+    sender.drain(Q).await;
+    healthy.connect(&s).await;
+    healthy.drain(Q).await;
+    let space = sender.scope("space:");
+    let channel =
+        sender.store.confirmed().find(|o| o.kind == "channel.create").and_then(|o| o.entity_id.clone()).unwrap();
+    let kai = new_id(1, [164; 10]);
+    let acct_scope = sender.scope("account:");
+    sender.create("member.create", &acct_scope, &kai, json!({"name": "Kai"})).await;
+    sender.drain(Q).await;
+    healthy.drain(Q).await;
+
+    // The stalled device: a real hello on a raw socket, then nothing is ever read from it again.
+    let mut stalled_store = MemStore::default();
+    let mut stalled_engine = ClientEngine::new(stalled_e["device_id"].as_str().unwrap());
+    let (mut stalled_ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/api/v1/sync", s.base)).await.unwrap();
+    let hello = stalled_engine.on_connect(
+        &mut stalled_store,
+        ClockReading { wall: chorus_server::now_ms(), mono: None, boot_id: None },
+        stalled_e["session"].as_str().unwrap(),
+    );
+    stalled_ws.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let total = 120usize;
+    let text = "x".repeat(8 * 1024);
+    let sent: Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>> = Default::default();
+    let latencies: Arc<Mutex<Vec<f64>>> = Default::default();
+    let got: Arc<Mutex<std::collections::HashSet<String>>> = Default::default();
+    /// Read whatever is available for up to `budget`, feeding the device's engine and measuring
+    /// each delivery of a message we sent.
+    async fn read_affordable(
+        dev: &mut Device,
+        budget: Duration,
+        measure: bool,
+        sent: &Mutex<std::collections::HashMap<String, std::time::Instant>>,
+        latencies: &Mutex<Vec<f64>>,
+        got: &Mutex<std::collections::HashSet<String>>,
+    ) {
+        let until = tokio::time::Instant::now() + budget;
+        loop {
+            let next = {
+                let ws = dev.ws.as_mut().expect("the socket stays open");
+                tokio::time::timeout_at(until, ws.next()).await
+            };
+            let Ok(Some(Ok(msg))) = next else { break };
+            let Message::Text(t) = msg else { continue };
+            let f: Frame = serde_json::from_str(&t).unwrap();
+            if measure && let Frame::Ops { ops, .. } = &f {
+                let now = std::time::Instant::now();
+                for o in ops {
+                    if let Some(t0) = sent.lock().unwrap().get(&o.id) {
+                        latencies.lock().unwrap().push((now - *t0).as_secs_f64() * 1000.0);
+                        got.lock().unwrap().insert(o.id.clone());
+                    }
+                }
+            }
+            let out = dev.engine.on_frame(&mut dev.store, f);
+            dev.send(out).await;
+        }
+    }
+    for i in 0..total {
+        let id = sender
+            .create(
+                "message.send",
+                &space,
+                &new_id(31, [i as u8; 10]),
+                json!({"channel_id": channel, "authors": [kai], "text": text, "entities": []}),
+            )
+            .await;
+        sent.lock().unwrap().insert(id, std::time::Instant::now());
+        // The sender reads its acks (or its pipeline fills), and the healthy device keeps up.
+        read_affordable(&mut sender, Duration::from_millis(5), false, &sent, &latencies, &got).await;
+        read_affordable(&mut healthy, Duration::from_millis(20), true, &sent, &latencies, &got).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while got.lock().unwrap().len() < total {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the healthy device got {} of {total}",
+            got.lock().unwrap().len()
+        );
+        read_affordable(&mut healthy, Duration::from_millis(200), true, &sent, &latencies, &got).await;
+    }
+    assert_eq!(got.lock().unwrap().len(), total, "the healthy device received every message");
+    let mut lat = latencies.lock().unwrap().clone();
+    lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let p95 = lat[(lat.len() as f64 * 0.95).ceil() as usize - 1];
+    println!(
+        "stalled peer: {} deliveries, p50 {:.1} ms, p95 {:.1} ms, max {:.1} ms",
+        lat.len(),
+        lat[lat.len() / 2],
+        p95,
+        lat[lat.len() - 1]
+    );
+    assert!(p95 <= 2000.0, "other devices' delivery must not be slowed by a stalled one: p95 {p95:.1} ms");
+
+    // The bound held: that device was closed for it, and its queue never held much more than it.
+    let after = scrape(admin).await;
+    let delta = |m: &std::collections::BTreeMap<String, f64>, key: &str| {
+        after.get(key).copied().unwrap_or(0.0) - m.get(key).copied().unwrap_or(0.0)
+    };
+    assert!(delta(&before, "chorus_socket_queue_closed_total") >= 1.0, "the stalled device was closed");
+    let high = after.get("chorus_socket_queue_bytes_high_water").copied().unwrap_or(0.0);
+    println!("queue high-water {high} bytes (bound {} + one frame admitted alone)", 96 * 1024);
+    assert!(
+        high <= (96 * 1024 + 16 * 1024) as f64,
+        "a socket's queue stayed within its bound (plus the one frame admitted into an empty queue): {high}"
+    );
+    drop(stalled_ws);
+
+    // Reconnecting settles it: the real client engine catches up through the paged path and ends
+    // with exactly the ops the server says it may see, in seq order.
+    let mut back = Device::new(&stalled_e, 163);
+    back.connect(&s).await;
+    let mut last: std::collections::HashMap<String, i64> = Default::default();
+    loop {
+        let next = {
+            let ws = back.ws.as_mut().unwrap();
+            tokio::time::timeout(Q, ws.next()).await
+        };
+        let Ok(Some(Ok(Message::Text(t)))) = next else { break };
+        let f: Frame = serde_json::from_str(&t).unwrap();
+        if let Frame::Ops { scope, ops, to } = &f {
+            assert!(*to >= *last.entry(scope.clone()).or_insert(0), "per-scope order is the log's");
+            assert!(ops.windows(2).all(|pair| pair[0].seq < pair[1].seq), "ops within a frame ascend");
+            *last.get_mut(scope).unwrap() = *to;
+        }
+        let out = back.engine.on_frame(&mut back.store, f);
+        back.send(out).await;
+    }
+    assert!(back.engine.repairing().is_empty(), "the device is done repairing");
+    let visible = visible_ops(&s.state, &acct, &space);
+    assert_eq!(held_in(&back, &space), visible, "complete: exactly the ops the server offers");
+    for id in got.lock().unwrap().iter() {
+        assert!(back.store.confirmed().any(|o| o.id == *id), "the stalled device caught up on {id}");
+    }
+    let conn = s.state.db.lock().unwrap();
+    let expected = chorus_server::visibility::visible_digest_in(&conn, &acct, &space, None).unwrap();
+    assert_eq!(back.store.digest(&space), expected, "its digest agrees with the server's");
+    drop(conn);
+    s.state.shutdown();
+}

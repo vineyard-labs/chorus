@@ -28,6 +28,7 @@ use crate::{blobs, db, ingest, now_ms, oplog};
 mod http;
 mod jobs;
 mod paged;
+mod queue;
 mod reads;
 mod sync;
 mod typing;
@@ -59,7 +60,8 @@ struct Peer {
     /// A windowed replica's window (SYNC §6.5), from its hello.
     window: Option<i64>,
     typing: typing::DeviceTyping,
-    tx: mpsc::UnboundedSender<Outgoing>,
+    /// The socket's bounded outgoing queue (queue.rs). Sending through it never waits.
+    queue: queue::Queue,
 }
 
 /// Open sync sockets, for the per-address and per-account limits (OPS.md §9).
@@ -87,8 +89,8 @@ pub struct Shared {
     hook_rx: Mutex<Option<mpsc::UnboundedReceiver<crate::webhooks::Delivery>>>,
     pub(crate) limiter: crate::ratelimit::Limiter,
     sockets: Mutex<Sockets>,
-    /// Each open socket's outgoing queue depth as its writer last saw it (metrics.rs).
-    queues: Mutex<HashMap<u64, Arc<AtomicUsize>>>,
+    /// Every open socket's outgoing queue, for the live `/metrics` gauges (queue.rs).
+    queues: Mutex<HashMap<u64, queue::Queue>>,
     /// Set by [`Shared::shutdown`]: the background tasks (webhook deliveries, the notifier) stop
     /// and let go of the state, and with it the database connection.
     stop: tokio::sync::watch::Sender<bool>,

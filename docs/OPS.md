@@ -66,6 +66,8 @@ listen = "127.0.0.1:5250"
 # metrics = true                          # GET /api/v1/metrics for an admin session (§7); off by default
 # worker_threads = 1                      # optional; default: one async worker per available CPU
 # db_readers = 2                          # read-only WAL pool, 1..16; 2 MiB page cache per reader
+# sync_queue_bytes = 131072               # bound on one device's queued outgoing data (§7, SYNC.md §6.6); 0 = off
+# sync_queue_ops = 512                    # … and on its queued ops; past either it is closed with slow_consumer
 public_url = "https://chorus.vayne.garden"
 data_dir = "C:/Users/pcuser/selfhost/chorus/data"
 
@@ -192,6 +194,19 @@ chorus-server migrate                   # run pending schema migrations (also au
   describe attempted work, not durable-log cardinality. The existing filtered/plain digest timers
   now measure reference computations only. Look for hits and near-zero refolds during a warm
   full-replica storm; cold fills and changed window cutoffs still refold.
+
+- Socket queues are bounded per device (`[server] sync_queue_bytes`, default 128 KiB, and
+  `sync_queue_ops`, default 512; SYNC.md §6.6). `chorus_socket_queue_bytes` and
+  `chorus_socket_queue_ops` are the totals across open sockets now;
+  `chorus_socket_queue_bytes_high_water` and `_ops_high_water` are the true peaks of one socket's
+  queue, taken at admission rather than sampled at dequeue; `chorus_socket_queue_closed_total`
+  counts the sockets closed for going past a bound (each was sent `slow_consumer` and reconnects
+  through the paged catch-up). The 128 KiB default bounds that memory at 1500 devices × 128 KiB =
+  197 MB (20.6% of the 955 MB budget), and 512 ops × 1500 = 768 k queued ops; a device that gets
+  that far behind on one core is closed rather than allowed to grow. `0` turns either bound off.
+  A single frame is always admitted into an empty queue, so one op larger than the bound still makes
+  progress (the peak may then exceed the bound by that frame). The older
+  `chorus_socket_queue_depth*` series still sample depth in frames at dequeue, for continuity.
 
 ## 8. Dev setup (for agents)
 
