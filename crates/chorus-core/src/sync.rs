@@ -20,6 +20,13 @@ use crate::time::{self, ClockSample};
 pub const BATCH_OPS: usize = 500;
 /// Batches in flight per connection.
 pub const MAX_IN_FLIGHT: usize = 4;
+/// How many pending ops one batch may look at (see `ClientEngine::fill_batch`): enough to step
+/// past a head of ops blocked by an unaccepted parent and still fill [`BATCH_OPS`], and small
+/// enough for the local send budget (CLIENTS.md §4.3: 50 ms). A step is an id lookup in the store's
+/// pending list plus, for a candidate, a small payload scan; asking again costs one more pass of
+/// that list, and one `pump` sends at most [`MAX_IN_FLIGHT`] batches, so a call is a small constant
+/// number of passes over the outbox — linear in its size, never quadratic.
+pub const PUMP_SCAN: usize = BATCH_OPS * 4;
 /// Catch-up page size.
 pub const PAGE_OPS: usize = 1000;
 
@@ -356,29 +363,51 @@ pub struct ClientEngine {
     /// What each held op creates (its `entity_id`), by op id: an op that names one of these waits
     /// until the held one is accepted (see [`ClientEngine::pump`]). Pruned with `held`.
     held_creates: BTreeMap<String, Option<String>>,
+    /// Candidate ops the last `pump` examined (tests: the walk's cost, see [`PUMP_SCAN`]).
+    #[cfg(test)]
+    pub scanned: std::cell::Cell<usize>,
     pub now: i64,
 }
 
-/// Does `o` name anything created by one of the ops whose ids are in `unaccepted` (their entity
-/// ids)? The envelope's own entity and acting member, and any id in the payload: a reaction's
-/// `target_id`, an edit's `message_id`, a send's `channel_id`, authors, attachments — whatever the
-/// op kind calls it. A false positive only makes the op wait; the server's own checks stay the
-/// authority on what it may do.
-fn names_created_by(o: &crate::op::Op, unaccepted: &BTreeSet<String>) -> bool {
-    if o.entity_id.as_ref().is_some_and(|id| unaccepted.contains(id))
-        || o.member_id.as_ref().is_some_and(|id| unaccepted.contains(id))
+/// Does `o` bring the entity it names (`entity_id`) into being? Only then may an op that names
+/// that entity wait for this one: a create (`channel.create`, `member.create`, …), an append (a
+/// message, a post, an attachment: a new row keyed by the op id — see [`crate::op::Action`]), or a
+/// `set` on a table whose only writes are upserts ([`crate::op::set_upserts`]). An edit, a
+/// reaction, a read mark, or a `set` on an entity that already exists, changes something that is
+/// there; holding later ops back for it would just add a round trip to every message in a channel
+/// whose name was changed, or by a member whose avatar is still uploading (P-4 of the review).
+fn creates_entity(o: &crate::op::Op) -> bool {
+    use crate::op::Action;
+    let Some(spec) = crate::op::spec(&o.kind) else { return false };
+    matches!(spec.action, Action::Create | Action::Append)
+        || (spec.action == Action::Set && crate::op::set_upserts(spec.table))
+}
+
+/// What an op contributes to the blocked set: its entity, if it creates it.
+fn created_entity(o: &crate::op::Op) -> Option<String> {
+    creates_entity(o).then(|| o.entity_id.clone()).flatten()
+}
+
+/// Does `o` name anything created by one of the ops in `blocked` (their entity ids)? The
+/// envelope's own entity and acting member, and any id in the payload: a reaction's `target_id`, an
+/// edit's `message_id`, a send's `channel_id`, authors, attachments — whatever the op kind calls
+/// it. A false positive only makes the op wait; the server's own checks stay the authority on what
+/// it may do.
+fn names_created_by(o: &crate::op::Op, blocked: &BTreeSet<String>) -> bool {
+    if o.entity_id.as_ref().is_some_and(|id| blocked.contains(id))
+        || o.member_id.as_ref().is_some_and(|id| blocked.contains(id))
     {
         return true;
     }
-    fn named(v: &serde_json::Value, unaccepted: &BTreeSet<String>) -> bool {
+    fn named(v: &serde_json::Value, blocked: &BTreeSet<String>) -> bool {
         match v {
-            serde_json::Value::String(s) => unaccepted.contains(s),
-            serde_json::Value::Array(items) => items.iter().any(|x| named(x, unaccepted)),
-            serde_json::Value::Object(map) => map.values().any(|x| named(x, unaccepted)),
+            serde_json::Value::String(s) => blocked.contains(s),
+            serde_json::Value::Array(items) => items.iter().any(|x| named(x, blocked)),
+            serde_json::Value::Object(map) => map.values().any(|x| named(x, blocked)),
             _ => false,
         }
     }
-    named(&o.payload, unaccepted)
+    named(&o.payload, blocked)
 }
 
 impl ClientEngine {
@@ -395,6 +424,8 @@ impl ClientEngine {
             window: None,
             held: BTreeMap::new(),
             held_creates: BTreeMap::new(),
+            #[cfg(test)]
+            scanned: std::cell::Cell::new(0),
             now: 0,
         }
     }
@@ -436,6 +467,9 @@ impl ClientEngine {
     /// offline. The server refuses such a write (`forbidden`, no retry: the parent is not there and
     /// it cannot know it is on its way), and a refused op is never sent again — so the device must
     /// not send it early. Nothing is lost: once the parent is accepted the dependent goes out.
+    ///
+    /// The wait is per batch too (see [`ClientEngine::fill_batch`]): a dependent never rides with
+    /// the op that creates what it names.
     pub fn pump(&mut self, store: &dyn ClientStore) -> Vec<Frame> {
         let mut out = Vec::new();
         if self.state != ClientState::Live {
@@ -448,17 +482,10 @@ impl ClientEngine {
         // Ops being restored after a server restore go first, in their own batches.
         for restore in [true, false] {
             while self.in_flight.len() < MAX_IN_FLIGHT {
-                let skip: BTreeSet<String> = crate::sort::set(
+                let taken: BTreeSet<String> = crate::sort::set(
                     self.in_flight.values().flatten().map(|(id, _, _)| id.clone()).chain(self.held.keys().cloned()),
                 );
-                let mut ops = store.pending(&skip, BATCH_OPS, restore);
-                if !restore {
-                    // what this device has sent (or been told to hold) and not had accepted yet
-                    let unaccepted = self.unaccepted_creates();
-                    if !unaccepted.is_empty() {
-                        ops.retain(|o| !names_created_by(o, &unaccepted));
-                    }
-                }
+                let ops = self.fill_batch(store, &taken, restore);
                 if ops.is_empty() {
                     break;
                 }
@@ -466,7 +493,7 @@ impl ClientEngine {
                 let batch = format!("b{}", self.next_batch);
                 self.in_flight.insert(
                     batch.clone(),
-                    ops.iter().map(|o| (o.id.clone(), o.scope.clone(), o.entity_id.clone())).collect(),
+                    ops.iter().map(|o| (o.id.clone(), o.scope.clone(), created_entity(o))).collect(),
                 );
                 out.push(Frame::Push { batch, ops, restore });
             }
@@ -474,7 +501,66 @@ impl ClientEngine {
         out
     }
 
+    /// Up to [`BATCH_OPS`] ops that may go now, walking the outbox in creation order. Two things
+    /// wait: an op that names an entity created by an op of this device that is in flight or held
+    /// (from earlier batches), and an op that names an entity created by an op chosen earlier in
+    /// *this* batch.
+    ///
+    /// The second is not covered by batch order: the server answers a batch op by op, and an op it
+    /// holds (`slow_mode`, `blob_pending` — it answers `later` and stores nothing) is followed by a
+    /// dependent judged against a log that lacks its parent, which is a permanent refusal — the
+    /// loss this rule exists to prevent. The cost is one round trip per level of dependency among
+    /// unsent ops and nothing for independent ones (SYNC §6.5).
+    ///
+    /// A blocked op does not consume the batch: its id joins the skip set and the walk asks for the
+    /// next page, so an independent write behind a head of blocked ones still leaves. What a
+    /// blocked op creates joins the blocked set too, so the rule is transitive within the call.
+    fn fill_batch(&self, store: &dyn ClientStore, taken: &BTreeSet<String>, restore: bool) -> Vec<Op> {
+        if restore {
+            // re-sends of ops the server once accepted: checked then, so no ordering rule
+            return store.pending(taken, BATCH_OPS, true);
+        }
+        let mut skip = taken.clone();
+        let mut blocked = self.unaccepted_creates();
+        let mut chosen: Vec<Op> = Vec::new();
+        let mut scanned = 0usize;
+        while chosen.len() < BATCH_OPS && scanned < PUMP_SCAN {
+            let want = BATCH_OPS - chosen.len();
+            let page = store.pending(&skip, want, false);
+            let n = page.len();
+            scanned += n;
+            if n == 0 {
+                break;
+            }
+            let exhausted = n < want;
+            for op in page {
+                if !blocked.is_empty() && names_created_by(&op, &blocked) {
+                    if let Some(entity) = created_entity(&op) {
+                        blocked.insert(entity);
+                    }
+                    skip.insert(op.id.clone());
+                    continue;
+                }
+                if let Some(entity) = created_entity(&op) {
+                    blocked.insert(entity);
+                }
+                skip.insert(op.id.clone());
+                chosen.push(op);
+                if chosen.len() == BATCH_OPS {
+                    break;
+                }
+            }
+            if exhausted {
+                break;
+            }
+        }
+        #[cfg(test)]
+        self.scanned.set(self.scanned.get() + scanned);
+        chosen
+    }
+
     /// The entity ids created by ops that are in flight or held: what a later op may not name yet.
+    /// Only ops that *create* their entity contribute ([`created_entity`]).
     fn unaccepted_creates(&self) -> BTreeSet<String> {
         self.in_flight
             .values()
@@ -1145,6 +1231,83 @@ mod tests {
         }
     }
 
+    /// Helpers for the pump tests: a live engine over `store`, the ids of one push's ops, and an
+    /// ack accepting them from sequence `from`.
+    fn live(store: &mut MemStore) -> ClientEngine {
+        let mut engine = ClientEngine::new("d");
+        let scopes = vec!["space:s".to_string(), "account:a".to_string()];
+        store.set_scopes(&scopes);
+        engine.on_frame(
+            store,
+            Frame::Welcome {
+                server_time: 0,
+                epoch: "e1".into(),
+                account_id: "a".into(),
+                offset_ms: 0,
+                scopes,
+                max_seq: BTreeMap::new(),
+                reconcile: false,
+                core_min: String::new(),
+            },
+        );
+        engine
+    }
+
+    fn local(n: i64, scope: &str, kind: &str, entity: &str, payload: serde_json::Value) -> Op {
+        let mut o = confirmed(n, scope);
+        o.seq = None;
+        o.kind = kind.into();
+        o.entity_id = Some(entity.into());
+        o.payload = payload;
+        o
+    }
+
+    fn pushed(frames: &[Frame]) -> Vec<String> {
+        frames
+            .iter()
+            .flat_map(|f| match f {
+                Frame::Push { ops, .. } => ops.iter().map(|o| o.id.clone()).collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    fn batches(frames: &[Frame]) -> Vec<(String, Vec<String>)> {
+        frames
+            .iter()
+            .filter_map(|f| match f {
+                Frame::Push { batch, ops, .. } => Some((batch.clone(), ops.iter().map(|o| o.id.clone()).collect())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn accepted(batch: &str, ids: &[String], from: i64) -> Frame {
+        Frame::Ack {
+            batch: batch.into(),
+            results: ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| AckResult {
+                    id: id.clone(),
+                    seq: Some(from + i as i64),
+                    occurred_at: Some(from + i as i64),
+                    received_at: Some(from + i as i64),
+                    account_id: None,
+                    device_id: None,
+                    error: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn held(batch: &str, ids: &[String], after_ms: i64) -> Frame {
+        Frame::Ack {
+            batch: batch.into(),
+            results: ids.iter().map(|id| AckResult::later(id.clone(), "slow_mode", "wait".into(), after_ms)).collect(),
+        }
+    }
+
     /// Finding 6 of the operator review (D-167): a dependent op waits for the op it names, while
     /// that op is in flight or held. The server refuses a write whose parent it has not seen
     /// (`forbidden`, no retry) and a refused op is never sent again, so a reaction sent before its
@@ -1155,104 +1318,191 @@ mod tests {
     fn a_dependent_op_waits_for_the_one_it_names() {
         let scope = "space:s";
         let mut store = MemStore::default();
-        let mut engine = ClientEngine::new("d");
-        store.set_scopes(&[scope.to_string()]);
-        engine.on_frame(
-            &mut store,
-            Frame::Welcome {
-                server_time: 0,
-                epoch: "e1".into(),
-                account_id: "a".into(),
-                offset_ms: 0,
-                scopes: vec![scope.into()],
-                max_seq: BTreeMap::new(),
-                reconcile: false,
-                core_min: String::new(),
-            },
-        );
-
-        let mut send = confirmed(1, scope);
-        send.seq = None;
-        send.entity_id = Some("m1".into());
-        send.payload = serde_json::json!({"channel_id": "c1", "text": "hi", "authors": []});
-        let send_id = send.id.clone();
-        store.add_local(send);
-        let first = engine.pump(&store);
-        let (batch1, pushed) = match &first[..] {
-            [Frame::Push { batch, ops, .. }] => (batch.clone(), ops.iter().map(|o| o.id.clone()).collect::<Vec<_>>()),
-            other => panic!("one batch expected: {other:?}"),
-        };
-        assert_eq!(pushed, vec![send_id.clone()]);
+        let mut engine = live(&mut store);
+        let send = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        store.add_local(send.clone());
+        let first = batches(&engine.pump(&store));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].1, vec![send.id.clone()]);
 
         // written while the message is still in flight: it must not go out yet
-        let mut react = confirmed(2, scope);
-        react.seq = None;
-        react.kind = "reaction.add".into();
-        react.entity_id = Some("m1".into());
-        react.payload = serde_json::json!({"target_type": "message", "target_id": "m1", "emoji": "x"});
-        let react_id = react.id.clone();
-        store.add_local(react);
+        let react = local(2, scope, "reaction.add", "m1", serde_json::json!({"target_id": "m1"}));
+        store.add_local(react.clone());
         assert!(engine.pump(&store).is_empty(), "the reaction waits for its message to be accepted");
 
         // the message is held (the account was suspended): it still must not overtake it
-        engine.on_frame(
-            &mut store,
-            Frame::Ack {
-                batch: batch1,
-                results: vec![AckResult::later(send_id.clone(), "suspended", "later".into(), 30_000)],
-            },
-        );
-        assert!(engine.held.contains_key(&send_id));
+        engine.on_frame(&mut store, held(&first[0].0, std::slice::from_ref(&send.id), 30_000));
+        assert!(engine.held.contains_key(&send.id));
         assert!(engine.pump(&store).is_empty(), "nor while the message is held");
 
-        // the hold ends: the message goes again; the reaction may ride in the same batch, but only
-        // after it (the server accepts a batch in order)
+        // the hold ends: the message goes again, alone — a dependent never rides with the op that
+        // creates what it names (the server could hold the message and then judge the reaction)
         engine.now += 31_000;
-        let second = engine.pump(&store);
-        let (batch2, pushed) = match &second[..] {
-            [Frame::Push { batch, ops, .. }] => (batch.clone(), ops.iter().map(|o| o.id.clone()).collect::<Vec<_>>()),
-            other => panic!("one batch expected: {other:?}"),
-        };
-        assert_eq!(pushed, vec![send_id.clone(), react_id.clone()], "the message first");
-        // a dependent written while that batch is in flight waits for it to be accepted
-        let mut pin = confirmed(3, scope);
-        pin.seq = None;
-        pin.kind = "message.pin".into();
-        pin.entity_id = Some("m1".into());
-        pin.payload = serde_json::json!({"message_id": "m1"});
-        let pin_id = pin.id.clone();
-        store.add_local(pin);
+        let second = batches(&engine.pump(&store));
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].1, vec![send.id.clone()], "the message alone");
+        // a pin written meanwhile waits for the same ack
+        let pin = local(3, scope, "message.pin", "m1", serde_json::json!({"message_id": "m1"}));
+        store.add_local(pin.clone());
         assert!(engine.pump(&store).is_empty(), "the pin waits for the message's ack");
-        let after = engine.on_frame(
-            &mut store,
-            Frame::Ack {
-                batch: batch2,
-                results: vec![
-                    AckResult {
-                        id: send_id.clone(),
-                        seq: Some(1),
-                        occurred_at: Some(1),
-                        received_at: Some(1),
-                        account_id: None,
-                        device_id: None,
-                        error: None,
-                    },
-                    AckResult {
-                        id: react_id.clone(),
-                        seq: Some(2),
-                        occurred_at: Some(2),
-                        received_at: Some(2),
-                        account_id: None,
-                        device_id: None,
-                        error: None,
-                    },
-                ],
-            },
-        );
-        match &after[..] {
-            [Frame::Push { ops, .. }] => assert_eq!(ops.iter().map(|o| o.id.clone()).collect::<Vec<_>>(), vec![pin_id]),
-            other => panic!("the pin goes once the message is accepted: {other:?}"),
+
+        // accepted: the reaction and the pin follow
+        let after = engine.on_frame(&mut store, accepted(&second[0].0, std::slice::from_ref(&send.id), 1));
+        let next = batches(&after);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].1, vec![react.id.clone(), pin.id.clone()], "in creation order, after their message");
+    }
+
+    /// P-3 of the second review (D-167 finding 6): a dependent never rides in the same batch as the
+    /// op that creates what it names, even when both were written together offline. The server
+    /// answers a batch op by op and can hold the parent (`slow_mode`, `blob_pending`) without
+    /// storing it, then judge the dependent against a log that lacks it — a permanent refusal.
+    #[test]
+    fn a_dependent_never_rides_in_the_same_batch_as_what_it_names() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let send = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        let react = local(2, scope, "reaction.add", "m1", serde_json::json!({"target_id": "m1"}));
+        store.add_local(send.clone());
+        store.add_local(react.clone());
+        let first = batches(&engine.pump(&store));
+        assert_eq!(first.len(), 1, "the send alone");
+        assert_eq!(first[0].1, vec![send.id.clone()]);
+        // independent ops are not delayed by it: a pref set in the account scope goes at once
+        let pref = local(3, "account:a", "pref.set", "a", serde_json::json!({"key": "k", "value": 1}));
+        store.add_local(pref.clone());
+        let more = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&more), vec![pref.id.clone()]);
+        // the reaction goes once the send is accepted
+        let after = engine.on_frame(&mut store, accepted(&first[0].0, std::slice::from_ref(&send.id), 1));
+        assert_eq!(pushed(&after), vec![react.id.clone()]);
+    }
+
+    fn pushed_of(batches: &[(String, Vec<String>)]) -> Vec<String> {
+        batches.iter().flat_map(|(_, ids)| ids.clone()).collect()
+    }
+
+    /// P-1 of the second review: a head of blocked ops does not starve the outbox behind them, and
+    /// the walk is bounded (see [`PUMP_SCAN`]).
+    #[test]
+    fn a_head_of_blocked_ops_does_not_starve_the_rest_of_the_outbox() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        // a channel made offline, held (its name or avatar is on its way)
+        let channel = local(1, scope, "channel.create", "c1", serde_json::json!({"space_id": "s", "name": "c"}));
+        store.add_local(channel.clone());
+        let first = batches(&engine.pump(&store));
+        engine.on_frame(&mut store, held(&first[0].0, std::slice::from_ref(&channel.id), 30_000));
+        // 600 sends into it (all blocked) at the head, then 9 400 independent ops
+        let mut blocked_ids = Vec::new();
+        for n in 0..600u32 {
+            let send = local(
+                10 + n as i64,
+                scope,
+                "message.send",
+                &format!("m{n}"),
+                serde_json::json!({"channel_id": "c1", "text": "x"}),
+            );
+            blocked_ids.push(send.id.clone());
+            store.add_local(send);
         }
+        for n in 0..9_400u32 {
+            store.add_local(local(
+                1_000 + n as i64,
+                "account:a",
+                "pref.set",
+                &format!("p{n}"),
+                serde_json::json!({"key": "k", "value": 1}),
+            ));
+        }
+        let before = engine.scanned.get();
+        let out = engine.pump(&store);
+        let scanned = engine.scanned.get() - before;
+        let sent = pushed(&out);
+        assert_eq!(sent.len(), BATCH_OPS * MAX_IN_FLIGHT, "every batch filled with independent ops");
+        assert!(!sent.contains(&channel.id), "the held channel is not sent");
+        assert!(!sent.iter().any(|id| blocked_ids.contains(id)), "no blocked op left");
+        assert_eq!(sent.iter().collect::<std::collections::BTreeSet<_>>().len(), sent.len(), "each op once");
+        assert!(scanned <= MAX_IN_FLIGHT * PUMP_SCAN, "{scanned} ops examined for one call");
+        // and the walk did step past the 600 blocked ones to fill the first batch
+        assert!(scanned > 600);
+    }
+
+    /// P-2 of the second review: the rule is transitive — an op that is blocked itself blocks what
+    /// names it, even across the batch boundary of the walk.
+    #[test]
+    fn a_blocked_op_blocks_what_names_it_too() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        // A: a channel made offline, held
+        let a = local(1, scope, "channel.create", "c1", serde_json::json!({"space_id": "s", "name": "c"}));
+        store.add_local(a.clone());
+        let first = batches(&engine.pump(&store));
+        engine.on_frame(&mut store, held(&first[0].0, std::slice::from_ref(&a.id), 30_000));
+        // B names A's channel; 600 independent ops; C names only B's message
+        let b = local(2, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        store.add_local(b.clone());
+        for n in 0..600u32 {
+            store.add_local(local(
+                10 + n as i64,
+                "account:a",
+                "pref.set",
+                &format!("p{n}"),
+                serde_json::json!({"key": "k", "value": 1}),
+            ));
+        }
+        let c = local(20_000, scope, "message.pin", "m1", serde_json::json!({"message_id": "m1"}));
+        store.add_local(c.clone());
+        let out = engine.pump(&store);
+        let sent = pushed(&out);
+        assert!(!sent.iter().any(|id| id == &b.id || id == &c.id), "neither B nor C goes while A is held");
+        assert_eq!(sent.len(), 600, "the independents past B go, filling batches");
+        for (batch, ids) in batches(&out) {
+            engine.on_frame(&mut store, accepted(&batch, &ids, 100));
+        }
+        assert!(engine.pump(&store).is_empty(), "B waits for A, C waits for B");
+        // A's hold ends: A, then B, then C, one batch each
+        engine.now += 31_000;
+        let step = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&step), vec![a.id.clone()]);
+        let step = batches(&engine.on_frame(&mut store, accepted(&step[0].0, &step[0].1, 200)));
+        assert_eq!(pushed_of(&step), vec![b.id.clone()], "B after A");
+        let step = batches(&engine.on_frame(&mut store, accepted(&step[0].0, &step[0].1, 300)));
+        assert_eq!(pushed_of(&step), vec![c.id.clone()], "C after B");
+    }
+
+    /// P-4 of the second review: only an op that creates the entity it names holds later ops back.
+    /// A `channel.set` held for its pending avatar does not delay a send into that channel; a held
+    /// `channel.create` does.
+    #[test]
+    fn only_a_creating_op_holds_back_ops_on_its_entity() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let send = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        let set = local(2, scope, "channel.set", "c1", serde_json::json!({"name": "renamed"}));
+        store.add_local(set.clone());
+        let first = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&first), vec![set.id.clone()]);
+        engine.on_frame(&mut store, held(&first[0].0, std::slice::from_ref(&set.id), 30_000));
+        store.add_local(send.clone());
+        assert_eq!(
+            pushed(&engine.pump(&store)),
+            vec![send.id.clone()],
+            "an update of the channel does not hold the send"
+        );
+        // while a create of it does
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let create = local(1, scope, "channel.create", "c1", serde_json::json!({"space_id": "s", "name": "c"}));
+        store.add_local(create.clone());
+        let first = batches(&engine.pump(&store));
+        engine.on_frame(&mut store, held(&first[0].0, std::slice::from_ref(&create.id), 30_000));
+        store.add_local(send.clone());
+        assert!(engine.pump(&store).is_empty(), "the channel is not there yet: the send waits");
     }
 
     /// Losing sight of ops (a channel's `view` taken away, SYNC.md §4.2): the mismatch starts a

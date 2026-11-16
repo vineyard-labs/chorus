@@ -431,12 +431,19 @@ retryable errors stay pending and go again with the next pump, as before.
 
 **A parent that has not arrived (D-167 finding 6).** An op is never sent before the op that
 creates what it names: while an earlier op of this device that creates a message, channel or
-member is in flight or held, a later op that names it waits (`ClientEngine::pump`). The server
-refuses such an op for good (`forbidden`, `retry: false`: it cannot tell "not there yet" from
-"never there"), and a refused op is never sent again, so this is what keeps a dependent offline
-write — a reaction to a message held through a suspension, a send into a channel made offline, an
-op by a member made offline — from being lost when a held parent is answered after it. Within one
-batch, creation order already does the job; the wait is for the parent's acceptance.
+member is in flight or held — or has simply been chosen for the same batch — a later op that
+names it waits (`ClientEngine::pump`, `fill_batch`). The server refuses such an op for good
+(`forbidden`, `retry: false`: it cannot tell "not there yet" from "never there"), and a refused op
+is never sent again, so this is what keeps a dependent offline write — a reaction to a message
+held through a suspension, a send into a channel made offline, an op by a member made offline —
+from being lost when a held parent is answered after it. Waiting for the same batch matters
+because the server answers a batch op by op and can hold the parent (`slow_mode`, `blob_pending`)
+without storing it, then judge the dependent against a log that lacks it. The cost is one round
+trip per level of dependency among unsent ops; independent ops are not delayed, and a head of
+blocked ops does not hold up the batch (`fill_batch` walks past them, bounded by `PUMP_SCAN`).
+"Creates what it names" is exact: a create, an append (a message, a post, an attachment), or a
+`set` on a table whose only writes are upserts — an edit, a reaction, a read mark or a `set` on an
+existing entity never blocks anything.
 
 **Suspended accounts (D-167).** While an account is suspended the server refuses every op it pushes
 with `{"code":"suspended","retry":true,"retry_after_ms":30000}`: the held-op path above keeps the op

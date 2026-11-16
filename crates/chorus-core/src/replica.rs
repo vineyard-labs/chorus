@@ -140,6 +140,21 @@ impl Replica {
         }
         crate::sort::ord(&mut unsent);
         self.store.local_order.extend(unsent.into_iter().map(|(_, id)| id));
+        // The outbox goes out in creation order, and an op sent before the op that creates what it
+        // names is refused for good (SYNC §6.5, D-167). Appending the unlisted ones would leave an
+        // older unsent parent behind a newer listed dependent, so the whole order is by clock —
+        // the order the ops were made — rather than "whatever was listed, then the rest".
+        let mut order = std::mem::take(&mut self.store.local_order);
+        {
+            let ops = &self.store.ops;
+            order.sort_by(|a, b| match (ops.get(a), ops.get(b)) {
+                (Some(x), Some(y)) => (x.hlc, x.id.as_str()).cmp(&(y.hlc, y.id.as_str())),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            });
+        }
+        self.store.local_order = order;
         self.store.meta_dirty = true;
     }
 
@@ -558,6 +573,54 @@ mod tests {
         assert_eq!(r2.store.local_order, vec![o.id.clone()]);
     }
 
+    /// P-5 of the second review (D-167 finding 6): a restart merges the unsent ops the metadata did
+    /// not list into the outbox **by their clock**, so a parent is never sent after the op that
+    /// names it — the server would refuse that dependent for good. A stale tab can save metadata
+    /// that lists a newer op but not the older one another tab made (SYNC §6.1).
+    #[test]
+    fn a_restart_keeps_an_unsent_parent_before_its_dependent() {
+        use crate::sync::ClientStore as _;
+        let scope = format!("space:{}", crate::id::new_id(1, [8; 10]));
+        let (channel, msg) = (crate::id::new_id(1, [2; 10]), crate::id::new_id(1, [3; 10]));
+        let mut r = Replica::new("dev", 7);
+        let (parent, _) = r
+            .create(
+                NewOp {
+                    kind: "message.send".into(),
+                    scope: scope.clone(),
+                    entity_id: Some(msg.clone()),
+                    payload: json!({"channel_id": channel, "text": "hi", "authors": []}),
+                    member_id: None,
+                    user_time: None,
+                },
+                &now(1000),
+                [4; 10],
+            )
+            .unwrap();
+        let (dependent, _) = r
+            .create(
+                NewOp {
+                    kind: "message.edit".into(),
+                    scope: scope.clone(),
+                    entity_id: Some(msg.clone()),
+                    payload: json!({"message_id": msg, "text": "edited", "entities": []}),
+                    member_id: None,
+                    user_time: None,
+                },
+                &now(2000),
+                [5; 10],
+            )
+            .unwrap();
+        let mut meta = r.take_changes().meta.expect("metadata");
+        // what a stale tab saved: the newer op is listed, the older one is not
+        meta.local_order = vec![dependent.id.clone()];
+        meta.meta_dirty = false;
+        let r2 = Replica::restore("dev", 7, Some(meta), vec![parent.clone(), dependent.clone()], None);
+        let order: Vec<String> =
+            r2.store.pending(&std::collections::BTreeSet::new(), 10, false).iter().map(|o| o.id.clone()).collect();
+        assert_eq!(order, vec![parent.id.clone(), dependent.id.clone()], "by clock, the parent first");
+    }
+
     /// Slow mode (D-076): an op the server wants later is held, not rejected or re-sent at once;
     /// it goes out when its time comes, and a held op can be cancelled instead.
     #[test]
@@ -837,8 +900,9 @@ mod tests {
         // the store: both ops, and tab two's metadata (saved last), which knows only its own
         let ops: Vec<Op> = c1.ops.into_iter().chain(c2.ops).collect();
         let mut r = Replica::restore("dev", 1, c2.meta, ops, Some(c2.hlc_last));
-        // what the metadata lists keeps its place; the forgotten one comes after it
-        assert_eq!(r.store.local_order, vec![b.id.clone(), a.id.clone()], "listed again");
+        // merged by clock, not "listed first": the forgotten older op goes before the newer
+        // listed one (P-5 of the review - a parent must never be sent after its dependent)
+        assert_eq!(r.store.local_order, vec![a.id.clone(), b.id.clone()], "by clock");
         let mut server = MemServer::new("t");
         server.grant(&acct, &scope);
         server.devices.insert("dev".into(), acct.clone());

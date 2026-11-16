@@ -2914,6 +2914,120 @@ async fn a_resume_between_a_held_op_and_a_new_one_loses_neither() {
     s.state.shutdown();
 }
 
+/// P-3 of the review of `c02ea715` (D-167 finding 6), against the real server: a message and a
+/// reaction to it, written together offline, sent into a slow-mode channel by someone who is not
+/// the channel's manager. The server answers the send `slow_mode` (`later`) without storing it; if
+/// the reaction rode in the same batch it would be judged against a log without its message and
+/// refused for good, which is what happened on `c02ea715`. The client sends the send alone, holds
+/// the reaction, and both land once the wait is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_and_its_reaction_do_not_ride_in_one_batch() {
+    let s = start().await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 171, "batches").await;
+    let friend = enrol(&s, auth::InviteKind::Person, None, 172, "robin").await;
+    let friend_id = friend["account_id"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&friend, 172);
+    let mut owner = Device::new(&sys, 171);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    owner.connect(&s).await;
+    owner.drain(Q).await;
+    let http = reqwest::Client::new();
+    let url = |p: &str| format!("http://{}/api/v1{p}", s.base);
+    let tok = |e: &Value| e["session"].as_str().unwrap().to_string();
+    let acct = phone.scope("account:");
+    let owner_acct = owner.scope("account:");
+    // a shared space: the two accounts must be connected first (spaces.rs check_invitees)
+    let f: Value = http
+        .post(url("/follows"))
+        .bearer_auth(tok(&friend))
+        .json(&json!({"target": "batches"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    owner.drain(Q).await;
+    owner.create("follow.accept", &owner_acct, f["id"].as_str().unwrap(), json!({})).await;
+    owner.drain(Q).await;
+    phone.drain(Q).await;
+    let club: Value = http
+        .post(url("/spaces"))
+        .bearer_auth(tok(&sys))
+        .json(&json!({"kind": "shared", "name": "Club", "accounts": [friend_id]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let scope = format!("space:{}", club["id"].as_str().unwrap());
+    let channel: String = {
+        let c = s.state.db.lock().unwrap();
+        c.query_row(
+            "SELECT id FROM channel WHERE space_id = ?1 AND kind = 'text'",
+            [&club["id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    phone.drain(Q).await;
+    owner.drain(Q).await;
+    let kai = new_id(5, [172; 10]);
+    phone.create("member.create", &acct, &kai, json!({"name": "Robin"})).await;
+    phone.drain(Q).await;
+    owner.drain(Q).await;
+    // one message a minute here (the owner may manage it, so only the friend waits)
+    owner.create("channel.set", &scope, &channel, json!({"settings": {"slow_mode_s": 1}})).await;
+    owner.drain(Q).await;
+    phone.drain(Q).await;
+    let first = new_id(6, [175; 10]);
+    phone
+        .create(
+            "message.send",
+            &scope,
+            &first,
+            json!({"channel_id": channel, "authors": [kai], "text": "one", "entities": []}),
+        )
+        .await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "{:?}", phone.store.rejected);
+
+    // offline, the second message and a reaction to it
+    phone.disconnect();
+    let msg = new_id(7, [176; 10]);
+    let sent = phone.queue(
+        "message.send",
+        &scope,
+        &msg,
+        json!({"channel_id": channel, "authors": [kai], "text": "two", "entities": []}),
+    );
+    let react = phone.queue(
+        "reaction.add",
+        &scope,
+        &msg,
+        json!({"target_type": "message", "target_id": msg, "emoji": "💜", "member_id": kai}),
+    );
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "the reaction waits for its message: {:?}", phone.store.rejected);
+    assert!(phone.store.ops[&sent].seq.is_none(), "the send is held by slow mode, not stored");
+
+    // the wait is a second here: past it (on the server's clock and the device's), the send
+    // goes, then the reaction
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    phone.engine.now += 2_000;
+    phone.flush().await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "nothing was lost: {:?}", phone.store.rejected);
+    assert!(phone.store.ops[&sent].seq.is_some(), "the send synced");
+    assert!(phone.store.ops[&react].seq.is_some(), "the reaction synced after its message");
+    phone.disconnect();
+    owner.disconnect();
+    s.state.shutdown();
+}
+
 /// Every op id of `scope` the account may receive in catch-up, from the server itself.
 fn visible_ops(state: &app::AppState, account: &str, scope: &str) -> Vec<String> {
     let conn = state.db.lock().unwrap();

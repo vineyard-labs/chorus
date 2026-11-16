@@ -381,24 +381,39 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
     code still enrols after a resume, then it is used up) and
     `the_cli_refuses_a_device_invite_for_a_suspended_account` (the binary: refusal with a reason,
     a quiet account's link prints, an unknown account is its own error).
-  - Review finding 6 (second reviewer's P1): **a dependent offline write is no longer lost when a
-    held parent is answered after it.** The client engine now keeps an op behind the ops of its own
-    device that create what it names: while the message a reaction targets, the channel a send goes
-    into or the member a message speaks as is still in flight or held, `ClientEngine::pump` does not
-    send the dependent (`held_creates`, `unaccepted_creates`, `names_created_by` in
-    `chorus-core/src/sync.rs`). Creation order inside a batch already held; the wait covers the
-    cases that order alone cannot — a parent held through a suspension while the person writes more,
-    a dependent queued while the parent is unacknowledged. The server keeps refusing an op it cannot
-    resolve (`forbidden`, no retry): it cannot tell "not there yet" from "never there", and a held
-    op would sit in a device's outbox forever when the parent is gone — `tests/chaos.rs` proved it
-    by timing out on the held variant. Tests: `chorus-core` `a_dependent_op_waits_for_the_one_it_names`
-    (in flight, held, then accepted; a pin written meanwhile waits for the ack) and
-    `tests/sync_e2e.rs` `a_resume_between_a_held_op_and_a_new_one_loses_neither` (the real engine,
-    no restart: the send held through a suspension, the account resumed, the person reacts while it
-    is still held; neither op is rejected, both are stored after the hold).
-    `tests/ingest.rs` `a_dependent_op_sent_before_its_parent_is_refused_until_the_parent_arrives`
-    states the server's half: the early op is refused, and the same id is accepted once the parent
-    lands.
+  - Review of `c02ea715` by the second reviewer **and** the orchestrator, five defects, all fixed
+    together (the rule above):
+    (P-1) a head of blocked ops starved everything behind them — `pending` was asked for 500
+    candidates and filtered afterwards, so 500 reactions on one held message made every later call
+    select the same 500 and break. `fill_batch` now walks past them (blocked ids join the skip set,
+    the next page is asked for) until the batch is full or the outbox ends, with `PUMP_SCAN`
+    (2 000) candidate ops per batch as the stated bound: one `pump` sends at most four batches, so
+    it makes at most four passes over the outbox — linear in its size, never quadratic. Test:
+    600 blocked sends at the head of a 10 000-op outbox, the first four batches still go out and
+    the scan count stays under `MAX_IN_FLIGHT * PUMP_SCAN`.
+    (P-2) the rule was not transitive: a blocked op was neither in flight nor held, so an op naming
+    only *it* went out early. A blocked op's entity now joins the blocked set for the rest of the
+    walk, across the batch boundary too. Test: A held, B naming A, 600 independents, C naming only
+    B — neither B nor C goes until A, then B, then C are accepted.
+    (P-3) a parent and its dependent could ride in the same batch; the server can hold the parent
+    (`slow_mode`, `blob_pending`) and then judge the dependent against a log without it — a
+    permanent refusal. An op chosen for the batch now blocks later candidates like an in-flight one,
+    at the cost of one round trip per level of dependency (SYNC §6.5). Tests: core (the send alone,
+    then the reaction after its ack) and `tests/sync_e2e.rs`
+    `a_send_and_its_reaction_do_not_ride_in_one_batch` (a non-manager's send into a one-second
+    slow-mode channel and a reaction to it, written together; it fails on `c02ea715` with the
+    reaction in the sync issues). The *server's* half of this — within a batch, an op naming the
+    entity of one just answered `later` gets the same `later` — would live in `push()` in
+    `app/sync.rs`, which this branch must not touch: **follow-up for the integration lane**, for the
+    clients already installed.
+    (P-4) every in-flight op's entity blocked later ops, so a `channel.set` held for 30 s retries
+    delayed every message into that channel and an in-flight `reaction.add` stopped later ops on the
+    same message. Only ops that *create* their entity block now (`creates_entity`: catalogue
+    `Create`/`Append`, or a `Set` on a table that only upserts, `op::set_upserts`). Tests: a held
+    `channel.set` does not delay a send into the channel, a held `channel.create` does.
+    (P-5) `Replica::relist_unsent` appended unlisted ops behind whatever the metadata listed, so a
+    restart could put a parent after its dependent. The whole order is merged by clock now; test:
+    metadata listing only the newer op, restored order is parent first.
 
 - G3b 5b.4 (review of `f15d9fda`): **the lane bounds and the off-worker property are tested.**
   `app::work::tests::the_three_lanes_are_bounded_as_designed` asserts all three (Read two, Write one,
