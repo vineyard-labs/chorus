@@ -579,3 +579,62 @@ async fn a_front_get_reads_without_the_writer_and_repairs_with_it() {
     assert_eq!(stale, 0, "the invalid derived cache was repaired on the writer");
     s.state.shutdown();
 }
+
+/// With one async worker, a write request waiting for a held writer must not stop the worker: a
+/// timer and a read both complete while it waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_timer_and_a_read_complete_while_a_write_waits_for_the_writer() {
+    let dir = common::http_test_dir("metrics-write-lane");
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.clone();
+    let mut conn = db::open(&cfg.db_path()).unwrap();
+    db::migrate(&mut conn).unwrap();
+    let state = app::Shared::new(conn, cfg).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = listener.local_addr().unwrap().to_string();
+    let router = app::router(state.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let s = Server { base, state };
+    let http = reqwest::Client::new();
+    let admin = enrol(&s, 95, "writelane").await;
+    let token = admin["session"].as_str().unwrap().to_string();
+
+    let (ready_tx, ready) = std::sync::mpsc::channel();
+    let (release_tx, release) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let state = s.state.clone();
+        std::thread::spawn(move || {
+            let _writer = state.db.write(metrics::Class::Catchup);
+            ready_tx.send(()).unwrap();
+            let _ = release.recv();
+        })
+    };
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    // A write request (a token is created on the writer) blocks.
+    let write = {
+        let http = http.clone();
+        let url = format!("http://{}/api/v1/tokens", s.base);
+        let token = token.clone();
+        tokio::spawn(async move {
+            http.post(url).bearer_auth(token).json(&json!({"name": "w", "scopes": ["read:members"]})).send().await
+        })
+    };
+    // The timer fires, and a read is answered, while it waits.
+    let timer = tokio::time::timeout(Duration::from_secs(2), tokio::time::sleep(Duration::from_millis(250))).await;
+    assert!(timer.is_ok(), "a blocked write must not stop the worker's timers");
+    let read = tokio::time::timeout(
+        Duration::from_secs(2),
+        http.get(format!("http://{}/api/v1/members", s.base)).bearer_auth(&token).send(),
+    )
+    .await
+    .expect("a read must be answered while a write waits for the writer")
+    .unwrap();
+    assert_eq!(read.status(), 200);
+    let _ = read.bytes().await.unwrap();
+    assert!(!write.is_finished(), "the write is still waiting for the writer");
+    release_tx.send(()).unwrap();
+    let written = write.await.unwrap().unwrap();
+    assert_eq!(written.status(), 201, "the write completes once the writer is free");
+    holder.join().unwrap();
+    s.state.shutdown();
+}

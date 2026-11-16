@@ -289,6 +289,14 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   `android_latest` read `chorus.json` there; it now does that in `spawn_blocking` and caches the
   answer for a minute, so a burst of update checks costs one read.
 - HTTP push/pull sync fallback is specified in SYNC.md but not implemented.
+- G3b 5b.4 (review of `f15d9fda`): **the lane bounds and the off-worker property are tested.**
+  `app::work::tests::the_three_lanes_are_bounded_as_designed` asserts all three (Read two, Write one,
+  Catch-up one) rather than only the catch-up lane, so deleting a bound fails a test.
+  `tests/metrics.rs` `a_timer_and_a_read_complete_while_a_write_waits_for_the_writer` runs one async
+  worker with the writer held: a timer fires and a read is answered while a write request is still
+  waiting, which fails if REST handlers run their SQLite on the async worker again. Both were run
+  with the rest of the workspace in the gate before this commit (5b.3 and 5b.4 are independent and
+  additive; they shared one gate run).
 
 
 - G3b 5b.1 (review of `f15d9fda`): **a read that needs the writer no longer holds its Read permit.**

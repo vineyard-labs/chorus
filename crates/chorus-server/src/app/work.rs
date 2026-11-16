@@ -120,6 +120,26 @@ fn run_in_lane<T>(
 mod tests {
     use super::*;
     #[tokio::test(flavor = "current_thread")]
+    async fn the_three_lanes_are_bounded_as_designed() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let state = Shared::new(conn, Config::default()).unwrap();
+        let slot = |lane: WorkLane| state.work_slots[lane as usize].clone();
+        // Read: two at a time, a third waits.
+        let r1 = slot(WorkLane::Read).try_acquire_owned().unwrap();
+        let r2 = slot(WorkLane::Read).try_acquire_owned().unwrap();
+        assert!(slot(WorkLane::Read).try_acquire_owned().is_err(), "the read lane is bounded at two");
+        // Write: one at a time.
+        let w1 = slot(WorkLane::Write).try_acquire_owned().unwrap();
+        assert!(slot(WorkLane::Write).try_acquire_owned().is_err(), "the write lane is bounded at one");
+        // Catch-up: one at a time (one bulk snapshot on the one core).
+        let c1 = slot(WorkLane::Catchup).try_acquire_owned().unwrap();
+        assert!(slot(WorkLane::Catchup).try_acquire_owned().is_err(), "the catch-up lane is bounded at one");
+        drop((r1, r2, w1, c1));
+        state.shutdown();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn blocked_and_cancelled_catchups_leave_reads_and_the_runtime_available() {
         let mut conn = crate::db::open_memory().unwrap();
         crate::db::migrate(&mut conn).unwrap();
