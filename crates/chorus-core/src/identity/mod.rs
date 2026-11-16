@@ -609,6 +609,29 @@ impl Default for Relation {
     }
 }
 
+/// §3.1: a stable id from a name, so two devices that ship a template or migrate the same link
+/// write the same entity (precedent: D-090's profile field ids). A UUIDv8 from the first 16 bytes
+/// of SHA-256 of `chorus.identity:<account id>:<name>`, version and variant bits set.
+pub fn stable_id(account: &str, name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("chorus.identity:{account}:{name}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).to_string()
+}
+
+/// The stable id of the shipped Contains type (§3.1, §3.6).
+pub fn contains_type_id(account: &str) -> String {
+    stable_id(account, "reltype:contains")
+}
+
+/// The stable id of the legacy `member_subsystem:` link's row (§3.6).
+pub fn legacy_contains_id(account: &str, member: &str) -> String {
+    stable_id(account, &format!("contains:{member}"))
+}
+
 // ─── §1.3 the resolver's output ──────────────────────────────────────────────
 
 /// The time the answer is for, and the presence at that time.

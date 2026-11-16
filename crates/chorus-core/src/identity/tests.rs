@@ -54,6 +54,21 @@ fn a_fronting_member_seeds_here_and_the_purpose_pools() {
 }
 
 #[test]
+fn stable_ids_are_uuid_v8_from_the_name() {
+    let id = stable_id("acct", "contains:garden");
+    assert_eq!(id, "26f0f512-9280-8ecd-9524-2b91f64204d0", "the fixture's legacy link id");
+    assert_eq!(stable_id("acct", "reltype:contains"), "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8");
+    assert_eq!(contains_type_id("acct"), stable_id("acct", "reltype:contains"));
+    assert_eq!(legacy_contains_id("acct", "garden"), id);
+    // Version 8 and the RFC 4122 variant; same inputs, same id on every device.
+    assert!(id.starts_with("26f0f512-9280-8"), "version 8");
+    assert!(matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b'), "variant");
+    assert_eq!(stable_id("acct", "contains:garden"), id);
+    assert_ne!(stable_id("acct", "contains:wren"), id);
+    assert_ne!(stable_id("other", "contains:garden"), id);
+}
+
+#[test]
 fn an_empty_account_resolves_to_empty_pools() {
     let cfg = Config { account_id: "acct".into(), ..Default::default() };
     let presence = quiet_body(vec![]);

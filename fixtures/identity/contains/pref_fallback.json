@@ -1,9 +1,9 @@
 {
-  "description": "The member_subsystem: pref is containment's fallback and competes with an explicit row by clock (§5.6, §3.6); a pref naming an ordinary group is no link.",
+  "description": "The member_subsystem: pref is containment's fallback and competes with the stable legacy link by clock (§5.6, §3.6); a pref naming an ordinary group is no link. The legacy link's row id and its type's id are the stable ids of §3.1.",
   "cases": [
     {
       "name": "a pref alone is today's containment, with the shipped template's values",
-      "why": "§3.6/§5.6: the pref names a subsystem group; see/act/side back and posts forward are today's D-110/D-102 behaviour",
+      "why": "§3.6/§5.6: the pref names a subsystem group; see/act/side back and posts forward are today's D-110/D-102 behaviour, at the stable ids",
       "config": {
         "account_id": "acct",
         "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
@@ -18,16 +18,16 @@
           "here": [],
           "edges": {
             "act": [
-              { "from": "moss", "to": "garden", "relation": "pref:member_subsystem:garden", "reltype": "contains", "kind": "direct" }
+              { "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct" }
             ],
             "posts": [
-              { "from": "garden", "to": "moss", "relation": "pref:member_subsystem:garden", "reltype": "contains", "kind": "direct" }
+              { "from": "garden", "to": "moss", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct" }
             ],
             "see": [
-              { "from": "moss", "to": "garden", "relation": "pref:member_subsystem:garden", "reltype": "contains", "kind": "direct" }
+              { "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct" }
             ],
             "side": [
-              { "from": "moss", "to": "garden", "relation": "pref:member_subsystem:garden", "reltype": "contains", "kind": "direct" }
+              { "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct" }
             ]
           },
           "shown": [],
@@ -44,7 +44,7 @@
               "closed_for_us": false,
               "why": [
                 { "listed": { "chat": "c", "member": "garden" } },
-                { "edge": { "relation": "pref:member_subsystem:garden", "reltype": "contains", "effect": "see", "from": "moss", "to": "garden" } }
+                { "edge": { "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "effect": "see", "from": "moss", "to": "garden" } }
               ]
             }
           },
@@ -74,7 +74,7 @@
         },
         "relations": [
           {
-            "id": "r-garden",
+            "id": "26f0f512-9280-8ecd-9524-2b91f64204d0",
             "type_id": "contains",
             "ends": [
               { "role": "from", "kind": "member", "id": "garden" },
@@ -93,10 +93,10 @@
         "counted": {
           "here": [],
           "edges": {
-            "act": [{ "from": "fern", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
-            "posts": [{ "from": "garden", "to": "fern", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
-            "see": [{ "from": "fern", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
-            "side": [{ "from": "fern", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }]
+            "act": [{ "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct" }],
+            "posts": [{ "from": "garden", "to": "fern", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct" }],
+            "see": [{ "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct" }],
+            "side": [{ "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct" }]
           },
           "shown": [],
           "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
@@ -126,7 +126,7 @@
         },
         "relations": [
           {
-            "id": "r-garden",
+            "id": "26f0f512-9280-8ecd-9524-2b91f64204d0",
             "type_id": "contains",
             "ends": [
               { "role": "from", "kind": "member", "id": "garden" },
@@ -145,10 +145,10 @@
         "counted": {
           "here": [],
           "edges": {
-            "act": [{ "from": "fern", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
-            "posts": [{ "from": "garden", "to": "fern", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
-            "see": [{ "from": "fern", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
-            "side": [{ "from": "fern", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }]
+            "act": [{ "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct" }],
+            "posts": [{ "from": "garden", "to": "fern", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct" }],
+            "see": [{ "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct" }],
+            "side": [{ "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct" }]
           },
           "shown": [],
           "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
@@ -175,7 +175,7 @@
         },
         "relations": [
           {
-            "id": "r-garden",
+            "id": "26f0f512-9280-8ecd-9524-2b91f64204d0",
             "type_id": "contains",
             "ends": [
               { "role": "from", "kind": "member", "id": "garden" },

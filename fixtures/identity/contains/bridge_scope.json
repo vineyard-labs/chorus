@@ -1,0 +1,132 @@
+{
+  "description": "The member_subsystem: pref's bridge applies only to the stable legacy Contains link (§3.6), and the greatest clock among link controls (ends, delete, restore) and pref writes decides — a newer pref restores a tombstoned link.",
+  "cases": [
+    {
+      "name": "an Overseer row is not the legacy link, so a newer pref leaves it alone",
+      "why": "§3.6: the bridge applies only to the stable legacy link; additional rows of any type are ordinary rows",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" }, "fern": { "id": "fern" } },
+        "groups": {
+          "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] },
+          "gB": { "id": "gB", "kind": "subsystem", "members": ["fern"] }
+        },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          },
+          "overseer": {
+            "id": "overseer",
+            "directional": true,
+            "priority": 10,
+            "effects": { "see": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-overseer",
+            "type_id": "overseer",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gB" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          }
+        ],
+        "prefs": { "member_subsystem": { "garden": ["gA", "000000000002-0000-00000001"] } }
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [
+              { "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct" }
+            ],
+            "posts": [
+              { "from": "garden", "to": "moss", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct" }
+            ],
+            "see": [
+              { "from": "garden", "to": "fern", "relation": "r-overseer", "reltype": "overseer", "kind": "direct" },
+              { "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct" }
+            ],
+            "side": [
+              { "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct" }
+            ]
+          },
+          "shown": [],
+          "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
+        },
+        "queries": [
+          { "call": "profile_posts", "member": "garden", "expect": ["garden", "moss"] }
+        ]
+      }
+    },
+    {
+      "name": "a newer pref restores a tombstoned legacy link",
+      "why": "§3.6: the greatest clock among link controls (delete) and pref writes decides, so the newer pref wins over the older tombstone",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "26f0f512-9280-8ecd-9524-2b91f64204d0",
+            "type_id": "contains",
+            "deleted": true,
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          }
+        ],
+        "prefs": { "member_subsystem": { "garden": ["gA", "000000000002-0000-00000001"] } }
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [
+              { "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct" }
+            ],
+            "posts": [
+              { "from": "garden", "to": "moss", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct" }
+            ],
+            "see": [
+              { "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct" }
+            ],
+            "side": [
+              { "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct" }
+            ]
+          },
+          "shown": [],
+          "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
+        },
+        "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden", "moss"] }]
+      }
+    }
+  ]
+}

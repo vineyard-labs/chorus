@@ -454,12 +454,16 @@ fn live_rows(cfg: &Config, at: i64) -> Vec<Row> {
         let Some(ty) = cfg.types.get(&r.type_id).filter(|t| !t.deleted) else { continue };
         let mut r = r.clone();
         // Where the pref is newer than this row's own link controls it replaces this row's `to`
-        // group: the row is the materialized fallback of that pref (§3.6).
+        // group: the row is the materialized fallback of that pref (§3.6). The pref's write is also
+        // newer than an older tombstone, so it restores the link the tombstone took away.
         if let Some(link) = member_of(&r).and_then(|m| by_member.get(m))
             && link.replaces.as_deref() == Some(r.id.as_str())
         {
             match &link.group {
-                Some(group) => replace_group(&mut r, group),
+                Some(group) => {
+                    replace_group(&mut r, group);
+                    r.deleted = false;
+                }
                 None => continue, // an unlink: no link while the pref says so
             }
         }
@@ -479,8 +483,12 @@ fn live_rows(cfg: &Config, at: i64) -> Vec<Row> {
             order: row_order(&r),
         });
     }
-    // A pref with no row of its own is a link with the shipped template's values.
-    let contains = RelType::contains();
+    // A pref with no row of its own is the legacy link of the shipped Contains type: its id is the
+    // one §3.6's migration writes, and the account's own type row supplies the values when it has
+    // one (a template is an ordinary editable type, §5.1).
+    let contains_type = super::contains_type_id(&cfg.account_id);
+    let mut contains = cfg.types.get(&contains_type).filter(|t| !t.deleted).cloned().unwrap_or_else(RelType::contains);
+    contains.id = contains_type;
     for link in links.iter().filter(|l| l.from_pref_only) {
         let Some(group) = &link.group else { continue };
         out.push(Row {
@@ -539,12 +547,15 @@ struct Link {
 /// its `to` end names (§5.3 step 3).
 fn containment_links(cfg: &Config) -> Vec<Link> {
     let mut out = Vec::new();
-    let mut candidates: BTreeMap<&str, Vec<&Relation>> = BTreeMap::new();
+    // Only the stable legacy link competes with the pref (§3.6): an additional row of any type is
+    // an ordinary row, even a member to group row of the Contains type at another id.
+    let mut candidates: BTreeMap<&str, &Relation> = BTreeMap::new();
     for r in &cfg.relations {
         if let Some(m) = member_of(r)
             && r.ends.iter().any(|e| e.role == EndRole::To && e.kind == EndKind::Group)
+            && r.id == super::legacy_contains_id(&cfg.account_id, m)
         {
-            candidates.entry(m).or_default().push(r);
+            candidates.insert(m, r);
         }
     }
     let pref_group = |value: &Option<String>| -> Option<String> {
@@ -553,24 +564,15 @@ fn containment_links(cfg: &Config) -> Vec<Link> {
             .filter(|g| cfg.groups.get(*g).is_some_and(|group| group.kind == GroupKind::Subsystem && !group.deleted))
             .cloned()
     };
-    for (member, rows) in &candidates {
+    for (member, row) in &candidates {
         let Some((value, clock)) = cfg.prefs.member_subsystem.get(*member) else { continue };
-        // The row a pref write competes with: the greatest link clock, then id.
-        let mut best: Option<&Relation> = None;
-        for r in rows {
-            let key = |x: &Relation| (x.link_clock.unwrap_or_default(), x.id.clone());
-            if best.is_none_or(|b| key(r) > key(b)) {
-                best = Some(r);
-            }
-        }
-        let Some(best) = best else { continue };
-        if *clock > best.link_clock.unwrap_or_default() {
+        if *clock > row.link_clock.unwrap_or_default() {
             out.push(Link {
                 member: (*member).to_string(),
                 group: pref_group(value),
-                relation: format!("pref:member_subsystem:{member}"),
+                relation: super::legacy_contains_id(&cfg.account_id, member),
                 from_pref_only: false,
-                replaces: Some(best.id.clone()),
+                replaces: Some(row.id.clone()),
             });
         }
     }
@@ -582,7 +584,7 @@ fn containment_links(cfg: &Config) -> Vec<Link> {
         out.push(Link {
             member: member.clone(),
             group: Some(group),
-            relation: format!("pref:member_subsystem:{member}"),
+            relation: super::legacy_contains_id(&cfg.account_id, member),
             from_pref_only: true,
             replaces: None,
         });
