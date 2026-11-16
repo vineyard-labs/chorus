@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":2,\"c\":\"not base64!\",\"w\":[[1,2]],\"z\":0}"
+  ],
+  "description": "a newer $s wins over everything else the object holds, however malformed",
+  "expect": {
+    "error": true,
+    "message": "newer_version"
+  },
+  "fn": "seal_envelope_check"
+}
