@@ -14,42 +14,42 @@
       {
         "field": null,
         "path": "alt_text",
-        "rule": "attached"
+        "rule": "item"
       },
       {
         "field": null,
         "path": "duration_ms",
-        "rule": "attached"
+        "rule": "item"
       },
       {
         "field": null,
         "path": "file_key",
-        "rule": "attached"
+        "rule": "item"
       },
       {
         "field": null,
         "path": "filename",
-        "rule": "attached"
+        "rule": "item"
       },
       {
         "field": null,
         "path": "height",
-        "rule": "attached"
+        "rule": "item"
       },
       {
         "field": null,
         "path": "mime",
-        "rule": "attached"
+        "rule": "item"
       },
       {
         "field": null,
         "path": "waveform",
-        "rule": "attached"
+        "rule": "item"
       },
       {
         "field": null,
         "path": "width",
-        "rule": "attached"
+        "rule": "item"
       }
     ]
   },

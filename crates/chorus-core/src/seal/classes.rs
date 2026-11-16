@@ -22,9 +22,12 @@
 //!
 //! Two classes depend on the payload, and §2.2 says so:
 //!
-//! - `pref.set.value` is sealed (private) for every preference but a member's state; a
-//!   `member_status:<id>` value keeps `at`, `clear_on_leave` and `audience` plain and seals the
-//!   rest as one `value.sealed` (ENCRYPTION §2.2, D-159). [`classify`] reads the op's `key`.
+//! - `pref.set.value` is sealed (private) for a preference the person keeps, but plain for the
+//!   keys the server itself reads (notification and sharing rules, the profile last seen): the
+//!   server enforces those, so sealing them would stop enforcement (ENCRYPTION §2.2, §2.3,
+//!   [`SERVER_READ_PREF_KEYS`]). A `member_status:<id>` value keeps `at`, `clear_on_leave` and
+//!   `audience` plain and seals the rest as one `value.sealed` (§2.2, D-159). [`classify`] reads
+//!   the op's `key`.
 //! - `feed.set.query_ast` keeps its shape and only the operand of a `text`, `tag` or `mood` node is
 //!   sealed (§6.7); [`classify`] reads each node's `op`. Its patterns (`query_ast.value`,
 //!   `query_ast.from.name`) match that field at any depth in the tree, because the AST nests.
@@ -171,6 +174,10 @@ pub const SEALED: &[(&str, &str, KeyRule)] = {
         ("space.set", "icon", Space),
         ("space.set", "description", Space),
         ("space.set_roles", "roles.*.name", Space),
+        // not in ENCRYPTION §2.2 by name: `FIELD_RULES` accepts the `roles` column on space.create
+        // and space.set too (the op writes the same row), so a role name there is sealed as well
+        ("space.create", "roles.*.name", Space),
+        ("space.set", "roles.*.name", Space),
         // §2.2 channel.create / channel.set
         ("channel.create", "name", Space),
         ("channel.create", "topic", Space),
@@ -232,7 +239,8 @@ pub const SEALED: &[(&str, &str, KeyRule)] = {
         ("message.edit", "segments", Space),
         ("message.edit", "cw", Space),
         // §2.2 attachment.create, post.attachment, attachment.set: sealed under the key of the
-        // item that lists the file (§3.6's file_key rides along)
+        // item that lists the file (§3.6's file_key rides along). A post's files are sealed under
+        // the post's item key, `Item` (§2.1, §4.6): its id and `I` are made before the files.
         ("attachment.create", "filename", Attached),
         ("attachment.create", "mime", Attached),
         ("attachment.create", "width", Attached),
@@ -241,14 +249,14 @@ pub const SEALED: &[(&str, &str, KeyRule)] = {
         ("attachment.create", "alt_text", Attached),
         ("attachment.create", "waveform", Attached),
         ("attachment.create", "file_key", Attached),
-        ("post.attachment", "filename", Attached),
-        ("post.attachment", "mime", Attached),
-        ("post.attachment", "width", Attached),
-        ("post.attachment", "height", Attached),
-        ("post.attachment", "duration_ms", Attached),
-        ("post.attachment", "alt_text", Attached),
-        ("post.attachment", "waveform", Attached),
-        ("post.attachment", "file_key", Attached),
+        ("post.attachment", "filename", Item),
+        ("post.attachment", "mime", Item),
+        ("post.attachment", "width", Item),
+        ("post.attachment", "height", Item),
+        ("post.attachment", "duration_ms", Item),
+        ("post.attachment", "alt_text", Item),
+        ("post.attachment", "waveform", Item),
+        ("post.attachment", "file_key", Item),
         ("attachment.set", "alt_text", Attached),
         // §2.2 post.create / post.edit
         ("post.create", "title", Item),
@@ -416,6 +424,13 @@ pub const PLAIN_PATHS: &[(&str, &str)] = &[
     ("space.set_roles", "roles.*.id"),
     ("space.set_roles", "roles.*.color"),
     ("space.set_roles", "roles.*.perms"),
+    // not in ENCRYPTION §2.2 by name: the same column on space.create and space.set
+    ("space.create", "roles.*.id"),
+    ("space.create", "roles.*.color"),
+    ("space.create", "roles.*.perms"),
+    ("space.set", "roles.*.id"),
+    ("space.set", "roles.*.color"),
+    ("space.set", "roles.*.perms"),
     ("space.set_permission", "target_type"),
     ("space.set_permission", "target_id"),
     ("space.set_permission", "allow"),
@@ -505,6 +520,10 @@ pub const PLAIN_PATHS: &[(&str, &str)] = &[
     ("message.forward", "forward_snapshot.*.attachments.*.is_spoiler"),
     ("message.edit", "message_id"),
     ("message.edit", "mentions"),
+    // not in ENCRYPTION §2.2 by name: `FIELD_RULES` accepts them on an edit too (they are
+    // immutable once created, §3.3, so they never change a row, but they are plain structure)
+    ("message.edit", "kind"),
+    ("message.edit", "sent_offline"),
     ("message.pin", "message_id"),
     ("message.unpin", "message_id"),
     ("message.delete", "message_id"),
@@ -553,11 +572,14 @@ pub const PLAIN_PATHS: &[(&str, &str)] = &[
     ("post.create", "alerts"),
     ("post.create", "mentions"),
     ("post.create", "keys"),
+    ("post.create", "sent_offline"),
     ("post.create", "poll.options.*.id"),
     ("post.create", "poll.multiple"),
     ("post.create", "poll.closes_at"),
     ("post.edit", "post_id"),
     ("post.edit", "mentions"),
+    ("post.edit", "visibility"),
+    ("post.edit", "sent_offline"),
     ("post.edit", "keys"),
     ("post.set_visibility", "visibility"),
     ("post.set_visibility", "keys"),
@@ -629,9 +651,12 @@ pub const PLAIN_PATHS: &[(&str, &str)] = &[
     ("highlight.reorder", "profile_member_id"),
     ("highlight.reorder", "post_id"),
     ("highlight.reorder", "sort_key"),
-    // §2.2 pref.set: the key is structure (it embeds ids, §2.3); a member state's plain parts
+    // §2.2 pref.set: the key is structure (it embeds ids, §2.3); a member state's plain parts.
+    // `value` itself is plain for the keys the server reads (§2.2, SERVER_READ_PREF_KEYS) and for
+    // a member state, whose words are its `sealed` child; every other key's value is sealed.
     ("pref.set", "device"),
     ("pref.set", "key"),
+    ("pref.set", "value"),
     ("pref.set", "value.at"),
     ("pref.set", "value.clear_on_leave"),
     ("pref.set", "value.audience"),
@@ -650,6 +675,23 @@ pub const PLAIN_PATHS: &[(&str, &str)] = &[
 /// The completeness test checks that these kinds stay out of `CATALOGUE`; the day §4.5's op lands,
 /// the entry moves into [`SEALED`] and the test says so.
 pub const SEALED_AHEAD: &[(&str, &str, KeyRule)] = &[("card.set", "card", KeyRule::Card)];
+
+/// The preference keys the server itself reads (ENCRYPTION §2.2): a notification, ceiling or
+/// sharing rule, or the profile's `members.view`, that the server must enforce. Their value stays
+/// plain; every other key's value is content and is sealed (Private).
+pub const SERVER_READ_PREF_KEYS: &[&str] =
+    &["notify_chat", "share_typing", "share_reads", "follow_ceiling", "members.view"];
+
+/// The prefixed preference keys the server reads (§2.2): `notify_channel:<id>`,
+/// `notify_member:<id>`, `member_subsystem:<id>`, `authorship_front:<id>`.
+pub const SERVER_READ_PREF_PREFIXES: &[&str] =
+    &["notify_channel:", "notify_member:", "member_subsystem:", "authorship_front:"];
+
+/// Whether the server reads this preference's value (and so it must stay plain). An exact match,
+/// not a prefix one: `notify_chat_extra` is an ordinary private preference.
+pub fn server_reads_pref(key: &str) -> bool {
+    SERVER_READ_PREF_KEYS.contains(&key) || SERVER_READ_PREF_PREFIXES.iter().any(|p| key.starts_with(p))
+}
 
 // ─── classification ──────────────────────────────────────────────────────────
 
@@ -694,10 +736,20 @@ fn matches_entry(kind: &str, pattern: &str, concrete: &str) -> bool {
     matches_pattern(pattern, concrete)
 }
 
+/// What the op's `key` says about a preference's value (ENCRYPTION §2.2).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct PrefClass {
+    /// `member_status:<id>`: `at`, `clear_on_leave` and `audience` stay, the words go in
+    /// `value.sealed` (today, at the top of `value`).
+    member_state: bool,
+    /// A key the server reads: its value is plain.
+    server_read: bool,
+}
+
 /// The rule that seals `path` of `kind`, if the table says it is sealed. `pref.set.value` is
-/// private unless this is a member's state, whose words go in `value.sealed` instead.
-fn sealed_rule(kind: &str, path: &str, member_state: bool) -> Option<KeyRule> {
-    if kind == "pref.set" && path == "value" && member_state {
+/// private unless the key makes it plain (a server-read key) or splits it (a member's state).
+fn sealed_rule(kind: &str, path: &str, prefs: PrefClass) -> Option<KeyRule> {
+    if kind == "pref.set" && path == "value" && (prefs.member_state || prefs.server_read) {
         return None;
     }
     SEALED
@@ -708,8 +760,8 @@ fn sealed_rule(kind: &str, path: &str, member_state: bool) -> Option<KeyRule> {
 }
 
 /// Whether `path` of `kind` is deliberately plain (a leaf: its contents are not looked at).
-fn plain_at(kind: &str, path: &str, member_state: bool) -> bool {
-    if kind == "pref.set" && path == "value" && !member_state {
+fn plain_at(kind: &str, path: &str, prefs: PrefClass) -> bool {
+    if kind == "pref.set" && path == "value" && prefs.member_state {
         return false;
     }
     PLAIN_PATHS.iter().any(|(k, pattern)| *k == kind && matches_entry(kind, pattern, path))
@@ -724,14 +776,14 @@ fn join(path: &str, key: &str) -> String {
     if path.is_empty() { key.to_string() } else { format!("{path}.{key}") }
 }
 
-/// Whether this op's payload says a member's state (`pref.set` with a `member_status:*` key,
-/// D-138): its plain parts stay, and `{tags, note, text}` move into `value.sealed`.
-fn is_member_state(kind: &str, payload: &Map<String, Value>) -> bool {
-    kind == "pref.set"
-        && payload
-            .get("key")
-            .and_then(Value::as_str)
-            .is_some_and(|key| key.starts_with(crate::member_state::KEY_PREFIX))
+/// What this op's `key` says about a `pref.set` value (ENCRYPTION §2.2, D-138): a member's state
+/// splits, a key the server reads stays plain, every other key's value is sealed.
+fn pref_class(kind: &str, payload: &Map<String, Value>) -> PrefClass {
+    if kind != "pref.set" {
+        return PrefClass::default();
+    }
+    let key = payload.get("key").and_then(Value::as_str).unwrap_or_default();
+    PrefClass { member_state: key.starts_with(crate::member_state::KEY_PREFIX), server_read: server_reads_pref(key) }
 }
 
 /// The sealed and plain paths of one op's payload (ENCRYPTION §2.2). An unclassified path is an
@@ -748,21 +800,21 @@ pub fn classify(kind: &str, payload: &Value) -> Result<Classified, String> {
     let Some(obj) = payload.as_object() else {
         return Err("the payload must be an object".to_string());
     };
-    let member_state = is_member_state(kind, obj);
+    let prefs = pref_class(kind, obj);
     for (key, value) in obj {
-        walk(kind, key, value, member_state, &mut out)?;
+        walk(kind, key, value, prefs, &mut out)?;
     }
     crate::sort::by(&mut out.sealed, |a, b| a.0.cmp(&b.0));
     crate::sort::ord(&mut out.plain);
     Ok(out)
 }
 
-fn walk(kind: &str, path: &str, value: &Value, member_state: bool, out: &mut Classified) -> Result<(), String> {
-    if let Some(rule) = sealed_rule(kind, path, member_state) {
+fn walk(kind: &str, path: &str, value: &Value, prefs: PrefClass, out: &mut Classified) -> Result<(), String> {
+    if let Some(rule) = sealed_rule(kind, path, prefs) {
         out.sealed.push((path.to_string(), rule));
         return Ok(());
     }
-    if plain_at(kind, path, member_state) {
+    if plain_at(kind, path, prefs) {
         out.plain.push(path.to_string());
         return Ok(());
     }
@@ -772,13 +824,13 @@ fn walk(kind: &str, path: &str, value: &Value, member_state: bool, out: &mut Cla
     match value {
         Value::Object(m) => {
             for (key, child) in m {
-                walk(kind, &join(path, key), child, member_state, out)?;
+                walk(kind, &join(path, key), child, prefs, out)?;
             }
             Ok(())
         }
         Value::Array(items) => {
             for (index, child) in items.iter().enumerate() {
-                walk(kind, &join(path, &element(child, index)), child, member_state, out)?;
+                walk(kind, &join(path, &element(child, index)), child, prefs, out)?;
             }
             Ok(())
         }
@@ -798,20 +850,20 @@ fn walk_query_node(kind: &str, path: &str, value: &Value, out: &mut Classified) 
         if key == "value" {
             // the one path whose class the node's own `op` decides
             if word {
-                let rule =
-                    sealed_rule(kind, &at, false).ok_or_else(|| format!("{kind}: no class for payload path {at}"))?;
+                let rule = sealed_rule(kind, &at, PrefClass::default())
+                    .ok_or_else(|| format!("{kind}: no class for payload path {at}"))?;
                 out.sealed.push((at, rule));
             } else {
-                if !plain_at(kind, &at, false) {
+                if !plain_at(kind, &at, PrefClass::default()) {
                     return Err(format!("{kind}: no class for payload path {at}"));
                 }
                 out.plain.push(at);
             }
             continue;
         }
-        if let Some(rule) = sealed_rule(kind, &at, false) {
+        if let Some(rule) = sealed_rule(kind, &at, PrefClass::default()) {
             out.sealed.push((at, rule));
-        } else if plain_at(kind, &at, false) {
+        } else if plain_at(kind, &at, PrefClass::default()) {
             out.plain.push(at);
         } else if let Some(items) = child.as_array() {
             for (index, item) in items.iter().enumerate() {
@@ -1181,12 +1233,14 @@ mod tests {
             (
                 "space.create",
                 json!({"kind":"internal","name":"The Lanterns","icon":"home","color":"#7A5C3E",
-                "description":"Our home.","settings":{"slow_mode_s":0}}),
+                "description":"Our home.","settings":{"slow_mode_s":0},
+                "roles":[{"id":"mod","name":"Moderator","color":"#335577","perms":["view"]}]}),
             ),
             (
                 "space.set",
                 json!({"name":"The Lanterns","icon":"home","color":"#7A5C3E","description":"Our home.",
-                "settings":{"slow_mode_s":30}}),
+                "settings":{"slow_mode_s":30},
+                "roles":[{"id":"mod","name":"Moderator","color":"#335577","perms":["view"]}]}),
             ),
             ("space.delete", json!({})),
             ("space.restore", json!({})),
@@ -1283,7 +1337,7 @@ mod tests {
             ),
             (
                 "message.edit",
-                json!({"message_id":"msg_1","text":"Morning, all!","entities":[],
+                json!({"message_id":"msg_1","kind":"text","sent_offline":false,"text":"Morning, all!","entities":[],
                 "segments":[{"offset":0,"length":13,"authors":["mem_kai"]}],"cw":null,"mentions":[]}),
             ),
             ("message.delete", json!({"message_id":"msg_1"})),
@@ -1319,6 +1373,7 @@ mod tests {
                 json!({"kind":"entry","authors":["mem_kai"],"title":"A morning","text":"Sun through the blinds.",
                 "entities":[],"mood":"calm","tags":["journal"],"cw":null,"visibility":{"mode":"private"},
                 "reply_to":"pst_0","quote":{"post_id":"pst_2"},"repost_of":"pst_3","attachments":["att_5"],
+                "sent_offline":false,
                 "poll":{"question":"Tea?","options":[{"id":"a","text":"Yes"},{"id":"b","text":"No"}],
                 "multiple":false,"closes_at":1790003600000i64},"alerts":"delayed",
                 "mentions":[{"type":"member","id":"mem_june"}],
@@ -1328,7 +1383,8 @@ mod tests {
             (
                 "post.edit",
                 json!({"post_id":"pst_1","title":"A morning","text":"Sun through the blinds, again.",
-                "entities":[],"mood":null,"tags":[],"cw":null,"mentions":[],
+                "entities":[],"mood":null,"tags":[],"cw":null,"mentions":[],"visibility":{"mode":"friends"},
+                "sent_offline":false,
                 "keys":{"kid_item":[["kid_audience","wrap2"]]}}),
             ),
             ("post.delete", json!({})),
@@ -1420,6 +1476,19 @@ mod tests {
             ("stage.save", json!({"name":"Morning pages","definition":{"post_id":"pst_1","sections":[]}})),
             ("stage.delete", json!({})),
             ("pref.set", json!({"device":"dev_1","key":"bookmark:pst_1","value":true})),
+            // §2.2: the keys the server reads keep their value plain
+            ("pref.set", json!({"device":"","key":"notify_chat","value":"mentions"})),
+            ("pref.set", json!({"device":"","key":"notify_channel:chg_general","value":"all"})),
+            ("pref.set", json!({"device":"","key":"notify_member:mem_kai","value":{"mentions":"always"}})),
+            ("pref.set", json!({"device":"","key":"share_typing","value":false})),
+            ("pref.set", json!({"device":"","key":"share_reads","value":false})),
+            ("pref.set", json!({"device":"","key":"follow_ceiling","value":{"mode":"friends"}})),
+            ("pref.set", json!({"device":"","key":"member_subsystem:mem_kai","value":"grp_fronters"})),
+            ("pref.set", json!({"device":"","key":"authorship_front:frt_body","value":"front"})),
+            ("pref.set", json!({"device":"","key":"members.view","value":{"pills":"first","flat":false}})),
+            // every other key is content, even one that only looks like a server-read key
+            ("pref.set", json!({"device":"","key":"theme","value":"latte"})),
+            ("pref.set", json!({"device":"","key":"notify_chat_extra","value":"all"})),
             (
                 "pref.set",
                 json!({"device":"","key":"member_status:mem_kai","value":{"at":1790000000000i64,
@@ -1488,23 +1557,6 @@ mod tests {
         for (kind, pattern) in PLAIN_PATHS {
             let occurs = paths.get(kind).is_some_and(|p| p.iter().any(|path| matches_entry(kind, pattern, path)));
             assert!(occurs, "PLAIN_PATHS names {kind} {pattern}, which no payload of that kind can carry");
-        }
-    }
-
-    /// A field a create/set kind may carry is classified for the kind that carries it (`*.set`
-    /// shares its create kind's list, minus the create-only fields).
-    #[test]
-    fn every_settable_field_is_classified() {
-        for spec in CATALOGUE {
-            for field in spec.fields {
-                let covered = SEALED
-                    .iter()
-                    .map(|(kind, path, _)| (*kind, *path))
-                    .chain(PLAIN_PATHS.iter().copied())
-                    .filter(|(kind, _)| op::spec(kind).is_some_and(|other| other.fields == spec.fields))
-                    .any(|(_, path)| path == *field || path.starts_with(&format!("{field}.")));
-                assert!(covered, "{} field {field} has no class", spec.kind);
-            }
         }
     }
 
@@ -1603,6 +1655,283 @@ mod tests {
         let err = classify("member.set", &json!({"nickname":"Kai"})).unwrap_err();
         assert!(err.contains("nickname"), "{err}");
         assert!(classify("not.a.kind", &json!({})).is_err());
+    }
+
+    /// §2.2: a preference the server reads keeps its value plain, so the server can enforce the
+    /// rule it sets; every other preference is content.
+    #[test]
+    fn server_read_pref_keys_stay_plain() {
+        for key in [
+            "notify_chat",
+            "notify_channel:chg_general",
+            "notify_member:mem_kai",
+            "share_typing",
+            "share_reads",
+            "follow_ceiling",
+            "member_subsystem:mem_kai",
+            "authorship_front:frt_body",
+            "members.view",
+        ] {
+            let pref = json!({"device": "", "key": key, "value": {"a": 1}});
+            let c = classify("pref.set", &pref).unwrap();
+            assert!(c.sealed.is_empty(), "{key} is server-read: {:?}", c.sealed);
+            assert_eq!(c.plain, vec!["device", "key", "value"], "{key}");
+        }
+        for key in ["theme", "bookmark:pst_1", "notify_chat_extra", "notify_channels:x", "share_typing2"] {
+            let pref = json!({"device": "", "key": key, "value": {"a": 1}});
+            let c = classify("pref.set", &pref).unwrap();
+            assert_eq!(c.sealed, vec![("value".to_string(), KeyRule::Private)], "{key}");
+            assert_eq!(c.plain, vec!["device", "key"], "{key}");
+        }
+    }
+
+    /// §2.1: a post's files are sealed under the post's item key; a chat's under the chat's key.
+    #[test]
+    fn post_files_seal_under_the_posts_item_key() {
+        let file = json!({"blob_hash": "h", "size": 1, "is_spoiler": false, "filename": "a.png",
+            "mime": "image/png", "alt_text": "", "file_key": "env"});
+        let post = classify("post.attachment", &file).unwrap();
+        assert_eq!(post.sealed.len(), 4, "{:?}", post.sealed);
+        assert!(post.sealed.iter().all(|(_, rule)| *rule == KeyRule::Item), "{:?}", post.sealed);
+        let chat = classify("attachment.create", &file).unwrap();
+        assert!(chat.sealed.iter().all(|(_, rule)| *rule == KeyRule::Attached), "{:?}", chat.sealed);
+        assert!(
+            classify("attachment.set", &json!({"alt_text": "A page"}))
+                .unwrap()
+                .sealed
+                .iter()
+                .all(|(_, r)| *r == KeyRule::Attached)
+        );
+    }
+
+    /// Fields a kind accepts that `KindSpec.fields` and `FIELD_RULES` do not expose: transcribed
+    /// from `op::payload_shape`'s match arms, the front parsers and DATA_MODEL §3, because `op.rs`
+    /// has no data form for them. Every one must appear in that kind's samples.
+    const SHAPE_FIELDS: &[(&str, &[&str])] = &[
+        (
+            "attachment.create",
+            &[
+                "blob_hash",
+                "thumb_blob_hash",
+                "filename",
+                "mime",
+                "size",
+                "width",
+                "height",
+                "duration_ms",
+                "alt_text",
+                "waveform",
+                "file_key",
+            ],
+        ),
+        (
+            "post.attachment",
+            &[
+                "blob_hash",
+                "thumb_blob_hash",
+                "filename",
+                "mime",
+                "size",
+                "width",
+                "height",
+                "duration_ms",
+                "alt_text",
+                "waveform",
+                "file_key",
+            ],
+        ),
+        ("attachment.set", &["alt_text"]),
+        ("bucket.assign", &["follower_account_id"]),
+        ("bucket.unassign", &["follower_account_id"]),
+        ("channel.create", &["avatar_blob"]),
+        ("channel.set_permission", &["target_type", "target_id", "allow", "deny"]),
+        ("checklist.set", &["message_id", "item_id", "done", "member_id"]),
+        ("field.set_value", &["member_id", "field_id", "value"]),
+        ("follow.end", &["by_account_id"]),
+        ("follow.request", &["follower_account_id", "target_account_id"]),
+        ("follow.set_ceiling", &["ceiling"]),
+        ("follow.set_prefs", &["prefs"]),
+        ("front.add", &["entry", "position", "based_on", "notify", "note"]),
+        ("front.amend", &["target_op_id", "occurred_at", "entries", "note"]),
+        (
+            "front.change",
+            &[
+                "action",
+                "entries",
+                "entry",
+                "subject_type",
+                "subject_id",
+                "layer_id",
+                "is_primary",
+                "position",
+                "based_on",
+                "notify",
+                "target_op_id",
+                "occurred_at",
+                "effective_at",
+                "history_only",
+                "note",
+            ],
+        ),
+        (
+            "front.define",
+            &["name", "follow_source", "authorship_layers", "notification_layers", "purpose_layers", "deleted"],
+        ),
+        ("front.layer", &["layer_id", "name", "level", "deleted"]),
+        ("front.remove", &["subject_type", "subject_id", "based_on", "notify", "note"]),
+        ("front.retract", &["target_op_id"]),
+        ("front.review_resolve", &["review_id", "resolution"]),
+        ("front.switch", &["entries", "based_on", "notify", "note"]),
+        ("front.unretract", &["target_op_id"]),
+        ("front.update", &["subject_type", "subject_id", "level", "is_primary", "position", "based_on", "note"]),
+        ("group.add_member", &["member_id"]),
+        ("group.remove_member", &["member_id"]),
+        ("handover.ack", &["message_id", "member_id"]),
+        ("highlight.add", &["profile_member_id", "post_id"]),
+        ("highlight.remove", &["profile_member_id", "post_id"]),
+        ("highlight.reorder", &["profile_member_id", "post_id", "sort_key"]),
+        ("list.add", &["member_id"]),
+        ("list.remove", &["member_id"]),
+        ("message.delete", &["message_id"]),
+        ("message.edit", &["message_id", "mentions"]),
+        ("message.forward", &["forward_of_id", "forward_snapshot", "mentions", "quote"]),
+        ("message.pin", &["message_id"]),
+        ("message.poll_close", &["channel_id"]),
+        ("message.poll_tally", &["channel_id", "counts", "voters"]),
+        ("message.restore", &["message_id"]),
+        (
+            "message.send",
+            &[
+                "channel_id",
+                "authors",
+                "reply_to",
+                "quote",
+                "visibility",
+                "attachments",
+                "mentions",
+                "poll",
+                "handover",
+            ],
+        ),
+        ("message.unpin", &["message_id"]),
+        ("poll.nudge", &["member_ids", "by_member_id"]),
+        ("poll.vote", &["member_id", "choices"]),
+        (
+            "post.create",
+            &[
+                "kind",
+                "authors",
+                "reply_to",
+                "quote",
+                "repost_of",
+                "attachments",
+                "visibility",
+                "alerts",
+                "mentions",
+                "keys",
+                "author_cards",
+            ],
+        ),
+        ("post.edit", &["post_id", "mentions", "keys"]),
+        ("post.poll_tally", &["counts", "voters"]),
+        ("post.react", &["target_type", "target_id", "emoji", "member_id"]),
+        ("post.set_visibility", &["visibility", "keys"]),
+        ("post.unreact", &["target_type", "target_id", "emoji", "member_id"]),
+        ("pref.set", &["device", "key", "value"]),
+        ("reaction.add", &["target_type", "target_id", "emoji", "member_id"]),
+        ("reaction.remove", &["target_type", "target_id", "emoji", "member_id"]),
+        ("read.mark", &["channel_id", "message_id", "message_at", "reader_member_id"]),
+        ("read.set", &["channel_id", "message_id", "message_at", "reader_member_id"]),
+        ("space.join", &["account_id"]),
+        ("space.leave", &["account_id"]),
+        ("space.set_permission", &["target_type", "target_id", "allow", "deny"]),
+        ("space.set_role", &["account_id", "role"]),
+        ("space.set_roles", &["roles"]),
+        ("space.set_sharing", &["member_names", "fronts", "fronts_delay_min"]),
+    ];
+
+    /// §2.2/`payload_shape`: fields `FIELD_RULES` names for a table but a kind refuses.
+    const REFUSED: &[(&str, &str)] = &[
+        ("message.edit", "poll"),
+        ("message.edit", "handover"),
+        ("message.forward", "handover"),
+        ("post.edit", "poll"),
+        ("channel.set", "kind"),
+        ("channel.set", "special"),
+        ("member.set", "is_self"),
+        ("field.set_def", "type"),
+        ("space.set", "kind"),
+    ];
+
+    /// Every concrete path the kind's samples classify, sealed and plain.
+    fn emitted(kind: &str) -> Vec<String> {
+        let mut paths = Vec::new();
+        for (sample_kind, payload) in samples() {
+            if sample_kind != kind {
+                continue;
+            }
+            let classified = classify(kind, &payload).unwrap_or_else(|e| panic!("{kind}: {e}\npayload {payload}"));
+            paths.extend(classified.sealed.into_iter().map(|(path, _)| path));
+            paths.extend(classified.plain);
+        }
+        paths
+    }
+
+    /// Every field a kind accepts (its `*_FIELDS` list, `FIELD_RULES`, and the shapes
+    /// `payload_shape` checks) — per kind, because Append and Special kinds have no field list.
+    fn accepted_fields(spec: &op::KindSpec) -> BTreeSet<&str> {
+        let mut fields: BTreeSet<&str> = BTreeSet::new();
+        for field in spec.fields {
+            if spec.action == op::Action::Set && spec.create_only.contains(field) {
+                continue;
+            }
+            fields.insert(field);
+        }
+        // `validate` restricts a Create/Set payload to this list already; `payload_shape`'s
+        // FIELD_RULES add fields only where there is no allowlist (Append and Revise).
+        if matches!(spec.action, op::Action::Append | op::Action::Revise) {
+            for (table, field, _) in op::FIELD_RULES {
+                if *table == spec.table && !REFUSED.contains(&(spec.kind, field)) {
+                    fields.insert(field);
+                }
+            }
+        }
+        for (kind, names) in SHAPE_FIELDS {
+            if *kind == spec.kind {
+                fields.extend(names.iter().copied());
+            }
+        }
+        fields
+    }
+
+    /// A field a kind may carry has a class for that kind (not one borrowed from a kind with the
+    /// same field list).
+    #[test]
+    fn every_accepted_field_is_classified() {
+        for spec in CATALOGUE {
+            for field in accepted_fields(spec) {
+                let covered = SEALED
+                    .iter()
+                    .filter(|(kind, _, _)| *kind == spec.kind)
+                    .map(|(_, path, _)| *path)
+                    .chain(PLAIN_PATHS.iter().filter(|(kind, _)| *kind == spec.kind).map(|(_, path)| *path))
+                    .any(|path| path == field || path.starts_with(&format!("{field}.")));
+                assert!(covered, "{} field {field} has no class", spec.kind);
+            }
+        }
+    }
+
+    /// Every field a kind's schema accepts is in that kind's samples, so the completeness walk
+    /// above really visits it.
+    #[test]
+    fn every_field_a_kind_accepts_is_in_its_samples() {
+        for spec in CATALOGUE {
+            let paths = emitted(spec.kind);
+            for field in accepted_fields(spec) {
+                let carried = paths.iter().any(|path| path == field || path.starts_with(&format!("{field}.")));
+                assert!(carried, "{}: the samples never carry the field {field}", spec.kind);
+            }
+        }
     }
 
     fn parts<'a>(
