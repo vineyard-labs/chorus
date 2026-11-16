@@ -86,15 +86,15 @@ pub struct Counted {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub edges: BTreeMap<Effect, Vec<Edge>>,
     /// `present` is resolved per purpose (§5.3 step 4), which §1.3's `Effect` key cannot express:
-    /// one list per purpose, beside `edges`. I1 stores it so the per-subsystem `present` switch
-    /// (§5.6) has its answer; the keying is a report note.
+    /// one list per purpose, beside `edges`, so the per-subsystem `present` switch (§5.6) has its
+    /// answer.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub present_edges: BTreeMap<String, Vec<Edge>>,
     /// Own display: `here`, then `shown` edges.
     pub shown: Pool,
     /// front → purpose → its pool, for every front stage 2 resolved. §1.3's `present` is one map
     /// per purpose; the default speaker and the readers read a named front's pool as well as
-    /// Body's, so the front is part of the key (Q6).
+    /// Body's, so the front is part of the key.
     pub present: BTreeMap<String, BTreeMap<String, Pool>>,
     /// `one_shown` scope `fronts`: front id → hidden (§1.6). I1: `Contains` turns `one_shown`
     /// off, so this is empty until I4's general rows and the Φ₃ pass.
@@ -726,7 +726,7 @@ struct Link {
 
 /// §3.6: among an explicit row link control (`ends`, delete, restore) and a pref write, the
 /// greatest clock wins; a pref-sourced row carries no link clock of its own, so the pref decides
-/// it. I1 omits §3.6's smaller-op-id tie-break, which needs the winning op id (report note).
+/// it. An equal clock is decided by the smaller op id ([`link_after`]).
 ///
 /// Today's `with_parts` only expands a group whose kind is `subsystem` and that is not deleted, so
 /// a pref naming any other group is no link at all; an explicit row expands whatever live group

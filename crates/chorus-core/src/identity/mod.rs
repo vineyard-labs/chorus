@@ -616,8 +616,8 @@ pub struct Relation {
     /// Effect overrides, kept independently by LWW-F (§3.2). The per-subsystem switches are these.
     #[serde(default)]
     pub effects: Effects,
-    /// §9.2's condition. I1 has no condition grammar and never evaluates one; a row that carries
-    /// one is treated as unconditional (`// SPEC QUESTION` in the report).
+    /// §9.2's condition. I1 has no grammar to evaluate one, and an unevaluated condition is not
+    /// true (§5.3 step 1): a row that carries one is inactive until I4 (§9.4).
     #[serde(default)]
     pub condition: Option<Value>,
     /// The first accepted creation seq (exclusivity visit order, §5.3 step 2); null while pending.
