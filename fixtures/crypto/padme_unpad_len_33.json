@@ -1,0 +1,11 @@
+{
+  "args": [
+    "YYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  ],
+  "description": "33 bytes is not a padded size: pad of one byte is 32",
+  "expect": {
+    "error": true,
+    "message": "bad_padding"
+  },
+  "fn": "seal_unpad"
+}
