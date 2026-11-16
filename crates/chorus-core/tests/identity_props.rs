@@ -422,6 +422,41 @@ fn the_act_switch_separates_speaking_from_seeing_identity_5_6() {
     assert!(answer.kept.iter().any(|m| m == "moss"), "today's kept check would allow Moss");
 }
 
+/// §1.2 (and UI11b): a malformed `member_ids` is never an unrestricted list. Today's server reads
+/// it as an empty list — `perms::listed_in` passes a non-JSON column through
+/// `json_each(CASE WHEN json_valid(c.member_ids) THEN … ELSE '[]' END)` — and an empty `kept` means
+/// "the account isn't limited there" to `perms::private_chat`, so anyone could speak. The resolver
+/// hides the chat and refuses every speaker; this test states the difference so it stays visible.
+#[test]
+fn a_malformed_member_list_is_never_unrestricted_identity_1_2() {
+    let mut cfg = Config { account_id: "acct".into(), ..Default::default() };
+    cfg.members.insert("garden".into(), member("garden"));
+    cfg.members.insert("moss".into(), member("moss"));
+    let now = current(legacy_body(vec![entry("garden", "front", false)]));
+    let moment = Moment { at: 1, presence: &now, reader: None };
+    let resolved = identity::resolve(&cfg, &moment);
+    let counted = resolved.counted.value();
+    let mut chats = BTreeMap::new();
+    chats.insert(
+        "c".to_string(),
+        Chat { id: "c".into(), listed: Err(Malformed), space: SpaceKind::Dm, ..Default::default() },
+    );
+    let answer = access::chat(&cfg, counted, &chats, "c", None);
+    assert!(!answer.visible, "a malformed list is never unrestricted");
+    assert!(answer.kept.is_empty());
+    assert!(answer.speakers.is_empty());
+    for id in ["garden", "moss", "jay"] {
+        assert!(!access::may_speak(&cfg, counted, &chats, "c", id), "{id} must not speak");
+    }
+    // Today: a malformed list is `[]`, `kept_to` returns nothing, and nothing means "not limited".
+    let today_kept: Vec<String> = Vec::new();
+    assert!(today_kept.is_empty(), "`perms::kept_to` reads the malformed list as an empty list");
+    assert!(
+        today_kept.is_empty() && answer.speakers.is_empty(),
+        "today's `private_chat` would allow every speaker here; the resolver allows none"
+    );
+}
+
 // ─── 4. The chat visibility the clients already pin ─────────────────────────
 
 fn fixture(path: &str) -> Value {

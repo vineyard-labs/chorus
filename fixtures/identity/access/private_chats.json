@@ -294,7 +294,9 @@
         "sm": { "id": "sm", "kind": "text", "space": "shared", "listed": ["moss"] },
         "open": { "id": "open", "kind": "text", "space": "dm", "listed": [] },
         "t": { "id": "t", "kind": "thread", "space": "dm", "listed": [], "thread_parent_channel": "open" },
-        "orphan": { "id": "orphan", "kind": "thread", "space": "dm", "listed": [] }
+        "orphan": { "id": "orphan", "kind": "thread", "space": "dm", "listed": [] },
+        "tc1": { "id": "tc1", "kind": "thread", "space": "dm", "listed": [], "thread_parent_channel": "tc2" },
+        "tc2": { "id": "tc2", "kind": "thread", "space": "dm", "listed": [], "thread_parent_channel": "tc1" }
       },
       "expect": {
         "counted": {
@@ -391,7 +393,32 @@
               "closed_for_us": false,
               "why": [{ "default": { "rule": "thread_parent" } }]
             }
-          }
+          },
+          {
+            "call": "chat",
+            "channel": "tc1",
+            "expect": {
+              "visible": false,
+              "kept": [],
+              "speakers": [],
+              "closed_for_us": false,
+              "why": [
+                { "default": { "rule": "thread_parent" } },
+                { "default": { "rule": "thread_parent" } },
+                { "closed_cycle": { "members": ["tc1"] } }
+              ]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "gone",
+            "expect": { "visible": false, "kept": [], "speakers": [], "closed_for_us": false, "why": [] }
+          },
+          { "call": "may_speak", "channel": "mm", "member": "garden", "expect": false },
+          { "call": "may_speak", "channel": "md", "member": "garden", "expect": false },
+          { "call": "may_speak", "channel": "orphan", "member": "garden", "expect": false },
+          { "call": "may_speak", "channel": "tc1", "member": "garden", "expect": false },
+          { "call": "may_speak", "channel": "gone", "member": "garden", "expect": false }
         ]
       }
     },
@@ -509,7 +536,10 @@
               "closed_for_us": false,
               "why": [{ "default": { "rule": "thread_parent" } }, { "default": { "rule": "archived_channel" } }]
             }
-          }
+          },
+          { "call": "may_speak", "channel": "ca", "member": "garden", "expect": false },
+          { "call": "may_speak", "channel": "cx", "member": "garden", "expect": false },
+          { "call": "may_speak", "channel": "t", "member": "garden", "expect": false }
         ]
       }
     }

@@ -138,10 +138,25 @@ impl ChatAccess {
     }
 }
 
+/// An answer, and whether the chat could be read at all. `chat` reports the answer; `may_speak`
+/// must not read an unreadable chat's empty speaker list as "not limited" (§1.2: a malformed list
+/// is never unrestricted, and a thread is as private as its parent).
+struct Answer {
+    access: ChatAccess,
+    determined: bool,
+}
+
+impl Answer {
+    /// A chat whose access cannot be read: hidden, nobody kept, nobody may speak.
+    fn unknown(why: Vec<Reason>) -> Answer {
+        Answer { access: ChatAccess::hidden(why), determined: false }
+    }
+}
+
 /// §1.3 stage 4: what one account sees in one channel. `reader` is "Read as" (devices only).
 pub fn chat(cfg: &Config, c: &Counted, chats: &Chats, channel: &str, reader: Option<&str>) -> ChatAccess {
     let mut seen = BTreeSet::new();
-    chat_at(cfg, c, chats, channel, reader, &mut seen)
+    chat_at(cfg, c, chats, channel, reader, &mut seen).access
 }
 
 fn chat_at(
@@ -151,29 +166,29 @@ fn chat_at(
     channel: &str,
     reader: Option<&str>,
     seen: &mut BTreeSet<String>,
-) -> ChatAccess {
+) -> Answer {
     if !seen.insert(channel.to_string()) {
         // A thread whose parent chain returns to it: never visible, never a loop.
-        return ChatAccess::hidden(vec![Reason::ClosedCycle { members: vec![channel.to_string()] }]);
+        return Answer::unknown(vec![Reason::ClosedCycle { members: vec![channel.to_string()] }]);
     }
     let Some(chat) = chats.get(channel) else {
         // Not loaded (or gone): nothing to show. §2: `CurrentView` answers the same for a channel
         // its query did not find.
-        return ChatAccess::hidden(Vec::new());
+        return Answer::unknown(Vec::new());
     };
     if chat.archived || chat.deleted {
         // `search_view::CurrentView::channel` requires `deleted_at IS NULL AND archived_at IS NULL`
         // on the channel before anything else; nothing is kept, spoken or shown.
         let rule = if chat.deleted { "deleted_channel" } else { "archived_channel" };
-        return ChatAccess::hidden(vec![Reason::Default { rule }]);
+        return Answer::unknown(vec![Reason::Default { rule }]);
     }
     if chat.kind == ChannelKind::Thread {
         let Some(parent) = &chat.thread_parent_channel else {
-            return ChatAccess::hidden(vec![Reason::Default { rule: "thread_parent" }]);
+            return Answer::unknown(vec![Reason::Default { rule: "thread_parent" }]);
         };
-        let mut access = chat_at(cfg, c, chats, parent, reader, seen);
-        access.why.insert(0, Reason::Default { rule: "thread_parent" });
-        return access;
+        let mut answer = chat_at(cfg, c, chats, parent, reader, seen);
+        answer.access.why.insert(0, Reason::Default { rule: "thread_parent" });
+        return answer;
     }
 
     let malformed = chat.listed.is_err();
@@ -250,14 +265,17 @@ fn chat_at(
         }
     };
     why.extend(decision);
-    ChatAccess { visible, kept, speakers, closed_for_us: false, why }
+    Answer { access: ChatAccess { visible, kept, speakers, closed_for_us: false, why }, determined: !malformed }
 }
 
 /// §1.3 stage 4: may `member` speak in `channel`? Empty speakers = not limited (today's
-/// `private_chat` allows everyone when the chat is kept to nobody).
+/// `private_chat` allows everyone when the chat is kept to nobody) — but only for a chat whose
+/// member list could be read at all: a malformed list, an unknown channel or a broken thread
+/// answers nobody.
 pub fn may_speak(cfg: &Config, c: &Counted, chats: &Chats, channel: &str, member: &str) -> bool {
-    let access = chat(cfg, c, chats, channel, None);
-    access.speakers.is_empty() || access.speakers.iter().any(|m| m == member)
+    let mut seen = BTreeSet::new();
+    let answer = chat_at(cfg, c, chats, channel, None, &mut seen);
+    answer.determined && (answer.access.speakers.is_empty() || answer.access.speakers.iter().any(|m| m == member))
 }
 
 /// §1.3 stage 4 / D-102, D-103: the members whose messages sit on our side when `speakers` speak.
