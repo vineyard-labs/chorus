@@ -30,18 +30,53 @@ fn content(len: usize) -> Vec<u8> {
     out
 }
 
+/// A temporary directory that removes itself when the test ends, pass or fail. A database inside it
+/// must be closed first — Windows will not delete an open file — so it is created before anything
+/// that opens one and therefore drops last. A short retry covers a runtime task that lets go of its
+/// `AppState` (and the database with it) a moment after the test returns.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> TempDir {
+        let path = std::env::temp_dir().join(format!("{prefix}-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&path).unwrap();
+        TempDir(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        for _ in 0..40 {
+            if std::fs::remove_dir_all(&self.0).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // a failed cleanup must never panic in a destructor (that aborts the whole test binary)
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 struct Server {
     base: String,
     state: app::AppState,
-    data: std::path::PathBuf,
+    /// The task serving it: aborted at the end so its `AppState` (and the database) is let go before
+    /// the directory is removed.
+    serving: tokio::task::JoinHandle<()>,
+    /// Removed last: the fields above must be closed first (see [`TempDir`]).
+    dir: TempDir,
 }
 
 impl Server {
     async fn new(cfg: Config) -> Self {
-        let data = std::env::temp_dir().join(format!("chorus-operator-{}", rand::random::<u64>()));
-        std::fs::create_dir_all(&data).unwrap();
+        let dir = TempDir::new("chorus-operator");
+        let data = dir.path().to_path_buf();
         let mut cfg = cfg;
-        cfg.server.data_dir = data.clone();
+        cfg.server.data_dir = data;
         cfg.security.webhook_targets = Some(WebhookTargets::Any);
         let mut conn = db::open(&cfg.db_path()).unwrap();
         db::migrate(&mut conn).unwrap();
@@ -70,8 +105,8 @@ impl Server {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
         let serving = state.clone();
-        tokio::spawn(async move { axum::serve(listener, app::router(serving)).await.unwrap() });
-        Server { base, state, data }
+        let serving = tokio::spawn(async move { axum::serve(listener, app::router(serving)).await.unwrap() });
+        Server { base, state, serving, dir }
     }
 
     fn conn(&self) -> chorus_server::db::Guard<'_> {
@@ -85,9 +120,11 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        // the spawned server may still hold the database file; a failed cleanup must never panic
-        // in a destructor (that aborts the whole test binary on Windows)
-        let _ = std::fs::remove_dir_all(&self.data);
+        // stop the background tasks and the listener, so the database is let go before the data
+        // directory goes (fields drop in order, and `dir` is last); the retry in `TempDir` covers
+        // the moment the aborted task takes to release its `AppState`
+        self.state.shutdown();
+        self.serving.abort();
     }
 }
 
@@ -229,7 +266,7 @@ async fn an_upload_over_the_quota_is_refused_with_quota_and_keeps_what_is_stored
     assert_eq!(s.usage(ALICE), (600 * 1024, 1), "nothing was charged");
     let stored: i64 = s.conn().query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&digest], |r| r.get(0)).unwrap();
     assert_eq!(stored, 0, "no blob row for the refused upload");
-    let dest = s.data.join("blobs").join(&digest[..2]).join(&digest[2..4]).join(&digest);
+    let dest = s.dir.path().join("blobs").join(&digest[..2]).join(&digest[2..4]).join(&digest);
     assert!(!dest.exists() && !dest.with_extension("part").exists(), "no file was left behind");
 
     // what was already stored is untouched and still readable
@@ -502,8 +539,8 @@ async fn a_new_device_cannot_enrol_on_a_suspended_account() {
 /// not about an existing account and are unaffected.
 #[test]
 fn the_cli_refuses_a_device_invite_for_a_suspended_account() {
-    let root = std::env::temp_dir().join(format!("chorus-operator-cli-{}", rand::random::<u64>()));
-    let data = root.join("data");
+    let root = TempDir::new("chorus-operator-cli");
+    let data = root.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     {
         let mut c = db::open(&data.join("chorus.db")).unwrap();
@@ -514,7 +551,7 @@ fn the_cli_refuses_a_device_invite_for_a_suspended_account() {
         assert!(accounts::suspend(&c, ALICE, "test", 1).unwrap());
     }
     std::fs::write(
-        root.join("chorus.toml"),
+        root.path().join("chorus.toml"),
         format!(
             "[server]\ndata_dir = '{}'\npublic_url = 'https://example.invalid'\n",
             data.to_string_lossy().replace('\\', "/")
@@ -524,7 +561,7 @@ fn the_cli_refuses_a_device_invite_for_a_suspended_account() {
     let run = |args: &[&str]| {
         std::process::Command::new(env!("CARGO_BIN_EXE_chorus-server"))
             .arg("--config")
-            .arg(root.join("chorus.toml"))
+            .arg(root.path().join("chorus.toml"))
             .args(args)
             .output()
             .unwrap()
@@ -540,15 +577,13 @@ fn the_cli_refuses_a_device_invite_for_a_suspended_account() {
     let unknown = run(&["invite", "--kind", "device", "--account", "nobody"]);
     assert!(!unknown.status.success());
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("no account nobody"));
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Suspend and resume are idempotent, survive a restart and a backup, and leave a record.
 #[tokio::test]
 async fn suspension_survives_a_restart_and_a_backup_and_is_logged_once_per_change() {
-    let root = std::env::temp_dir().join(format!("chorus-operator-db-{}", rand::random::<u64>()));
-    std::fs::create_dir_all(&root).unwrap();
-    let path = root.join("chorus.db");
+    let root = TempDir::new("chorus-operator-db");
+    let path = root.path().join("chorus.db");
     let mut conn = db::open(&path).unwrap();
     db::migrate(&mut conn).unwrap();
     conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
@@ -556,7 +591,7 @@ async fn suspension_survives_a_restart_and_a_backup_and_is_logged_once_per_chang
     assert!(accounts::suspend(&conn, "a", "abuse", 10).unwrap());
     assert!(!accounts::suspend(&conn, "a", "second reason", 20).unwrap(), "idempotent");
     assert_eq!(accounts::status(&conn, "a").unwrap().unwrap().reason, "abuse", "the first stands");
-    let backup = root.join("backup.db");
+    let backup = root.path().join("backup.db");
     db::backup_to(&conn, &backup).unwrap();
     drop(conn);
 
@@ -575,7 +610,6 @@ async fn suspension_survives_a_restart_and_a_backup_and_is_logged_once_per_chang
     assert_eq!(actions, ["resume", "suspend"]);
     drop(copy);
     drop(conn);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A suspension is invisible to everyone else: a pending reveal still fires with the same text and
