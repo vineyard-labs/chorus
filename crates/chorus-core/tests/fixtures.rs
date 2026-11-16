@@ -52,6 +52,7 @@ const SEAL_ONLY: &[&str] = &[
     "seal_verify",
     "seal_file_seal",
     "seal_file_open",
+    "seal_op_open",
 ];
 
 fn call(f: &str, a: &[Value]) -> Result<String, String> {
@@ -139,6 +140,11 @@ fn call(f: &str, a: &[Value]) -> Result<String, String> {
         "seal_unpad" => api::seal_unpad(&s(a, 0)),
         "seal_ad" => api::seal_ad(&s(a, 0)),
         "seal_classes" => api::seal_classes(&s(a, 0)),
+        "seal_op_plan" => api::seal_op_plan(&s(a, 0), &s(a, 1)),
+        "seal_op_finish" => api::seal_op_finish(&s(a, 0), &s(a, 1)),
+        #[cfg(feature = "seal")]
+        "seal_op_open" => api::seal_op_open(&s(a, 0), &s(a, 1), &s(a, 2)),
+        "seal_op_check" => api::seal_op_check(&s(a, 0)),
         "seal_classify" => api::seal_classify(&s(a, 0)),
         "seal_coordinates" => api::seal_coordinates(&s(a, 0), &s(a, 1)),
         "seal_bound" => api::seal_bound(&s(a, 0), &s(a, 1), &s(a, 2)),

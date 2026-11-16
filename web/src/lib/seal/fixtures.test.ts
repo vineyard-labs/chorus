@@ -158,6 +158,16 @@ const table: Record<string, Entry> = {
   seal_fingerprint: { impl: 'wasm', run: (f) => seal.sealFingerprint(obj(f) as never) },
 };
 
+/**
+ * `fn`s the web module has no entry point for yet: `seal_op_plan`, `seal_op_finish`, `seal_op_open`
+ * and `seal_op_check` (ENCRYPTION.md §3.3, §8.2) are core-only so far — their wasm and FFI exports
+ * come with E1d. The Rust run (`cargo test -p chorus-core --features seal --test fixtures`) is the
+ * contract for them until then; this list keeps a new vector from slipping in unnoticed, and goes
+ * away with the exports. The `classes_` layouts were on it too, and came off it when this branch
+ * exported them (`sealClasses`, `sealClassify`, `sealCoordinates`, `sealBound`).
+ */
+const RUST_ONLY = new Set(['seal_op_plan', 'seal_op_finish', 'seal_op_open', 'seal_op_check']);
+
 const swTable: Record<string, (fixture: Fixture) => Promise<unknown> | unknown> = {
   seal_ad: (f) => swFixtureApi.ad(obj(f) as unknown as Parameters<typeof swFixtureApi.ad>[0]),
   seal_envelope_check: (f) => swFixtureApi.checkEnvelope(JSON.parse(String(f.args[0]))),
@@ -336,6 +346,7 @@ async function runEciesUnwrap(fixture: Fixture): Promise<unknown> {
 
 const counts: Record<string, number> = { wasm: 0, webcrypto: 0, sw: 0 };
 let ran = 0;
+let rustOnly = 0;
 
 /** The `fn`s whose `run` does its own comparison instead of deep-equalling `expect`. */
 const SPECIAL = new Set(['seal_keypair', 'seal_sign', 'seal_root_sig', 'seal_seal_sig']);
@@ -345,6 +356,12 @@ describe('fixtures/crypto through the web module', () => {
     const fixture = JSON.parse(readFileSync(dir + file, 'utf8')) as Fixture;
     it(`${file}: ${fixture.description}`, async () => {
       ran++;
+      // Named rather than skipped silently, and still counted below: a new vector cannot slip past
+      // this file by having no entry point either.
+      if (RUST_ONLY.has(fixture.fn)) {
+        rustOnly++;
+        return;
+      }
       const entry = table[fixture.fn];
       if (!entry) throw new Error(`no implementation for fn ${fixture.fn}`);
       counts[entry.impl]++;
@@ -360,7 +377,7 @@ describe('fixtures/crypto through the web module', () => {
 
   it('ran a case for every file in the folder', () => {
     expect(ran).toBe(files.length);
-    expect(counts.wasm + counts.webcrypto).toBe(files.length);
+    expect(counts.wasm + counts.webcrypto + rustOnly).toBe(files.length);
   });
 });
 

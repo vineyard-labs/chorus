@@ -742,6 +742,151 @@ impl JsonReplica {
     }
 }
 
+// ---- sealing a whole op (docs/ENCRYPTION.md §3.3, §8.2) ----
+//
+// What to seal in an op and how to put the envelopes back, for a device planning a seal and for a
+// vector: the caller supplies the keys (which key seals what is still §4's policy), so plan and
+// check need none. An op is `{"kind","scope"?,"entity_id"?,"account_id"?,"payload"?}`; every other
+// key is carried through untouched. Byte strings cross as base64url without padding; a failure is
+// `bad_input` unless it names a path and a stable code.
+
+/// A JSON op for the op-sealing entry points, with its payload separated out.
+fn op_and_payload(json: &str) -> Result<(Value, Value), String> {
+    let o = class_op(json)?;
+    let payload = o.get("payload").cloned().unwrap_or(Value::Null);
+    Ok((o, payload))
+}
+
+/// The `created` argument of plan/open: the creating op's payload for an edit, or `None`.
+fn created_payload(json: &str) -> Result<Option<Value>, String> {
+    match json.trim() {
+        "" | "{}" | "null" => Ok(None),
+        text => {
+            let v: Value = serde_json::from_str(text).map_err(|_| bad_input())?;
+            if v.is_object() { Ok(Some(v)) } else { Err(bad_input()) }
+        }
+    }
+}
+
+/// The op object with its payload replaced (every other key kept).
+fn with_payload(op: &Value, payload: Value) -> Value {
+    let mut out = op.clone();
+    if let Some(map) = out.as_object_mut() {
+        map.insert("payload".into(), payload);
+    }
+    out
+}
+
+fn slot_json(slot: &crate::seal::op::Slot) -> Value {
+    let bound: Vec<Value> = slot
+        .bound
+        .iter()
+        .map(|(name, text)| serde_json::json!([name, serde_json::from_str::<Value>(text).unwrap_or(Value::Null)]))
+        .collect();
+    serde_json::json!({
+        "path": slot.path,
+        "rule": slot.rule.name(),
+        "field": slot.rule.field(),
+        "coordinates": {
+            "scope": slot.coordinates.scope,
+            "table": slot.coordinates.table,
+            "row": slot.coordinates.row,
+            "path": slot.coordinates.path,
+        },
+        "bound": bound,
+        "ad": enc::b64(&slot.ad),
+        "plain": enc::b64(&slot.plain),
+    })
+}
+
+/// What to seal in one op: `[{"path","rule","field","coordinates","bound","ad","plain"}]`, sorted
+/// by path, with `ad` and `plain` as base64url bytes (§3.3, §3.4).
+pub fn seal_op_plan(op_json: &str, created_json: &str) -> Result<String, String> {
+    let (o, payload) = op_and_payload(op_json)?;
+    let kind = class_kind(&o)?.to_string();
+    let created = created_payload(created_json)?;
+    let parts = crate::seal::classes::OpParts {
+        kind: &kind,
+        scope: o.get("scope").and_then(Value::as_str),
+        entity_id: o.get("entity_id").and_then(Value::as_str),
+        account_id: o.get("account_id").and_then(Value::as_str),
+        payload: &payload,
+    };
+    let slots = crate::seal::op::plan(parts, created.as_ref()).map_err(|_| bad_input())?;
+    Ok(js(&slots.iter().map(slot_json).collect::<Vec<_>>()))
+}
+
+/// Put each envelope back: `[{"path","envelope"}]`, exactly the paths plan returned, and the op
+/// with its payload sealed. A slot list that does not cover those paths is `bad_input`.
+pub fn seal_op_finish(op_json: &str, slots_json: &str) -> Result<String, String> {
+    let (o, payload) = op_and_payload(op_json)?;
+    let kind = class_kind(&o)?.to_string();
+    let slots: Value = serde_json::from_str(slots_json).map_err(|_| bad_input())?;
+    let list = slots.as_array().ok_or_else(bad_input)?;
+    let mut sealed: Vec<(String, Value)> = Vec::with_capacity(list.len());
+    for slot in list {
+        let path = text(slot, "path")?;
+        let envelope = slot.get("envelope").cloned().ok_or_else(bad_input)?;
+        sealed.push((path, envelope));
+    }
+    let finished = crate::seal::op::finish(&kind, &payload, &sealed).map_err(|_| bad_input())?;
+    Ok(js(&with_payload(&o, finished)))
+}
+
+/// Open every sealed value of an op against the caller's keys.
+///
+/// `keys_json` is the simplest resolver a vector can express: `{"<rule>": ["<b64 key>", …]}`, and
+/// for an audience rule `{"audience:<field>": [...]}` (a bare `audience` is the fallback). The
+/// answer is `{"ok": true, "op": …}` or `{"ok": false, "failures": [[path, code], …]}`.
+#[cfg(feature = "seal")]
+pub fn seal_op_open(op_json: &str, created_json: &str, keys_json: &str) -> Result<String, String> {
+    use std::collections::BTreeMap;
+    let (o, payload) = op_and_payload(op_json)?;
+    let kind = class_kind(&o)?.to_string();
+    let created = created_payload(created_json)?;
+    let keys: Value = serde_json::from_str(keys_json).map_err(|_| bad_input())?;
+    let map = keys.as_object().ok_or_else(bad_input)?;
+    let mut held: BTreeMap<String, Vec<[u8; 32]>> = BTreeMap::new();
+    for (rule, list) in map {
+        let mut keys = Vec::new();
+        for item in list.as_array().ok_or_else(bad_input)? {
+            let raw = enc::unb64(item.as_str().ok_or_else(bad_input)?, "key").map_err(code_err)?;
+            keys.push(<[u8; 32]>::try_from(raw.as_slice()).map_err(|_| bad_input())?);
+        }
+        held.insert(rule.clone(), keys);
+    }
+    let parts = crate::seal::classes::OpParts {
+        kind: &kind,
+        scope: o.get("scope").and_then(Value::as_str),
+        entity_id: o.get("entity_id").and_then(Value::as_str),
+        account_id: o.get("account_id").and_then(Value::as_str),
+        payload: &payload,
+    };
+    let resolve = |rule: crate::seal::classes::KeyRule, field: Option<&'static str>, _kids: &[[u8; 16]]| {
+        let name = rule.name();
+        let named = field.map(|f| format!("{name}:{f}"));
+        named.as_ref().and_then(|n| held.get(n)).or_else(|| held.get(name)).cloned().unwrap_or_default()
+    };
+    match crate::seal::op::open(parts, created.as_ref(), resolve) {
+        Ok(opened) => Ok(js(&serde_json::json!({"ok": true, "op": with_payload(&o, opened)}))),
+        Err(failures) => {
+            let failures: Vec<Value> =
+                failures.into_iter().map(|(path, code)| serde_json::json!([path, code])).collect();
+            Ok(js(&serde_json::json!({"ok": false, "failures": failures})))
+        }
+    }
+}
+
+/// The server's keyless view of a sealed op (§8.2): `{"ok": bool, "failures": [[path, code], …]}`
+/// (`must_seal`, `bad_envelope`, `bad_size`, `newer_version`).
+pub fn seal_op_check(op_json: &str) -> Result<String, String> {
+    let (o, payload) = op_and_payload(op_json)?;
+    let kind = class_kind(&o)?;
+    let failures = crate::seal::op::check(kind, &payload);
+    let failures: Vec<Value> = failures.into_iter().map(|(path, code)| serde_json::json!([path, code])).collect();
+    Ok(js(&serde_json::json!({"ok": failures.is_empty(), "failures": failures})))
+}
+
 // ---- payload classes (docs/ENCRYPTION.md §2, §3.3) ----
 //
 // Which payload paths are content, where a sealed value lives, and the plain values its envelope

@@ -1,0 +1,86 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"mem_kai\",\"kind\":\"member.set\",\"payload\":{\"description\":\"Quiet mornings.\",\"description_entities\":[],\"display_name\":\"Kai\",\"field_visibility\":{\"name\":{\"mode\":\"private\"}},\"name\":\"Kai\",\"visibility\":{\"mode\":\"friends\"}},\"scope\":\"account:acc_vayne\"}",
+    ""
+  ],
+  "description": "a member named and described, the name under its own audience and the bio private — what to seal, with each value's associated data and padded plaintext (ENCRYPTION 3.3, 3.4)",
+  "expect": [
+    {
+      "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAAZtZW1iZXIAB21lbV9rYWkAC2Rlc2NyaXB0aW9uAAEAC2F2YXRhcl9ibG9iAARudWxs",
+      "bound": [
+        [
+          "avatar_blob",
+          null
+        ]
+      ],
+      "coordinates": {
+        "path": "description",
+        "row": "mem_kai",
+        "scope": "account:acc_vayne",
+        "table": "member"
+      },
+      "field": null,
+      "path": "description",
+      "plain": "IlF1aWV0IG1vcm5pbmdzLiKAAAAAAAAAAAAAAAAAAAA",
+      "rule": "private"
+    },
+    {
+      "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAAZtZW1iZXIAB21lbV9rYWkAFGRlc2NyaXB0aW9uX2VudGl0aWVzAAEAC2F2YXRhcl9ibG9iAARudWxs",
+      "bound": [
+        [
+          "avatar_blob",
+          null
+        ]
+      ],
+      "coordinates": {
+        "path": "description_entities",
+        "row": "mem_kai",
+        "scope": "account:acc_vayne",
+        "table": "member"
+      },
+      "field": null,
+      "path": "description_entities",
+      "plain": "W12AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "rule": "private"
+    },
+    {
+      "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAAZtZW1iZXIAB21lbV9rYWkADGRpc3BsYXlfbmFtZQABAAthdmF0YXJfYmxvYgAEbnVsbA",
+      "bound": [
+        [
+          "avatar_blob",
+          null
+        ]
+      ],
+      "coordinates": {
+        "path": "display_name",
+        "row": "mem_kai",
+        "scope": "account:acc_vayne",
+        "table": "member"
+      },
+      "field": "visibility",
+      "path": "display_name",
+      "plain": "IkthaSKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "rule": "audience"
+    },
+    {
+      "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAAZtZW1iZXIAB21lbV9rYWkABG5hbWUAAQALYXZhdGFyX2Jsb2IABG51bGw",
+      "bound": [
+        [
+          "avatar_blob",
+          null
+        ]
+      ],
+      "coordinates": {
+        "path": "name",
+        "row": "mem_kai",
+        "scope": "account:acc_vayne",
+        "table": "member"
+      },
+      "field": "field_visibility.name",
+      "path": "name",
+      "plain": "IkthaSKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "rule": "audience"
+    }
+  ],
+  "fn": "seal_op_plan"
+}

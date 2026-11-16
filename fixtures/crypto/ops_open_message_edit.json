@@ -1,0 +1,23 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.edit\",\"payload\":{\"entities\":{\"$s\":1,\"c\":\"JywsPk6MbcVDWnDKIgX_mDERdnFvx_QSRXjAB0vK51kHL00YsNexGnsuMmnejjcw\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"AQEBAQEBAQEBAQEB\"},\"message_id\":\"msg_1\",\"text\":{\"$s\":1,\"c\":\"oeqcHfbmN3WKKBZFKZUORsDdGU5LKbaqilSNyeTVAXMtPXN25M94Lk5fvLR-Jfnj\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"AgICAgICAgICAgIC\"}},\"scope\":\"space:spc_lanterns\"}",
+    "{\"attachments\":[\"att_1\"],\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"text\":\"Morning\"}",
+    "{\"space\":[\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI\"]}"
+  ],
+  "description": "an edit, whose envelope binds the values of the message it edits — opened with the keys each rule names, giving the plain op back",
+  "expect": {
+    "ok": true,
+    "op": {
+      "account_id": "acc_vayne",
+      "entity_id": "msg_1",
+      "kind": "message.edit",
+      "payload": {
+        "entities": [],
+        "message_id": "msg_1",
+        "text": "Morning, all!"
+      },
+      "scope": "space:spc_lanterns"
+    }
+  },
+  "fn": "seal_op_open"
+}

@@ -1,0 +1,12 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"attachments\":[\"att_1\"],\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[{\"length\":7,\"offset\":0,\"type\":\"bold\"}],\"quote\":{\"entities\":[],\"length\":7,\"message_id\":\"msg_2\",\"offset\":0,\"text\":\"Morning\"},\"text\":\"Morning, all.\"},\"scope\":\"space:spc_lanterns\"}",
+    "[{\"envelope\":{\"$s\":1,\"c\":\"JwqOUiviCrEreEr9DieQ_ldiEwVN_cQ-Zwy5dy7o3XvyCueSrNXbt829INjjQvT-8oUzPPNxCyQ\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"AQEBAQEBAQEBAQEB\"},\"path\":\"entities\"}]"
+  ],
+  "description": "a slot list missing a planned path is refused, so a value can never be left plain (bad_input)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_op_finish"
+}

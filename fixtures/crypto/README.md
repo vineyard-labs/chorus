@@ -66,6 +66,10 @@ implementation can rebuild the same public keys and signatures; core signs deter
 | `seal_classify` | op (JSON text: `{kind, scope?, entity_id?, account_id?, payload?}`) | `{sealed: [{path, rule, field}], plain: [path]}` for that payload, concrete paths (an array element by its id, else its index), both sorted (2.2) |
 | `seal_coordinates` | op (JSON text), `path` | `{scope, table, row, path}`: where that sealed value lives (3.3) |
 | `seal_bound` | op (JSON text), `path`, created payload (JSON text, or empty) | `[[name, value], .]`: the plain values the envelope binds, in 3.3's order, `null` where absent; an edit's created payload supplies the item's values |
+| `seal_op_plan` | op (JSON text), created payload (JSON text, or empty) | `[{path, rule, field, coordinates, bound, ad, plain}]` sorted by path: what to seal in that op, each value's associated data and padded plaintext (3.3, 3.4) |
+| `seal_op_finish` | op (JSON text), `[{path, envelope}]` | The op with each envelope at its path; a slot list that does not name exactly the planned paths is `bad_input` |
+| `seal_op_open` | op (JSON text), created payload, keys (`{"<rule>": [b64, .]}`, `{"audience:<field>": [. .]}`) | `{ok: true, op}` or `{ok: false, failures: [[path, code], .]}`; nothing is opened unless every value opens (8.3) |
+| `seal_op_check` | op (JSON text) | `{ok, failures: [[path, code], .]}`: the server's keyless view (8.2) — `must_seal`, `bad_envelope`, `bad_size`, `newer_version` |
 
 Stage 1's records (§4.1, §4.2, §4.8, §4.9) take one object holding the record's fields. The root
 object is `{account, epoch, kid, p, exchange_spki, sign_spki, reason, at}`; a MAC entry point adds
@@ -118,7 +122,14 @@ every kind (`seal_classify`), plus where a sealed value lives (`seal_coordinates
 binds (`seal_bound`) — `classes_<kind>.json` with `_2`, `_3`… for a kind's other payload shapes,
 `classes_coordinates_<table>.json` and `classes_bound_<case>.json`. The four `fn`s have their wasm,
 FFI and WebCrypto-adjacent entry points, so every runner executes them: the web suite through
-`web/src/lib/seal/layout.ts`, Android through the UniFFI bindings. The
+`web/src/lib/seal/layout.ts`, Android through the UniFFI bindings. The `ops_` files are one op
+through the whole seal/open path: `ops_plan_<case>` (what to seal, its AD and plaintext),
+`ops_finish_<case>` (the envelopes put back), `ops_check_<case>` (the server's keyless check, with
+the refusals for a plain sealed path, an envelope at a plain path and an unpadded ciphertext) and
+`ops_open_<case>` (opened with the keys each rule names; a wrong key fails every path). Those four
+entry points have no wasm or FFI export yet (E1d adds them), so until then only the Rust run
+executes them: the web suite names them in `RUST_ONLY` rather than skipping them silently, except
+`seal_op_open`, which needs the `seal` feature and is skipped without it. The
 `sig_verify_wrong_statement` case is `false`
 rather than an error: a signature that parses but does not verify is an answer, not a refusal.
 `shamir_combine_too_few` shows that combine cannot know a threshold: one share alone gives a value
