@@ -1341,23 +1341,28 @@ once per sign-out.
 3. D draws `RK₁`, `X₁`, `G₁`, the recovery code and the code key pair; shows the code and a printable
    page; the person types back two groups D picks. Until then nothing is written and the account
    stays plain.
-4. D pushes `key.root {epoch: 1, reason: setup}` (with `X₁` and `G₁`, its `self` and `mac`, and
-   `wraps` of `RK₁` to D and to the code key) alone (§4.8), then: `key.recovery {kind: code}`,
-   `key.device` for D, `key.audience {family: open}`, each with its MAC. D keeps all of these
-   locally until each is applied; a D that stops between them pushes the rest when it next
-   starts (§4.2: if the code key's private half was lost, "Finish setting up your recovery
-   code").
-5. The server, accepting the first `key.root`, sets `account.sealed_at` and `needs = [seal1]`
-   (§9.1).
-6. D's repair: internal space epoch 1 with a grant to the account; audience families that have
-   members (their records list the followers and bucket members the server shows now, §4.11),
-   the card key and grants to whoever has an exchange key; the restated audiences (§4.11); cards
-   for every subject delivered to someone; DMs whose other side is sealed (§9.2).
+4. D pushes `key.root {epoch: 1, reason: setup}` alone (§4.8): `X₁` and `G₁`, `self` and `mac`,
+   `wraps` and `roster` naming D (with its seal key) and the code key, `revoked` empty, and
+   `recovery` holding the code's `key.recovery {kind: code}` with its own MAC. That one op is the
+   whole first root: the root, its roster and its recovery key. D is in the roster, so it writes
+   no `key.device` of its own. D keeps the op locally and pushes it again after a stop until the
+   server has applied it; until then the account stays plain.
+5. The server, applying it, sets `account.sealed_at` and `needs = [seal1]` (§9.1). From then on
+   D seals the account's private data under `P₁` (§2.1), its internal space included while that
+   has never had a guest.
+6. Everything else setup writes belongs to later stages and comes after the root: the `open`
+   audience, the families that have members (their records list the followers and bucket
+   members the server shows now, §4.11), the card key and grants, the first authenticated
+   audiences and the cards (stage 2); DMs whose other side is sealed (stage 3, §9.2). If D stops
+   before any of it, all of it is due again from the root on any device that holds it
+   (`keys::due`); none of it is needed to read or write the account's private data.
 7. The account's other devices that already have `seal1` draw a code (§4.9), publish its
-   `approve` tag with their seal key, and show "Approve this device on your other device" and
-   the 16 characters. On D the person types that code; D finds the pending device whose tag it
-   matches and certifies it (`key.device`, and a root wrap with its `proof`), and says "No device
-   here has that code" otherwise. The approved device checks `proof` before it adopts the root.
+   `approve` tag with their seal key (`PUT /devices/seal-key` may be called again to add or
+   replace the tag), and show "Approve this device on your other device" and the 16 characters.
+   On D the person types that code; D finds the pending device whose tag it matches and adds it
+   under the current root (`key.device`, and a `key.wrap` with its `proof`), and says "No device
+   here has that code" otherwise. D is then the device that added it (§4.2). The approved device
+   checks `proof` before it adopts the root, and adopts later roots by `prev` (§4.2).
    To slip in its own device, or its own root, the operator would need the code. Devices without
    `seal1` stay read-only until updated.
 
@@ -1467,11 +1472,10 @@ once per sign-out.
    (§5.7). It is offered, not forced: on by default when the device is marked lost or stolen. If
    the person takes it, D1 makes the new code and has the person confirm it (as at setup, §5.1
    step 3) before it writes the rotation; it draws the new root first, so the new key anchors at
-   it (§4.9). Step 2's root then already wraps to the new recovery key and names the old one in
-   `revoked`, and D1 pushes the new `key.recovery` (and the new shares) right after the root is
-   applied. A device that stops between these records finishes from what it kept locally when it
-   next starts; if it lost the new key's private half with them, the account's other devices show
-   "Finish setting up your recovery code" (§4.2). If the person declines, the screen says what
+   it (§4.9). Step 2's root then carries the new `key.recovery` in its `recovery`, has it in its
+   roster and names the old one in `revoked`, all in one op, so no stop leaves the account
+   without a working code. A new split among friends is made after the root (stage 4, §5.8). If
+   the person declines, the screen says what
    that leaves open: "A device you signed out could still, with whoever runs the server, fool a
    device you recover this account on later. Make a new recovery code to close that." (§1.3).
 
@@ -1559,16 +1563,19 @@ on it.
    profile, as sealed so far, stay unreadable to it for good.
 3. N first makes a new recovery code and has the person confirm it, as at setup (§5.1 step 3);
    it is required, and anchors at the reset root N has drawn. Then N writes `key.root {reason:
-   reset, prev: null}` with a new exchange key, `wraps` to itself and the new code key, and
-   `revoked` naming every earlier device, token and recovery key of the account; then the new
-   `key.recovery` (a friends' split, if wanted, is made again too), new epochs everywhere, and
-   signs every old device out. A stop between these records is finished from what N kept
-   locally, as at setup.
+   reset, prev: null, chain: null}` with new exchange and signing keys, `wraps` and `roster`
+   naming itself and the new code key, `recovery` holding the new code's `key.recovery`, and
+   `revoked` naming every earlier device, token and recovery key of the account, as one op that
+   N pushes again after a stop until it is applied; then it signs every old device out
+   (`POST /devices/{id}/revoke`). The account's root, roster and recovery end there. A split
+   among friends, if wanted, is made again afterwards (stage 4, §5.8); new audience epochs and
+   grants (stage 2) and space epochs (stage 3) are due from the root as at setup.
 4. Other accounts see the reset (no `chain`, so "@a started over with new keys", §4.7); once
    their people accept it, their devices grant their audience keys and space epochs again, by
    the usual rules, so A gets its shared chats back as far as `history` allows and reads its
-   friends' content again. An old device of A's still running would refuse the reset root
-   (§4.2); it is signed out anyway (step 3).
+   friends' content again (stages 2 and 3). An old device of A's still running never adopts the
+   reset root; it lists "This account may have been started over on another device" under Sync
+   issues until the sign-out of step 3 reaches it (§4.2).
 5. A's old ciphertext stays stored (never deleted), shown to A as "Sealed with keys this account
    no longer has". Followers holding A's old audience keys can still read A's old posts. The
    operator can't help.
@@ -2213,7 +2220,7 @@ files, exports, tokens), NOTIFICATIONS §1, §5, §7 (payloads with `attachments
 avatar hash, the `recovery_request` kind; §5 notes that a follower sees an audience epoch change), CLIENTS (keyring storage, pins, sealed scopes, setup, typed codes,
 recovery screens with one code per friend, "Only us", the new recovery code at sign-out and its
 warning when declined, chat invitations as the first acceptance, "Use this device's copy of this
-chat", "Finish setting up your recovery code"), OPS (seal-status `--scan` with
+chat", "This account may have been started over on another device"), OPS (seal-status `--scan` with
 the exports directory, `secure_delete`, the vacuum, backups), SPEC (§1
 exclusions: E2E no longer excluded), README (§1.4).
 
