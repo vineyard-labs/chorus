@@ -6,7 +6,7 @@
 // `file_plan_*`, `file_seal_*` and `file_open_*` vectors hold this to the same bytes as core, and
 // `seal.test.ts` compares the plan with the wasm export for the same inputs.
 
-import { b64, concat, u32be, unb64, utf8 } from './bytes';
+import { b64, u32be, unb64, utf8 } from './bytes';
 import type { Bytes } from './bytes';
 import { aesOpen, aesSeal, hkdf, key32, sha256Text } from './crypto';
 import { isPaddedLen, pad, paddedLen, unpad } from './pad';
@@ -18,6 +18,8 @@ const HEADER_LEN = 4 + PREFIX_LEN;
 const TAG_LEN = 16;
 const MAGIC = utf8('CHF1');
 const MAX_CHUNKS = 2 ** 32;
+/** The largest padded file one call handles (§3.6): 4 GiB, so at most 65 536 chunks. */
+export const MAX_PADDED = 2 ** 32;
 
 export interface FileChunkPlan {
   index: number;
@@ -45,6 +47,8 @@ function chunkNonce(prefix: Bytes, i: number, last: boolean): Bytes {
 /** The chunk plan of a padded file of `padded` bytes; the padded length is never empty. */
 export function chunkPlan(padded: number, prefix: Bytes): FilePlan {
   if (prefix.length !== PREFIX_LEN) throw new SealError('bad_length');
+  // a length that is negative, fractional, NaN or over 4 GiB is refused before any allocation
+  if (!Number.isSafeInteger(padded) || padded <= 0 || padded > MAX_PADDED) throw new SealError('bad_size');
   const count = Math.ceil(padded / CHUNK);
   if (count === 0 || count > MAX_CHUNKS) throw new SealError('bad_size');
   const chunks: FileChunkPlan[] = [];
@@ -91,11 +95,14 @@ export async function fileSeal(input: FileSealInput): Promise<FileSealed> {
   const plan = filePlan(plain.length, prefix);
   const k = await hkdf(key, input.thumb ? 'chorus/v1/thumb' : 'chorus/v1/file');
   const padded = pad(plain);
-  const parts: Bytes[] = [MAGIC, prefix];
+  // one buffer of the plan's size: a chunk count is never spread into a call
+  const blob = new Uint8Array(plan.blob_len);
+  blob.set(MAGIC, 0);
+  blob.set(prefix, MAGIC.length);
   for (const chunk of plan.chunks) {
-    parts.push(await aesSeal(k, chunk.nonce, padded.slice(chunk.plain[0], chunk.plain[1]), MAGIC));
+    const ct = await aesSeal(k, chunk.nonce, padded.slice(chunk.plain[0], chunk.plain[1]), MAGIC);
+    blob.set(ct, chunk.blob[0]);
   }
-  const blob = concat(...parts);
   return { blob: b64(blob), size: blob.length, hash: await sha256Text(blob) };
 }
 
@@ -128,9 +135,11 @@ export async function fileOpen(input: FileOpenInput): Promise<string> {
   const blob = unb64(input.blob);
   const { plan } = parseBlob(blob);
   const k = await hkdf(key, input.thumb ? 'chorus/v1/thumb' : 'chorus/v1/file');
-  const parts: Bytes[] = [];
+  // one buffer of the padded length: a chunk count is never spread into a call
+  const padded = new Uint8Array(plan.padded_len);
   for (const chunk of plan.chunks) {
-    parts.push(await aesOpen(k, chunk.nonce, blob.slice(chunk.blob[0], chunk.blob[1]), MAGIC));
+    const plain = await aesOpen(k, chunk.nonce, blob.slice(chunk.blob[0], chunk.blob[1]), MAGIC);
+    padded.set(plain, chunk.plain[0]);
   }
-  return b64(unpad(concat(...parts)));
+  return b64(unpad(padded));
 }

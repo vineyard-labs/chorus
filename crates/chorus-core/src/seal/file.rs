@@ -20,6 +20,9 @@ pub const PREFIX_LEN: usize = 7;
 pub const HEADER_LEN: usize = MAGIC.len() + PREFIX_LEN;
 pub const CHUNK: u64 = 65_536;
 const MAX_CHUNKS: u64 = 1 << 32;
+/// The largest padded file one call handles (§3.6): 2^32 bytes, 4 GiB. It also bounds a plan to
+/// 65 536 chunk descriptors, so a length from a caller can never ask for a huge allocation.
+pub const MAX_PADDED: u64 = 1 << 32;
 
 /// The 12-byte nonce of chunk `i`.
 pub fn chunk_nonce(prefix: &[u8; PREFIX_LEN], i: u32, last: bool) -> [u8; 12] {
@@ -58,12 +61,17 @@ pub struct Plan {
     pub chunks: Vec<Chunk>,
 }
 
+/// The chunk list of a padded file. Refuses no chunks at all, more than the format's 2^32, and a
+/// padded length over [`MAX_PADDED`]; the descriptor vector is reserved with a checked count, never
+/// `count as usize`, so a 32-bit target answers `bad_size` instead of truncating or trapping.
 fn chunks_for(padded: u64, prefix: &[u8; PREFIX_LEN]) -> Result<Vec<Chunk>> {
     let count = padded.div_ceil(CHUNK);
-    if count == 0 || count > MAX_CHUNKS {
+    if count == 0 || count > MAX_CHUNKS || padded > MAX_PADDED {
         return Err(Error::BadSize("file"));
     }
-    let mut out = Vec::with_capacity(count as usize);
+    let n = usize::try_from(count).map_err(|_| Error::BadSize("file"))?;
+    let mut out: Vec<Chunk> = Vec::new();
+    out.try_reserve_exact(n).map_err(|_| Error::BadSize("file"))?;
     for i in 0..count {
         let last = i + 1 == count;
         let start = i * CHUNK;
@@ -82,7 +90,8 @@ fn chunks_for(padded: u64, prefix: &[u8; PREFIX_LEN]) -> Result<Vec<Chunk>> {
 
 /// The layout for sealing a plain file of `len` bytes with the given 7-byte prefix: pad it
 /// (`pad::pad`), encrypt each `plain` range with its nonce and [`CHUNK_AD`], and write
-/// [`header`] followed by the ciphertexts in order.
+/// [`header`] followed by the ciphertexts in order. `bad_size` for a file whose padded length is
+/// over [`MAX_PADDED`], and for one whose padding cannot be computed at all.
 pub fn plan(len: u64, prefix: &[u8; PREFIX_LEN]) -> Result<Plan> {
     let padded = padded_len(len);
     let chunks = chunks_for(padded, prefix)?;
@@ -144,6 +153,21 @@ mod tests {
         assert_eq!(three.chunks.len(), 3);
         assert_eq!(three.chunks[2].blob.end, three.blob_len);
         assert_eq!(three.chunks[1].blob.start, 11 + 65_552);
+    }
+
+    #[test]
+    fn refuses_a_file_over_4_gib_and_never_allocates_from_it() {
+        // 4 GiB of padded plaintext is the largest one call handles: 4 GiB - 1 bytes exactly fit
+        let biggest = plan((1 << 32) - 1, &P).unwrap();
+        assert_eq!(biggest.padded_len, 1 << 32);
+        assert_eq!(biggest.chunks.len(), 65_536);
+        assert_eq!(biggest.blob_len, 11 + (1 << 32) + 65_536 * TAG_LEN as u64);
+        // one byte more pads past 4 GiB, and a length no u64 can pad is refused rather than wrapped
+        assert_eq!(plan(1 << 32, &P).unwrap_err().code(), "bad_size");
+        assert_eq!(plan(u64::MAX, &P).unwrap_err().code(), "bad_size");
+        assert_eq!(plan(u64::MAX - 1, &P).unwrap_err().code(), "bad_size");
+        assert_eq!(chunks_for(MAX_PADDED + CHUNK, &P).unwrap_err().code(), "bad_size");
+        assert_eq!(chunks_for(0, &P).unwrap_err().code(), "bad_size");
     }
 
     #[test]

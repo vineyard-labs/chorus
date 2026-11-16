@@ -42,14 +42,14 @@ fn unpad_undoes_pad_for_every_length_to_300() {
     let bytes = |n: usize| -> Vec<u8> { (0..n).map(|i| ((i * 31 + 7) % 256) as u8).collect() };
     for n in 0..=300usize {
         let x = bytes(n);
-        assert_eq!(pad::unpad(&pad::pad(&x)).unwrap(), &x[..], "len {n}");
+        assert_eq!(pad::unpad(&pad::pad(&x).unwrap()).unwrap(), &x[..], "len {n}");
         // a plaintext whose own end looks like the marker still comes back whole
         let mut y = x.clone();
         if y.len() >= 3 {
             let end = y.len();
             y[end - 3..].copy_from_slice(&[0x80, 0x00, 0x00]);
         }
-        assert_eq!(pad::unpad(&pad::pad(&y)).unwrap(), &y[..], "len {n}, marker at the end");
+        assert_eq!(pad::unpad(&pad::pad(&y).unwrap()).unwrap(), &y[..], "len {n}, marker at the end");
     }
 }
 
@@ -219,7 +219,7 @@ fn cipher_answers() {
     let plain = br#"{"name":"Kai"}"#;
 
     // a `k` envelope opens with its key and its associated data
-    let env = cipher::seal_k(&key, &[0xa1; 12], ad, plain);
+    let env = cipher::seal_k(&key, &[0xa1; 12], ad, plain).unwrap();
     let back = envelope::Envelope::from_value(&env.to_value()).unwrap();
     assert_eq!(cipher::open(&back, cipher::held_in(&[key]), ad).unwrap(), plain);
     assert_eq!(cipher::open(&back, cipher::held_in(&[key]), b"other ad").unwrap_err(), Error::OpenFailed);
