@@ -225,6 +225,202 @@ pub fn plan_pluralkit(export_json: String, scope: String) -> Result<String, Core
     wrap(api::JsonReplica::plan_pluralkit(&export_json, &scope))
 }
 
+// ---- sealing (docs/ENCRYPTION.md §3, §4.9) ----
+//
+// Track E's layouts and ciphers, one export per `chorus_core::api` entry point and no logic here.
+// Byte strings cross as base64url without padding; a refusal is its stable code (`bad_base64`,
+// `open_failed`, …) in `CoreError.Invalid`, and malformed arguments are `bad_input`. The vectors in
+// `fixtures/crypto/` pin every one of them (android `SealConformanceTest` runs them from Kotlin).
+
+/// The padded length of a plaintext of `len` bytes (§3.4).
+#[uniffi::export]
+pub fn seal_padded_len(len: u32) -> String {
+    api::seal_padded_len(len)
+}
+
+/// Whether `n` is a length padding can produce (§3.4).
+#[uniffi::export]
+pub fn seal_is_padded_len(n: u32) -> String {
+    api::seal_is_padded_len(n)
+}
+
+/// The padded bytes of a plaintext: the plaintext, `0x80`, then `0x00` (§3.4).
+#[uniffi::export]
+pub fn seal_pad(plain_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_pad(&plain_b64))
+}
+
+/// The plaintext of padded bytes; anything but `0x80` then zeros is `bad_padding` (§3.4).
+#[uniffi::export]
+pub fn seal_unpad(padded_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_unpad(&padded_b64))
+}
+
+/// Associated data (§3.3): `{"scope","table","row","path","bound":[[name, value], …]}`.
+#[uniffi::export]
+pub fn seal_ad(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_ad(&input_json))
+}
+
+/// An envelope's form, key ids and nonce (§3.1): `{"form":"k","kids":[…],"nonce","ct_len"}` or
+/// `{"form":"w","kids":[…]}` in list order.
+#[uniffi::export]
+pub fn seal_envelope_check(envelope_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_envelope_check(&envelope_json))
+}
+
+/// A wrap's associated data: `"chorus-wrap/1" 0x00 lp(what) lp(to) lp(context)` (§4.9).
+#[uniffi::export]
+pub fn seal_wrap_ad(what: String, to: String, context_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_wrap_ad(&what, &to, &context_b64))
+}
+
+/// A MAC statement: `"chorus-mac/1" 0x00 lp(purpose) lp(account) ‖ fields` (§4.9).
+#[uniffi::export]
+pub fn seal_mac_statement(purpose: String, account: String, fields_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_mac_statement(&purpose, &account, &fields_b64))
+}
+
+/// A signature statement: `"chorus-sig/1" 0x00 lp(purpose) lp(account) u32be(e) ‖ fields` (§4.9).
+#[uniffi::export]
+pub fn seal_sig_statement(purpose: String, account: String, e: u32, fields_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_sig_statement(&purpose, &account, e, &fields_b64))
+}
+
+/// `kid(Q) = b64(SHA-256(SPKI(Q))[0..16])`, 22 characters (§4.9).
+#[uniffi::export]
+pub fn seal_kid_public(spki_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_kid_public(&spki_b64))
+}
+
+/// The recovery code for its 16 secret bytes, `XXXX-XXXX-…` (§4.9).
+#[uniffi::export]
+pub fn seal_recovery_code(secret_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_recovery_code(&secret_b64))
+}
+
+/// A typed recovery code back to its 16 secret bytes (`typo`/`bad_code` when it isn't one).
+#[uniffi::export]
+pub fn seal_recovery_code_decode(typed: String) -> Result<String, CoreError> {
+    wrap(api::seal_recovery_code_decode(&typed))
+}
+
+/// Shamir's split of a 32-byte secret into `n` shares, any `t` of which recover it (§4.9).
+#[uniffi::export]
+pub fn seal_shamir_split(secret_b64: String, t: u32, n: u32, random_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_shamir_split(&secret_b64, t, n, &random_b64))
+}
+
+/// Shamir's combine over exactly the shares given (a JSON array of base64url shares).
+#[uniffi::export]
+pub fn seal_shamir_combine(shares_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_shamir_combine(&shares_json))
+}
+
+/// The chunk layout of a plain file of `len` bytes with a 7-byte prefix (§3.6).
+#[uniffi::export]
+pub fn seal_file_plan(len: u32, prefix_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_file_plan(len, &prefix_b64))
+}
+
+/// `HKDF-SHA256(ikm = input, salt = empty, info = label)`, 32 bytes (§4.9).
+#[uniffi::export]
+pub fn seal_hkdf(input_b64: String, label: String) -> Result<String, CoreError> {
+    wrap(api::seal_hkdf(&input_b64, &label))
+}
+
+/// `kid(S) = b64(HKDF(S, "chorus/v1/kid")[0..16])`, 22 characters (§4.9).
+#[uniffi::export]
+pub fn seal_kid(secret_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_kid(&secret_b64))
+}
+
+/// A P-256 key pair from its 32-byte scalar: PKCS#8, SPKI, the point and both JWK forms (§4.9).
+#[uniffi::export]
+pub fn seal_keypair(scalar_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_keypair(&scalar_b64))
+}
+
+/// Seal a JSON value under a key: `{"key","nonce","ad","value"}` gives the `k` envelope (§3.1).
+#[uniffi::export]
+pub fn seal_seal(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_seal(&input_json))
+}
+
+/// Seal a JSON value for several audiences: `{"content_key","nonce","ad","value","audiences":
+/// [{"key","wrap_nonce"}, …]}` gives the `w` envelope (§3.5).
+#[uniffi::export]
+pub fn seal_seal_multi(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_seal_multi(&input_json))
+}
+
+/// Open an envelope with any of the keys held; `no_key`/`open_failed` when none opens it (§3.5).
+#[uniffi::export]
+pub fn seal_open(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_open(&input_json))
+}
+
+/// A symmetric wrap of a secret: `{"key","nonce","secret","what","to","context"}` (§4.9).
+#[uniffi::export]
+pub fn seal_wrap(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_wrap(&input_json))
+}
+
+/// Open a symmetric wrap; `open_failed` when the `what`, `to` or `context` differs (§4.9).
+#[uniffi::export]
+pub fn seal_unwrap(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_unwrap(&input_json))
+}
+
+/// An ECIES wrap to a public key (§4.9).
+#[uniffi::export]
+pub fn seal_ecies_wrap(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_ecies_wrap(&input_json))
+}
+
+/// Open an ECIES wrap with the recipient's PKCS#8 private key; `bad_point` for a bad `E`.
+#[uniffi::export]
+pub fn seal_ecies_unwrap(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_ecies_unwrap(&input_json))
+}
+
+/// `HMAC-SHA256(key, statement)`, 32 bytes (§4.9).
+#[uniffi::export]
+pub fn seal_mac(key_b64: String, statement_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_mac(&key_b64, &statement_b64))
+}
+
+/// Whether a MAC tag matches, in constant time.
+#[uniffi::export]
+pub fn seal_mac_verify(key_b64: String, statement_b64: String, tag_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_mac_verify(&key_b64, &statement_b64, &tag_b64))
+}
+
+/// ECDSA P-256/SHA-256 over a signature statement, deterministic: `r ‖ s`, 64 bytes (§4.9).
+#[uniffi::export]
+pub fn seal_sign(private_pkcs8_b64: String, statement_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_sign(&private_pkcs8_b64, &statement_b64))
+}
+
+/// Whether a signature verifies: `false` when a well-formed one does not, `bad_point`/
+/// `bad_signature` for a malformed key or signature.
+#[uniffi::export]
+pub fn seal_verify(spki_b64: String, statement_b64: String, sig_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_verify(&spki_b64, &statement_b64, &sig_b64))
+}
+
+/// Seal a whole file: `{"file_key","thumb","prefix","plain"}` gives `{"blob","size","hash"}` (§3.6).
+#[uniffi::export]
+pub fn seal_file_seal(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_file_seal(&input_json))
+}
+
+/// Open a whole file: `{"file_key","thumb","blob"}` gives the plain file (§3.6).
+#[uniffi::export]
+pub fn seal_file_open(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_file_open(&input_json))
+}
+
 /// The device's replica (engine + in-memory store + clock). See `chorus_core::replica`.
 #[derive(uniffi::Object)]
 pub struct CoreReplica(std::sync::Mutex<api::JsonReplica>);
