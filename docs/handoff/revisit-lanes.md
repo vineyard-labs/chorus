@@ -325,6 +325,39 @@ add `welcome.read_only` (`"suspended"`, sharing the field with `"upgrade_require
   account still signs in, a new device is not enrolled; `welcome.read_only` is one string and
   `"upgrade_required"` wins over `"suspended"`.
 
+### Overnight queue, 00:30 on 2026-11-17
+
+Left running for the orchestrator's absence. Briefs are in
+`F:\DunBuild\revisit-scratch\reviews\briefs\`; nothing below is merged or accepted yet.
+
+| Lane | Where | Doing | Brief |
+| --- | --- | --- | --- |
+| D2 | integration checkout | Second pass: the catch-up fixes (`e5a59794` done), Astra's four findings, Hydrogen's fifteen, then merge `t3/seed-large-load-db`, then measure on migrated copies of the seeds (`seed-2m-m31`, `seed-500k-m31`). If a target is still missed it reports the evidence and stops | `d2b-…`, `d2c-hydrogen-findings.txt`, steer of 00:20 |
+| D1 | `t3/stream-blobs-parallel-pushes` (`617b3b02` at 23:50) | Finding 6 fixed in the client engine (`c02ea715`). Queue: G5, uploads without the writer, G4, G6, G7, push sends out of the reveal tick, the `held` metric, `welcome.read_only` (server and engines, no UI), OPS §8, merge integration again, offsite backups | in its thread |
+| D3 | `t3/identity-core-resolver` (`df3ab123`, R1 to R5 done) | Finish R6 to R8 and the bench; then a read-only loader of the resolver's inputs on the server and agreement tests against today's server functions. No call site switched, nothing stored | `d3b-…`, `d3c-identity-shadow.txt` |
+| D7 | D4's checkout, new branch `t3/identity-client-consumer-tests` (env `-e`) | Tests only: pin today's answers at the Android rows of IDENTITY §2 | `d7-android-identity-tests.txt` |
+| D8 | D6's checkout, `t3/seed-large-load-db` (env `-f`) | Scale audit on a copy of the 2 M seed: every statement whose cost grows with history, routes and jobs timed, what the cold archive (D-166) would remove; additive indexes only, in `0033_scale_indexes.sql`. Inventory lands in `F:\DunBuild\revisit-scratch\d8-plans.md` | `d8-scale-audit.txt` |
+
+Done and waiting for the orchestrator: **D6**, `9c9a3d49` on `t3/seed-large-load-db`: the
+notifier scanned `notification` once per delivered switch (250 ms at 2 M ops, 99 % of the
+seeding time); `0031_notifier_scale.sql` adds one index, one reveal now costs the same with
+300 000 notifications of history as with none. D2 merges it before measuring.
+
+Reviews running (two per change, brief `rv-night.txt`): `e5a59794` by Astra
+(`g3b-1b-astra.md`) and Hydrogen; `c02ea715` with the hand-resolved merge `35535d68` by Sol
+(`d1-pump-merge-sol.md`) and Hydrogen. Hydrogen cannot write notes files: its findings are
+in its task results.
+
+Still to review before anything merges: D2's second pass after `e5a59794`, D3's R1 to R8,
+D1's items after `617b3b02`, D8's indexes. Each by Hydrogen and a Codex model.
+
+Migration numbers are provisional until merge (§3). Held by lane A so far: 0026 and 0027
+(merged), 0029 (D1), 0031 (D6), 0033 (D8). Lane B: start at 0034.
+
+Drive C: was at 2.5 GB free at 23:50 (lane B reported 1.96 GB at 17:30). Worktrees are 18 MB
+each without `node_modules`, so removing them frees nothing; no lane may run `npm ci` in a
+new checkout until the owner has freed space.
+
 ## 9. Starting lane B
 
 A new top-level T3 thread: provider **Claude Foxglove**, model **Fable 5.2**, the existing worktree
