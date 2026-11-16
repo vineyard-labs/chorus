@@ -62,6 +62,10 @@ implementation can rebuild the same public keys and signatures; core signs deter
 | `seal_verify` | `spki_b64`, `statement_b64`, `sig_b64` | `true` when it verifies, `false` when a well-formed signature does not; `bad_point`/`bad_signature` for a malformed key or signature |
 | `seal_file_seal` | `{file_key, thumb, prefix, plain}` (JSON text) | `{blob, size, hash}`, `hash` the SHA-256 of the blob |
 | `seal_file_open` | `{file_key, thumb, blob}` (JSON text) | The plain file; `open_failed` when a chunk does not open, `bad_header`/`bad_size`/`bad_file` for a malformed blob |
+| `seal_classes` | `kind` | `[{path, rule, field}]`: the kind's sealed payload paths and the rule naming their key, sorted by path (2.1) |
+| `seal_classify` | op (JSON text: `{kind, scope?, entity_id?, account_id?, payload?}`) | `{sealed: [{path, rule, field}], plain: [path]}` for that payload, concrete paths (an array element by its id, else its index), both sorted (2.2) |
+| `seal_coordinates` | op (JSON text), `path` | `{scope, table, row, path}`: where that sealed value lives (3.3) |
+| `seal_bound` | op (JSON text), `path`, created payload (JSON text, or empty) | `[[name, value], .]`: the plain values the envelope binds, in 3.3's order, `null` where absent; an edit's created payload supplies the item's values |
 
 A `seal_ecies_wrap` input also carries the ephemeral key in the two forms a platform can import
 (§4.9: "a vector gives the ephemeral private key (PKCS#8 and JWK), which every platform
@@ -74,7 +78,13 @@ The `envelope_` files also cover the refusals of §3.1: a newer `$s` is `newer_v
 else the object holds, and both of `k` and `w`, neither of them, an unknown key, an unsorted `w`
 list, a repeated key id and a wrong-length nonce are `bad_envelope` or `bad_length`. The
 `ad_` files are the bound-value tables of §3.3 for a message, a post, a quoted item, a forwarded
-snapshot, an attachment file key and a card. The `sig_verify_wrong_statement` case is `false`
+snapshot, an attachment file key and a card. The `classes_` files are §2.1's classes: one op of
+every kind (`seal_classify`), plus where a sealed value lives (`seal_coordinates`) and what it
+binds (`seal_bound`) — `classes_<kind>.json` with `_2`, `_3`… for a kind's other payload shapes,
+`classes_coordinates_<table>.json` and `classes_bound_<case>.json`. Those four `fn`s have no wasm
+or FFI entry point yet (E1d adds them), so until then only the Rust run executes them: the web
+suite names them in `RUST_ONLY` rather than skipping them silently. The
+`sig_verify_wrong_statement` case is `false`
 rather than an error: a signature that parses but does not verify is an answer, not a refusal.
 `shamir_combine_too_few` shows that combine cannot know a threshold: one share alone gives a value
 that is not the secret, and `shamir_combine_none` is the only count it can refuse.

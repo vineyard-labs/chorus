@@ -1,0 +1,15 @@
+{
+  "args": [
+    "{\"kind\":\"member.set\",\"scope\":\"account:acc_vayne\",\"account_id\":\"acc_vayne\",\"entity_id\":\"mem_kai\",\"payload\":{\"name\":\"Kai\",\"banner_key\":\"Bn7y\",\"banner_blob\":\"cd34\",\"avatar_blob\":\"ab12\",\"avatar_key\":\"Av9x\",\"visibility\":{\"mode\":\"private\"}}}",
+    "banner_key",
+    ""
+  ],
+  "description": "a member banner key binds its banner blob (ENCRYPTION 3.3)",
+  "expect": [
+    [
+      "banner_blob",
+      "cd34"
+    ]
+  ],
+  "fn": "seal_bound"
+}

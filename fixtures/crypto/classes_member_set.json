@@ -1,0 +1,83 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"mem_kai\",\"kind\":\"member.set\",\"payload\":{\"avatar_blob\":\"av\",\"avatar_key\":\"env\",\"banner_blob\":\"bn\",\"banner_key\":\"env2\",\"birthday\":\"1994-04-02\",\"color\":\"#C0694E\",\"description\":\"Quiet mornings.\",\"description_entities\":[],\"display_name\":\"Kai\",\"field_visibility\":{\"name\":{\"mode\":\"private\"}},\"handles\":[{\"device\":\"dev_1\",\"handle\":\"kai\"}],\"is_locked\":true,\"name\":\"Kai\",\"notify_policy\":{},\"pinned_post_id\":null,\"pk_id\":\"pk_kai\",\"pronouns\":\"they/them\",\"proxy_tags\":[],\"short_id\":\"kai\",\"sigils\":[\"🌊\"],\"sort_key\":\"a0002\",\"visibility\":{\"mode\":\"friends\"}},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic member.set op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "avatar_blob",
+      "banner_blob",
+      "color",
+      "field_visibility",
+      "handles",
+      "is_locked",
+      "notify_policy",
+      "pinned_post_id",
+      "short_id",
+      "visibility"
+    ],
+    "sealed": [
+      {
+        "field": "visibility",
+        "path": "avatar_key",
+        "rule": "audience"
+      },
+      {
+        "field": "field_visibility.banner",
+        "path": "banner_key",
+        "rule": "audience"
+      },
+      {
+        "field": null,
+        "path": "birthday",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "description",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "description_entities",
+        "rule": "private"
+      },
+      {
+        "field": "visibility",
+        "path": "display_name",
+        "rule": "audience"
+      },
+      {
+        "field": "field_visibility.name",
+        "path": "name",
+        "rule": "audience"
+      },
+      {
+        "field": null,
+        "path": "pk_id",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "pronouns",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "proxy_tags",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "sigils",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "sort_key",
+        "rule": "private"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

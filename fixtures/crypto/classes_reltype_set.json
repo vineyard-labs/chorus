@@ -1,0 +1,30 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"rel_partner\",\"kind\":\"reltype.set\",\"payload\":{\"color\":\"#AA4488\",\"icon\":\"heart\",\"inverse_name\":\"partner\",\"is_symmetric\":true,\"name\":\"partner\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic reltype.set op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "color",
+      "is_symmetric"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "icon",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "inverse_name",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "name",
+        "rule": "private"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

@@ -1,0 +1,14 @@
+{
+  "args": [
+    "{\"kind\":\"attachment.create\",\"scope\":\"space:spc_lanterns\",\"account_id\":\"acc_vayne\",\"entity_id\":\"att_1\",\"payload\":{\"alt_text\":\"A lamp\",\"thumb_blob_hash\":\"71ab\",\"size\":20480,\"is_spoiler\":false,\"file_key\":\"Fh3k\",\"filename\":\"photo.jpg\",\"mime\":\"image/jpeg\",\"blob_hash\":\"9f2c\"}}",
+    "file_key"
+  ],
+  "description": "a file key lives in the attachment row, for both attachment kinds (ENCRYPTION 3.3)",
+  "expect": {
+    "path": "file_key",
+    "row": "att_1",
+    "scope": "space:spc_lanterns",
+    "table": "attachment"
+  },
+  "fn": "seal_coordinates"
+}

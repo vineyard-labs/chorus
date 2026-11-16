@@ -1,0 +1,51 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"chg_general\",\"kind\":\"channel.create\",\"payload\":{\"avatar_blob\":\"av4\",\"avatar_key\":\"env4\",\"category\":\"Rooms\",\"color\":\"#7A5C3E\",\"icon\":\"hash\",\"kind\":\"text\",\"member_ids\":[\"mem_kai\"],\"name\":\"general\",\"parent_message_id\":\"msg_0\",\"settings\":{\"slow_mode_s\":30},\"sort_key\":\"e0001\",\"space_id\":\"spc_lanterns\",\"special\":\"notes\",\"topic\":\"Anything at all\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic channel.create op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "avatar_blob",
+      "color",
+      "kind",
+      "member_ids",
+      "parent_message_id",
+      "settings",
+      "space_id",
+      "special"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "avatar_key",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "category",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "icon",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "name",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "sort_key",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "topic",
+        "rule": "space"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

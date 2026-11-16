@@ -1,0 +1,16 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"pst_1\",\"kind\":\"post.unreact\",\"payload\":{\"emoji\":\"💜\",\"member_id\":\"mem_kai\",\"target_id\":\"pst_1\",\"target_type\":\"post\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic post.unreact op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "emoji",
+      "member_id",
+      "target_id",
+      "target_type"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

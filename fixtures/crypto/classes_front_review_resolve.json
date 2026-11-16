@@ -1,0 +1,14 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":null,\"kind\":\"front.review_resolve\",\"payload\":{\"resolution\":\"keep_both\",\"review_id\":\"rev_1\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic front.review_resolve op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "resolution",
+      "review_id"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

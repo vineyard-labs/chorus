@@ -1,0 +1,32 @@
+{
+  "args": [
+    "{\"kind\":\"message.edit\",\"scope\":\"space:spc_lanterns\",\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"payload\":{\"entities\":[],\"text\":\"Morning, all!\",\"message_id\":\"msg_1\",\"segments\":[]}}",
+    "text",
+    "{\"attachments\":[\"att_1\"],\"channel_id\":\"chg_general\",\"authors\":[\"mem_kai\",\"mem_june\"]}"
+  ],
+  "description": "an edit binds the values of the item it edits, which the caller supplies (ENCRYPTION 3.3)",
+  "expect": [
+    [
+      "account",
+      "acc_vayne"
+    ],
+    [
+      "channel_id",
+      "chg_general"
+    ],
+    [
+      "authors",
+      [
+        "mem_kai",
+        "mem_june"
+      ]
+    ],
+    [
+      "attachments",
+      [
+        "att_1"
+      ]
+    ]
+  ],
+  "fn": "seal_bound"
+}

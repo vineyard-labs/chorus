@@ -742,6 +742,106 @@ impl JsonReplica {
     }
 }
 
+// ---- payload classes (docs/ENCRYPTION.md §2, §3.3) ----
+//
+// Which payload paths are content, where a sealed value lives, and the plain values its envelope
+// binds. Each takes the op's identity parts and payload as JSON: the HLC, device and times play no
+// part in a class or a coordinate. A failure is `bad_input` (no stable code covers "this op has a
+// path with no class", and the completeness test keeps that from happening for a known kind).
+
+/// A JSON op for these entry points: `{"kind","scope"?,"entity_id"?,"account_id"?,"payload"?}`.
+fn class_op(json: &str) -> Result<Value, String> {
+    let o: Value = serde_json::from_str(json).map_err(|_| bad_input())?;
+    if !o.is_object() {
+        return Err(bad_input());
+    }
+    Ok(o)
+}
+
+fn class_kind(o: &Value) -> Result<&str, String> {
+    o.get("kind").and_then(Value::as_str).ok_or_else(bad_input)
+}
+
+/// The sealed paths of one kind and the rule that names their key, sorted by path:
+/// `[{"path": pattern, "rule": name, "field": audience field or null}]` (§2.1).
+pub fn seal_classes(kind: &str) -> Result<String, String> {
+    if crate::op::spec(kind).is_none() && !crate::seal::classes::SEALED_AHEAD.iter().any(|(k, _, _)| *k == kind) {
+        return Err(bad_input());
+    }
+    let mut rows: Vec<Value> = crate::seal::classes::SEALED
+        .iter()
+        .chain(crate::seal::classes::SEALED_AHEAD)
+        .filter(|(k, _, _)| *k == kind)
+        .map(|(_, path, rule)| serde_json::json!({"path": path, "rule": rule.name(), "field": rule.field()}))
+        .collect();
+    crate::sort::by(&mut rows, |a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    Ok(js(&rows))
+}
+
+/// One op's payload, classified: `{"sealed": [{"path","rule","field"}], "plain": [path]}` with
+/// concrete paths (an array element named by its id, else its index), both sorted (§2.2).
+pub fn seal_classify(op_json: &str) -> Result<String, String> {
+    let o = class_op(op_json)?;
+    let kind = class_kind(&o)?;
+    let payload = o.get("payload").cloned().unwrap_or(Value::Null);
+    let found = crate::seal::classes::classify(kind, &payload).map_err(|_| bad_input())?;
+    let sealed: Vec<Value> = found
+        .sealed
+        .iter()
+        .map(|(path, rule)| serde_json::json!({"path": path, "rule": rule.name(), "field": rule.field()}))
+        .collect();
+    Ok(js(&serde_json::json!({"sealed": sealed, "plain": found.plain})))
+}
+
+/// Where the sealed value at `path` lives (§3.3): `{"scope","table","row","path"}`.
+pub fn seal_coordinates(op_json: &str, path: &str) -> Result<String, String> {
+    let o = class_op(op_json)?;
+    let kind = class_kind(&o)?;
+    let scope = o.get("scope").and_then(Value::as_str).ok_or_else(bad_input)?;
+    let payload = o.get("payload").cloned().unwrap_or(Value::Null);
+    let parts = crate::seal::classes::OpParts {
+        kind,
+        scope: Some(scope),
+        entity_id: o.get("entity_id").and_then(Value::as_str),
+        account_id: o.get("account_id").and_then(Value::as_str),
+        payload: &payload,
+    };
+    let at = crate::seal::classes::coordinates(parts, path).map_err(|_| bad_input())?;
+    Ok(js(&serde_json::json!({"scope": at.scope, "table": at.table, "row": at.row, "path": at.path})))
+}
+
+/// The plain values the envelope at `path` binds, in §3.3's order, as `[[name, value], …]` with
+/// values as JSON. `created_json` is the creating op's payload for an edit (`message.edit`,
+/// `post.edit`, `attachment.set`), or empty/`{}`/`null` when the op binds its own payload.
+pub fn seal_bound(op_json: &str, path: &str, created_json: &str) -> Result<String, String> {
+    let o = class_op(op_json)?;
+    let kind = class_kind(&o)?;
+    let payload = o.get("payload").cloned().unwrap_or(Value::Null);
+    let created = match created_json.trim() {
+        "" | "{}" | "null" => None,
+        text => {
+            let v: Value = serde_json::from_str(text).map_err(|_| bad_input())?;
+            if !v.is_object() {
+                return Err(bad_input());
+            }
+            Some(v)
+        }
+    };
+    let bound = crate::seal::classes::bound_values_opt(
+        kind,
+        o.get("account_id").and_then(Value::as_str),
+        &payload,
+        path,
+        created.as_ref(),
+    )
+    .map_err(|_| bad_input())?;
+    let rows: Vec<Value> = bound
+        .into_iter()
+        .map(|(name, text)| serde_json::json!([name, serde_json::from_str::<Value>(&text).unwrap_or(Value::Null)]))
+        .collect();
+    Ok(js(&rows))
+}
+
 // ---- sealing (docs/ENCRYPTION.md §3, §4.9) ----
 //
 // Track E's layouts and ciphers, for the FFI and wasm wrappers and the vectors in

@@ -1,0 +1,15 @@
+{
+  "args": [
+    "{\"kind\":\"card.set\",\"scope\":\"account:acc_vayne\",\"account_id\":\"acc_vayne\",\"entity_id\":null,\"payload\":{\"card\":\"C4rd\",\"avatar_blob\":\"ab90\",\"of_id\":\"mem_kai\",\"of_type\":\"member\",\"space_id\":\"spc_lanterns\"}}",
+    "card",
+    ""
+  ],
+  "description": "a card binds the avatar blob it came with (ENCRYPTION 3.3, 4.5)",
+  "expect": [
+    [
+      "avatar_blob",
+      "ab90"
+    ]
+  ],
+  "fn": "seal_bound"
+}

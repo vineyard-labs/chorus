@@ -1,0 +1,46 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"attachments\":[\"att_1\"],\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"cw\":\"food\",\"entities\":[{\"length\":7,\"offset\":0,\"type\":\"bold\"}],\"kind\":\"text\",\"mentions\":[{\"id\":\"mem_june\",\"type\":\"member\"}],\"reply_to\":\"msg_0\",\"segments\":[{\"authors\":[\"mem_kai\"],\"length\":12,\"offset\":0}],\"sent_offline\":false,\"tags\":[\"notes\"],\"text\":\"Morning, all.\",\"visibility\":{\"mode\":\"private\"}},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic message.send op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "attachments",
+      "authors",
+      "channel_id",
+      "kind",
+      "mentions",
+      "reply_to",
+      "sent_offline",
+      "visibility"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "cw",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "entities",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "segments",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "tags",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "text",
+        "rule": "space"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

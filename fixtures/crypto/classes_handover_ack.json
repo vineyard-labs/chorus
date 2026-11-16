@@ -1,0 +1,14 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_9\",\"kind\":\"handover.ack\",\"payload\":{\"member_id\":\"mem_kai\",\"message_id\":\"msg_9\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic handover.ack op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "member_id",
+      "message_id"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

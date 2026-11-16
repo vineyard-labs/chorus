@@ -1,0 +1,28 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"rel_1\",\"kind\":\"relationship.set\",\"payload\":{\"from_member_id\":\"mem_kai\",\"note\":\"Since spring.\",\"to_id\":\"mem_june\",\"to_kind\":\"member\",\"to_label\":null,\"type_id\":\"rel_partner\",\"visibility\":{\"mode\":\"friends\"}},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic relationship.set op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "from_member_id",
+      "to_id",
+      "to_kind",
+      "type_id",
+      "visibility"
+    ],
+    "sealed": [
+      {
+        "field": "visibility",
+        "path": "note",
+        "rule": "audience"
+      },
+      {
+        "field": "visibility",
+        "path": "to_label",
+        "rule": "audience"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

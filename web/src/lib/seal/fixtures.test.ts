@@ -108,6 +108,14 @@ const table: Record<string, Entry> = {
   seal_file_open: { impl: 'webcrypto', run: (f) => raw.fileOpen(obj(f) as unknown as raw.FileOpenInput) },
 };
 
+/**
+ * Layouts that core computes but the web module has no entry point for yet: their wasm and FFI
+ * exports come with E1d. The Rust run (`cargo test -p chorus-core --features seal --test
+ * fixtures`) is the contract for them until then; this list keeps a new vector from slipping in
+ * unnoticed, and goes away with the exports.
+ */
+const RUST_ONLY = new Set(['seal_classes', 'seal_classify', 'seal_coordinates', 'seal_bound']);
+
 const swTable: Record<string, (fixture: Fixture) => Promise<unknown> | unknown> = {
   seal_ad: (f) => swFixtureApi.ad(obj(f) as unknown as Parameters<typeof swFixtureApi.ad>[0]),
   seal_envelope_check: (f) => swFixtureApi.checkEnvelope(JSON.parse(String(f.args[0]))),
@@ -240,11 +248,17 @@ async function runEciesUnwrap(fixture: Fixture): Promise<unknown> {
 
 const counts: Record<string, number> = { wasm: 0, webcrypto: 0, sw: 0 };
 let ran = 0;
+let rustOnly = 0;
+
 describe('fixtures/crypto through the web module', () => {
   for (const file of files) {
     const fixture = JSON.parse(readFileSync(dir + file, 'utf8')) as Fixture;
     it(`${file}: ${fixture.description}`, async () => {
       ran++;
+      if (RUST_ONLY.has(fixture.fn)) {
+        rustOnly++;
+        return;
+      }
       const entry = table[fixture.fn];
       if (!entry) throw new Error(`no implementation for fn ${fixture.fn}`);
       counts[entry.impl]++;
@@ -258,7 +272,7 @@ describe('fixtures/crypto through the web module', () => {
 
   it('ran a case for every file in the folder', () => {
     expect(ran).toBe(files.length);
-    expect(counts.wasm + counts.webcrypto).toBe(files.length);
+    expect(counts.wasm + counts.webcrypto + rustOnly).toBe(files.length);
   });
 });
 

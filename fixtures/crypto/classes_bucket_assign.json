@@ -1,0 +1,13 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"bkt_close\",\"kind\":\"bucket.assign\",\"payload\":{\"follower_account_id\":\"acc_june\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic bucket.assign op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "follower_account_id"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

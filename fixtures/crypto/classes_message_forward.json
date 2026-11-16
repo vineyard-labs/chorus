@@ -1,0 +1,87 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.forward\",\"payload\":{\"attachments\":[\"att_3\"],\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_notes\",\"cw\":null,\"entities\":[],\"forward_of_id\":\"msg_4\",\"forward_snapshot\":[{\"attachments\":[{\"alt_text\":\"\",\"blob_hash\":\"h7\",\"filename\":\"note.txt\",\"id\":\"att_4\",\"is_spoiler\":true,\"mime\":\"text/plain\",\"size\":12,\"thumb_blob_hash\":\"h8\"}],\"authors\":[\"mem_june\"],\"channel_name\":\"general\",\"entities\":[],\"length\":8,\"message_id\":\"msg_4\",\"occurred_at\":1790000000000,\"offset\":0,\"text\":\"a thought\"}],\"kind\":\"text\",\"mentions\":[],\"reply_to\":null,\"segments\":[{\"authors\":[\"mem_kai\"],\"length\":12,\"offset\":0}],\"sent_offline\":false,\"tags\":[],\"text\":\"Saving this.\",\"visibility\":null},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic message.forward op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "attachments",
+      "authors",
+      "channel_id",
+      "forward_of_id",
+      "forward_snapshot.0.attachments.att_4.blob_hash",
+      "forward_snapshot.0.attachments.att_4.id",
+      "forward_snapshot.0.attachments.att_4.is_spoiler",
+      "forward_snapshot.0.attachments.att_4.size",
+      "forward_snapshot.0.attachments.att_4.thumb_blob_hash",
+      "forward_snapshot.0.authors",
+      "forward_snapshot.0.length",
+      "forward_snapshot.0.message_id",
+      "forward_snapshot.0.occurred_at",
+      "forward_snapshot.0.offset",
+      "kind",
+      "mentions",
+      "reply_to",
+      "sent_offline",
+      "visibility"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "cw",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "entities",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "forward_snapshot.0.attachments.att_4.alt_text",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "forward_snapshot.0.attachments.att_4.filename",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "forward_snapshot.0.attachments.att_4.mime",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "forward_snapshot.0.channel_name",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "forward_snapshot.0.entities",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "forward_snapshot.0.text",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "segments",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "tags",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "text",
+        "rule": "space"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

@@ -1,0 +1,15 @@
+{
+  "args": [
+    "{\"kind\":\"group.set\",\"scope\":\"account:acc_vayne\",\"account_id\":\"acc_vayne\",\"entity_id\":\"grp_fronters\",\"payload\":{\"avatar_blob\":\"ef56\",\"name\":\"The Fronters\",\"avatar_key\":\"Gr5z\",\"visibility\":{\"mode\":\"friends\"}}}",
+    "avatar_key",
+    ""
+  ],
+  "description": "a group avatar key binds its avatar blob (ENCRYPTION 3.3)",
+  "expect": [
+    [
+      "avatar_blob",
+      "ef56"
+    ]
+  ],
+  "fn": "seal_bound"
+}

@@ -1,0 +1,65 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"quote\":{\"items\":[{\"attachments\":[{\"alt_text\":\"A sketch\",\"blob_hash\":\"h5\",\"filename\":\"drawing.png\",\"id\":\"att_2\",\"is_spoiler\":false,\"mime\":\"image/png\",\"size\":1024,\"thumb_blob_hash\":\"h6\"}],\"authors\":[\"mem_june\"],\"channel_name\":\"art\",\"entities\":[],\"length\":9,\"message_id\":\"msg_3\",\"occurred_at\":1790000000000,\"offset\":0,\"text\":\"a drawing\"}]},\"text\":\"Look\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic message.send op (variant 5), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "authors",
+      "channel_id",
+      "quote.items.0.attachments.att_2.blob_hash",
+      "quote.items.0.attachments.att_2.id",
+      "quote.items.0.attachments.att_2.is_spoiler",
+      "quote.items.0.attachments.att_2.size",
+      "quote.items.0.attachments.att_2.thumb_blob_hash",
+      "quote.items.0.authors",
+      "quote.items.0.length",
+      "quote.items.0.message_id",
+      "quote.items.0.occurred_at",
+      "quote.items.0.offset"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "entities",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "quote.items.0.attachments.att_2.alt_text",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "quote.items.0.attachments.att_2.filename",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "quote.items.0.attachments.att_2.mime",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "quote.items.0.channel_name",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "quote.items.0.entities",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "quote.items.0.text",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "text",
+        "rule": "space"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

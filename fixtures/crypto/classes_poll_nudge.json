@@ -1,0 +1,14 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"pst_1\",\"kind\":\"poll.nudge\",\"payload\":{\"by_member_id\":\"mem_kai\",\"member_ids\":[\"mem_june\"]},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic poll.nudge op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "by_member_id",
+      "member_ids"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}
