@@ -1,0 +1,400 @@
+//! `docs/IDENTITY.md` §2's server row for `search_view::CurrentView` (and the readers built on
+//! it: search, message cards, and `blobs.rs`'s file reads), pinned as it is today.
+//!
+//! | call site | what it decides today, and from which inputs |
+//! | --- | --- |
+//! | `CurrentView::new` | the reader's current front is `api_data::current_front`'s front list filtered to `subject_type == "member"` **and** `level` in `front`/`cocon`. For an account with no named fronts that is its live `front_interval` rows at those two levels (a `present` row never counts); for a configured account it is the Body front's effective presence on layers whose **ids** are exactly `front`/`cocon` — a custom layer never acquires one from its name or display level, and `present` is excluded too. |
+//! | `CurrentView::channel` | a live, unarchived channel in a live space the account has scope for, which the account may `view` (D-133 rules); a thread also needs its parent message visible. In an `internal` space a `member_dm` or any channel with a non-empty `member_ids` is private, and in a `dm` space a channel with `member_ids` naming any of the account's members is private: the reader must have one of `with_parts(own listed members)` in the current front. A `shared` space's `member_ids` has no such effect. Stored `member_ids` that is not valid JSON is **never** unrestricted: the channel is invisible. |
+//! | `CurrentView::message` | message not deleted, the account's own unless the principal is a device session, its channel visible as above, past the chat's `chat_hidden:` cutoff, and its audience: none or `all` = everyone; `system_only` = the author's own account only; `members` = the author's own account and one of the listed ids in the reader's current front (**not** expanded by `with_parts`); anything else, including malformed JSON, reaches nobody. Then the space's history rule (D-133). |
+//! | `CurrentView::selection` / `message_sql` | the same channel, front, cutoff and audience rules as SQL, so search filters before its LIMIT and the two paths agree. |
+//! | `search::messages` | a hit is a message `CurrentView::message` accepts (channel validation, audiences, cutoffs, history); `from:`/`in:` name ids through `chorus_core::search::names`; `current: false` is accepted and ignored. |
+//!
+//! The rewiring (§2: stage 4 `ChatAccess.visible`, "using Body's resolved `present[access]`";
+//! "never Read as (D-155); malformed membership never unrestricted (UI11b)") must not change any
+//! answer below.
+
+mod common;
+
+use chorus_server::api_data::Principal;
+use chorus_server::search::{self, MessageQuery};
+use chorus_server::search_view::{CurrentView, message_sql};
+use common::identity::{World, dm};
+use rusqlite::params;
+use serde_json::{Value, json};
+
+/// Run `f` with one request's view (the view holds a borrow of the principal, so it cannot be
+/// returned from a helper).
+fn with_view<T>(w: &World, account: &str, f: impl for<'p> FnOnce(&mut CurrentView<'p>) -> T) -> T {
+    let p = Principal::owner(account);
+    let mut v = CurrentView::new(&w.c, &p).unwrap();
+    f(&mut v)
+}
+
+/// The reader's current front as `CurrentView::new` holds it, through the same filter.
+fn front_of(w: &World, account: &str) -> Vec<String> {
+    let v = chorus_server::api_data::current_front(&w.c, &Principal::owner(account)).unwrap();
+    let mut ids: Vec<String> = v["front"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["subject_type"] == "member" && matches!(e["level"].as_str(), Some("front" | "cocon")))
+        .filter_map(|e| e["subject_id"].as_str().map(str::to_string))
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn hits(w: &World, account: &str, q: &str) -> Vec<String> {
+    let query = MessageQuery { q: q.into(), limit: Some(100), ..Default::default() };
+    let out = search::messages(&w.c, &Principal::owner(account), &query).unwrap();
+    let mut ids: Vec<String> =
+        out["items"].as_array().into_iter().flatten().map(|i| i["id"].as_str().unwrap().to_string()).collect();
+    ids.sort();
+    ids
+}
+
+fn entry(level: &str, member: &str) -> Value {
+    json!({"subject_type": "member", "subject_id": member, "level": level})
+}
+
+/// A DM with an ordinary channel and one private chat kept to `kai`, plus a message the peer wrote
+/// into that chat.
+struct Chat {
+    w: World,
+    a: String,
+    b: String,
+    chat: String,
+    message: String,
+    kai: String,
+    june: String,
+}
+
+fn chat() -> Chat {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let (space, _general) = dm(&mut w, &a, &b);
+    let kai = w.member(&a, "Kai");
+    let june = w.member(&a, "June");
+    let chat = w.private_channel(&a, &space, "Kai", &[&kai]);
+    let robin = w.member(&b, "Robin");
+    let message = w.say(&b, &space, &chat, &[&robin], "violet for Kai");
+    Chat { w, a, b, chat, message, kai, june }
+}
+
+/// The legacy (unconfigured) account's current front is Fronting and Co-conscious, never Present.
+// TODAY, NOT NECESSARILY RIGHT: IDENTITY.md §0.14 — the private-chat access pool is hard-coded
+// to Fronting and Co-conscious of Body; slice I1 turns it into the `access` purpose.
+#[test]
+fn the_legacy_current_front_is_fronting_and_coconscious() {
+    let mut c = chat();
+    let (kai, chat, message) = (c.kai.clone(), c.chat.clone(), c.message.clone());
+
+    // Nobody fronting: the kept chat is invisible.
+    assert!(front_of(&c.w, &c.a).is_empty());
+    assert!(!with_view(&c.w, &c.a, |v| v.channel_visible(&chat)).unwrap());
+    assert!(!with_view(&c.w, &c.a, |v| v.message(&message)).unwrap());
+
+    // Fronting reaches it.
+    c.w.legacy_switch(&c.a, json!([entry("front", &kai)]));
+    assert_eq!(front_of(&c.w, &c.a), vec![kai.clone()]);
+    assert!(with_view(&c.w, &c.a, |v| v.channel_visible(&chat)).unwrap());
+    assert!(with_view(&c.w, &c.a, |v| v.message(&message)).unwrap());
+
+    // Co-conscious does too.
+    c.w.legacy_switch(&c.a, json!([entry("cocon", &kai)]));
+    assert_eq!(front_of(&c.w, &c.a), vec![kai.clone()]);
+    assert!(with_view(&c.w, &c.a, |v| v.message(&message)).unwrap());
+
+    // Present does not: it is not part of the current front this view is built on.
+    c.w.legacy_switch(&c.a, json!([entry("present", &kai)]));
+    assert!(front_of(&c.w, &c.a).is_empty());
+    assert!(!with_view(&c.w, &c.a, |v| v.message(&message)).unwrap());
+
+    // The peer's account is not limited here (none of its members are listed).
+    assert!(with_view(&c.w, &c.b, |v| v.message(&message)).unwrap());
+}
+
+/// D-110 inside the view: a chat kept to a subsystem counts when a part of it is fronting,
+/// however deep, and a chat kept to a part does not count when only its subsystem is.
+#[test]
+fn a_kept_subsystem_counts_through_its_parts() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let (space, _general) = dm(&mut w, &a, &b);
+    let (garden, garden_group) = w.subsystem_named(&a, "Garden");
+    let (moss, moss_group) = w.subsystem_named(&a, "Moss");
+    let fern = w.member(&a, "Fern");
+    let june = w.member(&a, "June");
+    w.group_member(&a, &garden_group, &moss);
+    w.group_member(&a, &moss_group, &fern);
+    let robin = w.member(&b, "Robin");
+    let of_garden = w.private_channel(&a, &space, "Garden", &[&garden]);
+    let garden_message = w.say(&b, &space, &of_garden, &[&robin], "for the garden");
+    let of_fern = w.private_channel(&a, &space, "Fern", &[&fern]);
+    let fern_message = w.say(&b, &space, &of_fern, &[&robin], "for fern");
+
+    let sees = |w: &World| -> (bool, bool) {
+        with_view(w, &a, |v| (v.channel_visible(&of_garden).unwrap(), v.channel_visible(&of_fern).unwrap()))
+    };
+    w.legacy_switch(&a, json!([entry("front", &moss)]));
+    assert_eq!(sees(&w), (true, false), "Moss is a part of Garden, not in Fern's chat");
+    w.legacy_switch(&a, json!([entry("front", &fern)]));
+    assert_eq!(sees(&w), (true, true));
+    w.legacy_switch(&a, json!([entry("front", &june)]));
+    assert_eq!(sees(&w), (false, false));
+    // Never upward: Garden fronting does not open the chat kept to Fern.
+    w.legacy_switch(&a, json!([entry("front", &garden)]));
+    assert_eq!(sees(&w), (true, false));
+
+    // The messages follow their channels.
+    w.legacy_switch(&a, json!([entry("front", &fern)]));
+    assert!(with_view(&w, &a, |v| v.message(&garden_message)).unwrap());
+    assert!(with_view(&w, &a, |v| v.message(&fern_message)).unwrap());
+}
+
+/// The internal space's `member_dm` (and any channel with a member list) is private to the
+/// account's own front; a shared space's member list is not. An internal `member_dm` with no
+/// listed member is invisible to search altogether, since the private rule is matched against the
+/// listed members only.
+#[test]
+fn internal_member_dms_are_private_and_shared_member_lists_are_not() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let kai = w.member(&a, "Kai");
+    let june = w.member(&a, "June");
+    let own = common::identity::internal(&mut w, &a);
+    let dm_chat = w.channel(&a, &own, "member_dm", "Kai", json!({"member_ids": [kai]}));
+    let note = w.say(&a, &own, &dm_chat, &[&kai], "hi");
+    let unlisted = w.channel(&a, &own, "member_dm", "nobody", json!({"member_ids": []}));
+
+    w.legacy_switch(&a, json!([entry("front", &kai)]));
+    assert!(with_view(&w, &a, |v| v.channel_visible(&dm_chat)).unwrap());
+    assert!(with_view(&w, &a, |v| v.message(&note)).unwrap());
+    assert!(
+        !with_view(&w, &a, |v| v.channel_visible(&unlisted)).unwrap(),
+        "a member_dm with nobody listed reaches nobody, even with everyone fronting"
+    );
+    w.legacy_switch(&a, json!([entry("front", &june)]));
+    assert!(!with_view(&w, &a, |v| v.channel_visible(&dm_chat)).unwrap(), "the listed member is not fronting");
+    assert!(!with_view(&w, &a, |v| v.message(&note)).unwrap());
+
+    // …but not for a shared space, where the list has no effect at all (D-155).
+    let c = w.account("person", "c");
+    let shared = w.space(&a, "shared", "Garden");
+    w.join(&a, &shared, &c);
+    let listed = w.channel(&a, &shared, "text", "Garden", json!({"member_ids": [kai]}));
+    let public = w.say(&a, &shared, &listed, &[&kai], "hello");
+    w.legacy_switch(&a, json!([entry("front", &june)]));
+    assert!(with_view(&w, &a, |v| v.channel_visible(&listed)).unwrap());
+    assert!(with_view(&w, &a, |v| v.message(&public)).unwrap());
+}
+
+/// Stored membership that is not a list of ids is never read as an empty list: it hides the
+/// channel and its messages. (`perms::kept_to` reads the same row the opposite way — see the
+/// `identity_consumers_perms` test of that name.)
+// TODAY, NOT NECESSARILY RIGHT: IDENTITY.md §2, the `CurrentView::channel` row — "malformed
+// membership never unrestricted (UI11b)"; slice I1's `ChatAccess.visible` must keep this.
+#[test]
+fn malformed_stored_membership_hides_the_channel() {
+    let mut c = chat();
+    c.w.c.execute("UPDATE channel SET member_ids = ?2 WHERE id = ?1", params![c.chat, r#"{"a": 1}"#]).unwrap();
+    c.w.legacy_switch(&c.a, json!([entry("front", &c.kai)]));
+    let seen = with_view(&c.w, &c.a, |v| (v.channel_visible(&c.chat).unwrap(), v.message(&c.message).unwrap()));
+    assert_eq!(seen, (false, false));
+}
+
+/// Message audiences: `all`/absent is public, `system_only` is the author's account alone,
+/// `members` is the author's account and a listed id in the reader's current front — with no
+/// subsystem expansion, unlike channel membership.
+// TODAY, NOT NECESSARILY RIGHT: IDENTITY.md §1.4 — message-level `members` audiences are never
+// expanded today (§0.13); the resolver keeps them on recorded presence.
+#[test]
+fn a_members_audience_reads_the_current_front_without_expanding_subsystems() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let (space, general) = dm(&mut w, &a, &b);
+    let kai = w.member(&a, "Kai");
+    let (garden, garden_group) = w.subsystem_named(&a, "Garden");
+    let fern = w.member(&a, "Fern");
+    w.group_member(&a, &garden_group, &fern);
+
+    let public = w.say(&a, &space, &general, &[&kai], "violet everyone");
+    let at = w.at();
+    let system =
+        w.say_at(&a, &space, &general, &[&kai], "violet system", at, json!({"visibility": {"mode": "system_only"}}));
+    let at = w.at();
+    let to_kai = w.say_at(
+        &a,
+        &space,
+        &general,
+        &[&kai],
+        "violet kai",
+        at,
+        json!({"visibility": {"mode": "members", "member_ids": [kai]}}),
+    );
+    let at = w.at();
+    let to_garden = w.say_at(
+        &a,
+        &space,
+        &general,
+        &[&kai],
+        "violet garden",
+        at,
+        json!({"visibility": {"mode": "members", "member_ids": [garden]}}),
+    );
+    let at = w.at();
+    let broken = w.say_at(&a, &space, &general, &[&kai], "violet broken", at, json!({"visibility": 7}));
+
+    w.legacy_switch(&a, json!([entry("front", &fern)]));
+    let own = with_view(&w, &a, |v| [&public, &system, &to_kai, &to_garden, &broken].map(|m| v.message(m).unwrap()));
+    assert_eq!(own, [true, true, false, false, false], "own account, Fern fronting");
+    let peer = with_view(&w, &b, |v| [&public, &system, &to_kai].map(|m| v.message(m).unwrap()));
+    assert_eq!(peer, [true, false, false], "another account");
+
+    // The listed member fronting reaches it; a part fronting does not (no expansion).
+    w.legacy_switch(&a, json!([entry("front", &kai)]));
+    assert!(with_view(&w, &a, |v| v.message(&to_kai)).unwrap());
+    assert!(!with_view(&w, &a, |v| v.message(&to_garden)).unwrap());
+}
+
+/// A configured account's current front is its Body presence on layers whose ids are exactly the
+/// original `front`/`cocon`, whatever a custom layer is called or how it displays.
+// TODAY, NOT NECESSARILY RIGHT: IDENTITY.md §0.14 and §2's `CurrentView::channel` row — a custom
+// layer never acquires the access role from its name or level; slice I1 replaces the hard-coded
+// pool with the `access` purpose.
+#[test]
+fn a_named_account_counts_only_the_original_layer_ids() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let (space, _general) = dm(&mut w, &a, &b);
+    let kai = w.member(&a, "Kai");
+    let chat = w.private_channel(&a, &space, "Kai", &[&kai]);
+    w.define(&a, &a, json!({"name": "Body"}));
+    w.layer(&a, "quiet", "Fronting", 0);
+
+    w.named_switch(&a, &a, json!([{"subject_type": "member", "subject_id": kai, "layer_id": "quiet"}]));
+    assert!(front_of(&w, &a).is_empty(), "a custom layer is not the access pool");
+    assert!(!with_view(&w, &a, |v| v.channel_visible(&chat)).unwrap());
+
+    w.named_switch(&a, &a, json!([{"subject_type": "member", "subject_id": kai, "layer_id": "front"}]));
+    assert_eq!(front_of(&w, &a), vec![kai.clone()]);
+    assert!(with_view(&w, &a, |v| v.channel_visible(&chat)).unwrap());
+
+    w.named_switch(&a, &a, json!([{"subject_type": "member", "subject_id": kai, "layer_id": "cocon"}]));
+    assert!(with_view(&w, &a, |v| v.channel_visible(&chat)).unwrap());
+
+    w.named_switch(&a, &a, json!([{"subject_type": "member", "subject_id": kai, "layer_id": "present"}]));
+    assert!(front_of(&w, &a).is_empty());
+    assert!(!with_view(&w, &a, |v| v.channel_visible(&chat)).unwrap());
+}
+
+/// `message_sql` (what search filters with, before its LIMIT) and `CurrentView::message` (what a
+/// card or a blob read uses) agree on the same rows, including malformed audiences, and both say
+/// the same thing for either account.
+#[test]
+fn the_sql_guard_and_the_view_agree() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let (space, general) = dm(&mut w, &a, &b);
+    let kai = w.member(&a, "Kai");
+    let robin = w.member(&b, "Robin");
+    let chat = w.private_channel(&a, &space, "Kai", &[&kai]);
+    let mut all = vec![w.say(&a, &space, &general, &[&kai], "violet public")];
+    let at = w.at();
+    all.push(w.say_at(
+        &a,
+        &space,
+        &general,
+        &[&kai],
+        "violet chosen",
+        at,
+        json!({"visibility": {"mode": "members", "member_ids": [kai]}}),
+    ));
+    let at = w.at();
+    all.push(w.say_at(
+        &a,
+        &space,
+        &general,
+        &[&kai],
+        "violet aside",
+        at,
+        json!({"visibility": {"mode": "system_only"}}),
+    ));
+    let at = w.at();
+    all.push(w.say_at(&a, &space, &general, &[&kai], "violet broken", at, json!({"visibility": "no"})));
+    all.push(w.say(&b, &space, &chat, &[&robin], "violet kept"));
+
+    w.legacy_switch(&a, json!([entry("front", &kai)]));
+    for (account, aside_readable) in [(&a, true), (&b, false)] {
+        let sql = format!(
+            "SELECT m.id, CASE WHEN {} THEN 1 ELSE 0 END FROM message m ORDER BY m.id",
+            message_sql("?1", "?2", "?3", "?4", "?5")
+        );
+        let rows = with_view(&w, account, |v| {
+            let (channels, front, cutoffs) = v.selection().unwrap();
+            let mut st = w.c.prepare(&sql).unwrap();
+            let rows: Vec<(String, bool)> = st
+                .query_map(params![account, channels, front, cutoffs, 0i64], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            rows.into_iter().map(|(id, sql_ok)| (id.clone(), sql_ok, v.message(&id).unwrap())).collect::<Vec<_>>()
+        });
+        assert_eq!(rows.len(), all.len());
+        for (id, sql_ok, view_ok) in rows {
+            assert_eq!(sql_ok, view_ok, "{id} for {account}");
+        }
+        assert_eq!(with_view(&w, account, |v| v.message(&all[2])).unwrap(), aside_readable);
+    }
+}
+
+/// Search itself: the kept chat's messages are only hits for a reader whose front reaches it, and
+/// `from:` frames authors by the same rule as the cards.
+#[test]
+fn search_finds_what_the_view_admits() {
+    let mut c = chat();
+    let (kai, chat, june, message) = (c.kai.clone(), c.chat.clone(), c.june.clone(), c.message.clone());
+    c.w.legacy_switch(&c.a, json!([entry("front", &june)]));
+    assert!(hits(&c.w, &c.a, "violet").is_empty(), "the kept chat is invisible");
+    c.w.legacy_switch(&c.a, json!([entry("front", &kai)]));
+    assert_eq!(hits(&c.w, &c.a, "violet"), vec![message.clone()]);
+    // `from:` names a member of the writing account, which this reader may see here.
+    assert_eq!(hits(&c.w, &c.a, "from:Robin violet"), vec![message.clone()]);
+    assert_eq!(hits(&c.w, &c.a, &format!("in:{chat} violet")), vec![message.clone()]);
+    // The peer reads it without any front of its own.
+    assert_eq!(hits(&c.w, &c.b, "violet"), vec![message.clone()]);
+    // A stranger to the space sees nothing.
+    let stranger = c.w.account("person", "c");
+    assert!(hits(&c.w, &stranger, "violet").is_empty());
+}
+
+/// The REST message read answers the D-098 question differently from the search view:
+/// `messages::list` gives a kept chat's messages to any account in the DM whichever of its members
+/// is fronting, while the search view (and a blob read built on it) hides the chat unless a listed
+/// member is in the current front.
+// SUSPECTED BUG: two routes answer "may I read this kept chat now" differently today. Reproduce:
+// a DM with a kept chat between two accounts, nobody (or only an unlisted member) fronting —
+// `GET /channels/{id}/messages` lists the message; `GET /search/messages?q=…` does not.
+// IDENTITY.md §2's `CurrentView::channel` row is the only place this is decided today; the
+// resolver's `ChatAccess.visible` has to give both callers one answer.
+#[test]
+fn a_kept_chat_is_readable_through_rest_but_not_through_the_current_view() {
+    let mut c = chat();
+    let chat = c.chat.clone();
+    let page = chorus_server::messages::Page::default();
+    // Nobody fronting: the view says no, the REST list says yes.
+    c.w.legacy_switch(&c.a, json!([entry("front", &c.june)]));
+    assert!(!with_view(&c.w, &c.a, |v| v.channel_visible(&chat)).unwrap());
+    let p = Principal::owner(&c.a);
+    let listed = chorus_server::messages::list(&c.w.c, &p, &chat, &page).unwrap().unwrap();
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1, "the REST read still lists it");
+    // The peer in the DM reads it too, with no front of its own (the channel is the DM's).
+    let peer = Principal::owner(&c.b);
+    let theirs = chorus_server::messages::list(&c.w.c, &peer, &chat, &page).unwrap().unwrap();
+    assert_eq!(theirs["items"].as_array().unwrap().len(), 1, "the peer reads its own DM");
+}
