@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+pub mod identity;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -31,6 +33,43 @@ pub fn http_test_dir(prefix: &str) -> PathBuf {
         }
     }
     root.join(format!("{prefix}-{:016x}", rand::random::<u64>()))
+}
+
+/// A directory a test owns, removed however the test ends — pass or panic. Declare it **before**
+/// whatever holds the database (`let (dir, db) = …`), so it is dropped last; `Drop` closes nothing
+/// itself, and on Windows an open file cannot be deleted, so it retries briefly and then says so
+/// rather than failing the test that is already unwinding.
+pub struct TestDir {
+    path: PathBuf,
+}
+
+impl TestDir {
+    pub fn new(prefix: &str) -> Self {
+        let path = http_test_dir(prefix);
+        std::fs::create_dir_all(&path).expect("test data directory");
+        Self { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn join(&self, name: impl AsRef<Path>) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        for _ in 0..250 {
+            match std::fs::remove_dir_all(&self.path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                Ok(()) => return,
+            }
+        }
+        eprintln!("test left {} behind: a file in it is still open", self.path.display());
+    }
 }
 
 /// Let go of a test server's state so its database closes and the data directory can be deleted

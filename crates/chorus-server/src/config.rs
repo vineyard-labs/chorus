@@ -41,6 +41,11 @@ pub struct Server {
     pub db_readers: usize,
     /// Async worker count; omitted uses Tokio's one worker per available CPU default.
     pub worker_threads: Option<usize>,
+    /// Bound on one device's queued outgoing data, in accounted bytes (default 131 072 = 128 KiB;
+    /// OPS.md §9, SYNC.md §6.6). 0 turns the byte bound off.
+    pub sync_queue_bytes: usize,
+    /// Bound on one device's queued outgoing ops (default 512). 0 turns the op bound off.
+    pub sync_queue_ops: usize,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -153,6 +158,8 @@ impl Default for Server {
             metrics: false,
             db_readers: 2,
             worker_threads: None,
+            sync_queue_bytes: 128 * 1024,
+            sync_queue_ops: 512,
         }
     }
 }

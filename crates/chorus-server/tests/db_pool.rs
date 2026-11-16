@@ -6,8 +6,10 @@ use std::time::Duration;
 
 use chorus_server::{db, metrics::Class};
 
-fn file_db(readers: usize) -> (std::path::PathBuf, db::Db) {
-    let dir = common::http_test_dir("db-pool");
+/// A file-backed pool in a directory the guard deletes when the test ends, pass or fail. The guard
+/// is the first element so it is dropped last, after the pool has closed its connections.
+fn file_db(readers: usize) -> (common::TestDir, db::Db) {
+    let dir = common::TestDir::new("db-pool");
     let conn = db::open(&dir.join("test.db")).unwrap();
     conn.execute_batch("CREATE TABLE value(n INTEGER); INSERT INTO value VALUES(1)").unwrap();
     (dir, db::Db::new(conn, readers).unwrap())
@@ -19,7 +21,7 @@ fn value(conn: &rusqlite::Connection) -> i64 {
 
 #[test]
 fn readers_are_readonly_wal_snapshots_and_new_leases_see_commits() {
-    let (dir, db) = file_db(2);
+    let (_dir, db) = file_db(2);
     let reader = db.read(Class::RestRead);
     assert!(reader.is_readonly("main").unwrap());
     assert_eq!(reader.pragma_query_value(None, "query_only", |r| r.get::<_, i64>(0)).unwrap(), 1);
@@ -45,12 +47,11 @@ fn readers_are_readonly_wal_snapshots_and_new_leases_see_commits() {
     drop(reader);
     assert_eq!(value(&db.read(Class::RestRead)), 2);
     drop(db);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn exhausted_pool_waits_for_a_returned_lease() {
-    let (dir, db) = file_db(1);
+    let (_dir, db) = file_db(1);
     let db = Arc::new(db);
     let reader = db.read(Class::RestRead);
     let (started_tx, started) = mpsc::channel();
@@ -69,7 +70,6 @@ fn exhausted_pool_waits_for_a_returned_lease() {
     assert_eq!(got.recv_timeout(Duration::from_secs(5)).unwrap(), 3);
     worker.join().unwrap();
     drop(db);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -89,7 +89,7 @@ fn private_memory_uses_the_same_connection() {
 
 #[test]
 fn ended_snapshot_and_unwinding_never_lose_a_reader() {
-    let (dir, db) = file_db(1);
+    let (_dir, db) = file_db(1);
     for _ in 0..3 {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let reader = db.read(Class::RestRead);
@@ -103,5 +103,18 @@ fn ended_snapshot_and_unwinding_never_lose_a_reader() {
         assert_eq!(value(&reader), 1);
     }
     drop(db);
-    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_open_snapshot_has_an_age_and_none_when_it_closes() {
+    let (_dir, db) = file_db(1);
+    assert_eq!(db.oldest_snapshot_ms(), None);
+    {
+        let snapshot = db.snapshot(Class::Catchup).unwrap();
+        let age = db.oldest_snapshot_ms().expect("an open snapshot has an age");
+        assert!((0..60_000).contains(&age), "age {age} ms");
+        drop(snapshot);
+    }
+    assert_eq!(db.oldest_snapshot_ms(), None, "closing the snapshot clears the age");
+    drop(db);
 }

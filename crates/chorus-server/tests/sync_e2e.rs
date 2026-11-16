@@ -1,6 +1,7 @@
 //! End to end: the real client engine (`chorus_core::sync::ClientEngine`) against the real server
 //! over a real WebSocket. Two devices of one account plus a friend; ops flow both ways, a device
 //! catches up after being offline, and invalid ops come back rejected.
+mod common;
 
 use std::time::Duration;
 
@@ -23,6 +24,38 @@ type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<t
 struct Server {
     base: String,
     state: app::AppState,
+    /// The router task, so dropping the server ends it (and with it the state clone it holds).
+    task: Option<tokio::task::JoinHandle<()>>,
+    /// A file-backed server's data directory: deleted when the server is dropped, pass or fail.
+    dir: Option<common::TestDir>,
+}
+
+impl Server {
+    /// The data directory of a file-backed server (the WAL assertions read it).
+    fn dir(&self) -> &std::path::Path {
+        self.dir.as_ref().expect("a file-backed server").path()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.state.shutdown();
+        // The router holds a clone of the state, and so does every open socket's task. End the
+        // router here (its task is aborted rather than drained: a test's keep-alive sockets would
+        // hold a graceful shutdown open); the directory guard's retries then wait out the socket
+        // tasks the runtime is ending, so Windows can delete the database.
+        if let Some(task) = self.task.take() {
+            task.abort();
+            // Only a directory needs the wait (and only a multi-thread runtime can make progress
+            // on the aborted task while this drop runs on the test's own thread).
+            if self.dir.is_some() {
+                let end = std::time::Instant::now() + Duration::from_secs(5);
+                while !task.is_finished() && std::time::Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
 }
 
 async fn start() -> Server {
@@ -38,8 +71,8 @@ async fn start_with(cfg: Config) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = app::router(state.clone());
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    Server { base: format!("127.0.0.1:{}", addr.port()), state }
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    Server { base: format!("127.0.0.1:{}", addr.port()), state, task: Some(task), dir: None }
 }
 
 fn pubkey(seed: u8) -> String {
@@ -125,6 +158,13 @@ impl Device {
     }
 
     async fn create(&mut self, kind: &str, scope: &str, entity: &str, payload: Value) -> String {
+        let id = self.queue(kind, scope, entity, payload);
+        self.flush().await;
+        id
+    }
+
+    /// A local op kept unsent: two of them sent by [`Device::flush`] travel in one batch.
+    fn queue(&mut self, kind: &str, scope: &str, entity: &str, payload: Value) -> String {
         let now = chorus_server::now_ms();
         let o = Op {
             id: new_id(now as u64, rand::random()),
@@ -149,12 +189,55 @@ impl Device {
         };
         let id = o.id.clone();
         self.store.add_local(o);
+        id
+    }
+
+    /// Send whatever [`Device::pump`] would: the outbox, including an offline backlog.
+    async fn flush(&mut self) {
         if self.ws.is_some() {
             let out = self.engine.pump(&self.store);
             self.send(out).await;
         }
-        id
     }
+
+    /// [`Device::drain`], counting the frames that say how the server's digests were reached: a
+    /// pull is one repair round trip, a caught frame one end of catch-up for a scope.
+    async fn drain_counted(&mut self, quiet: Duration) -> Counts {
+        let mut counts = Counts::default();
+        loop {
+            let ws = self.ws.as_mut().unwrap();
+            let msg = match tokio::time::timeout(quiet, ws.next()).await {
+                Ok(Some(Ok(Message::Text(t)))) => t,
+                Ok(Some(Ok(_))) => continue,
+                _ => return counts,
+            };
+            let f: Frame = serde_json::from_str(&msg).unwrap();
+            if let Frame::Caught { .. } = &f {
+                counts.caught += 1;
+            }
+            if let Frame::Scope { remove, .. } = &f
+                && !remove.is_empty()
+            {
+                counts.scope_removed += remove.len();
+            }
+            if let Frame::Error { message, .. } = &f {
+                panic!("server error: {message}");
+            }
+            let out = self.engine.on_frame(&mut self.store, f);
+            counts.pulls += out.iter().filter(|f| matches!(f, Frame::Pull { .. })).count();
+            self.send(out).await;
+        }
+    }
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+struct Counts {
+    /// Far end of the socket asking for a scope from zero: one repair round trip each.
+    pulls: usize,
+    /// Scope catch-ups that ended with the server's digest.
+    caught: usize,
+    /// Scopes the server took away (the reset the repair must not need).
+    scope_removed: usize,
 }
 
 const Q: Duration = Duration::from_millis(250);
@@ -375,10 +458,9 @@ async fn a_friend_follows_a_system() {
 
 #[tokio::test]
 async fn the_server_hosts_the_android_update() {
-    let dir = std::env::temp_dir().join(format!("chorus-apk-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TestDir::new("chorus-apk");
     let mut cfg = Config::default();
-    cfg.server.android_dir = Some(dir.clone());
+    cfg.server.android_dir = Some(dir.path().to_path_buf());
     let s = start_with(cfg).await;
     let http = reqwest::Client::new();
     let url = |p: &str| format!("http://{}{p}", s.base);
@@ -395,7 +477,8 @@ async fn the_server_hosts_the_android_update() {
     let r = http.get(url("/download/android")).send().await.unwrap();
     assert_eq!(r.headers()["content-type"], "application/vnd.android.package-archive");
     assert_eq!(r.bytes().await.unwrap().as_ref(), b"PK fake apk");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(http);
+    drop(s);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1561,11 +1644,10 @@ async fn sync_budgets() {
 /// The web app is served with a strict Content-Security-Policy; API responses aren't pages.
 #[tokio::test]
 async fn the_web_app_carries_a_content_security_policy() {
-    let dir = std::env::temp_dir().join(format!("chorus-web-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TestDir::new("chorus-web");
     std::fs::write(dir.join("index.html"), "<!doctype html><title>Chorus</title>").unwrap();
     let mut cfg = Config::default();
-    cfg.server.web_dir = Some(dir.clone());
+    cfg.server.web_dir = Some(dir.path().to_path_buf());
     let s = start_with(cfg).await;
     let http = reqwest::Client::new();
     for path in ["/", "/some/app/route"] {
@@ -1576,7 +1658,8 @@ async fn the_web_app_carries_a_content_security_policy() {
     }
     let api = http.get(format!("http://{}/api/v1/server", s.base)).send().await.unwrap();
     assert!(api.headers().get("content-security-policy").is_none());
-    let _ = std::fs::remove_dir_all(dir);
+    drop(http);
+    drop(s);
 }
 
 /// [`start_with`], but the server knows each client's address (as behind `serve`).
@@ -1589,8 +1672,8 @@ async fn start_with_addresses(cfg: Config) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = app::router(state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    Server { base: format!("127.0.0.1:{}", addr.port()), state }
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    Server { base: format!("127.0.0.1:{}", addr.port()), state, task: Some(task), dir: None }
 }
 
 /// A raw sync socket signed in with `token`, read up to its Welcome.
@@ -2613,4 +2696,697 @@ async fn typing_uses_only_the_socket_and_disconnect_cleans_it_up() {
     );
     desk.disconnect();
     s.state.shutdown();
+}
+
+/// Every op id of `scope` the account may receive in catch-up, from the server itself.
+fn visible_ops(state: &app::AppState, account: &str, scope: &str) -> Vec<String> {
+    let conn = state.db.lock().unwrap();
+    let mut ids = Vec::new();
+    let mut after = 0;
+    loop {
+        let page = chorus_server::oplog::scope_after(&conn, scope, after, 1000).unwrap();
+        let Some(last) = page.last().and_then(|o| o.seq) else { break };
+        after = last;
+        for o in &page {
+            if chorus_server::visibility::op_visible_to(&conn, account, o).unwrap() {
+                ids.push(o.id.clone());
+            }
+        }
+    }
+    ids.sort();
+    ids
+}
+
+fn held_in(device: &Device, scope: &str) -> Vec<String> {
+    let mut ids: Vec<String> = device.store.confirmed().filter(|o| o.scope == scope).map(|o| o.id.clone()).collect();
+    ids.sort();
+    ids
+}
+
+/// G3b step 1 (D-164: no behaviour a client can see changes): a reconnecting device that already
+/// holds confirmed ops its account may no longer see — one through a view denial, the rest through
+/// the history rule after a rejoin — is cleaned up by the existing digest repair of the paged
+/// catch-up, at one repair round trip per affected scope, and loses no pending op (unsent or one
+/// queued for restore).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hidden_confirmed_op_is_evicted_by_the_digest_repair() {
+    let s = start().await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 151, "stars").await;
+    let friend = enrol(&s, auth::InviteKind::Person, None, 152, "alex").await;
+    let friend_id = friend["account_id"].as_str().unwrap().to_string();
+    let alex: String = {
+        let c = s.state.db.lock().unwrap();
+        c.query_row("SELECT id FROM member WHERE account_id = ?1 AND deleted_at IS NULL", [&friend_id], |r| r.get(0))
+            .unwrap()
+    };
+    let mut phone = Device::new(&sys, 151);
+    let mut laptop = Device::new(&friend, 152);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    laptop.connect(&s).await;
+    laptop.drain(Q).await;
+
+    let http = reqwest::Client::new();
+    let url = |p: &str| format!("http://{}/api/v1{p}", s.base);
+    let tok = |e: &Value| e["session"].as_str().unwrap().to_string();
+    // alex follows stars and stars accepts, so a shared space may name it
+    let f: Value = http
+        .post(url("/follows"))
+        .bearer_auth(tok(&friend))
+        .json(&json!({"target": "stars"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    phone.drain(Q).await;
+    let acct = phone.scope("account:");
+    phone.create("follow.accept", &acct, f["id"].as_str().unwrap(), json!({})).await;
+    phone.drain(Q).await;
+    let club: Value = http
+        .post(url("/spaces"))
+        .bearer_auth(tok(&sys))
+        .json(&json!({"kind": "shared", "name": "Club", "accounts": [friend_id]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let club_id = club["id"].as_str().unwrap().to_string();
+    let scope = format!("space:{club_id}");
+    phone.drain(Q).await;
+    laptop.drain(Q).await;
+    let (open, secret) = (new_id(21, [1; 10]), new_id(21, [2; 10]));
+    phone.create("channel.create", &scope, &open, json!({"space_id": club_id, "kind": "text", "name": "open"})).await;
+    phone
+        .create("channel.create", &scope, &secret, json!({"space_id": club_id, "kind": "text", "name": "secret"}))
+        .await;
+    let kai = new_id(1, [153; 10]);
+    phone.create("member.create", &acct, &kai, json!({"name": "Kai"})).await;
+    let say =
+        |channel: &str, text: &str| json!({"channel_id": channel, "authors": [kai], "text": text, "entities": []});
+    let say_alex =
+        |channel: &str, text: &str| json!({"channel_id": channel, "authors": [alex], "text": text, "entities": []});
+    let kept = phone.create("message.send", &scope, &new_id(22, [3; 10]), say(&open, "in the open")).await;
+    let hidden = phone.create("message.send", &scope, &new_id(22, [4; 10]), say(&secret, "in secret")).await;
+    phone.drain(Q).await;
+    laptop.drain(Q).await;
+    assert!(laptop.store.confirmed().any(|o| o.id == hidden), "the device holds the op that will be hidden");
+    assert!(laptop.store.confirmed().any(|o| o.id == kept));
+
+    // The device goes away. It writes one message it has not sent yet, and a view denial hides the
+    // other channel from its account while it is offline.
+    laptop.disconnect();
+    let pending = laptop.queue("message.send", &scope, &new_id(23, [5; 10]), say_alex(&open, "written offline"));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    phone
+        .create(
+            "channel.set_permission",
+            &scope,
+            &secret,
+            json!({"target_type": "account", "target_id": friend_id, "allow": [], "deny": ["view"]}),
+        )
+        .await;
+    phone.drain(Q).await;
+
+    // Reconnect through the paged catch-up: the digest the device holds includes an op it may no
+    // longer see, so the existing repair re-pulls the scope and sweeps what the pull did not send.
+    laptop.connect(&s).await;
+    let counts = laptop.drain_counted(Q * 2).await;
+    assert_eq!(laptop.engine.repairs, 1, "one digest check failed: {counts:?}");
+    assert_eq!(counts.pulls, 1, "one repair round trip for the affected scope: {counts:?}");
+    assert!(counts.caught >= 2, "the catch-up ended for every scope: {counts:?}");
+    let visible = visible_ops(&s.state, &friend_id, &scope);
+    assert!(!visible.contains(&hidden), "the server no longer offers the hidden message");
+    assert_eq!(held_in(&laptop, &scope), visible, "exactly the ops the server says it may see");
+    assert!(!laptop.store.confirmed().any(|o| o.id == hidden), "the hidden confirmed op was evicted");
+    assert!(laptop.store.confirmed().any(|o| o.id == kept), "the visible one stayed");
+    assert!(
+        laptop.store.confirmed().any(|o| o.id == pending),
+        "the op written offline was pushed, acknowledged and kept"
+    );
+    assert!(laptop.store.pending(&Default::default(), usize::MAX, false).is_empty());
+    {
+        let conn = s.state.db.lock().unwrap();
+        let expected = chorus_server::visibility::visible_digest_in(&conn, &friend_id, &scope, None).unwrap();
+        assert_eq!(laptop.store.digest(&scope), expected, "the device's digest equals the server's");
+    }
+
+    // The other way an op the device already holds becomes hidden: messages it was present for are
+    // no longer readable once it leaves and rejoins without the `history` permission (D-133). Both
+    // leave and join travel in one batch, so the account never loses the scope and no scope-removal
+    // reset happens: only the digest repair is left to clean up.
+    laptop.disconnect();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    phone
+        .create(
+            "space.set_permission",
+            &scope,
+            &club_id,
+            json!({"target_type": "role", "target_id": "everyone", "allow": [], "deny": ["history"]}),
+        )
+        .await;
+    phone.queue("space.leave", &scope, &club_id, json!({"account_id": friend_id}));
+    phone.queue("space.join", &scope, &club_id, json!({"account_id": friend_id}));
+    phone.flush().await;
+    phone.drain(Q).await;
+    laptop.connect(&s).await;
+    let counts = laptop.drain_counted(Q * 2).await;
+    assert_eq!(laptop.engine.repairs, 2, "one more repair, for the history change: {counts:?}");
+    assert_eq!(counts.pulls, 1, "one repair round trip for the second hiding: {counts:?}");
+    assert_eq!(counts.scope_removed, 0, "the account never lost the scope, so no reset was used");
+    let visible = visible_ops(&s.state, &friend_id, &scope);
+    assert!(!visible.contains(&kept), "history hides the message it was present for");
+    assert!(visible.contains(&pending), "its own message stays: the sender always keeps its own ops");
+    assert_eq!(held_in(&laptop, &scope), visible, "again exactly what the server says it may see");
+
+    // Restore copies survive the same sweep: a device queuing a whole scope back for restore keeps
+    // them, and the repair that runs in that scope does not discard them.
+    laptop.disconnect();
+    laptop.store.demote_for_restore(&scope);
+    assert!(laptop.store.pending(&Default::default(), usize::MAX, true).len() > 1, "the scope is queued for restore");
+    let copies: Vec<String> = laptop.store.restoring.clone();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    phone
+        .create(
+            "channel.set_permission",
+            &scope,
+            &open,
+            json!({"target_type": "account", "target_id": friend_id, "allow": [], "deny": ["view"]}),
+        )
+        .await;
+    phone.drain(Q).await;
+    laptop.connect(&s).await;
+    let counts = laptop.drain_counted(Q * 2).await;
+    assert_eq!(counts.pulls, 1, "one repair round trip with the restore copies queued: {counts:?}");
+    assert!(laptop.store.restoring.is_empty(), "every restore copy was re-sent and answered");
+    // The sweep keeps what the account may still see, and never silently drops a copy the server
+    // does not have: a copy it no longer shows goes only after the server acknowledged it.
+    let (mut kept_copies, mut known) = (0, 0);
+    {
+        let conn = s.state.db.lock().unwrap();
+        for id in &copies {
+            if laptop.store.ops.contains_key(id) {
+                kept_copies += 1;
+            } else {
+                assert!(
+                    chorus_server::oplog::by_id(&conn, id).unwrap().is_some(),
+                    "a restore copy was dropped before the server had it: {id}"
+                );
+                known += 1;
+            }
+        }
+    }
+    println!("restore copies: {} kept, {} swept after the server acknowledged them", kept_copies, known);
+    let visible = visible_ops(&s.state, &friend_id, &scope);
+    for id in [&kept, &hidden] {
+        assert!(!visible.contains(id), "both of the other account's messages are hidden now");
+    }
+    assert_eq!(held_in(&laptop, &scope), visible);
+    s.state.shutdown();
+}
+
+/// G3b step 2: a device that stops reading is closed at its queue bound, without slowing any other
+/// device, and ends complete and in order when it reconnects and catches up.
+///
+/// The bound here is 96 KiB / 128 ops (the defaults are `[server] sync_queue_bytes = 131072` and
+/// `sync_queue_ops = 512`). The device under test sends a real hello and then never reads its socket
+/// again, while another device of the same account watches delivery latency. Kernel socket buffers
+/// take a while to fill, so the flood is about 1 MB in 8 KiB messages.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_device_is_closed_at_its_queue_bound_and_catches_up_in_order() {
+    use std::sync::{Arc, Mutex};
+
+    let mut cfg = Config::default();
+    cfg.server.metrics = true;
+    cfg.server.sync_queue_bytes = 96 * 1024;
+    cfg.server.sync_queue_ops = 128;
+    let s = start_with(cfg).await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 161, "stars").await;
+    let acct = sys["account_id"].as_str().unwrap().to_string();
+    let healthy_e = enrol(&s, auth::InviteKind::Device, Some(&acct), 162, "").await;
+    let stalled_e = enrol(&s, auth::InviteKind::Device, Some(&acct), 163, "").await;
+    let http = reqwest::Client::new();
+    let scrape = |token: String| {
+        let http = http.clone();
+        let base = s.base.clone();
+        async move {
+            let text = http
+                .get(format!("http://{base}/api/v1/metrics"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            chorus_server::metrics::parse(&text)
+        }
+    };
+    let admin = sys["session"].as_str().unwrap().to_string();
+    let before = scrape(admin.clone()).await;
+
+    let mut sender = Device::new(&sys, 161);
+    let mut healthy = Device::new(&healthy_e, 162);
+    sender.connect(&s).await;
+    sender.drain(Q).await;
+    healthy.connect(&s).await;
+    healthy.drain(Q).await;
+    let space = sender.scope("space:");
+    let channel =
+        sender.store.confirmed().find(|o| o.kind == "channel.create").and_then(|o| o.entity_id.clone()).unwrap();
+    let kai = new_id(1, [164; 10]);
+    let acct_scope = sender.scope("account:");
+    sender.create("member.create", &acct_scope, &kai, json!({"name": "Kai"})).await;
+    sender.drain(Q).await;
+    healthy.drain(Q).await;
+
+    // The stalled device: a real hello on a raw socket, then nothing is ever read from it again.
+    let mut stalled_store = MemStore::default();
+    let mut stalled_engine = ClientEngine::new(stalled_e["device_id"].as_str().unwrap());
+    let (mut stalled_ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/api/v1/sync", s.base)).await.unwrap();
+    let hello = stalled_engine.on_connect(
+        &mut stalled_store,
+        ClockReading { wall: chorus_server::now_ms(), mono: None, boot_id: None },
+        stalled_e["session"].as_str().unwrap(),
+    );
+    stalled_ws.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let total = 120usize;
+    let text = "x".repeat(8 * 1024);
+    let sent: Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>> = Default::default();
+    let latencies: Arc<Mutex<Vec<f64>>> = Default::default();
+    let got: Arc<Mutex<std::collections::HashSet<String>>> = Default::default();
+    /// Read whatever is available for up to `budget`, feeding the device's engine and measuring
+    /// each delivery of a message we sent.
+    async fn read_affordable(
+        dev: &mut Device,
+        budget: Duration,
+        measure: bool,
+        sent: &Mutex<std::collections::HashMap<String, std::time::Instant>>,
+        latencies: &Mutex<Vec<f64>>,
+        got: &Mutex<std::collections::HashSet<String>>,
+    ) {
+        let until = tokio::time::Instant::now() + budget;
+        loop {
+            let next = {
+                let ws = dev.ws.as_mut().expect("the socket stays open");
+                tokio::time::timeout_at(until, ws.next()).await
+            };
+            let Ok(Some(Ok(msg))) = next else { break };
+            let Message::Text(t) = msg else { continue };
+            let f: Frame = serde_json::from_str(&t).unwrap();
+            if measure && let Frame::Ops { ops, .. } = &f {
+                let now = std::time::Instant::now();
+                for o in ops {
+                    if let Some(t0) = sent.lock().unwrap().get(&o.id) {
+                        latencies.lock().unwrap().push((now - *t0).as_secs_f64() * 1000.0);
+                        got.lock().unwrap().insert(o.id.clone());
+                    }
+                }
+            }
+            let out = dev.engine.on_frame(&mut dev.store, f);
+            dev.send(out).await;
+        }
+    }
+    for i in 0..total {
+        let id = sender
+            .create(
+                "message.send",
+                &space,
+                &new_id(31, [i as u8; 10]),
+                json!({"channel_id": channel, "authors": [kai], "text": text, "entities": []}),
+            )
+            .await;
+        sent.lock().unwrap().insert(id, std::time::Instant::now());
+        // The sender reads its acks (or its pipeline fills), and the healthy device keeps up.
+        read_affordable(&mut sender, Duration::from_millis(5), false, &sent, &latencies, &got).await;
+        read_affordable(&mut healthy, Duration::from_millis(20), true, &sent, &latencies, &got).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while got.lock().unwrap().len() < total {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the healthy device got {} of {total}",
+            got.lock().unwrap().len()
+        );
+        read_affordable(&mut healthy, Duration::from_millis(200), true, &sent, &latencies, &got).await;
+    }
+    assert_eq!(got.lock().unwrap().len(), total, "the healthy device received every message");
+    let mut lat = latencies.lock().unwrap().clone();
+    lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let p95 = lat[(lat.len() as f64 * 0.95).ceil() as usize - 1];
+    println!(
+        "stalled peer: {} deliveries, p50 {:.1} ms, p95 {:.1} ms, max {:.1} ms",
+        lat.len(),
+        lat[lat.len() / 2],
+        p95,
+        lat[lat.len() - 1]
+    );
+    assert!(p95 <= 2000.0, "other devices' delivery must not be slowed by a stalled one: p95 {p95:.1} ms");
+
+    // The bound held: that device was closed for it, and its queue never held much more than it.
+    let after = scrape(admin).await;
+    let delta = |m: &std::collections::BTreeMap<String, f64>, key: &str| {
+        after.get(key).copied().unwrap_or(0.0) - m.get(key).copied().unwrap_or(0.0)
+    };
+    assert!(delta(&before, "chorus_socket_queue_closed_total") >= 1.0, "the stalled device was closed");
+    let high = after.get("chorus_socket_queue_bytes_high_water").copied().unwrap_or(0.0);
+    println!("queue high-water {high} bytes (bound {} + one frame admitted alone)", 96 * 1024);
+    assert!(
+        high <= (96 * 1024 + 16 * 1024) as f64,
+        "a socket's queue stayed within its bound (plus the one frame admitted into an empty queue): {high}"
+    );
+    drop(stalled_ws);
+
+    // Reconnecting settles it: the real client engine catches up through the paged path and ends
+    // with exactly the ops the server says it may see, in seq order.
+    let mut back = Device::new(&stalled_e, 163);
+    back.connect(&s).await;
+    let mut last: std::collections::HashMap<String, i64> = Default::default();
+    loop {
+        let next = {
+            let ws = back.ws.as_mut().unwrap();
+            tokio::time::timeout(Q, ws.next()).await
+        };
+        let Ok(Some(Ok(Message::Text(t)))) = next else { break };
+        let f: Frame = serde_json::from_str(&t).unwrap();
+        if let Frame::Ops { scope, ops, to } = &f {
+            assert!(*to >= *last.entry(scope.clone()).or_insert(0), "per-scope order is the log's");
+            assert!(ops.windows(2).all(|pair| pair[0].seq < pair[1].seq), "ops within a frame ascend");
+            *last.get_mut(scope).unwrap() = *to;
+        }
+        let out = back.engine.on_frame(&mut back.store, f);
+        back.send(out).await;
+    }
+    assert!(back.engine.repairing().is_empty(), "the device is done repairing");
+    let visible = visible_ops(&s.state, &acct, &space);
+    assert_eq!(held_in(&back, &space), visible, "complete: exactly the ops the server offers");
+    for id in got.lock().unwrap().iter() {
+        assert!(back.store.confirmed().any(|o| o.id == *id), "the stalled device caught up on {id}");
+    }
+    let conn = s.state.db.lock().unwrap();
+    let expected = chorus_server::visibility::visible_digest_in(&conn, &acct, &space, None).unwrap();
+    assert_eq!(back.store.digest(&space), expected, "its digest agrees with the server's");
+    drop(conn);
+    s.state.shutdown();
+}
+
+// ─── the paged catch-up finishes under load (G3b step 1b) ────────────────────────────────────
+
+/// A file-backed server, so a catch-up stages from real WAL read snapshots (as on the VPS) and the
+/// writer stays available for steady writes. Its directory is deleted when the server is dropped
+/// (pass or fail), which is why the tests drop their devices before the server.
+async fn start_file(prefix: &str) -> Server {
+    let dir = common::TestDir::new(prefix);
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.server.db_readers = 2;
+    // Steady writes at 100/s: the server's REST rate limit is for clients, not for a test that
+    // measures the catch-up behind them.
+    cfg.security.rate_per_second = Some(0.0);
+    let mut conn = db::open(&cfg.db_path()).unwrap();
+    db::migrate(&mut conn).unwrap();
+    db::set_meta(&conn, "instance_id", "test").unwrap();
+    db::set_meta(&conn, "epoch", "1").unwrap();
+    let state = app::Shared::new(conn, cfg).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = app::router(state.clone());
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    Server { base: format!("127.0.0.1:{}", addr.port()), state, task: Some(task), dir: Some(dir) }
+}
+
+/// Insert `n` applied message ops directly (no projection: the visibility fallback treats a
+/// message without a row as the space's own), so a long history costs no HTTP round trips.
+fn seed_history(s: &Server, scope: &str, channel: &str, author: &str, account: &str, n: usize) {
+    let conn = s.state.db.lock().unwrap();
+    let base: i64 = conn.query_row("SELECT coalesce(max(seq),0) FROM op", [], |r| r.get(0)).unwrap();
+    let device: String = conn
+        .query_row("SELECT id FROM device WHERE account_id=?1 ORDER BY created_at, id LIMIT 1", [account], |r| r.get(0))
+        .unwrap();
+    conn.execute_batch("BEGIN").unwrap();
+    for i in 0..n {
+        let seq = base + 1 + i as i64;
+        let op = Op {
+            id: new_id(seq as u64 + 5_000_000, [30; 10]),
+            kind: "message.send".into(),
+            v: 1,
+            scope: scope.into(),
+            entity_id: Some(new_id(seq as u64 + 6_000_000, [31; 10])),
+            hlc: chorus_core::hlc::Hlc::new(seq as u64 * 10 + 1, 0, 250),
+            device_at: seq * 10,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload: json!({"channel_id": channel, "authors": [author], "text": "x".repeat(120), "entities": []}),
+            seq: None,
+            account_id: Some(account.into()),
+            device_id: Some(device.clone()),
+            occurred_at: Some(seq * 10),
+            received_at: Some(seq),
+        };
+        chorus_server::oplog::insert(&conn, &op, false, false).unwrap();
+    }
+    conn.execute_batch("COMMIT").unwrap();
+}
+
+/// A shared space with one channel and a long history, written by `phone`; returns the space scope,
+/// the channel id and a member id that may author messages.
+async fn history_fixture(
+    s: &Server,
+    phone: &mut Device,
+    account: &str,
+    seed: u8,
+    n: usize,
+) -> (String, String, String) {
+    let sys = phone.store.scopes.iter().find(|sc| sc.starts_with("account:")).cloned().unwrap();
+    let friend = enrol(s, auth::InviteKind::Person, None, seed, "alex").await;
+    let friend_id = friend["account_id"].as_str().unwrap().to_string();
+    let http = reqwest::Client::new();
+    let url = |p: &str| format!("http://{}/api/v1{p}", s.base);
+    let f: Value = http
+        .post(url("/follows"))
+        .bearer_auth(friend["session"].as_str().unwrap())
+        .json(&json!({"target": "stars"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    phone.drain(Q).await;
+    phone.create("follow.accept", &sys, f["id"].as_str().unwrap(), json!({})).await;
+    phone.drain(Q).await;
+    let club: Value = http
+        .post(url("/spaces"))
+        .bearer_auth(phone.token.clone())
+        .json(&json!({"kind": "shared", "name": "Club", "accounts": [friend_id]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let club_id = club["id"].as_str().unwrap().to_string();
+    let scope = format!("space:{club_id}");
+    phone.drain(Q).await;
+    let channel = new_id(41, [seed; 10]);
+    phone
+        .create("channel.create", &scope, &channel, json!({"space_id": club_id, "kind": "text", "name": "chat"}))
+        .await;
+    let kai = new_id(42, [seed; 10]);
+    phone.create("member.create", &sys, &kai, json!({"name": "Kai"})).await;
+    phone.drain(Q).await;
+    seed_history(s, &scope, &channel, &kai, account, n);
+    (scope, channel, kai)
+}
+
+/// Read the newcomer's frames until every scope it was told about has had its `Caught` and it is
+/// not repairing, or the stated bound passes.
+async fn catch_up_within(device: &mut Device, bound: Duration) -> std::collections::BTreeSet<String> {
+    let mut caught = std::collections::BTreeSet::new();
+    let deadline = tokio::time::Instant::now() + bound;
+    loop {
+        let next = {
+            let ws = device.ws.as_mut().unwrap();
+            tokio::time::timeout_at(deadline, ws.next()).await
+        };
+        let Ok(Some(Ok(Message::Text(text)))) = next else {
+            panic!(
+                "the catch-up did not finish in {} s: caught {caught:?}, repairing {:?}",
+                bound.as_secs(),
+                device.engine.repairing()
+            );
+        };
+        let frame: Frame = serde_json::from_str(&text).unwrap();
+        if let Frame::Caught { scope, .. } = &frame {
+            caught.insert(scope.clone());
+        }
+        match &frame {
+            Frame::Error { message, .. } => panic!("server error: {message}"),
+            Frame::Pull { scope, after } => panic!("the server asked for a repair of {scope} from {after}"),
+            _ => {}
+        }
+        let out = device.engine.on_frame(&mut device.store, frame);
+        device.send(out).await;
+        if !device.store.scopes.is_empty()
+            && device.store.scopes.iter().all(|sc| caught.contains(sc))
+            && device.engine.repairing().is_empty()
+        {
+            return caught;
+        }
+    }
+}
+
+/// Steady writes, at a rate no single 4 096-op tail page could keep up with, while a device with a
+/// long history catches up from zero. It must register within the stated bound, complete and in
+/// order, without a repair: the old design discarded its draft on every tail overrun and every
+/// witness bump, so it never finished (the scenario-b stall).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_history_catch_up_finishes_under_steady_writes() {
+    let s = start_file("catchup-writes").await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 141, "stars").await;
+    let account = sys["account_id"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&sys, 141);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let (scope, channel, kai) = history_fixture(&s, &mut phone, &account, 143, 60_000).await;
+
+    // A second device of the same account sends through REST (no socket to keep up with), so the
+    // writes continue at their own rate whatever the catch-up is doing.
+    let writer = enrol(&s, auth::InviteKind::Device, Some(&account), 142, "").await;
+    let http = reqwest::Client::new();
+    let url = format!("http://{}/api/v1/channels/{channel}/messages", s.base);
+    let token = writer["session"].as_str().unwrap().to_string();
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let writing = {
+        let http = http.clone();
+        let url = url.clone();
+        let kai = kai.clone();
+        tokio::spawn(async move {
+            let mut sent = 0usize;
+            loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                let r = http
+                    .post(&url)
+                    .bearer_auth(&token)
+                    .json(&json!({"authors": [kai], "text": format!("steady {sent}")}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), 201, "steady write");
+                sent += 1;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            sent
+        })
+    };
+
+    // The newcomer: a third device of the same account, with an empty replica.
+    let newcomer_e = enrol(&s, auth::InviteKind::Device, Some(&account), 144, "").await;
+    let mut newcomer = Device::new(&newcomer_e, 144);
+    newcomer.connect(&s).await;
+    let bound = Duration::from_secs(90);
+    let caught = catch_up_within(&mut newcomer, bound).await;
+    // Stop the writes, then read whatever live frames were already on the way before comparing.
+    let _ = stop_tx.send(true);
+    let sent = writing.await.unwrap();
+    newcomer.drain(Q).await;
+    assert!(caught.contains(&scope), "the space's catch-up ended");
+    let visible = visible_ops(&s.state, &account, &scope);
+    let held = held_in(&newcomer, &scope);
+    assert_eq!(held.len(), visible.len(), "complete: {} held, {} visible", held.len(), visible.len());
+    assert_eq!(held, visible, "exactly the server's visible ops");
+    {
+        let conn = s.state.db.lock().unwrap();
+        let expected = chorus_server::visibility::visible_digest_in(&conn, &account, &scope, None).unwrap();
+        assert_eq!(newcomer.store.digest(&scope), expected, "the device's digest equals the server's");
+    }
+    println!("{sent} steady writes during the catch-up; {} pages caught", caught.len());
+    // Close every socket before the server: its directory is deleted when it is dropped, and an
+    // open socket's task holds the state (and the database) alive.
+    drop(newcomer);
+    drop(phone);
+    drop(s);
+}
+
+/// Two empty replicas catching up at once both finish, in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_new_devices_finish_their_catch_ups_together() {
+    let s = start_file("catchup-two").await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 151, "stars").await;
+    let account = sys["account_id"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&sys, 151);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let (scope, ..) = history_fixture(&s, &mut phone, &account, 153, 30_000).await;
+    let mut first = Device::new(&enrol(&s, auth::InviteKind::Device, Some(&account), 152, "").await, 152);
+    let mut second = Device::new(&enrol(&s, auth::InviteKind::Device, Some(&account), 154, "").await, 154);
+    first.connect(&s).await;
+    second.connect(&s).await;
+    let bound = Duration::from_secs(90);
+    let (a, b) = tokio::join!(catch_up_within(&mut first, bound), catch_up_within(&mut second, bound));
+    assert!(a.contains(&scope) && b.contains(&scope), "both caught the space up");
+    let visible = visible_ops(&s.state, &account, &scope);
+    assert_eq!(held_in(&first, &scope), visible);
+    assert_eq!(held_in(&second, &scope), visible);
+    let conn = s.state.db.lock().unwrap();
+    let expected = chorus_server::visibility::visible_digest_in(&conn, &account, &scope, None).unwrap();
+    assert_eq!(first.store.digest(&scope), expected);
+    assert_eq!(second.store.digest(&scope), expected);
+    drop(conn);
+    drop(first);
+    drop(second);
+    drop(phone);
+    drop(s);
+}
+
+/// A read snapshot is opened per segment and closed before the lane is given back, so catch-up
+/// after catch-up does not pin the WAL: its size stays within a stated bound of the first, and no
+/// snapshot is left open afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_catch_ups_do_not_grow_the_wal() {
+    let s = start_file("catchup-wal").await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 161, "stars").await;
+    let account = sys["account_id"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&sys, 161);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let (scope, ..) = history_fixture(&s, &mut phone, &account, 163, 20_000).await;
+    let wal = s.dir().join("chorus.db-wal");
+    let wal_len = || std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+    let bound = Duration::from_secs(90);
+    let mut first = 0u64;
+    for round in 0..6u8 {
+        let mut device = Device::new(
+            &enrol(&s, auth::InviteKind::Device, Some(&account), 170 + round, "").await,
+            170 + round as u32,
+        );
+        device.connect(&s).await;
+        let caught = catch_up_within(&mut device, bound).await;
+        assert!(caught.contains(&scope));
+        assert_eq!(held_in(&device, &scope), visible_ops(&s.state, &account, &scope));
+        assert_eq!(s.state.db.oldest_snapshot_ms(), None, "no snapshot is left open after a catch-up");
+        let size = wal_len();
+        if round == 0 {
+            first = size;
+            assert!(first < 128 * 1024 * 1024, "the first catch-up's WAL is bounded: {first}");
+        } else {
+            assert!(size <= first + 8 * 1024 * 1024, "catch-up {round} grew the WAL from {first} to {size} bytes");
+        }
+        device.disconnect();
+        device.store = MemStore::default();
+    }
+    println!("WAL after six catch-ups: {} bytes (first: {first})", wal_len());
+    drop(phone);
+    drop(s);
 }

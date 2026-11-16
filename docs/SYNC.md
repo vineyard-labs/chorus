@@ -356,18 +356,54 @@ account display name (or “Someone”).
    4 in flight. Each ack assigns `seq`/`occurred_at`; rejected ops move to *Sync issues* and are
    reverted locally (§6.5).
 3. **Catch-up**: for each scope, server sends ops with `seq > cursor`, oldest first, in pages of
-   at most 1 000 ops. The server builds these from one read-only WAL snapshot on a blocking
-   worker, with a 256 KiB payload/metadata page budget (one larger op may still advance a page).
-   The unpublished serialized prefix keeps at most 64 KiB in memory, then spills into an
-   unlinked temporary file. Before publishing it, a short writer-held handoff validates scopes
-   and older visibility, folds the new tail, queues the prefix/tail and registers the peer.
-   Live fan-out uses that same writer, so it cannot enter between enqueue and registration.
-   A pull pauses live ops for its own scope until its prefix/tail is queued; other scopes keep
-   receiving live ops. These are ordinary `ops` and `caught` frames, not a new wire snapshot
-   format; table-row snapshots remain later work (§9.3).
+   at most 1 000 ops. It is **segmented**: one segment pages at most 64 pages from a fresh
+   read-only WAL snapshot (256 KiB payload/metadata budget per page; one larger op may still
+   advance a page) and then gives the catch-up lane back, so a long history never holds one lane
+   permission or one snapshot across its whole length (a snapshot pins the WAL until it closes;
+   `/metrics` reports the oldest open one). Per-scope cursors carry across segments, so a segment
+   continues where the last stopped. The unpublished serialized prefix keeps at most 64 KiB in
+   memory, then spills into an unlinked temporary file.
+   A short writer-held handoff then validates the account's scopes (for a hello) or the one scope
+   (for a push-triggered pull), folds a bounded tail (4 096 ops and one 256 KiB page per scope)
+   into the prefix, computes every scope's digest **at that sequence under the writer** (`caught`
+   is never a prediction seeded from a snapshot, so it cannot be stale), queues the prefix and
+   registers the peer. Live fan-out uses that same writer, so it cannot enter between enqueue and
+   registration. A pull pauses live ops for its own scope until its prefix/tail is queued; other
+   scopes keep receiving live ops. These are ordinary `ops` and `caught` frames, not a new wire
+   snapshot format; table-row snapshots remain later work (§9.3).
+   A tail longer than that allowance asks for another segment; after 8 handoffs that still find
+   one, the rest is read in the same bounded pages **while the writer is held** (the log cannot
+   grow, so that pass terminates). At most 4 restarts are allowed per catch-up: a hello restarts
+   when its account's scope list changed, and a pull **from zero** — the repair path, whose end
+   the client does not re-check — when the visibility witness changed. At the bound the device is
+   told `{"t":"error","code":"catchup_restarting"}` and closed; it reconnects with its cursors, so
+   no progress is lost and the lane is not held by a device that cannot finish. The server never
+   resets a cursor to zero. The lane semaphore is fair and is released between segments, so other
+   devices' catch-ups are admitted between segments.
 4. **Digest check** after catch-up (§6.4); mismatch → re-snapshot that scope (outbox preserved).
+   A hello's pages may be published after an op became hidden or visible mid-catch-up: the digest
+   computed at the handoff then disagrees with what the device holds and it re-pulls that scope,
+   which is the same repair a catch-up always ends with. Only a pull from zero must be exact,
+   because the client sweeps what it did not receive and does not compare again.
+
 5. **Live**: new ops are pushed as they're accepted (fan-out to every connected device that can
    read them, including other devices of the same account).
+
+### 6.3a A slow device's socket
+
+Each socket's outgoing queue is bounded in accounted bytes and in ops (`[server]
+sync_queue_bytes`, default 128 KiB, and `sync_queue_ops`, default 512; OPS.md §7). Fan-out,
+catch-up and the socket's own replies only count and enqueue: no sender ever waits for a device.
+A device that goes past either bound (or one frame over it while its queue is empty — a single
+large op still makes progress) is told `{"t":"error","code":"slow_consumer"}` and closed. It
+reconnects with its existing cursors and catches up through the paged path above, so nothing is
+lost, per-connection order stays `seq` order, and a client that already saw a frame sees it again
+only if it had not advanced its cursor past it, which the engine tolerates (ops are idempotent
+by id). A stalled device costs its bounded queue, its socket and whatever part of one paged prefix
+is resident (at most 64 KiB); it cannot slow another device, the writer or fan-out. Pausing the
+live stream instead and resuming from a cursor was rejected: it needs the queued ops kept (the
+memory the bound exists to cap) or re-read from the log per device, and it makes "complete" depend
+on a resumption that a permanently dead device never reaches.
 
 ### 6.4 Digests
 

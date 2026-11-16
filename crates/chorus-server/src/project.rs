@@ -1442,20 +1442,45 @@ fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             )?;
             Ok(())
         }
+        // A role assignment and a role definition are per-field LWW in the core model (HLC, then
+        // the first applied on a tie), not "last arrival wins". Overwriting alone made these
+        // depend on arrival order, so an old definition arriving after a newer one (an offline
+        // device syncing out of order) hid what the newer one had revealed until a later refold
+        // put it back - the divergence Astra found, which a cached digest could no longer see.
+        // Ask the log, which is what a rebuild folds, whether an earlier op of the same kind for
+        // the same key already wins.
         "space.set_role" => {
-            exec(
+            let earlier: i64 = query_cached(
                 conn,
-                "UPDATE space_member SET role = ?3 WHERE space_id = ?1 AND account_id = ?2",
-                params![o.entity(), p("account_id"), p("role")],
+                "SELECT EXISTS(SELECT 1 FROM op WHERE kind='space.set_role' AND entity_id=?1
+                   AND json_extract(payload,'$.account_id')=?2 AND seq<?3 AND hlc>=?4)",
+                params![o.entity().unwrap_or(""), p("account_id"), o.seq, o.hlc.to_string()],
+                |r| r.get(0),
             )?;
+            if earlier == 0 {
+                exec(
+                    conn,
+                    "UPDATE space_member SET role = ?3 WHERE space_id = ?1 AND account_id = ?2",
+                    params![o.entity(), p("account_id"), p("role")],
+                )?;
+            }
             Ok(())
         }
         "space.set_roles" => {
-            exec(
+            let earlier: i64 = query_cached(
                 conn,
-                "UPDATE space SET roles = ?2 WHERE id = ?1",
-                params![o.entity(), o.payload.get("roles").cloned().unwrap_or_default().to_string()],
+                "SELECT EXISTS(SELECT 1 FROM op WHERE kind='space.set_roles' AND entity_id=?1
+                   AND seq<?2 AND hlc>=?3)",
+                params![o.entity().unwrap_or(""), o.seq, o.hlc.to_string()],
+                |r| r.get(0),
             )?;
+            if earlier == 0 {
+                exec(
+                    conn,
+                    "UPDATE space SET roles = ?2 WHERE id = ?1",
+                    params![o.entity(), o.payload.get("roles").cloned().unwrap_or_default().to_string()],
+                )?;
+            }
             Ok(())
         }
         "front.review_resolve" => {
@@ -1465,12 +1490,24 @@ fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             Ok(())
         }
         "read.mark" | "read.set" => read_state(conn, o),
+        // LWW per (profile, post) in the core model; keep the last arrival from winning over a
+        // newer clock (only a reorder, never a visibility input, but the same rule everywhere).
         "highlight.reorder" => {
-            exec(
+            let earlier: i64 = query_cached(
                 conn,
-                "UPDATE highlight SET sort_key = ?3 WHERE profile_member_id = ?1 AND post_id = ?2",
-                params![p("profile_member_id"), p("post_id"), p("sort_key")],
+                "SELECT EXISTS(SELECT 1 FROM op WHERE kind='highlight.reorder'
+                   AND json_extract(payload,'$.profile_member_id')=?1
+                   AND json_extract(payload,'$.post_id')=?2 AND seq<?3 AND hlc>=?4)",
+                params![p("profile_member_id"), p("post_id"), o.seq, o.hlc.to_string()],
+                |r| r.get(0),
             )?;
+            if earlier == 0 {
+                exec(
+                    conn,
+                    "UPDATE highlight SET sort_key = ?3 WHERE profile_member_id = ?1 AND post_id = ?2",
+                    params![p("profile_member_id"), p("post_id"), p("sort_key")],
+                )?;
+            }
             Ok(())
         }
         _ => Ok(()),

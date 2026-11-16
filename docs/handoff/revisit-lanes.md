@@ -111,6 +111,18 @@ orchestration and judgement, and the other subscriptions carry the building.
 `gpt-6-astra`, `gemini-4-argon` and `gemini-4-hydrogen` have not built anything in this repo. Give
 each a review before a build, and record here what it was good at.
 
+**Critical work gets two independent checks (owner, 2026-11-16):** Gemini 4 Hydrogen (XHigh)
+and a Codex model, `gpt-6.1-sol` or `gpt-6-astra` (the provider lists Astra as
+`gpt-6-astra`), each reading the commits without the other's notes. Use Astra where Sol wrote
+the code. Critical means: a mistake could lose user data, leave a device incomplete while
+telling it that it is complete, deliver something to someone who may not see it or earlier
+than their reveal, or weaken what encryption claims. On lane A so far that is the sync socket
+(catch-up, ordering, the bounded queue, fan-out), the digests and their invalidation, ingest
+validation, suspension and the write paths, backups and restore, and every identity rule that
+decides what another account sees. On lane B it is every part of track E. The orchestrator
+still checks each finding against the code before acting on it. Codex's window is short, so
+its review briefs say to write each finding to the notes file at once.
+
 Learned so far:
 
 - **`gpt-6.1-sol`, high** (G1, 2026-11-15): found the load harness race from the digest XOR,
@@ -154,7 +166,17 @@ Learned so far:
   wrote the payload-only shapes that do, chose a migration over a hack and said why, and
   updated DATA_MODEL because it would otherwise disagree. Both passed the gate and review by
   reading. It is fast (level 2 took about an hour including two gates) and its reports are
-  honest about what went wrong. (3) three small features with the design left to it is running.
+  honest about what went wrong. (3) three small features with the design left to it (streamed
+  blob downloads, concurrent pushes with a timeout, an export fix): done with a behaviour
+  inventory first, sensible rejected alternatives and tests that tell old from new; the review
+  confirmed them correct and found one design weakness it had inherited (sending inside the
+  reveal tick) and two test gaps. (4) decisions instead of requirements (D-167: quota, disk
+  alarm, suspension): it chose the held ack so a suspended device loses nothing, listed every
+  write path with a verdict, refused to let an admin suspend itself, and wrote a sound design
+  for the offsite backups. It flagged its own mistake (three commits that do not build alone).
+  The owner says its limits are generous and it runs long without help: **it is now the main
+  implementer**, in several worktrees at once (§8a). Codex and Opus are kept for what it
+  cannot do or for a second opinion; Hydrogen reviews everything it writes.
   How to brief it: say what must be true and how it will be judged, name the files it must not
   touch, give the exact build and commit commands, and tell it to stop and report after two
   failed attempts. It has not yet been tried on concurrency-critical code.
@@ -238,6 +260,103 @@ Learned so far:
   not Claude or Gemini 4 Argon's own draft (Codex `gpt-6-astra` at high is untried here and a fair
   first use). Record changed decisions in D-220 onward and amend D-170 to D-179 where they change.
   Then E1.
+
+## 8a. Lane A's parallel DeepSeek lanes (2026-11-16)
+
+The owner cleared the Dun project's build folders (52 GB), so several build directories fit.
+Each lane has its own checkout and its own env script in `F:\DunBuild`; all gates go through
+the lock (§6). The briefs are in `F:\DunBuild\revisit-scratch\reviews\briefs\`
+(`ds-common.txt` is the shared "how to work here"); reviews land in
+`F:\DunBuild\revisit-scratch\reviews\`. Lane A's orchestrator merges every branch.
+
+| Lane | Checkout and branch | Env script | Work | Brief |
+| --- | --- | --- | --- | --- |
+| D1 | `t3-0a506175…`, `t3/stream-blobs-parallel-pushes` | `chorus-env-revisit-c.ps1` | Done: streamed blobs, concurrent pushes, export fix, G4's D-167 half (quota, disk alarm, suspension, fd limit). Queued: merge the integration branch in, the review's five findings, its own follow-ups, then the offsite backups (D-165: the `age` crate and hand-rolled SigV4, both approved under D-163) | in its thread |
+| D2 | the integration checkout | `chorus-env-revisit.ps1` | Finish G3b after Codex's steps 1 and 2: close step 2 with no wire change (the existing digest repair, per D-164), bound the socket queue, index fan-out by scope, narrow digest invalidation, measure both shapes | `d2-g3b-finish.txt` |
+| D3 | own worktree | `-d.ps1` | I1, core part only: `chorus_core::identity` with containment, fixtures first, agreement with today's code, the 500-member bench. Nothing stored or wired (the encryption prerequisite of IDENTITY §13) | `d3-identity-core.txt` |
+| D4 | own worktree | `-e.ps1` | Tests only: pin today's behaviour at every server row of IDENTITY §2, so rewiring cannot change it by accident | in its thread |
+| D5 | own worktree | `-f.ps1` | Execution only: seed the 2 M-op load database (`F:\DunBuild\revisit-scratch\seed-2m`) for D-164's target | in its thread |
+
+Reviews running (Hydrogen, brief `rv-g3b.txt`): Codex's blocking lanes (`f15d9fda`), its paged
+catch-up (`08a1ef3a`), DeepSeek's operator powers. Merge order when they report: D1's branch
+into the integration branch at a D2 commit boundary (D1 merges the integration tip into its own
+branch first, so the final step is a fast-forward or a clean merge); D4's tests any time; D3
+after lane B's next READY, since both add modules to `chorus-core/src/lib.rs`. After D1 is in:
+add `welcome.read_only` (`"suspended"`, sharing the field with `"upgrade_required"`, D-178) in
+`app/sync.rs`, record `age` and `hmac` in §Versions, tick G3 and G4, tell lane B (migration
+0029 is `0029_operator_powers.sql`; its own start at 0030).
+
+### State at 19:00 on 2026-11-16
+
+- **D2**, first pass done on the integration branch (`eda71ab8` to `0d26f636`): the hidden-op
+  case closed with no wire change, the bounded queue, the fan-out index, narrowed digest
+  invalidation, the read-lane fixes. **G3's measurements did not complete**: on the VPS-shaped
+  run a new device never finished its catch-up under traffic and the WAL grew to 1 GB. The two
+  reviews of Codex's paged catch-up (Hydrogen, Astra: `g3b-step2-astra.md`; Hydrogen's text is
+  in `briefs/d2b-g3b-catchup-fixes.txt`) had found the cause: the retry loop resets every
+  cursor to zero and has no bound, the read snapshot stays open across all pages, spill files
+  are unbounded. Second pass running from that brief; it ends with both load shapes and one
+  run on the 2 M-op seed. Its first-pass commits are under review by Hydrogen (three tasks) and
+  Astra (`briefs/rv-g3b2.txt`; notes `g3b2-*.md`).
+- **D1** (`t3/stream-blobs-parallel-pushes`, tip `cd92bc92` when it reported): merged the
+  integration branch once, fixed the push timeout, typing while suspended and the cross-account
+  follow bug. Queue, in order: merge the integration branch again; Astra's finding that a
+  resume between batches can lose dependent offline writes (`g4-operator-astra.md`); uploads
+  without the writer held; push delivery out of the reveal tick; partial uploads in the quota
+  and their expiry; the clients' handling of a final upload refusal; sign-in for an enrolled
+  device of a suspended account (allowed, decided 2026-11-16) and no new devices; then the
+  offsite backups. Twice it produced a commit that does not build alone (`35fca85f` needs
+  `cd92bc92`); it has been told to keep the tree clean between items.
+- **D3** (`t3/identity-core-resolver`, `c1f28020`): the identity resolver's first slice in
+  core, 30 fixtures, agreement tests, the bench inside its targets (cold resolve about 1.2 ms
+  against 10). Seven SPEC QUESTIONS marked in the code for the orchestrator to settle. Under
+  Hydrogen review (`i1-core-hydrogen.md`). Not merged.
+- **D4** (`t3/identity-server-consumer-tests`, `b3ea98b7`): 55 tests pinning today's answers at
+  IDENTITY §2's server rows; D2 merges it first thing in its second pass. It found one place
+  where two routes answer differently (a kept chat readable through the messages route and
+  hidden from search and blob reads) and eight server call sites missing from §2's table.
+- **D5/D6** (env `-f`): the 2 M-op seed is at `F:\DunBuild\revisit-scratch\seed-2m` (3.73 GB,
+  schema 27, sessions valid to 2026-12-15; six hours to make, 84 % of it in the notifier,
+  whose drain per window grows with the history). The same thread is now finding and fixing
+  why the notifier's cost grows with history size; it may add migration 0031.
+- Decided by the orchestrator today, for the owner to overturn: no wire change for a device
+  holding an op that has become hidden (the existing digest repair, per D-164); `age` and
+  hand-rolled SigV4 with `hmac` for the offsite backups; an enrolled device of a suspended
+  account still signs in, a new device is not enrolled; `welcome.read_only` is one string and
+  `"upgrade_required"` wins over `"suspended"`.
+
+### Overnight queue, 00:30 on 2026-11-17
+
+Left running for the orchestrator's absence. Briefs are in
+`F:\DunBuild\revisit-scratch\reviews\briefs\`; nothing below is merged or accepted yet.
+
+| Lane | Where | Doing | Brief |
+| --- | --- | --- | --- |
+| D2 | integration checkout | Second pass: the catch-up fixes (`e5a59794` done), Astra's four findings, Hydrogen's fifteen, then merge `t3/seed-large-load-db`, then measure on migrated copies of the seeds (`seed-2m-m31`, `seed-500k-m31`). If a target is still missed it reports the evidence and stops | `d2b-…`, `d2c-hydrogen-findings.txt`, steer of 00:20 |
+| D1 | `t3/stream-blobs-parallel-pushes` (`617b3b02` at 23:50) | Finding 6 fixed in the client engine (`c02ea715`). Queue: G5, uploads without the writer, G4, G6, G7, push sends out of the reveal tick, the `held` metric, `welcome.read_only` (server and engines, no UI), OPS §8, merge integration again, offsite backups | in its thread |
+| D3 | `t3/identity-core-resolver` (`df3ab123`, R1 to R5 done) | Finish R6 to R8 and the bench; then a read-only loader of the resolver's inputs on the server and agreement tests against today's server functions. No call site switched, nothing stored | `d3b-…`, `d3c-identity-shadow.txt` |
+| D7 | D4's checkout, new branch `t3/identity-client-consumer-tests` (env `-e`) | Tests only: pin today's answers at the Android rows of IDENTITY §2 | `d7-android-identity-tests.txt` |
+| D8 | D6's checkout, `t3/seed-large-load-db` (env `-f`) | Scale audit on a copy of the 2 M seed: every statement whose cost grows with history, routes and jobs timed, what the cold archive (D-166) would remove; additive indexes only, in `0033_scale_indexes.sql`. Inventory lands in `F:\DunBuild\revisit-scratch\d8-plans.md` | `d8-scale-audit.txt` |
+
+Done and waiting for the orchestrator: **D6**, `9c9a3d49` on `t3/seed-large-load-db`: the
+notifier scanned `notification` once per delivered switch (250 ms at 2 M ops, 99 % of the
+seeding time); `0031_notifier_scale.sql` adds one index, one reveal now costs the same with
+300 000 notifications of history as with none. D2 merges it before measuring.
+
+Reviews running (two per change, brief `rv-night.txt`): `e5a59794` by Astra
+(`g3b-1b-astra.md`) and Hydrogen; `c02ea715` with the hand-resolved merge `35535d68` by Sol
+(`d1-pump-merge-sol.md`) and Hydrogen. Hydrogen cannot write notes files: its findings are
+in its task results.
+
+Still to review before anything merges: D2's second pass after `e5a59794`, D3's R1 to R8,
+D1's items after `617b3b02`, D8's indexes. Each by Hydrogen and a Codex model.
+
+Migration numbers are provisional until merge (§3). Held by lane A so far: 0026 and 0027
+(merged), 0029 (D1), 0031 (D6), 0033 (D8). Lane B: start at 0034.
+
+Drive C: was at 2.5 GB free at 23:50 (lane B reported 1.96 GB at 17:30). Worktrees are 18 MB
+each without `node_modules`, so removing them frees nothing; no lane may run `npm ci` in a
+new checkout until the owner has freed space.
 
 ## 9. Starting lane B
 

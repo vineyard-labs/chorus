@@ -169,6 +169,11 @@ pub struct Metrics {
     pub catchup_ops_sent: AtomicU64,
     pub queue_depth: Hist,
     pub queue_depth_high: AtomicU64,
+    /// The true peak of a socket's queued data, taken when a frame is admitted (queue.rs).
+    pub queue_bytes_high: AtomicU64,
+    pub queue_ops_high: AtomicU64,
+    /// Sockets closed because a device went past its queue bound.
+    pub queue_closed: AtomicU64,
     pub digest_filtered: Hist,
     pub digest_plain: Hist,
     pub digests_cached: AtomicU64,
@@ -176,6 +181,8 @@ pub struct Metrics {
     pub digests_dropped: AtomicU64,
     pub fanout_seconds: Hist,
     pub fanout_peers: Hist,
+    /// The scope index's size (scope→device pairs), set by the last fan-out.
+    pub fanout_index: AtomicU64,
     pub notify_lag: Hist,
     pub push_seconds: [Hist; 3],
     pub push_total: [[AtomicU64; 3]; 3],
@@ -202,6 +209,9 @@ static METRICS: Metrics = Metrics {
     catchup_ops_sent: AtomicU64::new(0),
     queue_depth: Hist::counts(),
     queue_depth_high: AtomicU64::new(0),
+    queue_bytes_high: AtomicU64::new(0),
+    queue_ops_high: AtomicU64::new(0),
+    queue_closed: AtomicU64::new(0),
     digest_filtered: Hist::time(),
     digest_plain: Hist::time(),
     digests_cached: AtomicU64::new(0),
@@ -209,6 +219,7 @@ static METRICS: Metrics = Metrics {
     digests_dropped: AtomicU64::new(0),
     fanout_seconds: Hist::time(),
     fanout_peers: Hist::counts(),
+    fanout_index: AtomicU64::new(0),
     notify_lag: Hist::time(),
     push_seconds: [const { Hist::time() }; 3],
     push_total: [const { [const { AtomicU64::new(0) }; 3] }; 3],
@@ -244,11 +255,18 @@ impl Metrics {
 #[derive(Default)]
 pub struct Live {
     pub peers: usize,
+    /// The deepest single socket queue right now, in accounted queued ops.
     pub queue_max: usize,
+    /// Accounted bytes and ops queued across every open socket right now.
+    pub queue_bytes: usize,
+    pub queue_ops: usize,
     pub db_bytes: u64,
     pub wal_bytes: u64,
     pub op_count: i64,
     pub disk_free: Option<u64>,
+    /// Age of the oldest open bulk snapshot (a catch-up segment): while one is open the WAL
+    /// cannot be checkpointed past it.
+    pub snapshot_oldest_ms: Option<i64>,
 }
 
 fn gauge(out: &mut String, name: &str, help: &str, value: impl std::fmt::Display) {
@@ -339,6 +357,26 @@ pub fn render(live: &Live) -> String {
         "Deepest queue seen since start.",
         m.queue_depth_high.load(Relaxed),
     );
+    gauge(&mut o, "chorus_socket_queue_bytes", "Accounted bytes queued for every open socket now.", live.queue_bytes);
+    gauge(&mut o, "chorus_socket_queue_ops", "Ops queued for every open socket now.", live.queue_ops);
+    gauge(
+        &mut o,
+        "chorus_socket_queue_bytes_high_water",
+        "Most accounted bytes one socket's queue held, taken when a frame was admitted.",
+        m.queue_bytes_high.load(Relaxed),
+    );
+    gauge(
+        &mut o,
+        "chorus_socket_queue_ops_high_water",
+        "Most ops one socket's queue held, taken when a frame was admitted.",
+        m.queue_ops_high.load(Relaxed),
+    );
+    counter(
+        &mut o,
+        "chorus_socket_queue_closed_total",
+        "Sockets closed because a device went past its queue bound (code slow_consumer).",
+        m.queue_closed.load(Relaxed),
+    );
 
     header(
         &mut o,
@@ -357,8 +395,19 @@ pub fn render(live: &Live) -> String {
 
     header(&mut o, "chorus_fanout_seconds", "Fan-out of one accepted batch to connected devices.", "histogram");
     m.fanout_seconds.write(&mut o, "chorus_fanout_seconds", "");
-    header(&mut o, "chorus_fanout_peers", "Devices visited by one fan-out.", "histogram");
+    header(
+        &mut o,
+        "chorus_fanout_peers",
+        "Devices a fan-out considered (those holding a scope it carries).",
+        "histogram",
+    );
     m.fanout_peers.write(&mut o, "chorus_fanout_peers", "");
+    gauge(
+        &mut o,
+        "chorus_fanout_scope_index",
+        "Size of the fan-out index: (scope, device) pairs across connected devices.",
+        m.fanout_index.load(Relaxed),
+    );
 
     header(
         &mut o,
@@ -408,6 +457,14 @@ pub fn render(live: &Live) -> String {
     }
     gauge(&mut o, "chorus_db_bytes", "Size of the database file.", live.db_bytes);
     gauge(&mut o, "chorus_wal_bytes", "Size of the write-ahead log.", live.wal_bytes);
+    if let Some(age) = live.snapshot_oldest_ms {
+        gauge(
+            &mut o,
+            "chorus_snapshot_oldest_seconds",
+            "Age of the oldest open catch-up snapshot; it pins the WAL until it closes.",
+            age as f64 / 1000.0,
+        );
+    }
     gauge(&mut o, "chorus_ops", "Applied ops in the log.", live.op_count);
     if let Some(free) = live.disk_free {
         gauge(&mut o, "chorus_disk_free_bytes", "Free space where the data directory lives.", free);

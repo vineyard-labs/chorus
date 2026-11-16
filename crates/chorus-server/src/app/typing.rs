@@ -149,9 +149,11 @@ fn relay(
             .max();
         let until = if start { Some(active.until.max(other.unwrap_or(0))) } else { other };
         let member = if p.account != account && anonymous { None } else { active.member.clone() };
-        let _ = p.tx.send(super::Outgoing::Typing(json!({"t":"typing", "channel":ch, "account":account,
+        let _ = p.queue.value(|| {
+            super::Outgoing::Typing(json!({"t":"typing", "channel":ch, "account":account,
             "member":member, "state":if until.is_some() { "start" } else { "stop" },
-            "until":until.unwrap_or(now)})));
+            "until":until.unwrap_or(now)}))
+        });
     }
 }
 
@@ -171,7 +173,7 @@ mod tests {
     struct Fixture {
         conn: Connection,
         peers: HashMap<String, Peer>,
-        rx: HashMap<String, mpsc::UnboundedReceiver<super::super::Outgoing>>,
+        rx: HashMap<String, (super::super::queue::Queue, mpsc::UnboundedReceiver<super::super::queue::Queued>)>,
         starts: Starts,
     }
     impl Fixture {
@@ -200,7 +202,8 @@ mod tests {
                 [("sender", "own"), ("desk", "own"), ("tablet", "own"), ("friend", "other"), ("blocked", "denied")]
             {
                 conn.execute("INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at) VALUES (?1,?2,?1,?1,'cli','key',0)", params![device,account]).unwrap();
-                let (tx, receiver) = mpsc::unbounded_channel();
+                let (queue, receiver) = super::super::queue::Queue::new(0, 0);
+                let handle = queue.clone();
                 peers.insert(
                     device.into(),
                     Peer {
@@ -209,10 +212,10 @@ mod tests {
                         scopes: ["space:space".into()].into(),
                         window: None,
                         typing: DeviceTyping::default(),
-                        tx,
+                        queue,
                     },
                 );
-                rx.insert(device.into(), receiver);
+                rx.insert(device.into(), (handle, receiver));
             }
             Self { conn, peers, rx, starts: Starts::default() }
         }
@@ -228,8 +231,12 @@ mod tests {
         }
         fn take(&mut self, device: &str) -> Vec<serde_json::Value> {
             let mut out = Vec::new();
-            while let Ok(frame) = self.rx.get_mut(device).unwrap().try_recv() {
-                out.push(serde_json::to_value(frame).unwrap());
+            let (queue, rx) = self.rx.get_mut(device).unwrap();
+            let counters = queue.counters();
+            while let Ok(queued) = rx.try_recv() {
+                let (item, written) = queued.take(&counters);
+                written();
+                out.push(serde_json::to_value(&item).unwrap());
             }
             out
         }

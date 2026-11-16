@@ -188,6 +188,28 @@ impl From<anyhow::Error> for ApiError {
 // ─── http ────────────────────────────────────────────────────────────────────
 
 async fn server_info(State(s): State<AppState>) -> Json<serde_json::Value> {
+    // Chorus Home phones pin the home certificate (tls.rs): reading or creating it is file IO, so it
+    // happens off the async worker once — the certificate does not change while the server runs.
+    // Keyed by the data directory, because a test process can serve several instances.
+    static PIN: std::sync::Mutex<Option<(std::path::PathBuf, Option<String>)>> = std::sync::Mutex::new(None);
+    let mut pin = None;
+    if s.cfg.server.lan_listen.is_some() {
+        let dir = s.cfg.server.data_dir.clone();
+        let cached =
+            PIN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(at, _)| *at == dir).map(|(_, p)| p.clone());
+        pin = match cached {
+            Some(pin) => pin,
+            None => {
+                let known = dir.clone();
+                let value =
+                    tokio::task::spawn_blocking(move || crate::tls::load_or_create(&known).ok().map(|id| id.pin))
+                        .await
+                        .unwrap_or(None);
+                *PIN.lock().unwrap_or_else(|e| e.into_inner()) = Some((dir, value.clone()));
+                value
+            }
+        };
+    }
     Json(json!({
         "name": "Chorus",
         "version": env!("CARGO_PKG_VERSION"),
@@ -196,10 +218,7 @@ async fn server_info(State(s): State<AppState>) -> Json<serde_json::Value> {
         "core_min": "0.1.0",
         // "fcm": phones may register an FCM token as their push endpoint (fcm.rs)
         "capabilities": if crate::fcm::get().is_some() { json!(["channel_images", "fcm"]) } else { json!(["channel_images"]) },
-        // Chorus Home: the certificate phones pin on the home wifi (tls.rs)
-        "tls_pin": s.cfg.server.lan_listen.as_ref()
-            .and_then(|_| crate::tls::load_or_create(&s.cfg.server.data_dir).ok())
-            .map(|id| id.pin),
+        "tls_pin": pin,
     }))
 }
 
@@ -397,7 +416,7 @@ async fn device_revoke(
         }
         auth::revoke_device(&conn, &id, now_ms(), wipe)?;
         let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
-        typing::disconnect(&conn, &mut peers, &id, now_ms());
+        typing::disconnect(&conn, &mut peers.by_device, &id, now_ms());
         peers.remove(&id);
         Ok(StatusCode::NO_CONTENT)
     })
@@ -551,10 +570,18 @@ async fn push_register(
 
 /// The server's VAPID public key, for a browser's `pushManager.subscribe` (push.rs).
 async fn push_vapid(State(s): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
-        Ok(Json(json!({"public_key": crate::push::vapid_public(&s.db.write(crate::metrics::current_class()))?})))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        let class = crate::metrics::current_class();
+        let conn = if writer { s.db.write(class) } else { s.db.read(class) };
+        // The public key is a read once a key pair exists, and creating one fails on a read-only
+        // snapshot — which is exactly when the writer is needed.
+        match crate::push::vapid_public(&conn) {
+            Ok(key) => Ok(Some(Json(json!({"public_key": key})))),
+            Err(_) if !writer => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     })
-    .await?
+    .await
 }
 
 async fn push_unregister(State(s): State<AppState>, headers: axum::http::HeaderMap) -> Result<StatusCode, ApiError> {
@@ -612,8 +639,13 @@ fn android_release(s: &AppState) -> Option<serde_json::Value> {
 
 /// `{version_code, version_name, sha256, size, changelog}` for the in-app updater (CLIENTS.md §5a).
 async fn android_latest(State(s): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
-    let mut meta = android_release(&s)
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "no Android build published".into()))?;
+    // `android_release` reads `chorus.json` from disk: keep that off the async worker. It is not
+    // cached — the owner deploys a new build by replacing that file, and a stale answer would be
+    // wrong (tests replace it between requests too).
+    let worker = s.clone();
+    let release = tokio::task::spawn_blocking(move || android_release(&worker)).await.map_err(anyhow::Error::from)?;
+    let mut meta =
+        release.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "no Android build published".into()))?;
     meta["url"] = json!(format!("{}/download/android", s.cfg.server.public_url.trim_end_matches('/')));
     Ok(Json(meta))
 }
@@ -660,6 +692,41 @@ fn principal(
     Ok(s.principal(conn, bearer(headers)?, now_ms())?)
 }
 
+/// [principal] for a GET that starts on the Read lane: None when the request needs the writer
+/// (see [Shared::principal_on_read]).
+fn principal_lazy(
+    s: &AppState,
+    conn: &mut db::Guard<'_>,
+    headers: &axum::http::HeaderMap,
+    writer: bool,
+) -> Result<Option<crate::api_data::Principal>, ApiError> {
+    if writer {
+        return Ok(Some(principal(s, conn, headers)?));
+    }
+    Ok(s.principal_on_read(conn, bearer(headers)?, now_ms())?)
+}
+
+/// The lazy-repair shape of the front, search, feed and stream GETs: read first; when a lazy cache
+/// repair (which fails on a read-only snapshot) or a credential's bookkeeping turns out to be
+/// needed, ask for the writer and let the same body run again there.
+fn lazy_repair<T>(
+    s: &AppState,
+    headers: &axum::http::HeaderMap,
+    writer: bool,
+    body: impl FnOnce(&db::Guard<'_>, &crate::api_data::Principal) -> Result<T, ApiError>,
+) -> Result<Option<T>, ApiError> {
+    let class = crate::metrics::current_class();
+    let mut conn = if writer { s.db.write(class) } else { s.db.read(class) };
+    let Some(p) = principal_lazy(s, &mut conn, headers, writer)? else { return Ok(None) };
+    match body(&conn, &p) {
+        Ok(value) => Ok(Some(value)),
+        // A repair needs the writer: the same body runs again where writing is allowed, and any
+        // real error then surfaces there with the same answer.
+        Err(_) if !writer => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Admin endpoints take a signed-in device of an admin account (not API tokens).
 fn require_admin(s: &AppState, conn: &mut db::Guard<'_>, headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
     let who = s.authenticate(conn, bearer(headers)?, now_ms())?;
@@ -678,15 +745,37 @@ async fn admin_health(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let worker = s.clone();
     let class = crate::metrics::current_class();
+    // A read unless the restore window has to be closed (or a credential's bookkeeping is due).
     let mut health = worker
         .clone()
-        .db_task(class, WorkLane::Write, move |_| -> Result<serde_json::Value, ApiError> {
-            let mut conn = worker.db.write(class);
-            require_admin(&worker, &mut conn, &headers)?;
-            let connected = worker.peers.lock().unwrap_or_else(|e| e.into_inner()).len();
-            Ok(crate::health::snapshot(&conn, &worker.cfg, connected)?)
+        .db_task_lazy_write(class, move |s, writer| {
+            let class = crate::metrics::current_class();
+            let mut conn = if writer { s.db.write(class) } else { s.db.read(class) };
+            let token = bearer(&headers)?;
+            let who = match s.authenticate_on_read(&conn, token, now_ms())? {
+                Some(who) => who,
+                None if !writer => return Ok(None),
+                // on the writer, authenticate again (it refreshes and rechecks there)
+                None => s.authenticate(&mut conn, token, now_ms())?,
+            };
+            let is_admin: bool =
+                conn.query_row("SELECT is_admin FROM account WHERE id=?1", [&who.account_id], |r| r.get(0))?;
+            if !is_admin {
+                return Err(ApiError(StatusCode::FORBIDDEN, "forbidden", "admin account required".into()));
+            }
+            let connected = s.peers.lock().unwrap_or_else(|e| e.into_inner()).len();
+            match crate::health::snapshot_db(&conn, connected) {
+                Ok(value) => Ok(Some(value)),
+                // closing the restore window is a write: run this again where writing is allowed
+                Err(_) if !writer => Ok(None),
+                Err(error) => Err(error.into()),
+            }
         })
-        .await??;
+        .await?;
+    // The disk part (sizes, last backup, free space) runs with no database guard held.
+    for (key, value) in crate::health::snapshot_disk(&s.cfg)?.as_object().cloned().unwrap_or_default() {
+        health[key] = value;
+    }
     if let Some(url) = &s.cfg.push.ntfy_url {
         let reachable = reqwest::Client::new()
             .head(url)
@@ -708,6 +797,7 @@ async fn metrics_text(State(s): State<AppState>, headers: axum::http::HeaderMap)
         return Err(ApiError(StatusCode::NOT_FOUND, "not_found", "no such route".into()));
     }
     let peers = s.peers.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let sockets: Vec<queue::Queue> = s.queues.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
     // Counting a large op log belongs on the blocking pool, like the existing export reads.
     let live = s
         .clone()
@@ -718,14 +808,10 @@ async fn metrics_text(State(s): State<AppState>, headers: axum::http::HeaderMap)
             let db_path = s.cfg.db_path();
             Ok(crate::metrics::Live {
                 peers,
-                queue_max: s
-                    .queues
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .values()
-                    .map(|d| d.load(Relaxed))
-                    .max()
-                    .unwrap_or(0),
+                queue_max: sockets.iter().map(|q| q.queued_ops()).max().unwrap_or(0),
+                queue_bytes: sockets.iter().map(|q| q.queued_bytes()).sum(),
+                queue_ops: sockets.iter().map(|q| q.queued_ops()).sum(),
+                snapshot_oldest_ms: s.db.oldest_snapshot_ms(),
                 db_bytes: size(db_path.clone()),
                 wal_bytes: size(db_path.with_extension("db-wal")),
                 op_count: conn
@@ -1140,13 +1226,11 @@ async fn front_now(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
-        // fronts::current may repair a stale named-front projection.
-        let mut conn = s.db.write(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::api_data::current_front(&conn, &p)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        // fronts::current may repair a stale named-front projection: read first, escalate if so.
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::api_data::current_front(conn, p)?)))
     })
-    .await?
+    .await
 }
 
 async fn front_switches(
@@ -1154,13 +1238,10 @@ async fn front_switches(
     headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<crate::api_fronts::SwitchQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
-        // fronts::current may repair a stale named-front projection.
-        let mut conn = s.db.write(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::api_fronts::switches(&conn, &p, &q)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::api_fronts::switches(conn, p, &q)?)))
     })
-    .await?
+    .await
 }
 
 async fn front_intervals(
@@ -1168,13 +1249,10 @@ async fn front_intervals(
     headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<crate::api_fronts::IntervalQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
-        // fronts::current may repair a stale named-front projection.
-        let mut conn = s.db.write(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::api_fronts::intervals(&conn, &p, &q)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::api_fronts::intervals(conn, p, &q)?)))
     })
-    .await?
+    .await
 }
 
 async fn members_list(
@@ -1194,13 +1272,10 @@ async fn search_messages(
     headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<crate::search::MessageQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
-        // fronts::current may repair a stale named-front projection.
-        let mut conn = s.db.write(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::search::messages(&conn, &p, &q)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::search::messages(conn, p, &q)?)))
     })
-    .await?
+    .await
 }
 
 async fn search_posts(
@@ -1235,13 +1310,12 @@ async fn feed_items(
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<crate::feeds::ItemsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
-        // fronts::current may repair a stale named-front projection.
-        let mut conn = s.db.write(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        crate::feeds::items(&conn, &p, &id, &q)?.map(Json).ok_or_else(|| not_found("feed"))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            crate::feeds::items(conn, p, &id, &q)?.map(Json).ok_or_else(|| not_found("feed"))
+        })
     })
-    .await?
+    .await
 }
 
 async fn search_message(
@@ -1249,16 +1323,15 @@ async fn search_message(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
-        // fronts::current may repair a stale named-front projection.
-        let mut conn = s.db.write(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        let message = crate::search_view::CurrentView::new(&conn, &p)?
-            .card(&id)?
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "message unavailable".into()))?;
-        Ok(Json(message))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            let message = crate::search_view::CurrentView::new(conn, p)?
+                .card(&id)?
+                .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "message unavailable".into()))?;
+            Ok(Json(message))
+        })
     })
-    .await?
+    .await
 }
 
 fn not_found(what: &str) -> ApiError {
@@ -1750,13 +1823,10 @@ async fn front_daily(
     headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<crate::api_fronts::DailyQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
-        // fronts::current may repair a stale named-front projection.
-        let mut conn = s.db.write(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::api_fronts::daily(&conn, &p, &q, now_ms())?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::api_fronts::daily(conn, p, &q, now_ms())?)))
     })
-    .await?
+    .await
 }
 
 async fn front_reviews(
@@ -1764,13 +1834,10 @@ async fn front_reviews(
     headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<crate::api_fronts::ReviewQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
-        // fronts::current may repair a stale named-front projection.
-        let mut conn = s.db.write(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::api_fronts::reviews(&conn, &p, &q)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::api_fronts::reviews(conn, p, &q)?)))
     })
-    .await?
+    .await
 }
 
 /// Server-sent events of the caller's own front (`stream` + `read:front`). The first event is the
@@ -1782,14 +1849,25 @@ async fn stream(
 ) -> Result<Response, ApiError> {
     use axum::response::sse::{Event, KeepAlive, Sse};
     let (account, first) = s
-        .db_task(crate::metrics::current_class(), WorkLane::Write, move |s| -> Result<_, ApiError> {
-            Ok({
-                // fronts::current may repair a stale named-front projection.
-                let mut conn = s.db.write(crate::metrics::current_class());
-                let p = match q.token.as_deref() {
-                    Some(t) => s.principal(&mut conn, t, now_ms())?,
-                    None => principal(&s, &mut conn, &headers)?,
+        .db_task_lazy_write(crate::metrics::current_class(), move |s, writer| -> Result<_, ApiError> {
+            let class = crate::metrics::current_class();
+            let mut conn = if writer { s.db.write(class) } else { s.db.read(class) };
+            let p = {
+                // A credential due for its bookkeeping needs the writer; so does a front repair.
+                let lazy = match q.token.as_deref() {
+                    Some(t) => s.principal_on_read(&conn, t, now_ms())?,
+                    None => principal_lazy(s, &mut conn, &headers, writer)?,
                 };
+                match lazy {
+                    Some(p) => p,
+                    None if writer => match q.token.as_deref() {
+                        Some(t) => s.principal(&mut conn, t, now_ms())?,
+                        None => principal(s, &mut conn, &headers)?,
+                    },
+                    None => return Ok(None),
+                }
+            };
+            let body = || -> Result<_, ApiError> {
                 if !p.allows("stream") {
                     return Err(crate::api_data::DataError::Scope("stream").into());
                 }
@@ -1822,10 +1900,15 @@ async fn stream(
                 } else {
                     None
                 };
-                (p.account_id.clone(), (first, wanted))
-            })
+                Ok((p.account_id.clone(), (first, wanted)))
+            };
+            match body() {
+                Ok(value) => Ok(Some(value)),
+                Err(_) if !writer => Ok(None),
+                Err(error) => Err(error),
+            }
         })
-        .await??;
+        .await?;
     let (first, wanted) = first;
     let channels: Option<Vec<String>> =
         q.channels.as_deref().map(|c| c.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
