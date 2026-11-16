@@ -22,7 +22,11 @@ pub fn key_to(s: &[u8]) -> String {
 /// Seal `plain` (a value's canonical JSON text) under `s`: a `k` envelope.
 pub fn seal_k(s: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], ad: &[u8], plain: &[u8]) -> Result<Envelope> {
     let padded = pad(plain)?;
-    Ok(Envelope { nonce: *nonce, ct: aes_seal(&hkdf(s, Label::Seal), nonce, ad, &padded), sealer: Sealer::Key(kid_secret_bytes(s)) })
+    Ok(Envelope {
+        nonce: *nonce,
+        ct: aes_seal(&hkdf(s, Label::Seal), nonce, ad, &padded),
+        sealer: Sealer::Key(kid_secret_bytes(s)),
+    })
 }
 
 /// One audience of a `w` envelope: its key and the nonce of its wrap.
