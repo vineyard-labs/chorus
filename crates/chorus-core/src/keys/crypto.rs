@@ -38,13 +38,15 @@ pub enum Label {
     AccountMac,
     Link,
     RecoveryCode,
+    /// `HKDF(a, …)` of a comparison code's 10 secret bytes (§4.9).
+    Approve,
     Token,
     File,
     Thumb,
 }
 
 impl Label {
-    pub const ALL: [Label; 11] = [
+    pub const ALL: [Label; 12] = [
         Label::Seal,
         Label::Wrap,
         Label::Kid,
@@ -53,6 +55,7 @@ impl Label {
         Label::AccountMac,
         Label::Link,
         Label::RecoveryCode,
+        Label::Approve,
         Label::Token,
         Label::File,
         Label::Thumb,
@@ -68,6 +71,7 @@ impl Label {
             Label::AccountMac => "chorus/v1/account-mac",
             Label::Link => "chorus/v1/link",
             Label::RecoveryCode => "chorus/v1/recovery-code",
+            Label::Approve => "chorus/v1/approve",
             Label::Token => "chorus/v1/token",
             Label::File => "chorus/v1/file",
             Label::Thumb => "chorus/v1/thumb",
@@ -512,5 +516,8 @@ mod tests {
         assert_eq!(b64(&mac(&s, b"x")).len(), 43);
         assert_eq!(b64(&sign(&d, b"x")).len(), 86);
         assert_eq!(Label::parse("chorus/v1/ecies").unwrap_err().code(), "unknown_label");
+        // every label of §4.9's table exists, and the comparison code's key is one of them
+        assert_eq!(Label::parse("chorus/v1/approve").unwrap(), Label::Approve);
+        assert_eq!(hkdf(&[0u8; 10], Label::Approve).len(), 32);
     }
 }
