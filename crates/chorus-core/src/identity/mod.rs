@@ -1,0 +1,740 @@
+//! The identity resolver (D-180): one answer to "who counts as whom, where, when".
+//!
+//! This is the design in `docs/IDENTITY.md` §1, built in slices (§13). **I1** is the skeleton with
+//! containment only: stage 1 is the identity (no remaps), stage 2 is today's front system plus the
+//! D-085 `access` pool, stage 3 applies containment (`Contains` rows, or the `member_subsystem:`
+//! pref while a link has not been migrated) and stage 4 answers chats, speakers, side and profile
+//! posts. Remaps, general conditions, exclusions, blends, several layers per member, locks, layer
+//! following and views are later slices; their inputs exist here, are always empty, and are
+//! documented where the resolver ignores them.
+//!
+//! Pure as the rest of core: no IO, no clock, no randomness. Every time is a parameter, every id
+//! comes from the inputs, and every collection is a `BTreeMap`/`BTreeSet` or sorted through
+//! `crate::sort`, so the same inputs give byte-identical output on the server, Android and the web.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
+
+use crate::hlc::Hlc;
+use crate::notify;
+
+pub mod access;
+pub mod expand;
+pub mod lineage;
+pub mod presence;
+
+/// §1.2: `pref identity.limit`, 1..=32 (owner, R01/R02/R05). It bounds layer following only
+/// (§1.6), which is I6: the value is carried here from the start so no caller has to change.
+pub const DEFAULT_LIMIT: u8 = 8;
+
+/// The shipped `Contains` type id used by pref-sourced links (§5.4, §3.6). A migrated account
+/// writes the real stable id (`stable_id(account, "reltype:contains")`, §3.1); an account that has
+/// only the pref — every account until I1's record side lands — has no type row, so the resolver
+/// supplies the template's values and this name.
+pub const CONTAINS_RELTYPE: &str = "contains";
+
+// ─── §1.2 inputs ─────────────────────────────────────────────────────────────
+
+/// Everything the resolver reads about one account: structure only, all plain (ENCRYPTION §2).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Config {
+    pub account_id: String,
+    #[serde(default)]
+    pub time_rules: TimeRules,
+    /// `identity.limit`, 1..=32; [`DEFAULT_LIMIT`] when absent.
+    #[serde(default = "default_limit")]
+    pub limit: u8,
+    #[serde(default)]
+    pub members: BTreeMap<String, Member>,
+    #[serde(default)]
+    pub groups: BTreeMap<String, Group>,
+    /// Blend states (§6). I1 never reads them; I5 fills compositions.
+    #[serde(default)]
+    pub states: BTreeMap<String, State>,
+    /// Relation types (§5.1), templates included.
+    #[serde(default)]
+    pub types: BTreeMap<String, RelType>,
+    /// Live and tombstoned rows (§5.2), sorted by id.
+    #[serde(default)]
+    pub relations: Vec<Relation>,
+    #[serde(default)]
+    pub lineage: lineage::Lineage,
+    /// Per (front, layer) follow links (§7.5). I1 has none; I6 fills it.
+    #[serde(default)]
+    pub layer_follow: LayerFollow,
+    /// The lock register the presence fold used (§7.3). I1 has none; I6 fills it.
+    #[serde(default)]
+    pub locks: Locks,
+    #[serde(default)]
+    pub prefs: Prefs,
+    /// Config op ids that are held (§8.1). They are already left out of `Config`; the set is
+    /// carried so the ingest ledger and `Unsettled` items can name them.
+    #[serde(default)]
+    pub held: BTreeSet<String>,
+}
+
+fn default_limit() -> u8 {
+    DEFAULT_LIMIT
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            account_id: String::new(),
+            time_rules: TimeRules::default(),
+            limit: DEFAULT_LIMIT,
+            members: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            states: BTreeMap::new(),
+            types: BTreeMap::new(),
+            relations: Vec::new(),
+            lineage: lineage::Lineage::default(),
+            layer_follow: LayerFollow::default(),
+            locks: Locks::default(),
+            prefs: Prefs::default(),
+            held: BTreeSet::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    pub id: String,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub deleted: bool,
+    /// A person account's own member (D-003): always the speaker, and never inferred from a child.
+    #[serde(default)]
+    pub is_self: bool,
+    /// §6.2, every version with its `since_at`. I1 never reads it; I5 fills the parts.
+    #[serde(default)]
+    pub composition: Vec<Dated>,
+    /// The member's v1 `Audience`. Only stage 3's `others` reading uses it (§1.6), which is not I1.
+    #[serde(default)]
+    pub visibility: Value,
+    #[serde(default)]
+    pub notify_policy: notify::MemberPolicy,
+}
+
+impl Default for Member {
+    fn default() -> Self {
+        Member {
+            id: String::new(),
+            archived: false,
+            deleted: false,
+            is_self: false,
+            composition: Vec::new(),
+            visibility: Value::Null,
+            notify_policy: notify::MemberPolicy::default(),
+        }
+    }
+}
+
+impl Member {
+    /// An active member: present, not archived and not deleted. Parts and inferred pools use only
+    /// these (§5.6, D-110).
+    pub fn active(&self) -> bool {
+        !self.archived && !self.deleted
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupKind {
+    /// A plain group: never expanded by containment (today's `with_parts` expands subsystems only).
+    #[default]
+    Group,
+    /// A subsystem (D-092): its members are the subsystem's parts.
+    Subsystem,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    pub id: String,
+    #[serde(default)]
+    pub kind: GroupKind,
+    /// The effective parent (SYNC §5.3 cuts `parent_id` cycles so this is a tree). Carried for
+    /// handle paths and nested subsystems; I1 never walks it.
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub deleted: bool,
+    /// The group's v1 `Audience` (`GROUP_FIELDS`). Stage 3's `others` reading only (§1.6).
+    #[serde(default)]
+    pub visibility: Value,
+    /// Present memberships, by member id. Activity is checked on the members themselves.
+    #[serde(default)]
+    pub members: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct State {
+    pub id: String,
+    #[serde(default)]
+    pub deleted: bool,
+    /// §6.2. I1 never reads it; I5 fills it.
+    #[serde(default)]
+    pub composition: Vec<Dated>,
+}
+
+/// One version of a composition (§6.2), in force from `since_at` (null = −∞).
+///
+/// I1 carries the field so `Config` is complete and never reads the contents; I5 adds the parts,
+/// the share and the form.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dated {
+    #[serde(default)]
+    pub since_at: Option<i64>,
+}
+
+/// §1.2's account offset schedule: plain, versioned, explicit coverage. Core converts UTC with
+/// these integers and never with an OS time-zone database. I1 has no timed row, so nothing in this
+/// slice converts a time with it; I4's `time` conditions and I7's view tests do.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeRules {
+    #[serde(default)]
+    pub version: u64,
+    /// `[utc_ms, offset_min]`, sorted and unique.
+    #[serde(default)]
+    pub transitions: Vec<(i64, i32)>,
+    #[serde(default)]
+    pub covered_until: i64,
+}
+
+/// §7.5: the current follow link per (front, layer), with its `follow:<layer>` clock.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerFollow {
+    /// front id → layer id → link.
+    #[serde(default)]
+    pub links: BTreeMap<String, BTreeMap<String, LayerFollowLink>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerFollowLink {
+    /// The source front.
+    pub front: String,
+    /// The source layer.
+    pub layer: String,
+    pub clock: Hlc,
+}
+
+/// §7.3: the lock register in force for `Moment.presence`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Locks {
+    /// front → layer → subject → strength.
+    #[serde(default)]
+    pub register: BTreeMap<String, BTreeMap<String, BTreeMap<String, LockStrength>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockStrength {
+    Lock,
+    Stuck,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Prefs {
+    /// `chat.hide_private`, on unless false (§9.6, D-155). It covers internal chats only.
+    #[serde(default = "default_true")]
+    pub hide_private: bool,
+    /// `member_subsystem:<member>` → (group id or null, winning clock). The fallback of §5.6/§3.6.
+    #[serde(default)]
+    pub member_subsystem: BTreeMap<String, (Option<String>, Hlc)>,
+    /// `chat_exclude:<channel>` → our members the chat is closed to (§5.7). I1 never applies it
+    /// (exclusions are I4); the field is carried so the input shape does not change.
+    #[serde(default)]
+    pub chat_exclude: BTreeMap<String, Vec<String>>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs { hide_private: true, member_subsystem: BTreeMap::new(), chat_exclude: BTreeMap::new() }
+    }
+}
+
+// ─── §1.4 effects, §5.1 types, §5.2 rows ─────────────────────────────────────
+
+/// §1.4's fixed vocabulary. `present` is resolved per purpose by §5.3 step 4; see
+/// `expand::counted` for how that is carried in I1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
+    Act,
+    Inseparable,
+    Listed,
+    OneShown,
+    Posts,
+    See,
+    Shown,
+    Side,
+    Present,
+}
+
+/// §1.4: a directed effect's value is `{forward, back}`, each `true`, `false` or null, where null
+/// leaves that direction to the next relation by priority. The short forms of §1.4 are accepted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Directed {
+    pub forward: Option<bool>,
+    pub back: Option<bool>,
+}
+
+impl Directed {
+    pub const FORWARD: Directed = Directed { forward: Some(true), back: None };
+    pub const BACK: Directed = Directed { forward: None, back: Some(true) };
+    pub const BOTH: Directed = Directed { forward: Some(true), back: Some(true) };
+    pub const OFF: Directed = Directed { forward: Some(false), back: Some(false) };
+
+    /// The value this direction contributes; `None` defers to the next relation by priority.
+    pub fn in_direction(&self, forward: bool) -> Option<bool> {
+        if forward { self.forward } else { self.back }
+    }
+
+    /// Flip the two directions (`forward` becomes `back`).
+    pub fn reversed(&self) -> Directed {
+        Directed { forward: self.back, back: self.forward }
+    }
+}
+
+impl Serialize for Directed {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match (self.forward, self.back) {
+            (None, None) => s.serialize_none(),
+            (Some(true), None) => s.serialize_str("forward"),
+            (None, Some(true)) => s.serialize_str("back"),
+            (Some(true), Some(true)) => s.serialize_str("both"),
+            (Some(false), Some(false)) => s.serialize_str("off"),
+            (forward, back) => {
+                use serde::ser::SerializeMap;
+                let mut m = s.serialize_map(Some(2))?;
+                m.serialize_entry("forward", &forward)?;
+                m.serialize_entry("back", &back)?;
+                m.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Directed {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        match &v {
+            Value::Null => Ok(Directed::default()),
+            Value::String(s) => match s.as_str() {
+                "forward" => Ok(Directed::FORWARD),
+                "back" => Ok(Directed::BACK),
+                "both" => Ok(Directed::BOTH),
+                "off" => Ok(Directed::OFF),
+                other => Err(serde::de::Error::custom(format!("unknown effect value {other:?}"))),
+            },
+            Value::Object(m) => {
+                let side = |k: &str| -> Result<Option<bool>, D::Error> {
+                    match m.get(k) {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(Value::Bool(b)) => Ok(Some(*b)),
+                        Some(other) => Err(serde::de::Error::custom(format!("effect {k} must be a bool: {other}"))),
+                    }
+                };
+                Ok(Directed { forward: side("forward")?, back: side("back")? })
+            }
+            other => Err(serde::de::Error::custom(format!("effect must be a string, object or null: {other}"))),
+        }
+    }
+}
+
+/// §1.4's `one_shown` value: `null` (absent), `"off"`, or `{scopes: [...]}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OneShown {
+    Off,
+    In(Vec<ShowScope>),
+}
+
+impl Serialize for OneShown {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            OneShown::Off => s.serialize_str("off"),
+            OneShown::In(scopes) => {
+                use serde::ser::SerializeMap;
+                let mut m = s.serialize_map(Some(1))?;
+                m.serialize_entry("scopes", scopes)?;
+                m.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for OneShown {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        match &v {
+            Value::String(s) if s == "off" => Ok(OneShown::Off),
+            Value::Object(m) => {
+                let scopes = m.get("scopes").cloned().unwrap_or(Value::Array(Vec::new()));
+                serde_json::from_value(scopes).map(OneShown::In).map_err(serde::de::Error::custom)
+            }
+            other => Err(serde::de::Error::custom(format!("one_shown must be \"off\" or {{scopes}}: {other}"))),
+        }
+    }
+}
+
+/// Where `one_shown` suppresses (§1.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShowScope {
+    Fronts,
+    Lists,
+    Others,
+}
+
+/// §1.4's `present`: `"off"` turns every purpose off; an object sets purposes on their own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PresentValue {
+    Off,
+    ByPurpose(BTreeMap<String, Directed>),
+}
+
+impl Serialize for PresentValue {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            PresentValue::Off => s.serialize_str("off"),
+            PresentValue::ByPurpose(purposes) => purposes.serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PresentValue {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        match &v {
+            Value::String(s) if s == "off" => Ok(PresentValue::Off),
+            Value::Object(_) => {
+                serde_json::from_value(v).map(PresentValue::ByPurpose).map_err(serde::de::Error::custom)
+            }
+            other => Err(serde::de::Error::custom(format!("present must be \"off\" or a purpose map: {other}"))),
+        }
+    }
+}
+
+/// One relation type's effect fields (§3.2 `reltype.set`). A row overrides any of them for itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Effects {
+    pub see: Option<Directed>,
+    pub act: Option<Directed>,
+    pub inseparable: Option<bool>,
+    pub one_shown: Option<OneShown>,
+    pub side: Option<Directed>,
+    pub shown: Option<Directed>,
+    pub present: Option<PresentValue>,
+    pub listed: Option<Directed>,
+    pub posts: Option<Directed>,
+}
+
+impl Effects {
+    /// The direct (non-`present`, non-`inseparable`, non-`one_shown`) effect value, if this set
+    /// carries one.
+    pub fn of(&self, effect: Effect) -> Option<&Directed> {
+        match effect {
+            Effect::See => self.see.as_ref(),
+            Effect::Act => self.act.as_ref(),
+            Effect::Side => self.side.as_ref(),
+            Effect::Shown => self.shown.as_ref(),
+            Effect::Listed => self.listed.as_ref(),
+            Effect::Posts => self.posts.as_ref(),
+            Effect::Inseparable | Effect::OneShown | Effect::Present => None,
+        }
+    }
+
+    /// This set's value for `effect` with every absent field taken from the type's defaults.
+    pub fn merged_over(&self, ty: &Effects) -> Effects {
+        Effects {
+            see: self.see.or(ty.see),
+            act: self.act.or(ty.act),
+            inseparable: self.inseparable.or(ty.inseparable),
+            one_shown: self.one_shown.clone().or_else(|| ty.one_shown.clone()),
+            side: self.side.or(ty.side),
+            shown: self.shown.or(ty.shown),
+            present: self.present.clone().or_else(|| ty.present.clone()),
+            listed: self.listed.or(ty.listed),
+            posts: self.posts.or(ty.posts),
+        }
+    }
+}
+
+/// §5.1/§5.4: a relation type. A template is an ordinary type the account can edit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelType {
+    pub id: String,
+    #[serde(default)]
+    pub deleted: bool,
+    /// v1 `is_symmetric`: one row reads the same from every end, ends are `peer`, every effect
+    /// applies both ways.
+    #[serde(default)]
+    pub is_symmetric: bool,
+    /// The row is read from → to. A type that is neither symmetric nor directional applies its
+    /// effects both ways.
+    #[serde(default)]
+    pub directional: bool,
+    /// A pair counts only when a row exists in each direction (§5.3 step 2). I1 ships no such
+    /// template and does not implement the unit rule; see `expand::edges`.
+    #[serde(default)]
+    pub reciprocal: bool,
+    /// Paths may use any number of this type's edges (§5.3 step 5).
+    #[serde(default)]
+    pub transitive: bool,
+    /// An unexpanded endpoint is claimed by at most one live row of this type (§5.3 step 2).
+    #[serde(default)]
+    pub exclusive: bool,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub effects: Effects,
+}
+
+impl RelType {
+    /// The shipped `Contains` template (§5.4): what the `member_subsystem:` pref means before the
+    /// migration writes the type row (§3.6). Values equal today's behaviour.
+    pub fn contains() -> RelType {
+        RelType {
+            id: CONTAINS_RELTYPE.into(),
+            deleted: false,
+            is_symmetric: false,
+            directional: true,
+            reciprocal: false,
+            transitive: true,
+            exclusive: true,
+            priority: 0,
+            effects: Effects {
+                see: Some(Directed::BACK),
+                act: Some(Directed::BACK),
+                inseparable: None,
+                one_shown: Some(OneShown::Off),
+                side: Some(Directed::BACK),
+                shown: None,
+                present: None,
+                listed: None,
+                posts: Some(Directed::FORWARD),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndRole {
+    From,
+    To,
+    Peer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndKind {
+    Member,
+    Group,
+    State,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct End {
+    pub role: EndRole,
+    pub kind: EndKind,
+    pub id: String,
+}
+
+/// §5.2: one relationship row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Relation {
+    pub id: String,
+    pub type_id: String,
+    #[serde(default)]
+    pub ends: Vec<End>,
+    /// In force for `at` in `[since_at, until_at)`; null = always.
+    #[serde(default)]
+    pub since_at: Option<i64>,
+    #[serde(default)]
+    pub until_at: Option<i64>,
+    /// `certain: false` makes the row descriptive only, with no effects. Default true.
+    #[serde(default = "default_true")]
+    pub certain: bool,
+    #[serde(default)]
+    pub deleted: bool,
+    /// The row's priority; null uses the type's.
+    #[serde(default)]
+    pub priority: Option<i32>,
+    /// Effect overrides, kept independently by LWW-F (§3.2). The per-subsystem switches are these.
+    #[serde(default)]
+    pub effects: Effects,
+    /// §9.2's condition. I1 has no condition grammar and never evaluates one; a row that carries
+    /// one is treated as unconditional (`// SPEC QUESTION` in the report).
+    #[serde(default)]
+    pub condition: Option<Value>,
+    /// The first accepted creation seq (exclusivity visit order, §5.3 step 2); null while pending.
+    #[serde(default)]
+    pub created_seq: Option<u64>,
+    /// Creation clock, used for pending rows and as the second visit key (HLC then id).
+    #[serde(default)]
+    pub created_hlc: Option<Hlc>,
+    /// §3.6: the greatest clock among this row's own explicit link controls (`ends`, delete,
+    /// restore). null means the row is a materialized fallback of the `member_subsystem:` pref, so
+    /// the pref's winning clock is its clock.
+    #[serde(default)]
+    pub link_clock: Option<Hlc>,
+}
+
+impl Default for Relation {
+    fn default() -> Self {
+        Relation {
+            id: String::new(),
+            type_id: String::new(),
+            ends: Vec::new(),
+            since_at: None,
+            until_at: None,
+            certain: true,
+            deleted: false,
+            priority: None,
+            effects: Effects::default(),
+            condition: None,
+            created_seq: None,
+            created_hlc: None,
+            link_clock: None,
+        }
+    }
+}
+
+// ─── §1.3 the resolver's output ──────────────────────────────────────────────
+
+/// The time the answer is for, and the presence at that time.
+pub struct Moment<'a> {
+    pub at: i64,
+    /// Folded with held ops left out (§8). Stage 2 re-resolves `presence.system`, so the fold and
+    /// the resolver agree by construction; the cached `resolved` is what devices already hold.
+    pub presence: &'a crate::front_projection::Current,
+    /// "Read as": devices only; the server passes None (§1.2, D-155).
+    pub reader: Option<&'a str>,
+}
+
+pub struct Resolution {
+    /// Stage 2.
+    pub presence: Settle<presence::Fronts>,
+    /// Stage 3. Stage 4 is queried lazily from this with [`access`] (§1.3, §1.7).
+    pub counted: Settle<expand::Counted>,
+}
+
+/// §1.6. `Settled` is the normal case; `Unsettled` still carries the deterministic fallback, so a
+/// caller always has a usable answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Settle<T> {
+    Settled { value: T, rounds: u8, closed: Vec<Vec<String>> },
+    Unsettled { value: T, trace: Vec<T> },
+}
+
+impl<T> Settle<T> {
+    /// A value reached without iteration (nothing in I1 iterates, §1.6's Φ₂ is I6).
+    pub fn settled(value: T) -> Self {
+        Settle::Settled { value, rounds: 0, closed: Vec::new() }
+    }
+
+    /// The value to use, settled or the fallback (§1.6 "Always a usable state").
+    pub fn value(&self) -> &T {
+        match self {
+            Settle::Settled { value, .. } | Settle::Unsettled { value, .. } => value,
+        }
+    }
+
+    pub fn is_settled(&self) -> bool {
+        matches!(self, Settle::Settled { .. })
+    }
+}
+
+/// §1.5: why a member is in a result. Names are the caller's job (`explain::sentence`), because
+/// they are sealed and the server never builds sentences.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    /// Recorded presence.
+    Here {
+        front: String,
+        layers: Vec<String>,
+    },
+    /// Devices only.
+    ReadAs,
+    Edge {
+        relation: String,
+        reltype: String,
+        effect: Effect,
+        from: String,
+        to: String,
+    },
+    /// A relation's condition was true / false.
+    Condition {
+        relation: String,
+        held: bool,
+    },
+    /// A higher relation overrode a lower one.
+    Priority {
+        winner: String,
+        loser: String,
+        effect: Effect,
+    },
+    Listed {
+        chat: String,
+        member: String,
+    },
+    /// `via` is an inseparable edge (§5.7).
+    Excluded {
+        chat: String,
+        member: String,
+        via: Option<String>,
+    },
+    Lineage {
+        remap: String,
+        entry: String,
+        from: String,
+    },
+    Maintainer {
+        remap: String,
+    },
+    Blend {
+        member: String,
+        part: String,
+    },
+    Shown {
+        relation: String,
+        scope: ShowScope,
+        picked: String,
+    },
+    ClosedCycle {
+        members: Vec<String>,
+    },
+    Unsettled {
+        stage: u8,
+        rounds: u8,
+    },
+    /// Stage 5 only.
+    Unknown {
+        input: String,
+    },
+    /// A default rule decided this, e.g. "hide_private".
+    Default {
+        rule: &'static str,
+    },
+}
+
+/// Resolve stages 1–3 for `cfg` at `m` (§1.3). Stage 4 is lazy (§1.7).
+pub fn resolve(cfg: &Config, m: &Moment<'_>) -> Resolution {
+    let presence = presence::resolve(&m.presence.system, &cfg.layer_follow, &cfg.locks, cfg.limit);
+    let counted = expand::counted(cfg, presence.value(), m.at);
+    Resolution { presence, counted }
+}
+
+#[cfg(test)]
+mod tests;

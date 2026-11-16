@@ -16,6 +16,7 @@ pub mod handles;
 pub mod handover;
 pub mod hlc;
 pub mod id;
+pub mod identity;
 pub mod import;
 pub mod lww;
 pub mod member_state;

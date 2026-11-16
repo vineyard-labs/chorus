@@ -1,17 +1,24 @@
 //! The identity resolver's conformance fixtures (`docs/IDENTITY.md` §11.5, SYNC §9):
 //! `fixtures/identity/<area>/<file>.json`, each file a `description` and a list of `cases`.
 //!
-//! A case is an input — the account's configuration, a moment (`at`, the presence, the reader) and
-//! the chats — and the expected resolution, written by hand from the document's rules. See
-//! `fixtures/identity/README.md` for the schema and how to read an answer.
+//! A case is an input — the account's configuration (`identity::Config`), a moment (`at`, the
+//! presence as a `front_system::System`, the reader) and the chats — and the expected resolution,
+//! written by hand from the document's rules. `expect.counted` is the whole stage-3 value, so a
+//! change in any pool, edge or order fails the case; `expect.queries` pins stage 4's answers one
+//! call at a time. `expect.closed` pins §1.6's closed cycles.
 //!
 //! The same files are the cross-language contract: a Kotlin or TypeScript reimplementation must
 //! pass them too, so they name no Rust type.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use chorus_core::front_projection::Current;
+use chorus_core::front_system::System;
+use chorus_core::identity::access::{self, Chat, ChatAccess};
+use chorus_core::identity::{self, Config, Moment, Settle};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/identity")
@@ -28,16 +35,9 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn files() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    collect(&root(), &mut paths);
-    paths.sort();
-    assert!(!paths.is_empty(), "no identity fixtures found under {}", root().display());
-    paths
-}
-
 #[derive(Deserialize)]
 struct File {
+    #[allow(dead_code)]
     description: String,
     cases: Vec<Case>,
 }
@@ -46,18 +46,16 @@ struct File {
 struct Case {
     name: String,
     /// Which rule of `docs/IDENTITY.md` this case pins, in one line.
+    #[allow(dead_code)]
     why: String,
-    /// `identity::Config`; opaque until the module lands.
-    config: Value,
+    config: Config,
     #[serde(default)]
-    #[allow(dead_code)]
     at: i64,
-    presence: Value,
     #[serde(default)]
-    #[allow(dead_code)]
-    chats: serde_json::Map<String, Value>,
+    presence: System,
     #[serde(default)]
-    #[allow(dead_code)]
+    chats: BTreeMap<String, Chat>,
+    #[serde(default)]
     reader: Option<String>,
     expect: Expect,
 }
@@ -75,51 +73,86 @@ struct Expect {
 struct Query {
     call: String,
     #[serde(default)]
-    #[allow(dead_code)]
+    channel: Option<String>,
+    #[serde(default)]
+    member: Option<String>,
+    #[serde(default)]
+    speakers: Vec<String>,
+    #[serde(default)]
+    reader: Option<String>,
     expect: Value,
 }
 
-/// The cases are data, so this passes with or without the resolver: it keeps the files honest
-/// while stage 3 is still being built.
-#[test]
-fn identity_fixtures_are_well_formed() {
-    let mut seen = 0;
-    for path in files() {
-        let text = std::fs::read_to_string(&path).expect("read");
-        let file: File = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        assert!(!file.description.is_empty(), "{}: no description", path.display());
-        for case in &file.cases {
-            let where_ = format!("{}: {}", path.display(), case.name);
-            assert!(!case.name.is_empty(), "{where_}: no name");
-            assert!(!case.why.is_empty(), "{where_}: no why");
-            assert!(case.config.is_object(), "{where_}: config must be an object");
-            assert!(case.presence.is_object(), "{where_}: presence must be an object");
-            if let Some(reader) = &case.reader {
-                assert!(!reader.is_empty(), "{where_}: empty reader");
-            }
-            assert!(case.expect.counted.is_object(), "{where_}: expect.counted must be an object");
-            for closed in &case.expect.closed {
-                assert!(closed.len() > 1, "{where_}: a closed cycle has at least two members");
-                let mut sorted = closed.clone();
-                sorted.sort();
-                assert_eq!(sorted, *closed, "{where_}: a closed cycle is sorted");
-            }
-            for query in &case.expect.queries {
-                match query.call.as_str() {
-                    "chat" | "may_speak" | "side" | "profile_posts" => {}
-                    other => panic!("{where_}: unknown query call {other:?}"),
-                }
-            }
-            seen += 1;
-        }
-    }
-    assert!(seen > 0, "no identity cases found");
+fn pretty(v: &Value) -> String {
+    serde_json::to_string_pretty(v).unwrap_or_default()
 }
 
-/// §11.5: the resolver must reproduce every case exactly. I1 step 2 builds `identity::resolve`;
-/// until it exists this test is ignored rather than deleted, so the contract stays visible.
 #[test]
-#[ignore = "chorus_core::identity does not exist yet: I1 step 2 builds the resolver, then this test compares every fixture against it"]
 fn identity_fixtures_pass() {
-    panic!("the identity resolver is not built yet; see docs/IDENTITY.md §1 and §13's I1 row");
+    let mut paths = Vec::new();
+    collect(&root(), &mut paths);
+    paths.sort();
+    assert!(!paths.is_empty(), "no identity fixtures found under {}", root().display());
+    let mut failures = Vec::new();
+    for path in &paths {
+        let text = std::fs::read_to_string(path).expect("read");
+        let file: File = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        for case in &file.cases {
+            if let Err(why) = run(case) {
+                failures.push(format!("{}: {}\n  pins: {}\n{why}", path.display(), case.name, case.why));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} identity case(s) failed:\n\n{}", failures.len(), failures.join("\n\n"));
+}
+
+fn run(case: &Case) -> Result<(), String> {
+    let presence = Current { system: case.presence.clone(), resolved: case.presence.resolve() };
+    let moment = Moment { at: case.at, presence: &presence, reader: case.reader.as_deref() };
+    let resolution = identity::resolve(&case.config, &moment);
+    match &resolution.counted {
+        Settle::Settled { rounds: 0, closed, .. } => {
+            if *closed != case.expect.closed {
+                return Err(format!(
+                    "closed cycles: expected {}\n got {}",
+                    pretty(&json!(case.expect.closed)),
+                    pretty(&json!(closed))
+                ));
+            }
+        }
+        Settle::Settled { rounds, .. } => return Err(format!("stage 3 iterated {rounds} rounds; I1 never iterates")),
+        Settle::Unsettled { .. } => {
+            return Err("stage 3 is unsettled; containment closures always settle (§1.6)".into());
+        }
+    }
+    let counted = resolution.counted.value();
+    let got = serde_json::to_value(counted).map_err(|e| e.to_string())?;
+    if got != case.expect.counted {
+        return Err(format!("counted: expected\n{}\n got\n{}", pretty(&case.expect.counted), pretty(&got)));
+    }
+    for query in &case.expect.queries {
+        let channel = query.channel.as_deref().unwrap_or_default();
+        let member = query.member.as_deref().unwrap_or_default();
+        let got: Value = match query.call.as_str() {
+            "chat" => {
+                let reader = query.reader.as_deref().or(case.reader.as_deref());
+                let answer: ChatAccess = access::chat(&case.config, counted, &case.chats, channel, reader);
+                serde_json::to_value(answer).map_err(|e| e.to_string())?
+            }
+            "may_speak" => json!(access::may_speak(&case.config, counted, &case.chats, channel, member)),
+            "side" => json!(access::side(&case.config, counted, &query.speakers)),
+            "profile_posts" => json!(access::profile_posts(&case.config, counted, member)),
+            other => return Err(format!("unknown query call {other:?}")),
+        };
+        if got != query.expect {
+            return Err(format!(
+                "query {} {}: expected\n{}\n got\n{}",
+                query.call,
+                channel,
+                pretty(&query.expect),
+                pretty(&got)
+            ));
+        }
+    }
+    Ok(())
 }

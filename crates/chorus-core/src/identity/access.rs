@@ -1,0 +1,270 @@
+//! Stage 4: access — chats, speakers, side and profile posts (§1.3, §2, §5.6, §5.7).
+//!
+//! Every answer here is "today's" answer for an account with no new record: D-097 s members'
+//! private chats, D-098 s private chats in a DM, D-110 s recursion into a subsystem and never
+//! upward, D-155 (D-097/D-098 apply to internal and DM spaces only, never to a shared space, and
+//! Read as never opens a D-098 chat), D-102/D-103 side. The `kept` set is `perms::kept_to`:
+//! `member_ids` in their listed order, then everyone inside a subsystem listed there, discovered
+//! breadth-first — which is exactly `with_parts` s append order.
+//!
+//! I1 leaves out what §5.7 adds later: `chat_exclude` (`Excluded`), lineage (`closed_for_us`,
+//! I3) and exclusions through `inseparable`. Each is named where it belongs.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use super::expand::{Counted, Pool, Walk, reach};
+use super::{Config, Effect, Reason};
+
+/// §1.2: channels live in `space:` scopes, so they are passed beside `Config` (§1.7).
+pub type Chats = BTreeMap<String, Chat>;
+
+/// §1.2. A malformed `member_ids` is a distinct state, never an empty (unrestricted) list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Malformed;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelKind {
+    #[default]
+    Text,
+    /// A chat among members (D-097) or a private D-098 chat.
+    MemberDm,
+    /// A thread is as private as its parent's channel.
+    Thread,
+    /// Any other kind: not a member chat, so it never limits.
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceKind {
+    /// The system's own space (D-097).
+    #[default]
+    Internal,
+    /// A one-to-one space with another account: D-098 guided by D-155.
+    Dm,
+    /// A shared space: `member_ids` never limits there (D-155).
+    Shared,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chat {
+    pub id: String,
+    #[serde(default)]
+    pub kind: ChannelKind,
+    #[serde(default)]
+    pub space: SpaceKind,
+    /// The chat's own listed members (our side only; other accounts' ids never limit us).
+    #[serde(default = "unlisted", with = "listed")]
+    pub listed: Result<Vec<String>, Malformed>,
+    #[serde(default)]
+    pub thread_parent_channel: Option<String>,
+}
+
+fn unlisted() -> Result<Vec<String>, Malformed> {
+    Ok(Vec::new())
+}
+
+impl Default for Chat {
+    fn default() -> Self {
+        Chat {
+            id: String::new(),
+            kind: ChannelKind::Text,
+            space: SpaceKind::Internal,
+            listed: Ok(Vec::new()),
+            thread_parent_channel: None,
+        }
+    }
+}
+
+/// §1.2 writes `listed` as a `Result`; JSON has no `Err`, so a list of strings is `Ok` and
+/// anything else — `null`, a number, an object, a non-string element — is `Malformed`.
+mod listed {
+    use super::Malformed;
+    use serde::ser::Error as _;
+    use serde::{Deserialize, Serialize};
+    use serde_json::Value;
+
+    pub fn serialize<S: serde::Serializer>(v: &Result<Vec<String>, Malformed>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Ok(ids) => ids.serialize(s),
+            Err(_) => Err(S::Error::custom("a malformed member list has no JSON form")),
+        }
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Result<Vec<String>, Malformed>, D::Error> {
+        let v = Value::deserialize(d)?;
+        let Some(items) = v.as_array() else { return Ok(Err(Malformed)) };
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            match item.as_str() {
+                Some(id) => out.push(id.to_string()),
+                None => return Ok(Err(Malformed)),
+            }
+        }
+        Ok(Ok(out))
+    }
+}
+
+/// §1.3.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ChatAccess {
+    pub visible: bool,
+    /// Members who would see it if here: today's `kept_to`.
+    pub kept: Vec<String>,
+    /// Members who may speak (D-098 chats); empty = not limited.
+    pub speakers: Vec<String>,
+    /// Our listed members all ended with no maintainer (§4.5). I3: never true in I1.
+    pub closed_for_us: bool,
+    pub why: Vec<Reason>,
+}
+
+impl ChatAccess {
+    fn hidden(why: Vec<Reason>) -> Self {
+        ChatAccess { visible: false, kept: Vec::new(), speakers: Vec::new(), closed_for_us: false, why }
+    }
+}
+
+/// §1.3 stage 4: what one account sees in one channel. `reader` is "Read as" (devices only).
+pub fn chat(cfg: &Config, c: &Counted, chats: &Chats, channel: &str, reader: Option<&str>) -> ChatAccess {
+    let mut seen = BTreeSet::new();
+    chat_at(cfg, c, chats, channel, reader, &mut seen)
+}
+
+fn chat_at(
+    cfg: &Config,
+    c: &Counted,
+    chats: &Chats,
+    channel: &str,
+    reader: Option<&str>,
+    seen: &mut BTreeSet<String>,
+) -> ChatAccess {
+    if !seen.insert(channel.to_string()) {
+        // A thread whose parent chain returns to it: never visible, never a loop.
+        return ChatAccess::hidden(vec![Reason::ClosedCycle { members: vec![channel.to_string()] }]);
+    }
+    let Some(chat) = chats.get(channel) else {
+        // Not loaded (or gone): nothing to show. §2: `CurrentView` answers the same for a channel
+        // its query did not find.
+        return ChatAccess::hidden(Vec::new());
+    };
+    if chat.kind == ChannelKind::Thread {
+        let Some(parent) = &chat.thread_parent_channel else {
+            return ChatAccess::hidden(vec![Reason::Default { rule: "thread_parent" }]);
+        };
+        let mut access = chat_at(cfg, c, chats, parent, reader, seen);
+        access.why.insert(0, Reason::Default { rule: "thread_parent" });
+        return access;
+    }
+
+    let malformed = chat.listed.is_err();
+    let listed: &[String] = chat.listed.as_ref().map(Vec::as_slice).unwrap_or(&[]);
+    // Only our own members can be listed on our side (today's `listed_in` joins `member`).
+    let own: Vec<&String> = listed.iter().filter(|id| cfg.members.contains_key(id.as_str())).collect();
+    let seeds: Pool = own
+        .iter()
+        .map(|m| ((*m).clone(), vec![Reason::Listed { chat: chat.id.clone(), member: (*m).clone() }]))
+        .collect();
+    let limits = matches!(chat.space, SpaceKind::Internal | SpaceKind::Dm) && !malformed;
+    let see = c.edges.get(&Effect::See).map(Vec::as_slice).unwrap_or(&[]);
+    let act = c.edges.get(&Effect::Act).map(Vec::as_slice).unwrap_or(&[]);
+    let kept_pool: Pool = if limits { reach(&seeds, Effect::See, see, Walk::Against) } else { Vec::new() };
+    let kept: Vec<String> = kept_pool.iter().map(|(id, _)| id.clone()).collect();
+    // D-098: speakers are the ones who reach a listed member through `act`; an internal chat is
+    // soft (D-097), and a shared space never limits. Empty = not limited.
+    let speakers: Vec<String> = if !limits || chat.space != SpaceKind::Dm || kept.is_empty() {
+        Vec::new()
+    } else {
+        reach(&seeds, Effect::Act, act, Walk::Against).into_iter().map(|(id, _)| id).collect()
+    };
+
+    let here: BTreeSet<&str> =
+        c.present.get("access").map(|p| p.iter().map(|(id, _)| id.as_str()).collect()).unwrap_or_default();
+    // The reasons of the answer: each listed member (only where the list limits), then every edge
+    // that put an inferred member there, once, then the rule that decided visibility (§1.5).
+    let mut why: Vec<Reason> =
+        if limits { seeds.iter().flat_map(|(_, r)| r.iter().cloned()).collect() } else { Vec::new() };
+    for reason in kept_pool.iter().flat_map(|(_, chain)| chain.iter()) {
+        if matches!(reason, Reason::Edge { .. }) && !why.contains(reason) {
+            why.push(reason.clone());
+        }
+    }
+    let mut decision: Vec<Reason> = Vec::new();
+    let visible = if malformed {
+        // UI11b: malformed membership is never an unrestricted list.
+        decision.push(Reason::Default { rule: "malformed" });
+        false
+    } else {
+        match chat.space {
+            SpaceKind::Internal => {
+                let private = chat.kind == ChannelKind::MemberDm || !listed.is_empty();
+                if !private {
+                    decision.push(Reason::Default { rule: "not_limited" });
+                    true
+                } else if !cfg.prefs.hide_private {
+                    decision.push(Reason::Default { rule: "hide_private_off" });
+                    true
+                } else if kept.iter().any(|m| here.contains(m.as_str())) {
+                    true
+                } else if reader.is_some_and(|r| kept.iter().any(|m| m == r)) {
+                    // D-097: reading as one of its members opens it; D-098 (below) never.
+                    decision.push(Reason::ReadAs);
+                    true
+                } else {
+                    decision.push(Reason::Default { rule: "hide_private" });
+                    false
+                }
+            }
+            SpaceKind::Dm => {
+                if kept.is_empty() {
+                    decision.push(Reason::Default { rule: "not_limited" });
+                    true
+                } else {
+                    kept.iter().any(|m| here.contains(m.as_str()))
+                }
+            }
+            // D-155: a shared space's `member_ids` has no such effect.
+            SpaceKind::Shared | SpaceKind::Other => {
+                decision.push(Reason::Default { rule: "shared_space" });
+                true
+            }
+        }
+    };
+    why.extend(decision);
+    ChatAccess { visible, kept, speakers, closed_for_us: false, why }
+}
+
+/// §1.3 stage 4: may `member` speak in `channel`? Empty speakers = not limited (today's
+/// `private_chat` allows everyone when the chat is kept to nobody).
+pub fn may_speak(cfg: &Config, c: &Counted, chats: &Chats, channel: &str, member: &str) -> bool {
+    let access = chat(cfg, c, chats, channel, None);
+    access.speakers.is_empty() || access.speakers.iter().any(|m| m == member)
+}
+
+/// §1.3 stage 4 / D-102, D-103: the members whose messages sit on our side when `speakers` speak.
+pub fn side(cfg: &Config, c: &Counted, speakers: &[String]) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = speakers.iter().filter(|m| cfg.members.contains_key(m.as_str())).cloned().collect();
+    if out.is_empty() {
+        return out;
+    }
+    let seeds: Pool = out.iter().map(|m| (m.clone(), Vec::new())).collect();
+    let edges = c.edges.get(&Effect::Side).map(Vec::as_slice).unwrap_or(&[]);
+    for (id, _) in reach(&seeds, Effect::Side, edges, Walk::Against) {
+        out.insert(id);
+    }
+    out
+}
+
+/// §1.3 stage 4 / §5.9: the authors `member`'s profile lists, `member` first, then everyone it
+/// reaches through `posts` (the parts of a subsystem, recursively, by default).
+pub fn profile_posts(cfg: &Config, c: &Counted, member: &str) -> Vec<String> {
+    let seeds: Pool = vec![(member.to_string(), Vec::new())];
+    let edges = c.edges.get(&Effect::Posts).map(Vec::as_slice).unwrap_or(&[]);
+    let _ = cfg;
+    reach(&seeds, Effect::Posts, edges, Walk::With).into_iter().map(|(id, _)| id).collect()
+}
