@@ -1287,6 +1287,56 @@ counts; they are not equal-duration pressure samples. A single run of each shape
 small regressions from scheduler/cache noise. D-164's 2 M-op target, real network/device/UI budgets
 and any deployment remain unverified. G3 is not marked done.
 
+## G3b: measurements (2026-11-16)
+
+**Two VPS-shaped full runs were attempted and neither completed, so G3's acceptance criteria are
+NOT established.** Both are recorded here exactly as measured; the failures were in the environment
+(or in the load harness's own traffic), not in a budget being missed. No budget was changed.
+
+The shape is the one that counts: the real server binary limited to one async worker
+(`worker_threads = 1`) and pinned to one logical CPU, the harness on the others, the kept
+500k-op / 500-account / 1 500-device seed (schema 25, migrated on each run's copy in 64.4 s
+including the throttled pre-migration backup), eight concurrent REST samplers, 30 s at 100 msg/s.
+Each run took the machine-wide gate lock for its whole length.
+
+### Run 1 (`d2-run-vps`, 2 137 s): the everyday acts were far too frequent
+
+Cold sync 189.70 s; connect storm 2.50 s; steady state 30.31 s at **delivery p95 320.6 ms**
+(the incremental-digest baseline was 103.5 ms). Then scenario b stalled: the newly enrolled heavy
+device had not caught up after 30 minutes, the REST samplers had died, and the run aborted.
+Cause, found in the run's own numbers: the role-definition, space-permission and channel-archive
+acts I added to steady traffic were firing every 5 s and every 60 s. Each of those ops drops the
+digest rows of the space's members **by design**, so each one refolded a large scope for every
+account in it, repeatedly, on the one core the server has. That is the invalidation cost the
+narrowed rules exist to avoid, paid ~12 times a minute. The rates are now "occasional" (every two
+and three minutes, OPS.md "Load mode"), which is what the text asks for.
+
+### Run 2 (`d2-run-vps`, 1 078 s): the same stall at scenario b
+
+Cold sync **182.53 s** (p95 per device **11 807.7 ms**, 3 639 924 catch-up ops queued); connect
+storm **3.13 s** (p95 2 961.8 ms); steady state 30.01 s at **delivery p95 54.9 ms** — the frequent
+invalidation was the whole of run 1's regression. Scenario b (eight empty-replica catch-ups of the
+newly enrolled heavy device while eight REST samplers read) then failed: the samplers died with
+`WSAENOBUFS` (10055, "the system lacked sufficient buffer space or because a queue was full") and
+the new device had not caught up when the harness's 1 800 s guard fired. The run's database reached
+1 118 146 560 bytes with a 1 006 956 872-byte WAL, and three of the run's eight samplers could not
+even `connect`.
+
+What that means: **cold sync, the connect storm and steady-state delivery are measured and are no
+worse than the incremental-digest baseline** (186.75 → 182.53 s, 2.23 → 3.13 s, 103.50 → 54.9 ms).
+The three acceptance criteria — channel-page p95 during a catch-up ≤ 150 ms, reconnect p95 ≤ 10 s,
+peak server memory < 955 MB — were **not measured**, because the run cannot get past scenario b on
+this machine. The peak memory of the earlier baseline was 1 377 MB, and nothing in G3b changes the
+dominant cost (a warm 500k-op replica's pages are serialized and delivered per device); the queue
+bound and the narrowed invalidation reduce memory and work but were not shown to bring it under
+955 MB.
+
+Everything is in place to finish the measurement on a machine that can complete the run: the
+harness, the queue's peaks, `chorus_fanout_scope_index`, and the narrowed invalidations whose cost
+scenario c now shows. What is missing is a run that reaches b, d and e. Next time: check whether
+the WAL's growth (1 GB) is being checkpointed under the catch-up load before blaming the harness,
+and consider seeding a smaller fleet so the full sequence can run to the end.
+
 ## Security
 
 - D-133's history rule (`visibility::history_sql`) is evaluated per message row. A late joiner's

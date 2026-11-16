@@ -41,15 +41,17 @@ with users, history or connected devices.
 G1 measured the original single connection behind one lock. G2 replaces `Shared.db` with `Db`
 (`db/pool.rs`): one writer and a configurable read-only WAL pool. G3b moves SQLite work to bounded
 blocking lanes and builds catch-up pages from a separate read snapshot; only validation, the
-tail and registration share the fan-out writer. Queue bounds and the scope index remain G3 work. The historical
+tail and registration share the fan-out writer. The queue bounds, the scope index and the narrowed
+digest invalidation are done in G3b too; the full-run measurement did not complete (NOTES, "After
+G3"). The historical
 DECISIONS §Versions note is closed by D-164/G2 (its text is owned by the orchestrator).
 
 | Where | What happens | Change |
 | --- | --- | --- |
 | **Done, G2:** `Shared.db` (`app.rs`, `db/pool.rs`), 107 acquisitions | 47 reader sites and 60 writer sites; fresh-session REST reads use short consistent WAL snapshots; expiry refreshes, token-use bookkeeping, named-front cache repair and blob completion repair retain writer access | Two read-only readers by default, 2 MiB page cache each. The WAL HTTP regression completes `GET /members` while a catch-up writer is held; full-load comparison follows G1 in NOTES |
 | **Done, G3 first half:** `digests.rs`, `visibility::visible_digest_in`, `oplog::digest` | Every connect recomputes each scope's digest by walking that scope's whole op log. Cost is history × reconnects, and phones reconnect constantly | Rebuildable per-(scope, account) table, transactionally updated on ordinary appends; conservative invalidation for older visibility changes; full reference comparisons in property/chaos/load tests. Up to four window cutoffs stay warm per pair; a fifth evicts the least recently used one. VPS- and PC-shaped kept-seed measurements are in NOTES |
-| `fan_out` (`app/sync.rs`, `fan_out`) | Every push loops over every connected device, with a `scopes_of` query per connected account and an `op_visible_to` query per (device, op) | Index peers by scope; recompute scopes only when a batch changes them; decide visibility once per account |
-| **G3b paging implemented, unmeasured:** `run_socket`, `hello`, `paged.rs` | Bulk catch-up uses an owned read snapshot, serialized pages and an unlinked spill file; an invalidation witness prevents publishing stale visibility. SQLite runs on bounded blocking lanes | Atomic writer-held tail/registration, scope-local pull pause. The live socket queue still needs bounds and measurements; this is not G3 acceptance |
+| **Done, G3b:** `fan_out` (`app/sync.rs`) | Every push looped over every connected device, with a `scopes_of` query per connected account and an `op_visible_to` query per (device, op) | `app::Peers` indexes the devices by the scopes they hold, so a batch touches only the devices it can reach; scopes are recomputed only for ops that can change them (`digests::visibility_changing`); visibility is decided once per (account, op). Frames and their per-device order are compared with the old function, batch by batch, in a unit test. `chorus_fanout_scope_index` reports the index's size |
+| **Done, G3b:** `run_socket`, `hello`, `paged.rs` | Bulk catch-up uses an owned read snapshot, serialized pages and an unlinked spill file; an invalidation witness prevents publishing stale visibility. SQLite runs on bounded blocking lanes | Atomic writer-held tail/registration, scope-local pull pause. Each socket's outgoing queue is bounded in bytes and ops (`[server] sync_queue_bytes`, `sync_queue_ops`) and a device past either is closed with `slow_consumer` and catches up by the paged path; `/metrics` has the true enqueue peaks. Digest invalidation drops only the rows an op can affect (everyday acts drop none). Measurements: see NOTES, "After G3" |
 | `get_blob` (`blobs.rs:425`) | A download reads the whole file (up to `max_blob_mb`, 100 MB) into memory with blocking IO | Stream the file |
 | `run_notifier` (`app/jobs.rs`) | Pushes are sent one at a time inside the 5 s tick; one slow endpoint delays the rest | Bounded concurrency with a timeout |
 

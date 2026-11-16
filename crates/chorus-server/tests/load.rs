@@ -1329,14 +1329,16 @@ impl Rig {
         self.churn();
     }
 
-    /// The occasional admin-shaped act: a spare channel archived and unarchived, a custom role
-    /// redefined, and a permission nobody's visibility reads denied again — about every 60 s and
-    /// every 5 s of steady traffic respectively.
+    /// The occasional admin-shaped act: a custom role redefined and a permission nobody's visibility
+    /// reads denied again every two minutes of steady traffic, and a spare channel archived and
+    /// unarchived every three. Rare on purpose: each one drops the digest rows of that space's
+    /// members by design, so a frequent one would refold a large scope for every account in it, over
+    /// and over (the first draft did that every 5 s and starved a one-core run).
     fn churn(&mut self) {
         self.ticks += 1;
         let Some(noise) = self.noise.clone() else { return };
         let (scope, channel, dev) = noise;
-        if self.ticks.is_multiple_of(100) {
+        if self.ticks.is_multiple_of(2_400) {
             self.devs[dev]
                 .send(Cmd::Op {
                     kind: "space.set_roles".into(),
@@ -1354,8 +1356,8 @@ impl Rig {
                 })
                 .unwrap();
         }
-        if self.ticks.is_multiple_of(1_200) {
-            let kind = if (self.ticks / 1_200) % 2 == 1 { "channel.archive" } else { "channel.unarchive" };
+        if self.ticks.is_multiple_of(3_600) {
+            let kind = if (self.ticks / 3_600) % 2 == 1 { "channel.archive" } else { "channel.unarchive" };
             self.devs[dev].send(Cmd::Op { kind: kind.into(), scope, entity: channel, payload: json!({}) }).unwrap();
         }
     }
