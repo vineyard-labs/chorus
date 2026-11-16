@@ -253,6 +253,8 @@ Learned so far:
 
 ## 8. Lane B: next step
 
+**Start here:** `docs/handoff/revisit-lane-b-handoff.md` (written 2026-11-16 by the lane B orchestrator).
+
 *(lane B keeps this current: slice, next concrete step, files touched, what is half-done)*
 
 - **The design is now signed off in stages** (2026-11-16, 10:50; the plan and the reasons are
