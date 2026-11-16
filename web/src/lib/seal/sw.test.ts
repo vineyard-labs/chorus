@@ -3,7 +3,10 @@
 // that is not plain JSON, a bound value outside §3.3's four kinds, an over-full bound list, a
 // padded plaintext that `pad` could not have produced, and the byte order of wrap key ids.
 
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { aesSeal } from './crypto';
+import { importSecret } from './index';
+import type { SealKey } from './keys';
 import { buildAd, open, parseEnvelope, SwError } from './sw';
 
 const utf8 = (s: string) => new TextEncoder().encode(s);
@@ -128,30 +131,17 @@ describe('buildAd: the bound values of §3.3', () => {
 });
 
 describe('open: a padded plaintext that pad could not have produced', () => {
-  // A `k` envelope we seal here with WebCrypto, so the padding itself can be wrong: 16, 17 and 36
-  // byte plaintexts, a plaintext that is all zeros, and the shapes §3.4 refuses.
-  const key = new Uint8Array(32).fill(0x11);
+  // A `k` envelope we seal here with the module's own handle, so the padding itself can be wrong:
+  // 1, 17 and 36 byte plaintexts, one that is all zeros, and one of marker-looking bytes.
   const ad = new Uint8Array(0);
+  let held: SealKey;
+  beforeAll(async () => {
+    held = await importSecret(new Uint8Array(32).fill(0x11));
+  });
 
   async function seal(padded: Uint8Array<ArrayBuffer>): Promise<Record<string, unknown>> {
-    const base = await crypto.subtle.importKey('raw', key, 'HKDF', false, ['deriveBits']);
-    const bits = await crypto.subtle.deriveBits(
-      { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: utf8('chorus/v1/seal') },
-      base,
-      256,
-    );
-    const k = await crypto.subtle.importKey('raw', bits, 'AES-GCM', false, ['encrypt']);
-    const sealed = await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv: new Uint8Array(12).fill(0xa1), additionalData: ad, tagLength: 128 },
-      k,
-      padded,
-    );
-    const kidBits = await crypto.subtle.deriveBits(
-      { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: utf8('chorus/v1/kid') },
-      base,
-      128,
-    );
-    return { $s: 1, c: b64url(new Uint8Array(sealed)), k: b64url(new Uint8Array(kidBits)), n: nonce };
+    const ct = await aesSeal(held.seal, new Uint8Array(12).fill(0xa1), padded, ad);
+    return { $s: 1, c: b64url(ct), k: held.kid, n: nonce };
   }
 
   it('opens exactly pad(null)', async () => {
@@ -160,7 +150,7 @@ describe('open: a padded plaintext that pad could not have produced', () => {
     padded.set(plain);
     padded[plain.length] = 0x80;
     const envelope = await seal(padded);
-    expect(await open(envelope, [key], ad)).toBe(null);
+    expect(await open(envelope, [held], ad)).toBe(null);
   });
 
   it('refuses a short, non-Padmé, over-padded or unterminated plaintext', async () => {
@@ -173,7 +163,7 @@ describe('open: a padded plaintext that pad could not have produced', () => {
     ];
     for (const bytes of cases) {
       const envelope = await seal(new Uint8Array(bytes));
-      expect(await codeOfAsync(() => open(envelope, [key], ad))).toBe('bad_padding');
+      expect(await codeOfAsync(() => open(envelope, [held], ad))).toBe('bad_padding');
     }
   });
 });
