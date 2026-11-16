@@ -1,0 +1,224 @@
+{
+  "description": "The member_subsystem: pref is containment's fallback and competes with an explicit row by clock (§5.6, §3.6); a pref naming an ordinary group is no link.",
+  "cases": [
+    {
+      "name": "a pref alone is today's containment, with the shipped template's values",
+      "why": "§3.6/§5.6: the pref names a subsystem group; see/act/side back and posts forward are today's D-110/D-102 behaviour",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] } },
+        "prefs": { "member_subsystem": { "garden": ["gA", "000000000001-0000-00000000"] } }
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": { "c": { "id": "c", "kind": "member_dm", "space": "dm", "listed": ["garden"] } },
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [
+              { "from": "moss", "to": "garden", "relation": "pref:member_subsystem:garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "posts": [
+              { "from": "garden", "to": "moss", "relation": "pref:member_subsystem:garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "see": [
+              { "from": "moss", "to": "garden", "relation": "pref:member_subsystem:garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "side": [
+              { "from": "moss", "to": "garden", "relation": "pref:member_subsystem:garden", "reltype": "contains", "kind": "direct" }
+            ]
+          },
+          "shown": [],
+          "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": false,
+              "kept": ["garden", "moss"],
+              "speakers": ["garden", "moss"],
+              "closed_for_us": false,
+              "why": [
+                { "listed": { "chat": "c", "member": "garden" } },
+                { "edge": { "relation": "pref:member_subsystem:garden", "reltype": "contains", "effect": "see", "from": "moss", "to": "garden" } }
+              ]
+            }
+          },
+          { "call": "profile_posts", "member": "garden", "expect": ["garden", "moss"] }
+        ]
+      }
+    },
+    {
+      "name": "a newer row wins over an older pref",
+      "why": "§3.6: among an explicit row link control and a pref write, the greatest clock wins",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" }, "fern": { "id": "fern" } },
+        "groups": {
+          "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] },
+          "gB": { "id": "gB", "kind": "subsystem", "members": ["fern"] }
+        },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gB" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000002-0000-00000000"
+          }
+        ],
+        "prefs": { "member_subsystem": { "garden": ["gA", "000000000001-0000-00000000"] } }
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [{ "from": "fern", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
+            "posts": [{ "from": "garden", "to": "fern", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
+            "see": [{ "from": "fern", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
+            "side": [{ "from": "fern", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }]
+          },
+          "shown": [],
+          "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
+        },
+        "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden", "fern"] }]
+      }
+    },
+    {
+      "name": "a newer pref replaces the fallback row's group and keeps the row's id and effects",
+      "why": "§3.6: a migrated row's effective link is the pref's, with no new link clock of its own",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" }, "fern": { "id": "fern" } },
+        "groups": {
+          "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] },
+          "gB": { "id": "gB", "kind": "subsystem", "members": ["fern"] }
+        },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000000"
+          }
+        ],
+        "prefs": { "member_subsystem": { "garden": ["gB", "000000000002-0000-00000000"] } }
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [{ "from": "fern", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
+            "posts": [{ "from": "garden", "to": "fern", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
+            "see": [{ "from": "fern", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
+            "side": [{ "from": "fern", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }]
+          },
+          "shown": [],
+          "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
+        },
+        "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden", "fern"] }]
+      }
+    },
+    {
+      "name": "a newer null pref unlinks the fallback row",
+      "why": "§3.6: an unlink yields null and wins by clock; the pref stays for old readers",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000000"
+          }
+        ],
+        "prefs": { "member_subsystem": { "garden": [null, "000000000002-0000-00000000"] } }
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "shown": [],
+          "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
+        },
+        "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden"] }]
+      }
+    },
+    {
+      "name": "a pref naming an ordinary group is no link at all",
+      "why": "§5.6 with_parts/D-110: only a subsystem group's members are inside; an ordinary group does not expand",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
+        "groups": { "gPlain": { "id": "gPlain", "kind": "group", "members": ["moss"] } },
+        "prefs": { "member_subsystem": { "garden": ["gPlain", "000000000001-0000-00000000"] } }
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "shown": [],
+          "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
+        },
+        "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden"] }]
+      }
+    }
+  ]
+}

@@ -1,0 +1,642 @@
+{
+  "description": "Each per-subsystem switch of §5.6 on and off, against today's defaults. The row is Garden's Contains row with one effect overridden per case.",
+  "cases": [
+    {
+      "name": "today's defaults: see, act and side back; posts forward; shown and present off",
+      "why": "§5.6: the template's defaults are D-110 (see/act back), D-102/D-103 (side back) and R05's posts forward",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" }, "wren": { "id": "wren" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss", "wren"] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [{ "subject_type": "member", "subject_id": "garden", "layer_id": "front", "is_primary": false }],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "dg": { "id": "dg", "kind": "member_dm", "space": "dm", "listed": ["garden"] },
+        "cw": { "id": "cw", "kind": "member_dm", "space": "dm", "listed": ["wren"] },
+        "iw": { "id": "iw", "kind": "member_dm", "space": "internal", "listed": ["wren"] }
+      },
+      "expect": {
+        "counted": {
+          "here": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "edges": {
+            "act": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "posts": [
+              { "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "garden", "to": "wren", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "see": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "side": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ]
+          },
+          "shown": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "present": {
+            "access": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "authorship": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "chat_alerts": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "mentions": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "reading": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]]
+          }
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "dg",
+            "expect": {
+              "visible": true,
+              "kept": ["garden", "moss", "wren"],
+              "speakers": ["garden", "moss", "wren"],
+              "closed_for_us": false,
+              "why": [
+                { "listed": { "chat": "dg", "member": "garden" } },
+                { "edge": { "relation": "r-garden", "reltype": "contains", "effect": "see", "from": "moss", "to": "garden" } },
+                { "edge": { "relation": "r-garden", "reltype": "contains", "effect": "see", "from": "wren", "to": "garden" } }
+              ]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "cw",
+            "expect": {
+              "visible": false,
+              "kept": ["wren"],
+              "speakers": ["wren"],
+              "closed_for_us": false,
+              "why": [{ "listed": { "chat": "cw", "member": "wren" } }]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "iw",
+            "expect": {
+              "visible": false,
+              "kept": ["wren"],
+              "speakers": [],
+              "closed_for_us": false,
+              "why": [{ "listed": { "chat": "iw", "member": "wren" } }, { "default": { "rule": "hide_private" } }]
+            }
+          },
+          { "call": "may_speak", "channel": "cw", "member": "garden", "expect": false },
+          { "call": "may_speak", "channel": "dg", "member": "wren", "expect": true },
+          { "call": "side", "speakers": ["garden"], "expect": ["garden", "moss", "wren"] },
+          { "call": "profile_posts", "member": "garden", "expect": ["garden", "moss", "wren"] }
+        ]
+      }
+    },
+    {
+      "name": "chats of everyone inside come with Garden (see forward on)",
+      "why": "§5.6 switch 4: §12.4 pins that this adds Garden→Wren and nothing more",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" }, "wren": { "id": "wren" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss", "wren"] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "effects": { "see": "both" },
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [{ "subject_type": "member", "subject_id": "garden", "layer_id": "front", "is_primary": false }],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": { "iw": { "id": "iw", "kind": "member_dm", "space": "internal", "listed": ["wren"] } },
+      "expect": {
+        "counted": {
+          "here": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "edges": {
+            "act": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "posts": [
+              { "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "garden", "to": "wren", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "see": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "garden", "to": "wren", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "side": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ]
+          },
+          "shown": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "present": {
+            "access": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "authorship": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "chat_alerts": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "mentions": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "reading": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]]
+          }
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "iw",
+            "expect": {
+              "visible": true,
+              "kept": ["wren", "garden", "moss"],
+              "speakers": [],
+              "closed_for_us": false,
+              "why": [
+                { "listed": { "chat": "iw", "member": "wren" } },
+                { "edge": { "relation": "r-garden", "reltype": "contains", "effect": "see", "from": "garden", "to": "wren" } },
+                { "edge": { "relation": "r-garden", "reltype": "contains", "effect": "see", "from": "moss", "to": "garden" } }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "Garden may speak in chats of everyone inside (act forward on)",
+      "why": "§5.6 switch 5: act forward reaches a listed part, and speakers come from act edges (§5.3 step 5)",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" }, "wren": { "id": "wren" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss", "wren"] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "effects": { "act": "both" },
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [{ "subject_type": "member", "subject_id": "garden", "layer_id": "front", "is_primary": false }],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": { "cw": { "id": "cw", "kind": "member_dm", "space": "dm", "listed": ["wren"] } },
+      "expect": {
+        "counted": {
+          "here": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "edges": {
+            "act": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "garden", "to": "wren", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "posts": [
+              { "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "garden", "to": "wren", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "see": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "side": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ]
+          },
+          "shown": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "present": {
+            "access": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "authorship": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "chat_alerts": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "mentions": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "reading": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]]
+          }
+        },
+        "queries": [
+          { "call": "may_speak", "channel": "cw", "member": "garden", "expect": true },
+          { "call": "may_speak", "channel": "cw", "member": "moss", "expect": true },
+          { "call": "side", "speakers": ["garden"], "expect": ["garden", "moss", "wren"] }
+        ]
+      }
+    },
+    {
+      "name": "messages by anyone inside sit on our side (side back off)",
+      "why": "§5.6 switch 1: turning side back off leaves only the speaker's own messages on our side",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" }, "wren": { "id": "wren" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss", "wren"] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "effects": { "side": "off" },
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [{ "subject_type": "member", "subject_id": "garden", "layer_id": "front", "is_primary": false }],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "edges": {
+            "act": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "posts": [
+              { "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "garden", "to": "wren", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "see": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ]
+          },
+          "shown": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "present": {
+            "access": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "authorship": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "chat_alerts": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "mentions": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "reading": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]]
+          }
+        },
+        "queries": [{ "call": "side", "speakers": ["garden"], "expect": ["garden"] }]
+      }
+    },
+    {
+      "name": "Garden's profile does not list everyone inside (posts forward off)",
+      "why": "§5.6 switch 3: posts forward is what lists a part's posts on the subsystem's profile (§5.9)",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" }, "wren": { "id": "wren" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss", "wren"] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "effects": { "posts": "off" },
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [{ "subject_type": "member", "subject_id": "garden", "layer_id": "front", "is_primary": false }],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "edges": {
+            "act": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "see": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "side": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ]
+          },
+          "shown": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "present": {
+            "access": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "authorship": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "chat_alerts": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "mentions": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "reading": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]]
+          }
+        },
+        "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden"] }]
+      }
+    },
+    {
+      "name": "everyone inside shows as fronting with Garden (shown back on)",
+      "why": "§5.6 switch 6: shown back fills our own display pool, which today is recorded presence only (D-102)",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" }, "wren": { "id": "wren" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss", "wren"] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "effects": { "shown": "back" },
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [{ "subject_type": "member", "subject_id": "garden", "layer_id": "front", "is_primary": false }],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "edges": {
+            "act": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "posts": [
+              { "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "garden", "to": "wren", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "see": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "shown": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "side": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ]
+          },
+          "shown": [
+            ["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]],
+            ["moss", [{ "edge": { "relation": "r-garden", "reltype": "contains", "effect": "shown", "from": "moss", "to": "garden" } }, { "here": { "front": "acct", "layers": ["front"] } }]],
+            ["wren", [{ "edge": { "relation": "r-garden", "reltype": "contains", "effect": "shown", "from": "wren", "to": "garden" } }, { "here": { "front": "acct", "layers": ["front"] } }]]
+          ],
+          "present": {
+            "access": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "authorship": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "chat_alerts": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "mentions": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "reading": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]]
+          }
+        },
+        "queries": []
+      }
+    },
+    {
+      "name": "everyone inside counts for Garden's access pool (present back on)",
+      "why": "§5.6 switch 7: present back chosen per purpose; §5.7 inclusion uses present[access], so the chat opens",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" }, "wren": { "id": "wren" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss", "wren"] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "effects": { "present": { "access": "back" } },
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [{ "subject_type": "member", "subject_id": "garden", "layer_id": "front", "is_primary": false }],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": { "iw": { "id": "iw", "kind": "member_dm", "space": "internal", "listed": ["wren"] } },
+      "expect": {
+        "counted": {
+          "here": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "edges": {
+            "act": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "posts": [
+              { "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "garden", "to": "wren", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "see": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "side": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ]
+          },
+          "present_edges": {
+            "access": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ]
+          },
+          "shown": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "present": {
+            "access": [
+              ["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]],
+              ["moss", [{ "edge": { "relation": "r-garden", "reltype": "contains", "effect": "present", "from": "moss", "to": "garden" } }, { "here": { "front": "acct", "layers": ["front"] } }]],
+              ["wren", [{ "edge": { "relation": "r-garden", "reltype": "contains", "effect": "present", "from": "wren", "to": "garden" } }, { "here": { "front": "acct", "layers": ["front"] } }]]
+            ],
+            "authorship": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "chat_alerts": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "mentions": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "reading": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]]
+          }
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "iw",
+            "expect": {
+              "visible": true,
+              "kept": ["wren"],
+              "speakers": [],
+              "closed_for_us": false,
+              "why": [{ "listed": { "chat": "iw", "member": "wren" } }]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

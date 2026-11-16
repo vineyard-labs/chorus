@@ -1,0 +1,130 @@
+{
+  "description": "A containment cycle settles and is reported as a closed cycle, never as an error (§1.6, §5.6).",
+  "cases": [
+    {
+      "name": "Garden contains Wren and Wren contains Garden",
+      "why": "§5.6: closure is monotone, so a containment cycle always settles; §1.6: it is a closed cycle, not an error",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "wren": { "id": "wren" } },
+        "groups": {
+          "gA": { "id": "gA", "kind": "subsystem", "members": ["wren"] },
+          "gB": { "id": "gB", "kind": "subsystem", "members": ["garden"] }
+        },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          },
+          {
+            "id": "r-wren",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "wren" },
+              { "role": "to", "kind": "group", "id": "gB" }
+            ],
+            "created_seq": 2,
+            "link_clock": "000000000002-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [{ "subject_type": "member", "subject_id": "garden", "layer_id": "front", "is_primary": false }],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "dg": { "id": "dg", "kind": "member_dm", "space": "dm", "listed": ["garden"] },
+        "iw": { "id": "iw", "kind": "member_dm", "space": "internal", "listed": ["wren"] }
+      },
+      "expect": {
+        "closed": [["garden", "wren"]],
+        "counted": {
+          "here": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "edges": {
+            "act": [
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "garden", "to": "wren", "relation": "r-wren", "reltype": "contains", "kind": "direct" }
+            ],
+            "posts": [
+              { "from": "wren", "to": "garden", "relation": "r-wren", "reltype": "contains", "kind": "direct" },
+              { "from": "garden", "to": "wren", "relation": "r-garden", "reltype": "contains", "kind": "direct" }
+            ],
+            "see": [
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "garden", "to": "wren", "relation": "r-wren", "reltype": "contains", "kind": "direct" }
+            ],
+            "side": [
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "garden", "to": "wren", "relation": "r-wren", "reltype": "contains", "kind": "direct" }
+            ]
+          },
+          "shown": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "present": {
+            "access": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "authorship": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "chat_alerts": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "mentions": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "reading": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]]
+          }
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "dg",
+            "expect": {
+              "visible": true,
+              "kept": ["garden", "wren"],
+              "speakers": ["garden", "wren"],
+              "closed_for_us": false,
+              "why": [
+                { "listed": { "chat": "dg", "member": "garden" } },
+                { "edge": { "relation": "r-garden", "reltype": "contains", "effect": "see", "from": "wren", "to": "garden" } }
+              ]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "iw",
+            "expect": {
+              "visible": true,
+              "kept": ["wren", "garden"],
+              "speakers": [],
+              "closed_for_us": false,
+              "why": [
+                { "listed": { "chat": "iw", "member": "wren" } },
+                { "edge": { "relation": "r-wren", "reltype": "contains", "effect": "see", "from": "garden", "to": "wren" } }
+              ]
+            }
+          },
+          { "call": "profile_posts", "member": "garden", "expect": ["garden", "wren"] },
+          { "call": "profile_posts", "member": "wren", "expect": ["wren", "garden"] }
+        ]
+      }
+    }
+  ]
+}

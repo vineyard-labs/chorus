@@ -1,0 +1,137 @@
+{
+  "description": "A member may be inside two subsystems: rows claim the subsystem member and the group, not the parts (§5.3 step 2, §12.4).",
+  "cases": [
+    {
+      "name": "Pip is inside Garden and inside Grove, and no row is set aside",
+      "why": "§5.3 step 2: groups claim their own keys, never their parts, so a part may be in many subsystems",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "garden": { "id": "garden" },
+          "grove": { "id": "grove" },
+          "pip": { "id": "pip" },
+          "moss": { "id": "moss" }
+        },
+        "groups": {
+          "gA": { "id": "gA", "kind": "subsystem", "members": ["pip", "moss"] },
+          "gB": { "id": "gB", "kind": "subsystem", "members": ["pip"] }
+        },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          },
+          {
+            "id": "r-grove",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "grove" },
+              { "role": "to", "kind": "group", "id": "gB" }
+            ],
+            "created_seq": 2,
+            "link_clock": "000000000002-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [{ "subject_type": "member", "subject_id": "moss", "layer_id": "front", "is_primary": false }],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "cg": { "id": "cg", "kind": "member_dm", "space": "dm", "listed": ["garden"] },
+        "cp": { "id": "cp", "kind": "member_dm", "space": "dm", "listed": ["pip"] }
+      },
+      "expect": {
+        "counted": {
+          "here": [["moss", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "edges": {
+            "act": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "pip", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "pip", "to": "grove", "relation": "r-grove", "reltype": "contains", "kind": "direct" }
+            ],
+            "posts": [
+              { "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "garden", "to": "pip", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "grove", "to": "pip", "relation": "r-grove", "reltype": "contains", "kind": "direct" }
+            ],
+            "see": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "pip", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "pip", "to": "grove", "relation": "r-grove", "reltype": "contains", "kind": "direct" }
+            ],
+            "side": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "pip", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" },
+              { "from": "pip", "to": "grove", "relation": "r-grove", "reltype": "contains", "kind": "direct" }
+            ]
+          },
+          "shown": [["moss", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "present": {
+            "access": [["moss", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "authorship": [["moss", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "chat_alerts": [["moss", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "mentions": [["moss", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "reading": [["moss", [{ "here": { "front": "acct", "layers": ["front"] } }]]]
+          }
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "cg",
+            "expect": {
+              "visible": true,
+              "kept": ["garden", "moss", "pip"],
+              "speakers": ["garden", "moss", "pip"],
+              "closed_for_us": false,
+              "why": [
+                { "listed": { "chat": "cg", "member": "garden" } },
+                { "edge": { "relation": "r-garden", "reltype": "contains", "effect": "see", "from": "moss", "to": "garden" } },
+                { "edge": { "relation": "r-garden", "reltype": "contains", "effect": "see", "from": "pip", "to": "garden" } }
+              ]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "cp",
+            "expect": {
+              "visible": false,
+              "kept": ["pip"],
+              "speakers": ["pip"],
+              "closed_for_us": false,
+              "why": [{ "listed": { "chat": "cp", "member": "pip" } }]
+            }
+          },
+          { "call": "profile_posts", "member": "pip", "expect": ["pip"] },
+          { "call": "profile_posts", "member": "grove", "expect": ["grove", "pip"] },
+          { "call": "side", "speakers": ["grove"], "expect": ["grove", "pip"] }
+        ]
+      }
+    }
+  ]
+}

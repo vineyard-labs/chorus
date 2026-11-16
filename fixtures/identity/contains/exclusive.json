@@ -1,0 +1,112 @@
+{
+  "description": "An exclusive type keeps one row per unexpanded endpoint, visited by (creation seq, row id); the others are set aside, never deleted (§5.3 step 2).",
+  "cases": [
+    {
+      "name": "A-B, B-C, C-D keeps the first and the third",
+      "why": "§5.3 step 2: a row whose endpoint is already claimed claims nothing, so the third row is free again",
+      "config": {
+        "account_id": "acct",
+        "members": { "m1": { "id": "m1" }, "m2": { "id": "m2" }, "p1": { "id": "p1" }, "p2": { "id": "p2" } },
+        "groups": {
+          "g1": { "id": "g1", "kind": "subsystem", "members": ["p1"] },
+          "g2": { "id": "g2", "kind": "subsystem", "members": ["p2"] }
+        },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "m1" },
+              { "role": "to", "kind": "group", "id": "g1" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          },
+          {
+            "id": "r2",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "m2" },
+              { "role": "to", "kind": "group", "id": "g1" }
+            ],
+            "created_seq": 2,
+            "link_clock": "000000000002-0000-00000001"
+          },
+          {
+            "id": "r3",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "m2" },
+              { "role": "to", "kind": "group", "id": "g2" }
+            ],
+            "created_seq": 3,
+            "link_clock": "000000000003-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": { "c": { "id": "c", "kind": "member_dm", "space": "dm", "listed": ["m1"] } },
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [
+              { "from": "p1", "to": "m1", "relation": "r1", "reltype": "contains", "kind": "direct" },
+              { "from": "p2", "to": "m2", "relation": "r3", "reltype": "contains", "kind": "direct" }
+            ],
+            "posts": [
+              { "from": "m1", "to": "p1", "relation": "r1", "reltype": "contains", "kind": "direct" },
+              { "from": "m2", "to": "p2", "relation": "r3", "reltype": "contains", "kind": "direct" }
+            ],
+            "see": [
+              { "from": "p1", "to": "m1", "relation": "r1", "reltype": "contains", "kind": "direct" },
+              { "from": "p2", "to": "m2", "relation": "r3", "reltype": "contains", "kind": "direct" }
+            ],
+            "side": [
+              { "from": "p1", "to": "m1", "relation": "r1", "reltype": "contains", "kind": "direct" },
+              { "from": "p2", "to": "m2", "relation": "r3", "reltype": "contains", "kind": "direct" }
+            ]
+          },
+          "shown": [],
+          "present": {
+            "access": [],
+            "authorship": [],
+            "chat_alerts": [],
+            "mentions": [],
+            "reading": []
+          },
+          "exclusive_set_aside": ["r2"]
+        },
+        "queries": [
+          { "call": "profile_posts", "member": "m1", "expect": ["m1", "p1"] },
+          { "call": "profile_posts", "member": "m2", "expect": ["m2", "p2"] },
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": false,
+              "kept": ["m1", "p1"],
+              "speakers": ["m1", "p1"],
+              "closed_for_us": false,
+              "why": [
+                { "listed": { "chat": "c", "member": "m1" } },
+                { "edge": { "relation": "r1", "reltype": "contains", "effect": "see", "from": "p1", "to": "m1" } }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

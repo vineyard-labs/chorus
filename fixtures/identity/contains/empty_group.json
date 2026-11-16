@@ -1,0 +1,116 @@
+{
+  "description": "An empty group expands to nothing, but its row still claims its endpoints (§5.3 steps 2 and 3).",
+  "cases": [
+    {
+      "name": "an empty subsystem group gives no edges",
+      "why": "§5.3 step 3: an empty expanded end makes the row pair with nobody",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": [] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": { "c": { "id": "c", "kind": "member_dm", "space": "dm", "listed": ["garden"] } },
+      "expect": {
+        "counted": {
+          "here": [],
+          "shown": [],
+          "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": false,
+              "kept": ["garden"],
+              "speakers": ["garden"],
+              "closed_for_us": false,
+              "why": [{ "listed": { "chat": "c", "member": "garden" } }]
+            }
+          },
+          { "call": "profile_posts", "member": "garden", "expect": ["garden"] }
+        ]
+      }
+    },
+    {
+      "name": "an empty group still claims its member, so the later row is set aside",
+      "why": "§5.3 step 2: claims depend on rows, never on group contents, and an empty end does not restart the selection",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
+        "groups": {
+          "gA": { "id": "gA", "kind": "subsystem", "members": [] },
+          "gB": { "id": "gB", "kind": "subsystem", "members": ["moss"] }
+        },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          },
+          {
+            "id": "r2",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gB" }
+            ],
+            "created_seq": 2,
+            "link_clock": "000000000002-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "shown": [],
+          "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] },
+          "exclusive_set_aside": ["r2"]
+        },
+        "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden"] }]
+      }
+    }
+  ]
+}
