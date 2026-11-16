@@ -33,7 +33,7 @@ mod reads;
 mod sync;
 mod typing;
 mod work;
-pub(crate) use work::WorkLane;
+pub(crate) use work::{WorkLane, release_read_lane};
 
 pub use http::{ApiError, router};
 use jobs::run_webhooks;
@@ -246,6 +246,40 @@ impl Shared {
             let who = self.authenticate(conn, token, now).map_err(|_| crate::api_data::DataError::Unauthenticated)?;
             Ok(crate::api_data::Principal::owner(&who.account_id))
         }
+    }
+
+    /// [`Shared::authenticate`] on a read-only snapshot, for a handler that starts on the Read lane
+    /// and would rather stay there: `None` when the session is due for its once-a-minute refresh,
+    /// which writes its expiry and the device's touch, so the caller takes the writer and checks
+    /// again there. A token that is not a session fails exactly as `authenticate` fails it.
+    pub(crate) fn authenticate_on_read(
+        &self,
+        conn: &db::Guard<'_>,
+        token: &str,
+        now: i64,
+    ) -> Result<Option<auth::Authed>, AuthError> {
+        let (who, touch) = auth::check_session(conn, token, now, self.session_ttl())?;
+        Ok((!touch).then_some(who))
+    }
+
+    /// [`Shared::principal`] on a read-only snapshot, for a GET that would rather stay a read:
+    /// `None` when the request needs the writer — an API token records `last_used_at` on every use,
+    /// and a session due for its once-a-minute refresh moves its expiry and its device's touch.
+    /// The credential is validated here and again on the writer, so nothing is used that was only
+    /// checked on a snapshot.
+    pub(crate) fn principal_on_read(
+        &self,
+        conn: &db::Guard<'_>,
+        token: &str,
+        now: i64,
+    ) -> Result<Option<crate::api_data::Principal>, crate::api_data::DataError> {
+        if token.starts_with("chorus_") {
+            crate::api_data::check_token(conn, token)?;
+            return Ok(None);
+        }
+        let (who, touch) = auth::check_session(conn, token, now, self.session_ttl())
+            .map_err(|_| crate::api_data::DataError::Unauthenticated)?;
+        Ok((!touch).then(|| crate::api_data::Principal::owner(&who.account_id)))
     }
 
     /// Stop the background tasks started with this state ([`router`], [`serve`]), so they drop

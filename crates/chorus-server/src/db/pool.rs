@@ -175,10 +175,14 @@ impl Guard<'_> {
     }
 
     /// Session expiry refreshes and API-token use bookkeeping are writes even on GET. Release
-    /// the read snapshot BEFORE waiting for the writer, then the caller revalidates credentials.
-    /// No locks are nested and no stale read result is used to authorize a write.
+    /// the read snapshot (and this task's Read-lane permit) BEFORE waiting for the writer, then the
+    /// caller revalidates credentials. No locks are nested and no stale read result is used to
+    /// authorize a write. Giving the lane back matters as much as giving the connection back:
+    /// two refreshed reads waiting for a long catch-up would otherwise occupy both Read permits and
+    /// every other read would queue behind them.
     pub(crate) fn promote(&mut self) {
         if self.is_reader() {
+            crate::app::release_read_lane();
             self.release();
             *self = self.db.write(self.class);
         }

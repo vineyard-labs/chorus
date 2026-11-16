@@ -265,6 +265,28 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
 - `account` (handles, kind) is a server-owned table, not derived: rebuilds keep manual changes,
   so back it up before editing it on the server.
 - HTTP push/pull sync fallback is specified in SYNC.md but not implemented.
+- G3b 5b.1 (review of `f15d9fda`): **a read that needs the writer no longer holds its Read permit.**
+  `Guard::promote` gives the lane back (`app::work::release_read_lane`; the permit lives in a
+  thread-local for the duration of a Read-lane blocking task and is cleared when it ends) before it
+  blocks in `db.write()`, so two requests waiting for a long catch-up no longer occupy both Read
+  permits. The trade-off, stated on purpose: a promoted request continues *without* a lane permit,
+  so several can wait for the writer at once; the writer itself serializes them, and what the
+  release buys is that reads which never needed the writer keep flowing.
+  **The GETs that took the Write lane for a possible lazy repair now read first**
+  (`db_task_lazy_write`): `front_now`, `front_switches`, `front_intervals`, `front_daily`,
+  `front_reviews`, `search_messages`, `search_message`, `feed_items` and `stream` run the same body
+  on a read snapshot and ask for the writer only when it fails (a `fronts::current` repair cannot
+  write there) or when the credential needs its bookkeeping (`principal_on_read`: an API token's
+  `last_used_at`, a session due for its once-a-minute refresh). `push_vapid` does the same for a key
+  pair that does not exist yet. `admin_health` uses `health::snapshot_db` under its guard and
+  `health::snapshot_disk` (sizes, last backup, free space) with **no guard held**; `snapshot` stays
+  as the composition of the two for other callers. Answers are unchanged: the same body runs on
+  either lane, and a real error surfaces from the writer attempt with the same code.
+  Tests: `tests/metrics.rs` `refresh_due_reads_release_the_read_lane_while_they_wait` (one worker,
+  file database, writer held by an OS thread: two refresh-due reads return their snapshots and wait
+  for the writer, and a third fresh-session read still completes — it times out if the lane is not
+  released) and `a_front_get_reads_without_the_writer_and_repairs_with_it` (a valid front cache is
+  served while the writer is held; a stale one is still repaired on the writer).
 
 ## Load baseline
 
