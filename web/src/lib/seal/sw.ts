@@ -140,13 +140,15 @@ export interface SwAdInput {
 
 /** `AD = "chorus-seal/1" 0x00 lp(scope) lp(table) lp(row) lp(path) u16be(m) ‖ (lp(name) lp(value))×m`. */
 export function buildAd(input: SwAdInput): Bytes {
+  // the count is u16be and core never truncates it: refuse before building anything
+  const bound = input.bound ?? [];
+  if (!Array.isArray(bound)) throw new SwError('bad_input');
+  if (bound.length > 0xffff) throw new SwError('too_long');
   const parts: Bytes[] = [utf8('chorus-seal/1'), new Uint8Array([0])];
   for (const text of [input.scope, input.table, input.row, input.path]) {
     if (typeof text !== 'string') throw new SwError('bad_input');
     parts.push(lpText(text));
   }
-  const bound = input.bound ?? [];
-  if (!Array.isArray(bound)) throw new SwError('bad_input');
   parts.push(new Uint8Array([(bound.length >> 8) & 0xff, bound.length & 0xff]));
   for (const pair of bound) {
     if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string') throw new SwError('bad_input');
@@ -196,10 +198,27 @@ export type SwEnvelope =
   | { form: 'k'; nonce: Bytes; ct: Bytes; kid: string }
   | { form: 'w'; nonce: Bytes; ct: Bytes; wraps: SwWrap[] };
 
+/**
+ * A plain JSON object's own data members, or `bad_envelope`: an array, another kind of value, an
+ * object with a prototype of its own, or one that hides a member behind an accessor is refused.
+ * Everything later reads this copy, so nothing inherited or computed is taken for a member.
+ */
+function plainObject(value: unknown): Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new SwError('bad_envelope');
+  const proto = Object.getPrototypeOf(value) as object | null;
+  if (proto !== Object.prototype && proto !== null) throw new SwError('bad_envelope');
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value as object)) {
+    const d = Object.getOwnPropertyDescriptor(value, key);
+    if (!d || !('value' in d)) throw new SwError('bad_envelope');
+    out[key] = d.value;
+  }
+  return out;
+}
+
 /** Parse an envelope (§3.1), in core's order: version, keys, nonce, ciphertext, sealer. */
 export function parseEnvelope(value: unknown): SwEnvelope {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new SwError('bad_envelope');
-  const o = value as Record<string, unknown>;
+  const o = plainObject(value);
   const version = o['$s'];
   // `$s` is a JSON integer: 1 is this version, greater is `newer_version`, anything else is
   // malformed (§3.1) — including 0, which is older, not newer.
@@ -216,8 +235,8 @@ export function parseEnvelope(value: unknown): SwEnvelope {
   if (nonce.length !== NONCE_LEN) throw new SwError('bad_length');
   const ct = unb64url(text('c'));
   if (ct.length < TAG_LEN) throw new SwError('bad_length');
-  const hasK = o.k !== undefined;
-  const hasW = o.w !== undefined;
+  const hasK = Object.hasOwn(o, 'k');
+  const hasW = Object.hasOwn(o, 'w');
   if (hasK && hasW) throw new SwError('bad_envelope');
   if (!hasK && !hasW) throw new SwError('bad_envelope');
   if (hasK) {
@@ -305,10 +324,10 @@ export async function openK(envelope: unknown, key: Bytes, ad: Bytes): Promise<u
 }
 
 /** Open a `w` envelope: the content key under the first held audience key that unwraps (§3.5). */
-export async function openW(envelope: unknown, keys: Bytes[], ad: Bytes): Promise<unknown> {
+export async function openW(envelope: unknown, keys: Bytes[], ad: Bytes, knownKids?: string[]): Promise<unknown> {
   const e = parseEnvelope(envelope);
   if (e.form !== 'w') throw new SwError('bad_envelope');
-  const kids = await Promise.all(keys.map((k) => hkdfLabel(k, 'chorus/v1/kid').then((x) => b64url(x.slice(0, 16)))));
+  const kids = knownKids ?? (await kidTexts(keys));
   const held = new Map<string, Bytes[]>();
   kids.forEach((kid, i) => held.set(kid, [...(held.get(kid) ?? []), keys[i]]));
   let named = false;
@@ -333,17 +352,22 @@ export async function openW(envelope: unknown, keys: Bytes[], ad: Bytes): Promis
   throw new SwError(named ? 'open_failed' : 'no_key');
 }
 
+/** The key ids of the keys held, all derived before any comparison (no early exit to observe). */
+async function kidTexts(keys: Bytes[]): Promise<string[]> {
+  return Promise.all(keys.map((k) => hkdfLabel(k, 'chorus/v1/kid').then((x) => b64url(x.slice(0, 16)))));
+}
+
 /** Open either form with any key held, the way the worker opens a pushed copy. */
 export async function open(envelope: unknown, keys: Bytes[], ad: Bytes): Promise<unknown> {
   const e = parseEnvelope(envelope);
+  // every held key's id is derived first: which key matched must not be observable
+  const kids = await kidTexts(keys);
   if (e.form === 'k') {
-    for (const key of keys) {
-      const kid = b64url((await hkdfLabel(key, 'chorus/v1/kid')).slice(0, 16));
-      if (kid === e.kid) return openK(envelope, key, ad);
-    }
-    throw new SwError('no_key');
+    const at = kids.indexOf(e.kid);
+    if (at < 0) throw new SwError('no_key');
+    return openK(envelope, keys[at], ad);
   }
-  return openW(envelope, keys, ad);
+  return openW(envelope, keys, ad, kids);
 }
 
 // The functions the fixture run needs, with the module's base64url interface.

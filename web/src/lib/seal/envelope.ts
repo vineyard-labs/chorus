@@ -48,10 +48,27 @@ function encodeKid(kid: Bytes): string {
   return b64(kid);
 }
 
+/**
+ * A plain JSON object's own data members, or `bad_envelope`: an array, another kind of value, an
+ * object with a prototype of its own, or one that hides a member behind an accessor is refused.
+ * Everything later reads this copy, so nothing inherited or computed is ever taken for a member.
+ */
+function plainObject(value: unknown): Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new SealError('bad_envelope');
+  const proto = Object.getPrototypeOf(value) as object | null;
+  if (proto !== Object.prototype && proto !== null) throw new SealError('bad_envelope');
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value as object)) {
+    const d = Object.getOwnPropertyDescriptor(value, key);
+    if (!d || !('value' in d)) throw new SealError('bad_envelope');
+    out[key] = d.value;
+  }
+  return out;
+}
+
 /** Parse a JSON value as an envelope (§3.1); throws the documented code on a refusal. */
 export function parseEnvelope(value: unknown): ParsedEnvelope {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new SealError('bad_envelope');
-  const o = value as Record<string, unknown>;
+  const o = plainObject(value);
   const version = o['$s'];
   // `$s` is a JSON integer; 1 is this version, anything greater is "needs a newer Chorus",
   // anything else (0, negative, a fraction, a string) is a malformed envelope (§3.1).
@@ -70,8 +87,8 @@ export function parseEnvelope(value: unknown): ParsedEnvelope {
   if (nonce.length !== NONCE_LEN) throw new SealError('bad_length');
   const ct = unb64(text('c'));
   if (ct.length < TAG_LEN) throw new SealError('bad_length');
-  const hasK = o.k !== undefined;
-  const hasW = o.w !== undefined;
+  const hasK = Object.hasOwn(o, 'k');
+  const hasW = Object.hasOwn(o, 'w');
   if (hasK && hasW) throw new SealError('bad_envelope');
   if (!hasK && !hasW) throw new SealError('bad_envelope');
   if (hasK) {
@@ -150,12 +167,17 @@ export async function sealW(input: SealWInput): Promise<EnvelopeW> {
   const nonce = nonce12(unb64(input.nonce));
   const ad = unb64(input.ad);
   const plain = pad(canonicalBytes(input.value));
+  // §3.5: at least one audience, and no key twice (core's `cipher::seal_w` refuses both)
+  if (!Array.isArray(input.audiences) || input.audiences.length === 0) throw new SealError('bad_input');
   const ct = await aesSeal(await hkdf(contentKey, 'chorus/v1/seal'), nonce, plain, ad);
   const wraps: { kid: string; wrap: Bytes }[] = [];
+  const seen = new Set<string>();
   for (const audience of input.audiences) {
     const key = key32(unb64(audience.key));
     const wrapNonce = nonce12(unb64(audience.wrap_nonce));
     const kid = await kidSecret(key);
+    if (seen.has(kid)) throw new SealError('bad_input');
+    seen.add(kid);
     // §3.5: `what = env`, `to = key:<audience kid>`, the envelope's associated data as context
     wraps.push({ kid, wrap: await wrapSecret(key, wrapNonce, contentKey, 'env', `key:${kid}`, ad) });
   }
