@@ -1,0 +1,1378 @@
+//! Which payload fields are content (ENCRYPTION.md §2) and where a sealed value lives (§3.3).
+//!
+//! Every payload path of every kind in [`crate::op::CATALOGUE`] is either **sealed** (content a
+//! person typed: text, names, notes, labels, file names and file keys) or **plain** (structure the
+//! server reads: ids, kinds, times, flags, audiences, counts). [`SEALED`] lists the sealed ones
+//! with the rule that names their key ([`KeyRule`]); [`PLAIN_PATHS`] lists what is deliberately
+//! plain. The completeness test below walks the catalogue, the `*_FIELDS` lists and a payload of
+//! every kind and fails on a path in neither table, so a field added later without a class fails.
+//!
+//! **Which key a rule resolves to is not decided here** (§4 is still being revised). This module
+//! records the rule's name and, for [`KeyRule::Audience`], the payload field that holds the
+//! audience, spelled as §2.2 spells it (`visibility`, `field_visibility.name`,
+//! `field_visibility[field_id]`).
+//!
+//! # Paths
+//!
+//! Dotted (`poll.options.a.text`). An array element is named by its `id` where the schema has one,
+//! else by its index; the tables use `*` for such a segment, so a pattern covers every element.
+//! A path that is in the tables names a value: the whole value at that path is that class, and its
+//! contents are not looked at (`entities` is one sealed value, not a tree). Paths that are not in
+//! the tables are containers whose children are classified (`poll`, `quote`, `roles`).
+//!
+//! Two classes depend on the payload, and §2.2 says so:
+//!
+//! - `pref.set.value` is sealed (private) for every preference but a member's state; a
+//!   `member_status:<id>` value keeps `at`, `clear_on_leave` and `audience` plain and seals the
+//!   rest as one `value.sealed` (ENCRYPTION §2.2, D-159). [`classify`] reads the op's `key`.
+//! - `feed.set.query_ast` keeps its shape and only the operand of a `text`, `tag` or `mood` node is
+//!   sealed (§6.7); [`classify`] reads each node's `op`. Its patterns (`query_ast.value`,
+//!   `query_ast.from.name`) match that field at any depth in the tree, because the AST nests.
+//!
+//! `card.set` (§4.5) and the key records (§4.8) are in §2.2 but not in the catalogue yet; the card
+//! is recorded in [`SEALED_AHEAD`] so the coordinates of its `card` value can be pinned now.
+//!
+//! Nothing here is IO, clock or randomness: these are tables and pure functions.
+
+use serde_json::{Map, Value};
+
+use crate::op;
+
+/// Which key seals a value (ENCRYPTION §2.1, §4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyRule {
+    /// **P**, the account-private key: what only the account's own devices read.
+    Private,
+    /// The key of the audience held in this payload field: a profile part, a relationship, a
+    /// list, a feed, a member's state.
+    Audience(&'static str),
+    /// **S**, the space's current epoch key (the author's **P** for an aside or a members-only
+    /// message).
+    Space,
+    /// The key of the item that lists it: **S**, or the author's **P**; for `attachment.set`, the
+    /// key its attachment was sealed under.
+    Attached,
+    /// **I**, the post's item key.
+    Item,
+    /// **C**, the card key (§4.5).
+    Card,
+}
+
+impl KeyRule {
+    /// The stable name the API and the vectors use.
+    pub fn name(self) -> &'static str {
+        match self {
+            KeyRule::Private => "private",
+            KeyRule::Audience(_) => "audience",
+            KeyRule::Space => "space",
+            KeyRule::Attached => "attached",
+            KeyRule::Item => "item",
+            KeyRule::Card => "card",
+        }
+    }
+
+    /// The payload field that holds the audience, for [`KeyRule::Audience`].
+    pub fn field(self) -> Option<&'static str> {
+        match self {
+            KeyRule::Audience(field) => Some(field),
+            _ => None,
+        }
+    }
+}
+
+/// The sealed payload paths, by kind (ENCRYPTION §2.2). A pattern's `*` is an array element.
+///
+/// Kinds with no sealed path (`account.set`, `reaction.*`, `emoji.*`, the tombstones…) are absent.
+pub const SEALED: &[(&str, &str, KeyRule)] = {
+    use KeyRule::*;
+    &[
+        // §2.2 system.set: the words and labels only the owning account reads
+        ("system.set", "name", Private),
+        ("system.set", "tag", Private),
+        ("system.set", "description", Private),
+        ("system.set", "description_entities", Private),
+        ("system.set", "terminology", Private),
+        // §2.2 member.create / member.set: name's own audience, display name with the profile,
+        // the rest private. `avatar_key` and `banner_key` are new fields: the catalogue's
+        // MEMBER_FIELDS does not accept them yet (E1 adds them with sealing).
+        ("member.create", "name", Audience("field_visibility.name")),
+        ("member.create", "display_name", Audience("visibility")),
+        ("member.create", "pronouns", Private),
+        ("member.create", "description", Private),
+        ("member.create", "description_entities", Private),
+        ("member.create", "birthday", Private),
+        ("member.create", "avatar_key", Audience("visibility")),
+        ("member.create", "banner_key", Audience("field_visibility.banner")),
+        ("member.create", "sigils", Private),
+        ("member.create", "proxy_tags", Private),
+        ("member.create", "sort_key", Private),
+        ("member.create", "pk_id", Private),
+        ("member.set", "name", Audience("field_visibility.name")),
+        ("member.set", "display_name", Audience("visibility")),
+        ("member.set", "pronouns", Private),
+        ("member.set", "description", Private),
+        ("member.set", "description_entities", Private),
+        ("member.set", "birthday", Private),
+        ("member.set", "avatar_key", Audience("visibility")),
+        ("member.set", "banner_key", Audience("field_visibility.banner")),
+        ("member.set", "sigils", Private),
+        ("member.set", "proxy_tags", Private),
+        ("member.set", "sort_key", Private),
+        ("member.set", "pk_id", Private),
+        // §2.2 group.create / group.set
+        ("group.create", "name", Private),
+        ("group.create", "description", Private),
+        ("group.create", "description_entities", Private),
+        ("group.create", "icon", Private),
+        ("group.create", "avatar_key", Audience("visibility")),
+        ("group.create", "sort_key", Private),
+        ("group.set", "name", Private),
+        ("group.set", "description", Private),
+        ("group.set", "description_entities", Private),
+        ("group.set", "icon", Private),
+        ("group.set", "avatar_key", Audience("visibility")),
+        ("group.set", "sort_key", Private),
+        // §2.2 state.create / state.set
+        ("state.create", "name", Private),
+        ("state.create", "description", Private),
+        ("state.create", "icon", Private),
+        ("state.create", "sort_key", Private),
+        ("state.set", "name", Private),
+        ("state.set", "description", Private),
+        ("state.set", "icon", Private),
+        ("state.set", "sort_key", Private),
+        // §2.2 field.define / field.set_def
+        ("field.define", "name", Private),
+        ("field.define", "options", Private),
+        ("field.define", "sort_key", Private),
+        ("field.set_def", "name", Private),
+        ("field.set_def", "options", Private),
+        ("field.set_def", "sort_key", Private),
+        // §2.2 field.set_value: the part's or the field's own audience
+        ("field.set_value", "value", Audience("field_visibility[field_id]")),
+        // §2.2 the front family: the note is the only word
+        ("front.switch", "note", Private),
+        // not in ENCRYPTION §2.2 by name: §2.2 gives `note` to the whole front family, but only
+        // front.switch and front.amend read it (front::SwitchPayload, front_history::Amend);
+        // a note on add/remove/update is not projected, and still must not go plain
+        ("front.add", "note", Private),
+        ("front.remove", "note", Private),
+        ("front.update", "note", Private),
+        ("front.amend", "note", Private),
+        ("front.define", "name", Private),
+        ("front.layer", "name", Private),
+        ("front.change", "note", Private),
+        // §2.2 space.create / space.set, space.set_roles
+        ("space.create", "name", Space),
+        ("space.create", "icon", Space),
+        ("space.create", "description", Space),
+        ("space.set", "name", Space),
+        ("space.set", "icon", Space),
+        ("space.set", "description", Space),
+        ("space.set_roles", "roles.*.name", Space),
+        // §2.2 channel.create / channel.set
+        ("channel.create", "name", Space),
+        ("channel.create", "topic", Space),
+        ("channel.create", "icon", Space),
+        ("channel.create", "category", Space),
+        ("channel.create", "sort_key", Space),
+        ("channel.create", "avatar_key", Space),
+        ("channel.set", "name", Space),
+        ("channel.set", "topic", Space),
+        ("channel.set", "icon", Space),
+        ("channel.set", "category", Space),
+        ("channel.set", "sort_key", Space),
+        ("channel.set", "avatar_key", Space),
+        // §2.2 message.send
+        ("message.send", "text", Space),
+        ("message.send", "entities", Space),
+        ("message.send", "segments", Space),
+        ("message.send", "cw", Space),
+        ("message.send", "tags", Space),
+        ("message.send", "poll.question", Space),
+        ("message.send", "poll.options.*.text", Space),
+        ("message.send", "handover.checklist.*.text", Space),
+        ("message.send", "quote.text", Space),
+        ("message.send", "quote.entities", Space),
+        ("message.send", "quote.items.*.text", Space),
+        ("message.send", "quote.items.*.entities", Space),
+        ("message.send", "quote.items.*.channel_name", Space),
+        // not in ENCRYPTION §2.2: a quoted whole message carries copies of its attachment rows
+        // (web selection.ts `snapshot`), whose words are the same content as attachment.create's
+        ("message.send", "quote.items.*.attachments.*.filename", Space),
+        ("message.send", "quote.items.*.attachments.*.mime", Space),
+        ("message.send", "quote.items.*.attachments.*.alt_text", Space),
+        // §2.2 message.forward: as message.send, plus the source snapshots
+        ("message.forward", "text", Space),
+        ("message.forward", "entities", Space),
+        ("message.forward", "segments", Space),
+        ("message.forward", "cw", Space),
+        ("message.forward", "tags", Space),
+        ("message.forward", "poll.question", Space),
+        ("message.forward", "poll.options.*.text", Space),
+        ("message.forward", "quote.text", Space),
+        ("message.forward", "quote.entities", Space),
+        ("message.forward", "quote.items.*.text", Space),
+        ("message.forward", "quote.items.*.entities", Space),
+        ("message.forward", "quote.items.*.channel_name", Space),
+        ("message.forward", "quote.items.*.attachments.*.filename", Space),
+        ("message.forward", "quote.items.*.attachments.*.mime", Space),
+        ("message.forward", "quote.items.*.attachments.*.alt_text", Space),
+        ("message.forward", "forward_snapshot.*.channel_name", Space),
+        ("message.forward", "forward_snapshot.*.text", Space),
+        ("message.forward", "forward_snapshot.*.entities", Space),
+        // not in ENCRYPTION §2.2, for the same reason as the quoted one above
+        ("message.forward", "forward_snapshot.*.attachments.*.filename", Space),
+        ("message.forward", "forward_snapshot.*.attachments.*.mime", Space),
+        ("message.forward", "forward_snapshot.*.attachments.*.alt_text", Space),
+        // §2.2 message.edit: a revision keeps the same class as what it revises
+        ("message.edit", "text", Space),
+        ("message.edit", "entities", Space),
+        ("message.edit", "segments", Space),
+        ("message.edit", "cw", Space),
+        // §2.2 attachment.create, post.attachment, attachment.set: sealed under the key of the
+        // item that lists the file (§3.6's file_key rides along)
+        ("attachment.create", "filename", Attached),
+        ("attachment.create", "mime", Attached),
+        ("attachment.create", "width", Attached),
+        ("attachment.create", "height", Attached),
+        ("attachment.create", "duration_ms", Attached),
+        ("attachment.create", "alt_text", Attached),
+        ("attachment.create", "waveform", Attached),
+        ("attachment.create", "file_key", Attached),
+        ("post.attachment", "filename", Attached),
+        ("post.attachment", "mime", Attached),
+        ("post.attachment", "width", Attached),
+        ("post.attachment", "height", Attached),
+        ("post.attachment", "duration_ms", Attached),
+        ("post.attachment", "alt_text", Attached),
+        ("post.attachment", "waveform", Attached),
+        ("post.attachment", "file_key", Attached),
+        ("attachment.set", "alt_text", Attached),
+        // §2.2 post.create / post.edit
+        ("post.create", "title", Item),
+        ("post.create", "text", Item),
+        ("post.create", "entities", Item),
+        ("post.create", "mood", Item),
+        ("post.create", "tags", Item),
+        ("post.create", "cw", Item),
+        ("post.create", "poll.question", Item),
+        ("post.create", "poll.options.*.text", Item),
+        ("post.create", "author_cards", Item),
+        ("post.edit", "title", Item),
+        ("post.edit", "text", Item),
+        ("post.edit", "entities", Item),
+        ("post.edit", "mood", Item),
+        ("post.edit", "tags", Item),
+        ("post.edit", "cw", Item),
+        // §2.2 draft.set
+        ("draft.set", "text", Private),
+        ("draft.set", "entities", Private),
+        // §2.2 reltype.set, relationship.set, list.set
+        ("reltype.set", "name", Private),
+        ("reltype.set", "inverse_name", Private),
+        ("reltype.set", "icon", Private),
+        ("relationship.set", "to_label", Audience("visibility")),
+        ("relationship.set", "note", Audience("visibility")),
+        ("list.set", "name", Audience("visibility")),
+        ("list.set", "description", Audience("visibility")),
+        // §2.2 feed.set; query_ast is a tree, so its patterns match at any depth (§6.7)
+        ("feed.set", "name", Audience("visibility")),
+        ("feed.set", "description", Audience("visibility")),
+        ("feed.set", "query", Audience("visibility")),
+        ("feed.set", "query_ast.value", Audience("visibility")),
+        // not in ENCRYPTION §2.2: §6.7 says a feed's names are resolved to ids when it is saved,
+        // but feedParse leaves `from:@kai` and `from:list:"close friends"` as their typed name
+        ("feed.set", "query_ast.from.name", Audience("visibility")),
+        // §2.2 bucket.set, stage.save, pref.set
+        ("bucket.set", "name", Private),
+        ("bucket.set", "icon", Private),
+        ("bucket.set", "sort_key", Private),
+        ("stage.save", "name", Private),
+        ("stage.save", "definition", Private),
+        ("pref.set", "value", Private),
+        ("pref.set", "value.sealed", Audience("audience")),
+    ]
+};
+
+/// Every payload path that is deliberately plain (ENCRYPTION §2.2, §2.3). A path is either here,
+/// in [`SEALED`], or a container whose children are classified.
+pub const PLAIN_PATHS: &[(&str, &str)] = &[
+    ("account.set", "display_name"),
+    ("account.set", "handle"),
+    ("account.set", "avatar_blob"),
+    ("account.set", "settings"),
+    ("system.set", "color"),
+    ("system.set", "timezone"),
+    // §2.2, §2.3: handles are claims the server owns; the profile's audiences are plain
+    ("member.create", "color"),
+    ("member.create", "avatar_blob"),
+    ("member.create", "banner_blob"),
+    ("member.create", "pinned_post_id"),
+    ("member.create", "is_locked"),
+    ("member.create", "visibility"),
+    ("member.create", "field_visibility"),
+    ("member.create", "notify_policy"),
+    ("member.create", "short_id"),
+    ("member.create", "is_self"),
+    ("member.create", "handles"),
+    ("member.set", "color"),
+    ("member.set", "avatar_blob"),
+    ("member.set", "banner_blob"),
+    ("member.set", "pinned_post_id"),
+    ("member.set", "is_locked"),
+    ("member.set", "visibility"),
+    ("member.set", "field_visibility"),
+    ("member.set", "notify_policy"),
+    ("member.set", "short_id"),
+    ("member.set", "handles"),
+    ("group.create", "kind"),
+    ("group.create", "parent_id"),
+    ("group.create", "color"),
+    ("group.create", "avatar_blob"),
+    ("group.create", "can_front"),
+    ("group.create", "visibility"),
+    ("group.set", "kind"),
+    ("group.set", "parent_id"),
+    ("group.set", "color"),
+    ("group.set", "avatar_blob"),
+    ("group.set", "can_front"),
+    ("group.set", "visibility"),
+    ("group.add_member", "member_id"),
+    ("group.remove_member", "member_id"),
+    ("state.create", "color"),
+    ("state.set", "color"),
+    ("field.define", "type"),
+    ("field.define", "default_visibility"),
+    ("field.set_def", "default_visibility"),
+    ("field.set_value", "member_id"),
+    ("field.set_value", "field_id"),
+    // §2.2 the front family: structure the fold reads
+    ("front.switch", "entries"),
+    ("front.switch", "based_on"),
+    ("front.switch", "notify"),
+    ("front.add", "entry"),
+    ("front.add", "position"),
+    ("front.add", "based_on"),
+    ("front.add", "notify"),
+    ("front.remove", "subject_type"),
+    ("front.remove", "subject_id"),
+    ("front.remove", "based_on"),
+    ("front.remove", "notify"),
+    ("front.update", "subject_type"),
+    ("front.update", "subject_id"),
+    ("front.update", "level"),
+    ("front.update", "is_primary"),
+    ("front.update", "position"),
+    ("front.update", "based_on"),
+    ("front.retract", "target_op_id"),
+    ("front.unretract", "target_op_id"),
+    ("front.amend", "target_op_id"),
+    ("front.amend", "occurred_at"),
+    ("front.amend", "entries"),
+    ("front.review_resolve", "review_id"),
+    ("front.review_resolve", "resolution"),
+    ("front.define", "follow_source"),
+    ("front.define", "authorship_layers"),
+    ("front.define", "notification_layers"),
+    ("front.define", "purpose_layers"),
+    ("front.define", "deleted"),
+    ("front.layer", "layer_id"),
+    ("front.layer", "level"),
+    ("front.layer", "deleted"),
+    ("front.change", "action"),
+    ("front.change", "entries"),
+    ("front.change", "entry"),
+    ("front.change", "subject_type"),
+    ("front.change", "subject_id"),
+    ("front.change", "layer_id"),
+    ("front.change", "is_primary"),
+    ("front.change", "position"),
+    ("front.change", "based_on"),
+    ("front.change", "notify"),
+    ("front.change", "target_op_id"),
+    ("front.change", "occurred_at"),
+    ("front.change", "effective_at"),
+    ("front.change", "history_only"),
+    // §2.2 spaces, channels and their permissions
+    ("space.create", "kind"),
+    ("space.create", "color"),
+    ("space.create", "settings"),
+    ("space.set", "color"),
+    ("space.set", "settings"),
+    ("space.join", "account_id"),
+    ("space.leave", "account_id"),
+    ("space.set_role", "account_id"),
+    ("space.set_role", "role"),
+    // §2.2 spells the role's colour beside its id and perms; DATA_MODEL §2 has {id, name, color,
+    // perms}, and the web client sends only id/name/perms
+    ("space.set_roles", "roles.*.id"),
+    ("space.set_roles", "roles.*.color"),
+    ("space.set_roles", "roles.*.perms"),
+    ("space.set_permission", "target_type"),
+    ("space.set_permission", "target_id"),
+    ("space.set_permission", "allow"),
+    ("space.set_permission", "deny"),
+    ("space.set_sharing", "member_names"),
+    ("space.set_sharing", "fronts"),
+    ("space.set_sharing", "fronts_delay_min"),
+    ("channel.create", "space_id"),
+    ("channel.create", "kind"),
+    ("channel.create", "parent_message_id"),
+    ("channel.create", "member_ids"),
+    ("channel.create", "settings"),
+    ("channel.create", "special"),
+    ("channel.create", "color"),
+    ("channel.create", "avatar_blob"),
+    ("channel.set", "member_ids"),
+    ("channel.set", "settings"),
+    ("channel.set", "color"),
+    ("channel.set", "avatar_blob"),
+    ("channel.set_permission", "target_type"),
+    ("channel.set_permission", "target_id"),
+    ("channel.set_permission", "allow"),
+    ("channel.set_permission", "deny"),
+    // §2.2 message.send: ids, audiences, flags, poll and handover structure, and `mentions`
+    ("message.send", "channel_id"),
+    ("message.send", "authors"),
+    ("message.send", "reply_to"),
+    ("message.send", "visibility"),
+    ("message.send", "attachments"),
+    ("message.send", "sent_offline"),
+    ("message.send", "kind"),
+    ("message.send", "mentions"),
+    ("message.send", "poll.options.*.id"),
+    ("message.send", "poll.multiple"),
+    ("message.send", "poll.closes_at"),
+    ("message.send", "handover.deliver"),
+    ("message.send", "handover.checklist.*.id"),
+    ("message.send", "quote.message_id"),
+    ("message.send", "quote.offset"),
+    ("message.send", "quote.length"),
+    ("message.send", "quote.items.*.message_id"),
+    ("message.send", "quote.items.*.authors"),
+    ("message.send", "quote.items.*.occurred_at"),
+    ("message.send", "quote.items.*.offset"),
+    ("message.send", "quote.items.*.length"),
+    // not in ENCRYPTION §2.2: the attachment copies a quoted message carries
+    ("message.send", "quote.items.*.attachments.*.id"),
+    ("message.send", "quote.items.*.attachments.*.blob_hash"),
+    ("message.send", "quote.items.*.attachments.*.thumb_blob_hash"),
+    ("message.send", "quote.items.*.attachments.*.size"),
+    ("message.send", "quote.items.*.attachments.*.is_spoiler"),
+    // §2.2 message.forward: as message.send, plus the snapshot structure
+    ("message.forward", "channel_id"),
+    ("message.forward", "authors"),
+    ("message.forward", "reply_to"),
+    ("message.forward", "visibility"),
+    ("message.forward", "attachments"),
+    ("message.forward", "sent_offline"),
+    ("message.forward", "kind"),
+    ("message.forward", "mentions"),
+    ("message.forward", "poll.options.*.id"),
+    ("message.forward", "poll.multiple"),
+    ("message.forward", "poll.closes_at"),
+    ("message.forward", "quote.message_id"),
+    ("message.forward", "quote.offset"),
+    ("message.forward", "quote.length"),
+    ("message.forward", "quote.items.*.message_id"),
+    ("message.forward", "quote.items.*.authors"),
+    ("message.forward", "quote.items.*.occurred_at"),
+    ("message.forward", "quote.items.*.offset"),
+    ("message.forward", "quote.items.*.length"),
+    ("message.forward", "quote.items.*.attachments.*.id"),
+    ("message.forward", "quote.items.*.attachments.*.blob_hash"),
+    ("message.forward", "quote.items.*.attachments.*.thumb_blob_hash"),
+    ("message.forward", "quote.items.*.attachments.*.size"),
+    ("message.forward", "quote.items.*.attachments.*.is_spoiler"),
+    ("message.forward", "forward_of_id"),
+    ("message.forward", "forward_snapshot.*.message_id"),
+    ("message.forward", "forward_snapshot.*.authors"),
+    ("message.forward", "forward_snapshot.*.occurred_at"),
+    ("message.forward", "forward_snapshot.*.offset"),
+    ("message.forward", "forward_snapshot.*.length"),
+    ("message.forward", "forward_snapshot.*.attachments.*.id"),
+    ("message.forward", "forward_snapshot.*.attachments.*.blob_hash"),
+    ("message.forward", "forward_snapshot.*.attachments.*.thumb_blob_hash"),
+    ("message.forward", "forward_snapshot.*.attachments.*.size"),
+    ("message.forward", "forward_snapshot.*.attachments.*.is_spoiler"),
+    ("message.edit", "message_id"),
+    ("message.edit", "mentions"),
+    ("message.pin", "message_id"),
+    ("message.unpin", "message_id"),
+    ("message.delete", "message_id"),
+    ("message.restore", "message_id"),
+    ("handover.ack", "message_id"),
+    ("handover.ack", "member_id"),
+    ("checklist.set", "message_id"),
+    ("checklist.set", "item_id"),
+    ("checklist.set", "done"),
+    ("checklist.set", "member_id"),
+    // §2.2, §2.3: the reaction emoji stays plain (it keys a LWW set, D-081)
+    ("reaction.add", "target_type"),
+    ("reaction.add", "target_id"),
+    ("reaction.add", "emoji"),
+    ("reaction.add", "member_id"),
+    ("reaction.remove", "target_type"),
+    ("reaction.remove", "target_id"),
+    ("reaction.remove", "emoji"),
+    ("reaction.remove", "member_id"),
+    ("read.mark", "channel_id"),
+    ("read.mark", "message_id"),
+    ("read.mark", "message_at"),
+    ("read.mark", "reader_member_id"),
+    ("read.set", "channel_id"),
+    ("read.set", "message_id"),
+    ("read.set", "message_at"),
+    ("read.set", "reader_member_id"),
+    // §2.2 attachments: the hashes, sizes and flags are the server's; the words are sealed
+    ("attachment.create", "blob_hash"),
+    ("attachment.create", "thumb_blob_hash"),
+    ("attachment.create", "size"),
+    ("attachment.create", "is_spoiler"),
+    ("post.attachment", "blob_hash"),
+    ("post.attachment", "thumb_blob_hash"),
+    ("post.attachment", "size"),
+    ("post.attachment", "is_spoiler"),
+    ("attachment.set", "is_spoiler"),
+    // §2.2 post.create, post.edit, post.set_visibility
+    ("post.create", "kind"),
+    ("post.create", "authors"),
+    ("post.create", "reply_to"),
+    ("post.create", "quote"),
+    ("post.create", "repost_of"),
+    ("post.create", "attachments"),
+    ("post.create", "visibility"),
+    ("post.create", "alerts"),
+    ("post.create", "mentions"),
+    ("post.create", "keys"),
+    ("post.create", "poll.options.*.id"),
+    ("post.create", "poll.multiple"),
+    ("post.create", "poll.closes_at"),
+    ("post.edit", "post_id"),
+    ("post.edit", "mentions"),
+    ("post.edit", "keys"),
+    ("post.set_visibility", "visibility"),
+    ("post.set_visibility", "keys"),
+    ("post.react", "target_type"),
+    ("post.react", "target_id"),
+    ("post.react", "emoji"),
+    ("post.react", "member_id"),
+    ("post.unreact", "target_type"),
+    ("post.unreact", "target_id"),
+    ("post.unreact", "emoji"),
+    ("post.unreact", "member_id"),
+    ("draft.set", "context"),
+    ("draft.set", "authors"),
+    ("reltype.set", "is_symmetric"),
+    ("reltype.set", "color"),
+    ("relationship.set", "from_member_id"),
+    ("relationship.set", "to_kind"),
+    ("relationship.set", "to_id"),
+    ("relationship.set", "type_id"),
+    ("relationship.set", "visibility"),
+    ("list.set", "visibility"),
+    ("list.add", "member_id"),
+    ("list.remove", "member_id"),
+    // §2.2 feed.set: the query tree's shape stays plain; only word operands are sealed
+    ("feed.set", "visibility"),
+    ("feed.set", "query_ast.op"),
+    // the same path is in SEALED: a `text`, `tag` or `mood` node's operand is sealed, and a
+    // `kind`, `has`, `in`, `reply` or `fronting` node's is plain (§6.7); the node's `op` decides
+    ("feed.set", "query_ast.value"),
+    ("feed.set", "query_ast.from.type"),
+    ("feed.set", "query_ast.at.type"),
+    ("feed.set", "query_ast.at.ms"),
+    ("feed.set", "query_ast.at.date"),
+    ("bucket.set", "color"),
+    ("bucket.set", "ceiling"),
+    ("bucket.assign", "follower_account_id"),
+    ("bucket.unassign", "follower_account_id"),
+    ("follow.request", "follower_account_id"),
+    ("follow.request", "target_account_id"),
+    ("follow.set_ceiling", "ceiling"),
+    ("follow.set_prefs", "prefs"),
+    ("follow.end", "by_account_id"),
+    // §2.2, §2.3: the `server` scope is plain
+    ("emoji.create", "name"),
+    ("emoji.create", "aliases"),
+    ("emoji.create", "category"),
+    ("emoji.create", "blob_hash"),
+    ("emoji.create", "is_animated"),
+    ("emoji.set", "name"),
+    ("emoji.set", "aliases"),
+    ("emoji.set", "category"),
+    ("emoji.set", "blob_hash"),
+    ("emoji.set", "is_animated"),
+    // §2.2 polls: option ids and counts, never a voter
+    ("poll.vote", "member_id"),
+    ("poll.vote", "choices"),
+    ("message.poll_tally", "channel_id"),
+    ("message.poll_tally", "counts"),
+    ("message.poll_tally", "voters"),
+    ("post.poll_tally", "counts"),
+    ("post.poll_tally", "voters"),
+    ("message.poll_close", "channel_id"),
+    ("poll.nudge", "member_ids"),
+    ("poll.nudge", "by_member_id"),
+    ("highlight.add", "profile_member_id"),
+    ("highlight.add", "post_id"),
+    ("highlight.remove", "profile_member_id"),
+    ("highlight.remove", "post_id"),
+    ("highlight.reorder", "profile_member_id"),
+    ("highlight.reorder", "post_id"),
+    ("highlight.reorder", "sort_key"),
+    // §2.2 pref.set: the key is structure (it embeds ids, §2.3); a member state's plain parts
+    ("pref.set", "device"),
+    ("pref.set", "key"),
+    ("pref.set", "value.at"),
+    ("pref.set", "value.clear_on_leave"),
+    ("pref.set", "value.audience"),
+    // §2.2 card.set (§4.5): the subject and the look are structure; the card itself is sealed
+    ("card.set", "space_id"),
+    ("card.set", "of_type"),
+    ("card.set", "of_id"),
+    ("card.set", "color"),
+    ("card.set", "avatar_blob"),
+];
+
+/// Kinds ENCRYPTION §2.2 names that the catalogue does not have yet: the card (§4.5). Its single
+/// sealed value is `card` under the card key. The key records of §4.8 are not listed yet: their
+/// payload shape does not exist in the code, so there is nothing to classify.
+///
+/// The completeness test checks that these kinds stay out of `CATALOGUE`; the day §4.5's op lands,
+/// the entry moves into [`SEALED`] and the test says so.
+pub const SEALED_AHEAD: &[(&str, &str, KeyRule)] = &[("card.set", "card", KeyRule::Card)];
+
+// ─── classification ──────────────────────────────────────────────────────────
+
+/// What [`classify`] found in one op's payload: sealed paths with their rule, and plain paths,
+/// both as concrete paths (array elements named by id or index) in sorted order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Classified {
+    pub sealed: Vec<(String, KeyRule)>,
+    pub plain: Vec<String>,
+}
+
+/// Whether `pattern` names `path`: dotted segments, `*` for one array element.
+fn matches_pattern(pattern: &str, concrete: &str) -> bool {
+    let (mut p, mut c) = (pattern.split('.'), concrete.split('.'));
+    loop {
+        match (p.next(), c.next()) {
+            (None, None) => return true,
+            (Some("*"), Some(seg)) => {
+                if seg.is_empty() {
+                    return false;
+                }
+            }
+            (Some(a), Some(b)) => {
+                if a != b {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Whether an entry of `kind`'s table names `path`. `feed.set.query_ast` is a tree, so its
+/// patterns name the field at any depth (`query_ast.value` matches `query_ast.args.0.value`).
+fn matches_entry(kind: &str, pattern: &str, concrete: &str) -> bool {
+    if kind == "feed.set"
+        && let Some(tail) = pattern.strip_prefix("query_ast.")
+        && let Some(rest) = concrete.strip_prefix("query_ast.")
+    {
+        return rest == tail || rest.ends_with(&format!(".{tail}"));
+    }
+    matches_pattern(pattern, concrete)
+}
+
+/// The rule that seals `path` of `kind`, if the table says it is sealed. `pref.set.value` is
+/// private unless this is a member's state, whose words go in `value.sealed` instead.
+fn sealed_rule(kind: &str, path: &str, member_state: bool) -> Option<KeyRule> {
+    if kind == "pref.set" && path == "value" && member_state {
+        return None;
+    }
+    SEALED
+        .iter()
+        .chain(SEALED_AHEAD.iter())
+        .find(|(k, pattern, _)| *k == kind && matches_entry(kind, pattern, path))
+        .map(|(_, _, rule)| *rule)
+}
+
+/// Whether `path` of `kind` is deliberately plain (a leaf: its contents are not looked at).
+fn plain_at(kind: &str, path: &str, member_state: bool) -> bool {
+    if kind == "pref.set" && path == "value" && !member_state {
+        return false;
+    }
+    PLAIN_PATHS.iter().any(|(k, pattern)| *k == kind && matches_entry(kind, pattern, path))
+}
+
+/// The element segment for an array element: its `id` when it has one, else its index.
+fn element(value: &Value, index: usize) -> String {
+    value.get("id").and_then(Value::as_str).map_or_else(|| index.to_string(), str::to_string)
+}
+
+fn join(path: &str, key: &str) -> String {
+    if path.is_empty() { key.to_string() } else { format!("{path}.{key}") }
+}
+
+/// Whether this op's payload says a member's state (`pref.set` with a `member_status:*` key,
+/// D-138): its plain parts stay, and `{tags, note, text}` move into `value.sealed`.
+fn is_member_state(kind: &str, payload: &Map<String, Value>) -> bool {
+    kind == "pref.set"
+        && payload
+            .get("key")
+            .and_then(Value::as_str)
+            .is_some_and(|key| key.starts_with(crate::member_state::KEY_PREFIX))
+}
+
+/// The sealed and plain paths of one op's payload (ENCRYPTION §2.2). An unclassified path is an
+/// error naming it: the tables and the completeness test keep that from happening for a kind this
+/// core knows.
+pub fn classify(kind: &str, payload: &Value) -> Result<Classified, String> {
+    if op::spec(kind).is_none() && !SEALED_AHEAD.iter().any(|(k, _, _)| *k == kind) {
+        return Err(format!("{kind} is not in the catalogue"));
+    }
+    let mut out = Classified::default();
+    if payload.is_null() {
+        return Ok(out);
+    }
+    let Some(obj) = payload.as_object() else {
+        return Err("the payload must be an object".to_string());
+    };
+    let member_state = is_member_state(kind, obj);
+    for (key, value) in obj {
+        walk(kind, key, value, member_state, &mut out)?;
+    }
+    crate::sort::by(&mut out.sealed, |a, b| a.0.cmp(&b.0));
+    crate::sort::ord(&mut out.plain);
+    Ok(out)
+}
+
+fn walk(kind: &str, path: &str, value: &Value, member_state: bool, out: &mut Classified) -> Result<(), String> {
+    if let Some(rule) = sealed_rule(kind, path, member_state) {
+        out.sealed.push((path.to_string(), rule));
+        return Ok(());
+    }
+    if plain_at(kind, path, member_state) {
+        out.plain.push(path.to_string());
+        return Ok(());
+    }
+    if kind == "feed.set" && path == "query_ast" && value.is_object() {
+        return walk_query_node(kind, path, value, out);
+    }
+    match value {
+        Value::Object(m) => {
+            for (key, child) in m {
+                walk(kind, &join(path, key), child, member_state, out)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for (index, child) in items.iter().enumerate() {
+                walk(kind, &join(path, &element(child, index)), child, member_state, out)?;
+            }
+            Ok(())
+        }
+        _ => Err(format!("{kind}: no class for payload path {path}")),
+    }
+}
+
+/// A `feed.set.query_ast` node (§6.7): `op` and the tree's shape are plain; only the operand of a
+/// `text`, `tag` or `mood` node is sealed.
+fn walk_query_node(kind: &str, path: &str, value: &Value, out: &mut Classified) -> Result<(), String> {
+    let Some(node) = value.as_object() else {
+        return Err(format!("{kind}: {path} must be a node"));
+    };
+    let word = matches!(node.get("op").and_then(Value::as_str), Some("text" | "tag" | "mood"));
+    for (key, child) in node {
+        let at = join(path, key);
+        if key == "value" {
+            // the one path whose class the node's own `op` decides
+            if word {
+                let rule =
+                    sealed_rule(kind, &at, false).ok_or_else(|| format!("{kind}: no class for payload path {at}"))?;
+                out.sealed.push((at, rule));
+            } else {
+                if !plain_at(kind, &at, false) {
+                    return Err(format!("{kind}: no class for payload path {at}"));
+                }
+                out.plain.push(at);
+            }
+            continue;
+        }
+        if let Some(rule) = sealed_rule(kind, &at, false) {
+            out.sealed.push((at, rule));
+        } else if plain_at(kind, &at, false) {
+            out.plain.push(at);
+        } else if let Some(items) = child.as_array() {
+            for (index, item) in items.iter().enumerate() {
+                walk_query_node(kind, &join(&at, &element(item, index)), item, out)?;
+            }
+        } else if child.is_object() {
+            walk_query_node(kind, &at, child, out)?;
+        } else {
+            return Err(format!("{kind}: no class for payload path {at}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::op::CATALOGUE;
+    use serde_json::json;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    /// A realistic payload of every kind in the catalogue, as the clients write them (the web
+    /// `sync.create` sites, Android `data/`, DATA_MODEL §3). Every path the tables say can occur
+    /// is in one of these, so the completeness test proves both directions: nothing that occurs is
+    /// unclassified, and nothing classified is a path no op can carry.
+    fn samples() -> Vec<(&'static str, Value)> {
+        vec![
+            (
+                "account.set",
+                json!({"display_name":"Vayne","handle":"vayne","avatar_blob":"ab","settings":{"follow_ceiling":{"mode":"friends"}}}),
+            ),
+            (
+                "system.set",
+                json!({"name":"The Lanterns","tag":"TL","description":"A body of three.",
+                "description_entities":[{"type":"bold","offset":0,"length":3}],"color":"#7A5C3E",
+                "timezone":"Europe/London","terminology":{"fronting":"Fronting"}}),
+            ),
+            (
+                "member.create",
+                json!({"name":"Kai","display_name":"Kai","pronouns":"they/them","description":"Quiet mornings.",
+                "description_entities":[{"type":"italic","offset":0,"length":5}],"color":"#C0694E",
+                "avatar_blob":"av","avatar_key":"env","banner_blob":"bn","banner_key":"env2","birthday":"1994-04-02",
+                "sigils":["🌊","K"],"proxy_tags":[{"prefix":"K:","suffix":""}],"pinned_post_id":"pst_1",
+                "sort_key":"a0001","is_locked":false,"visibility":{"mode":"private"},
+                "field_visibility":{"name":{"mode":"private"},"banner":{"mode":"friends"}},
+                "notify_policy":{"announce":false},"short_id":"kai","pk_id":"pk_kai","is_self":true,
+                "handles":[{"handle":"kai","device":"dev_1"}]}),
+            ),
+            (
+                "member.set",
+                json!({"name":"Kai","display_name":"Kai","pronouns":"they/them","description":"Quiet mornings.",
+                "description_entities":[],"color":"#C0694E","avatar_blob":"av","avatar_key":"env",
+                "banner_blob":"bn","banner_key":"env2","birthday":"1994-04-02","sigils":["🌊"],
+                "proxy_tags":[],"pinned_post_id":null,"sort_key":"a0002","is_locked":true,
+                "visibility":{"mode":"friends"},"field_visibility":{"name":{"mode":"private"}},
+                "notify_policy":{},"short_id":"kai","pk_id":"pk_kai","handles":[{"handle":"kai","device":"dev_1"}]}),
+            ),
+            ("member.archive", json!({})),
+            ("member.unarchive", json!({})),
+            ("member.delete", json!({})),
+            ("member.restore", json!({})),
+            (
+                "group.create",
+                json!({"kind":"group","parent_id":"grp_0","name":"The Fronters","description":"Everyone who fronts.",
+                "description_entities":[],"color":"#3C6E71","icon":"users","avatar_blob":"av3","avatar_key":"env3",
+                "can_front":true,"sort_key":"b0001","visibility":{"mode":"friends"}}),
+            ),
+            (
+                "group.set",
+                json!({"kind":"group","parent_id":null,"name":"The Fronters","description":"Everyone who fronts.",
+                "description_entities":[],"color":"#3C6E71","icon":"users","avatar_blob":"av3","avatar_key":"env3",
+                "can_front":true,"sort_key":"b0002","visibility":{"mode":"friends"}}),
+            ),
+            ("group.delete", json!({})),
+            ("group.restore", json!({})),
+            ("group.add_member", json!({"member_id":"mem_kai"})),
+            ("group.remove_member", json!({"member_id":"mem_kai"})),
+            (
+                "state.create",
+                json!({"name":"Blurry","description":"A soft state.","color":"#8877AA","icon":"cloud","sort_key":"c0001"}),
+            ),
+            (
+                "state.set",
+                json!({"name":"Blurry","description":"A softer state.","color":"#8877AA","icon":"cloud","sort_key":"c0002"}),
+            ),
+            ("state.delete", json!({})),
+            ("state.restore", json!({})),
+            (
+                "field.define",
+                json!({"name":"Role","type":"multi_select","options":{"choices":["host","caretaker"]},
+                "default_visibility":{"mode":"friends"},"sort_key":"d0001"}),
+            ),
+            (
+                "field.set_def",
+                json!({"name":"Role","options":{"choices":["host","caretaker","driver"]},
+                "default_visibility":{"mode":"friends"},"sort_key":"d0002"}),
+            ),
+            ("field.delete_def", json!({})),
+            ("field.set_value", json!({"member_id":"mem_kai","field_id":"fld_role","value":["host"]})),
+            (
+                "front.switch",
+                json!({"entries":[{"subject_type":"member","subject_id":"mem_kai","level":"front","is_primary":true}],
+                "based_on":"op_0","note":"Tired but here.","notify":"silent"}),
+            ),
+            (
+                "front.add",
+                json!({"entry":{"subject_type":"member","subject_id":"mem_kai","level":"cocon","is_primary":false},
+                "position":1,"based_on":"op_1","notify":"default","note":"Joining quietly."}),
+            ),
+            (
+                "front.remove",
+                json!({"subject_type":"member","subject_id":"mem_kai","based_on":"op_2","notify":"now",
+                "note":"Stepping back."}),
+            ),
+            (
+                "front.update",
+                json!({"subject_type":"member","subject_id":"mem_kai","level":"front","is_primary":true,
+                "position":0,"based_on":"op_3","note":"Fronting now."}),
+            ),
+            ("front.retract", json!({"target_op_id":"op_4"})),
+            ("front.unretract", json!({"target_op_id":"op_4"})),
+            (
+                "front.amend",
+                json!({"target_op_id":"op_5","occurred_at":1790000000000i64,
+                "entries":[{"subject_type":"member","subject_id":"mem_june","level":"present","is_primary":false}],
+                "note":"Corrected."}),
+            ),
+            ("front.review_resolve", json!({"review_id":"rev_1","resolution":"keep_both"})),
+            (
+                "front.define",
+                json!({"name":"Body","follow_source":"frt_1","authorship_layers":["quiet"],
+                "notification_layers":[],"purpose_layers":{"mentions":["quiet"],"reading":[]},"deleted":false}),
+            ),
+            ("front.layer", json!({"layer_id":"quiet","name":"Quiet","level":-10,"deleted":false})),
+            (
+                "front.change",
+                json!({"action":"switch","entries":[{"subject_type":"member","subject_id":"mem_kai",
+                "layer_id":"quiet","is_primary":true}],"based_on":"op_6","note":"Back.","notify":"silent",
+                "effective_at":1790000000000i64,"history_only":true}),
+            ),
+            (
+                "front.change",
+                json!({"action":"add","entry":{"subject_type":"member","subject_id":"mem_june",
+                "layer_id":"front","is_primary":false},"position":0,"based_on":"op_7","notify":"default"}),
+            ),
+            (
+                "front.change",
+                json!({"action":"update","subject_type":"member","subject_id":"mem_kai","layer_id":"front",
+                "is_primary":true,"position":0,"based_on":"op_8"}),
+            ),
+            ("front.change", json!({"action":"retract","target_op_id":"op_9"})),
+            ("front.change", json!({"action":"resume"})),
+            (
+                "front.change",
+                json!({"action":"amend","target_op_id":"op_10","occurred_at":1790000000000i64,"entries":[],"note":"Fix"}),
+            ),
+            (
+                "space.create",
+                json!({"kind":"internal","name":"The Lanterns","icon":"home","color":"#7A5C3E",
+                "description":"Our home.","settings":{"slow_mode_s":0}}),
+            ),
+            (
+                "space.set",
+                json!({"name":"The Lanterns","icon":"home","color":"#7A5C3E","description":"Our home.",
+                "settings":{"slow_mode_s":30}}),
+            ),
+            ("space.delete", json!({})),
+            ("space.restore", json!({})),
+            ("space.join", json!({"account_id":"acc_june"})),
+            ("space.leave", json!({"account_id":"acc_june"})),
+            ("space.set_role", json!({"account_id":"acc_june","role":"admin"})),
+            (
+                "space.set_roles",
+                json!({"roles":[{"id":"mod","name":"Moderator","color":"#335577","perms":["view","send"]}]}),
+            ),
+            (
+                "space.set_permission",
+                json!({"target_type":"role","target_id":"everyone","allow":["view"],"deny":["manage"]}),
+            ),
+            ("space.set_sharing", json!({"member_names":true,"fronts":false,"fronts_delay_min":60})),
+            (
+                "channel.create",
+                json!({"space_id":"spc_lanterns","kind":"text","category":"Rooms","name":"general",
+                "topic":"Anything at all","avatar_blob":"av4","avatar_key":"env4","icon":"hash",
+                "color":"#7A5C3E","parent_message_id":"msg_0","member_ids":["mem_kai"],
+                "settings":{"slow_mode_s":30},"sort_key":"e0001","special":"notes"}),
+            ),
+            (
+                "channel.set",
+                json!({"member_ids":["mem_kai","mem_june"],"settings":{"slow_mode_s":60},"color":"#7A5C3E",
+                "avatar_blob":"av5","name":"general","topic":"Anything at all","icon":"hash",
+                "category":"Rooms","sort_key":"e0002","avatar_key":"env5"}),
+            ),
+            ("channel.archive", json!({})),
+            ("channel.unarchive", json!({})),
+            ("channel.delete", json!({})),
+            ("channel.restore", json!({})),
+            ("channel.set_permission", json!({"target_type":"role","target_id":"mod","allow":["attach"],"deny":[]})),
+            (
+                "message.send",
+                json!({"channel_id":"chg_general","authors":["mem_kai"],"text":"Morning, all.",
+                "entities":[{"type":"bold","offset":0,"length":7}],
+                "segments":[{"offset":0,"length":12,"authors":["mem_kai"]}],"cw":"food","tags":["notes"],
+                "visibility":{"mode":"private"},"attachments":["att_1"],"sent_offline":false,"kind":"text",
+                "mentions":[{"type":"member","id":"mem_june"}],"reply_to":"msg_0"}),
+            ),
+            (
+                "message.send",
+                json!({"channel_id":"chg_general","authors":["mem_kai"],"text":"Soup or rice?","entities":[],
+                "poll":{"question":"Dinner?","options":[{"id":"a","text":"Soup"},{"id":"b","text":"Rice"}],
+                "multiple":false,"closes_at":1790003600000i64}}),
+            ),
+            (
+                "message.send",
+                json!({"channel_id":"chg_handover","authors":["mem_kai"],"text":"Handing over.","entities":[],
+                "handover":{"deliver":"next_switch","checklist":[{"id":"keys","text":"Lock the door"},
+                {"id":"meds","text":"Evening meds"}]}}),
+            ),
+            (
+                "message.send",
+                json!({"channel_id":"chg_general","authors":["mem_kai"],"text":"hi","entities":[],
+                "quote":{"message_id":"msg_2","offset":0,"length":7,"text":"Morning","entities":[]}}),
+            ),
+            (
+                "message.send",
+                json!({"channel_id":"chg_general","authors":["mem_kai"],"text":"Look","entities":[],
+                "quote":{"items":[{"message_id":"msg_3","channel_name":"art","authors":["mem_june"],
+                "text":"a drawing","entities":[],"occurred_at":1790000000000i64,"offset":0,"length":9,
+                "attachments":[{"id":"att_2","blob_hash":"h5","thumb_blob_hash":"h6","filename":"drawing.png",
+                "mime":"image/png","size":1024,"alt_text":"A sketch","is_spoiler":false}]}]}}),
+            ),
+            (
+                "message.forward",
+                json!({"channel_id":"chg_notes","authors":["mem_kai"],"text":"Saving this.","entities":[],
+                "segments":[{"offset":0,"length":12,"authors":["mem_kai"]}],"cw":null,"tags":[],
+                "reply_to":null,"visibility":null,"attachments":["att_3"],"sent_offline":false,"kind":"text",
+                "mentions":[],"forward_of_id":"msg_4",
+                "forward_snapshot":[{"message_id":"msg_4","channel_name":"general","authors":["mem_june"],
+                "text":"a thought","entities":[],"occurred_at":1790000000000i64,"offset":0,"length":8,
+                "attachments":[{"id":"att_4","blob_hash":"h7","thumb_blob_hash":"h8","filename":"note.txt",
+                "mime":"text/plain","size":12,"alt_text":"","is_spoiler":true}]}]}),
+            ),
+            (
+                "message.forward",
+                json!({"channel_id":"chg_notes","authors":["mem_kai"],"text":"Vote!","entities":[],
+                "poll":{"question":"Dinner?","options":[{"id":"a","text":"Soup"},{"id":"b","text":"Rice"}],
+                "multiple":true,"closes_at":1790003600000i64},
+                "quote":{"message_id":"msg_5","offset":0,"length":1,"text":"x","entities":[]},
+                "forward_of_id":"msg_5","forward_snapshot":[]}),
+            ),
+            (
+                "message.forward",
+                json!({"channel_id":"chg_notes","authors":["mem_kai"],"text":"Look","entities":[],
+                "quote":{"items":[{"message_id":"msg_6","channel_name":"art","authors":["mem_june"],
+                "text":"a sketch","entities":[],"occurred_at":1790000000000i64,"offset":0,"length":8,
+                "attachments":[{"id":"att_6","blob_hash":"h13","thumb_blob_hash":"h14","filename":"sketch.png",
+                "mime":"image/png","size":64,"alt_text":"","is_spoiler":false}]}]},
+                "forward_of_id":"msg_6","forward_snapshot":[]}),
+            ),
+            (
+                "message.edit",
+                json!({"message_id":"msg_1","text":"Morning, all!","entities":[],
+                "segments":[{"offset":0,"length":13,"authors":["mem_kai"]}],"cw":null,"mentions":[]}),
+            ),
+            ("message.delete", json!({"message_id":"msg_1"})),
+            ("message.restore", json!({"message_id":"msg_1"})),
+            ("message.pin", json!({"message_id":"msg_1"})),
+            ("message.unpin", json!({"message_id":"msg_1"})),
+            ("handover.ack", json!({"message_id":"msg_9","member_id":"mem_kai"})),
+            ("checklist.set", json!({"message_id":"msg_9","item_id":"keys","done":true,"member_id":"mem_kai"})),
+            ("reaction.add", json!({"target_type":"message","target_id":"msg_1","emoji":"🫂","member_id":"mem_kai"})),
+            (
+                "reaction.remove",
+                json!({"target_type":"message","target_id":"msg_1","emoji":"🫂","member_id":"mem_kai"}),
+            ),
+            (
+                "read.mark",
+                json!({"channel_id":"chg_general","message_id":"msg_1","message_at":1790000000000i64,
+                "reader_member_id":"mem_kai"}),
+            ),
+            (
+                "read.set",
+                json!({"channel_id":"chg_general","message_id":"msg_1","message_at":1790000000000i64,
+                "reader_member_id":"mem_kai"}),
+            ),
+            (
+                "attachment.create",
+                json!({"blob_hash":"h9","thumb_blob_hash":"h10","filename":"photo.jpg","mime":"image/jpeg",
+                "size":20480,"width":1024,"height":768,"duration_ms":3200,"alt_text":"A lamp",
+                "waveform":"AAAA","is_spoiler":false,"file_key":"env6"}),
+            ),
+            ("attachment.set", json!({"alt_text":"A brighter lamp","is_spoiler":true})),
+            (
+                "post.create",
+                json!({"kind":"entry","authors":["mem_kai"],"title":"A morning","text":"Sun through the blinds.",
+                "entities":[],"mood":"calm","tags":["journal"],"cw":null,"visibility":{"mode":"private"},
+                "reply_to":"pst_0","quote":{"post_id":"pst_2"},"repost_of":"pst_3","attachments":["att_5"],
+                "poll":{"question":"Tea?","options":[{"id":"a","text":"Yes"},{"id":"b","text":"No"}],
+                "multiple":false,"closes_at":1790003600000i64},"alerts":"delayed",
+                "mentions":[{"type":"member","id":"mem_june"}],
+                "keys":{"kid_item":[["kid_audience","wrap"]]},
+                "author_cards":[{"of_type":"member","of_id":"mem_kai","card":"env7"}]}),
+            ),
+            (
+                "post.edit",
+                json!({"post_id":"pst_1","title":"A morning","text":"Sun through the blinds, again.",
+                "entities":[],"mood":null,"tags":[],"cw":null,"mentions":[],
+                "keys":{"kid_item":[["kid_audience","wrap2"]]}}),
+            ),
+            ("post.delete", json!({})),
+            ("post.restore", json!({})),
+            (
+                "post.set_visibility",
+                json!({"visibility":{"mode":"friends"},"keys":{"kid_item":[["kid_friends","wrap3"]]}}),
+            ),
+            ("post.react", json!({"target_type":"post","target_id":"pst_1","emoji":"💜","member_id":"mem_kai"})),
+            ("post.unreact", json!({"target_type":"post","target_id":"pst_1","emoji":"💜","member_id":"mem_kai"})),
+            (
+                "post.attachment",
+                json!({"blob_hash":"h11","thumb_blob_hash":"h12","filename":"page.png","mime":"image/png",
+                "size":4096,"width":800,"height":600,"duration_ms":null,"alt_text":"A page",
+                "waveform":null,"is_spoiler":false,"file_key":"env8"}),
+            ),
+            (
+                "draft.set",
+                json!({"context":"chg_general","authors":["mem_kai"],"text":"half a thought",
+                "entities":[{"type":"italic","offset":0,"length":4}]}),
+            ),
+            ("draft.delete", json!({})),
+            ("highlight.add", json!({"profile_member_id":"mem_kai","post_id":"pst_1"})),
+            ("highlight.remove", json!({"profile_member_id":"mem_kai","post_id":"pst_1"})),
+            ("highlight.reorder", json!({"profile_member_id":"mem_kai","post_id":"pst_1","sort_key":"f0001"})),
+            ("poll.vote", json!({"member_id":"mem_kai","choices":["a"]})),
+            ("message.poll_tally", json!({"channel_id":"chg_general","counts":{"a":1,"b":0},"voters":1})),
+            ("post.poll_tally", json!({"counts":{"a":0,"b":2},"voters":1})),
+            ("message.poll_close", json!({"channel_id":"chg_general"})),
+            ("post.poll_close", json!({})),
+            ("poll.nudge", json!({"member_ids":["mem_june"],"by_member_id":"mem_kai"})),
+            (
+                "reltype.set",
+                json!({"name":"partner","inverse_name":"partner","is_symmetric":true,"color":"#AA4488",
+                "icon":"heart"}),
+            ),
+            ("reltype.delete", json!({})),
+            (
+                "relationship.set",
+                json!({"from_member_id":"mem_kai","to_kind":"member","to_id":"mem_june","to_label":null,
+                "type_id":"rel_partner","note":"Since spring.","visibility":{"mode":"friends"}}),
+            ),
+            ("relationship.delete", json!({})),
+            (
+                "list.set",
+                json!({"name":"Close friends","description":"People we trust.","visibility":{"mode":"private"}}),
+            ),
+            ("list.delete", json!({})),
+            ("list.add", json!({"member_id":"mem_june"})),
+            ("list.remove", json!({"member_id":"mem_june"})),
+            (
+                "feed.set",
+                json!({"name":"Vents","description":"Tagged vents.","query":"tag:vent or mood:tired",
+                "query_ast":{"op":"or","args":[
+                    {"op":"tag","value":"vent"},
+                    {"op":"not","arg":{"op":"mood","value":"tired"}},
+                    {"op":"and","args":[
+                        {"op":"from","from":{"type":"name","name":"kai"}},
+                        {"op":"from","from":{"type":"list","name":"close friends"}},
+                        {"op":"kind","value":"entry"},
+                        {"op":"has","value":"image"},
+                        {"op":"since","at":{"type":"ago","ms":2592000000i64}}]}]},
+                "visibility":{"mode":"private"}}),
+            ),
+            (
+                "feed.set",
+                json!({"name":"Last month","description":null,"query":"until:2026-11-01",
+                "query_ast":{"op":"until","at":{"type":"date","date":"2026-11-01"}},
+                "visibility":{"mode":"friends"}}),
+            ),
+            ("feed.delete", json!({})),
+            (
+                "bucket.set",
+                json!({"name":"Close friends","icon":"star","color":"#446688","sort_key":"g0001",
+                "ceiling":{"mode":"friends"}}),
+            ),
+            ("bucket.delete", json!({})),
+            ("bucket.assign", json!({"follower_account_id":"acc_june"})),
+            ("bucket.unassign", json!({"follower_account_id":"acc_june"})),
+            ("follow.request", json!({"follower_account_id":"acc_june","target_account_id":"acc_vayne"})),
+            ("follow.accept", json!({})),
+            ("follow.set_ceiling", json!({"ceiling":{"mode":"friends"}})),
+            (
+                "follow.set_prefs",
+                json!({"prefs":{"enabled":true,"subjects":"all","levels":["front"],"switch_outs":false,
+                "delivery":"each","digest_time":"20:00","quiet_behaviour":"hold","layers":[]}}),
+            ),
+            ("follow.end", json!({"by_account_id":"acc_june"})),
+            ("stage.save", json!({"name":"Morning pages","definition":{"post_id":"pst_1","sections":[]}})),
+            ("stage.delete", json!({})),
+            ("pref.set", json!({"device":"dev_1","key":"bookmark:pst_1","value":true})),
+            (
+                "pref.set",
+                json!({"device":"","key":"member_status:mem_kai","value":{"at":1790000000000i64,
+                "clear_on_leave":false,"audience":{"mode":"friends"},"sealed":"env9"}}),
+            ),
+            (
+                "card.set",
+                json!({"space_id":"spc_lanterns","of_type":"member","of_id":"mem_kai","card":"env10",
+                "color":"#C0694E","avatar_blob":"h15"}),
+            ),
+            (
+                "emoji.create",
+                json!({"name":"kai_wave","aliases":["wave"],"category":"Custom","blob_hash":"h13",
+                "is_animated":false}),
+            ),
+            (
+                "emoji.set",
+                json!({"name":"kai_wave","aliases":["wave","hello"],"category":"Custom","blob_hash":"h13",
+                "is_animated":true}),
+            ),
+            ("emoji.delete", json!({})),
+            ("emoji.restore", json!({})),
+        ]
+    }
+
+    /// Every payload path of every kind is classified, and every kind has a payload to check
+    /// (ENCRYPTION §2.1). A field later added to a generator or a payload fails this test until a
+    /// table entry classifies it.
+    #[test]
+    fn every_payload_path_of_every_kind_is_classified() {
+        let kinds: BTreeSet<&str> = CATALOGUE.iter().map(|spec| spec.kind).collect();
+        let ahead: BTreeSet<&str> = SEALED_AHEAD.iter().map(|(kind, _, _)| *kind).collect();
+        let mut sampled: BTreeSet<&str> = BTreeSet::new();
+        for (kind, payload) in samples() {
+            assert!(
+                kinds.contains(kind) || ahead.contains(kind),
+                "a sample of {kind}, which is neither in the catalogue nor in SEALED_AHEAD"
+            );
+            sampled.insert(kind);
+            classify(kind, &payload).unwrap_or_else(|e| panic!("{e}\npayload {payload}"));
+        }
+        let missing: Vec<&str> = kinds.difference(&sampled).copied().collect();
+        assert!(missing.is_empty(), "no payload to classify for {missing:?}");
+    }
+
+    /// No table entry is dead: every sealed and every plain path occurs in some op of its kind.
+    #[test]
+    fn every_classified_path_can_occur() {
+        let mut paths: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for (kind, payload) in samples() {
+            let classified = classify(kind, &payload).unwrap();
+            let at = paths.entry(kind).or_default();
+            at.extend(classified.sealed.into_iter().map(|(path, _)| path));
+            at.extend(classified.plain);
+        }
+        for (kind, pattern, _) in SEALED.iter().chain(SEALED_AHEAD) {
+            let occurs = paths.get(kind).is_some_and(|p| p.iter().any(|path| matches_entry(kind, pattern, path)));
+            assert!(occurs, "SEALED names {kind} {pattern}, which no payload of that kind can carry");
+        }
+        for (kind, pattern) in PLAIN_PATHS {
+            let occurs = paths.get(kind).is_some_and(|p| p.iter().any(|path| matches_entry(kind, pattern, path)));
+            assert!(occurs, "PLAIN_PATHS names {kind} {pattern}, which no payload of that kind can carry");
+        }
+    }
+
+    /// A field a create/set kind may carry is classified for the kind that carries it (`*.set`
+    /// shares its create kind's list, minus the create-only fields).
+    #[test]
+    fn every_settable_field_is_classified() {
+        for spec in CATALOGUE {
+            for field in spec.fields {
+                let covered = SEALED
+                    .iter()
+                    .map(|(kind, path, _)| (*kind, *path))
+                    .chain(PLAIN_PATHS.iter().copied())
+                    .filter(|(kind, _)| op::spec(kind).is_some_and(|other| other.fields == spec.fields))
+                    .any(|(_, path)| path == *field || path.starts_with(&format!("{field}.")));
+                assert!(covered, "{} field {field} has no class", spec.kind);
+            }
+        }
+    }
+
+    /// §2.2's kinds that the catalogue does not have yet stay a separate list, so the day one
+    /// lands the completeness test says to move it into `SEALED`.
+    #[test]
+    fn kinds_ahead_of_the_catalogue_are_not_in_it() {
+        for (kind, path, _) in SEALED_AHEAD {
+            assert!(op::spec(kind).is_none(), "{kind} is in the catalogue now: move {kind} {path} into SEALED");
+        }
+        for (kind, _, _) in SEALED.iter().chain(SEALED_AHEAD) {
+            assert!(
+                op::spec(kind).is_some() || SEALED_AHEAD.iter().any(|(ahead, _, _)| ahead == kind),
+                "SEALED names {kind}, which is neither in the catalogue nor in SEALED_AHEAD"
+            );
+        }
+        for (kind, _) in PLAIN_PATHS {
+            assert!(
+                op::spec(kind).is_some() || SEALED_AHEAD.iter().any(|(ahead, _, _)| ahead == kind),
+                "PLAIN_PATHS names {kind}, which is neither in the catalogue nor in SEALED_AHEAD"
+            );
+        }
+    }
+
+    #[test]
+    fn a_message_quote_classifies_its_parts_apart() {
+        let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"look","entities":[],
+            "quote":{"items":[{"message_id":"m0","channel_name":"art","authors":["m2"],"text":"old",
+            "entities":[],"occurred_at":1,"offset":0,"length":3,
+            "attachments":[{"id":"a1","blob_hash":"h","filename":"page.png","mime":"image/png",
+            "size":1,"alt_text":"","is_spoiler":false}]}]}});
+        let c = classify("message.send", &payload).unwrap();
+        for path in [
+            "text",
+            "quote.items.0.text",
+            "quote.items.0.entities",
+            "quote.items.0.channel_name",
+            "quote.items.0.attachments.a1.filename",
+            "quote.items.0.attachments.a1.mime",
+        ] {
+            assert!(c.sealed.iter().any(|(p, _)| p == path), "{path} is sealed");
+        }
+        for path in [
+            "authors",
+            "quote.items.0.message_id",
+            "quote.items.0.authors",
+            "quote.items.0.attachments.a1.blob_hash",
+            "quote.items.0.attachments.a1.size",
+        ] {
+            assert!(c.plain.iter().any(|p| p == path), "{path} is plain");
+        }
+    }
+
+    #[test]
+    fn a_member_state_seals_only_its_words() {
+        let state = json!({"device":"","key":"member_status:m1","value":{"at":1,"clear_on_leave":true,
+            "audience":{"mode":"friends"},"sealed":"env"}});
+        let c = classify("pref.set", &state).unwrap();
+        assert_eq!(c.sealed, vec![("value.sealed".to_string(), KeyRule::Audience("audience"))]);
+        assert_eq!(
+            c.plain,
+            vec!["device", "key", "value.at", "value.audience", "value.clear_on_leave"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        );
+        let pref = json!({"device":"","key":"bookmark:p1","value":true});
+        let c = classify("pref.set", &pref).unwrap();
+        assert_eq!(c.sealed, vec![("value".to_string(), KeyRule::Private)]);
+    }
+
+    #[test]
+    fn a_feed_seals_word_operands_at_any_depth() {
+        let payload = json!({"name":"x","description":null,"query":"tag:vent","visibility":{"mode":"private"},
+            "query_ast":{"op":"and","args":[{"op":"tag","value":"vent"},
+                {"op":"kind","value":"entry"},{"op":"from","from":{"type":"name","name":"kai"}}]}});
+        let c = classify("feed.set", &payload).unwrap();
+        let sealed: Vec<&str> = c.sealed.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(
+            sealed,
+            vec!["description", "name", "query", "query_ast.args.0.value", "query_ast.args.2.from.name"]
+        );
+        let plain: Vec<&str> = c.plain.iter().map(String::as_str).collect();
+        assert!(plain.contains(&"query_ast.args.1.value"), "a kind node's value is plain: {plain:?}");
+        assert!(plain.contains(&"query_ast.args.2.from.type"));
+    }
+
+    #[test]
+    fn an_unclassified_path_is_an_error() {
+        let err = classify("member.set", &json!({"nickname":"Kai"})).unwrap_err();
+        assert!(err.contains("nickname"), "{err}");
+        assert!(classify("not.a.kind", &json!({})).is_err());
+    }
+}

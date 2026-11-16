@@ -8,6 +8,7 @@
 pub mod ad;
 #[cfg(feature = "seal")]
 pub mod cipher;
+pub mod classes;
 pub mod enc;
 pub mod envelope;
 pub mod error;
@@ -15,3 +16,6 @@ pub mod file;
 pub mod pad;
 
 pub use error::{Error, Result};
+
+/// ENCRYPTION §2's classes, at `seal::SEALED` as §2.1 names them.
+pub use classes::{Classified, KeyRule, PLAIN_PATHS, SEALED, SEALED_AHEAD, classify};
