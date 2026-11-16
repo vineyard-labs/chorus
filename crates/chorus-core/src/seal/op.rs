@@ -31,7 +31,9 @@ pub struct Slot {
     pub bound: Vec<(String, String)>,
     /// `seal::ad::ad` over the coordinates and the bound values (§3.3).
     pub ad: Vec<u8>,
-    /// The padded plaintext to encrypt (§3.4).
+    /// The padded plaintext to encrypt (§3.4). `cipher::seal_k`/`seal_w` pad their own input, so a
+    /// caller that seals *these bytes* must not use them; pass the value's canonical JSON text
+    /// (or unpad this first, as the property test does).
     pub plain: Vec<u8>,
 }
 

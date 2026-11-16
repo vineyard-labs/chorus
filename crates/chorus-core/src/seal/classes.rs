@@ -41,7 +41,7 @@
 
 use serde_json::{Map, Value};
 
-use super::ad;
+use super::{ad, envelope};
 use crate::op;
 
 /// Which key seals a value (ENCRYPTION §2.1, §4).
@@ -809,9 +809,11 @@ fn plain_keys(value: &Value) -> Result<(), String> {
         Value::Array(items) => {
             for item in items {
                 if let Some(id) = item.get("id").and_then(Value::as_str)
-                    && (id.contains('.') || id.contains('*'))
+                    && (id.is_empty() || id.contains('.') || id.contains('*'))
                 {
-                    return Err(format!("a payload element id must not contain '.' or '*': {id:?}"));
+                    return Err(format!(
+                        "a payload element id must be non-empty and must not contain '.' or '*': {id:?}"
+                    ));
                 }
                 plain_keys(item)?;
             }
@@ -963,8 +965,9 @@ fn walk_query_node(kind: &str, path: &str, value: &Value, out: &mut Classified) 
         match *key {
             "value" => {
                 // the one path whose class the node's own `op` decides; a word is a string and a
-                // flag a bool, never a nested object
-                if !(child.is_string() || child.is_boolean()) {
+                // flag a bool, and an envelope is a sealed word (§8.3: a reader classifies a
+                // sealed op too), never a nested object
+                if !(child.is_string() || child.is_boolean() || envelope::looks_sealed(child)) {
                     return Err(bad(&format!("{op}'s value is not a word")));
                 }
                 if word {
@@ -997,7 +1000,7 @@ fn walk_query_node(kind: &str, path: &str, value: &Value, out: &mut Classified) 
                     {
                         return Err(format!("{kind}: no class for payload path {at}"));
                     }
-                    if inner.is_object() || inner.is_array() {
+                    if (inner.is_object() || inner.is_array()) && !envelope::looks_sealed(inner) {
                         return Err(bad(&format!("from.{part} is not a word")));
                     }
                     if sealed_rule(kind, &at, PrefClass::default()).is_some() {
@@ -1902,6 +1905,7 @@ mod tests {
             json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"quote.text":"secret"}),
             json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"quote":{"text.ok":"secret"}}),
             json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"poll":{"options":[{"id":"a.b","text":"x"}]}}),
+            json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"poll":{"options":[{"id":"","text":"x"}]}}),
             json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"cw*":"x"}),
             // a nested alias inside a forward snapshot
             json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
