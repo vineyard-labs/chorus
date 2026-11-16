@@ -86,4 +86,44 @@ mod tests {
         let long = "x".repeat(65_536);
         assert_eq!(ad(&at, &[("n", long.as_str())]).unwrap_err().code(), "too_long");
     }
+
+    #[test]
+    fn lengths_are_bytes_not_characters() {
+        // "space:é" is 6 + 2 = 8 bytes, and the bound value "\"é\"" is 1 + 2 + 1 = 4
+        let at = Coordinates { scope: "space:é", table: "t", row: "r", path: "p" };
+        let got = ad(&at, &[("n", "\"é\"")]).unwrap();
+        let mut want = b"chorus-seal/1\0".to_vec();
+        for (x, len) in [("space:é", 8u16), ("t", 1), ("r", 1), ("p", 1)] {
+            want.extend_from_slice(&len.to_be_bytes());
+            want.extend_from_slice(x.as_bytes());
+        }
+        want.extend_from_slice(&[0, 1, 0, 1, b'n', 0, 4]);
+        want.extend_from_slice("\"é\"".as_bytes());
+        assert_eq!(got, want);
+        // a bound name with multi-byte UTF-8 is length-prefixed in bytes too
+        let got = ad(&at, &[("名", r#""1""#)]).unwrap();
+        assert_eq!(&got[got.len() - 10..], &[0, 3, 0xe5, 0x90, 0x8d, 0, 3, b'"', b'1', b'"']);
+    }
+
+    #[test]
+    fn the_bound_count_is_u16_and_never_truncated() {
+        let at = Coordinates { scope: "s", table: "t", row: "r", path: "p" };
+        let most: Vec<(&str, &str)> = vec![("n", "null"); 65_535];
+        let got = ad(&at, &most).unwrap();
+        assert_eq!(&got[26..28], &65_535u16.to_be_bytes());
+        let more: Vec<(&str, &str)> = vec![("n", "null"); 65_536];
+        assert_eq!(ad(&at, &more).unwrap_err().code(), "too_long");
+    }
+
+    #[test]
+    fn bound_values_are_the_four_documented_kinds() {
+        for ok in [r#""text""#, "12", "null", r#"["a","b"]"#, "[]"] {
+            assert!(bound_text(&serde_json::from_str(ok).unwrap()).is_ok(), "{ok}");
+        }
+        for bad in ["1.5", "1e3", "-0.0", "9007199254740992", "true", r#"{"a":1}"#, r#"[["a"]]"#, "[1]"] {
+            assert_eq!(bound_text(&serde_json::from_str(bad).unwrap()).unwrap_err().code(), "bad_input", "{bad}");
+        }
+        assert_eq!(bound_text(&serde_json::json!("x")).unwrap(), r#""x""#);
+        assert_eq!(bound_text(&serde_json::json!(9007199254740991i64)).unwrap(), "9007199254740991");
+    }
 }
