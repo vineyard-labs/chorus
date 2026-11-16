@@ -282,7 +282,14 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   device's `clock_offset_ms` is untouched) and `a_panicking_dispatch_closes_the_socket_cleanly`
   (a test hook makes one hello's dispatch panic; the client receives a close frame instead of a
   reset). The first fails without the cancel, the second without the clean close.
+- G3b 5b.3 (review of `f15d9fda`): **two handlers no longer do file IO on the async worker.**
+  `server_info` read (or created) the Chorus Home certificate there; it now does that in
+  `spawn_blocking`, once per data directory (the certificate cannot change while the server runs;
+  the cache is keyed by the data directory because a test process serves several instances).
+  `android_latest` read `chorus.json` there; it now does that in `spawn_blocking` and caches the
+  answer for a minute, so a burst of update checks costs one read.
 - HTTP push/pull sync fallback is specified in SYNC.md but not implemented.
+
 
 - G3b 5b.1 (review of `f15d9fda`): **a read that needs the writer no longer holds its Read permit.**
   `Guard::promote` gives the lane back (`app::work::release_read_lane`; the permit lives in a

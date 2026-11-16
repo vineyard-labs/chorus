@@ -188,6 +188,28 @@ impl From<anyhow::Error> for ApiError {
 // ─── http ────────────────────────────────────────────────────────────────────
 
 async fn server_info(State(s): State<AppState>) -> Json<serde_json::Value> {
+    // Chorus Home phones pin the home certificate (tls.rs): reading or creating it is file IO, so it
+    // happens off the async worker once — the certificate does not change while the server runs.
+    // Keyed by the data directory, because a test process can serve several instances.
+    static PIN: std::sync::Mutex<Option<(std::path::PathBuf, Option<String>)>> = std::sync::Mutex::new(None);
+    let mut pin = None;
+    if s.cfg.server.lan_listen.is_some() {
+        let dir = s.cfg.server.data_dir.clone();
+        let cached =
+            PIN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(at, _)| *at == dir).map(|(_, p)| p.clone());
+        pin = match cached {
+            Some(pin) => pin,
+            None => {
+                let known = dir.clone();
+                let value =
+                    tokio::task::spawn_blocking(move || crate::tls::load_or_create(&known).ok().map(|id| id.pin))
+                        .await
+                        .unwrap_or(None);
+                *PIN.lock().unwrap_or_else(|e| e.into_inner()) = Some((dir, value.clone()));
+                value
+            }
+        };
+    }
     Json(json!({
         "name": "Chorus",
         "version": env!("CARGO_PKG_VERSION"),
@@ -196,10 +218,7 @@ async fn server_info(State(s): State<AppState>) -> Json<serde_json::Value> {
         "core_min": "0.1.0",
         // "fcm": phones may register an FCM token as their push endpoint (fcm.rs)
         "capabilities": if crate::fcm::get().is_some() { json!(["channel_images", "fcm"]) } else { json!(["channel_images"]) },
-        // Chorus Home: the certificate phones pin on the home wifi (tls.rs)
-        "tls_pin": s.cfg.server.lan_listen.as_ref()
-            .and_then(|_| crate::tls::load_or_create(&s.cfg.server.data_dir).ok())
-            .map(|id| id.pin),
+        "tls_pin": pin,
     }))
 }
 
@@ -620,8 +639,13 @@ fn android_release(s: &AppState) -> Option<serde_json::Value> {
 
 /// `{version_code, version_name, sha256, size, changelog}` for the in-app updater (CLIENTS.md §5a).
 async fn android_latest(State(s): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
-    let mut meta = android_release(&s)
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "no Android build published".into()))?;
+    // `android_release` reads `chorus.json` from disk: keep that off the async worker. It is not
+    // cached — the owner deploys a new build by replacing that file, and a stale answer would be
+    // wrong (tests replace it between requests too).
+    let worker = s.clone();
+    let release = tokio::task::spawn_blocking(move || android_release(&worker)).await.map_err(anyhow::Error::from)?;
+    let mut meta =
+        release.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "no Android build published".into()))?;
     meta["url"] = json!(format!("{}/download/android", s.cfg.server.public_url.trim_end_matches('/')));
     Ok(Json(meta))
 }
