@@ -186,8 +186,11 @@ export function parseEnvelope(value: unknown): SwEnvelope {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new SwError('bad_envelope');
   const o = value as Record<string, unknown>;
   const version = o['$s'];
-  if (typeof version !== 'number' || !Number.isInteger(version) || version < 0) throw new SwError('bad_envelope');
-  if (version !== 1) throw new SwError('newer_version');
+  // `$s` is a JSON integer: 1 is this version, greater is `newer_version`, anything else is
+  // malformed (§3.1) — including 0, which is older, not newer.
+  if (typeof version !== 'number' || !Number.isSafeInteger(version)) throw new SwError('bad_envelope');
+  if (version > 1) throw new SwError('newer_version');
+  if (version !== 1) throw new SwError('bad_envelope');
   for (const key of Object.keys(o)) if (!ENVELOPE_KEYS.has(key)) throw new SwError('bad_envelope');
   const text = (key: string): string => {
     const v = o[key];

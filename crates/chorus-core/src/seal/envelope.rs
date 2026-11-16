@@ -58,7 +58,9 @@ impl Envelope {
             None => return Err(bad("no $s")),
             Some(s) => match s.as_u64() {
                 Some(VERSION) => {}
-                Some(other) => return Err(Error::NewerVersion(other)),
+                // only a version *newer* than this build is "needs a newer Chorus"; 0 is not
+                Some(other) if other > VERSION => return Err(Error::NewerVersion(other)),
+                Some(_) => return Err(bad("$s is not a version this build can read")),
                 None => return Err(bad("$s is not a version number")),
             },
         }
@@ -185,6 +187,19 @@ mod tests {
                 o.insert("$s".into(), json!(2));
             }),
             "newer_version"
+        );
+        // 0 is older than this build: a malformed envelope, not "needs a newer Chorus"
+        assert_eq!(
+            with(&|o| {
+                o.insert("$s".into(), json!(0));
+            }),
+            "bad_envelope"
+        );
+        assert_eq!(
+            with(&|o| {
+                o.insert("$s".into(), json!(-1));
+            }),
+            "bad_envelope"
         );
         assert_eq!(
             with(&|o| {

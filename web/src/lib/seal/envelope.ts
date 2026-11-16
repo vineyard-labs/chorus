@@ -52,8 +52,11 @@ export function parseEnvelope(value: unknown): ParsedEnvelope {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new SealError('bad_envelope');
   const o = value as Record<string, unknown>;
   const version = o['$s'];
-  if (typeof version !== 'number' || !Number.isInteger(version) || version < 0) throw new SealError('bad_envelope');
-  if (version !== 1) throw new SealError('newer_version');
+  // `$s` is a JSON integer; 1 is this version, anything greater is "needs a newer Chorus",
+  // anything else (0, negative, a fraction, a string) is a malformed envelope (§3.1).
+  if (typeof version !== 'number' || !Number.isSafeInteger(version)) throw new SealError('bad_envelope');
+  if (version > 1) throw new SealError('newer_version');
+  if (version !== 1) throw new SealError('bad_envelope');
   for (const key of Object.keys(o)) {
     if (!ENVELOPE_KEYS.has(key)) throw new SealError('bad_envelope');
   }
