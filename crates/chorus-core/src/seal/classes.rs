@@ -786,6 +786,37 @@ fn pref_class(kind: &str, payload: &Map<String, Value>) -> PrefClass {
     PrefClass { member_state: key.starts_with(crate::member_state::KEY_PREFIX), server_read: server_reads_pref(key) }
 }
 
+/// No object key or array element `id` may contain `.` or `*` (§2.1's paths are dot-separated, and
+/// `*` is the table's element wildcard): `{"quote.text": "x"}` would report the sealed path
+/// `quote.text` without being the same value as `{"quote":{"text":"x"}}`, and a consumer that
+/// resolves paths by splitting on dots would silently drop it. Refused before classifying, so no
+/// value can hide behind an aliased path.
+fn plain_keys(value: &Value) -> Result<(), String> {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                if key.contains('.') || key.contains('*') {
+                    return Err(format!("a payload key must not contain '.' or '*': {key:?}"));
+                }
+                plain_keys(child)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Some(id) = item.get("id").and_then(Value::as_str)
+                    && (id.contains('.') || id.contains('*'))
+                {
+                    return Err(format!("a payload element id must not contain '.' or '*': {id:?}"));
+                }
+                plain_keys(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The sealed and plain paths of one op's payload (ENCRYPTION §2.2). An unclassified path is an
 /// error naming it: the tables and the completeness test keep that from happening for a kind this
 /// core knows.
@@ -800,6 +831,7 @@ pub fn classify(kind: &str, payload: &Value) -> Result<Classified, String> {
     let Some(obj) = payload.as_object() else {
         return Err("the payload must be an object".to_string());
     };
+    plain_keys(payload)?;
     let prefs = pref_class(kind, obj);
     for (key, value) in obj {
         walk(kind, key, value, prefs, &mut out)?;
@@ -1655,6 +1687,30 @@ mod tests {
         let err = classify("member.set", &json!({"nickname":"Kai"})).unwrap_err();
         assert!(err.contains("nickname"), "{err}");
         assert!(classify("not.a.kind", &json!({})).is_err());
+    }
+
+    /// §2.1: a path is dot-separated, so a key that holds a dot (or the `*` wildcard) would alias
+    /// another path; an object with such a key is refused before anything is classified.
+    #[test]
+    fn a_dotted_or_wildcard_key_or_id_is_refused() {
+        for payload in [
+            json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"quote.text":"secret"}),
+            json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"quote":{"text.ok":"secret"}}),
+            json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"poll":{"options":[{"id":"a.b","text":"x"}]}}),
+            json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"cw*":"x"}),
+            // a nested alias inside a forward snapshot
+            json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+                "forward_snapshot":[{"message_id":"m0","channel_name":"art","text.x":"secret"}]}),
+        ] {
+            assert!(
+                classify("message.send", &payload).is_err() || classify("message.forward", &payload).is_err(),
+                "{payload}"
+            );
+        }
+        // a dot in a *value* is fine: text, a url, a display name
+        let ok = json!({"channel_id":"ch1","authors":["m1"],"text":"a.b","entities":[],
+            "quote":{"message_id":"m0","offset":0,"length":3,"text":"a.b","entities":[]}});
+        assert!(classify("message.send", &ok).is_ok());
     }
 
     /// §2.2: a preference the server reads keeps its value plain, so the server can enforce the

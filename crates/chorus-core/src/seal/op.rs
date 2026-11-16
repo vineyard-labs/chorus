@@ -37,8 +37,18 @@ pub struct Slot {
 
 /// The sealed paths of this payload that hold a value, in classify's order (§2.2). A `null` is
 /// absent (§3.6).
-fn present(classified: &classes::Classified, payload: &Value) -> Vec<(String, KeyRule)> {
-    classified.sealed.iter().filter(|(path, _)| at(payload, path).is_some_and(|v| !v.is_null())).cloned().collect()
+fn present(kind: &str, classified: &classes::Classified, payload: &Value) -> Result<Vec<(String, KeyRule)>, String> {
+    let mut out = Vec::with_capacity(classified.sealed.len());
+    for (path, rule) in &classified.sealed {
+        let Some(value) = at(payload, path) else {
+            // a path a consumer cannot find is exactly how a value would stay plain: refuse it
+            return Err(format!("{kind}: the sealed path {path} cannot be resolved in the payload"));
+        };
+        if !value.is_null() {
+            out.push((path.clone(), *rule));
+        }
+    }
+    Ok(out)
 }
 
 /// What to seal in this op: a slot for every sealed path present (§3.3). `created` is the creating
@@ -46,7 +56,7 @@ fn present(classified: &classes::Classified, payload: &Value) -> Vec<(String, Ke
 pub fn plan(op: OpParts<'_>, created: Option<&Value>) -> Result<Vec<Slot>, String> {
     let classified = classes::classify(op.kind, op.payload)?;
     let mut slots = Vec::with_capacity(classified.sealed.len());
-    for (path, rule) in present(&classified, op.payload) {
+    for (path, rule) in present(op.kind, &classified, op.payload)? {
         let value = at(op.payload, &path).ok_or_else(|| format!("{}: {path} is not in the payload", op.kind))?;
         let coordinates = classes::coordinates(op, &path)?;
         let bound = classes::bound_values_opt(op.kind, op.account_id, op.payload, &path, created)?;
@@ -62,7 +72,7 @@ pub fn plan(op: OpParts<'_>, created: Option<&Value>) -> Result<Vec<Slot>, Strin
 /// can never be left plain by mistake, and no envelope can be put at a path that is not sealed.
 pub fn finish(kind: &str, payload: &Value, sealed: &[(String, Value)]) -> Result<Value, String> {
     let classified = classes::classify(kind, payload)?;
-    let want = present(&classified, payload);
+    let want = present(kind, &classified, payload)?;
     let mut seen: Vec<&str> = Vec::with_capacity(sealed.len());
     for (path, envelope) in sealed {
         if seen.contains(&path.as_str()) {
@@ -105,7 +115,7 @@ pub fn open(
     };
     let mut failures: Vec<(String, &'static str)> = Vec::new();
     let mut opened: Vec<(String, Value)> = Vec::new();
-    for (path, _) in present(&classified, op.payload) {
+    for (path, _) in present(op.kind, &classified, op.payload).map_err(|_| vec![(String::new(), "bad_input")])? {
         let Some(value) = at(op.payload, &path) else { continue };
         if !envelope::looks_sealed(value) {
             failures.push((path, "must_seal"));
@@ -191,7 +201,10 @@ pub fn check(kind: &str, payload: &Value) -> Vec<(String, &'static str)> {
         return vec![(String::new(), "bad_input")];
     };
     let mut failures: Vec<(String, &'static str)> = Vec::new();
-    for (path, _) in present(&classified, payload) {
+    for (path, _) in match present(kind, &classified, payload) {
+        Ok(p) => p,
+        Err(_) => return vec![(String::new(), "bad_input")],
+    } {
         let Some(value) = at(payload, &path) else { continue };
         if !envelope::looks_sealed(value) {
             failures.push((path, "must_seal"));
@@ -435,6 +448,26 @@ mod tests {
         let failures = open(parts("message.edit", "space:s1", Some("msg1"), &sealed), None, resolve_all).unwrap_err();
         assert_eq!(failures.len(), 2);
         assert!(failures.iter().all(|(_, code)| *code == "open_failed"), "{failures:?}");
+    }
+
+    /// A key that aliases a sealed path (a literal dot) must never become a slot that cannot be
+    /// resolved and is silently dropped: the op is refused instead.
+    #[test]
+    fn an_aliased_sealed_path_is_refused_not_dropped() {
+        let aliased = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+            "quote.text":"secret",
+            "quote":{"message_id":"m0","offset":0,"length":1,"text":"x","entities":[]}});
+        assert!(classes::classify("message.send", &aliased).is_err());
+        assert!(plan(parts("message.send", "space:s1", Some("msg1"), &aliased), None).is_err());
+        assert!(finish("message.send", &aliased, &[]).is_err());
+        assert_eq!(check("message.send", &aliased), vec![(String::new(), "bad_input")]);
+        let failures = open(parts("message.send", "space:s1", Some("msg1"), &aliased), None, resolve_all).unwrap_err();
+        assert_eq!(failures, vec![(String::new(), "bad_input")]);
+        // the same alias nested inside a forward snapshot
+        let snapshot = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+            "forward_of_id":"m0","forward_snapshot":[{"message_id":"m0","authors":[],"occurred_at":1,
+            "text":"a","entities":[],"text.x":"secret"}]});
+        assert!(plan(parts("message.forward", "space:s1", Some("msg2"), &snapshot), None).is_err());
     }
 
     #[test]
