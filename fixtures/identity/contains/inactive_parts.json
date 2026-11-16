@@ -43,10 +43,10 @@
         "counted": {
           "here": [],
           "edges": {
-            "act": [{ "from": "fern", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
-            "posts": [{ "from": "garden", "to": "fern", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
-            "see": [{ "from": "fern", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
-            "side": [{ "from": "fern", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }]
+            "act": [{ "from": "fern", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "posts": [{ "from": "garden", "to": "fern", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "see": [{ "from": "fern", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "side": [{ "from": "fern", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }]
           },
           "shown": [],
           "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }

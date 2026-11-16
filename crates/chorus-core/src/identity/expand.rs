@@ -53,6 +53,9 @@ pub struct Edge {
     /// only `Counted`, so the type travels with the edge.
     pub reltype: String,
     pub kind: EdgeKind,
+    /// The deciding type's `transitive` flag (§5.1): §5.3 step 5 lets a path use at most one edge
+    /// whose flag is false.
+    pub transitive: bool,
 }
 
 /// §1.3.
@@ -211,10 +214,10 @@ pub enum Walk {
 }
 
 /// §5.3 step 5, breadth-first from `seeds`: a member joins the pool when a path of `effect`'s
-/// edges joins it to a seeded member, in [`Walk`]'s direction. Reasons carry the shortest chain,
-/// read from the member to the seed (`Against`) or from the seed to the member (`With`). Step 4
-/// leaves one edge per (effect, from, to), so ties break by member id, the order edges are stored
-/// in.
+/// edges joins it to a seeded member, in [`Walk`]'s direction, using **at most one** edge whose
+/// type is not transitive. Reasons carry the shortest chain, read from the member to the seed
+/// (`Against`) or from the seed to the member (`With`). Step 4 leaves one edge per (effect, from,
+/// to), so ties break by member id, the order edges are stored in.
 pub fn reach(seeds: &Pool, effect: Effect, edges: &[Edge], walk: Walk) -> Pool {
     let mut out: Pool = seeds.to_vec();
     if out.is_empty() || edges.is_empty() {
@@ -229,17 +232,23 @@ pub fn reach(seeds: &Pool, effect: Effect, edges: &[Edge], walk: Walk) -> Pool {
         };
         next.entry(key).or_default().push(e);
     }
-    let mut seen: BTreeSet<String> = out.iter().map(|(id, _)| id.clone()).collect();
-    let mut at = 0;
-    while at < out.len() {
-        let (id, why) = out[at].clone();
-        at += 1;
-        for e in next.get(id.as_str()).map(Vec::as_slice).unwrap_or(&[]) {
+    let mut in_pool: BTreeSet<String> = out.iter().map(|(id, _)| id.clone()).collect();
+    // A member can be reached without and with its one non-transitive edge; both states must be
+    // walked, because only the second can go no further.
+    let mut seen: BTreeSet<(String, bool)> = seeds.iter().map(|(id, _)| (id.clone(), false)).collect();
+    let mut queue: std::collections::VecDeque<(String, bool, Vec<Reason>)> =
+        seeds.iter().map(|(id, why)| (id.clone(), false, why.clone())).collect();
+    while let Some((node, used, why)) = queue.pop_front() {
+        for e in next.get(node.as_str()).map(Vec::as_slice).unwrap_or(&[]) {
+            if used && !e.transitive {
+                continue; // the one non-transitive edge is spent
+            }
+            let reached = used || !e.transitive;
             let member = match walk {
                 Walk::Against => &e.from,
                 Walk::With => &e.to,
             };
-            if !seen.insert(member.clone()) {
+            if !seen.insert((member.clone(), reached)) {
                 continue;
             }
             let reason = Reason::Edge {
@@ -260,7 +269,10 @@ pub fn reach(seeds: &Pool, effect: Effect, edges: &[Edge], walk: Walk) -> Pool {
                     chain.push(reason);
                 }
             }
-            out.push((member.clone(), chain));
+            if in_pool.insert(member.clone()) {
+                out.push((member.clone(), chain.clone()));
+            }
+            queue.push_back((member.clone(), reached, chain));
         }
     }
     out
@@ -278,6 +290,7 @@ struct Row {
     exclusive: bool,
     symmetric: bool,
     directional: bool,
+    transitive: bool,
     /// Exclusivity visit order (§5.3 step 2): (pending, seq, creation clock, row id).
     order: (bool, u64, Hlc, String),
 }
@@ -396,6 +409,7 @@ fn resolve_claims(claims: &[Claim]) -> BTreeMap<Effect, Vec<Edge>> {
             relation: c.relation.clone(),
             reltype: c.type_id.clone(),
             kind: EdgeKind::Direct,
+            transitive: c.transitive,
         });
     }
     for list in edges.values_mut() {
@@ -426,6 +440,7 @@ struct Claim {
     relation: String,
     type_id: String,
     priority: i32,
+    transitive: bool,
 }
 
 fn claim(out: &mut Vec<Claim>, row: &Row, effect: Effect, x: &str, y: &str, value: Option<bool>) {
@@ -438,6 +453,7 @@ fn claim(out: &mut Vec<Claim>, row: &Row, effect: Effect, x: &str, y: &str, valu
             relation: row.id.clone(),
             type_id: row.type_id.clone(),
             priority: row.priority,
+            transitive: row.transitive,
         });
     }
 }
@@ -485,6 +501,7 @@ fn live_rows(cfg: &Config, at: i64) -> Vec<Row> {
             exclusive: ty.exclusive,
             symmetric: ty.is_symmetric,
             directional: ty.directional,
+            transitive: ty.transitive,
             order: row_order(&r),
         });
     }
@@ -508,6 +525,7 @@ fn live_rows(cfg: &Config, at: i64) -> Vec<Row> {
             exclusive: contains.exclusive,
             symmetric: contains.is_symmetric,
             directional: contains.directional,
+            transitive: contains.transitive,
             order: (true, 0, Hlc::default(), link.relation.clone()),
         });
     }

@@ -18,16 +18,16 @@
           "here": [],
           "edges": {
             "act": [
-              { "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct" }
+              { "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct", "transitive": true }
             ],
             "posts": [
-              { "from": "garden", "to": "moss", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct" }
+              { "from": "garden", "to": "moss", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct", "transitive": true }
             ],
             "see": [
-              { "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct" }
+              { "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct", "transitive": true }
             ],
             "side": [
-              { "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct" }
+              { "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8", "kind": "direct", "transitive": true }
             ]
           },
           "shown": [],
@@ -93,10 +93,10 @@
         "counted": {
           "here": [],
           "edges": {
-            "act": [{ "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct" }],
-            "posts": [{ "from": "garden", "to": "fern", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct" }],
-            "see": [{ "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct" }],
-            "side": [{ "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct" }]
+            "act": [{ "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "posts": [{ "from": "garden", "to": "fern", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "see": [{ "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "side": [{ "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }]
           },
           "shown": [],
           "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
@@ -145,10 +145,10 @@
         "counted": {
           "here": [],
           "edges": {
-            "act": [{ "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct" }],
-            "posts": [{ "from": "garden", "to": "fern", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct" }],
-            "see": [{ "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct" }],
-            "side": [{ "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct" }]
+            "act": [{ "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "posts": [{ "from": "garden", "to": "fern", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "see": [{ "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "side": [{ "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }]
           },
           "shown": [],
           "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }

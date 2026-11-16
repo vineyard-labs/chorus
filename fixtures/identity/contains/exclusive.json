@@ -62,20 +62,20 @@
           "here": [],
           "edges": {
             "act": [
-              { "from": "p1", "to": "m1", "relation": "r1", "reltype": "contains", "kind": "direct" },
-              { "from": "p2", "to": "m2", "relation": "r3", "reltype": "contains", "kind": "direct" }
+              { "from": "p1", "to": "m1", "relation": "r1", "reltype": "contains", "kind": "direct", "transitive": true },
+              { "from": "p2", "to": "m2", "relation": "r3", "reltype": "contains", "kind": "direct", "transitive": true }
             ],
             "posts": [
-              { "from": "m1", "to": "p1", "relation": "r1", "reltype": "contains", "kind": "direct" },
-              { "from": "m2", "to": "p2", "relation": "r3", "reltype": "contains", "kind": "direct" }
+              { "from": "m1", "to": "p1", "relation": "r1", "reltype": "contains", "kind": "direct", "transitive": true },
+              { "from": "m2", "to": "p2", "relation": "r3", "reltype": "contains", "kind": "direct", "transitive": true }
             ],
             "see": [
-              { "from": "p1", "to": "m1", "relation": "r1", "reltype": "contains", "kind": "direct" },
-              { "from": "p2", "to": "m2", "relation": "r3", "reltype": "contains", "kind": "direct" }
+              { "from": "p1", "to": "m1", "relation": "r1", "reltype": "contains", "kind": "direct", "transitive": true },
+              { "from": "p2", "to": "m2", "relation": "r3", "reltype": "contains", "kind": "direct", "transitive": true }
             ],
             "side": [
-              { "from": "p1", "to": "m1", "relation": "r1", "reltype": "contains", "kind": "direct" },
-              { "from": "p2", "to": "m2", "relation": "r3", "reltype": "contains", "kind": "direct" }
+              { "from": "p1", "to": "m1", "relation": "r1", "reltype": "contains", "kind": "direct", "transitive": true },
+              { "from": "p2", "to": "m2", "relation": "r3", "reltype": "contains", "kind": "direct", "transitive": true }
             ]
           },
           "shown": [],

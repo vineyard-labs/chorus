@@ -52,10 +52,10 @@
         "counted": {
           "here": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
           "edges": {
-            "act": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
-            "posts": [{ "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
-            "see": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
-            "side": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }]
+            "act": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "posts": [{ "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "see": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "side": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }]
           },
           "shown": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
           "present": {
@@ -144,10 +144,10 @@
         "counted": {
           "here": [["moss", [{ "here": { "front": "acct", "layers": ["cocon"] } }]]],
           "edges": {
-            "act": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
-            "posts": [{ "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
-            "see": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
-            "side": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }]
+            "act": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "posts": [{ "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "see": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "side": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }]
           },
           "shown": [["moss", [{ "here": { "front": "acct", "layers": ["cocon"] } }]]],
           "present": {
@@ -302,10 +302,10 @@
         "counted": {
           "here": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
           "edges": {
-            "act": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
-            "posts": [{ "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
-            "see": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
-            "side": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }]
+            "act": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "posts": [{ "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "see": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "side": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }]
           },
           "shown": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
           "present": {
@@ -475,10 +475,10 @@
         "counted": {
           "here": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
           "edges": {
-            "act": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
-            "posts": [{ "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
-            "see": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
-            "side": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }]
+            "act": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "posts": [{ "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "see": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "side": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }]
           },
           "shown": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
           "present": {
