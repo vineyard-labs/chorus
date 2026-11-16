@@ -14,7 +14,7 @@ import type { Bytes } from './bytes';
 import { canonicalBytes } from './json';
 import { aesOpen, aesSeal, nonce12, unwrapWith, wrapWith } from './crypto';
 import type { SealKey } from './keys';
-import { importSecret } from './keys';
+import { importSecret, sealKeyOf } from './keys';
 import { pad, unpad } from './pad';
 import { SealError } from './errors';
 
@@ -235,8 +235,9 @@ export async function open(input: OpenInput): Promise<unknown> {
       }
       // a wrap that opens but does not carry a 32-byte content key is skipped, as core does
       if (secret.length !== KEY_LEN) continue;
-      const content = await importSecret(secret);
-      return decodeValue(await aesOpen(content.seal, env.nonce, env.ct, input.ad));
+      // the opener needs the content key's seal key only: one HKDF and one import, not a whole handle
+      const content = await sealKeyOf(secret);
+      return decodeValue(await aesOpen(content, env.nonce, env.ct, input.ad));
     }
   }
   throw new SealError(anyNamed ? 'open_failed' : 'no_key');

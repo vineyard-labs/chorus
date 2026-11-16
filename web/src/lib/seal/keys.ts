@@ -48,6 +48,15 @@ export async function importSecret(secret: Bytes): Promise<SealKey> {
 }
 
 /**
+ * The `seal` key of a 32-byte secret, without the `wrap` handle or the key id: what opening a `w`
+ * envelope needs of the content key it just unwrapped. A writer's handle carries all three; an
+ * opener that used `importSecret` would derive a kid and a wrap key it never reads.
+ */
+export async function sealKeyOf(secret: Bytes): Promise<CryptoKey> {
+  return importAesKey(await hkdf(key32(secret), 'chorus/v1/seal'), ['decrypt']);
+}
+
+/**
  * The kid a 32-byte secret has, without building a handle: identity only, no key material leaves
  * here either (`kid` is public by design, §4.9).
  */
