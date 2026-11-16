@@ -28,9 +28,11 @@
 //!   [`SERVER_READ_PREF_KEYS`]). A `member_status:<id>` value keeps `at`, `clear_on_leave` and
 //!   `audience` plain and seals the rest as one `value.sealed` (§2.2, D-159). [`classify`] reads
 //!   the op's `key`.
-//! - `feed.set.query_ast` keeps its shape and only the operand of a `text`, `tag` or `mood` node is
-//!   sealed (§6.7); [`classify`] reads each node's `op`. Its patterns (`query_ast.value`,
-//!   `query_ast.from.name`) match that field at any depth in the tree, because the AST nests.
+//! - `feed.set.query_ast` keeps its shape and only the operand of a `text`, `tag`, `mood` or `in`
+//!   node is sealed (§6.7; `in:` holds a typed channel name until a device resolves it); the node
+//!   is checked against `feed::Expr`'s shape. [`classify`] reads each node's `op`. Its patterns
+//!   (`query_ast.value`, `query_ast.from.name`) match that field at any depth in the tree, because
+//!   the AST nests.
 //!
 //! `card.set` (§4.5) and the key records (§4.8) are in §2.2 but not in the catalogue yet; the card
 //! is recorded in [`SEALED_AHEAD`] so the coordinates of its `card` value can be pinned now.
@@ -285,7 +287,9 @@ pub const SEALED: &[(&str, &str, KeyRule)] = {
         ("relationship.set", "note", Audience("visibility")),
         ("list.set", "name", Audience("visibility")),
         ("list.set", "description", Audience("visibility")),
-        // §2.2 feed.set; query_ast is a tree, so its patterns match at any depth (§6.7)
+        // §2.2 feed.set; query_ast is a tree, so its patterns match at any depth (§6.7). An `in:`
+        // operand is a typed channel name until a device resolves it to an id, so it is sealed
+        // like a `from:` name.
         ("feed.set", "name", Audience("visibility")),
         ("feed.set", "description", Audience("visibility")),
         ("feed.set", "query", Audience("visibility")),
@@ -606,8 +610,8 @@ pub const PLAIN_PATHS: &[(&str, &str)] = &[
     // §2.2 feed.set: the query tree's shape stays plain; only word operands are sealed
     ("feed.set", "visibility"),
     ("feed.set", "query_ast.op"),
-    // the same path is in SEALED: a `text`, `tag` or `mood` node's operand is sealed, and a
-    // `kind`, `has`, `in`, `reply` or `fronting` node's is plain (§6.7); the node's `op` decides
+    // the same path is in SEALED: a `text`, `tag`, `mood` or `in` node's operand is sealed, and a
+    // `kind`, `has`, `reply` or `fronting` node's is plain (§6.7); the node's `op` decides
     ("feed.set", "query_ast.value"),
     ("feed.set", "query_ast.from.type"),
     ("feed.set", "query_ast.at.type"),
@@ -850,7 +854,7 @@ fn walk(kind: &str, path: &str, value: &Value, prefs: PrefClass, out: &mut Class
         out.plain.push(path.to_string());
         return Ok(());
     }
-    if kind == "feed.set" && path == "query_ast" && value.is_object() {
+    if kind == "feed.set" && path == "query_ast" {
         return walk_query_node(kind, path, value, out);
     }
     match value {
@@ -872,39 +876,113 @@ fn walk(kind: &str, path: &str, value: &Value, prefs: PrefClass, out: &mut Class
 
 /// A `feed.set.query_ast` node (§6.7): `op` and the tree's shape are plain; only the operand of a
 /// `text`, `tag` or `mood` node is sealed.
+/// A `feed.set.query_ast` node (§6.7): `op` and the tree's shape are plain, and only the operand of
+/// a `text`, `tag`, `mood` or `in` node is sealed. `in:` holds a typed channel name until a device
+/// resolves it to an id (`feed.rs` strips only a leading `#`), so it is content like a `from:`
+/// name. The node is checked against `feed::Expr`'s shape: an operator this core does not know, an
+/// object where a word belongs, or a key the operator does not take is refused, so arbitrary JSON
+/// cannot pass as a plain query.
 fn walk_query_node(kind: &str, path: &str, value: &Value, out: &mut Classified) -> Result<(), String> {
     let Some(node) = value.as_object() else {
         return Err(format!("{kind}: {path} must be a node"));
     };
-    let word = matches!(node.get("op").and_then(Value::as_str), Some("text" | "tag" | "mood"));
-    for (key, child) in node {
-        let at = join(path, key);
-        if key == "value" {
-            // the one path whose class the node's own `op` decides
-            if word {
-                let rule = sealed_rule(kind, &at, PrefClass::default())
-                    .ok_or_else(|| format!("{kind}: no class for payload path {at}"))?;
-                out.sealed.push((at, rule));
-            } else {
-                if !plain_at(kind, &at, PrefClass::default()) {
-                    return Err(format!("{kind}: no class for payload path {at}"));
-                }
-                out.plain.push(at);
-            }
-            continue;
+    let bad = |what: &str| format!("{kind}: {path} is not a feed node: {what}");
+    let op = node.get("op").and_then(Value::as_str).ok_or_else(|| bad("no op"))?;
+    // (operator, the keys it takes besides `op`)
+    let (word, keys): (bool, &[&str]) = match op {
+        "and" | "or" => (false, &["args"]),
+        "not" => (false, &["arg"]),
+        "from" => (false, &["from"]),
+        "since" | "until" => (false, &["at"]),
+        "text" | "tag" | "mood" | "in" => (true, &["value"]),
+        "kind" | "has" | "reply" | "fronting" => (false, &["value"]),
+        other => return Err(bad(&format!("unknown op {other:?}"))),
+    };
+    for key in node.keys() {
+        if key != "op" && !keys.contains(&key.as_str()) {
+            return Err(bad(&format!("{op} does not take {key:?}")));
         }
-        if let Some(rule) = sealed_rule(kind, &at, PrefClass::default()) {
-            out.sealed.push((at, rule));
-        } else if plain_at(kind, &at, PrefClass::default()) {
-            out.plain.push(at);
-        } else if let Some(items) = child.as_array() {
-            for (index, item) in items.iter().enumerate() {
-                walk_query_node(kind, &join(&at, &element(item, index)), item, out)?;
+    }
+    let at = join(path, "op");
+    if !plain_at(kind, &at, PrefClass::default()) {
+        return Err(format!("{kind}: no class for payload path {at}"));
+    }
+    out.plain.push(at);
+    for key in keys {
+        let child = node.get(*key).ok_or_else(|| bad(&format!("{op} needs {key}")))?;
+        let at = join(path, key);
+        match *key {
+            "value" => {
+                // the one path whose class the node's own `op` decides; a word is a string and a
+                // flag a bool, never a nested object
+                if !(child.is_string() || child.is_boolean()) {
+                    return Err(bad(&format!("{op}'s value is not a word")));
+                }
+                if word {
+                    let rule = sealed_rule(kind, &at, PrefClass::default())
+                        .ok_or_else(|| format!("{kind}: no class for payload path {at}"))?;
+                    out.sealed.push((at, rule));
+                } else {
+                    if !plain_at(kind, &at, PrefClass::default()) {
+                        return Err(format!("{kind}: no class for payload path {at}"));
+                    }
+                    out.plain.push(at);
+                }
             }
-        } else if child.is_object() {
-            walk_query_node(kind, &at, child, out)?;
-        } else {
-            return Err(format!("{kind}: no class for payload path {at}"));
+            "args" => {
+                let items = child.as_array().ok_or_else(|| bad("args is not a list"))?;
+                for (index, item) in items.iter().enumerate() {
+                    walk_query_node(kind, &join(&at, &element(item, index)), item, out)?;
+                }
+            }
+            "arg" => walk_query_node(kind, &at, child, out)?,
+            "from" => {
+                let reference = child.as_object().ok_or_else(|| bad("from is not an object"))?;
+                for (part, inner) in reference {
+                    if !matches!(part.as_str(), "type" | "name") {
+                        return Err(bad(&format!("from does not take {part:?}")));
+                    }
+                    let at = join(&at, part);
+                    if !plain_at(kind, &at, PrefClass::default())
+                        && sealed_rule(kind, &at, PrefClass::default()).is_none()
+                    {
+                        return Err(format!("{kind}: no class for payload path {at}"));
+                    }
+                    if inner.is_object() || inner.is_array() {
+                        return Err(bad(&format!("from.{part} is not a word")));
+                    }
+                    if sealed_rule(kind, &at, PrefClass::default()).is_some() {
+                        out.sealed.push((at, KeyRule::Audience("visibility")));
+                    } else {
+                        out.plain.push(at);
+                    }
+                }
+                if !reference.get("type").is_some_and(|t| matches!(t.as_str(), Some("name" | "list"))) {
+                    return Err(bad("from.type is not name or list"));
+                }
+            }
+            "at" => {
+                let reference = child.as_object().ok_or_else(|| bad("at is not an object"))?;
+                for (part, inner) in reference {
+                    if !matches!(part.as_str(), "type" | "ms" | "date") {
+                        return Err(bad(&format!("at does not take {part:?}")));
+                    }
+                    let at = join(&at, part);
+                    if !plain_at(kind, &at, PrefClass::default()) {
+                        return Err(format!("{kind}: no class for payload path {at}"));
+                    }
+                    if inner.is_object() || inner.is_array() {
+                        return Err(bad(&format!("at.{part} is not a word")));
+                    }
+                    out.plain.push(at);
+                }
+                match reference.get("type").and_then(Value::as_str) {
+                    Some("ago") if reference.contains_key("ms") => {}
+                    Some("date") if reference.contains_key("date") => {}
+                    _ => return Err(bad("at.type is not ago or date")),
+                }
+            }
+            other => return Err(bad(&format!("unexpected {other}"))),
         }
     }
     Ok(())
@@ -1478,6 +1556,7 @@ mod tests {
                         {"op":"from","from":{"type":"list","name":"close friends"}},
                         {"op":"kind","value":"entry"},
                         {"op":"has","value":"image"},
+                        {"op":"in","value":"therapy notes"},
                         {"op":"since","at":{"type":"ago","ms":2592000000i64}}]}]},
                 "visibility":{"mode":"private"}}),
             ),
@@ -1670,16 +1749,37 @@ mod tests {
     fn a_feed_seals_word_operands_at_any_depth() {
         let payload = json!({"name":"x","description":null,"query":"tag:vent","visibility":{"mode":"private"},
             "query_ast":{"op":"and","args":[{"op":"tag","value":"vent"},
-                {"op":"kind","value":"entry"},{"op":"from","from":{"type":"name","name":"kai"}}]}});
+                {"op":"kind","value":"entry"},{"op":"from","from":{"type":"name","name":"kai"}},
+                {"op":"in","value":"therapy notes"}]}});
         let c = classify("feed.set", &payload).unwrap();
         let sealed: Vec<&str> = c.sealed.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(
             sealed,
-            vec!["description", "name", "query", "query_ast.args.0.value", "query_ast.args.2.from.name"]
+            vec![
+                "description",
+                "name",
+                "query",
+                "query_ast.args.0.value",
+                "query_ast.args.2.from.name",
+                "query_ast.args.3.value"
+            ]
         );
         let plain: Vec<&str> = c.plain.iter().map(String::as_str).collect();
         assert!(plain.contains(&"query_ast.args.1.value"), "a kind node's value is plain: {plain:?}");
         assert!(plain.contains(&"query_ast.args.2.from.type"));
+        // the node is `feed::Expr`, not any object that names an op
+        for bad in [
+            json!({"query_ast":{"op":"where","value":"x"}}),
+            json!({"query_ast":{"op":"kind","value":{"op":"text","value":"secret"}}}),
+            json!({"query_ast":{"op":"and","value":"x"}}),
+            json!({"query_ast":{"op":"text"}}),
+            json!({"query_ast":[]}),
+            json!({"query_ast":{"op":"from","from":{"type":"name","name":{}}}}),
+            json!({"query_ast":{"op":"from","from":{"type":"elsewhere","name":"kai"}}}),
+            json!({"query_ast":{"op":"since","at":{"type":"ago"}}}),
+        ] {
+            assert!(classify("feed.set", &bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
