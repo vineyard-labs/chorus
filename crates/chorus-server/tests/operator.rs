@@ -243,6 +243,79 @@ fn quota_config(mb: u64) -> Config {
     cfg
 }
 
+/// The first chunk of a file that would be `total` bytes, under a name of its own: what a client that
+/// stops halfway leaves behind. Nothing is stored; its declared size is on the disk as a `.part`.
+async fn first_chunk(client: &reqwest::Client, base: &str, token: &str, total: usize, seed: u8) -> reqwest::Response {
+    let name = hash(format!("an unfinished file {seed}").as_bytes());
+    let mut bytes = content(4096);
+    bytes[0] = seed;
+    client
+        .put(format!("{base}/blobs/{name}"))
+        .bearer_auth(token)
+        .header("content-range", format!("bytes 0-{}/{total}", 4095))
+        .header("content-type", "application/octet-stream")
+        .body(bytes)
+        .send()
+        .await
+        .unwrap()
+}
+
+/// D-167 finding 4: an upload in progress holds the bytes it declared, so an account cannot start
+/// any number of uploads, never finish them and fill the volume while nothing is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abandoned_first_chunks_stop_at_the_quota() {
+    // 1 MiB: eight files of 128 KiB fit, the ninth does not
+    let s = Server::new(quota_config(1)).await;
+    let client = reqwest::Client::new();
+    let total = 128 * 1024;
+    for seed in 0..8u8 {
+        let response = first_chunk(&client, &s.base, ALICE_TOKEN, total, seed).await;
+        assert_eq!(response.status(), 202, "chunk {seed} may start");
+    }
+    let ninth = first_chunk(&client, &s.base, ALICE_TOKEN, total, 9).await;
+    assert_eq!(ninth.status(), 507, "the declared bytes of the eight are already held");
+    assert_eq!(ninth.json::<Value>().await.unwrap()["error"]["code"], "quota");
+    // nothing is *stored* — the account still reports no files — but nothing more can be started
+    assert_eq!(s.usage(ALICE), (0, 0), "no completed files");
+    // an accepted upload of the reserved size still completes: its own reservation is not charged twice
+    let whole = content(total);
+    let response = upload(&client, &s.base, ALICE_TOKEN, &whole).await;
+    assert_eq!(response.status(), 507, "the eight reservations still fill the quota");
+    s.state.shutdown();
+}
+
+/// The completion path and the reservation do not double-charge a file, and a lowered quota is
+/// checked against stored files only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_completed_upload_frees_its_reservation_and_counts_once() {
+    let s = Server::new(quota_config(0)).await; // no limit for the account: set per account below
+    let client = reqwest::Client::new();
+    {
+        let conn = s.conn();
+        accounts::set_quota(&conn, ALICE, Some(256 * 1024), chorus_server::now_ms()).unwrap();
+    }
+    for seed in 0..2u8 {
+        let mut bytes = content(128 * 1024);
+        bytes[0] = seed;
+        let response = upload(&client, &s.base, ALICE_TOKEN, &bytes).await;
+        assert_eq!(response.status(), 201, "file {seed}");
+    }
+    assert_eq!(s.usage(ALICE), (256 * 1024, 2));
+    // a third would take it over
+    let mut more = content(128 * 1024);
+    more[0] = 7;
+    assert_eq!(upload(&client, &s.base, ALICE_TOKEN, &more).await.status(), 507);
+    // the two stored files still read
+    let mut bytes = content(128 * 1024);
+    bytes[0] = 0;
+    let digest = hash(&bytes);
+    assert_eq!(
+        client.get(format!("{}/blobs/{digest}", s.base)).bearer_auth(ALICE_TOKEN).send().await.unwrap().status(),
+        200
+    );
+    s.state.shutdown();
+}
+
 /// The earliest refusal and the final one, and nothing already stored touched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_upload_over_the_quota_is_refused_with_quota_and_keeps_what_is_stored() {

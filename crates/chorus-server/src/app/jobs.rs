@@ -74,10 +74,22 @@ fn run_notifier(state: AppState) {
             let pushes = match state
                 .db_task(Class::Notifier, WorkLane::Write, move |state| {
                     let conn = state.db.write(Class::Notifier);
-                    if let Err(e) = crate::export_job::expire(&conn, &state.cfg, now_ms()) {
+                    let now = now_ms();
+                    if let Err(e) = crate::export_job::expire(&conn, &state.cfg, now) {
                         tracing::error!(error = %e, "export expiry failed");
                     }
-                    crate::notifier::process_due(&conn, now_ms()).map(|p| p.pushes)
+                    // abandoned uploads stop holding quota; once a minute is enough
+                    static LAST_SWEEP: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+                    use std::sync::atomic::Ordering;
+                    if now / 60_000 != LAST_SWEEP.load(Ordering::Relaxed) / 60_000 {
+                        LAST_SWEEP.store(now, Ordering::Relaxed);
+                        if let Err(e) =
+                            crate::blobs::expire_uploads(&conn, &state.cfg, now, crate::blobs::UPLOAD_TTL_MS)
+                        {
+                            tracing::error!(error = %e, "upload expiry failed");
+                        }
+                    }
+                    crate::notifier::process_due(&conn, now).map(|p| p.pushes)
                 })
                 .await
                 .and_then(|r| r)

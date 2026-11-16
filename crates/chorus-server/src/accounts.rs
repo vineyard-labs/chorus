@@ -156,6 +156,38 @@ pub fn fits(conn: &Connection, cfg: &crate::config::Config, account: &str, add: 
     Ok(used.saturating_add(add) <= limit)
 }
 
+/// The declared bytes of the account's uploads in progress (incomplete files), minus `except` when
+/// the caller is about to complete that one. They are on the disk, so they count against the quota:
+/// otherwise an account could start any number of uploads, never finish them, and fill the volume
+/// while `usage` reports nothing stored (D-167 finding 4).
+pub fn reserved(conn: &Connection, account: &str, except: Option<&str>) -> anyhow::Result<u64> {
+    let bytes: i64 = conn.query_row(
+        "SELECT coalesce(sum(size), 0) FROM blob WHERE is_complete = 0 AND uploaded_by = ?1
+         AND hash <> coalesce(?2, '')",
+        params![account, except],
+        |r| r.get(0),
+    )?;
+    Ok(bytes.max(0) as u64)
+}
+
+/// [`fits`], counting uploads in progress as well. `own` is the hash the caller is completing: its
+/// reservation is about to become a stored file, so it is left out and `add` covers the change.
+pub fn fits_uploading(
+    conn: &Connection,
+    cfg: &crate::config::Config,
+    account: &str,
+    add: u64,
+    own: Option<&str>,
+) -> anyhow::Result<bool> {
+    let limit = quota_bytes(conn, cfg, account)?;
+    if limit == 0 {
+        return Ok(true);
+    }
+    let (used, _) = usage(conn, account)?;
+    let in_progress = reserved(conn, account, own)?;
+    Ok(used.saturating_add(in_progress).saturating_add(add) <= limit)
+}
+
 /// An account by id or handle, with whether it is an admin (the CLI's operator commands). Handles
 /// are case-insensitive and the `@` prefix is optional, as the clients write them.
 pub fn resolve(conn: &Connection, given: &str) -> anyhow::Result<(String, bool)> {

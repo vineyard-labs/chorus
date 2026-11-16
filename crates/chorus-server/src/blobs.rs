@@ -80,6 +80,41 @@ pub(crate) fn sharded(root: &std::path::Path, hash: &str) -> PathBuf {
     root.join(&hash[..2]).join(&hash[2..4]).join(hash)
 }
 
+/// How long an upload may sit unfinished before the server gives up on it: its declared bytes stop
+/// counting against the account's quota and its `.part` file goes. A week — the restore window — is
+/// long enough for an interrupted phone upload to resume and short enough that abandoned chunks
+/// cannot hold a quota for ever (D-167 finding 4).
+pub const UPLOAD_TTL_MS: i64 = 7 * 86_400_000;
+
+/// Drop uploads that were started and abandoned: their rows and their part files, so their declared
+/// bytes stop holding quota. A row whose complete file is already in place (a crash after the
+/// verified rename, before SQLite was updated) is finished instead of dropped. At most `EXPIRY_MAX`
+/// per call, so the writer is taken for a moment rather than for a cleanup storm.
+pub fn expire_uploads(
+    conn: &rusqlite::Connection,
+    cfg: &crate::config::Config,
+    now: i64,
+    max_age_ms: i64,
+) -> anyhow::Result<usize> {
+    const EXPIRY_MAX: usize = 200;
+    let cutoff = now.saturating_sub(max_age_ms);
+    let mut st = conn.prepare_cached(
+        "SELECT hash, size FROM blob WHERE is_complete = 0 AND stored_at < ?1 ORDER BY stored_at LIMIT ?2",
+    )?;
+    let stale: Vec<(String, i64)> =
+        st.query_map(params![cutoff, EXPIRY_MAX as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    for (hash, size) in &stale {
+        let dest = sharded(&cfg.blob_dir(), hash);
+        if dest.metadata().is_ok_and(|m| m.len() == (*size).max(0) as u64) {
+            conn.execute("UPDATE blob SET is_complete = 1, received = size WHERE hash = ?1", [hash])?;
+            continue;
+        }
+        let _ = std::fs::remove_file(dest.with_extension("part"));
+        conn.execute("DELETE FROM blob WHERE hash = ?1 AND is_complete = 0", [hash])?;
+    }
+    Ok(stale.len())
+}
+
 fn row(conn: &rusqlite::Connection, hash: &str) -> Result<Option<Row>, BlobError> {
     conn.query_row("SELECT size, received, mime, uploaded_by, is_complete FROM blob WHERE hash = ?1", [hash], |r| {
         Ok(Row {
@@ -383,8 +418,10 @@ pub async fn put_blob(
                 // bytes are final (below), which is where a lowered quota or a race lands
             } else if start != 0 {
                 return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
-            } else if !crate::accounts::fits(&conn, &s.cfg, &me.account_id, total).map_err(internal)? {
-                // the earliest point the size is known: the first chunk of a new file declares its total
+            } else if !crate::accounts::fits_uploading(&conn, &s.cfg, &me.account_id, total, None).map_err(internal)?
+            {
+                // the earliest point the size is known: the first chunk of a new file declares its
+                // total, and uploads already in progress hold their declared bytes
                 return Err(quota());
             }
             let mime = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream");
@@ -440,7 +477,7 @@ pub async fn put_blob(
         // D-167 once more, now that the size is final: a quota lowered while this upload ran, or two
         // uploads that each started under the limit. The partial is not a stored file — it is removed
         // and the account is told why — and nothing else is touched.
-        if !crate::accounts::fits(&conn, &s.cfg, &me.account_id, total).map_err(internal)? {
+        if !crate::accounts::fits_uploading(&conn, &s.cfg, &me.account_id, 0, Some(&hash)).map_err(internal)? {
             let _ = fs::remove_file(&part);
             conn.execute("DELETE FROM blob WHERE hash = ?1 AND is_complete = 0", [&hash]).map_err(internal)?;
             return Err(quota());
@@ -581,4 +618,70 @@ pub async fn get_blob(
         );
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory that removes itself when the test ends, pass or fail.
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// D-167 finding 4: an upload that was started and abandoned is dropped (its row and its
+    /// `.part`), so its declared bytes stop holding quota; one whose complete file was already in
+    /// place when the server stopped (a crash after the verified rename) is finished, not dropped.
+    #[test]
+    fn abandoned_uploads_are_dropped_and_a_renamed_file_is_completed() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-expire-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+
+        let now = 10 * 86_400_000;
+        let stale = format!("{:064x}", 1u8);
+        let fresh = format!("{:064x}", 2u8);
+        let renamed = format!("{:064x}", 3u8);
+        let insert = |hash: &str, size: u64, at: i64, received: u64| {
+            conn.execute(
+                "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+                 VALUES (?1,?2,'image/png',?3,'a',?4,0)",
+                rusqlite::params![hash, size as i64, at, received as i64],
+            )
+            .unwrap();
+        };
+        let old = now - UPLOAD_TTL_MS - 1;
+        insert(&stale, 4096, old, 1024);
+        insert(&fresh, 4096, now, 1024);
+        insert(&renamed, 4096, old, 4096);
+        let part = sharded(&cfg.blob_dir(), &stale).with_extension("part");
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::fs::write(&part, vec![7u8; 1024]).unwrap();
+        let done = sharded(&cfg.blob_dir(), &renamed);
+        std::fs::create_dir_all(done.parent().unwrap()).unwrap();
+        std::fs::write(&done, vec![9u8; 4096]).unwrap();
+
+        let dropped = expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS).unwrap();
+        assert_eq!(dropped, 2, "the stale one and the renamed one");
+        let row = |hash: &str| -> Option<(u64, bool)> {
+            conn.query_row("SELECT received, is_complete FROM blob WHERE hash = ?1", [hash], |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? != 0))
+            })
+            .optional()
+            .unwrap()
+        };
+        assert_eq!(row(&stale), None, "abandoned: the row is gone");
+        assert!(!part.exists(), "and so is the part file");
+        assert_eq!(row(&fresh), Some((1024, false)), "an upload still in progress is left alone");
+        assert_eq!(row(&renamed), Some((4096, true)), "a file that was renamed is finished, not dropped");
+        assert!(done.exists(), "and its bytes stay");
+    }
 }

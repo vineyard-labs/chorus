@@ -432,8 +432,7 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   repair test whose third differing digest now repairs once more before stopping. No fixture pins
   the repair.
 
-- `put_blob` (`blobs.rs`, review follow-up): **the database writer is no longer held while an
-  upload's bytes are written, synced or hashed.** The writer is taken twice — to authenticate, check
+- `put_blob` (`blobs.rs`, review follow-up): **the database writer is no longer held while an  upload's bytes are written, synced or hashed.** The writer is taken twice — to authenticate, check
   the chunk and *claim* it (`received = end+1`, so a second request for the same range answers 409
   instead of writing over it), and to settle the completed file (hash verdict, final quota check,
   rename, `is_complete`) — and the file work runs between, on the same blocking lane as before. The
@@ -445,6 +444,26 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   `tests/blob_streaming.rs` `a_read_answers_while_a_large_upload_is_being_hashed` (one async worker,
   in-memory database so a read takes the writer: a `GET /members` answers while an 80 MB upload is
   being hashed; it fails when a writer-sized sleep is put back under the guard).
+
+- G4 (review finding 4, abandoned partial uploads): **an upload in progress holds the bytes it
+  declared.** `accounts::reserved` sums the declared sizes of an account's incomplete files and
+  `fits_uploading` adds them to the completed usage, so a client that sends first chunks under many
+  hashes (each declaring a total within the quota) stops at the quota — before, `usage` counted only
+  completed files, so each first chunk saw zero used and the volume could be filled while `account
+  show` reported nothing. The first chunk is checked against the quota plus every reservation; a
+  completion checks `usage + the *other* reservations` (its own reservation becomes the stored file,
+  so it is never charged twice); the "another account's completed file" prove path keeps the old
+  `fits` (there is no reservation of its own). `blobs::expire_uploads` drops uploads untouched for a
+  week (`UPLOAD_TTL_MS`, the restore window) — row and `.part` — and finishes one whose complete file
+  is already in place (a crash after the verified rename) instead of dropping it; it is bounded to
+  200 rows per call and runs from the notifier tick at most once a minute, so the writer is taken
+  for a moment. `chorus-server account show` still reports stored files only (a reservation is not a
+  file).
+  Tests: `tests/operator.rs` `abandoned_first_chunks_stop_at_the_quota` (eight 128 KiB reservations
+  fill a 1 MiB quota, the ninth is 507 `quota`, nothing is stored) and
+  `a_completed_upload_frees_its_reservation_and_counts_once` (two files at the limit, a third 507,
+  the stored ones still read); `blobs::tests::abandoned_uploads_are_dropped_and_a_renamed_file_is_completed`
+  (stale: row and part gone; fresh: untouched; renamed: finished, bytes kept).
 
 - G3b 5b.4 (review of `f15d9fda`): **the lane bounds and the off-worker property are tested.**
   `app::work::tests::the_three_lanes_are_bounded_as_designed` asserts all three (Read two, Write one,

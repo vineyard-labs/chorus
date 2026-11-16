@@ -527,7 +527,11 @@ GET  /blobs/{sha256}                  supports Range; Cache-Control immutable
 GET  /blobs/{sha256}?thumb=480        server-side fallback thumbnail if client didn't upload one
 ```
 
-Max blob size: 100 MB default (Advanced). Access check: the caller must be able to read at least
+Max blob size: 100 MB default (Advanced). An upload in progress holds the bytes it declared from its
+first chunk, so an account cannot start any number of uploads, never finish them and fill the volume
+(D-167 finding 4); an upload abandoned for a week is dropped (its row and part file) and its bytes
+stop counting, and `GET /account`/`chorus-server account show` still report **stored** files only —
+a partial is not a stored file. Access check: the caller must be able to read at least
 one attachment/avatar referencing the blob. Post attachments (including thumbnail blobs) follow
 the post's current private, follower, bucket, or server audience; deleting the post or ending a
 follow revokes that access.
