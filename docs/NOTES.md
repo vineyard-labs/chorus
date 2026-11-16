@@ -1014,6 +1014,60 @@ migration, read-only misses, window replacement, transaction rollback, backup/re
 both rebuild paths. Aggregate `chorus_digests_total` counters expose table answers, refolds and
 actual rows dropped; like other process counters they include attempted work later rolled back.
 
+#### Order-independent projectors (G3b)
+
+Astra's HIGH finding: the special projector for `space.set_roles` overwrote `space.roles` on
+**arrival**, while the generic entity fold (`space.set`, and a rebuild) uses the core's per-field
+LWW (HLC, then the first applied). Two definitions arriving newest-first therefore left the table
+holding the *older* one; a later rename refolded the space by the core rule, flipped `roles`, and
+the narrowed invalidation (which dropped nothing for a rename) kept a digest that excluded the now
+visible message — a device could end incomplete while matching. The same held for `space.set_role`
+(a role assignment) and, harmlessly, for `highlight.reorder`.
+
+Every special projector was checked against the core fold and the class fixed:
+
+| Projector | Order-independent because |
+| --- | --- |
+| `space.set_roles`, `space.set_role` | the log is asked whether an *earlier* op of the same kind for the same key already has a clock at or after this one's (`seq < this` and `hlc >= this`); if so this op loses, which is the core's per-field LWW (an exact tie keeps the first applied, i.e. the earlier seq). Nothing extra is stored, and a rebuild folds the same log. |
+| `channel.set_permission`, `space.set_permission`, `handover.ack`, `checklist.set`, `message.poll_tally`, `post.poll_tally`, `field.set_value`, `poll.vote`, `pref.set` | `newer_than_stored` compares the stored HLC (fixed-width, so text order is HLC order) and only the winner writes; on an exact tie the first applied keeps it, as the core does. |
+| `space.set_sharing`, `front.review_resolve` | per-field clocks from `lww::apply_fields`, or a refold from the log. |
+| `message.poll_close`, `post.poll_close` | the earliest close wins in any order (D-136), as the core model does. |
+| `poll.nudge` | the SQL guard compares HLCs per (poll, account, member). |
+| `follow.request` | fills `target_account_id` only when it is null (idempotent). |
+| `read.mark` / `read.set` | refolded from the log (`read_state_scan`). |
+| `highlight.reorder` | same HLC-order check as the roles (it is a display key, never a predicate). |
+| `message.pin`/`unpin`, `follow.*` (rest) | the generic entity fold. |
+
+Proof: `incremental_digests::an_older_role_definition_arriving_last_cannot_undo_a_newer_one` is
+Astra's exact sequence (role definition at HLC 200 granting `view`, an offline HLC-100 one arriving
+after it, warm digest, rename, refold); it fails on `49ebfc64` and passes now, and it also asserts
+the incremental role projection equals `project::rebuild`'s. `an_older_role_assignment_arriving_last…`
+does the same for `space.set_role`. `tests/ingest_fuzz.rs::malformed_ops_never_fail_a_batch` now
+reassigns each batch's clocks in reverse rank, so every case arrives in the wrong order relative to
+its HLCs, and still requires every table to equal a rebuild. The narrowed-rule property test's
+generator no longer ties the space to the permission flag (so opposing role definitions can land in
+one space) and scrambles its HLCs against arrival order with occasional ties.
+
+The rule this forces: an op that runs the generic fold of a *space* must drop the rows of the
+accounts whose answers that space can affect, because the fold recomputes every space column —
+`roles` among them — and a projector that is not provably identical to the fold can move a
+visibility input. `digests::invalidate` therefore drops present members' and owner's space rows for
+`space.set` (it used to drop nothing). `channel.set`/`archive`/`unarchive`/`delete`/`restore` stay
+no-drop: the channel row is written only by the generic fold, its visibility inputs
+(`space_id`/`kind`/`parent_message_id`) are create-only, and no predicate reads `archived_at` or
+`deleted_at`. The `message.*` no-drop kinds are the same case on the message row.
+**One predicate, three questions (Hydrogen C1, C3).** `visibility_changing` is now only "may this
+change which earlier ops someone can see": the eleven kinds proved not to move a predicate input
+(`space.set_sharing`, `channel.set`/`archive`/`unarchive`/`delete`/`restore`, a plain
+`message.edit`, `message.delete`/`restore`, `message.poll_close`, pins, tallies) no longer bump the
+witness or force a scope recompute; anything unrecognised in a space stays risky. `scope_changing`
+is the separate, narrower question the fan-out index asks (space-level ops and a guest's
+`channel.set_permission`), so an ordinary edit or permission change no longer costs a `scopes_of`
+query per connected account. `digests::invalidate` lists every no-drop kind explicitly and every
+unknown `channel.*`/`message.*` default is now "drop everywhere", so a kind added later is safe
+until someone proves it. The property test's generator chooses the space and the account
+independently of its flag (opposing role definitions in one space) and scrambles HLCs against
+arrival order with occasional ties.
 #### Rule-deletion check (G3b)
 
 Two reviews found that the first version of `tests/incremental_digests.rs` proved less than it
@@ -1051,7 +1105,8 @@ the deletion is narrowed, in `digests::invalidate`. Two facts decide every rule:
 | `space.set_roles` | every `space:*` row of this space's **present members and owner** | a role definition is read as each holder's base set (`base_sql`); the owner's rows are dropped with them (harmless, one query) | only the op author's row: `space_role_definition_and_assignment_hide_earlier_messages` and the proptest |
 | `space.set_permission`, account target | every `space:*` row of that account | `can_space_sql`'s account-level override, and it is the only level a guest is affected by | drop nothing: `a_guest_override_reveals_earlier_channel_messages` and the proptest |
 | `space.set_permission`, role or everyone target | every `space:*` row of present members and owner | `can_space_sql`'s role levels; a guest has no role, so `role IS NULL` returns before any role rule and a guest cannot be affected | only the op author's row: `a_space_history_denial_hides_messages_from_before_a_rejoin` |
-| `space.set`, `space.set_sharing` | **nothing** | `SPACE_FIELDS` minus the create-only `kind` are name/icon/colour/description/settings, and `space_sharing` is a view/notification policy; no predicate reads either | — (it is the narrowing; the proptest compares every pair after these ops) |
+| `space.set` | every space row of the space's **present members and owner** | the op runs the generic fold of the whole space row, which recomputes `roles` (read by `perms.rs`) as well as names/settings; the projectors are order-independent now, but a refold is where a future visibility column would appear | only the op's own space's rows, or nothing: the proptest and `settings_sharing_archive_and_edits_keep_every_warm_row_and_a_rename_drops_them` |
+| `space.set_sharing` | **nothing** | its fields are a view/notification policy, never a predicate, and its own projector keeps per-field clocks | — (the proptest compares every pair after it) |
 | `space.create` (and any kind added later) | every `space:*` row | the space row decides whether this space's items are visible at all — to members, the owner **and** guests (`can_sql`'s join on `space`), and to other scopes' ops that name them | drop nothing or only members: proptest |
 | `channel.create` | every `space:*` row | a channel that did not exist becomes visible to members and owner, and a repeat create can move an id an old or forged log already had elsewhere (`foreign_space` refuses it now, a pre-check log can still be replayed) | drop nothing: `a_late_channel_create_reveals_messages_that_named_it` and the proptest |
 | `channel.set_permission`, account target | every `space:*` row of that account | `can_sql`'s account override decides `view`/`history` for it, for this space's channels, threads and messages | drop nothing: `a_guest_override_reveals_earlier_channel_messages` and the proptest |

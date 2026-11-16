@@ -863,12 +863,13 @@ pub(crate) fn fan_out(
     let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
     // The caller holds the db lock, so scopes cannot change during this fan-out.
     //
-    // An account's scope list can only change with an op that may change what earlier ops someone
-    // can see — the same kinds `digests::before_project` acts on, asked through that one predicate
-    // so there is not a second list to keep in step. Anything else leaves every list alone.
+    // An account's scope list can only change with a membership op or a guest's channel override
+    // (`digests::scope_changing`), which is narrower than the witness: an edit or an ordinary
+    // permission change must not cost a `scopes_of` query per connected account. Anything else
+    // leaves every list alone.
     let mut changing = false;
     for o in fresh {
-        if crate::digests::visibility_changing(conn, o)? {
+        if crate::digests::scope_changing(o) {
             changing = true;
             break;
         }

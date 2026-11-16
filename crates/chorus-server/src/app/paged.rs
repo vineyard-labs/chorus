@@ -680,13 +680,17 @@ mod tests {
             "public" => {
                 apply(&conn, 10, "message.send", id(90), json!({"channel_id":id(20),"text":"late"}));
             }
+            // A send with attachments is witness-changing (the `attachment.create` it links can
+            // live in another space, and an earlier reference to its id can become visible).
+            // `message.edit` with a `visibility` payload is not: the core ignores that field on a
+            // revision (it is create-only), which is what this case used to rely on by mistake.
             "private" => {
                 apply(
                     &conn,
                     10,
-                    "message.edit",
+                    "message.send",
                     new_id((PAGE_OPS + 7) as u64 + 100_000, [9; 10]),
-                    json!({"visibility":{"mode":"system_only"}}),
+                    json!({"channel_id": id(20), "text": "with a file", "attachments": [id(61)]}),
                 );
             }
             _ => unreachable!(),

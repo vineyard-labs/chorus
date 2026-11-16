@@ -147,10 +147,14 @@ proptest! {
         prop_assert_eq!(warm(&conn, &[None, Some(CUTOFFS[0])]), 18);
         check(&conn, &[None, Some(CUTOFFS[0])]);
         for (i, (kind, value, flag)) in steps.into_iter().enumerate() {
-            let s = if flag {10} else {11};
+            // Astra's two generator fixes: the space, the account and the clock are chosen
+            // independently of `flag` (so two opposing role definitions can land in one space),
+            // and the HLC is scrambled against the arrival order (an offline device syncing old
+            // clocks after new ones), with occasional ties.
+            let s = SPACES[value as usize % SPACES.len()];
             let m = 40+value%4;
-            let a = if value%3 == 0 {2} else {1};
-            let clock = 10+(value as u64); // HLC order differs from arrival order.
+            let a = ACCOUNTS[value as usize % ACCOUNTS.len()];
+            let clock = 10 + ((value as u64) * 37) % 53;
             let cutoff = CUTOFFS[(i / 2) % CUTOFFS.len()];
             // The device asks for this cutoff before the op arrives, so the window row the op has
             // to update is warm — and the cutoff repeats on the next step, so it was asked for
@@ -166,7 +170,7 @@ proptest! {
                 7 => ("channel.set_permission",id(s+10),json!({"target_type":"account","target_id":if value%2==0 {id(2)} else {id(3)},"allow":if flag {json!(["view"])} else {json!([])},"deny":if flag {json!([])} else {json!(["view"])}})),
                 8 => ("space.set_permission",id(s),json!({"target_type":"role","target_id":"everyone","allow":if flag {json!(["history"])} else {json!([])},"deny":if flag {json!([])} else {json!(["history"])}})),
                 9 => (if flag {"space.join"} else {"space.leave"},id(s),json!({"account_id":if flag {id(2)} else {id(3)}})),
-                10 => ("space.set_role",id(s),json!({"account_id":id(2),"role":"custom"})),
+                10 => ("space.set_role",id(s),json!({"account_id":id(2),"role":if flag {"custom"} else {"member"}})),
                 11 => ("space.set_roles",id(s),json!({"roles":[{"id":"custom","name":"Custom","perms":if flag {json!(["view","history"])} else {json!([])}}]})),
                 12 => ("attachment.create",id(60+value%2),json!({"blob_hash":"a".repeat(64),"name":"file"})),
                 13 => ("reaction.add",id(m),json!({"target_type":"message","target_id":id(m),"member_id":id(80),"emoji":"x"})),
@@ -526,19 +530,18 @@ fn a_space_history_denial_hides_messages_from_before_a_rejoin() {
 }
 
 #[test]
-fn renames_settings_sharing_archive_and_edits_keep_every_warm_row() {
+fn settings_sharing_archive_and_edits_keep_every_warm_row_and_a_rename_drops_them() {
     let mut conn = db::open_memory().unwrap();
     db::migrate(&mut conn).unwrap();
     setup(&conn);
     assert_eq!(warm(&conn, &[None]), 9);
     check(&conn, &[None]);
     // None of these are read by a visibility predicate (`visibility.rs`, `perms.rs`): a space's
-    // name/icon/settings, its sharing policy, a channel's name/settings/archived_at/deleted_at and
-    // a message's text are views, not rules. They must keep every row, and every row must still be
-    // right (a stale survivor would be checked by `verify` as well).
+    // sharing policy, a channel's name/settings/archived_at/deleted_at and a message's text are
+    // views, not rules. They must keep every row, and every row must still be right (a stale
+    // survivor would be checked by `verify` as well).
     let count = digests::verify(&conn).unwrap();
     for (kind, entity, payload) in [
-        ("space.set", id(10), json!({"name":"renamed"})),
         ("space.set_sharing", id(10), json!({"member_names":false})),
         ("channel.set", id(20), json!({"name":"renamed"})),
         ("channel.archive", id(20), json!({})),
@@ -550,6 +553,27 @@ fn renames_settings_sharing_archive_and_edits_keep_every_warm_row() {
         assert_eq!(digests::verify(&conn).unwrap(), count, "{kind} drops no warmed row");
         check(&conn, &[None]);
     }
+    // A rename runs the full space fold, which recomputes `roles` too: the members' rows of that
+    // space go (the other accounts' and the other spaces' rows cannot be stale). This is the
+    // conservative drop that hid the arrival-order role projector until Astra found it.
+    apply(&conn, 1, 10, "space.set", &id(10), json!({"name":"renamed"}), 20);
+    // Every space row of every account that can answer for this space's items goes: another
+    // scope's op can name them, so its rows are not safe either.
+    for account in ACCOUNTS {
+        for space in SPACES {
+            assert!(
+                !stored(&conn, &id(account), &scope(space), None),
+                "account {account}, space {space} after a rename"
+            );
+        }
+    }
+    assert_eq!(
+        digests::verify(&conn).unwrap(),
+        0,
+        "the members' space rows went (there are no other rows in this fixture)"
+    );
+    assert!(warm(&conn, &[None]) > 0);
+    check(&conn, &[None]);
     // The pin the cache does need to hear about: a view permission change still drops (it reaches
     // earlier ops of every scope through early references).
     apply(
@@ -749,4 +773,88 @@ fn account_scopes_keep_their_rows_across_follows_and_buckets() {
     for s in SPACES {
         assert!(stored(&conn, &id(2), &scope(s), None));
     }
+}
+
+/// Astra's sequence (HIGH): a role definition arriving *after* a newer one must not win. The role
+/// projector used to overwrite `space.roles` on arrival, so an offline older definition hid what
+/// the newer one had revealed; a later `space.set` then refolded the space by the core's HLC rule
+/// and made it visible again, while the narrowed invalidation kept the digest that excluded it. A
+/// device could end incomplete while matching. Fails on 49ebfc64.
+#[test]
+fn an_older_role_definition_arriving_last_cannot_undo_a_newer_one() {
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    setup(&conn);
+    // Account 2 is a member with the custom role; account 1 sends it a message.
+    apply(&conn, 1, 10, "space.set_role", &id(10), json!({"account_id": id(2), "role": "custom"}), 5);
+    apply(&conn, 1, 10, "message.send", &id(50), json!({"channel_id": id(20), "text": "for the custom role"}), 6);
+    let visible = |conn: &Connection| {
+        visibility::op_visible_to(
+            conn,
+            &id(2),
+            &oplog::scope_after(conn, &scope(10), 0, 100)
+                .unwrap()
+                .into_iter()
+                .find(|o| o.entity_id.as_deref() == Some(id(50).as_str()))
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    // HLC 200 grants the role `view`; HLC 100 (an offline device, syncing later) would deny it.
+    apply(
+        &conn,
+        1,
+        10,
+        "space.set_roles",
+        &id(10),
+        json!({"roles": [{"id": "custom", "name": "Custom", "perms": ["view", "history"]}]}),
+        200,
+    );
+    assert!(visible(&conn), "the newer definition grants view");
+    apply(
+        &conn,
+        1,
+        10,
+        "space.set_roles",
+        &id(10),
+        json!({"roles": [{"id": "custom", "name": "Custom", "perms": []}]}),
+        100,
+    );
+    assert!(visible(&conn), "the older definition arrived last and must not win");
+    // Warm the digest, then rename the space: the refold must not surface a different role set.
+    assert!(warm(&conn, &[None]) > 0);
+    apply(&conn, 1, 10, "space.set", &id(10), json!({"name": "Renamed"}), 300);
+    digests::verify(&conn).expect("every surviving row is still a full refold");
+    assert!(warm(&conn, &[None]) > 0);
+    check(&conn, &[None]);
+    // And the incremental projection is what a rebuild from the log produces.
+    let roles = |conn: &Connection| -> String {
+        conn.query_row("SELECT roles FROM space WHERE id=?1", [id(10)], |r| r.get(0)).unwrap()
+    };
+    let before = roles(&conn);
+    project::rebuild(&mut conn).unwrap();
+    assert_eq!(roles(&conn), before, "the incremental role projection equals a rebuild");
+    drop(conn);
+}
+
+/// The same for a role *assignment*: two `space.set_role` ops for one account arriving newest
+/// first must leave the account with the HLC winner's role, as a rebuild does.
+#[test]
+fn an_older_role_assignment_arriving_last_cannot_undo_a_newer_one() {
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    setup(&conn);
+    let role = |conn: &Connection| -> Option<String> {
+        conn.query_row("SELECT role FROM space_member WHERE space_id=?1 AND account_id=?2", [id(10), id(2)], |r| {
+            r.get(0)
+        })
+        .ok()
+    };
+    apply(&conn, 1, 10, "space.set_role", &id(10), json!({"account_id": id(2), "role": "admin"}), 200);
+    apply(&conn, 1, 10, "space.set_role", &id(10), json!({"account_id": id(2), "role": "everyone"}), 100);
+    assert_eq!(role(&conn).as_deref(), Some("admin"), "the HLC winner, not the last arrival");
+    let before = role(&conn);
+    project::rebuild(&mut conn).unwrap();
+    assert_eq!(role(&conn), before, "the incremental role assignment equals a rebuild");
+    drop(conn);
 }
