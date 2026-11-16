@@ -292,6 +292,12 @@ pub const SEALED: &[(&str, &str, KeyRule)] = {
         ("stage.save", "definition", Private),
         ("pref.set", "value", Private),
         ("pref.set", "value.sealed", Audience("audience")),
+        // not in ENCRYPTION §2.2: today's member state (D-138) keeps {tags, note, text} at the top
+        // of `value`; §2.2's `value.sealed` is the shape after a device rewrites it. The words are
+        // the same content either way, so both shapes are classified and either op seals.
+        ("pref.set", "value.tags", Audience("audience")),
+        ("pref.set", "value.note", Audience("audience")),
+        ("pref.set", "value.text", Audience("audience")),
     ]
 };
 
@@ -1209,6 +1215,12 @@ mod tests {
                 "clear_on_leave":false,"audience":{"mode":"friends"},"sealed":"env9"}}),
             ),
             (
+                "pref.set",
+                json!({"device":"","key":"member_status:mem_june","value":{"at":1790000000000i64,
+                "clear_on_leave":true,"audience":{"mode":"friends"},"tags":["tired","state:blurry"],
+                "note":"Low spoons.","text":"Tired · Low spoons."}}),
+            ),
+            (
                 "card.set",
                 json!({"space_id":"spc_lanterns","of_type":"member","of_id":"mem_kai","card":"env10",
                 "color":"#C0694E","avatar_blob":"h15"}),
@@ -1351,6 +1363,12 @@ mod tests {
         let pref = json!({"device":"","key":"bookmark:p1","value":true});
         let c = classify("pref.set", &pref).unwrap();
         assert_eq!(c.sealed, vec![("value".to_string(), KeyRule::Private)]);
+        // today's shape: the words still sit at the top of `value` (E3 moves them into `sealed`)
+        let legacy = json!({"device":"","key":"member_status:m1","value":{"at":1,
+            "audience":{"mode":"private"},"tags":["tired"],"note":"Low spoons.","text":"Tired"}});
+        let c = classify("pref.set", &legacy).unwrap();
+        let sealed: Vec<&str> = c.sealed.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(sealed, vec!["value.note", "value.tags", "value.text"]);
     }
 
     #[test]
