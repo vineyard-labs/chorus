@@ -78,3 +78,40 @@ snapshot, an attachment file key and a card. The `sig_verify_wrong_statement` ca
 rather than an error: a signature that parses but does not verify is an answer, not a refusal.
 `shamir_combine_too_few` shows that combine cannot know a threshold: one share alone gives a value
 that is not the secret, and `shamir_combine_none` is the only count it can refuse.
+
+## Where the expected values come from
+
+Blessing (`CHORUS_FIXTURES_BLESS=1`) rewrites `expect` from the Rust code's own output, so a
+vector says "this is what core does", and the web (and, for the layouts, the wasm core) proving the
+same bytes is what makes it a cross-language contract. That is one kind of answer. These are the
+others, in order of how much they prove:
+
+**Anchored by something outside this repository's code.** The primitives are pinned to published
+answers in `crates/chorus-core/src/keys/crypto.rs` and `seal/enc.rs`: RFC 5869 HKDF-SHA256 (cases 1
+and 3), RFC 4231 HMAC-SHA256, the GCM specification's test case 16 (AES-256, 60-byte plaintext,
+20-byte AD), RFC 6979 A.2.5 (P-256/SHA-256, both signatures and the public coordinates), NIST CAVS
+P-256 ECDH count 0 (the 32-byte shared x), RFC 4648 base64url, and FIPS 197's GF(2⁸)
+multiplication examples for Shamir's field.
+
+**Anchored by an answer computed independently of this crate** — by hand, or with another
+implementation, and never blessed:
+
+- `crates/chorus-core/tests/seal_known_answers.rs`: padding lengths through 1 MiB, the padded sizes
+  below 80, base64url and Crockford literals, two complete recovery codes, the exact 2-of-3 and
+  3-of-5 Shamir shares (which fix the coefficient order), the AD/wrap/MAC/signature frames built
+  byte by byte, and the empty, exact-chunk and three-chunk file plans.
+- `crates/chorus-core/src/keys/code.rs` tests: one recovery code and one full fingerprint computed
+  with node's SHA-256/SHA-512 and written out from the document's Crockford rule.
+- `fixtures/crypto/ecies_shared_x_leading_zero.json`: the ephemeral point, the ECIES key and the
+  wrap were computed with Node's WebCrypto (OpenSSL's ECDH) and the document's HKDF/AES-GCM, and
+  the shared x starts with `00` — so the vector fails if either implementation strips that zero
+  from the 32-byte HKDF input. The rust code reproduces it.
+
+**Anchored only by having been produced by the Rust code and reproduced by the web.** Every other
+`expect` in this folder: the composed envelope, wrap, ECIES and file ciphertexts, the `kid` and
+HKDF outputs, the PKCS#8/SPKI encodings, and core's RFC 6979 signature in `sig_sign`. A change both
+implementations share — a mistyped HKDF label, a swapped ECIES salt — would move these numbers with
+them, so what stands against that is the primitive anchoring above and the doc's own review, not
+the vector. Treat a re-blessed diff in these files as "both implementations changed", never as
+"verified".
+
