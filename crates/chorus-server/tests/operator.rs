@@ -1,7 +1,9 @@
 //! Operator powers (D-167): a per-account file quota and suspension.
 
+use base64::Engine as _;
 use chorus_server::config::Config;
 use chorus_server::{accounts, app, auth, config::WebhookTargets, db, follows, ingest, notifier};
+use p256::pkcs8::EncodePublicKey;
 use rusqlite::params;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -87,6 +89,44 @@ impl Drop for Server {
         // in a destructor (that aborts the whole test binary on Windows)
         let _ = std::fs::remove_dir_all(&self.data);
     }
+}
+
+/// A device of `account` with a real P-256 key (the seeded ones carry a placeholder). Returns the
+/// signing key, so a test can sign a challenge the way an app renews its session.
+fn add_device(s: &Server, id: &str, account: &str, seed: u8) -> p256::ecdsa::SigningKey {
+    let sk = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
+    let der = sk.verifying_key().to_public_key_der().unwrap();
+    s.conn()
+        .execute(
+            "INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at,last_seen_at)
+             VALUES (?1,?2,?1,?1,'cli',?3,0,0)",
+            params![id, account, base64::engine::general_purpose::STANDARD.encode(der.as_bytes())],
+        )
+        .unwrap();
+    sk
+}
+
+/// Challenge then session with `signature`, as an app does when it renews. A challenge that is
+/// refused is the answer (a device that does not exist never reaches the session).
+async fn sign_in(client: &reqwest::Client, base: &str, device: &str, signature: &str) -> (u16, Value) {
+    let response =
+        client.post(format!("{base}/auth/challenge")).json(&json!({"device_id": device})).send().await.unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    let challenge: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text}));
+    if !status.is_success() {
+        return (status.as_u16(), challenge);
+    }
+    let response = client
+        .post(format!("{base}/auth/session"))
+        .json(&json!({"device_id": device, "nonce": challenge["nonce"], "signature": signature}))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap();
+    // an error is JSON; keep a non-JSON body visible in a failure instead of panicking on it
+    (status, serde_json::from_str(&body).unwrap_or_else(|_| json!({ "raw": body })))
 }
 
 async fn upload(client: &reqwest::Client, base: &str, token: &str, bytes: &[u8]) -> reqwest::Response {
@@ -289,34 +329,7 @@ async fn a_suspended_account_reads_and_exports_but_writes_nothing() {
         s.conn().query_row("SELECT count(*) FROM message WHERE channel_id=?1", [&channel], |r| r.get(0)).unwrap();
     assert_eq!(messages, 1);
 
-    // a new sign-in is refused (the challenge is fine; the session is what writes)
-    let device: String =
-        s.conn().query_row("SELECT id FROM device WHERE account_id = ?1", [ALICE], |r| r.get(0)).unwrap();
-    let challenge: Value = client
-        .post(format!("{}/auth/challenge", s.base))
-        .json(&json!({"device_id": device}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let session = client
-        .post(format!("{}/auth/session", s.base))
-        .json(&json!({"device_id": device, "nonce": challenge["nonce"], "signature": "00"}))
-        .send()
-        .await
-        .unwrap();
-    // G5 changes this on purpose: an enrolled device of a suspended account signs in as usual and
-    // only learns of the suspension after authenticating, so a bad signature is an auth error and
-    // nothing about the account leaks to an unauthenticated caller. The next commit asserts the
-    // post-authentication notice.
-    assert!(matches!(session.status().as_u16(), 400 | 401 | 403), "{}", session.text().await.unwrap());
-    let sessions: i64 =
-        s.conn().query_row("SELECT count(*) FROM session WHERE device_id = ?1", [&device], |r| r.get(0)).unwrap();
-    assert_eq!(sessions, 1, "a refused sign-in writes no session");
-
-    // resume: the same write works again
+    // what a sign-in answers is G3's test below; here only that writes still work after a resume
     assert!(accounts::resume(&s.conn(), ALICE, now + 1).unwrap());
     let sent = alice(reqwest::Method::POST, &format!("/channels/{channel}/messages"))
         .json(&json!({"text": "after", "authors": ["Alice"]}))
@@ -324,6 +337,40 @@ async fn a_suspended_account_reads_and_exports_but_writes_nothing() {
         .await
         .unwrap();
     assert_eq!(sent.status(), 201, "{}", sent.text().await.unwrap());
+    s.state.shutdown();
+}
+
+/// G3 (the reviewer's finding 1): an unauthenticated sign-in reveals nothing about the account —
+/// not whether it is suspended, and not whether it is quiet. A caller who holds neither the
+/// device's key nor its nonce is answered exactly as one probing a quiet account, and neither
+/// attempt writes a session. The account learns of its own suspension only after a sign-in that
+/// proves it holds its device's key (G5: after authenticating, the session answer says so).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_sign_in_learns_nothing_about_a_suspended_account() {
+    let s = Server::new(Config::default()).await;
+    let client = reqwest::Client::new();
+    add_device(&s, "alice-phone", ALICE, 21);
+    add_device(&s, "bob-phone", BOB, 22);
+    assert!(accounts::suspend(&s.conn(), ALICE, "test", chorus_server::now_ms()).unwrap());
+
+    // a wrong signature, a nonce that is not this device's: the same answer either way
+    for signature in ["00", ""] {
+        let (a_status, a_body) = sign_in(&client, &s.base, "alice-phone", signature).await;
+        let (b_status, b_body) = sign_in(&client, &s.base, "bob-phone", signature).await;
+        assert_eq!(a_status, 401, "{a_body}");
+        assert_eq!((a_status, &a_body), (b_status, &b_body), "a suspended account answers as a quiet one");
+        assert_eq!(a_body["error"]["code"], "unauthenticated");
+    }
+    // a device that does not exist is not a suspension answer either
+    let (unknown, body) = sign_in(&client, &s.base, "not-a-device", "00").await;
+    assert_eq!(unknown, 403, "{body}");
+    assert_eq!(body["error"]["code"], "forbidden");
+
+    for device in ["alice-phone", "bob-phone", "not-a-device"] {
+        let sessions: i64 =
+            s.conn().query_row("SELECT count(*) FROM session WHERE device_id = ?1", [device], |r| r.get(0)).unwrap();
+        assert_eq!(sessions, 0, "{device}: a failed sign-in writes no session");
+    }
     s.state.shutdown();
 }
 

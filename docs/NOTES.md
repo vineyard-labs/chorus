@@ -348,9 +348,21 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
     still acknowledged) with the D-076 held ack — `suspended`, `retry: true`,
     `retry_after_ms: 30000` — so an **unmodified** client keeps the op and retries later instead of
     rejecting it, without a push/ack spin; and at every REST write (`writing`/`writing_principal`
-    helpers in `app/http.rs`), uploads, and a new sign-in. Reads, catch-up, digests, exports and
+    helpers in `app/http.rs`) and uploads. Reads, catch-up, digests, exports and
     blob reads are untouched, so a suspended account is indistinguishable from a quiet one to
-    everyone else; its pending reveals still fire on time.
+    everyone else; its pending reveals still fire on time. A session renewal is not a write and is
+    not refused (review finding 1 / G3 below).
+  - Review finding 1 (**G3**): **a sign-in that cannot prove it holds the device's key learns
+    nothing about the account.** The first version of D-167 refused a suspended account's device
+    *before* checking its signature, so a request with a wrong signature answered `403 suspended`
+    while a quiet account's answered a plain auth error: device ids are not secrets (they travel in
+    synced ops), so anyone could probe the suspension bit. The second merge took the session
+    handler back to checking the challenge and nothing else — a wrong signature, an empty one and a
+    nonce that is not this device's all answer `401 unauthenticated` with the identical body for a
+    suspended and a quiet account, a device that does not exist answers `403 forbidden`, and no
+    session row is written in either case (`tests/operator.rs`
+    `a_failed_sign_in_learns_nothing_about_a_suspended_account`). What an existing device learns
+    after authenticating is G5.
   - Review finding 6 (second reviewer's P1): **a dependent offline write is no longer lost when a
     held parent is answered after it.** The client engine now keeps an op behind the ops of its own
     device that create what it names: while the message a reaction targets, the channel a send goes
