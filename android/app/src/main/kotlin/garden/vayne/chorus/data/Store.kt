@@ -4,6 +4,8 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import androidx.room.Room
+import garden.vayne.chorus.data.seal.Keyring
+import garden.vayne.chorus.data.seal.SealKeyMigration
 import org.json.JSONObject
 
 /**
@@ -17,6 +19,7 @@ class Store(private val ctx: Context) {
         System.loadLibrary("sqlcipher")
         val db = Room.databaseBuilder(ctx, ReplicaDatabase::class.java, SECURE_NAME)
             .openHelperFactory(net.zetetic.database.sqlcipher.SupportOpenHelperFactory(passphrase, null, true))
+            .addMigrations(SealKeyMigration.MIGRATION_1_2)
             .setJournalMode(androidx.room.RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
             .build()
         db.openHelper.writableDatabase // verify the passphrase before reading or migrating anything
@@ -84,6 +87,12 @@ class Store(private val ctx: Context) {
             dao.clearValues()
         }
     }
+
+    /**
+     * The sealing keyring (ENCRYPTION.md §4.10), in this database: nothing calls it yet, and
+     * `wipe()` leaves the table as it leaves every other row (sign-out erases the whole database).
+     */
+    internal fun sealKeys(): Keyring = Keyring(database.sealKeyDao())
 
     private fun migrateLegacy(secure: ReplicaDatabase) {
         val file = ctx.getDatabasePath(LEGACY_NAME)

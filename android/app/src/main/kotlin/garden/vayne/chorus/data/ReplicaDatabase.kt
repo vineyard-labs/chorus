@@ -8,6 +8,8 @@ import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
+import garden.vayne.chorus.data.seal.SealKeyDao
+import garden.vayne.chorus.data.seal.StoredSealKey
 
 /** Durable input to the pure Rust replica. The projected UI model is rebuilt from these ops. */
 @Entity(tableName = "ops")
@@ -58,7 +60,9 @@ interface ReplicaDao {
     fun valueChunk(key: String, start: Int, length: Int): ByteArray?
 }
 
-@Database(entities = [StoredOp::class, StoredValue::class], version = 1, exportSchema = true)
+// Version 2 adds the sealing keyring table (ENCRYPTION.md §4.10); 1 -> 2 is SealKeyMigration.
+@Database(entities = [StoredOp::class, StoredValue::class, StoredSealKey::class], version = 2, exportSchema = true)
 abstract class ReplicaDatabase : RoomDatabase() {
     abstract fun replicaDao(): ReplicaDao
+    abstract fun sealKeyDao(): SealKeyDao
 }
