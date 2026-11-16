@@ -37,6 +37,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0025_handover_notes", include_str!("../migrations/0025_handover_notes.sql")),
     ("0026_scope_digest", include_str!("../migrations/0026_scope_digest.sql")),
     ("0027_digest_use_order", include_str!("../migrations/0027_digest_use_order.sql")),
+    ("0031_notifier_scale", include_str!("../migrations/0031_notifier_scale.sql")),
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {
