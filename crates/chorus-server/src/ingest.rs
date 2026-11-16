@@ -106,7 +106,17 @@ fn accept_op(
     // `SUSPENDED_RETRY_MS` and sent again, never rejected — so an account suspended while a
     // device was offline finds every op still on the device when it is resumed (SYNC §6.3).
     // A duplicate above is acknowledged first: the op is already stored, nothing is lost.
-    if crate::accounts::suspended(conn, &s.account_id)? {
+    //
+    // Only a *device's* push is refused. Server-made ops (`SERVER_DEVICE`, an API token's
+    // `token:<id>`) are the server acting, often for another account or for the account a
+    // cross-account action lands in (a follow written into the target's scope by follows::ask,
+    // an invite, a space membership change): refusing those made one account's action on a
+    // suspended account answer 500, which told the caller the account was suspended (G1). Every
+    // REST handler that writes for the caller already checks the caller's own suspension
+    // (`writing`/`writing_principal` in app/http.rs), and an API token's pseudo-device comes only
+    // from those handlers; derived and background server ops must never be refused.
+    let by_server = s.device_id == SERVER_DEVICE || s.device_id.starts_with("token:");
+    if !by_server && crate::accounts::suspended(conn, &s.account_id)? {
         return Ok((
             AckResult::later(
                 o.id,

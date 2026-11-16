@@ -437,3 +437,55 @@ fn a_suspension_changes_nothing_a_follower_can_see() {
     assert!(!seen.to_lowercase().contains("suspend"), "a follower can tell: {seen}");
     assert!(accounts::resume(&conn, &sys, now + 2).unwrap());
 }
+
+/// G1: another account's action that *lands in* a suspended account's scope must behave exactly as
+/// it does against a quiet account. Suspension refuses what the suspended account itself does,
+/// never what someone else does to it. Before this, `follows::ask`/`end` wrote the op *as the
+/// target*, the ingest check held it, `server_op` bailed and the caller got a 500 that leaked the
+/// suspension.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acting_on_a_suspended_account_looks_exactly_like_acting_on_a_quiet_one() {
+    async fn cross_account(suspended: bool) -> String {
+        let s = Server::new(Config::default()).await;
+        // a followed account with a real id: an op's scope needs one
+        let target = chorus_core::id::new_id(3, [7; 10]);
+        {
+            let conn = s.conn();
+            conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person','alicez',0)", [&target])
+                .unwrap();
+            chorus_server::ingest::grant(&conn, &target, &format!("account:{target}")).unwrap();
+            if suspended {
+                accounts::suspend(&conn, &target, "test", chorus_server::now_ms()).unwrap();
+            }
+        }
+        let client = reqwest::Client::new();
+        let mut trace = Vec::new();
+        let r = client
+            .post(format!("{}/follows", s.base))
+            .bearer_auth(BOB_TOKEN)
+            .json(&json!({"target": "@alicez"}))
+            .send()
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let body: Value = r.json().await.unwrap();
+        let id = body["id"].as_str().unwrap_or_else(|| panic!("follow body: {body}")).to_string();
+        trace.push(format!("follow {status} {}", body.to_string().replace(&id, "<id>")));
+        let r = client.delete(format!("{}/follows/{id}", s.base)).bearer_auth(BOB_TOKEN).send().await.unwrap();
+        trace.push(format!("unfollow {}", r.status().as_u16()));
+        let r = client
+            .put(format!("{}/accounts/{target}/alerts", s.base))
+            .bearer_auth(BOB_TOKEN)
+            .json(&json!({"member_ids": [], "events": ["post"]}))
+            .send()
+            .await
+            .unwrap();
+        trace.push(format!("alert {}", r.status().as_u16()));
+        s.state.shutdown();
+        trace.join(" | ")
+    }
+    let quiet = cross_account(false).await;
+    let suspended = cross_account(true).await;
+    assert_eq!(suspended, quiet, "a suspended target must be indistinguishable");
+    assert!(!quiet.contains("500"), "{quiet}");
+}
