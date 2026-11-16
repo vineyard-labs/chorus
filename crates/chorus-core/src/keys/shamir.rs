@@ -105,14 +105,25 @@ pub struct Recovered {
     pub tries: usize,
 }
 
+/// How many shares [`recover`] looks at at once: ten holders. With ten shares the search is at
+/// most the 252 subsets of ten taken five at a time, whatever the threshold.
+pub const MAX_HOLDERS: usize = 10;
+
 /// With more releases than the threshold and one possibly bad, try every subset of `t` shares
 /// in lexicographic order of their positions in `shares` until `is_right` accepts a candidate
 /// (for example: it opens the recovery private half).
+///
+/// At most [`MAX_HOLDERS`] shares are considered (more is [`Error::BadInput`] before any
+/// interpolation) and the threshold is between 1 and that count, so the search is bounded and
+/// `tries` cannot overflow.
 pub fn recover(
     shares: &[[u8; SHARE_LEN]],
     t: u8,
     mut is_right: impl FnMut(&[u8; SECRET_LEN]) -> bool,
 ) -> Result<Recovered> {
+    if shares.len() > MAX_HOLDERS {
+        return Err(Error::BadInput(format!("recover looks at at most {MAX_HOLDERS} shares, got {}", shares.len())));
+    }
     let t = usize::from(t);
     if t == 0 {
         return Err(Error::BadInput("threshold 0".into()));
@@ -197,11 +208,46 @@ mod tests {
     }
 
     #[test]
+    fn recover_looks_at_at_most_ten_holders() {
+        // 64 distinct, well-formed shares: more than ten is refused before any interpolation, so
+        // this returns at once instead of searching C(64, t) subsets
+        let shares: Vec<[u8; SHARE_LEN]> = (1..=64u8)
+            .map(|x| {
+                let mut s = [9u8; SHARE_LEN];
+                s[0] = x;
+                s
+            })
+            .collect();
+        assert_eq!(recover(&shares, 4, |_| false).unwrap_err().code(), "bad_input");
+        assert_eq!(recover(&shares[..11], 4, |_| false).unwrap_err().code(), "bad_input");
+        // ten is allowed, and a search over ten shares is at most C(10, 5) = 252 subsets
+        let mut calls = 0;
+        assert_eq!(
+            recover(&shares[..10], 5, |_| {
+                calls += 1;
+                false
+            })
+            .unwrap_err(),
+            Error::NoSubset
+        );
+        assert!(calls <= 252, "{calls} subsets tried");
+        assert!(calls > 0);
+    }
+
+    #[test]
     fn refusals() {
         assert!(split(&secret(), 3, 2, &[0; 64]).is_err());
         assert!(split(&secret(), 2, 3, &[0; 31]).is_err());
+        // a threshold of 0 is no threshold
+        assert_eq!(split(&secret(), 0, 2, &[]).unwrap_err().code(), "bad_input");
         let s = split(&secret(), 2, 3, &[0; 32]).unwrap();
+        assert_eq!(recover(&s, 0, |_| true).unwrap_err().code(), "bad_input");
         assert!(combine(&[s[0], s[0]]).is_err());
         assert!(combine(&[]).is_err());
+        // a share with x = 0 is well formed in length and impossible as a point
+        let mut zero = s[0];
+        zero[0] = 0;
+        assert_eq!(combine(&[zero, s[1]]).unwrap_err().code(), "bad_input");
+        assert_eq!(recover(&[zero, s[1]], 2, |_| true).unwrap_err().code(), "bad_input");
     }
 }
