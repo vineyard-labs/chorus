@@ -80,6 +80,27 @@ pub fn digest_in(conn: &Connection, account: &str, scope: &str, window: Option<i
     result
 }
 
+/// Seed a snapshot miss after the caller proves that the visibility version is unchanged and
+/// folds the complete new tail. Existing rows are left alone; digest_in records use/LRU.
+pub(crate) fn seed_snapshot(
+    conn: &Connection,
+    account: &str,
+    scope: &str,
+    window: Option<i64>,
+    digest: &Digest,
+    at: i64,
+) -> anyhow::Result<()> {
+    let cutoff = if scope.starts_with("space:") { window.unwrap_or(FULL) } else { FULL };
+    if cached_in(conn, account, scope, cutoff)?.is_none() {
+        store(conn, account, scope, cutoff, digest, at)?;
+        if cutoff != FULL {
+            touch(conn, account, scope, cutoff)?;
+            evict(conn, account, scope)?;
+        }
+    }
+    Ok(())
+}
+
 /// Mark one window row as used now. Recency is a per-pair counter (`used_at` = the pair's largest
 /// value plus one), so no clock or global state decides which cutoff goes; a read-only snapshot
 /// cannot record the use and simply leaves the order alone. The full row never needs one.
@@ -119,18 +140,30 @@ fn store(conn: &Connection, account: &str, scope: &str, window: i64, digest: &Di
 }
 
 pub fn clear(conn: &Connection) -> anyhow::Result<()> {
+    change_visibility_version(conn)?;
     let n = conn.execute("DELETE FROM scope_digest", [])?;
     metrics::get().digests_dropped.fetch_add(n as u64, Relaxed);
     Ok(())
 }
 
+/// A transactionally updated witness for snapshot catch-up. Ordinary appends do not move it.
+/// Missing on older databases means zero; no log or projection migration is needed.
+pub(crate) fn visibility_version(conn: &Connection) -> anyhow::Result<String> {
+    Ok(crate::db::meta(conn, "digest_visibility_version")?.unwrap_or_else(|| "0".into()))
+}
+
+fn change_visibility_version(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute(
+        "INSERT INTO server_meta(key,value) VALUES ('digest_visibility_version','1')
+        ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(server_meta.value AS INTEGER)+1 AS TEXT)",
+        [],
+    )?;
+    Ok(())
+}
+
 /// Called after insertion but BEFORE changing projections, in the same accept savepoint.
 pub(crate) fn before_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
-    if !o.scope.starts_with("space:")
-        || !conn
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM scope_digest WHERE scope GLOB 'space:*')")?
-            .query_row([], |r| r.get::<_, bool>(0))?
-    {
+    if !o.scope.starts_with("space:") {
         return Ok(());
     }
     let risky = if o.kind.starts_with("space.") || o.kind.starts_with("channel.") {
@@ -156,6 +189,9 @@ pub(crate) fn before_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             && !matches!(o.kind.as_str(), "message.pin" | "message.unpin" | "message.poll_tally")
     };
     if risky {
+        // The invalidation predicate and deleted rows are unchanged. Record its occurrence
+        // even when no cache is warm: a read snapshot may be computing the first row now.
+        change_visibility_version(conn)?;
         let n = conn.execute("DELETE FROM scope_digest WHERE scope GLOB 'space:*'", [])?;
         metrics::get().digests_dropped.fetch_add(n as u64, Relaxed);
     }

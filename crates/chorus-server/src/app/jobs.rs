@@ -28,16 +28,24 @@ pub(super) fn run_webhooks(state: AppState, mut rx: mpsc::UnboundedReceiver<crat
             for d in due {
                 let state = state.clone();
                 tokio::spawn(async move {
-                    if !crate::webhooks::still_enabled(&state.db.read(crate::metrics::current_class()), &d.webhook_id) {
+                    let id = d.webhook_id.clone();
+                    if !state
+                        .db_task(Class::Other, WorkLane::Read, move |s| {
+                            crate::webhooks::still_enabled(&s.db.read(Class::Other), &id)
+                        })
+                        .await
+                        .unwrap_or(false)
+                    {
                         return;
                     }
                     let outcome = crate::webhooks::send(&d, state.cfg.security.webhook_targets(), now_ms()).await;
-                    match crate::webhooks::record(
-                        &state.db.write(crate::metrics::current_class()),
-                        &d,
-                        &outcome,
-                        now_ms(),
-                    ) {
+                    match state
+                        .db_task(Class::Other, WorkLane::Write, move |s| {
+                            crate::webhooks::record(&s.db.write(Class::Other), &d, &outcome, now_ms())
+                        })
+                        .await
+                        .and_then(|r| r)
+                    {
                         Ok(Some(retry)) => {
                             let _ = state.hooks.send(retry);
                         }
@@ -63,18 +71,21 @@ fn run_notifier(state: AppState) {
                 _ = stop.wait_for(|stopped| *stopped) => break,
             }
             let Some(state) = weak.upgrade() else { break };
-            let pushes = {
-                let conn = state.db.write(Class::Notifier);
-                // finished exports past their time (export_job.rs)
-                if let Err(e) = crate::export_job::expire(&conn, &state.cfg, now_ms()) {
-                    tracing::error!(error = %e, "export expiry failed");
-                }
-                match crate::notifier::process_due(&conn, now_ms()) {
-                    Ok(p) => p.pushes,
-                    Err(e) => {
-                        tracing::error!(error = %e, "notifier failed");
-                        continue;
+            let pushes = match state
+                .db_task(Class::Notifier, WorkLane::Write, move |state| {
+                    let conn = state.db.write(Class::Notifier);
+                    if let Err(e) = crate::export_job::expire(&conn, &state.cfg, now_ms()) {
+                        tracing::error!(error = %e, "export expiry failed");
                     }
+                    crate::notifier::process_due(&conn, now_ms()).map(|p| p.pushes)
+                })
+                .await
+                .and_then(|r| r)
+            {
+                Ok(pushes) => pushes,
+                Err(e) => {
+                    tracing::error!(error=%e,"notifier failed");
+                    continue;
                 }
             };
             // send without holding the database lock, at most `push.concurrency` devices at a time,

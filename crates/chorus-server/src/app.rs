@@ -27,9 +27,12 @@ use crate::{blobs, db, ingest, now_ms, oplog};
 
 mod http;
 mod jobs;
+mod paged;
 mod reads;
 mod sync;
 mod typing;
+mod work;
+pub(crate) use work::WorkLane;
 
 pub use http::{ApiError, router};
 use jobs::run_webhooks;
@@ -44,12 +47,15 @@ enum Outgoing {
     Sync(Box<Frame>),
     Typing(serde_json::Value),
     Read(serde_json::Value),
+    #[serde(skip)]
+    Paged(paged::Prefix),
 }
 
 /// A connected device.
 struct Peer {
     account: String,
     scopes: BTreeSet<String>,
+    paused: BTreeSet<String>,
     /// A windowed replica's window (SYNC §6.5), from its hello.
     window: Option<i64>,
     typing: typing::DeviceTyping,
@@ -68,6 +74,7 @@ struct Sockets {
 
 pub struct Shared {
     pub db: db::Db,
+    work_slots: [Arc<tokio::sync::Semaphore>; 3],
     pub cfg: Config,
     pub instance_id: String,
     peers: Mutex<HashMap<String, Peer>>,
@@ -106,6 +113,11 @@ impl Shared {
         Ok(Arc::new(Shared {
             limiter: crate::ratelimit::Limiter::new(burst, per_second),
             db: db::Db::new(conn, cfg.server.db_readers)?,
+            work_slots: [
+                Arc::new(tokio::sync::Semaphore::new(2)),
+                Arc::new(tokio::sync::Semaphore::new(1)),
+                Arc::new(tokio::sync::Semaphore::new(1)),
+            ],
             cfg,
             instance_id,
             peers: Mutex::new(HashMap::new()),

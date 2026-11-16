@@ -151,7 +151,7 @@ async fn one_silent_endpoint_does_not_hold_up_the_others() {
     let before = timeouts();
     let timeout = Duration::from_millis(600);
     let request = Instant::now();
-    push::deliver(&state.db, pushes, WebhookTargets::Any, None, PushLimits { concurrency: 4, timeout }).await;
+    push::deliver(&state, pushes, WebhookTargets::Any, None, PushLimits { concurrency: 4, timeout }).await;
     let elapsed = request.elapsed();
 
     let stats = e.stats();
@@ -179,7 +179,7 @@ async fn the_in_flight_bound_is_respected() {
     let pushes = prepared(&state, "hello");
     assert_eq!(pushes.len(), 8);
     push::deliver(
-        &state.db,
+        &state,
         pushes,
         WebhookTargets::Any,
         None,
@@ -205,7 +205,7 @@ async fn two_pushes_to_one_device_arrive_in_order() {
     assert_eq!((first.len(), second.len()), (1, 1));
     let pushes: Vec<push::Outbound> = first.into_iter().chain(second).collect();
     push::deliver(
-        &state.db,
+        &state,
         pushes,
         WebhookTargets::Any,
         None,

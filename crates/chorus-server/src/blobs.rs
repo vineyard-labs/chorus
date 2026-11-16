@@ -13,7 +13,7 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::app::AppState;
+use crate::app::{AppState, WorkLane};
 use crate::{auth, now_ms};
 
 const CHUNK_MAX: usize = 4 * 1024 * 1024;
@@ -269,33 +269,42 @@ pub async fn head_blob(
     Path(hash): Path<String>,
     h: HeaderMap,
 ) -> Result<Response, BlobError> {
-    let dest = path(&s, &hash)?;
-    let conn = s.db.write(crate::metrics::current_class());
-    let me = authenticate(&s, &conn, &h)?;
-    let Some(mut r) = row(&conn, &hash)? else { return Ok(StatusCode::NOT_FOUND.into_response()) };
-    recover_complete(&conn, &hash, &dest, &mut r)?;
-    if !can_read(&conn, &me.account_id, &hash, &r.uploader)? {
-        // part way through sending the bytes of someone else's file (`prove`): resume like any upload
-        let sent: Option<i64> = conn
-            .query_row(
-                "SELECT received FROM blob_holder WHERE hash = ?1 AND account_id = ?2 AND NOT is_complete",
-                params![hash, me.account_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(internal)?;
-        return Ok(match sent {
-            Some(n) if r.complete => (StatusCode::PARTIAL_CONTENT, [("upload-offset", n.to_string())]).into_response(),
-            _ => StatusCode::NOT_FOUND.into_response(),
-        });
-    }
-    if r.complete && dest.is_file() {
-        return Ok((StatusCode::OK, [(header::CONTENT_LENGTH, r.size.to_string())]).into_response());
-    }
-    if !r.complete && dest.with_extension("part").is_file() {
-        return Ok((StatusCode::PARTIAL_CONTENT, [("upload-offset", r.received.to_string())]).into_response());
-    }
-    Ok(StatusCode::NOT_FOUND.into_response())
+    path(&s, &hash)?;
+    // the access check and `recover_complete` are SQLite work: on a blocking lane, like every
+    // other database handler since G3b step 1
+    s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
+        let dest = path(&s, &hash)?;
+        let conn = s.db.write(crate::metrics::current_class());
+        let me = authenticate(&s, &conn, &h)?;
+        let Some(mut r) = row(&conn, &hash)? else { return Ok(StatusCode::NOT_FOUND.into_response()) };
+        recover_complete(&conn, &hash, &dest, &mut r)?;
+        if !can_read(&conn, &me.account_id, &hash, &r.uploader)? {
+            // part way through sending the bytes of someone else's file (`prove`): resume like any upload
+            let sent: Option<i64> = conn
+                .query_row(
+                    "SELECT received FROM blob_holder WHERE hash = ?1 AND account_id = ?2 AND NOT is_complete",
+                    params![hash, me.account_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(internal)?;
+            return Ok(match sent {
+                Some(n) if r.complete => {
+                    (StatusCode::PARTIAL_CONTENT, [("upload-offset", n.to_string())]).into_response()
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            });
+        }
+        if r.complete && dest.is_file() {
+            return Ok((StatusCode::OK, [(header::CONTENT_LENGTH, r.size.to_string())]).into_response());
+        }
+        if !r.complete && dest.with_extension("part").is_file() {
+            return Ok((StatusCode::PARTIAL_CONTENT, [("upload-offset", r.received.to_string())]).into_response());
+        }
+        Ok(StatusCode::NOT_FOUND.into_response())
+    })
+    .await
+    .map_err(|e| internal(format!("{e:#}")))?
 }
 
 pub async fn put_blob(
@@ -304,7 +313,7 @@ pub async fn put_blob(
     h: HeaderMap,
     bytes: Bytes,
 ) -> Result<Response, BlobError> {
-    let dest = path(&s, &hash)?;
+    path(&s, &hash)?;
     let (start, end, total) = content_range(&h)?;
     if bytes.is_empty() || bytes.len() > CHUNK_MAX || end - start + 1 != bytes.len() as u64 {
         return Err(bad("invalid_chunk"));
@@ -313,106 +322,115 @@ pub async fn put_blob(
     if total > limit {
         return Err(BlobError(StatusCode::PAYLOAD_TOO_LARGE, "blob_too_large"));
     }
-    let conn = s.db.write(crate::metrics::current_class());
-    let me = authenticate(&s, &conn, &h)?;
-    // D-167: a suspended account's devices read and export, but write nothing (the op log says so
-    // in `ingest`; this is the file side of the same rule).
-    if crate::accounts::suspended(&conn, &me.account_id).map_err(internal)? {
-        return Err(BlobError(StatusCode::FORBIDDEN, "suspended"));
-    }
-    let mut current = row(&conn, &hash)?;
-    if let Some(r) = &mut current {
-        recover_complete(&conn, &hash, &dest, r)?
-    }
-    if let Some(r) = &current {
-        // content-addressed: a finished blob is the same bytes whoever sends them again (a
-        // device re-uploading its files after a restore, SYNC.md §7.3), so that's a success.
-        // Refusing it made the device retry forever. Another account proves it has the bytes.
-        if r.complete {
-            if r.uploader == me.account_id || holds(&conn, &hash, &me.account_id)? {
-                return Ok(StatusCode::OK.into_response());
-            }
-            // proving it holds someone else's file makes it the caller's file too (it may then
-            // name it in its own ops), so it is charged at the stored size — at the first chunk,
-            // and again where that proof completes
-            if !crate::accounts::fits(&conn, &s.cfg, &me.account_id, r.size).map_err(internal)? {
-                return Err(quota());
-            }
-            if end + 1 == total && !crate::accounts::fits(&conn, &s.cfg, &me.account_id, r.size).map_err(internal)? {
-                return Err(quota());
-            }
-            return prove(&conn, &dest, &hash, &me.account_id, r.size, (start, end, total), &bytes);
+    // The upload is SQLite work plus blocking file IO (the part file, its hash, the rename): it
+    // runs on a write lane, off the async workers, like every database handler since G3b step 1.
+    s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
+        let dest = path(&s, &hash)?;
+        let conn = s.db.write(crate::metrics::current_class());
+        let me = authenticate(&s, &conn, &h)?;
+        // D-167: a suspended account's devices read and export, but write nothing (the op log says so
+        // in `ingest`; this is the file side of the same rule).
+        if crate::accounts::suspended(&conn, &me.account_id).map_err(internal)? {
+            return Err(BlobError(StatusCode::FORBIDDEN, "suspended"));
         }
-        if r.uploader != me.account_id {
-            return Err(BlobError(StatusCode::FORBIDDEN, "forbidden"));
+        let mut current = row(&conn, &hash)?;
+        if let Some(r) = &mut current {
+            recover_complete(&conn, &hash, &dest, r)?
         }
-        if r.size != total || r.received != start {
+        if let Some(r) = &current {
+            // content-addressed: a finished blob is the same bytes whoever sends them again (a
+            // device re-uploading its files after a restore, SYNC.md §7.3), so that's a success.
+            // Refusing it made the device retry forever. Another account proves it has the bytes.
+            if r.complete {
+                if r.uploader == me.account_id || holds(&conn, &hash, &me.account_id)? {
+                    return Ok(StatusCode::OK.into_response());
+                }
+                // proving it holds someone else's file makes it the caller's file too (it may then
+                // name it in its own ops), so it is charged at the stored size — at the first chunk,
+                // and again where that proof completes
+                if !crate::accounts::fits(&conn, &s.cfg, &me.account_id, r.size).map_err(internal)? {
+                    return Err(quota());
+                }
+                if end + 1 == total
+                    && !crate::accounts::fits(&conn, &s.cfg, &me.account_id, r.size).map_err(internal)?
+                {
+                    return Err(quota());
+                }
+                return prove(&conn, &dest, &hash, &me.account_id, r.size, (start, end, total), &bytes);
+            }
+            if r.uploader != me.account_id {
+                return Err(BlobError(StatusCode::FORBIDDEN, "forbidden"));
+            }
+            if r.size != total || r.received != start {
+                return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
+            }
+            // a continuation: the quota was checked when it started, and is checked again when the
+            // bytes are final (below), which is where a lowered quota or a race lands
+        } else if start != 0 {
             return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
+        } else if !crate::accounts::fits(&conn, &s.cfg, &me.account_id, total).map_err(internal)? {
+            // the earliest point the size is known: the first chunk of a new file declares its total
+            return Err(quota());
         }
-        // a continuation: the quota was checked when it started, and is checked again when the
-        // bytes are final (below), which is where a lowered quota or a race lands
-    } else if start != 0 {
-        return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
-    } else if !crate::accounts::fits(&conn, &s.cfg, &me.account_id, total).map_err(internal)? {
-        // the earliest point the size is known: the first chunk of a new file declares its total
-        return Err(quota());
-    }
-    let part = dest.with_extension("part");
-    if current.is_some() && part.metadata().map(|m| m.len() < start).unwrap_or(true) {
-        return Err(BlobError(StatusCode::CONFLICT, "upload_partial_missing"));
-    }
-    fs::create_dir_all(dest.parent().ok_or_else(|| internal("missing blob parent"))?).map_err(internal)?;
-    let mut f = OpenOptions::new().create(true).truncate(false).write(true).open(&part).map_err(internal)?;
-    if current.is_some() {
-        f.set_len(start).map_err(internal)?; // recover when a crash wrote bytes before updating SQLite
-    } else {
-        f.set_len(0).map_err(internal)?;
-    }
-    f.seek(SeekFrom::Start(start)).map_err(internal)?;
-    f.write_all(&bytes).map_err(internal)?;
-    f.sync_all().map_err(internal)?;
-    drop(f);
-    let mime = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream");
-    if current.is_none() {
-        conn.execute(
+        let part = dest.with_extension("part");
+        if current.is_some() && part.metadata().map(|m| m.len() < start).unwrap_or(true) {
+            return Err(BlobError(StatusCode::CONFLICT, "upload_partial_missing"));
+        }
+        fs::create_dir_all(dest.parent().ok_or_else(|| internal("missing blob parent"))?).map_err(internal)?;
+        let mut f = OpenOptions::new().create(true).truncate(false).write(true).open(&part).map_err(internal)?;
+        if current.is_some() {
+            f.set_len(start).map_err(internal)?; // recover when a crash wrote bytes before updating SQLite
+        } else {
+            f.set_len(0).map_err(internal)?;
+        }
+        f.seek(SeekFrom::Start(start)).map_err(internal)?;
+        f.write_all(&bytes).map_err(internal)?;
+        f.sync_all().map_err(internal)?;
+        drop(f);
+        let mime = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream");
+        if current.is_none() {
+            conn.execute(
             "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete) VALUES (?1,?2,?3,?4,?5,?6,0)",
             params![hash, total as i64, mime, now_ms(), me.account_id, (end + 1) as i64],
         )
         .map_err(internal)?;
-    } else {
-        conn.execute("UPDATE blob SET received = ?2 WHERE hash = ?1", params![hash, (end + 1) as i64])
-            .map_err(internal)?;
-    }
-    if end + 1 < total {
-        return Ok((StatusCode::ACCEPTED, [("upload-offset", (end + 1).to_string())]).into_response());
-    }
-    // D-167 once more, now that the size is final: a quota lowered while this upload ran, or two
-    // uploads that each started under the limit. The partial is not a stored file — it is removed
-    // and the account is told why — and nothing else is touched.
-    if !crate::accounts::fits(&conn, &s.cfg, &me.account_id, total).map_err(internal)? {
-        let _ = fs::remove_file(&part);
-        conn.execute("DELETE FROM blob WHERE hash = ?1 AND is_complete = 0", [&hash]).map_err(internal)?;
-        return Err(quota());
-    }
-    let mut f = fs::File::open(&part).map_err(internal)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = f.read(&mut buf).map_err(internal)?;
-        if n == 0 {
-            break;
+        } else {
+            conn.execute("UPDATE blob SET received = ?2 WHERE hash = ?1", params![hash, (end + 1) as i64])
+                .map_err(internal)?;
         }
-        hasher.update(&buf[..n]);
-    }
-    drop(f);
-    if format!("{:x}", hasher.finalize()) != hash {
-        fs::remove_file(&part).map_err(internal)?;
-        conn.execute("DELETE FROM blob WHERE hash = ?1 AND is_complete = 0", [&hash]).map_err(internal)?;
-        return Err(bad("hash_mismatch"));
-    }
-    fs::rename(&part, &dest).map_err(internal)?;
-    conn.execute("UPDATE blob SET is_complete = 1, received = size WHERE hash = ?1", [&hash]).map_err(internal)?;
-    Ok(StatusCode::CREATED.into_response())
+        if end + 1 < total {
+            return Ok((StatusCode::ACCEPTED, [("upload-offset", (end + 1).to_string())]).into_response());
+        }
+        // D-167 once more, now that the size is final: a quota lowered while this upload ran, or two
+        // uploads that each started under the limit. The partial is not a stored file — it is removed
+        // and the account is told why — and nothing else is touched.
+        if !crate::accounts::fits(&conn, &s.cfg, &me.account_id, total).map_err(internal)? {
+            let _ = fs::remove_file(&part);
+            conn.execute("DELETE FROM blob WHERE hash = ?1 AND is_complete = 0", [&hash]).map_err(internal)?;
+            return Err(quota());
+        }
+        let mut f = fs::File::open(&part).map_err(internal)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = f.read(&mut buf).map_err(internal)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        drop(f);
+        if format!("{:x}", hasher.finalize()) != hash {
+            fs::remove_file(&part).map_err(internal)?;
+            conn.execute("DELETE FROM blob WHERE hash = ?1 AND is_complete = 0", [&hash]).map_err(internal)?;
+            return Err(bad("hash_mismatch"));
+        }
+        fs::rename(&part, &dest).map_err(internal)?;
+        conn.execute("UPDATE blob SET is_complete = 1, received = size WHERE hash = ?1", [&hash]).map_err(internal)?;
+        Ok(StatusCode::CREATED.into_response())
+    })
+    .await
+    .map_err(|e| internal(format!("{e:#}")))?
 }
 
 pub(crate) fn read_range(h: &HeaderMap, size: u64) -> Result<Option<(u64, u64)>, BlobError> {
@@ -487,31 +505,39 @@ pub async fn get_blob(
     h: HeaderMap,
 ) -> Result<Response, BlobError> {
     let started = std::time::Instant::now();
-    let dest = path(&s, &hash)?;
-    // the access check and `recover_complete` are the writer's business; the guard ends with this
-    // block, before the file is opened, so no database lock is held across an await
-    let (r, range) = {
-        let conn = s.db.write(crate::metrics::current_class());
-        let me = authenticate(&s, &conn, &h)?;
-        let mut r = row(&conn, &hash)?.ok_or(BlobError(StatusCode::NOT_FOUND, "not_found"))?;
-        recover_complete(&conn, &hash, &dest, &mut r)?;
-        if !can_read(&conn, &me.account_id, &hash, &r.uploader)? {
-            return Err(BlobError(StatusCode::NOT_FOUND, "not_found"));
-        }
-        if !r.complete || !dest.is_file() {
-            return Err(BlobError(StatusCode::NOT_FOUND, "not_found"));
-        }
-        let range = read_range(&h, r.size)?;
-        (r, range)
-    };
+    path(&s, &hash)?;
+    // The access check, `recover_complete` and the file open/seek are blocking work: they run on a
+    // write lane (the repair writes), off the async workers, like every database handler since
+    // G3b step 1. The response body then streams the file in bounded pieces (SCALING §2).
+    let (dest, r, range, file) = s
+        .db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
+            let dest = path(&s, &hash)?;
+            let conn = s.db.write(crate::metrics::current_class());
+            let me = authenticate(&s, &conn, &h)?;
+            let mut r = row(&conn, &hash)?.ok_or(BlobError(StatusCode::NOT_FOUND, "not_found"))?;
+            recover_complete(&conn, &hash, &dest, &mut r)?;
+            if !can_read(&conn, &me.account_id, &hash, &r.uploader)? {
+                return Err(BlobError(StatusCode::NOT_FOUND, "not_found"));
+            }
+            if !r.complete || !dest.is_file() {
+                return Err(BlobError(StatusCode::NOT_FOUND, "not_found"));
+            }
+            let range = read_range(&h, r.size)?;
+            let (start, _) = range.unwrap_or((0, 0));
+            // one blocking open and seek per download; the reads themselves stream afterwards
+            let mut file = std::fs::File::open(&dest).map_err(internal)?;
+            if start > 0 {
+                file.seek(SeekFrom::Start(start)).map_err(internal)?;
+            }
+            let file = tokio::fs::File::from_std(file);
+            Ok((dest, r, range, file))
+        })
+        .await
+        .map_err(|e| internal(format!("{e:#}")))??;
     let (start, end) = range.unwrap_or((0, r.size.saturating_sub(1)));
     // the same bytes as a whole-file read answered: everything, or the requested span
     let length = if r.size == 0 { 0 } else { end - start + 1 };
-    let mut file = tokio::fs::File::open(&dest).await.map_err(internal)?;
-    if start > 0 {
-        use tokio::io::AsyncSeekExt;
-        file.seek(SeekFrom::Start(start)).await.map_err(internal)?;
-    }
+    let _ = &dest;
     let mut response = stream_body(file, length, started).into_response();
     *response.status_mut() = if range.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
     let headers = response.headers_mut();

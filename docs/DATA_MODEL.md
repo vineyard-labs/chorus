@@ -100,6 +100,13 @@ that empty cache, and restore and purge explicitly clear it. It contains no new 
 The migration also indexes `op`'s `$.target_id` references and thread parent ids, so detecting a
 late send does not walk history on the ordinary append path.
 
+`server_meta.digest_visibility_version` is an opaque transactional counter for snapshot
+catch-up (missing means zero). The same older-visibility invalidation cases advance it even
+when no digest row is warm; clearing the derived table advances it too. A read snapshot's
+unchanged counter lets the writer seed a missing row from its digest plus the complete new
+tail, without a writer-held history refold. The counter rolls back with the accepting savepoint;
+it changes no op, visibility rule, or wire field.
+
 ### 2.1 Op envelope (wire + core type)
 
 ```json

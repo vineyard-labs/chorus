@@ -12,11 +12,12 @@ use crate::metrics::{self, Class};
 /// budgets N * 2 MiB for page caches (not result buffers, prepared statements or temp tables).
 const CACHE_KIB: i64 = 2048;
 
-/// All shared-state SQLite access. Catch-up, registration and fan-out use the writer together:
-/// a separate read snapshot for catch-up would break that ordering invariant (G3 owns that).
+/// All shared-state SQLite access. Catch-up validates its snapshot before the writer-held
+/// tail/registration handoff; ordinary reads use the short-lease reader pool.
 pub struct Db {
     writer: Mutex<Connection>,
     readers: Option<Readers>,
+    bulk: Mutex<Option<Connection>>,
 }
 
 struct Readers {
@@ -44,7 +45,7 @@ impl Db {
             }
             Some(Readers { idle: Mutex::new(idle), available: Condvar::new(), path: path.into() })
         };
-        Ok(Self { writer: Mutex::new(conn), readers })
+        Ok(Self { writer: Mutex::new(conn), readers, bulk: Mutex::new(None) })
     }
 
     /// The single writer. Keep the guard through a transaction and its ordered fan-out.
@@ -103,6 +104,53 @@ impl Db {
     /// Production call sites name their intent with `read` / `write` instead.
     pub fn lock(&self) -> Result<Guard<'_>, std::convert::Infallible> {
         Ok(self.write(Class::Other))
+    }
+
+    /// A bulk snapshot has its own connection so even a one-reader pool remains available for
+    /// REST. The catch-up work lane bounds these connections. Private memory DBs still serialize.
+    pub(crate) fn snapshot(&self, class: Class) -> anyhow::Result<Snapshot<'_>> {
+        let Some(pool) = &self.readers else { return Ok(Snapshot::Memory(self.read(class))) };
+        let asked = Instant::now();
+        let conn = match self.bulk.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            Some(conn) => conn,
+            None => open_reader(&pool.path)?,
+        };
+        conn.execute_batch("BEGIN DEFERRED")?;
+        let got = Instant::now();
+        metrics::get().reader_wait[class as usize].observe_time(got - asked);
+        Ok(Snapshot::File { conn: Some(conn), db: self, class, got })
+    }
+}
+
+pub(crate) enum Snapshot<'a> {
+    Memory(Guard<'a>),
+    File { conn: Option<Connection>, db: &'a Db, class: Class, got: Instant },
+}
+
+impl Deref for Snapshot<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        match self {
+            Self::Memory(guard) => guard,
+            Self::File { conn, .. } => conn.as_ref().expect("snapshot connection"),
+        }
+    }
+}
+
+impl Drop for Snapshot<'_> {
+    fn drop(&mut self) {
+        if let Self::File { conn, db, class, got } = self {
+            metrics::get().reader_hold[*class as usize].since(*got);
+            if let Some(conn) = conn.take()
+                && reset_reader(&conn).is_ok()
+            {
+                let mut slot = db.bulk.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.is_none() {
+                    *slot = Some(conn);
+                }
+            }
+        }
+        // Failed resets close the connection; the next acquisition replaces it lazily.
     }
 }
 

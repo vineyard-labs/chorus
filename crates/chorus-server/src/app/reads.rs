@@ -119,6 +119,7 @@ mod tests {
                 peers.insert(
                     device.into(),
                     Peer {
+                        paused: Default::default(),
                         account: account.into(),
                         scopes: ["space:sp".into()].into(),
                         window: None,

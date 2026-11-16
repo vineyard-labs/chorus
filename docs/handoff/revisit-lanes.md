@@ -41,7 +41,7 @@ not start work the table gives the other lane.
 | Build env | `. F:\DunBuild\chorus-env-revisit.ps1` | `. F:\DunBuild\chorus-env-revisit-b.ps1` |
 | Tracks | G, I, the merges, the full gate, deploys | E |
 | Owns | `crates/chorus-server/**`, `scripts/`, `docs/OPS.md`, `SCALING.md`, `IDENTITY.md`, the resolver module in `chorus-core`, `PROGRESS.md` *Now* | the crypto module in `chorus-core` and its wasm, UniFFI and WebCrypto bindings, the key and sealing code on Android and web, `docs/ENCRYPTION.md` |
-| D-numbers | D-180 to D-219 (I0's draft already uses D-180 to D-195) | D-220 to D-259 |
+| D-numbers | D-180 to D-219 (D-180 to D-208 used by IDENTITY.md), then D-260 to D-299 | D-220 to D-259 (used up 2026-11-16), then D-300 to D-339 |
 | Demo ports | 5310 to 5319 | 5320 to 5329 |
 
 A lane that needs a change in a file the other owns asks for it (`CONTRACT`, §4). After
@@ -144,6 +144,25 @@ Learned so far:
   lanes share it. So one Codex task at a time across both lanes on the critical path, commits
   after every numbered step, and a design pass that can go to the lane's own Opus goes there
   while the orchestrator is only waiting (an unused Claude window is lost at its reset).
+- **DeepSeek V4.1 Flash** (OpenCode, `opencode-go/deepseek-v4.1-flash`, variant `high`; added
+  by the owner 2026-11-16 for implementation and execution). Measured in three steps:
+  (1) five line-exact edits: done as written, and where the brief was wrong (a helper it said
+  other code used had no other caller, which fails clippy) it kept the function, allowed the
+  warning and said so; (2) outcomes without code (make the digest tests fail when the cache is
+  wrong, prove it by deleting each invalidation rule in turn; keep four window cutoffs per
+  pair): it found the twelve rules itself, found two that no client-shaped op could reach and
+  wrote the payload-only shapes that do, chose a migration over a hack and said why, and
+  updated DATA_MODEL because it would otherwise disagree. Both passed the gate and review by
+  reading. It is fast (level 2 took about an hour including two gates) and its reports are
+  honest about what went wrong. (3) three small features with the design left to it is running.
+  How to brief it: say what must be true and how it will be judged, name the files it must not
+  touch, give the exact build and commit commands, and tell it to stop and report after two
+  failed attempts. It has not yet been tried on concurrency-critical code.
+- **One writer per checkout, enforced by asking.** Codex resumed by itself at its limit reset
+  while DeepSeek was working in the same checkout; it noticed the uncommitted file and asked.
+  A task that resumes on a timer must be told who else may be in the checkout. A second
+  implementer gets its own worktree and its own build directory
+  (`F:\DunBuild\chorus-env-revisit-c.ps1`) and is merged by the orchestrator.
 - **`gpt-6.1-sol`, high, on a design revision** (I0b, 2026-11-15): went through 29 findings,
   rejected one as wrong and one as overstated with reasons, redesigned five rules instead of
   patching them, in about an hour.
@@ -154,6 +173,16 @@ Learned so far:
   free on 2026-11-15 after the caches of finished worktrees were deleted; a lane's Cargo target
   grows to about 7 GB and a seeded load database is about 1.8 KB an op. C: has about 6 GB; build
   nothing there. Check `Get-PSDrive F` before a load run or a first build and stop under 5 GB.
+- **One gate at a time, on a quiet machine.** With three checkouts building, the gate's timing
+  tests fail (sparse search, budget 150 ms, measured 157 and 264 ms beside another build).
+  Every gate, in every checkout, runs through `F:\DunBuild\chorus-gate.ps1 -EnvScript <the
+  checkout's env script> -Changed <base> -Log <path> -Holder <who>`: it takes the lock
+  `F:\DunBuild\revisit-scratch\gate.lock`, lets running compiles drain, runs `verify.py`,
+  releases the lock. Each `chorus-env-revisit*.ps1` waits before any command while someone
+  else holds the lock (a lock older than 25 minutes is stale). A load run takes the same
+  lock. A side checkout's env script also sets `CARGO_BUILD_JOBS=4`. The env scripts live
+  outside the repo, in `F:\DunBuild`: `chorus-env-revisit.ps1` (integration checkout),
+  `-b.ps1` (lane B), `-c.ps1` (lane A's side worktree).
 - `F:\DunBuild\target` (63 GB, last used 2026-10-16) is the Dun project's, not ours. Only the owner
   deletes it.
 - Kept because scripts name them: `chorus-target-deploy`, `chorus-gradle-deploy` (`deploy.ps1`),

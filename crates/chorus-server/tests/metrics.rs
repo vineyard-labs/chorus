@@ -17,7 +17,7 @@ use p256::pkcs8::EncodePublicKey;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn wal_rest_reads_bypass_the_writer_and_bookkeeping_still_writes() {
     let dir = common::http_test_dir("metrics-wal");
     let mut cfg = Config::default();
@@ -132,7 +132,7 @@ async fn wal_rest_reads_bypass_the_writer_and_bookkeeping_still_writes() {
     }
     {
         // Releasing a writer held across an await must not depend on Tokio's timer driver:
-        // the request intentionally blocks one async worker while promoting its reader.
+        // the request waits on a blocking worker while promoting its reader.
         let state = s.state.clone();
         let credential = token.to_owned();
         let (ready_tx, ready) = std::sync::mpsc::channel();

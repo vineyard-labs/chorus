@@ -410,7 +410,7 @@ pub fn record(conn: &Connection, device_id: &str, sent: &Sent) -> anyhow::Result
 /// A timeout becomes [`Sent::Failed`], the failure an unreachable endpoint already gets: the
 /// device's `push_failures` grows, and the next notification tries again. Nothing new is retried.
 pub async fn deliver(
-    db: &crate::db::Db,
+    state: &crate::app::AppState,
     pushes: Vec<Outbound>,
     targets: WebhookTargets,
     ntfy_url: Option<&str>,
@@ -442,7 +442,15 @@ pub async fn deliver(
                     }
                 };
                 note_metrics(&o, &sent, started.elapsed(), timed_out);
-                if let Err(e) = record(&db.write(crate::metrics::Class::Notifier), &o.device_id, &sent) {
+                // the outcome is SQLite work: a blocking lane, never a guard on the async worker
+                let device = o.device_id.clone();
+                let outcome = sent;
+                let recorded = state
+                    .db_task(crate::metrics::Class::Notifier, crate::app::WorkLane::Write, move |s| {
+                        record(&s.db.write(crate::metrics::Class::Notifier), &device, &outcome)
+                    })
+                    .await;
+                if let Err(e) = recorded.and_then(|r| r) {
                     tracing::error!(error = %e, "push: can't record outcome");
                 }
             }

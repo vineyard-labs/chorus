@@ -1412,3 +1412,115 @@ and any deployment remain unverified. G3 is not marked done.
 ## 2026-11-08: an Android deploy can run the PC out of commit
 
 `deploy-linux.ps1 -Android` crashed the Gradle daemon ("insufficient memory", `hs_err_pid*.log` and `replay_pid*.log` left in `android/`; delete them) with about 4.5 GB of Windows commit free, though RAM was not full. It fails before anything is uploaded, and a retry passed. Lots of browser tabs and other apps are what eat the commit.
+
+## G3b step 1: blocking database work (2026-11-16)
+
+Socket dispatch (hello/pull/push and read-only frame checks), typing/disconnect, synchronous
+HTTP/Home handlers, the DB portions of async HTTP handlers, webhook bookkeeping and notifier
+preparation use `Shared::db_task`. It acquires admission asynchronously before `spawn_blocking`:
+two read tasks, one write task and one catch-up task per server. Independent lanes reserve read
+capacity when catch-ups/writes wait for the writer; four runnable tasks are deliberately small
+for the one-core host. Both direct exports and export-job builds use their separately bounded export slot.
+The permit lives inside the blocking closure, so cancelling its waiter cannot admit another
+catch-up while the cancelled task is still running. Task-local metric classes are installed on
+the blocking thread, and every DB guard is created and dropped there without an await.
+
+This step preserves the old writer-held catch-up/registration/fan-out ordering. Each socket waits
+for one dispatch result before processing its next frame. The single-worker WAL REST regression
+checks that a held catch-up writer does not stop a fresh-session read; an executor test checks
+that blocked/cancelled catch-up work leaves both a read lane and the runtime available. The push
+sending/recording loop and blob/export implementation files are owned by the other checkout and
+were deliberately left for that integration. No dependency or version change.
+
+Next numbered step: page catch-up from a read snapshot and reconcile old visibility changes at
+the atomic writer-held tail/registration handoff; the queue is still unbounded at this commit.
+
+Catch-up design constraint found while preparing step 2: directly publishing snapshot pages
+before the handoff can expose an old op that a concurrent permission/history/membership change
+has since hidden. A new-sequence tail cannot retract that page. Nor is `Scope` remove/add a safe
+general reset: `ClientStore::forget` removes historical copies queued for restore, so it could
+discard history the restored server has not received yet. Validate old visibility before
+publishing a snapshot prefix; ordinary concurrent appends must still be handled as a tail,
+without restarting every busy scope. Staging that unpublished prefix on disk is one candidate;
+retaining its typed ops would bring back the memory problem. This is a design note, not an
+implemented paging mechanism.
+
+For the next implementation, both hello and pull need the atomic prefix/tail/registration
+handoff. Pull already has a registered peer: simply taking it out while building one scope
+also suppresses live delivery of its other scopes, which must be reconciled on return. A
+read-only window digest hit deliberately skips `used_at`; a short final writer-held digest
+lookup can record use so moving most hellos to readers does not turn the four-cutoff LRU into
+insertion order. Do not narrow `digests::before_project` to implement the validation.
+
+The first step-1 gate stopped on the existing sparse-search timing test (157.3254 ms versus
+150 ms), and the next reached it at 264.2835 ms; other checkouts were building. No search code
+or budget was changed. The orchestrator added a machine-wide gate lock: from this point every
+gate must use `F:\DunBuild\chorus-gate.ps1 -EnvScript F:\DunBuild\chorus-env-revisit.ps1
+-Changed HEAD -Log <path> -Holder codex`. It drains compiles and keeps other builds out. If the
+quiet-machine sparse-search test still fails, report it without further retries. Gate logs are under
+`F:\DunBuild\revisit-scratch\g3b-step1-*.log`. For background commands use an explicit `pwsh -File`
+script that dot-sources the environment: a Windows PowerShell `-Command` attempt here reached
+Cargo without the SDK include paths or the intended target, while `pwsh -File` printed the
+correct `chorus-target-handles` and SDK environment. No environment script was edited.
+
+## G3b step 2: snapshot pages and atomic handoff (2026-11-16)
+
+`app/paged.rs` builds serialized op pages on a dedicated read-only WAL connection, reused across
+snapshot leases to retain its bounded statement/page caches. It does not
+occupy the short-lease reader pool (tested with `db_readers=1`), and the one catch-up work lane
+bounds bulk connections. `oplog::scope_page` limits a page to 1,000 ops and roughly 256 KiB of
+payload/metadata before decoding the next payload; a single larger op still makes progress.
+Only 64 KiB of the unpublished serialized prefix stays in RAM. Larger prefixes use a file
+opened read/write and immediately unlinked; Rust's standard Windows file sharing permits this,
+and the OS releases the deleted file on close/crash. Tests exercise the real Windows spill path.
+The socket drains the single prefix item completely before consuming subsequent live frames.
+No database guard survives into that asynchronous delivery.
+
+Ordering: while holding the writer, validate the draft, append its bounded tail and `caught`
+frames, enqueue the prefix, then register the peer. A push/fan-out needs the same writer, so it
+can neither commit in an enqueue/registration gap nor enqueue live ops before the prefix.
+Pull leaves its peer registered and pauses durable delivery only for the requested scope;
+its writer-held handoff enqueues the replacement prefix before unpausing that scope. Other
+scopes and other devices keep receiving live ops. A revoked device is rechecked under the
+handoff writer. A failed pull closes instead of leaving a silently paused peer live.
+
+Completeness: the existing `before_project` invalidation predicate is unchanged, including
+the conservative all-space deletion. Those same risky cases now also increment the opaque
+`server_meta.digest_visibility_version`, in the same accepting savepoint, even if no digest
+row is warm. `digests::clear` increments it too. The early "no warm rows" optimization could not
+remain ahead of this witness: a snapshot may be computing the first row. A rollback undoes the
+witness along with the op. New ordinary message appends leave it alone. A changed witness or
+scope list discards every unpublished page and retries from zero, including late public-send
+backfill and history/membership changes to earlier ops. With the same witness, the complete
+visible new tail plus the snapshot digest equals the current set; a missing row can be seeded
+from that sum, then checked/read using `digests::digest_in`, without a writer-held full refold.
+A tail beyond 4,096 total ops or a per-scope byte page restarts the draft to bound the handoff.
+
+Snapshot digest hits are read-only and skip `used_at`. Every successful writer handoff calls
+`digest_in` again, which records window use and preserves the four-cutoff LRU even when almost
+all hello reads use snapshots. Hit counters now include both snapshot and validation lookups;
+compare scenario timings, not a raw hit-count ratio, with G3a. The seed helper changes no
+invalidation rule and introduces no dependency, schema migration or client frame.
+
+Deterministic tests commit between pages: ordinary appends, view denial and grant, leaving and
+joining a scope, history denial, leave/rejoin with denied history, a late public send revealing
+an earlier reaction, and making a previously public message private. Full and windowed devices
+compare every final op id and stamp with an independent full visibility walk, and their client
+engines request no repair. A writer race at registration verifies prefix-before-live ordering.
+Cold-cache mutation/rollback and window-LRU handoff tests cover the witness and read-only hits.
+The normal client repair protocol for stale data already held before connecting remains in
+place; staging never uses scope removal as a general reset and cannot discard pending restore
+copies. Restore reconciliation hellos skip building an unused prefix and retain their old flow.
+
+Before completing step 2, settle the pre-existing-cache case with the owner: if a reconnecting
+client already holds a confirmed op hidden during pagination, the existing frames only evict
+it through digest repair or scope removal. Scope removal also drops restore copies. The staged
+prefix tests start with an empty replica; they prove no new divergence is introduced by pages,
+but do not prove no-repair eviction from an already populated replica. An optional `ops` reset
+flag could start a confirmed-only sweep using the existing repair eviction machinery without
+an extra pull or discarding pending history; no such wire change is implemented or approved yet.
+
+Then the next numbered step bounds the live socket queue in bytes and ops, closes stalled consumers, and
+measure true enqueue peaks. The typed live queue is still unbounded here; no load acceptance
+claim has been made. Then implement the scope fan-out index and run both kept-seed shapes under
+the machine-wide lock, including private memory and working-set peaks.
