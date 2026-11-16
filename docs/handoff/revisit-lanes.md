@@ -410,6 +410,30 @@ every env script now caps parallel compiles (6 for the integration checkout, 3 e
 sends temp files to `F:\DunBuild\tmp`. Tests had left 341 directories in the temp folder on
 C:; cleared, and the tests now remove what they create.
 
+### Morning reviews, 2026-11-17 (all eight done)
+
+Every finding below was routed to the lane that owns the code; none is fixed yet.
+
+- **M1, D3's second pass** (Hydrogen; Astra `i1-core2-astra.md`): two ways access is wider
+  than the document allows (a deleted Contains type still applies through pref-only links; an
+  empty expanded end does not make a row inactive), a legacy row without a group end not
+  stopping the bridge, an exponential cycle search (display only), stage 3 missing the legacy
+  authorship flag. D3 does them before continuing its third pass.
+- **M2, D1's engine fixes** (Sol `d1-pump2-sol.md`; Hydrogen): the scan bound brings the
+  starvation back past 2 000 blocked ops; the outbox order can still put a dependent before its
+  parent (another tab taking over, same-millisecond clocks, a restart without `hlc_last`). D1
+  is making the rule independent of outbox order and fixing the clock.
+- **M3, D1's operator fixes** (Hydrogen, condensed in `briefs/d1c-operator-hydrogen.txt`; Sol
+  `d1-operator2-sol.md`): quota bypass at completion and on `prove`, the upload holding the
+  single Write lane, a same-hash interleave once it is released, the invite peek revealing
+  suspension, expiry and partial-upload bounds, the CLI storing a handle, expiry forgetting a
+  file it failed to delete.
+- **M4, `76f5518a`** (Astra `g3b-76f5-astra.md`; Hydrogen): equal-HLC ties decided by arrival,
+  winner queries growing with history and counting unapplied ops, reactions/read marks/
+  attachments bumping the witness on every op (would keep catch-ups restaging), the
+  invalidation default dropping nothing for unknown kinds, a role set before the join lost, a
+  guest override before the channel's creation never applied.
+
 ## 9. Starting lane B
 
 A new top-level T3 thread: provider **Claude Foxglove**, model **Fable 5.2**, the existing worktree
