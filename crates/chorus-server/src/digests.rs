@@ -161,19 +161,21 @@ fn change_visibility_version(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Called after insertion but BEFORE changing projections, in the same accept savepoint.
-pub(crate) fn before_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+/// Whether `o` may change what earlier ops someone can see: exactly the kinds [`before_project`]
+/// acts on, so fan-out can ask the same question (one list of such kinds, not two).
+pub(crate) fn visibility_changing(conn: &Connection, o: &Op) -> anyhow::Result<bool> {
     if !o.scope.starts_with("space:") {
-        return Ok(());
+        return Ok(false);
     }
-    let risky = if o.kind.starts_with("space.") || o.kind.starts_with("channel.") {
-        true
-    } else if matches!(o.kind.as_str(), "message.send" | "message.forward") {
+    if o.kind.starts_with("space.") || o.kind.starts_with("channel.") {
+        return Ok(true);
+    }
+    if matches!(o.kind.as_str(), "message.send" | "message.forward") {
         // A completely new message without files cannot alter any old lookup. The indexed
         // checks include all scopes, out-of-order reactions/edits, and threads before parents.
         let id = o.entity().unwrap_or("");
         let seq = o.seq.unwrap_or(i64::MAX);
-        !o.payload.get("attachments").and_then(|v| v.as_array()).is_none_or(|v| v.is_empty())
+        return Ok(!o.payload.get("attachments").and_then(|v| v.as_array()).is_none_or(|v| v.is_empty())
             || conn
                 .prepare_cached(
                     "SELECT
@@ -183,18 +185,22 @@ pub(crate) fn before_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
                 OR EXISTS(SELECT 1 FROM op WHERE json_extract(payload,'$.parent_message_id')=?1 AND seq<?2)
                 OR EXISTS(SELECT 1 FROM channel WHERE parent_message_id=?1)",
                 )?
-                .query_row(params![id, seq], |r| r.get::<_, bool>(0))?
-    } else {
-        o.kind.starts_with("message.")
-            && !matches!(o.kind.as_str(), "message.pin" | "message.unpin" | "message.poll_tally")
-    };
-    if risky {
-        // The invalidation predicate and deleted rows are unchanged. Record its occurrence
-        // even when no cache is warm: a read snapshot may be computing the first row now.
-        change_visibility_version(conn)?;
-        let n = conn.execute("DELETE FROM scope_digest WHERE scope GLOB 'space:*'", [])?;
-        metrics::get().digests_dropped.fetch_add(n as u64, Relaxed);
+                .query_row(params![id, seq], |r| r.get::<_, bool>(0))?);
     }
+    Ok(o.kind.starts_with("message.")
+        && !matches!(o.kind.as_str(), "message.pin" | "message.unpin" | "message.poll_tally"))
+}
+
+/// Called after insertion but BEFORE changing projections, in the same accept savepoint.
+pub(crate) fn before_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+    if !visibility_changing(conn, o)? {
+        return Ok(());
+    }
+    // The invalidation predicate and deleted rows are unchanged. Record its occurrence
+    // even when no cache is warm: a read snapshot may be computing the first row now.
+    change_visibility_version(conn)?;
+    let n = conn.execute("DELETE FROM scope_digest WHERE scope GLOB 'space:*'", [])?;
+    metrics::get().digests_dropped.fetch_add(n as u64, Relaxed);
     Ok(())
 }
 

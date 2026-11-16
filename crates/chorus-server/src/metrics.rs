@@ -181,6 +181,8 @@ pub struct Metrics {
     pub digests_dropped: AtomicU64,
     pub fanout_seconds: Hist,
     pub fanout_peers: Hist,
+    /// The scope index's size (scope→device pairs), set by the last fan-out.
+    pub fanout_index: AtomicU64,
     pub notify_lag: Hist,
     pub push_seconds: [Hist; 3],
     pub push_total: [[AtomicU64; 3]; 3],
@@ -217,6 +219,7 @@ static METRICS: Metrics = Metrics {
     digests_dropped: AtomicU64::new(0),
     fanout_seconds: Hist::time(),
     fanout_peers: Hist::counts(),
+    fanout_index: AtomicU64::new(0),
     notify_lag: Hist::time(),
     push_seconds: [const { Hist::time() }; 3],
     push_total: [const { [const { AtomicU64::new(0) }; 3] }; 3],
@@ -389,8 +392,19 @@ pub fn render(live: &Live) -> String {
 
     header(&mut o, "chorus_fanout_seconds", "Fan-out of one accepted batch to connected devices.", "histogram");
     m.fanout_seconds.write(&mut o, "chorus_fanout_seconds", "");
-    header(&mut o, "chorus_fanout_peers", "Devices visited by one fan-out.", "histogram");
+    header(
+        &mut o,
+        "chorus_fanout_peers",
+        "Devices a fan-out considered (those holding a scope it carries).",
+        "histogram",
+    );
     m.fanout_peers.write(&mut o, "chorus_fanout_peers", "");
+    gauge(
+        &mut o,
+        "chorus_fanout_scope_index",
+        "Size of the fan-out index: (scope, device) pairs across connected devices.",
+        m.fanout_index.load(Relaxed),
+    );
 
     header(
         &mut o,

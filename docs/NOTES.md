@@ -1523,5 +1523,38 @@ counted closed, one socket's queue peaked at **106 776 bytes** (98 304 + one adm
 and reconnecting with the real client engine ended with exactly the server's visible op ids, in
 `seq` order, with matching digests.
 
-Next numbered step: the scope fan-out index, then both kept-seed shapes under the machine-wide
-lock, including private memory and working-set peaks.
+## G3b: fan-out indexed by scope (2026-11-16)
+
+`Shared::peers` is now `app::Peers`: the devices by id, plus a `by_scope` index (scope → device
+ids) kept in step in the same lock, so a fan-out touches only the devices that hold a scope its
+batch carries. Registering a device, replacing it and removing it update both; a scope change
+re-indexes that device (an account's scope list is only recomputed when an op could have changed
+it — `digests::visibility_changing`, the predicate `before_project` already acts on, so there is one
+list of such kinds and not two). Visibility is decided once per (account, op), not once per
+(device, op), and the end-of-catch-up digest once per (account, scope, window).
+
+The frames a device receives are unchanged, and their order is unchanged because a device's frames
+are per-device: the scope pass sends `scope` frames first (as before), then `ops` in scope order,
+then `caught` in scope order. The candidate devices are collected from the index in id order, so
+the fan-out is also deterministic now, which the load harness's numbers do not depend on but the
+test does.
+
+`/metrics`: `chorus_fanout_peers` now counts the devices a fan-out *considered* (those holding a
+scope it carries) rather than every connected device, and the new gauge
+`chorus_fanout_scope_index` is the index's size in (scope, device) pairs (API.md, OPS.md §7).
+
+Proof: `app::sync::tests::the_indexed_fan_out_sends_exactly_the_reference_frames` keeps the old
+fan-out as `fan_out_reference` under `#[cfg(test)]` and runs the same batches through both — public
+messages, an aside, a reaction, an edit, a batched pair, view denial, a guest grant, a
+role/permission change, leave, rejoin, a read mark, delete/restore and a late public send with a
+reply — comparing every device's exact sequence of frames after each batch. Breaking the index
+(skipping the re-index after a scope change) fails it at the first batch; narrowing the
+recompute gate to `space.*` fails it at the guest grant, which is the case a `channel.*` op changes
+someone's scope list.
+
+Not changed: `reads::relay` still walks every device per read mark to find the viewers of a
+channel; read marks are few and the walk is account-filtered, and it must stay byte-identical to
+the reference (the differential test compares its frames too).
+
+Next numbered step: narrowing the digest invalidation, then the reviews left over from step 2 and
+the measurements of both kept-seed shapes under the machine-wide lock.

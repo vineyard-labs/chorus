@@ -275,7 +275,7 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                         {
                             typing::receive(
                                 &conn,
-                                &mut peers,
+                                &mut peers.by_device,
                                 &device,
                                 frame,
                                 now_ms(),
@@ -350,10 +350,14 @@ async fn disconnect_socket(s: &AppState, queue: &queue::Queue) {
         .db_task(Class::Other, WorkLane::Read, move |s| {
             let conn = s.db.read(Class::Other);
             let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
-            let ids: Vec<String> =
-                peers.iter().filter(|(_, p)| p.queue.same_channel(&sender)).map(|(id, _)| id.clone()).collect();
+            let ids: Vec<String> = peers
+                .by_device
+                .iter()
+                .filter(|(_, p)| p.queue.same_channel(&sender))
+                .map(|(id, _)| id.clone())
+                .collect();
             for id in ids {
-                typing::disconnect(&conn, &mut peers, &id, now_ms());
+                typing::disconnect(&conn, &mut peers.by_device, &id, now_ms());
                 peers.remove(&id);
             }
         })
@@ -477,7 +481,7 @@ pub(super) fn register(
 ) {
     // The prefix/tail is already queued. Still under the writer, register before any live push.
     let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
-    typing::disconnect(conn, &mut peers, device, now_ms());
+    typing::disconnect(conn, &mut peers.by_device, device, now_ms());
     peers.insert(
         device.into(),
         Peer {
@@ -661,9 +665,145 @@ pub(crate) fn fan_out(
         .collect();
     let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
     // The caller holds the db lock, so scopes cannot change during this fan-out.
+    //
+    // An account's scope list can only change with an op that may change what earlier ops someone
+    // can see — the same kinds `digests::before_project` acts on, asked through that one predicate
+    // so there is not a second list to keep in step. Anything else leaves every list alone.
+    let mut changing = false;
+    for o in fresh {
+        if crate::digests::visibility_changing(conn, o)? {
+            changing = true;
+            break;
+        }
+    }
+    if changing {
+        let mut scopes_by_account: HashMap<&str, BTreeSet<String>> = HashMap::new();
+        let mut rescoped: Vec<String> = Vec::new();
+        for (device, p) in peers.iter_mut() {
+            let now_scopes = match scopes_by_account.entry(p.account.as_str()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(ingest::scopes_of(conn, &p.account)?.into_iter().collect())
+                }
+            };
+            if *now_scopes != p.scopes {
+                let add: Vec<String> = now_scopes.difference(&p.scopes).cloned().collect();
+                let remove: Vec<String> = p.scopes.difference(now_scopes).cloned().collect();
+                p.scopes = now_scopes.clone();
+                p.queue.frame(Frame::Scope { add, remove });
+                rescoped.push(device.clone());
+            }
+        }
+        for device in rescoped {
+            peers.reindex(&device);
+        }
+    }
+    // Only the devices that hold a scope this batch carries are considered at all (the index).
+    let mut devices: BTreeSet<String> = BTreeSet::new();
+    for scope in deliver.values().map(|o| o.scope.as_str()).chain(rechecked.iter().copied()) {
+        devices.extend(peers.holders(scope).cloned());
+    }
+    // Visibility is a fact about (account, op), not about the device asked: decide it once.
+    let mut seen: HashMap<(String, i64), bool> = HashMap::new();
+    for device in &devices {
+        let Some(p) = peers.get(device) else { continue };
+        let mut by_scope: BTreeMap<&str, Vec<Op>> = BTreeMap::new();
+        for o in deliver.values().filter(|o| {
+            (skip != Some(device.as_str()) || o.device_id.as_deref() != skip)
+                && p.scopes.contains(&o.scope)
+                && !p.paused.contains(&o.scope)
+                && !chorus_core::sync::outside_window(o, p.window)
+        }) {
+            let key = (p.account.clone(), o.seq.unwrap_or(0));
+            let visible = match seen.get(&key) {
+                Some(visible) => *visible,
+                None => {
+                    let visible = crate::visibility::op_visible_to(conn, &p.account, o)?;
+                    seen.insert(key, visible);
+                    visible
+                }
+            };
+            if visible {
+                by_scope.entry(o.scope.as_str()).or_default().push(o.clone());
+            }
+        }
+        for (scope, ops) in by_scope {
+            let to = ops.last().and_then(|o| o.seq).unwrap_or(0);
+            let bytes: usize =
+                ops.iter().filter_map(|o| o.seq).map(|seq| weights.get(&seq).copied().unwrap_or(256)).sum();
+            let queued = ops.len();
+            p.queue.ops(Frame::Ops { scope: scope.into(), ops, to }, queued, bytes);
+        }
+    }
+    // The end-of-catch-up digest for a scope a batch re-checked, once per (account, scope, window).
+    let mut digests: HashMap<(String, String, Option<i64>), chorus_core::sync::Digest> = HashMap::new();
+    for scope in &rechecked {
+        let to = oplog::max_seq(conn, scope)?;
+        for device in &devices {
+            let Some(p) = peers.get(device) else { continue };
+            if !p.scopes.contains(*scope) || p.paused.contains(*scope) {
+                continue;
+            }
+            let key = (p.account.clone(), (*scope).to_string(), p.window);
+            let digest = match digests.get(&key) {
+                Some(digest) => *digest,
+                None => {
+                    let digest = crate::digests::digest_in(conn, &p.account, scope, p.window)?;
+                    digests.insert(key, digest);
+                    digest
+                }
+            };
+            p.queue.frame(Frame::Caught { scope: (*scope).into(), to, digest });
+        }
+    }
+    // cross-account read receipts (D-131): live frames only, after the scopes above are current
+    reads::relay(conn, &peers.by_device, &mut s.read_sent.lock().unwrap_or_else(|e| e.into_inner()), fresh);
+    let m = crate::metrics::get();
+    m.fanout_peers.observe(devices.len() as u64);
+    m.fanout_index.store(peers.index_size() as u64, Relaxed);
+    m.fanout_seconds.since(started);
+    Ok(())
+}
+
+/// The fan-out as it was before the scope index: every connected device, an account's scopes
+/// recomputed on every batch, and visibility decided per (device, op). Kept only as the reference
+/// the indexed version is compared against, frame for frame (`tests` below).
+#[cfg(test)]
+fn fan_out_reference(
+    s: &AppState,
+    conn: &Connection,
+    accepted: &[ingest::Accepted],
+    skip: Option<&str>,
+) -> anyhow::Result<()> {
+    let fresh: Vec<Op> = accepted.iter().flat_map(|a| std::iter::once(&a.op).chain(&a.derived)).cloned().collect();
+    let fresh = fresh.as_slice();
+    emit_live_events(s, conn, fresh);
+    let mut deliver: BTreeMap<i64, Op> = fresh.iter().filter_map(|o| o.seq.map(|seq| (seq, o.clone()))).collect();
+    for o in fresh {
+        for earlier in crate::visibility::backfill_for_public_send(conn, o)? {
+            if let Some(seq) = earlier.seq {
+                deliver.entry(seq).or_insert(earlier);
+            }
+        }
+    }
+    let rechecked: BTreeSet<&str> = fresh
+        .iter()
+        .filter(|o| {
+            matches!(
+                o.kind.as_str(),
+                "channel.set_permission"
+                    | "space.set_permission"
+                    | "space.set_role"
+                    | "space.set_roles"
+                    | "space.join"
+                    | "space.leave"
+            )
+        })
+        .map(|o| o.scope.as_str())
+        .collect();
+    let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
     let mut scopes_by_account: HashMap<&str, BTreeSet<String>> = HashMap::new();
     for (device, p) in peers.iter_mut() {
-        // scope changes (e.g. someone was added to a space)
         let now_scopes = match scopes_by_account.entry(p.account.as_str()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -689,9 +829,8 @@ pub(crate) fn fan_out(
         }
         for (scope, ops) in by_scope {
             let to = ops.last().and_then(|o| o.seq).unwrap_or(0);
-            let bytes: usize =
-                ops.iter().filter_map(|o| o.seq).map(|seq| weights.get(&seq).copied().unwrap_or(256)).sum();
             let queued = ops.len();
+            let bytes = 256 * queued;
             p.queue.ops(Frame::Ops { scope: scope.into(), ops, to }, queued, bytes);
         }
         for scope in rechecked.iter().filter(|sc| p.scopes.contains(**sc) && !p.paused.contains(**sc)) {
@@ -700,10 +839,270 @@ pub(crate) fn fan_out(
             p.queue.frame(Frame::Caught { scope: (*scope).into(), to, digest });
         }
     }
-    // cross-account read receipts (D-131): live frames only, after the scopes above are current
-    reads::relay(conn, &peers, &mut s.read_sent.lock().unwrap_or_else(|e| e.into_inner()), fresh);
-    let m = crate::metrics::get();
-    m.fanout_peers.observe(peers.len() as u64);
-    m.fanout_seconds.since(started);
+    reads::relay(conn, &peers.by_device, &mut s.read_sent.lock().unwrap_or_else(|e| e.into_inner()), fresh);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chorus_core::hlc::Hlc;
+    use chorus_core::id::new_id;
+    use chorus_core::time::TimeSource;
+
+    fn id(n: u8) -> String {
+        new_id(1, [n; 10])
+    }
+    fn scope(n: u8) -> String {
+        format!("space:{}", id(n))
+    }
+
+    /// One op a batch carries: author, space, kind, entity, payload.
+    type TestOp = (u8, u8, &'static str, String, serde_json::Value);
+
+    struct Device {
+        id: String,
+        queue: queue::Queue,
+        rx: mpsc::UnboundedReceiver<queue::Queued>,
+    }
+
+    struct Fixture {
+        s: AppState,
+        devices: Vec<Device>,
+    }
+
+    impl Fixture {
+        fn new(accounts: &[u8], devices: &[(u8, u8)]) -> Self {
+            let mut conn = crate::db::open_memory().unwrap();
+            crate::db::migrate(&mut conn).unwrap();
+            for a in accounts {
+                conn.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'system',0)", [id(*a)]).unwrap();
+            }
+            let s = Shared::new(conn, Config::default()).unwrap();
+            let mut fixture = Fixture { s, devices: Vec::new() };
+            {
+                let conn = fixture.s.db.write(Class::Ingest);
+                for (account, device) in devices {
+                    // two devices of each account, all holding the same scopes as their account
+                    conn.execute(
+                        "INSERT OR IGNORE INTO device(id,account_id,short_id,name,platform,public_key,created_at)
+                         VALUES (?1,?2,?1,?1,'cli','key',0)",
+                        rusqlite::params![id(*device), id(*account)],
+                    )
+                    .unwrap();
+                    let scopes = ingest::scopes_of(&conn, &id(*account)).unwrap();
+                    let (queue, rx) = queue::Queue::new(0, 0);
+                    register(&fixture.s, &conn, &queue, &id(*account), &id(*device), scopes, None);
+                    fixture.devices.push(Device { id: id(*device), queue, rx });
+                }
+            }
+            fixture
+        }
+
+        /// Apply one op and fan it out with `fan`: the reference (`true`) or the indexed version.
+        fn batch(&self, reference: bool, skip: Option<&str>, ops: Vec<TestOp>) -> anyhow::Result<()> {
+            let conn = self.s.db.write(Class::Ingest);
+            let accepted: Vec<ingest::Accepted> = ops
+                .into_iter()
+                .map(|(author, space, kind, entity, payload)| apply(&conn, author, space, kind, &entity, payload))
+                .collect();
+            if reference {
+                fan_out_reference(&self.s, &conn, &accepted, skip)
+            } else {
+                fan_out(&self.s, &conn, &accepted, skip)
+            }
+        }
+
+        /// Every frame each device was sent, in order.
+        fn frames(&mut self) -> BTreeMap<String, Vec<serde_json::Value>> {
+            let mut out = BTreeMap::new();
+            for device in &mut self.devices {
+                let mut frames = Vec::new();
+                while let Ok(queued) = device.rx.try_recv() {
+                    let (item, written) = queued.take(&device.queue);
+                    written();
+                    frames.push(serde_json::to_value(&item).unwrap());
+                }
+                out.insert(device.id.clone(), frames);
+            }
+            out
+        }
+    }
+
+    fn apply(
+        conn: &Connection,
+        author: u8,
+        space: u8,
+        kind: &str,
+        entity: &str,
+        payload: serde_json::Value,
+    ) -> ingest::Accepted {
+        let next: i64 = conn.query_row("SELECT coalesce(max(seq),0)+1 FROM op", [], |r| r.get(0)).unwrap();
+        let mut op = Op {
+            id: new_id(next as u64 + 5000, [241; 10]),
+            kind: kind.into(),
+            v: 1,
+            scope: scope(space),
+            entity_id: Some(entity.to_string()),
+            hlc: Hlc::new(next as u64 * 10, 0, 1),
+            device_at: next * 10,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload,
+            seq: None,
+            account_id: Some(id(author)),
+            device_id: Some(id(200)),
+            occurred_at: Some(next * 10),
+            received_at: Some(next),
+        };
+        assert!(chorus_core::op::validate(&op).is_ok(), "{kind} must be projectable");
+        conn.execute_batch("SAVEPOINT reference_op").unwrap();
+        op.seq = Some(oplog::insert(conn, &op, false, false).unwrap());
+        crate::project::after_insert(conn, &op).unwrap();
+        conn.execute_batch("RELEASE reference_op").unwrap();
+        ingest::Accepted { op, derived: vec![] }
+    }
+
+    /// The same batches through both fan-outs: every device must receive exactly the same frames,
+    /// in the same order. Joins, leaves and permission changes move scope lists; a late public
+    /// send backfills; an aside and a read mark reach only their own account.
+    #[test]
+    fn the_indexed_fan_out_sends_exactly_the_reference_frames() {
+        let pushed = id(11);
+        let mut both = [
+            Fixture::new(&[1, 2, 3], &[(1, 11), (1, 12), (2, 21), (3, 31)]),
+            Fixture::new(&[1, 2, 3], &[(1, 11), (1, 12), (2, 21), (3, 31)]),
+        ];
+        let chat = id(20);
+        let other = id(21);
+        // The two fixtures must start from identical state.
+        let setup: Vec<Vec<TestOp>> = vec![vec![
+            (1, 10, "space.create", id(10), json!({"name": "Club", "kind": "shared"})),
+            (1, 10, "channel.create", chat.clone(), json!({"space_id": id(10), "kind": "text", "name": "chat"})),
+            (1, 10, "channel.create", other.clone(), json!({"space_id": id(10), "kind": "text", "name": "other"})),
+            (1, 10, "space.join", id(10), json!({"account_id": id(2)})),
+        ]];
+        for (i, ops) in setup.into_iter().enumerate() {
+            for (n, fixture) in both.iter_mut().enumerate() {
+                fixture.batch(n == 1, None, ops.clone()).unwrap();
+            }
+            let (a, b) = (both[0].frames(), both[1].frames());
+            assert_eq!(a, b, "batch {i} differs");
+        }
+        let batches: Vec<(Option<String>, Vec<TestOp>)> = vec![
+            (None, vec![(1, 10, "message.send", id(40), json!({"channel_id": chat, "text": "hello", "entities": []}))]),
+            (
+                None,
+                vec![(
+                    1,
+                    10,
+                    "message.send",
+                    id(41),
+                    json!({"channel_id": chat, "text": "an aside", "visibility": {"mode": "system_only"}, "entities": []}),
+                )],
+            ),
+            (
+                Some(pushed.clone()),
+                vec![(
+                    1,
+                    10,
+                    "reaction.add",
+                    id(40),
+                    json!({"target_type": "message", "target_id": id(40), "member_id": id(90), "emoji": "x"}),
+                )],
+            ),
+            (
+                None,
+                vec![
+                    (
+                        2,
+                        10,
+                        "message.send",
+                        id(42),
+                        json!({"channel_id": other, "text": "from account 2", "entities": []}),
+                    ),
+                    (1, 10, "message.edit", id(42), json!({"message_id": id(42), "text": "edited", "entities": []})),
+                ],
+            ),
+            (
+                None,
+                vec![(
+                    1,
+                    10,
+                    "channel.set_permission",
+                    other.clone(),
+                    json!({"target_type": "account", "target_id": id(2), "allow": [], "deny": ["view"]}),
+                )],
+            ),
+            (
+                None,
+                vec![
+                    // A guest: not a member, but an account override on one channel gives account 3
+                    // the space's scope, so its scope list changes without any `space.*` op.
+                    (
+                        1,
+                        10,
+                        "channel.set_permission",
+                        chat.clone(),
+                        json!({"target_type": "account", "target_id": id(3), "allow": ["view"], "deny": []}),
+                    ),
+                ],
+            ),
+            (
+                None,
+                vec![(
+                    1,
+                    10,
+                    "space.set_permission",
+                    id(10),
+                    json!({"target_type": "role", "target_id": "everyone", "deny": ["history"], "allow": []}),
+                )],
+            ),
+            (None, vec![(1, 10, "space.leave", id(10), json!({"account_id": id(2)}))]),
+            (None, vec![(1, 10, "space.join", id(10), json!({"account_id": id(2)}))]),
+            (
+                None,
+                vec![(
+                    1,
+                    10,
+                    "read.mark",
+                    id(40),
+                    json!({"channel_id": chat, "message_id": id(40), "reader_member_id": ""}),
+                )],
+            ),
+            (None, vec![(1, 10, "message.delete", id(41), json!({})), (1, 10, "message.restore", id(41), json!({}))]),
+            (None, vec![(1, 10, "space.set_role", id(10), json!({"account_id": id(2), "role": "admin"}))]),
+            (
+                None,
+                vec![(
+                    1,
+                    10,
+                    "message.send",
+                    id(43),
+                    json!({"channel_id": chat, "text": "public again", "entities": [], "reply_to": id(41)}),
+                )],
+            ),
+        ];
+        for (i, (skip, ops)) in batches.into_iter().enumerate() {
+            let (mut a, mut b) = (None, None);
+            for (n, fixture) in both.iter_mut().enumerate() {
+                let result = fixture.batch(n == 1, skip.as_deref(), ops.clone());
+                if n == 0 {
+                    a = Some(result.map(|_| fixture.frames()));
+                } else {
+                    b = Some(result.map(|_| fixture.frames()));
+                }
+            }
+            let (a, b) = (a.unwrap().unwrap(), b.unwrap().unwrap());
+            assert_eq!(a, b, "batch {i} ({skip:?}) sent different frames");
+        }
+        // And the index is in step with what the reference walked.
+        let peers = both[0].s.peers.lock().unwrap();
+        let pairs: usize = peers.by_device.values().map(|p| p.scopes.len()).sum();
+        assert_eq!(peers.index_size(), pairs, "every scope of every device is indexed exactly once");
+    }
 }

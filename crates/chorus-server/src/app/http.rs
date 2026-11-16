@@ -397,7 +397,7 @@ async fn device_revoke(
         }
         auth::revoke_device(&conn, &id, now_ms(), wipe)?;
         let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
-        typing::disconnect(&conn, &mut peers, &id, now_ms());
+        typing::disconnect(&conn, &mut peers.by_device, &id, now_ms());
         peers.remove(&id);
         Ok(StatusCode::NO_CONTENT)
     })
