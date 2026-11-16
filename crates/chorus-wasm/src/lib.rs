@@ -467,6 +467,30 @@ pub fn seal_file_plan(len: u32, prefix_b64: &str) -> Result<String, JsError> {
     wrap(api::seal_file_plan(len, prefix_b64))
 }
 
+/// The sealed paths of one kind and the rule that names their key (§2.1): `[{path, rule, field}]`.
+#[wasm_bindgen(js_name = sealClasses)]
+pub fn seal_classes(kind: &str) -> Result<String, JsError> {
+    wrap(api::seal_classes(kind))
+}
+
+/// One op's payload classified (§2.2): `{sealed: [{path, rule, field}], plain: [path]}`.
+#[wasm_bindgen(js_name = sealClassify)]
+pub fn seal_classify(op_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_classify(op_json))
+}
+
+/// Where the sealed value at `path` lives (§3.3): `{scope, table, row, path}`.
+#[wasm_bindgen(js_name = sealCoordinates)]
+pub fn seal_coordinates(op_json: &str, path: &str) -> Result<String, JsError> {
+    wrap(api::seal_coordinates(op_json, path))
+}
+
+/// The plain values the envelope at `path` binds, in §3.3's order: `[[name, value], …]`.
+#[wasm_bindgen(js_name = sealBound)]
+pub fn seal_bound(op_json: &str, path: &str, created_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_bound(op_json, path, created_json))
+}
+
 /// Stage plan (screenshot view): items + definition → `{"rows", "names"}`.
 #[wasm_bindgen(js_name = stagePlan)]
 pub fn stage_plan(items_json: &str, definition_json: &str) -> Result<String, JsError> {

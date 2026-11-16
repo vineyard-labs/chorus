@@ -41,9 +41,14 @@ export type { HkdfLabel } from './crypto';
 export { open, seal, sealMulti } from './envelope';
 export { eciesUnwrap, eciesWrap, importPublicKey, sign, verify } from './device';
 
-// The layouts: associated data, padding, envelope parsing, statements, ids, codes, Shamir.
+// The layouts: associated data, padding, envelope parsing, statements, ids, codes, Shamir, the
+// classes and bound values of a sealed path (§2.1, §2.2, §3.3), and the file plan.
 export {
   sealAd,
+  sealBound,
+  sealClasses,
+  sealClassify,
+  sealCoordinates,
   sealEnvelopeCheck,
   sealFilePlan,
   sealIsPaddedLen,
@@ -59,7 +64,16 @@ export {
   sealUnpad,
   sealWrapAd,
 } from './layout';
-export type { BoundValue, SealAdInput, SealFilePlan, SealFilePlanChunk } from './layout';
+export type {
+  BoundValue,
+  SealAdInput,
+  SealClassified,
+  SealClassRow,
+  SealCoordinates,
+  SealFilePlan,
+  SealFilePlanChunk,
+  SealOpInput,
+} from './layout';
 
 export interface WrapInput {
   key: SealKey;

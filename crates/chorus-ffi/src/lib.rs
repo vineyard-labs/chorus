@@ -323,6 +323,30 @@ pub fn seal_file_plan(len: u32, prefix_b64: String) -> Result<String, CoreError>
     wrap(api::seal_file_plan(len, &prefix_b64))
 }
 
+/// The sealed paths of one kind and the rule that names their key (§2.1): `[{path, rule, field}]`.
+#[uniffi::export]
+pub fn seal_classes(kind: String) -> Result<String, CoreError> {
+    wrap(api::seal_classes(&kind))
+}
+
+/// One op's payload classified (§2.2): `{sealed: [{path, rule, field}], plain: [path]}`.
+#[uniffi::export]
+pub fn seal_classify(op_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_classify(&op_json))
+}
+
+/// Where the sealed value at `path` lives (§3.3): `{scope, table, row, path}`.
+#[uniffi::export]
+pub fn seal_coordinates(op_json: String, path: String) -> Result<String, CoreError> {
+    wrap(api::seal_coordinates(&op_json, &path))
+}
+
+/// The plain values the envelope at `path` binds, in §3.3's order: `[[name, value], …]`.
+#[uniffi::export]
+pub fn seal_bound(op_json: String, path: String, created_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_bound(&op_json, &path, &created_json))
+}
+
 /// `HKDF-SHA256(ikm = input, salt = empty, info = label)`, 32 bytes (§4.9).
 #[uniffi::export]
 pub fn seal_hkdf(input_b64: String, label: String) -> Result<String, CoreError> {

@@ -75,6 +75,25 @@ const table: Record<string, Entry> = {
   },
   seal_shamir_combine: { impl: 'wasm', run: (f) => seal.sealShamirCombine(JSON.parse(String(f.args[0])) as string[]) },
   seal_file_plan: { impl: 'wasm', run: (f) => seal.sealFilePlan(f.args[0] as number, f.args[1] as string) },
+  // §2.1's classes, §2.2's classification and §3.3's coordinates and bound values: layouts too.
+  seal_classes: { impl: 'wasm', run: (f) => seal.sealClasses(f.args[0] as string) },
+  seal_classify: {
+    impl: 'wasm',
+    run: (f) => seal.sealClassify(JSON.parse(String(f.args[0])) as seal.SealOpInput),
+  },
+  seal_coordinates: {
+    impl: 'wasm',
+    run: (f) => seal.sealCoordinates(JSON.parse(String(f.args[0])) as seal.SealOpInput, f.args[1] as string),
+  },
+  seal_bound: {
+    impl: 'wasm',
+    run: (f) =>
+      seal.sealBound(
+        JSON.parse(String(f.args[0])) as seal.SealOpInput,
+        f.args[1] as string,
+        String(f.args[2]) === '' ? null : (JSON.parse(String(f.args[2])) as Record<string, unknown>),
+      ),
+  },
 
   // Ciphers: ./index on WebCrypto. `seal_file_seal`/`seal_file_open` use the plan in ./file (the
   // chunk offsets a blob already in memory needs) and the same AES-GCM and padding as the rest.
@@ -107,14 +126,6 @@ const table: Record<string, Entry> = {
   seal_file_seal: { impl: 'webcrypto', run: (f) => raw.fileSeal(obj(f) as unknown as raw.FileSealInput) },
   seal_file_open: { impl: 'webcrypto', run: (f) => raw.fileOpen(obj(f) as unknown as raw.FileOpenInput) },
 };
-
-/**
- * Layouts that core computes but the web module has no entry point for yet: their wasm and FFI
- * exports come with E1d. The Rust run (`cargo test -p chorus-core --features seal --test
- * fixtures`) is the contract for them until then; this list keeps a new vector from slipping in
- * unnoticed, and goes away with the exports.
- */
-const RUST_ONLY = new Set(['seal_classes', 'seal_classify', 'seal_coordinates', 'seal_bound']);
 
 const swTable: Record<string, (fixture: Fixture) => Promise<unknown> | unknown> = {
   seal_ad: (f) => swFixtureApi.ad(obj(f) as unknown as Parameters<typeof swFixtureApi.ad>[0]),
@@ -248,17 +259,12 @@ async function runEciesUnwrap(fixture: Fixture): Promise<unknown> {
 
 const counts: Record<string, number> = { wasm: 0, webcrypto: 0, sw: 0 };
 let ran = 0;
-let rustOnly = 0;
 
 describe('fixtures/crypto through the web module', () => {
   for (const file of files) {
     const fixture = JSON.parse(readFileSync(dir + file, 'utf8')) as Fixture;
     it(`${file}: ${fixture.description}`, async () => {
       ran++;
-      if (RUST_ONLY.has(fixture.fn)) {
-        rustOnly++;
-        return;
-      }
       const entry = table[fixture.fn];
       if (!entry) throw new Error(`no implementation for fn ${fixture.fn}`);
       counts[entry.impl]++;
@@ -272,7 +278,7 @@ describe('fixtures/crypto through the web module', () => {
 
   it('ran a case for every file in the folder', () => {
     expect(ran).toBe(files.length);
-    expect(counts.wasm + counts.webcrypto + rustOnly).toBe(files.length);
+    expect(counts.wasm + counts.webcrypto).toBe(files.length);
   });
 });
 

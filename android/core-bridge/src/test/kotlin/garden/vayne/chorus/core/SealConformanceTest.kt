@@ -9,6 +9,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.chorus_ffi.CoreException
 import uniffi.chorus_ffi.sealAd
+import uniffi.chorus_ffi.sealBound
+import uniffi.chorus_ffi.sealClasses
+import uniffi.chorus_ffi.sealClassify
+import uniffi.chorus_ffi.sealCoordinates
 import uniffi.chorus_ffi.sealEciesUnwrap
 import uniffi.chorus_ffi.sealEciesWrap
 import uniffi.chorus_ffi.sealEnvelopeCheck
@@ -77,6 +81,10 @@ class SealConformanceTest {
         "seal_shamir_split" to { a -> sealShamirSplit(a.text(0), a.uint(1), a.uint(2), a.text(3)) },
         "seal_shamir_combine" to { a -> sealShamirCombine(a.text(0)) },
         "seal_file_plan" to { a -> sealFilePlan(a.uint(0), a.text(1)) },
+        "seal_classes" to { a -> sealClasses(a.text(0)) },
+        "seal_classify" to { a -> sealClassify(a.text(0)) },
+        "seal_coordinates" to { a -> sealCoordinates(a.text(0), a.text(1)) },
+        "seal_bound" to { a -> sealBound(a.text(0), a.text(1), a.text(2)) },
         "seal_hkdf" to { a -> sealHkdf(a.text(0), a.text(1)) },
         "seal_kid" to { a -> sealKid(a.text(0)) },
         "seal_keypair" to { a -> sealKeypair(a.text(0)) },

@@ -81,9 +81,9 @@ list, a repeated key id and a wrong-length nonce are `bad_envelope` or `bad_leng
 snapshot, an attachment file key and a card. The `classes_` files are §2.1's classes: one op of
 every kind (`seal_classify`), plus where a sealed value lives (`seal_coordinates`) and what it
 binds (`seal_bound`) — `classes_<kind>.json` with `_2`, `_3`… for a kind's other payload shapes,
-`classes_coordinates_<table>.json` and `classes_bound_<case>.json`. Those four `fn`s have no wasm
-or FFI entry point yet (E1d adds them), so until then only the Rust run executes them: the web
-suite names them in `RUST_ONLY` rather than skipping them silently. The
+`classes_coordinates_<table>.json` and `classes_bound_<case>.json`. The four `fn`s have their wasm,
+FFI and WebCrypto-adjacent entry points, so every runner executes them: the web suite through
+`web/src/lib/seal/layout.ts`, Android through the UniFFI bindings. The
 `sig_verify_wrong_statement` case is `false`
 rather than an error: a signature that parses but does not verify is an answer, not a refusal.
 `shamir_combine_too_few` shows that combine cannot know a threshold: one share alone gives a value

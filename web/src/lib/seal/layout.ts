@@ -124,3 +124,69 @@ export interface SealFilePlan {
 export async function sealFilePlan(len: number, prefixB64: string): Promise<SealFilePlan> {
   return call(() => wasm.sealFilePlan(len, prefixB64), json<SealFilePlan>);
 }
+
+/** One sealed path of a kind and the rule that names its key (§2.1). */
+export interface SealClassRow {
+  path: string;
+  rule: string;
+  /** The audience field whose value names the key; `null` for a path sealed under a private key. */
+  field: string | null;
+}
+
+/**
+ * An op as §2.2's classification takes it: the kind, and the parts of the envelope a value's
+ * coordinates are made from. `payload` is the op's own JSON value.
+ */
+export interface SealOpInput {
+  kind: string;
+  scope?: string;
+  entity_id?: string;
+  account_id?: string;
+  payload?: unknown;
+}
+
+/** The sealed paths of one kind, sorted by path (§2.1). */
+export async function sealClasses(kind: string): Promise<SealClassRow[]> {
+  return call(() => wasm.sealClasses(kind), json<SealClassRow[]>);
+}
+
+/** One op's payload, classified (§2.2). */
+export interface SealClassified {
+  sealed: SealClassRow[];
+  /** The payload paths that are not sealed, as concrete paths. */
+  plain: string[];
+}
+
+/** One op's payload classified: which paths are sealed and under which rule, and which are plain. */
+export async function sealClassify(op: SealOpInput): Promise<SealClassified> {
+  return call(() => wasm.sealClassify(JSON.stringify(op)), json<SealClassified>);
+}
+
+/** Where the sealed value at `path` lives (§3.3). */
+export interface SealCoordinates {
+  scope: string;
+  table: string;
+  row: string;
+  path: string;
+}
+
+/** The coordinates of a sealed value: scope, table, row and path, as its associated data carries them. */
+export async function sealCoordinates(op: SealOpInput, path: string): Promise<SealCoordinates> {
+  return call(() => wasm.sealCoordinates(JSON.stringify(op), path), json<SealCoordinates>);
+}
+
+/**
+ * The plain values the envelope at `path` binds, in §3.3's order. `created` is the creating op's
+ * payload for an edit, which supplies the item's values; absent or `null` when the op binds its own.
+ */
+export async function sealBound(
+  op: SealOpInput,
+  path: string,
+  created?: Record<string, unknown> | null,
+): Promise<[string, BoundValue][]> {
+  const createdJson = created === undefined || created === null ? '' : JSON.stringify(created);
+  return call(
+    () => wasm.sealBound(JSON.stringify(op), path, createdJson),
+    json<[string, BoundValue][]>,
+  );
+}
