@@ -111,6 +111,18 @@ orchestration and judgement, and the other subscriptions carry the building.
 `gpt-6-astra`, `gemini-4-argon` and `gemini-4-hydrogen` have not built anything in this repo. Give
 each a review before a build, and record here what it was good at.
 
+**Critical work gets two independent checks (owner, 2026-11-16):** Gemini 4 Hydrogen (XHigh)
+and a Codex model, `gpt-6.1-sol` or `gpt-6-astra` (the provider lists Astra as
+`gpt-6-astra`), each reading the commits without the other's notes. Use Astra where Sol wrote
+the code. Critical means: a mistake could lose user data, leave a device incomplete while
+telling it that it is complete, deliver something to someone who may not see it or earlier
+than their reveal, or weaken what encryption claims. On lane A so far that is the sync socket
+(catch-up, ordering, the bounded queue, fan-out), the digests and their invalidation, ingest
+validation, suspension and the write paths, backups and restore, and every identity rule that
+decides what another account sees. On lane B it is every part of track E. The orchestrator
+still checks each finding against the code before acting on it. Codex's window is short, so
+its review briefs say to write each finding to the notes file at once.
+
 Learned so far:
 
 - **`gpt-6.1-sol`, high** (G1, 2026-11-15): found the load harness race from the digest XOR,
