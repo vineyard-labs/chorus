@@ -88,6 +88,8 @@ keep_monthly = 12
 [limits]
 max_blob_mb = 100
 snapshot_threshold = 20000
+# blob_quota_mb = 1024                     # stored files per account (D-167); 0 = no limit,
+#                                          # override one account with `chorus-server account quota`
 
 [security]
 tailscale_whois = false                      # D-034 optional second factor
@@ -107,6 +109,11 @@ Every option also has a default in code; the file may be empty.
 ```
 chorus-server serve                     # what the service runs
 chorus-server invite --kind system|person [--expires 7d]   # prints URL + QR in terminal
+chorus-server account suspend <account> [--reason "why"]   # D-167: read and export only, nothing deleted
+chorus-server account resume <account>                     # write again (both are idempotent)
+chorus-server account quota <account> <MiB>|none           # stored-file quota; `none` = config default,
+                                                           # 0 = no limit for this account
+chorus-server account show <account>                       # suspension, quota, bytes and files used, the log
 chorus-server backup [--to path]        # online backup (SQLite backup API) + blob manifest
 chorus-server restore --from <snapshot> --into <new dir>   # verifies, bumps epoch (SYNC.md §7.3)
 chorus-server rebuild [--in-place]      # rebuild all projections from the op log, server stopped: built in a

@@ -660,6 +660,20 @@ CREATE TABLE attachment (
   created_at INTEGER NOT NULL, clocks TEXT NOT NULL DEFAULT '{}'
 );
 
+CREATE TABLE account_operator (                    -- D-167: server state, never an op
+  account_id TEXT PRIMARY KEY,
+  suspended_at INTEGER,                            -- NULL = may write; else when suspended
+  suspend_reason TEXT NOT NULL DEFAULT '',
+  quota_bytes INTEGER,                             -- NULL = [limits] blob_quota_mb; 0 = no limit
+  quota_set_at INTEGER
+);
+
+CREATE TABLE operator_log (                        -- what the operator did, kept with the data
+  id INTEGER PRIMARY KEY, at INTEGER NOT NULL,
+  account_id TEXT NOT NULL, action TEXT NOT NULL,  -- suspend | resume | quota
+  detail TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE item_attachment (
   owner_type TEXT NOT NULL CHECK (owner_type IN ('message','post')),
   owner_id TEXT NOT NULL, attachment_id TEXT NOT NULL, position INTEGER NOT NULL,
@@ -832,6 +846,28 @@ CREATE TABLE server_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- schema
 
 Message-only extra modes: `{"mode":"members","member_ids":[…]}` (soft in-system),
 `{"mode":"system_only"}` (aside in a shared space).
+
+### 4.1a Operator powers (migration 0029, D-167)
+
+`account_operator` and `operator_log` are **server state, not ops**: neither may change anything
+an account's followers can see, and neither is derived from the log, so a rebuild leaves them
+alone and a backup/restore keeps them. One row per account that was ever acted on.
+
+- **Suspension** is `suspended_at` (NULL = may write) plus a reason. Reads and exports are
+  untouched. Every write is refused: ops with a held ack (`suspended`, `retry_after_ms`, SYNC §6.3)
+  so a device keeps them and sends them again; REST writes with `403 suspended`; uploads with
+  `403 suspended`; a new sign-in with `403 suspended`. Signing a device out, revoking an API token
+  and exporting stay possible (they only remove access or hand the account its own data).
+- **Quota** is `quota_bytes` (NULL = the `[limits] blob_quota_mb` default, 0 = no limit per
+  account). What it counts, per account: **the files it stores**, which is `blob.size` where
+  `blob.uploaded_by` is the account and `is_complete`, plus `blob.size` for rows in `blob_holder`
+  with `is_complete` that it did not upload. A file it can merely read (a friend's avatar, an
+  attachment in a channel it can see) is not counted; a file it re-sent to prove it holds it
+  (D-119) is, so a second account cannot use the first account's bytes as unlimited storage.
+  Incomplete uploads are not counted (an abandoned partial must not block the account forever);
+  the first chunk is refused when `use + total` would exceed the quota, and the completing chunk
+  is checked again. A lowered quota never deletes or hides anything: it only refuses the next
+  upload. `chorus-server account show` prints the use, the file count and the quota.
 
 ### 4.2 Front entry JSON
 

@@ -22,6 +22,8 @@ is for reads, auth, blobs, exports and third-party scripts.
   `rate_limited`, `too_many_connections`, `unsupported_version`, `internal`; per op in a sync
   `ack`, also `unprocessable` (valid-looking, but the server couldn't store it; never retried,
   and a gap in `op::validate` to fix: DATA_MODEL §2.2).
+  Operator powers (D-167) add one: `quota` (`507 Insufficient Storage` with `retry: false` when an
+  upload would take the account over its stored-file quota; nothing already stored is touched).
 - Pagination: cursor-based, `?limit=100&before=<id>` / `after=<id>`; responses carry
   `{"items":[…],"next":"<cursor>|null"}`.
 - Versioning: `/api/v1` is stable. Additive changes only; breaking ones get `/api/v2`. The sync
@@ -503,7 +505,8 @@ PUT  /blobs/{sha256}                  Content-Range chunks (≤ 4 MB each); veri
                                       another account's finished blob answers like a new upload (202
                                       per chunk, 201, or 400 hash_mismatch at the end), comparing the
                                       bytes, and the caller then holds it (D-119); 403 into another
-                                      account's unfinished upload
+                                      account's unfinished upload; 507 quota when the file would take
+                                      the account over its stored-file quota (D-167, §1)
 GET  /blobs/{sha256}                  supports Range; Cache-Control immutable
 GET  /blobs/{sha256}?thumb=480        server-side fallback thumbnail if client didn't upload one
 ```

@@ -139,6 +139,30 @@ enum Cmd {
         #[arg(long, default_value_t = 1)]
         uses: u32,
     },
+    /// Operator powers (D-167): suspend, resume, set a file quota, or show an account.
+    Account {
+        #[command(subcommand)]
+        action: AccountCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum AccountCmd {
+    /// Read and export only; nothing is deleted, and every write is refused until `resume`.
+    Suspend {
+        /// The account id (or its handle, with or without @).
+        account: String,
+        /// Why: kept with the suspension and shown in `account show`.
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Let the account write again (idempotent).
+    Resume { account: String },
+    /// Set the account's stored-file quota in MiB, or `none` to go back to the config default;
+    /// `0` means no limit for this account. Files already stored are untouched.
+    Quota { account: String, value: String },
+    /// What is recorded about the account: suspension, quota, file use and the operator log.
+    Show { account: String },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -444,6 +468,102 @@ fn main() -> anyhow::Result<()> {
             if let Some(lan) = chorus_server::tls::home_invite(&cfg, &code) {
                 println!("on the home wifi (phones): {lan}");
             }
+        }
+        Cmd::Account { action } => account_command(&cfg, action)?,
+    }
+    Ok(())
+}
+
+/// `chorus-server account …` (D-167). Resolves a handle or an id, refuses an admin account (the
+/// operator would shut themselves out of the server's own administration), and prints what changed.
+fn account_command(cfg: &Config, action: AccountCmd) -> anyhow::Result<()> {
+    use chorus_server::accounts;
+    use rusqlite::OptionalExtension as _;
+    let conn = chorus_server::open_and_migrate(cfg)?;
+    let now = chorus_server::now_ms();
+    let resolve = |given: &str| -> anyhow::Result<(String, bool)> {
+        let wanted = given.strip_prefix('@').unwrap_or(given).to_lowercase();
+        let found: Option<(String, bool)> = conn
+            .query_row(
+                "SELECT id, is_admin FROM account WHERE id = ?1 OR lower(handle) = ?2 ORDER BY (id = ?1) DESC LIMIT 1",
+                rusqlite::params![given, wanted],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        found.ok_or_else(|| anyhow::anyhow!("no account {given}"))
+    };
+    match action {
+        AccountCmd::Suspend { account, reason } => {
+            let (id, admin) = resolve(&account)?;
+            anyhow::ensure!(
+                !admin,
+                "{id} is an admin account: suspending it would shut the operator out of the server"
+            );
+            let changed = accounts::suspend(&conn, &id, &reason, now)?;
+            if changed {
+                tracing::info!(account = %id, %reason, "account suspended (D-167: read and export only)");
+                println!("{id}: suspended{}", if reason.is_empty() { String::new() } else { format!(" ({reason})") });
+            } else {
+                println!("{id}: already suspended");
+            }
+        }
+        AccountCmd::Resume { account } => {
+            let (id, _) = resolve(&account)?;
+            if accounts::resume(&conn, &id, now)? {
+                tracing::info!(account = %id, "account resumed");
+                println!("{id}: resumed");
+            } else {
+                println!("{id}: not suspended");
+            }
+        }
+        AccountCmd::Quota { account, value } => {
+            let (id, _) = resolve(&account)?;
+            let quota = match value.to_lowercase().as_str() {
+                "none" | "default" => None,
+                other => {
+                    let mb: u64 = other
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("quota is MiB (whole number, 0 = no limit) or `none`"))?;
+                    Some(mb.saturating_mul(1024 * 1024))
+                }
+            };
+            accounts::set_quota(&conn, &id, quota, now)?;
+            let effective = accounts::quota_bytes(&conn, cfg, &id)?;
+            println!("{id}: quota {}", if effective == 0 { "none".to_string() } else { format!("{effective} bytes") });
+        }
+        AccountCmd::Show { account } => {
+            let (id, admin) = resolve(&account)?;
+            let status = accounts::status(&conn, &id)?.unwrap_or(accounts::Status {
+                suspended_at: None,
+                reason: String::new(),
+                quota_bytes: None,
+            });
+            let (used, files) = accounts::usage(&conn, &id)?;
+            let effective = accounts::quota_bytes(&conn, cfg, &id)?;
+            let source = match status.quota_bytes {
+                Some(0) => "override:none",
+                Some(_) => "override",
+                None => "config",
+            };
+            let recent: Vec<serde_json::Value> = accounts::records(&conn, &id, 10)?
+                .into_iter()
+                .map(|r| serde_json::json!({"at": r.at, "action": r.action, "detail": r.detail}))
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "account": id,
+                    "admin": admin,
+                    "suspended": status.suspended_at.is_some(),
+                    "suspended_at": status.suspended_at,
+                    "suspend_reason": status.reason,
+                    "quota_bytes": effective,
+                    "quota_source": source,
+                    "used_bytes": used,
+                    "files": files,
+                    "operator_log": recent,
+                }))?
+            );
         }
     }
     Ok(())

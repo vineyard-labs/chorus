@@ -83,6 +83,9 @@ pub struct Limits {
     pub max_blob_mb: u64,
     pub snapshot_threshold: u64,
     pub session_days: u64,
+    /// Per-account stored-file quota in MiB (D-167): what one account may upload or hold. 0 means
+    /// no limit. A per-account override is set from the admin CLI (`account quota`).
+    pub blob_quota_mb: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -189,7 +192,7 @@ impl Default for Backup {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { max_blob_mb: 100, snapshot_threshold: 20_000, session_days: 30 }
+        Limits { max_blob_mb: 100, snapshot_threshold: 20_000, session_days: 30, blob_quota_mb: 1024 }
     }
 }
 

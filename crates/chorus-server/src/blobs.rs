@@ -25,8 +25,11 @@ pub struct BlobError(StatusCode, &'static str);
 
 impl IntoResponse for BlobError {
     fn into_response(self) -> Response {
-        (self.0, axum::Json(json!({"error": {"code": self.1, "message": self.1, "retry": self.0.is_server_error()}})))
-            .into_response()
+        // `retry` tells a client whether waiting could help. A quota (D-167) is 507 Insufficient
+        // Storage — the one 5xx that will not clear itself, so a client that honours `retry`
+        // reports it instead of looping; everything else keeps the old rule.
+        let retry = self.0.is_server_error() && self.0 != StatusCode::INSUFFICIENT_STORAGE;
+        (self.0, axum::Json(json!({"error": {"code": self.1, "message": self.1, "retry": retry}}))).into_response()
     }
 }
 
@@ -37,6 +40,12 @@ fn bad(reason: &'static str) -> BlobError {
 fn internal(e: impl std::fmt::Display) -> BlobError {
     tracing::error!(error = %e, "blob store error");
     BlobError(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+}
+
+/// The account's file quota is full (D-167). 507 is the HTTP answer for "no room for this"; the
+/// response marks it not retryable, because waiting will not free anything.
+fn quota() -> BlobError {
+    BlobError(StatusCode::INSUFFICIENT_STORAGE, "quota")
 }
 
 fn authenticate(s: &AppState, conn: &rusqlite::Connection, h: &HeaderMap) -> Result<auth::Authed, BlobError> {
@@ -323,6 +332,15 @@ pub async fn put_blob(
         if r.uploader != me.account_id {
             return Err(BlobError(StatusCode::FORBIDDEN, "forbidden"));
         }
+            // proving it holds someone else's file makes it the caller's file too (it may then
+            // name it in its own ops), so it is charged at the stored size — at the first chunk,
+            // and again where that proof completes
+            if !crate::accounts::fits(&conn, &s.cfg, &me.account_id, r.size).map_err(internal)? {
+                return Err(quota());
+            }
+            if end + 1 == total && !crate::accounts::fits(&conn, &s.cfg, &me.account_id, r.size).map_err(internal)? {
+                return Err(quota());
+            }
         if r.size != total || r.received != start {
             return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
         }
@@ -331,8 +349,13 @@ pub async fn put_blob(
     }
     let part = dest.with_extension("part");
     if current.is_some() && part.metadata().map(|m| m.len() < start).unwrap_or(true) {
+        // a continuation: the quota was checked when it started, and is checked again when the
+        // bytes are final (below), which is where a lowered quota or a race lands
         return Err(BlobError(StatusCode::CONFLICT, "upload_partial_missing"));
     }
+    } else if !crate::accounts::fits(&conn, &s.cfg, &me.account_id, total).map_err(internal)? {
+        // the earliest point the size is known: the first chunk of a new file declares its total
+        return Err(quota());
     fs::create_dir_all(dest.parent().ok_or_else(|| internal("missing blob parent"))?).map_err(internal)?;
     let mut f = OpenOptions::new().create(true).truncate(false).write(true).open(&part).map_err(internal)?;
     if current.is_some() {
@@ -363,6 +386,14 @@ pub async fn put_blob(
     let mut buf = [0u8; 65536];
     loop {
         let n = f.read(&mut buf).map_err(internal)?;
+    // D-167 once more, now that the size is final: a quota lowered while this upload ran, or two
+    // uploads that each started under the limit. The partial is not a stored file — it is removed
+    // and the account is told why — and nothing else is touched.
+    if !crate::accounts::fits(&conn, &s.cfg, &me.account_id, total).map_err(internal)? {
+        let _ = fs::remove_file(&part);
+        conn.execute("DELETE FROM blob WHERE hash = ?1 AND is_complete = 0", [&hash]).map_err(internal)?;
+        return Err(quota());
+    }
         if n == 0 {
             break;
         }
