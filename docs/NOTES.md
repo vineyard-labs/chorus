@@ -1116,13 +1116,26 @@ the deletion is narrowed, in `digests::invalidate`. Two facts decide every rule:
 | `message.edit` whose payload carries `attachments` | every `space:*` row | the link set changes; the `attachment.create` op it reaches can be in another space | any narrowing: `a_message_edit_that_links_a_file_reveals_the_earlier_attach_op` |
 | other `message.*` (edit without `attachments`, delete, restore, `poll_close`; `pin`/`unpin`/`poll_tally` were never risky) | **nothing** | `visibility`, `channel_id`, `received_at`, `account_id` and a thread's parent are create-only, the text is not read, and no predicate reads `deleted_at` or a poll's state | — (the narrowing; the proptest compares every pair after these ops) |
 
-The property test now has **three spaces and all three accounts present in each**, and after
-**every** op it (a) runs `digests::verify` — every surviving row must still equal an independent
-full refold, in every scope and for every account and window, which is exactly what a drop that is
-too narrow breaks — and (b) warms and compares **every (scope, account) pair** at two cutoffs
-against the reference. The named regressions call `after_change`, which checks survivors *before*
-any refill can mask them, then rebuilds, applies one ordinary append and compares. A guest account
-that is in no space (`GUEST`) covers the account-target rules.
+The property test now keeps **five spaces warm for four accounts**: three shared spaces with all
+three accounts present in each, a DM with account 2 in it, and the owner's internal space with a
+special channel and one message in it (`can_sql`'s `dm`/`internal`/`special` branches), plus the
+guest account (`GUEST`, in no space): **20 (scope, account) pairs**. After **every** op it (a) runs
+`digests::verify` — every surviving row must still equal an independent full refold, in every scope
+and for every account and window, which is exactly what a drop that is too narrow breaks — and (b)
+warms and compares **every (scope, account) pair** at two cutoffs against the reference. The named
+regressions call `after_change`, which checks survivors *before* any refill can mask them, then
+rebuilds, applies one ordinary append and compares.
+
+The generator's kind space now covers (C2): sends with and without a visibility; forwards, edits
+and deletes/restores; a payload-keyed edit and a payload-keyed reaction target; a thread parent
+before its parent message; channel and space permission changes at every target level (account,
+role, everyone), including a **guest** account target and permissions other than `view`/`history`;
+`channel.set`/`space.set` carrying `settings`, `member_ids`, `category`, `topic` and `description`;
+edits carrying `visibility`, `channel_id` and `attachments: []` (the structural fields the model
+drops on a revise, and the empty file list); `space.delete`/`restore`; pins; `poll_close` and a
+`poll_tally`; `reaction.remove`; read marks; `attachment.set`; and, as whole steps, a **leave
+followed by a join of the same account** (a rejoin a history rule can hide messages behind), an op
+in an `account:` scope, and one in the `server` scope.
 
 Each rule above was then narrowed one step further (dropped entirely, or reduced to the op
 author's own row) and `cargo test --profile gate -p chorus-server --test incremental_digests` run;
