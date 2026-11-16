@@ -354,8 +354,10 @@ A sealed value replaces the plain JSON value at its path:
 {"$s":1,"c":"…","n":"…","w":[["Xq3f9VbN0aEk2LmR7tPw4g","<wrap>"],["Rk0Pb7xL2sYq8VnW3cJd1A","<wrap>"]]}
 ```
 
-- `$s`: envelope version, `1`. A reader that doesn't know the version shows the field as
-  needing a newer Chorus (it doesn't fail the record).
+- `$s`: envelope version, a JSON integer. `1` is this version. An integer greater than the
+  reader knows means "needs a newer Chorus", whatever else the envelope holds: the field shows so
+  and the record doesn't fail. Anything else (0, a negative number, a fraction, a string) is a
+  malformed envelope.
 - Exactly one of `k` (the 22-character id of the key that seals it, §4.9) or `w` (several
   audiences: a fresh 32-byte content key wrapped once per listed key, §3.5; a wrap list, sorted
   and read as §4.9 says).
@@ -363,12 +365,14 @@ A sealed value replaces the plain JSON value at its path:
   Base64url without padding, everywhere in this document. Core writes an envelope as it writes
   every payload, in its canonical JSON (no spaces, object keys sorted bytewise: `$s`, `c`, `k`,
   `n`, or `$s`, `c`, `n`, `w`); readers parse it as JSON and don't depend on order.
+- An envelope is read from the parsed JSON value. Where a JSON text repeats a member name, the
+  last one stands, as in every parser the clients use (serde_json, `JSON.parse`); nothing is read
+  from the raw text.
 - No other keys. `validate_new` refuses a plain object holding `$s`, so plain values can't look
   sealed.
-- Parsing looks at `$s` first: an envelope with a `$s` newer than the reader knows is "needs a
-  newer Chorus" whatever else it holds. For `$s: 1`, each of these is a malformed envelope (the
-  value fails, §8.3): a `$s` that is not an integer, a key not listed above, both or neither of
-  `k` and `w`, an empty `w`, a `c` shorter than 16 bytes decoded, an `n` that is not 12 bytes, a
+- Parsing looks at `$s` first, as above. For `$s: 1`, each of these is a malformed envelope (the
+  value fails, §8.3): a key not listed above, both or neither of `k` and `w`, an empty `w`, a `w`
+  not sorted by key id text or naming a key twice (§4.9), a `c` shorter than 16 bytes decoded, an `n` that is not 12 bytes, a
   key id that is not 16 bytes. A wrap inside `w` is exactly 60 bytes decoded (12-byte nonce,
   32-byte key, 16-byte tag; 80 characters).
 
@@ -433,11 +437,18 @@ Plaintext = the value as core's canonical JSON text (UTF-8, `len` bytes), then `
 `0x00` bytes up to `padme(max(32, len + 1))`, where for `L`: `E = ⌊log₂ L⌋`, `S = ⌊log₂ E⌋ + 1`, `z = E − S`,
 `padme(L) = (L + 2ᶻ − 1) & ¬(2ᶻ − 1)` (Padmé: at most about 12 % larger, and sizes leak only
 their rough magnitude). `padme` is only ever asked for L ≥ 32. Examples, `len` → padded length: 9 → 32, 33 → 36, 100 → 104,
-1000 → 1024, 5000 → 5120. A reader strips trailing `0x00` bytes and then one `0x80`; anything
-else fails the value. The
+1000 → 1024, 5000 → 5120. A reader strips trailing `0x00` bytes and then one `0x80`, and then
+requires the padded length to be exactly `padme(max(32, len + 1))` for the `len` that remains,
+so each plaintext has one padded form; anything else fails the value. The
 server refuses an envelope whose ciphertext length minus 16 isn't a Padmé size (`must_seal`), so
 a client that forgets to pad is caught. Values are always sealed when present, `""` and `[]`
 included, so "empty" doesn't show.
+
+What a sealed value, and a bound value (§3.3), may hold, so that every platform carries it
+unchanged: the only numbers are integers from −(2⁵³ − 1) to 2⁵³ − 1, and a writer refuses to
+seal a value, or bind one, holding any other number (a fraction, an exponent, negative zero, a
+larger integer), which JavaScript cannot carry unchanged. Strings are Unicode text: a string with
+an unpaired surrogate is refused. Nesting deeper than 128 is refused.
 
 ### 3.5 Several audiences
 
@@ -466,7 +477,9 @@ chunkᵢ = AES-256-GCM(key, nonce = prefix ‖ u32be(i) ‖ (last ? 0x01 : 0x00)
 The plain file is padded first (as §3.4, so never empty), then cut into 65 536-byte plain chunks.
 The last chunk holds what remains, 1 to 65 536 bytes, and it alone has the last flag; there is
 never an empty chunk, so a padded length that is a multiple of 65 536 ends in a full chunk. Each
-chunk is 16 bytes longer in the blob than in the file. A file may have at most 2³² chunks.
+chunk is 16 bytes longer in the blob than in the file. A file may have at most 2³² chunks. Core
+and the web refuse to plan or open a file whose padded length exceeds 4 GiB in one call, and never
+allocate from a length they have not checked.
 The counter and last flag stop reordering and truncation. The blob hash is SHA-256 of the whole
 blob and `size` its length; the attachment's associated data binds both to `file_key` (§3.3). A forward reuses the blob and carries the same `F` sealed for its destination.
 Thumbnails (≤ 480 px WebP, SYNC §8) are their own blob under the thumbnail key.
@@ -896,6 +909,11 @@ kid(S)   = b64(HKDF(S, "chorus/v1/kid")[0..16])   22 characters, secret keys
 kid(Q)   = b64(SHA-256(SPKI(Q))[0..16])           22 characters, public keys
 ```
 
+A public key is accepted only as the 91-byte DER SubjectPublicKeyInfo of P-256: the fixed
+26 bytes `3059301306072a8648ce3d020106082a8648ce3d030107034200`, then `0x04` and the 64 bytes of
+x and y (27 fixed bytes in all), a point on the curve. A compressed or hybrid point, or any other
+DER spelling, is refused (`bad_point`), so `kid(Q)` is one value per key.
+
 Decoding is strict, so every byte string has exactly one text: base64url takes no padding and no
 whitespace, and in base64url and Crockford base32 (below) the unused low bits of the last
 character must be zero. `U` is not a Crockford symbol.
@@ -985,12 +1003,13 @@ in a post's `keys`, `key.root.wraps`, `key.space_epoch.grants`), the list is a J
 pairs `[name, wrap]`, `name` the 22-character key id the wrap is under (in `wraps` and `grants`,
 the wrap's `to`). Writers sort it by `name`'s ASCII text, ascending, and never list a
 name twice (the order of the 22-character texts, which is not the order of the raw 16 bytes);
-the server refuses an unsorted list and readers and the server refuse a duplicated
-one (`must_seal`; on a device the record fails, §8.3). Randomness passed in for the wraps
-(nonces) is assigned to the entries in that sorted order. A reader takes the entries whose key
-it holds, in list order, and uses the first wrap that opens: a wrap that fails to open under a
-held key is skipped, and the value fails only if none opens (in `wraps` and `grants` a device
-opens the entry whose `to` names it).
+readers as well as the server refuse a list that is not sorted so or names a key twice (the
+server `must_seal`; on a device the value fails, §8.3): one envelope has one text. Randomness
+passed in for the wraps (nonces) is assigned to the entries in that sorted order. A reader then
+tries each wrap under a key it holds, in list order, skips one that fails to open, and fails the
+value only if none opens. Holding none of the named keys (`no_key`) and holding one and opening
+none (`open_failed`) are different outcomes. In `wraps` and `grants` a device opens the entry
+whose `to` names it.
 
 PKCS#8 halves are as the platform exports them; readers accept any valid PKCS#8 for P-256.
 
