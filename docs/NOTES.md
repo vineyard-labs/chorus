@@ -476,6 +476,21 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   account fails and leaves it suspended; with the trigger gone the same call goes through and is
   logged once).
 
+- G7 (review finding 8, the web uploader): **a refused upload no longer starves the queue.** A file
+  over the quota answers `507 quota` with `retry: false`, and the uploader threw on the status inside
+  the loop that `flushUploads` wrapped as a whole: that file was retried every ten seconds for ever
+  and every file behind it never reached the server. `uploads.ts` now reads the server's answer: a
+  refusal with `error.retry === false` (quota, suspension, too large, a bad hash) is an
+  `UploadRefused`, so `flushUploads` stores the reason on that upload (`persist.ts`: an optional
+  `blocked {code, message, at}` on `BlobUpload`, `blockBlob`/`retryBlob`/`blockedBlobs`; the bytes
+  stay in the browser), keeps going with the files behind it, and schedules no retry for it. 409
+  (another tab advanced that upload), 408 and 429 stay retryable. Sync issues lists a blocked upload
+  with the server's message and a Retry button (`retryUpload`: clear the mark, flush again), so the
+  retry is the person's rather than every ten seconds. Tests: `web/src/lib/sync/uploads.test.ts`
+  (507 marks the first file blocked with its code and message while the next uploads; a blocked one
+  is sent again only after `retryBlob`; a 409 is a race, not a refusal). The web suite, `npm run
+  check` and the bundle build pass with it.
+
 - G3b 5b.4 (review of `f15d9fda`): **the lane bounds and the off-worker property are tested.**
   `app::work::tests::the_three_lanes_are_bounded_as_designed` asserts all three (Read two, Write one,
   Catch-up one) rather than only the catch-up lane, so deleting a bound fails a test.
