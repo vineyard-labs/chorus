@@ -156,12 +156,11 @@ pub fn counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
 }
 
 /// §1.6: a cycle in a closure is a **closed cycle**, shown as such in Advanced, never an error.
-///
-/// `// SPEC QUESTION`: §1.6 says any cycle in these closures is a closed cycle, but a single row
-/// whose effect is `both` (a Duality, or a two-way per-subsystem switch) is symmetric by design and
-/// would then report as a closed cycle on every ordinary account. Built: a cycle must involve at
-/// least two distinct relations; the alternative reading reports every strongly connected
-/// component.
+/// Every effect (and every `present` purpose) has its own closure, so a cycle is a strongly
+/// connected component of one of those graphs, not of their union: a `posts` edge one way and a
+/// `see` edge the other is no cycle. A component is only a cycle when a directed cycle in it turns
+/// through more than one relation ([`has_cycle_through_two_relations`]); components are sorted, and
+/// reported in a stable order.
 pub fn closed_cycles(edges: &BTreeMap<Effect, Vec<Edge>>, present: &BTreeMap<String, Vec<Edge>>) -> Vec<Vec<String>> {
     let mut cycles: BTreeSet<Vec<String>> = BTreeSet::new();
     for list in edges.values().chain(present.values()) {
@@ -202,24 +201,78 @@ fn strongly_connected(edges: &[Edge]) -> Vec<Vec<String>> {
         let forward = reach(node, &adjacency);
         let backward = reach(node, &reverse);
         let component: BTreeSet<String> = forward.intersection(&backward).cloned().collect();
-        if component.len() > 1 {
-            // One row with a two-way effect is symmetric, not circular: a cycle needs at least
-            // two relations (see the comment on `closed_cycles`).
-            let mut relations: BTreeSet<&str> = BTreeSet::new();
-            for e in edges {
-                if component.contains(&e.from) && component.contains(&e.to) {
-                    relations.insert(e.relation.as_str());
-                }
-            }
-            if relations.len() < 2 {
-                continue;
-            }
+        if component.len() > 1 && has_cycle_through_two_relations(edges, &component) {
             reported.extend(component.iter().cloned());
             out.push(component.into_iter().collect());
         }
     }
     out
 }
+
+/// §1.6's closed cycle: a **simple** directed cycle inside the component that does not go out and
+/// back along one relation. A single symmetric row (a Duality, a two-way switch) is a 2-cycle with
+/// one relation and is not a cycle; a chain of two such rows is not either, even though both pairs
+/// form one strongly connected component (the Sol-Luna-Lune chain of §12.2).
+///
+/// The search walks simple paths from each node, so the budget only bites on a pathological dense
+/// component; past it the answer is "no cycle", the narrower report.
+fn has_cycle_through_two_relations(edges: &[Edge], component: &BTreeSet<String>) -> bool {
+    let inside: Vec<&Edge> =
+        edges.iter().filter(|e| component.contains(&e.from) && component.contains(&e.to)).collect();
+    if inside.len() < 2 {
+        return false;
+    }
+    let mut budget = 20_000usize;
+    for start in component {
+        let mut path: BTreeSet<&str> = BTreeSet::new();
+        if path.insert(start.as_str()) && walk_cycle(start, start, &mut path, &BTreeSet::new(), &inside, &mut budget) {
+            return true;
+        }
+        if budget == 0 {
+            return false;
+        }
+    }
+    false
+}
+
+fn walk_cycle<'a>(
+    current: &'a str,
+    start: &'a str,
+    path: &mut BTreeSet<&'a str>,
+    relations: &BTreeSet<&'a str>,
+    inside: &[&'a Edge],
+    budget: &mut usize,
+) -> bool {
+    for e in inside {
+        if e.from != current {
+            continue;
+        }
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let mut seen = relations.clone();
+        seen.insert(e.relation.as_str());
+        if e.to == start {
+            if seen.len() > 1 {
+                return true;
+            }
+            continue;
+        }
+        if path.contains(e.to.as_str()) {
+            continue;
+        }
+        path.insert(e.to.as_str());
+        let found = walk_cycle(e.to.as_str(), start, path, &seen, inside, budget);
+        path.remove(e.to.as_str());
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+// ─── §5.3 step 5: pools ──────────────────────────────────────────────────────
 
 /// A pool of the member entries of `entries`, in their order without repeats, each with the
 /// recorded-presence reason that put it there.
