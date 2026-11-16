@@ -634,7 +634,16 @@ async fn push_test(State(s): State<AppState>, headers: axum::http::HeaderMap) ->
         let message = "this device hasn't turned notifications on".to_string();
         return Err(ApiError(StatusCode::CONFLICT, "no_push", message));
     };
-    let sent = crate::push::send(&o, s.cfg.security.webhook_targets(), s.cfg.push.ntfy_url.as_deref()).await;
+    let limits = s.cfg.push.limits();
+    let started = std::time::Instant::now();
+    let sent = tokio::time::timeout(
+        limits.timeout,
+        crate::push::send(&o, s.cfg.security.webhook_targets(), s.cfg.push.ntfy_url.as_deref(), limits.timeout),
+    )
+    .await
+    .unwrap_or(crate::push::Sent::Timeout);
+    let timed_out = matches!(sent, crate::push::Sent::Timeout);
+    crate::push::note_metrics(&o, &sent, started.elapsed(), timed_out);
     let device = o.device_id.clone();
     let sent = s
         .db_task(crate::metrics::current_class(), WorkLane::Write, move |s| -> anyhow::Result<_> {
@@ -647,6 +656,10 @@ async fn push_test(State(s): State<AppState>, headers: axum::http::HeaderMap) ->
         crate::push::Sent::Gone => {
             let message = "the push service no longer knows this device; turn notifications off and on".to_string();
             Err(ApiError(StatusCode::BAD_GATEWAY, "push_gone", message))
+        }
+        crate::push::Sent::Timeout => {
+            let message = "the push service did not answer in time; the server log has details".to_string();
+            Err(ApiError(StatusCode::BAD_GATEWAY, "push_failed", message))
         }
         crate::push::Sent::Failed => {
             let message = "the push service refused or couldn't be reached; the server log has details".to_string();

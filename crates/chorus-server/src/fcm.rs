@@ -75,6 +75,8 @@ pub enum Outcome {
     /// The token no longer reaches an app (uninstalled, data cleared, re-registered).
     Gone,
     Failed,
+    /// No answer before the push timeout: recorded as a failure, counted as a timeout.
+    Timeout,
 }
 
 impl Fcm {
@@ -139,8 +141,9 @@ impl Fcm {
     }
 
     /// Send one encrypted record (`aes128gcm` bytes) to a registration token.
-    pub async fn send(&self, token: &str, record: &[u8]) -> Outcome {
-        let http = reqwest::Client::new();
+    pub async fn send(&self, token: &str, record: &[u8], timeout: std::time::Duration) -> Outcome {
+        // the caller's push timeout governs this request too (F2); it covers the token fetch as well
+        let http = reqwest::Client::builder().timeout(timeout).build().unwrap_or_default();
         let access = match self.access_token(&http).await {
             Ok(t) => t,
             Err(e) => {
@@ -171,6 +174,10 @@ impl Fcm {
                     tracing::warn!(status, body = %text.chars().take(300).collect::<String>(), "fcm: refused");
                     Outcome::Failed
                 }
+            }
+            Err(e) if e.is_timeout() => {
+                tracing::warn!(error = %e, "fcm: no answer in time");
+                Outcome::Timeout
             }
             Err(e) => {
                 tracing::warn!(error = %e, "fcm: send failed");

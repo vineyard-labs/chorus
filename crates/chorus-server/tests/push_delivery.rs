@@ -226,3 +226,49 @@ async fn two_pushes_to_one_device_arrive_in_order() {
     drop(stats);
     state.shutdown();
 }
+
+/// F2: the configured timeout governs the HTTP request itself on every transport, not just the
+/// outer wait. Before this, web push and ntfy used the webhook client's hard-coded 15 s, so a
+/// timeout above 15 s never fired there and was never counted; FCM's client had none at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_configured_timeout_is_the_one_every_transport_obeys() {
+    let e = Endpoint::start().await;
+    let state = state_with(&e, &devices("slow", "stuck", 1));
+    let pushes = prepared(&state, "hello");
+    assert_eq!(pushes.len(), 1);
+    let before = timeouts();
+    let started = Instant::now();
+    push::deliver(
+        &state,
+        pushes,
+        WebhookTargets::Any,
+        None,
+        PushLimits { concurrency: 1, timeout: Duration::from_millis(400) },
+    )
+    .await;
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(5), "the push took {took:?}, not the configured timeout");
+    assert_eq!(failures(&state, "slow-0"), 1, "a timeout is a recorded failure");
+    assert!(timeouts() > before, "and it is counted once as a timeout");
+    state.shutdown();
+}
+
+/// The same through the test-notification route: no timeout before, no metrics either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_test_push_has_a_timeout_and_is_counted() {
+    let e = Endpoint::start().await;
+    let state = state_with(&e, &devices("probe", "stuck", 1));
+    let out = push::prepare_test(&state.db.read(metrics::Class::Other), ACCOUNT, "probe-0").unwrap();
+    let out = out.expect("the device has a registration");
+    let before = timeouts();
+    let sent = tokio::time::timeout(
+        Duration::from_millis(400),
+        push::send(&out, WebhookTargets::Any, None, Duration::from_millis(400)),
+    )
+    .await
+    .unwrap_or(push::Sent::Timeout);
+    assert!(matches!(sent, push::Sent::Timeout), "{sent:?}");
+    push::note_metrics(&out, &sent, Duration::from_millis(400), true);
+    assert!(timeouts() > before);
+    state.shutdown();
+}

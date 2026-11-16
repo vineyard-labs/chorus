@@ -305,22 +305,26 @@ pub async fn check_endpoint(
 }
 
 /// What to do with a device after a send attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sent {
     Ok,
     /// 404/410: the endpoint is gone (app uninstalled or re-registered).
     Gone,
     Failed,
+    /// No answer before [push] timeout_seconds: recorded as a failure and counted as a timeout.
+    Timeout,
 }
 
 /// Check the endpoint again (the address may have changed since it was registered), then POST
 /// to exactly the checked address.
-pub async fn send(o: &Outbound, targets: WebhookTargets, ntfy_url: Option<&str>) -> Sent {
+pub async fn send(o: &Outbound, targets: WebhookTargets, ntfy_url: Option<&str>, timeout: std::time::Duration) -> Sent {
     if let Some(token) = o.endpoint.strip_prefix("fcm:") {
         return match crate::fcm::get() {
-            Some(fcm) => match fcm.send(token, &o.body).await {
+            Some(fcm) => match fcm.send(token, &o.body, timeout).await {
                 crate::fcm::Outcome::Ok => Sent::Ok,
                 crate::fcm::Outcome::Gone => Sent::Gone,
                 crate::fcm::Outcome::Failed => Sent::Failed,
+                crate::fcm::Outcome::Timeout => Sent::Timeout,
             },
             None => {
                 tracing::warn!(device = %o.device_id, "push: an FCM device, but FCM is off on this server");
@@ -329,7 +333,7 @@ pub async fn send(o: &Outbound, targets: WebhookTargets, ntfy_url: Option<&str>)
         };
     }
     let http = match check_endpoint(&o.endpoint, targets, ntfy_url).await {
-        Ok(target) => crate::webhooks::pinned_client(&target),
+        Ok(target) => crate::webhooks::pinned_client_within(&target, timeout),
         Err(e) => Err(e),
     };
     let http = match http {
@@ -356,6 +360,10 @@ pub async fn send(o: &Outbound, targets: WebhookTargets, ntfy_url: Option<&str>)
             tracing::warn!(device = %o.device_id, status = %r.status(), "push: endpoint refused");
             Sent::Failed
         }
+        Err(e) if e.is_timeout() => {
+            tracing::warn!(device = %o.device_id, error = %e, "push: no answer in time");
+            Sent::Timeout
+        }
         Err(e) => {
             tracing::warn!(device = %o.device_id, error = %e, "push: send failed");
             Sent::Failed
@@ -377,10 +385,10 @@ pub fn note_metrics(o: &Outbound, sent: &Sent, took: std::time::Duration, timed_
     let outcome = match sent {
         Sent::Ok => 0,
         Sent::Gone => 1,
-        Sent::Failed => 2,
+        Sent::Failed | Sent::Timeout => 2,
     };
     crate::metrics::get().push_sent(transport, outcome, took);
-    if timed_out {
+    if timed_out || matches!(sent, Sent::Timeout) {
         crate::metrics::get().push_timeout(transport);
     }
 }
@@ -393,7 +401,7 @@ pub fn record(conn: &Connection, device_id: &str, sent: &Sent) -> anyhow::Result
             "UPDATE device SET push_endpoint = NULL, push_p256dh = NULL, push_auth = NULL WHERE id = ?1",
             [device_id],
         )?,
-        Sent::Failed => {
+        Sent::Failed | Sent::Timeout => {
             conn.execute("UPDATE device SET push_failures = push_failures + 1 WHERE id = ?1", [device_id])?
         }
     };
@@ -434,13 +442,14 @@ pub async fn deliver(
         .for_each_concurrent(concurrent, |device| async move {
             for o in device {
                 let started = std::time::Instant::now();
-                let (sent, timed_out) = match tokio::time::timeout(limits.timeout, send(&o, targets, ntfy_url)).await {
-                    Ok(sent) => (sent, false),
-                    Err(_) => {
-                        tracing::warn!(device = %o.device_id, "push: endpoint did not answer in time");
-                        (Sent::Failed, true)
-                    }
-                };
+                let (sent, timed_out) =
+                    match tokio::time::timeout(limits.timeout, send(&o, targets, ntfy_url, limits.timeout)).await {
+                        Ok(sent) => (sent, false),
+                        Err(_) => {
+                            tracing::warn!(device = %o.device_id, "push: endpoint did not answer in time");
+                            (Sent::Failed, true)
+                        }
+                    };
                 note_metrics(&o, &sent, started.elapsed(), timed_out);
                 // the outcome is SQLite work: a blocking lane, never a guard on the async worker
                 let device = o.device_id.clone();
