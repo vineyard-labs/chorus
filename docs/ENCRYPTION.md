@@ -581,6 +581,31 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   in the new roster: it holds e, so it is in e's roster or an addition under e, the server lists
   it as active, and it never revokes itself. So an account is never left without a device
   holding its newest root, except by losing the device that holds it; then recovery (§5.7).
+- **A root change the person asks for is an intent until a root carries it.** Signing a device
+  out (§5.6), signing the other devices out after a recovery (§5.7 step 5), a new recovery code
+  (§5.6 step 6) and a reset (§5.9) are each recorded on the device first, before anything is
+  pushed, as an **intent**: the names to revoke, the recovery key to add (with the code's secret),
+  the additions the device had verified when the person chose the change, and the sessions to end.
+  The device keeps the intent across restarts until a root it has adopted satisfies it: every name
+  to revoke is revoked by that root or one before it on its chain, and the new recovery key is in
+  that root's roster. It pushes its root (§4.8, "Epochs go alone"); on `conflict` it adopts the
+  winner, and if the winner does not satisfy the intent it writes the next root on top of it for
+  what remains, again until one is applied. Sessions end only after (§5.6 step 1). On a root
+  written on top of a winner, the additions the device counts are none of the winner's: its
+  intent's snapshot is of the root before, and a device added under the winner that the new root
+  leaves out is added again by its adder (below). A new code is **re-anchored** at the root that
+  finally carries it: the anchor is inside the secret `key.recovery.private` wraps (§4.9), not on
+  the paper, so the device wraps the same code key's secret again with that root's epoch and
+  signing key and makes the record's `mac` under it; the person is not asked to print anything
+  again. The device erases the code's secret once a root carrying it is applied. A device that
+  cannot adopt the winner (the winner is not wrapped to it, §5.7 step 5) keeps its intent, ends no
+  session, and asks for the newest root as any left-out device does (below). A reset never adopts
+  a winner; it is drawn again (§5.9).
+- **A root that carries a new code key revokes every other code key** that the root before it
+  names in its roster or holds as an addition, so that of two codes made at once on two devices,
+  the one in the later root is the account's. A device whose own new code a later root revokes
+  tells the person: "The recovery code made on this device on <date> was replaced by a newer one
+  made on <device>. Keep that one and throw this one away."
 - **An addition the rotating device had not seen** (written under e while e + 1 was being made)
   is not in e + 1's roster and holds only e. It gets e + 1 in exactly two ways: the device that
   added it adds it again under e + 1 (next), or it is approved with a code (§5.1 step 7). No
@@ -599,10 +624,18 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
 - **A device takes a newer root of its own account** by the `prev` chain. Holding root a, it
   opens a wrap to itself of a root c > a (a `wraps` entry or a `key.wrap`) and walks `prev` from c
   down: each root record on the way verifies (its `mac` under that root, its `self`, and its
-  `chain` by the signing key of the root below), no record on the way differs from one the device
-  has already seen for that epoch, and the walk ends at exactly the root it holds. Then it adopts
-  c, and with it every root between; it needs no wrap of those. Meanwhile it keeps the root it
-  has, and the server refuses what it writes under it (`stale_key`) until it catches up. A device
+  `chain` by the signing key of the root below; its own checks, §4.8), and the walk ends at
+  exactly the root it holds, the same epoch and kid. Then it adopts c, and with it every root
+  between; it needs no wrap of those. **Only an adopted root pins its epoch.** A device knows each
+  root it has adopted since the last reset by its epoch and kid, keeps its own copy of that record,
+  reads that root's roster and `revoked` only from its copy, and ignores any other record with the
+  same epoch, whatever its kid. Nothing else pins an epoch: not its own proposal for it (a root it
+  pushed that lost, §4.8), not an op the server refused, not a record it was shown and has not
+  verified; so a device whose proposal lost, or that was first shown a false record for an epoch,
+  still adopts the genuine root of that epoch when it comes. Meanwhile it keeps the root it has,
+  and the server refuses what it seals under it (`stale_key`, §8.2) until it catches up; a key
+  record naming an older root is accepted while that root is applied (§4.8) and counts under that
+  root only. A device
   holding root a that sees a newer root with no wrap to itself, and no `key.wrap` to it, publishes
   an approval tag and shows "Approve this device on your other device" (§5.1 step 7); whichever
   comes first, its adder adding it again or the approval, gives it the root, and the prompt goes.
@@ -880,7 +913,8 @@ a person's action on one device, which writes them in the same push (§4.11). Fi
 `key.space_epoch`) waits a random 0–30 s, pushes the epoch record with nothing that depends on
 it, and writes nothing sealed or wrapped under the new key until the server acknowledges the
 record `applied`. On `conflict` it forgets its key, adopts the winner and reseals anything
-pending. A winning epoch carries in the same op what every holder needs to adopt it, so it
+pending; a root change the person asked for stays an intent and is written again on top of the
+winner while the winner doesn't carry it (§4.2), and its losing proposal pins nothing. A winning epoch carries in the same op what every holder needs to adopt it, so it
 strands nobody if its writer stops right after: a root its `wraps` to its whole roster and the
 recovery keys made with it (`recovery`); an audience or card epoch its `ring`, which every device of the
 account opens (follower grants are then `keys::due`'s on any of them); a space epoch its `grants`
@@ -1527,8 +1561,10 @@ once per sign-out.
    the person takes it, D1 makes the new code and has the person confirm it (as at setup, §5.1
    step 3) before it writes the rotation; it draws the new root first, so the new key anchors at
    it (§4.9). Step 2's root then carries the new `key.recovery` in its `recovery`, has it in its
-   roster and names the old one in `revoked`, all in one op, so no stop leaves the account
-   without a working code. A new split among friends is made after the root (stage 4, §5.8). If
+   roster and names every other code key in `revoked` (§4.2), all in one op, so no stop leaves the
+   account without a working code. The new code is part of the sign-out's intent: if step 2's
+   root loses to another, the code is re-anchored at the root D1 writes on top of the winner and
+   the person keeps the paper they have (§4.2). A new split among friends is made after the root (stage 4, §5.8). If
    the person declines, the screen says what
    that leaves open: "A device you signed out could still, with whoever runs the server, fool a
    device you recover this account on later. Make a new recovery code to close that." (§1.3).
@@ -1555,7 +1591,12 @@ once per sign-out.
 5. It asks "Sign out your other devices?" (on by default after an admin invite, when they are
    presumably lost); yes runs §5.6 steps 1, 2 and 6 with `reason: recovery`, so recovery ends
    with a new root whose roster is this device, the recovery keys and the devices not signed
-   out (stages 2 and 3 add their steps).
+   out (stages 2 and 3 add their steps). It is an intent (§4.2), and the device keeps the opened
+   recovery secret with it until it is satisfied or the person cancels. The device ends no
+   session before its own root is applied, so it never signs out a device that holds a root
+   newer than its own: on `conflict` it adopts the winner if the winner is wrapped to it or to the
+   recovery key (step 3 again, from the secret it kept) and writes its root on top; if neither,
+   it says what step 3 says when no newer root opens and signs nobody out.
 
 What the anchor doesn't stop: a device signed out after the code was made still holds a signing
 key of the chain, so with the operator (which withholds the real later roots) it could give a
@@ -2095,9 +2136,20 @@ exact bytes of every statement it makes and the expected result:
   ignored; an addition under an older root ignored; the writing device always in; a lone device
   rotating and holding the new root.
 - `adopt.json`: a device that missed two rotations walks `prev` 3 → 2 → 1 and adopts 3 from
-  root 3's wrap alone; a walk ending at another root, or through a record that differs from one
-  it saw, refused; a `reset` root listed and not adopted, the device's writes unchanged; a device
-  in no roster of a newer root publishing its approval tag.
+  root 3's wrap alone; a walk ending at another root refused; a device whose own proposal for
+  e + 1 lost adopting the winner of e + 1; a device first shown an unverified record for epoch e
+  (its `mac` does not verify) then adopting the genuine root of e; a second record with the epoch
+  of a root the device adopted ignored, the roster and `revoked` read from the device's own copy;
+  a `reset` root listed and not adopted, the device's writes unchanged; a device in no roster of
+  a newer root publishing its approval tag.
+- `intent.json`: a sign-out that loses to an unrelated rotation, written again at e + 2 for the
+  names the winner did not revoke and counting none of the winner's additions; a sign-out the
+  winner already satisfies, writing nothing; a new code from a losing root re-anchored at e + 2
+  (its recovery secret's `e₀` and `G_e₀` and its `mac` change, the code's bytes don't); two codes
+  made at once on two devices, the later root's revoking the other; sessions ended only after the
+  root is applied, and a stop between the two finishing both; a recovering device whose root
+  loses, adopting the winner by the recovery key's wrap and signing nobody out before its own root
+  is applied.
 - `link.json`: the `chorus-linked/1` statement's bytes and its tag; the maker recognising its
   linked device in a `key.device` under e that root e + 1 left out, and writing `key.device` and
   `key.wrap` under e + 1; a `key.device` under e with no `link`, or a `link` over another seal
