@@ -78,34 +78,41 @@ fn log(conn: &Connection, at: i64, account: &str, action: &str, detail: &str) ->
 /// already-suspended account keeps the first reason and time, and returns whether this call
 /// changed anything (it does not write a second log line).
 pub fn suspend(conn: &Connection, account: &str, reason: &str, now: i64) -> anyhow::Result<bool> {
-    let changed = conn.execute(
+    // the state change and its log line are one write: a crash or a full disk between them must not
+    // leave an account suspended with no record of who did it (and why)
+    let tx = conn.unchecked_transaction()?;
+    let changed = tx.execute(
         "INSERT INTO account_operator(account_id, suspended_at, suspend_reason) VALUES (?1, ?2, ?3)
          ON CONFLICT(account_id) DO UPDATE SET suspended_at = ?2, suspend_reason = ?3
          WHERE account_operator.suspended_at IS NULL",
         params![account, now, reason],
     )?;
     if changed > 0 {
-        log(conn, now, account, "suspend", reason)?;
+        log(&tx, now, account, "suspend", reason)?;
     }
+    tx.commit()?;
     Ok(changed > 0)
 }
 
 /// Resume: forget the suspension (the quota override, if any, stays). Idempotent.
 pub fn resume(conn: &Connection, account: &str, now: i64) -> anyhow::Result<bool> {
-    let changed = conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    let changed = tx.execute(
         "UPDATE account_operator SET suspended_at = NULL, suspend_reason = '' WHERE account_id = ?1 AND suspended_at IS NOT NULL",
         [account],
     )?;
     if changed > 0 {
-        log(conn, now, account, "resume", "")?;
+        log(&tx, now, account, "resume", "")?;
     }
+    tx.commit()?;
     Ok(changed > 0)
 }
 
 /// Set (`Some(bytes)`, 0 = no limit) or clear (`None`, back to the config default) the account's
 /// file quota. Nothing already stored is touched: a lowered quota only refuses new uploads.
 pub fn set_quota(conn: &Connection, account: &str, quota: Option<u64>, now: i64) -> anyhow::Result<()> {
-    conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
         "INSERT INTO account_operator(account_id, quota_bytes, quota_set_at) VALUES (?1, ?2, ?3)
          ON CONFLICT(account_id) DO UPDATE SET quota_bytes = ?2, quota_set_at = ?3",
         params![account, quota.map(|b| b as i64), now],
@@ -115,7 +122,8 @@ pub fn set_quota(conn: &Connection, account: &str, quota: Option<u64>, now: i64)
         Some(bytes) => format!("{bytes} bytes"),
         None => "cleared (config default)".to_string(),
     };
-    log(conn, now, account, "quota", &detail)?;
+    log(&tx, now, account, "quota", &detail)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -224,6 +232,32 @@ mod tests {
         let mut conn = crate::db::open_memory().unwrap();
         crate::db::migrate(&mut conn).unwrap();
         conn
+    }
+
+    /// Review finding 5: the state change and its log line are one write. A log that cannot be
+    /// written leaves the account as it was, so the record never disagrees with the state.
+    #[test]
+    fn a_failed_log_leaves_the_account_unchanged() {
+        let conn = db();
+        conn.execute_batch(
+            "CREATE TRIGGER no_log BEFORE INSERT ON operator_log BEGIN SELECT RAISE(ABORT, 'log is broken'); END;",
+        )
+        .unwrap();
+        assert!(suspend(&conn, "a", "abuse", 10).is_err(), "the change cannot be recorded");
+        assert!(!suspended(&conn, "a").unwrap(), "so it did not happen");
+        assert!(status(&conn, "a").unwrap().is_none(), "not even an empty row");
+        conn.execute("INSERT INTO account_operator(account_id, suspended_at, suspend_reason) VALUES ('b', 5, 'x')", [])
+            .unwrap();
+        assert!(resume(&conn, "b", 11).is_err(), "a resume cannot be recorded either");
+        assert!(suspended(&conn, "b").unwrap(), "so the suspension stays");
+        conn.execute("DELETE FROM account_operator WHERE account_id = 'b'", []).unwrap();
+        assert!(set_quota(&conn, "a", Some(1024), 12).is_err(), "a quota change is recorded too");
+        assert!(status(&conn, "a").unwrap().is_none(), "no quota was stored either");
+        conn.execute_batch("DROP TRIGGER no_log;").unwrap();
+        // with the log working, the same call goes through and is recorded once
+        assert!(suspend(&conn, "a", "abuse", 20).unwrap());
+        assert!(suspended(&conn, "a").unwrap());
+        assert_eq!(records(&conn, "a", 10).unwrap().len(), 1, "one line for the change");
     }
 
     #[test]

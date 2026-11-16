@@ -465,6 +465,17 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   the stored ones still read); `blobs::tests::abandoned_uploads_are_dropped_and_a_renamed_file_is_completed`
   (stale: row and part gone; fresh: untouched; renamed: finished, bytes kept).
 
+- G6 (review finding 5, operator state and its audit log): **each operator change and its log line are
+  one write.** `accounts::suspend`, `resume` and `set_quota` run the row change and the `operator_log`
+  insert in one transaction (`unchecked_transaction` on the connection the CLI or a test already
+  holds), so a crash or a full disk between the two can no longer leave an account suspended with no
+  record, or a quota changed with no line. Idempotence stays inside it: the `INSERT .. WHERE` /
+  `UPDATE .. WHERE` reports no change and nothing is logged. Test:
+  `accounts::tests::a_failed_log_leaves_the_account_unchanged` (a trigger that aborts `operator_log`
+  inserts makes suspend and set_quota fail with the account untouched; a resume of a suspended
+  account fails and leaves it suspended; with the trigger gone the same call goes through and is
+  logged once).
+
 - G3b 5b.4 (review of `f15d9fda`): **the lane bounds and the off-worker property are tested.**
   `app::work::tests::the_three_lanes_are_bounded_as_designed` asserts all three (Read two, Write one,
   Catch-up one) rather than only the catch-up lane, so deleting a bound fails a test.
