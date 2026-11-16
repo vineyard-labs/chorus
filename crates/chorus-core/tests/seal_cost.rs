@@ -142,8 +142,9 @@ fn envelopes_5000() {
     let payloads: Vec<String> = texts.iter().map(|t| json!({"text": t}).to_string()).collect();
 
     let t = Instant::now();
-    let sealed: Vec<Envelope> =
-        (0..COUNT).map(|i| cipher::seal_k(&SEAL_KEY, &nonce(i), &ads[i], payloads[i].as_bytes())).collect();
+    let sealed: Vec<Envelope> = (0..COUNT)
+        .map(|i| cipher::seal_k(&SEAL_KEY, &nonce(i), &ads[i], payloads[i].as_bytes()).expect("seal k"))
+        .collect();
     let seal_ms = ms(t);
     line("seal k (one key)", seal_ms, COUNT);
 
