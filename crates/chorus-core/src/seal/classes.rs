@@ -821,6 +821,42 @@ fn plain_keys(value: &Value) -> Result<(), String> {
     }
 }
 
+/// Whether the tables list entries *under* `path`: `poll` (for `poll.question`), `roles` (for
+/// `roles.*.id`), or a member's `value` (for `value.at`). Such a path is a container, so a `null`
+/// there is structural absence (§2.2's nullable `poll`, `handover`, legacy `quote`, a cleared
+/// member state), not an unclassified value.
+fn container(kind: &str, path: &str) -> bool {
+    SEALED
+        .iter()
+        .map(|(k, pattern, _)| (*k, *pattern))
+        .chain(SEALED_AHEAD.iter().map(|(k, pattern, _)| (*k, *pattern)))
+        .chain(PLAIN_PATHS.iter().copied())
+        .filter(|(k, _)| *k == kind)
+        .any(|(_, pattern)| extends(kind, pattern, path))
+}
+
+/// Whether `pattern` names something below `path`: `poll.options.*.text` extends `poll.options`,
+/// and a feed AST's suffix patterns extend `query_ast`.
+fn extends(kind: &str, pattern: &str, path: &str) -> bool {
+    if kind == "feed.set"
+        && let Some(tail) = pattern.strip_prefix("query_ast.")
+    {
+        return path == "query_ast"
+            || path.strip_prefix("query_ast.").is_some_and(|rest| rest.ends_with(&format!(".{tail}")) || rest == tail);
+    }
+    let (mut p, mut c) = (pattern.split('.'), path.split('.'));
+    loop {
+        match (p.next(), c.next()) {
+            // the pattern has a segment beyond the path: a container
+            (Some(_), None) => return true,
+            (None, _) => return false,
+            (Some("*"), Some(seg)) if !seg.is_empty() => {}
+            (Some(a), Some(b)) if a == b => {}
+            _ => return false,
+        }
+    }
+}
+
 /// The sealed and plain paths of one op's payload (ENCRYPTION §2.2). An unclassified path is an
 /// error naming it: the tables and the completeness test keep that from happening for a kind this
 /// core knows.
@@ -851,6 +887,11 @@ fn walk(kind: &str, path: &str, value: &Value, prefs: PrefClass, out: &mut Class
         return Ok(());
     }
     if plain_at(kind, path, prefs) {
+        out.plain.push(path.to_string());
+        return Ok(());
+    }
+    // a nullable container (§2.2): an explicit null is absence, so it is plain structure
+    if value.is_null() && container(kind, path) {
         out.plain.push(path.to_string());
         return Ok(());
     }
@@ -1409,6 +1450,17 @@ mod tests {
                 json!({"channel_id":"chg_general","authors":["mem_kai"],"text":"hi","entities":[],
                 "quote":{"message_id":"msg_2","offset":0,"length":7,"text":"Morning","entities":[]}}),
             ),
+            // §2.2's nullable containers: an explicit null is absence, not an unclassifiable value
+            (
+                "message.send",
+                json!({"channel_id":"chg_general","authors":["mem_kai"],"text":"Plain hello.","entities":[],
+                "poll":null,"handover":null,"quote":null}),
+            ),
+            (
+                "message.send",
+                json!({"channel_id":"chg_handover","authors":["mem_kai"],"text":"No list this time.",
+                "entities":[],"handover":{"deliver":"now","checklist":null}}),
+            ),
             (
                 "message.send",
                 json!({"channel_id":"chg_general","authors":["mem_kai"],"text":"Look","entities":[],
@@ -1435,6 +1487,11 @@ mod tests {
                 "multiple":true,"closes_at":1790003600000i64},
                 "quote":{"message_id":"msg_5","offset":0,"length":1,"text":"x","entities":[]},
                 "forward_of_id":"msg_5","forward_snapshot":[]}),
+            ),
+            (
+                "message.forward",
+                json!({"channel_id":"chg_notes","authors":["mem_kai"],"text":"Look","entities":[],
+                "poll":null,"quote":null,"forward_of_id":"msg_11","forward_snapshot":[]}),
             ),
             (
                 "message.forward",
@@ -1496,6 +1553,11 @@ mod tests {
                 "entities":[],"mood":null,"tags":[],"cw":null,"mentions":[],"visibility":{"mode":"friends"},
                 "sent_offline":false,
                 "keys":{"kid_item":[["kid_audience","wrap2"]]}}),
+            ),
+            (
+                "post.create",
+                json!({"kind":"note","authors":["mem_kai"],"text":"Later.","entities":[],
+                "visibility":{"mode":"private"},"poll":null}),
             ),
             ("post.delete", json!({})),
             ("post.restore", json!({})),
@@ -1587,6 +1649,8 @@ mod tests {
             ("stage.save", json!({"name":"Morning pages","definition":{"post_id":"pst_1","sections":[]}})),
             ("stage.delete", json!({})),
             ("pref.set", json!({"device":"dev_1","key":"bookmark:pst_1","value":true})),
+            // clearing a member's state (member_state.rs: a null value clears it)
+            ("pref.set", json!({"device":"","key":"member_status:mem_kai","value":null})),
             // §2.2: the keys the server reads keep their value plain
             ("pref.set", json!({"device":"","key":"notify_chat","value":"mentions"})),
             ("pref.set", json!({"device":"","key":"notify_channel:chg_general","value":"all"})),
@@ -1787,6 +1851,32 @@ mod tests {
         let err = classify("member.set", &json!({"nickname":"Kai"})).unwrap_err();
         assert!(err.contains("nickname"), "{err}");
         assert!(classify("not.a.kind", &json!({})).is_err());
+    }
+
+    /// §2.2's nullable containers and a cleared member state are valid payloads: an explicit null
+    /// is absence, while an unknown null scalar stays an error.
+    #[test]
+    fn a_null_container_is_absence() {
+        let send = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+            "poll":null,"handover":null,"quote":null});
+        let c = classify("message.send", &send).unwrap();
+        assert_eq!(c.sealed, vec![("entities".to_string(), KeyRule::Space), ("text".to_string(), KeyRule::Space)]);
+        assert!(c.plain.contains(&"poll".to_string()), "{:?}", c.plain);
+        assert!(c.plain.contains(&"handover".to_string()));
+        assert!(c.plain.contains(&"quote".to_string()));
+        // a null `checklist` inside a handover
+        let empty = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+            "handover":{"deliver":"now","checklist":null}});
+        let c = classify("message.send", &empty).unwrap();
+        assert!(c.plain.contains(&"handover.checklist".to_string()), "{:?}", c.plain);
+        // clearing a member's state
+        let clear = json!({"device":"","key":"member_status:m1","value":null});
+        let c = classify("pref.set", &clear).unwrap();
+        assert!(c.sealed.is_empty(), "{:?}", c.sealed);
+        assert_eq!(c.plain, vec!["device", "key", "value"]);
+        // an unknown null scalar is still an unclassified path
+        let unknown = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"bogus":null});
+        assert!(classify("message.send", &unknown).is_err());
     }
 
     /// §2.1: a path is dot-separated, so a key that holds a dot (or the `*` wildcard) would alias

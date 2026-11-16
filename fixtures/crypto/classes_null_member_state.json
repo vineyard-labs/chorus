@@ -1,0 +1,15 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":null,\"kind\":\"pref.set\",\"payload\":{\"device\":\"\",\"key\":\"member_status:mem_kai\",\"value\":null},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "clearing a member's state: pref.set member_status with a null value is the ordinary clear operation (member_state.rs, D-138), and value is plain absence",
+  "expect": {
+    "plain": [
+      "device",
+      "key",
+      "value"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}
