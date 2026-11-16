@@ -91,7 +91,7 @@ fn run_notifier(state: AppState) {
             // send without holding the database lock, at most `push.concurrency` devices at a time,
             // each with `push.timeout_seconds` (push::deliver)
             crate::push::deliver(
-                &state.db,
+                &state,
                 pushes,
                 state.cfg.security.webhook_targets(),
                 state.cfg.push.ntfy_url.as_deref(),
