@@ -1105,4 +1105,126 @@ mod tests {
         let pairs: usize = peers.by_device.values().map(|p| p.scopes.len()).sum();
         assert_eq!(peers.index_size(), pairs, "every scope of every device is indexed exactly once");
     }
+    /// G3b step 5: a device signed out *while* its catch-up pages are being read cannot receive ops
+    /// accepted after the sign-out. The pages come from a snapshot that knew nothing of the
+    /// sign-out; the writer-held handoff rechecks the device before anything is queued, and because
+    /// acceptance and the sign-out need that same writer, nothing accepted after it can be in the
+    /// frames either. The test signs one device out in the middle of a long build.
+    ///
+    /// The database is file-backed so the build reads through its own snapshot connection, as it
+    /// does in production: with a private in-memory database the snapshot borrows the writer, and
+    /// the sign-out could then only land after the handoff (a race, not a test).
+    #[test]
+    fn a_device_signed_out_during_its_pages_receives_no_later_ops() {
+        let root =
+            std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = root.join(format!("signed-out-pages-{}-{}", std::process::id(), crate::now_ms()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = root.clone();
+        cfg.server.db_readers = 1;
+        let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'system',0)", [id(1)]).unwrap();
+        conn.execute(
+            "INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at)
+             VALUES (?1,?2,?1,?1,'cli','key',0)",
+            rusqlite::params![id(9), id(1)],
+        )
+        .unwrap();
+        let s = Shared::new(conn, cfg).unwrap();
+        let (queue, mut rx) = queue::Queue::new(0, 0);
+        let session = ingest::Session {
+            account_id: id(1),
+            device_id: id(9),
+            sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
+        };
+        {
+            let conn = s.db.write(Class::Ingest);
+            apply(&conn, 1, 10, "space.create", &id(10), json!({"name": "Club", "kind": "shared"}));
+            apply(&conn, 1, 10, "channel.create", &id(20), json!({"space_id": id(10), "kind": "text", "name": "chat"}));
+            ingest::grant(&conn, &id(1), &scope(10)).unwrap();
+            // A long scope, inserted without projection: the build only has to read and filter it
+            // (a message whose row is not projected yet is visible to the space's members), which
+            // keeps the pagination long enough for the sign-out to land inside it.
+            for n in 0..40_000i64 {
+                let mut op = Op {
+                    id: new_id(n as u64 + 900_000, [242; 10]),
+                    kind: "message.send".into(),
+                    v: 1,
+                    scope: scope(10),
+                    entity_id: Some(new_id(n as u64 + 800_000, [243; 10])),
+                    hlc: chorus_core::hlc::Hlc::new(n as u64 + 10, 0, 1),
+                    device_at: n + 10,
+                    tz_offset_min: 0,
+                    mono: None,
+                    boot_id: None,
+                    time_source: TimeSource::Auto,
+                    seen_seq: 0,
+                    member_id: None,
+                    payload: json!({"channel_id": id(20), "text": "x", "entities": []}),
+                    seq: None,
+                    account_id: Some(id(1)),
+                    device_id: Some(id(200)),
+                    occurred_at: Some(n + 10),
+                    received_at: Some(n + 10),
+                };
+                op.seq = Some(oplog::insert(&conn, &op, false, false).unwrap());
+            }
+            let scopes = ingest::scopes_of(&conn, &id(1)).unwrap();
+            register(&s, &conn, &queue, &id(1), &id(9), scopes, None);
+        }
+        let worker = s.clone();
+        let q = queue.clone();
+        let scope_id = scope(10);
+        let pulling = std::thread::spawn(move || super::pull(&worker, &q, &session, scope_id, 0, None));
+        // Wait until the pull has paused the scope (its first writer block is done, so it is or is
+        // about to be reading pages), then sign the device out and accept one more op, all under
+        // the writer the handoff will have to wait for.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "the pull never started");
+            if s.peers.lock().unwrap().get(&id(9)).is_some_and(|p| p.paused.contains(&scope(10))) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+        {
+            let conn = s.db.write(Class::Ingest);
+            crate::auth::revoke_device(&conn, &id(9), now_ms(), false).unwrap();
+            apply(
+                &conn,
+                1,
+                10,
+                "message.send",
+                &new_id(123_456, [244; 10]),
+                json!({"channel_id": id(20), "text": "after the sign-out", "entities": []}),
+            );
+            assert!(!crate::auth::device_active(&conn, &id(9)));
+        }
+        let step = pulling.join().unwrap().unwrap();
+        assert!(matches!(step, SocketStep::Close), "the handoff closes a signed-out device instead of paging it");
+        let mut frames = Vec::new();
+        while let Ok(queued) = rx.try_recv() {
+            let (item, written) = queued.take(&queue);
+            written();
+            if let Outgoing::Sync(frame) = item {
+                frames.push(*frame);
+            }
+        }
+        assert!(
+            frames.iter().all(|f| !matches!(f, Frame::Ops { .. })),
+            "no ops frame was queued for a device signed out during its pages: {} frames",
+            frames.len()
+        );
+        assert!(
+            frames.iter().any(|f| matches!(f, Frame::Error { code, .. } if code == "unauthenticated")),
+            "it is told why"
+        );
+        drop(rx);
+        s.shutdown();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

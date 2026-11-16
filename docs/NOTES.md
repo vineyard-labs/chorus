@@ -1564,7 +1564,27 @@ counted closed, one socket's queue peaked at **106 776 bytes** (98 304 + one adm
 and reconnecting with the real client engine ended with exactly the server's visible op ids, in
 `seq` order, with matching digests.
 
+## G3b: a device signed out during its pages (2026-11-16)
+
+The review left one question from step 2: with catch-up now paged from a snapshot, can a device
+signed out while its pages are being read still receive ops accepted after its sign-out? It cannot,
+and the reason is the writer: `pull` rechecks `auth::device_active` in its own writer block *before*
+`paged::finish` reads the tail, and everything from that recheck to the enqueue of the prefix and
+the un-pause of the scope holds the writer. A sign-out (`DELETE /devices/{id}`) needs that same
+writer, as does accepting an op, so either the sign-out is before the recheck (the device is closed
+with `unauthenticated` and nothing is queued) or it is after the handoff (the frames were built
+from the log as it stood before it, so they contain no op accepted after it). The same holds for a
+`hello`, which rechecks at its handoff, and for `push`, which rechecks before it starts a batch.
+
+Proof: `app::sync::tests::a_device_signed_out_during_its_pages_receives_no_later_ops` builds a
+40 000-op scope, starts a real `pull` for it on another thread, waits until the scope is paused
+(the pull is past its first writer block and reading pages), then takes the writer, signs the
+device out, accepts one more op and lets the pull continue. It asserts that no `ops` frame was
+queued at all and that the device was told `unauthenticated`. Deleting the handoff recheck makes it
+fail, so the test is about that check and not about the timing.
+
 ## G3b: fan-out indexed by scope (2026-11-16)
+
 
 `Shared::peers` is now `app::Peers`: the devices by id, plus a `by_scope` index (scope → device
 ids) kept in step in the same lock, so a fan-out touches only the devices that hold a scope its
