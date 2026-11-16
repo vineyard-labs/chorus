@@ -278,3 +278,84 @@ need the round-3 shapes when E1 and E2 take them up (§12 lists them).
 Still open after round 3: freshness (§1.1) is stated, not solved; on the epoch current at a
 sign-out, the signed-out device keeps signing power until a successor exists; a device shown an
 older state restates what it was shown, and its restatement can win elsewhere.
+
+## Round 3's re-review, and the change of plan (2026-11-16, lane B orchestrator)
+
+Gemini 4 Hydrogen xHigh re-reviewed round 3 in two bounded parts:
+`F:\DunBuild\revisit-scratch\reviews\encryption-r3-part1.md` (spaces: 8 findings, 6 that honest
+devices cannot follow) and `encryption-r3-part2.md` (account authority, roots, recovery: 13
+findings, one rated as breaking the claim, 6 that honest devices cannot follow). The orchestrator
+read both and judges them sound. Each round has closed what it was given and opened about as much
+again, always in the same two places: the rules that decide whose word a device takes about an
+account's structure after a root change, and the space key chain. Round 3's "everything is
+restated under the new root by any device" lets a device that was shown an older state write that
+state back over a newer one, loses edits made around a rotation, shows "Only us" on hundreds of
+items for minutes, and strands devices whose certifier is gone.
+
+So the design is no longer signed off as one document. It is signed off in stages, each before
+its build, each small enough for two independent reviews to converge:
+
+| Stage | Sections | Before | Status |
+| --- | --- | --- | --- |
+| 1. Roots, devices, recovery with the code, account-private data | §4.1, §4.2, the root, device and recovery records of §4.8 and their statements in §4.9, §5.1 (without audiences), §5.2, §5.6 (the root's part), §5.7, §5.9, §9.1, §9.2 for the account's own scope | E2, E3 | Being rewritten (round 4) |
+| 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Not signed off; direction below |
+| 3. Spaces | §4.4, §4.11's space half, §5.5, §5.6 steps 3 to 5 | E5 | Not signed off; direction below |
+| 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 | E6, E7, E8 | Not re-reviewed since round 2 |
+
+§3 and the encodings, labels, wraps and primitives of §4.9 (what E1 built) were found sound by
+gpt-6-astra and are being reviewed as code by both reviewer families.
+
+### Direction for stage 2 (to be written and reviewed before E4)
+
+Keep: a MAC (`auth`) on the ops that add a member to an audience or set an audience; removals
+need none. Replace round 3's restatement with rules that compare no clocks and let no device
+overwrite a newer state with an older one:
+
+- **Family epochs carry a number, and an addition names the one it was written against**
+  (`since`). Membership is the newest verified snapshot's `members` plus additions whose `since`
+  equals that snapshot's epoch and whose `auth.e` is at least the snapshot's root. A removal
+  starts a new epoch (it already does), which makes every earlier addition dead without a clock:
+  a replayed "accept" names an old epoch. A device whose own addition is missing from the newest
+  snapshot, and that knows of no removal, writes it again against that snapshot.
+- **A follow request is ended by name.** `follow.end` records the `at` of the request it ends;
+  a request counts unless an end names it. No "later than the last end".
+- **One carry record per root change, not hundreds of restatements.** The device that writes a
+  root writes, right after it, `key.carry {root, ops: [op ids]}`, MAC'd: the ids of the
+  older-root audience ops and checkpoints that still count. An older-root op counts only if the
+  newest carry names it. A device shown no carry yet seals wider-than-private values as "Only
+  us" and changes nothing on screen. If the rotating device dies, another writes the carry after
+  the usual wait; of two carries for one root, the one from the device that wrote the root wins.
+  A device whose own older-root op is not carried, and is newer by the ordinary merge than the op
+  the carry names for the same key, writes it again under the current root. Nobody writes
+  another device's op again. Posts are not carried: before sealing an edit to a post whose
+  audience op is under an older root, the editing device states it again.
+- **Say the limit as it is.** A device shown an older state acts on it; if that device is the
+  one that rotates the root or a family, its view becomes the account's. Nothing here detects
+  that, and §1.3 must say so in those words.
+
+### Direction for stage 3 (to be written and reviewed before E5)
+
+- **Link or ask.** A device accepts a live epoch it holds the key of when it links, by `after`
+  and counting signatures, to the epoch it already accepts. Any other live epoch wrapped to it
+  (a first join, a join met during a first sync, coming back after leaving, a device recovered
+  with no sibling left, a chain it cannot follow) is shown to the person as keys from the account
+  that signed it ("@x gave you this chat's keys", with whether @x's fingerprint was compared),
+  and opening it makes that epoch the device's starting point. The signer need not be whoever
+  wrote the join. In a DM the only signer that can be shown is the other account, and a device
+  that itself tried to start the DM takes the other side's first epoch without asking.
+- **A device does not accept, seal under or checkpoint an epoch it wrote until the server has
+  applied it.** Refused as a second successor, it drops it, follows the winner, and writes its
+  change again on top if the change is still needed. Messages written before a chat's first
+  epoch is applied wait in `pending_seal`.
+- **Checkpoints are per device and are carried, not restated.** One `key.sealed` per (scope,
+  device), last writer wins; a root change carries them by id in `key.carry`. A new device starts
+  from its account's checkpoints when they lie on one chain; if they do not, it asks the person
+  as above. No `gen`: a device on the wrong chain is fixed by "Forget this chat's keys on this
+  device", which clears its checkpoint and sends it back through link-or-ask.
+- **A signature counts on an epoch only at or above the signer's floor, and at or above the
+  signer's newest revoking root the device has verified.** A DM's holders are its two accounts,
+  whatever a grant says.
+- **A joiner with no exchange key is always listed in a new epoch's `members`**, with or
+  without `history`, so any holder can serve it later.
+- Older epochs are for reading: a grant of one is opened when signed by a holder of the newest
+  live epoch the device accepts, or by the signer the person accepted at the join.
