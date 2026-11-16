@@ -1,0 +1,242 @@
+// The vector adapter: the raw-bytes interface the conformance vectors and the tests use, written
+// on top of the handle API (`keys.ts`, `envelope.ts`, `device.ts`) so a vector exercises the code
+// the app runs, not a second implementation.
+//
+// Only tests import this module. The app uses `./index`, where a key is a `SealKey` handle (§4.10):
+// here a key is 32 raw bytes or base64url text, which is what a fixture can carry. Two places need
+// a private key to be exportable and say so: `eciesUnwrap` learns the public point of a vector's
+// PKCS#8 (the app keeps its exchange key's point beside the handle), and nothing else does.
+
+import { b64, unb64 } from './bytes';
+import type { Bytes } from './bytes';
+import {
+  hkdf,
+  hmacSha256,
+  importExchangePrivate,
+  importHmacKey,
+  importSigningPrivate,
+  kidSecret,
+  macMatches,
+  parseLabel,
+  pointOfPrivate,
+  unwrapWith,
+  wrapWith,
+} from './crypto';
+import { eciesUnwrap as eciesUnwrapHandle, eciesWrapWith, sign as signHandle, verify as verifyHandle } from './device';
+import { open as openHandle, seal as sealHandle, sealMulti as sealMultiHandle } from './envelope';
+import type { EnvelopeK, EnvelopeW } from './envelope';
+import { importSecret } from './keys';
+import { fileOpen as fileOpenBytes, fileSeal as fileSealBytes } from './file';
+import type { FileSealed, FileSealInput, FileOpenInput } from './file';
+import { SealError } from './errors';
+
+export { SealError, isSealCode, SEAL_CODES } from './errors';
+export type { SealCode } from './errors';
+export type { FileSealed, FileOpenInput, FilePlan, FileChunkPlan, FileSealInput } from './file';
+
+/** `HKDF-SHA256(ikm = input, salt = empty, info = label)`, 32 bytes, base64url (§4.9). */
+export async function hkdfLabel(inputB64: string, label: string): Promise<string> {
+  return b64(await hkdf(unb64(inputB64), parseLabel(label)));
+}
+
+/** `kid(S)` = the first 16 bytes of HKDF(S, "chorus/v1/kid"), base64url (§4.9). */
+export async function kid(secretB64: string): Promise<string> {
+  return kidSecret(unb64(secretB64));
+}
+
+/** Seal a JSON value under one key: the `k` envelope of §3.1. */
+export interface SealInput {
+  key: string;
+  nonce: string;
+  ad: string;
+  value: unknown;
+}
+
+/** The `k` envelope of §3.1, from a base64url key, nonce and associated data. */
+export async function seal(input: SealInput): Promise<EnvelopeK> {
+  return sealHandle({
+    key: await importSecret(unb64(input.key)),
+    nonce: unb64(input.nonce),
+    ad: unb64(input.ad),
+    value: input.value,
+  });
+}
+
+/** Seal a JSON value for several audiences: the `w` envelope of §3.5. */
+export interface SealMultiInput {
+  content_key: string;
+  nonce: string;
+  ad: string;
+  value: unknown;
+  audiences: { key: string; wrap_nonce: string }[];
+}
+
+export async function sealMulti(input: SealMultiInput): Promise<EnvelopeW> {
+  const audiences = await Promise.all(
+    input.audiences.map(async (a) => ({
+      key: await importSecret(unb64(a.key)),
+      wrapNonce: unb64(a.wrap_nonce),
+    })),
+  );
+  return sealMultiHandle({
+    content: unb64(input.content_key),
+    nonce: unb64(input.nonce),
+    ad: unb64(input.ad),
+    value: input.value,
+    audiences,
+  });
+}
+
+/** Open a `k` or `w` envelope with any key held: the value; `no_key`/`open_failed` otherwise. */
+export interface OpenInput {
+  envelope: unknown;
+  keys: string[];
+  ad: string;
+}
+
+export async function open(input: OpenInput): Promise<unknown> {
+  return openHandle({
+    envelope: input.envelope,
+    keys: await Promise.all(input.keys.map((k) => importSecret(unb64(k)))),
+    ad: unb64(input.ad),
+  });
+}
+
+export interface WrapInput {
+  key: string;
+  nonce: string;
+  secret: string;
+  what: string;
+  to: string;
+  context?: string | null;
+}
+
+export interface UnwrapInput {
+  key: string;
+  wrapped: string;
+  what: string;
+  to: string;
+  context?: string | null;
+}
+
+/** A symmetric wrap of a secret under a key, base64url (§4.9). */
+export async function wrap(input: WrapInput): Promise<string> {
+  const key = await importSecret(unb64(input.key));
+  return b64(
+    await wrapWith(key.wrap, unb64(input.nonce), unb64(input.secret), input.what, input.to, contextBytes(input.context)),
+  );
+}
+
+/** The secret of a symmetric wrap, as base64url: the vectors compare those bytes. */
+export async function unwrap(input: UnwrapInput): Promise<string> {
+  const key = await importSecret(unb64(input.key));
+  return b64(
+    await unwrapWith(key.wrap, unb64(input.wrapped), input.what, input.to, contextBytes(input.context)),
+  );
+}
+
+export interface EciesWrapInput {
+  /** The ephemeral key's PKCS#8, base64url: a vector fixes the scalar, so it supplies the key. */
+  ephemeral_pkcs8: string;
+  /** The vector's scalar form; carried so a vector object can be passed as is, not used here. */
+  ephemeral?: string;
+  /**
+   * The ephemeral key's public JWK: the point the wrap carries. A vector's key object has it, so the
+   * adapter never has to export the private key to find its point.
+   */
+  ephemeral_jwk?: { x?: string; y?: string };
+  nonce: string;
+  recipient_spki: string;
+  secret: string;
+  what: string;
+  to: string;
+  context?: string | null;
+}
+
+export interface EciesUnwrapInput {
+  private_pkcs8: string;
+  /** The vector form of the point; absent in the vectors, which is why this adapter derives it. */
+  public_point?: string;
+  wrapped: string;
+  what: string;
+  to: string;
+  context?: string | null;
+}
+
+/** An ECIES wrap with the vector's own ephemeral key, base64url (§4.9). */
+export async function eciesWrap(input: EciesWrapInput): Promise<string> {
+  if (typeof input.ephemeral_pkcs8 !== 'string') throw new SealError('bad_input');
+  const privateKey = await importExchangePrivate(unb64(input.ephemeral_pkcs8));
+  const point = pointOfJwk(input.ephemeral_jwk);
+  const wrapped = await eciesWrapWith(privateKey, point, {
+    recipient: unb64(input.recipient_spki),
+    nonce: unb64(input.nonce),
+    secret: unb64(input.secret),
+    what: input.what,
+    to: input.to,
+    context: contextBytes(input.context),
+  });
+  return b64(wrapped);
+}
+
+/** Open an ECIES wrap with the vector's PKCS#8; `bad_point` for an `E` off the curve (§4.9). */
+export async function eciesUnwrap(input: EciesUnwrapInput): Promise<string> {
+  const privateKey = await importExchangePrivate(unb64(input.private_pkcs8), input.public_point === undefined);
+  const publicPoint = input.public_point === undefined ? await pointOfPrivate(privateKey) : unb64(input.public_point);
+  const secret = await eciesUnwrapHandle({
+    key: { privateKey, publicPoint },
+    wrapped: unb64(input.wrapped),
+    what: input.what,
+    to: input.to,
+    context: contextBytes(input.context),
+  });
+  return b64(secret);
+}
+
+/** A 65-byte point from a JWK's `x` and `y`; the vector's ephemeral key carries it. */
+function pointOfJwk(jwk: { x?: string; y?: string } | undefined): Bytes {
+  if (!jwk || typeof jwk.x !== 'string' || typeof jwk.y !== 'string') throw new SealError('bad_input');
+  const point = new Uint8Array(65);
+  point[0] = 0x04;
+  point.set(unb64(jwk.x), 1);
+  point.set(unb64(jwk.y), 33);
+  return point;
+}
+
+/** `HMAC-SHA256(key, statement)`, 32 bytes, base64url (§4.9). */
+export async function mac(keyB64: string, statementB64: string): Promise<string> {
+  return b64(await hmacSha256(await importHmacKey(unb64(keyB64)), unb64(statementB64)));
+}
+
+/** Whether a MAC tag matches, in constant time (§4.9). */
+export async function macVerify(keyB64: string, statementB64: string, tagB64: string): Promise<boolean> {
+  return macMatches(await importHmacKey(unb64(keyB64)), unb64(statementB64), unb64(tagB64));
+}
+
+/** ECDSA P-256/SHA-256 over a signature statement: `r ‖ s`, 64 bytes, base64url (§4.9). */
+export async function sign(privatePkcs8B64: string, statementB64: string): Promise<string> {
+  const privateKey = await importSigningPrivate(unb64(privatePkcs8B64));
+  return b64(await signHandle({ key: { privateKey }, statement: unb64(statementB64) }));
+}
+
+/**
+ * Whether a signature verifies; `false` for a well-formed signature over another statement,
+ * `bad_point`/`bad_signature` for a malformed key or signature (§4.9).
+ */
+export async function verify(spkiB64: string, statementB64: string, sigB64: string): Promise<boolean> {
+  return verifyHandle({ key: unb64(spkiB64), statement: unb64(statementB64), signature: unb64(sigB64) });
+}
+
+/** Seal a whole file: `{blob, size, hash}` with `hash` the SHA-256 of the blob (§3.6). */
+export async function fileSeal(input: FileSealInput): Promise<FileSealed> {
+  return fileSealBytes(input);
+}
+
+/** Open a whole file; `open_failed` when a chunk does not open (§3.6). */
+export async function fileOpen(input: FileOpenInput): Promise<string> {
+  return fileOpenBytes(input);
+}
+
+function contextBytes(context: string | null | undefined): Bytes {
+  return context === undefined || context === null ? new Uint8Array(0) : unb64(context);
+}

@@ -1,6 +1,10 @@
 // The envelope of ENCRYPTION.md §3.1 and its two sealer forms: a `k` envelope sealed under one key
 // and a `w` envelope whose content key is wrapped once per audience (§3.5).
 //
+// The sealer functions here take `SealKey` handles (§4.10): a device holds keys as non-extractable
+// `CryptoKey`s, so nothing in this path imports a key per call or derives a kid per held key. The
+// raw-bytes forms the vectors use live in `raw.ts`, implemented on top of these.
+//
 // Parsing is strict and checks in core's order — version first (so a newer `$s` is
 // `newer_version` whatever else the object holds), then the keys, then the nonce and ciphertext,
 // then the sealer — so this module answers with the same codes as `seal_envelope_check`.
@@ -8,7 +12,9 @@
 import { b64, fromUtf8, unb64 } from './bytes';
 import type { Bytes } from './bytes';
 import { canonicalBytes } from './json';
-import { aesSeal, aesOpen, hkdf, key32, kidSecret, nonce12, unwrapSecret, wrapSecret } from './crypto';
+import { aesOpen, aesSeal, nonce12, unwrapWith, wrapWith } from './crypto';
+import type { SealKey } from './keys';
+import { importSecret } from './keys';
 import { pad, unpad } from './pad';
 import { SealError } from './errors';
 
@@ -131,112 +137,109 @@ export function checkEnvelope(value: unknown): EnvelopeCheck {
   return { form: 'w', kids: e.wraps.map((w) => w.kidText) };
 }
 
-export interface SealKInput {
-  key: string;
-  nonce: string;
-  ad: string;
+export interface SealInput {
+  /** The key that seals it, held as a handle (§4.10). */
+  key: SealKey;
+  nonce: Bytes;
+  ad: Bytes;
   value: unknown;
 }
 
-/** Seal a JSON value under one key: the `k` envelope of §3.1. */
-export async function sealK(input: SealKInput): Promise<EnvelopeK> {
-  const key = key32(unb64(input.key));
-  const nonce = nonce12(unb64(input.nonce));
-  const ad = unb64(input.ad);
+/** Seal a JSON value under one held key: the `k` envelope of §3.1. */
+export async function seal(input: SealInput): Promise<EnvelopeK> {
+  const nonce = nonce12(input.nonce);
   const plain = pad(canonicalBytes(input.value));
-  const ct = await aesSeal(await hkdf(key, 'chorus/v1/seal'), nonce, plain, ad);
-  return { $s: 1, c: b64(ct), k: await kidSecret(key), n: b64(nonce) };
+  const ct = await aesSeal(input.key.seal, nonce, plain, input.ad);
+  return { $s: 1, c: b64(ct), k: input.key.kid, n: b64(nonce) };
 }
 
+/** One audience of a `w` envelope: the key that may open it and the nonce of its wrap (§3.5). */
 export interface Audience {
-  key: string;
-  wrap_nonce: string;
+  readonly key: SealKey;
+  readonly wrapNonce: Bytes;
 }
 
-export interface SealWInput {
-  content_key: string;
-  nonce: string;
-  ad: string;
+export interface SealMultiInput {
+  /**
+   * The fresh 32-byte content key. `w` wraps these bytes under each audience's `wrap` key, so the
+   * sealer must hold them while it seals; draw them from the CSPRNG and drop them afterwards. The
+   * value's ciphertext is sealed with the handle derived from them (`importSecret`).
+   */
+  content: Bytes;
+  nonce: Bytes;
+  ad: Bytes;
   value: unknown;
   audiences: Audience[];
 }
 
 /** Seal a JSON value for several audiences: the `w` envelope of §3.5, its list sorted by kid. */
-export async function sealW(input: SealWInput): Promise<EnvelopeW> {
-  const contentKey = key32(unb64(input.content_key));
-  const nonce = nonce12(unb64(input.nonce));
-  const ad = unb64(input.ad);
-  const plain = pad(canonicalBytes(input.value));
+export async function sealMulti(input: SealMultiInput): Promise<EnvelopeW> {
+  const nonce = nonce12(input.nonce);
   // §3.5: at least one audience, and no key twice (core's `cipher::seal_w` refuses both)
   if (!Array.isArray(input.audiences) || input.audiences.length === 0) throw new SealError('bad_input');
-  const ct = await aesSeal(await hkdf(contentKey, 'chorus/v1/seal'), nonce, plain, ad);
-  const wraps: { kid: string; wrap: Bytes }[] = [];
+  const content = await importSecret(input.content);
   const seen = new Set<string>();
+  const wraps: { kid: string; wrap: Bytes }[] = [];
   for (const audience of input.audiences) {
-    const key = key32(unb64(audience.key));
-    const wrapNonce = nonce12(unb64(audience.wrap_nonce));
-    const kid = await kidSecret(key);
-    if (seen.has(kid)) throw new SealError('bad_input');
-    seen.add(kid);
+    if (seen.has(audience.key.kid)) throw new SealError('bad_input');
+    seen.add(audience.key.kid);
     // §3.5: `what = env`, `to = key:<audience kid>`, the envelope's associated data as context
-    wraps.push({ kid, wrap: await wrapSecret(key, wrapNonce, contentKey, 'env', `key:${kid}`, ad) });
+    const wrap = await wrapWith(
+      audience.key.wrap,
+      nonce12(audience.wrapNonce),
+      input.content,
+      'env',
+      `key:${audience.key.kid}`,
+      input.ad,
+    );
+    wraps.push({ kid: audience.key.kid, wrap });
   }
+  const plain = pad(canonicalBytes(input.value));
+  const ct = await aesSeal(content.seal, nonce, plain, input.ad);
   wraps.sort((a, b) => (a.kid < b.kid ? -1 : a.kid > b.kid ? 1 : 0));
   return { $s: 1, c: b64(ct), n: b64(nonce), w: wraps.map((w) => [w.kid, b64(w.wrap)]) };
 }
 
 export interface OpenInput {
   envelope: unknown;
-  keys: string[];
-  ad: string;
+  /** The keys the reader holds, as handles: looked up by `kid`, never derived at open time. */
+  keys: SealKey[];
+  ad: Bytes;
 }
 
 /** Open an envelope with any held key: the value itself; `no_key`/`open_failed` otherwise. */
-export async function openEnvelope(input: OpenInput): Promise<unknown> {
+export async function open(input: OpenInput): Promise<unknown> {
   const env = parseEnvelope(input.envelope);
-  const ad = unb64(input.ad);
   if (!Array.isArray(input.keys)) throw new SealError('bad_input');
-  const held = input.keys.map((k) => key32(unb64(k)));
-  const heldKids = await Promise.all(held.map(kidSecret));
-  const named = (kid: string): number[] => {
-    const at: number[] = [];
-    heldKids.forEach((h, i) => {
-      if (h === kid) at.push(i);
-    });
-    return at;
-  };
 
   if (env.form === 'k') {
     const kid = encodeKid(env.kid);
-    const at = named(kid);
-    if (at.length === 0) throw new SealError('no_key');
-    const plain = await aesOpen(await hkdf(held[at[0]], 'chorus/v1/seal'), env.nonce, env.ct, ad);
-    return decodeValue(plain);
+    const key = input.keys.find((k) => k.kid === kid);
+    if (!key) throw new SealError('no_key');
+    return decodeValue(await aesOpen(key.seal, env.nonce, env.ct, input.ad));
   }
 
+  // §3.5: the first wrap under a key we hold that opens decides; a failed one is skipped
   let anyNamed = false;
-  let opened: Bytes | null = null;
   for (const wrap of env.wraps) {
-    const at = named(wrap.kidText);
-    if (at.length === 0) continue;
+    const candidates = input.keys.filter((k) => k.kid === wrap.kidText);
+    if (candidates.length === 0) continue;
     anyNamed = true;
-    // §3.5: the first wrap under a key we hold that opens decides; a failed one is skipped
-    for (const index of at) {
+    for (const key of candidates) {
+      let secret: Bytes;
       try {
-        const secret = await unwrapSecret(held[index], wrap.wrap, 'env', `key:${wrap.kidText}`, ad);
-        // a wrap that opens but does not carry a 32-byte content key is skipped, as core does
-        if (secret.length !== KEY_LEN) continue;
-        opened = secret;
-        break;
+        secret = await unwrapWith(key.wrap, wrap.wrap, 'env', `key:${wrap.kidText}`, input.ad);
       } catch (e) {
-        if (!(e instanceof SealError) || e.code !== 'open_failed') throw e;
+        if (e instanceof SealError && e.code === 'open_failed') continue;
+        throw e;
       }
+      // a wrap that opens but does not carry a 32-byte content key is skipped, as core does
+      if (secret.length !== KEY_LEN) continue;
+      const content = await importSecret(secret);
+      return decodeValue(await aesOpen(content.seal, env.nonce, env.ct, input.ad));
     }
-    if (opened) break;
   }
-  if (!opened) throw new SealError(anyNamed ? 'open_failed' : 'no_key');
-  const plain = await aesOpen(await hkdf(opened, 'chorus/v1/seal'), env.nonce, env.ct, ad);
-  return decodeValue(plain);
+  throw new SealError(anyNamed ? 'open_failed' : 'no_key');
 }
 
 function decodeValue(padded: Bytes): unknown {
