@@ -411,6 +411,18 @@ updates). What differs from the PC:
   10 per second per token or session (else per client address), sign-in 20 burst / 1 per second
   per address; over it, `429 rate_limited` with `Retry-After`. Blob reads aren't counted.
   The sync socket has its own limits (`[security]` `sync_*`, above): an account keeps at most 20
+- **File descriptors** (D-167): the unit sets `LimitNOFILE=8192`. 1 500 connected devices are
+  1 500 sync sockets (Caddy proxies each one, so the server sees one connection per device);
+  double that for a reconnecting device holding its new socket while the old one closes (3 000);
+  the writer plus the reader pool at its maximum of 16, each SQLite connection with its database,
+  `-wal` and `-shm` (51); one open file per blob download or upload in flight, budgeted at 512;
+  and about 100 for export jobs, backups, temp files, listeners and the journal. That is roughly
+  3 700, so 8 192 leaves 2x headroom and is still low enough that a descriptor leak reaches the
+  limit (and `Too many open files` in the journal) rather than consuming kernel memory quietly.
+  Raise it if the instance outgrows about 3 000 devices. **Caddy has its own descriptor limit**
+  for the same sockets — check `systemctl show caddy -p LimitNOFILE`; the packaged unit wants
+  `1048576`, and Caddy's default from systemd is whatever `DefaultLimitNOFILE` says, which on
+  older systems is 1024. `deploy/linux/test/check.sh` asserts the server's limit after an install.
   open sockets (a 21st closes its oldest with the error frame `too_many_connections`); an
   address may hold 30 sockets that haven't signed in yet (more are refused with `429
   too_many_connections`; signing in or closing frees the slot); and each socket may send 200
