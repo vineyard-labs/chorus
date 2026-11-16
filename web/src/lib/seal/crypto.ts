@@ -51,9 +51,9 @@ export async function kidSecret(secret: Bytes): Promise<string> {
   return b64((await hkdf(secret, 'chorus/v1/kid')).slice(0, 16));
 }
 
-/** A key argument: exactly 32 bytes, `bad_key` otherwise. */
+/** A key argument: exactly 32 bytes, `bad_length` otherwise (core's `crypto::key32`). */
 export function key32(raw: Bytes): Bytes {
-  if (raw.length !== 32) throw new SealError('bad_key');
+  if (raw.length !== 32) throw new SealError('bad_length');
   return raw;
 }
 
@@ -63,19 +63,22 @@ export function nonce12(raw: Bytes): Bytes {
   return raw;
 }
 
-async function aesKey(raw: Bytes): Promise<CryptoKey> {
-  return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+async function aesKey(raw: Bytes, usage: KeyUsage): Promise<CryptoKey> {
+  return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, [usage]);
 }
 
 export async function aesSeal(key: Bytes, nonce: Bytes, plain: Bytes, ad: Bytes): Promise<Bytes> {
-  const k = await aesKey(key);
+  // WebCrypto would silently run AES-128-GCM for a 16-byte key and hash a wrong-length IV
+  const k = await aesKey(key32(key), 'encrypt');
+  nonce12(nonce);
   // WebCrypto appends the 16-byte tag, which is exactly the document's layout.
   return new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: ad, tagLength: 128 }, k, plain));
 }
 
 export async function aesOpen(key: Bytes, nonce: Bytes, sealed: Bytes, ad: Bytes): Promise<Bytes> {
   try {
-    const k = await aesKey(key);
+    const k = await aesKey(key32(key), 'decrypt');
+    nonce12(nonce);
     return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce, additionalData: ad, tagLength: 128 }, k, sealed));
   } catch {
     // wrong key, wrong associated data or a changed byte: one answer, no oracle (§4.9)
@@ -97,6 +100,8 @@ export async function wrapSecret(
   to: string,
   context: Bytes,
 ): Promise<Bytes> {
+  key32(key);
+  nonce12(nonce);
   const ad = wrapAd(what, to, context);
   const ct = await aesSeal(await hkdf(key, 'chorus/v1/wrap'), nonce, secret, ad);
   return concat(nonce, ct);
@@ -110,6 +115,7 @@ export async function unwrapSecret(
   to: string,
   context: Bytes,
 ): Promise<Bytes> {
+  key32(key);
   if (wrapped.length < 12 + 16) throw new SealError('bad_length');
   const ad = wrapAd(what, to, context);
   return aesOpen(await hkdf(key, 'chorus/v1/wrap'), wrapped.slice(0, 12), wrapped.slice(12), ad);
@@ -215,10 +221,18 @@ async function ecdhX(privateKey: CryptoKey, publicKey: CryptoKey): Promise<Bytes
   return new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: publicKey }, privateKey, 256));
 }
 
+/** A 65-byte uncompressed point as given; `bad_point` otherwise. */
+function point65(point: Bytes): Bytes {
+  if (point.length !== 65 || point[0] !== 0x04) throw new SealError('bad_point');
+  return point;
+}
+
 /**
  * An ECIES wrap: `b64(E ‖ nonce ‖ AES-256-GCM(K, nonce, secret, wrap AD))`, with
  * `K = HKDF-SHA256(x, salt = E ‖ Q, info = "chorus/v1/ecies")` (§4.9). `Q` is the recipient's
- * public key, `E` the ephemeral public key; `x` is the 32-byte ECDH x coordinate.
+ * public key, `E` the ephemeral public key; `x` is the 32-byte ECDH x coordinate. The ephemeral
+ * key is imported extractable because WebCrypto can only give its public point that way; it is a
+ * throwaway per call, never a stored key.
  */
 export async function eciesWrap(
   ephemeralPkcs8: Bytes,
@@ -231,6 +245,7 @@ export async function eciesWrap(
 ): Promise<Bytes> {
   const e = await importEcdhPrivate(ephemeralPkcs8, true);
   const q = await importEcdhPublic(recipientSpki);
+  nonce12(nonce);
   const point = await publicPoint(e);
   const qPoint = await rawPoint(q);
   const x = await ecdhX(e, q);
@@ -239,9 +254,13 @@ export async function eciesWrap(
   return concat(point, nonce, ct);
 }
 
-/** Open an ECIES wrap with the recipient's PKCS#8; `bad_point` for an `E` off the curve. */
+/**
+ * Open an ECIES wrap with the recipient's PKCS#8 and its public point (the caller holds it, so the
+ * private key never has to be exportable); `bad_point` for an `E` off the curve.
+ */
 export async function eciesUnwrap(
   privatePkcs8: Bytes,
+  publicPointOfRecipient: Bytes,
   wrapped: Bytes,
   what: string,
   to: string,
@@ -252,8 +271,8 @@ export async function eciesUnwrap(
   const nonce = wrapped.slice(65, 77);
   const ct = wrapped.slice(77);
   const e = await importEcdhPoint(point);
-  const d = await importEcdhPrivate(privatePkcs8, true);
-  const qPoint = await publicPoint(d);
+  const d = await importEcdhPrivate(privatePkcs8);
+  const qPoint = point65(publicPointOfRecipient);
   const x = await ecdhX(d, e);
   const k = await hkdf(x, 'chorus/v1/ecies', concat(point, qPoint));
   return aesOpen(k, nonce, ct, wrapAd(what, to, context));

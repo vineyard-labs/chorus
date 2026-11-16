@@ -158,6 +158,8 @@ export interface EciesWrapInput {
 
 export interface EciesUnwrapInput {
   private_pkcs8: string;
+  /** The recipient's 65-byte uncompressed public point, base64url: the caller holds it. */
+  public_point: string;
   wrapped: string;
   what: string;
   to: string;
@@ -179,10 +181,11 @@ export async function eciesWrap(input: EciesWrapInput): Promise<string> {
   return b64(wrapped);
 }
 
-/** Open an ECIES wrap with the recipient's PKCS#8; `bad_point` for an `E` off the curve. */
+/** Open an ECIES wrap with the recipient's PKCS#8 and public point; `bad_point` for a bad `E`. */
 export async function eciesUnwrap(input: EciesUnwrapInput): Promise<string> {
   const secret = await eciesUnwrapBytes(
     unb64(input.private_pkcs8),
+    unb64(input.public_point),
     unb64(input.wrapped),
     input.what,
     input.to,
