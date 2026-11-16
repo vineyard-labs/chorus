@@ -264,7 +264,26 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   rebuild; the log keeps every full edit payload.
 - `account` (handles, kind) is a server-owned table, not derived: rebuilds keep manual changes,
   so back it up before editing it on the server.
+- G3b 5b.2 (review of `f15d9fda`): **queued socket work for a socket that has gone is not started,
+  and a failed one closes cleanly.** The socket task now waits for its work lane with the client's
+  stream still polled: a close or a dead connection marks the socket gone and cancels the queued
+  dispatch (a pipelined text frame is kept for the next turn), and `db_task_while` checks "still
+  wanted" again on the blocking thread after the lane is acquired, before any database work. So a
+  device that disconnects while its hello waits for the one catch-up lane costs neither the lane nor
+  a `peers` entry. A dispatch that returns a `JoinError` (a panic, or a backing task failure) now
+  takes the normal teardown — the last frames are flushed and a close frame is sent — instead of
+  aborting the writer and dropping the socket out from under it. That abort exposed a real bug in
+  `app/queue.rs`: the writer task held a `Queue` handle (to charge items back), which kept the
+  channel open, so a writer could never end on its own and the two-second close always timed out.
+  The counters are now their own `Arc` (`queue::Counters`), the writer holds only those, and the
+  channel closes when the socket's `Queue` is dropped.
+  Tests: `app::sync::tests::a_hello_queued_for_a_socket_that_closed_never_runs` (the catch-up lane
+  is held, a client sends a hello and goes away, and afterwards no peer is registered and the
+  device's `clock_offset_ms` is untouched) and `a_panicking_dispatch_closes_the_socket_cleanly`
+  (a test hook makes one hello's dispatch panic; the client receives a close frame instead of a
+  reset). The first fails without the cancel, the second without the clean close.
 - HTTP push/pull sync fallback is specified in SYNC.md but not implemented.
+
 - G3b 5b.1 (review of `f15d9fda`): **a read that needs the writer no longer holds its Read permit.**
   `Guard::promote` gives the lane back (`app::work::release_read_lane`; the permit lives in a
   thread-local for the duration of a Read-lane blocking task and is cleared when it ends) before it

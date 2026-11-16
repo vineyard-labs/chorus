@@ -167,8 +167,9 @@ mod tests {
         fn take(&mut self, device: &str) -> Vec<serde_json::Value> {
             let mut out = Vec::new();
             let (queue, rx) = self.rx.get_mut(device).unwrap();
+            let counters = queue.counters();
             while let Ok(queued) = rx.try_recv() {
-                let (item, written) = queued.take(queue);
+                let (item, written) = queued.take(&counters);
                 written();
                 out.push(serde_json::to_value(&item).unwrap());
             }

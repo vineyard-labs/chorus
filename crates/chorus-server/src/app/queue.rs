@@ -3,7 +3,7 @@
 //! Every sender (fan-out under the writer, the paged catch-up, a socket's own replies, typing and
 //! live read receipts) only counts and enqueues; none of them can block on a slow device. When a
 //! frame would take a queue past either bound the frame is refused, the queue is marked
-//! overflowed, and `run_socket` closes that socket with `slow_consumer` (SYNC.md §6.6). The device
+//! overflowed, and `run_socket` closes that socket with `slow_consumer` (SYNC.md §6.3a). The device
 //! reconnects and catches up through the paged path, which is ordered and bounded on its own, so
 //! nothing is lost and its per-connection order stays the log's order.
 //!
@@ -27,15 +27,17 @@ pub(super) struct Queued {
     ops: usize,
 }
 
-/// A handle on one socket's queue. Clones share the counters; two handles are the same queue
-/// exactly when they point at the same counters (`same_channel`).
+/// A handle on one socket's queue: the sender, and the counters both sides share. Clones are the
+/// same queue exactly when they share the counters (`same_channel`).
 #[derive(Clone)]
 pub(crate) struct Queue {
-    inner: Arc<Inner>,
+    tx: mpsc::UnboundedSender<Queued>,
+    counters: Arc<Counters>,
 }
 
-struct Inner {
-    tx: mpsc::UnboundedSender<Queued>,
+/// What the sender and the writer share. Deliberately *not* the sender: the channel closes when
+/// every `Queue` is gone, and a writer that held one could never let it end.
+pub(super) struct Counters {
     /// Accounted bytes and ops waiting (or being written) for this socket.
     bytes: AtomicUsize,
     ops: AtomicUsize,
@@ -51,8 +53,8 @@ impl Queue {
     pub(super) fn new(max_bytes: usize, max_ops: usize) -> (Queue, mpsc::UnboundedReceiver<Queued>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let queue = Queue {
-            inner: Arc::new(Inner {
-                tx,
+            tx,
+            counters: Arc::new(Counters {
                 bytes: AtomicUsize::new(0),
                 ops: AtomicUsize::new(0),
                 overflowed: AtomicBool::new(false),
@@ -66,29 +68,34 @@ impl Queue {
 
     /// The same queue as `other` (the socket that sent a frame is identified by it).
     pub(super) fn same_channel(&self, other: &Queue) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
+        Arc::ptr_eq(&self.counters, &other.counters)
     }
 
     pub(super) fn queued_bytes(&self) -> usize {
-        self.inner.bytes.load(Relaxed)
+        self.counters.bytes.load(Relaxed)
     }
 
     pub(super) fn queued_ops(&self) -> usize {
-        self.inner.ops.load(Relaxed)
+        self.counters.ops.load(Relaxed)
     }
 
     pub(super) fn overflowed(&self) -> bool {
-        self.inner.overflowed.load(Acquire)
+        self.counters.overflowed.load(Acquire)
     }
 
     /// Gone or over its bound: catch-up work for this socket should stop.
     pub(super) fn closed(&self) -> bool {
-        self.overflowed() || self.inner.tx.is_closed()
+        self.overflowed() || self.tx.is_closed()
+    }
+
+    /// What the socket writer needs to charge back and to watch for overflow.
+    pub(super) fn counters(&self) -> Arc<Counters> {
+        self.counters.clone()
     }
 
     /// Resolves once the queue has overflowed (immediately if it already has).
     pub(super) async fn overflow(&self) {
-        let mut seen = self.inner.overflow.subscribe();
+        let mut seen = self.counters.overflow.subscribe();
         if *seen.borrow_and_update() {
             return;
         }
@@ -134,48 +141,25 @@ impl Queue {
         self.admit(item, bytes, 0)
     }
 
-    /// Give back what a dequeued item was charged, once it is no longer held.
-    fn release(&self, bytes: usize, ops: usize) {
-        let i = &*self.inner;
-        let _ = i.bytes.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(bytes)));
-        let _ = i.ops.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(ops)));
-    }
-
     fn admit(&self, item: Outgoing, bytes: usize, ops: usize) -> bool {
-        let i = &*self.inner;
-        if i.overflowed.load(Acquire) {
+        let c = &*self.counters;
+        if c.overflowed.load(Acquire) {
             return false;
         }
-        let waiting = i.bytes.fetch_add(bytes, Relaxed) + bytes;
-        let queued = i.ops.fetch_add(ops, Relaxed) + ops;
+        let waiting = c.bytes.fetch_add(bytes, Relaxed) + bytes;
+        let queued = c.ops.fetch_add(ops, Relaxed) + ops;
         let m = crate::metrics::get();
         m.queue_bytes_high.fetch_max(waiting as u64, Relaxed);
         m.queue_ops_high.fetch_max(queued as u64, Relaxed);
-        let over = (i.max_bytes > 0 && waiting > i.max_bytes) || (i.max_ops > 0 && queued > i.max_ops);
+        let over = (c.max_bytes > 0 && waiting > c.max_bytes) || (c.max_ops > 0 && queued > c.max_ops);
         let alone = waiting == bytes && queued == ops;
         if over && !alone {
-            i.bytes.fetch_sub(bytes, Relaxed);
-            i.ops.fetch_sub(ops, Relaxed);
+            c.bytes.fetch_sub(bytes, Relaxed);
+            c.ops.fetch_sub(ops, Relaxed);
             self.mark_overflowed();
             return false;
         }
-        self.push(Queued { item, bytes, ops })
-    }
-
-    /// Charge and enqueue without consulting the bound (a spooled prefix, the closing frame).
-    fn admit_outside(&self, item: Outgoing, bytes: usize, ops: usize) -> bool {
-        let i = &*self.inner;
-        let waiting = i.bytes.fetch_add(bytes, Relaxed) + bytes;
-        let queued = i.ops.fetch_add(ops, Relaxed) + ops;
-        let m = crate::metrics::get();
-        m.queue_bytes_high.fetch_max(waiting as u64, Relaxed);
-        m.queue_ops_high.fetch_max(queued as u64, Relaxed);
-        self.push(Queued { item, bytes, ops })
-    }
-
-    fn push(&self, queued: Queued) -> bool {
-        let (bytes, ops) = (queued.bytes, queued.ops);
-        if self.inner.tx.send(queued).is_err() {
+        if self.tx.send(Queued { item, bytes, ops }).is_err() {
             // the writer is gone: give back what was charged
             self.release(bytes, ops);
             return false;
@@ -183,21 +167,50 @@ impl Queue {
         true
     }
 
+    /// Charge and enqueue without consulting the bound (a spooled prefix, the closing frame).
+    fn admit_outside(&self, item: Outgoing, bytes: usize, ops: usize) -> bool {
+        let c = &*self.counters;
+        let waiting = c.bytes.fetch_add(bytes, Relaxed) + bytes;
+        let queued = c.ops.fetch_add(ops, Relaxed) + ops;
+        let m = crate::metrics::get();
+        m.queue_bytes_high.fetch_max(waiting as u64, Relaxed);
+        m.queue_ops_high.fetch_max(queued as u64, Relaxed);
+        if self.tx.send(Queued { item, bytes, ops }).is_err() {
+            self.release(bytes, ops);
+            return false;
+        }
+        true
+    }
+
+    /// Give back what a dequeued item was charged, once it is no longer held.
+    pub(super) fn release(&self, bytes: usize, ops: usize) {
+        let c = &*self.counters;
+        let _ = c.bytes.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(bytes)));
+        let _ = c.ops.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(ops)));
+    }
+
     fn mark_overflowed(&self) {
-        if !self.inner.overflowed.swap(true, AcqRel) {
+        if !self.counters.overflowed.swap(true, AcqRel) {
             crate::metrics::get().queue_closed.fetch_add(1, Relaxed);
-            self.inner.overflow.send_replace(true);
+            self.counters.overflow.send_replace(true);
         }
     }
 }
 
-/// The socket's writer task takes everything here; the item is released only once written.
+/// The socket's writer task takes everything here; the item is released only once written. It holds
+/// the counters, never the sender, so the channel really ends when the socket's `Queue` is dropped.
 impl Queued {
-    pub(super) fn take(self, queue: &Queue) -> (Outgoing, impl FnOnce()) {
-        let bytes = self.bytes;
-        let ops = self.ops;
-        let handle = queue.clone();
-        (self.item, move || handle.release(bytes, ops))
+    pub(super) fn take(self, counters: &Arc<Counters>) -> (Outgoing, impl FnOnce()) {
+        let (bytes, ops) = (self.bytes, self.ops);
+        let held = counters.clone();
+        (self.item, move || Counters::release(&held, bytes, ops))
+    }
+}
+
+impl Counters {
+    fn release(c: &Arc<Counters>, bytes: usize, ops: usize) {
+        let _ = c.bytes.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(bytes)));
+        let _ = c.ops.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(ops)));
     }
 }
 
@@ -224,7 +237,8 @@ mod tests {
         assert!(!q.ops(frame("third"), 1, 64));
         assert_eq!((q.queued_bytes(), q.queued_ops()), (bytes, ops), "a refused frame is not charged");
         // What was admitted is still queued and is released as it is written.
-        let (item, done) = rx.try_recv().unwrap().take(&q);
+        let counters = q.counters();
+        let (item, done) = rx.try_recv().unwrap().take(&counters);
         assert!(matches!(item, Outgoing::Sync(_)));
         done();
         assert_eq!((q.queued_bytes(), q.queued_ops()), (0, 0));

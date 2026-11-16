@@ -4,6 +4,13 @@ use super::*;
 
 // ─── sync socket ─────────────────────────────────────────────────────────────
 
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use super::*;
+    /// The Hello token whose dispatch panics (tests only: the clean-close path of a failed task).
+    pub(crate) static PANIC_WHEN: Mutex<Option<String>> = Mutex::new(None);
+}
+
 /// How long a new sync socket may stay open without a Hello.
 const HELLO_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
 /// How long the last frames may take to reach a closing device before its socket is dropped.
@@ -132,6 +139,13 @@ impl SocketSession {
     }
 
     fn dispatch(&mut self, s: &AppState, queue: &queue::Queue, frame: Frame) -> anyhow::Result<SocketStep> {
+        #[cfg(test)]
+        if let (Frame::Hello { token, .. }, Some(marker)) =
+            (&frame, test_hooks::PANIC_WHEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref())
+            && token == marker
+        {
+            panic!("a test makes this socket's database work panic");
+        }
         // a device signed out from another one stops here, even mid-connection
         if let Some(sess) = &self.me
             && !auth::device_active(&s.db.read(crate::metrics::current_class()), &sess.device_id)
@@ -199,14 +213,16 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
         queues.insert(id, queue.clone());
         id
     };
+    let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer = {
-        let queue = queue.clone();
+        let counters = queue.counters();
+        let gone = gone.clone();
         tokio::spawn(async move {
             while let Some(queued) = rx.recv().await {
                 // what is still waiting behind this item, sampled as before
                 let waiting = rx.len();
                 crate::metrics::get().queue_seen(waiting);
-                let (item, written) = queued.take(&queue);
+                let (item, written) = queued.take(&counters);
                 let sent = match item {
                     Outgoing::Paged(prefix) => prefix.deliver(&mut sink).await.is_ok(),
                     item => match serde_json::to_string(&item) {
@@ -216,6 +232,7 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                 };
                 written();
                 if !sent {
+                    gone.store(true, Relaxed);
                     break;
                 }
             }
@@ -223,10 +240,15 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
         })
     };
 
+    // Frames that arrive while this socket waits for a work lane are kept (in order) for the next
+    // turns; dropping one would lose a pipelined push and its ack.
+    let mut buffered: std::collections::VecDeque<Message> = std::collections::VecDeque::new();
     loop {
         // on a public server anyone can open a socket: one that hasn't signed in with a Hello
         // within HELLO_WITHIN is closed rather than held open
-        let next = if session.me.is_none() {
+        let next = if let Some(msg) = buffered.pop_front() {
+            Some(Ok(msg))
+        } else if session.me.is_none() {
             match tokio::time::timeout(HELLO_WITHIN, stream.next()).await {
                 Ok(n) => n,
                 Err(_) => break,
@@ -300,20 +322,62 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
             _ => (Class::Other, WorkLane::Read),
         };
         let sender = queue.clone();
-        let dispatched = s
-            .db_task(class, lane, move |s| {
-                let result = session.dispatch(&s, &sender, frame);
-                (session, result)
-            })
-            .await;
+        // The work may wait for a lane here; a client that goes away meanwhile must not be caught
+        // up for and registered afterwards. The socket stays readable while the task is queued, so
+        // a close (or a dead connection) cancels it, and the task itself checks that it is still
+        // wanted once it holds its lane, before any database work.
+        let dispatched = {
+            let state = s.clone();
+            let live = gone.clone();
+            let is_closed = queue.clone();
+            let mut task = tokio::spawn(async move {
+                state
+                    .db_task_while(
+                        class,
+                        lane,
+                        move || !live.load(Relaxed) && !is_closed.closed(),
+                        move |s| {
+                            let result = session.dispatch(&s, &sender, frame);
+                            (session, result)
+                        },
+                    )
+                    .await
+            });
+            let mut done = None;
+            loop {
+                tokio::select! {
+                    joined = &mut task => {
+                        done = Some(joined);
+                        break;
+                    }
+                    next = stream.next() => match next {
+                        // a pipelined frame: keep it for the next turn and keep waiting
+                        Some(Ok(msg @ Message::Text(_))) => buffered.push_back(msg),
+                        Some(Ok(_)) => {}
+                        // the client closed, or the connection is gone
+                        _ => {
+                            gone.store(true, Relaxed);
+                            task.abort();
+                            break;
+                        }
+                    }
+                }
+            }
+            match done {
+                Some(joined) => joined.map_err(anyhow::Error::from).and_then(|inner| inner),
+                // cancelled: the teardown below still reports and closes what it can
+                None => break,
+            }
+        };
         let (returned, result) = match dispatched {
-            Ok(result) => result,
+            Ok(Some(result)) => result,
+            Ok(None) => break, // it closed before the work could start
             Err(e) => {
                 tracing::error!(%e, "socket database task failed");
-                disconnect_socket(&s, &queue).await;
-                writer.abort();
-                s.queues.lock().unwrap_or_else(|e| e.into_inner()).remove(&queue_id);
-                return;
+                // Close it the way a normal end closes it: the last frames (and the close frame)
+                // are flushed, rather than dropping the socket out from under the writer.
+                send(&queue, Frame::Error { code: "internal".into(), message: "internal error".into() });
+                break;
             }
         };
         session = returned;
@@ -326,8 +390,8 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
             }
         }
     }
+    gone.store(true, Relaxed);
     disconnect_socket(&s, &queue).await;
-    drop(session);
     drop(queue);
     s.queues.lock().unwrap_or_else(|e| e.into_inner()).remove(&queue_id);
     // A device that reads is told politely and given a moment to read the last frames; one that
@@ -918,8 +982,9 @@ mod tests {
             let mut out = BTreeMap::new();
             for device in &mut self.devices {
                 let mut frames = Vec::new();
+                let counters = device.queue.counters();
                 while let Ok(queued) = device.rx.try_recv() {
-                    let (item, written) = queued.take(&device.queue);
+                    let (item, written) = queued.take(&counters);
                     written();
                     frames.push(serde_json::to_value(&item).unwrap());
                 }
@@ -1205,8 +1270,9 @@ mod tests {
         let step = pulling.join().unwrap().unwrap();
         assert!(matches!(step, SocketStep::Close), "the handoff closes a signed-out device instead of paging it");
         let mut frames = Vec::new();
+        let counters = queue.counters();
         while let Ok(queued) = rx.try_recv() {
-            let (item, written) = queued.take(&queue);
+            let (item, written) = queued.take(&counters);
             written();
             if let Outgoing::Sync(frame) = item {
                 frames.push(*frame);
@@ -1226,5 +1292,115 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         drop(s);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A real listener with the real router, one enrolled system device, and its token and id.
+    async fn socket_server() -> (AppState, String, String, String) {
+        use base64::Engine as _;
+        use p256::pkcs8::EncodePublicKey as _;
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        crate::db::set_meta(&conn, "instance_id", "test").unwrap();
+        crate::db::set_meta(&conn, "epoch", "1").unwrap();
+        let s = Shared::new(conn, Config::default()).unwrap();
+        let (token, device) = {
+            let mut conn = s.db.write(Class::Other);
+            let code = crate::auth::create_invite(
+                &conn,
+                crate::auth::InviteKind::System,
+                None,
+                "t",
+                crate::auth::INVITE_TTL_MS,
+                1,
+                now_ms(),
+            )
+            .unwrap();
+            let sk = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+            let key = base64::engine::general_purpose::STANDARD
+                .encode(sk.verifying_key().to_public_key_der().unwrap().as_bytes());
+            let enrolled = crate::auth::redeem(
+                &mut conn,
+                &code,
+                &crate::auth::DeviceIn { name: "d".into(), platform: "cli".into(), public_key: key },
+                Some(&crate::auth::AccountIn {
+                    display_name: Some("sys".into()),
+                    handle: Some("sys".into()),
+                    kind: None,
+                }),
+                now_ms(),
+                30 * 86_400_000,
+            )
+            .unwrap();
+            (enrolled.session.clone(), enrolled.device_id.clone())
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = listener.local_addr().unwrap().to_string();
+        let router = super::super::router(s.clone());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (s, base, token, device)
+    }
+
+    fn hello_frame(device: &str, token: &str) -> String {
+        let mut store = chorus_core::sync::MemStore::default();
+        let hello = chorus_core::sync::ClientEngine::new(device).on_connect(
+            &mut store,
+            chorus_core::sync::ClockReading { wall: now_ms(), mono: None, boot_id: None },
+            token,
+        );
+        serde_json::to_string(&hello).unwrap()
+    }
+
+    /// A hello whose work is still queued for its lane when the client goes away is not run, and the
+    /// dead socket is never registered as a peer: reconnect churn must not spend the one catch-up
+    /// lane on sockets nobody is reading.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hello_queued_for_a_socket_that_closed_never_runs() {
+        use futures_util::SinkExt;
+        let (s, base, token, device) = socket_server().await;
+        // hold the catch-up lane, so the hello waits for it
+        let held = s.work_slots[WorkLane::Catchup as usize].clone().acquire_owned().await.unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(s.peers.lock().unwrap().len(), 0, "nothing is registered while the hello waits");
+        drop(ws); // the client goes away while its hello waits for the lane
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        drop(held);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(s.peers.lock().unwrap().len(), 0, "a socket that closed is never registered as a peer");
+        // the hello never ran: it is the only thing that writes the device's clock offset
+        let offset: i64 =
+            s.db.read(Class::Other)
+                .query_row("SELECT clock_offset_ms FROM device WHERE id=?1", [&device], |r| r.get(0))
+                .unwrap();
+        assert_eq!(offset, 0, "no catch-up or registration was done for it");
+        s.shutdown();
+    }
+
+    /// A panicking (or failing) database task closes the socket the way a normal end does — frames
+    /// flushed, a close frame sent — instead of dropping it out from under its writer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panicking_dispatch_closes_the_socket_cleanly() {
+        use futures_util::{SinkExt, StreamExt};
+        let (s, base, _token, device) = socket_server().await;
+        *test_hooks::PANIC_WHEN.lock().unwrap_or_else(|e| e.into_inner()) = Some("panic-me".into());
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, "panic-me").into())).await.unwrap();
+        let mut closed = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match tokio::time::timeout_at(deadline, ws.next()).await {
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))) => {
+                    closed = true;
+                    break;
+                }
+                Ok(Some(Ok(_))) => continue,
+                Ok(Some(Err(error))) => panic!("the socket was reset instead of closed: {error}"),
+                _ => break,
+            }
+        }
+        assert!(closed, "the client is told with a close frame, not a dropped connection");
+        *test_hooks::PANIC_WHEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        s.shutdown();
     }
 }

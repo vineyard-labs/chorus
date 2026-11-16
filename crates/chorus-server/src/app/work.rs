@@ -69,17 +69,51 @@ impl Shared {
     ) -> anyhow::Result<T> {
         let permit = self.work_slots[lane as usize].clone().acquire_owned().await?;
         let state = self.clone();
-        let releasable = matches!(lane, WorkLane::Read);
+        Ok(tokio::task::spawn_blocking(move || run_in_lane(class, lane, permit, || work(state))).await?)
+    }
+
+    /// Like [`Shared::db_task`], but a task that is no longer wanted is not started: `wanted` is
+    /// checked on the blocking thread, after the lane is acquired and before any database work. A
+    /// socket whose client has gone uses this so a queued hello or catch-up is dropped instead of
+    /// running for a dead device (and never registers it as a peer).
+    pub(crate) async fn db_task_while<L, T>(
+        self: &Arc<Self>,
+        class: Class,
+        lane: WorkLane,
+        wanted: L,
+        work: impl FnOnce(AppState) -> T + Send + 'static,
+    ) -> anyhow::Result<Option<T>>
+    where
+        L: Fn() -> bool + Send + 'static,
+        T: Send + 'static,
+    {
+        let permit = self.work_slots[lane as usize].clone().acquire_owned().await?;
+        let state = self.clone();
         Ok(tokio::task::spawn_blocking(move || {
-            let mut held = Some(permit);
-            if releasable {
-                READ_LANE.with(|slot| slot.borrow_mut().replace(held.take().expect("lane permit")));
+            if !wanted() {
+                // the permit is dropped with this closure, and no database work has happened
+                return None;
             }
-            let _slot = LaneSlot;
-            crate::metrics::CLASS.sync_scope(class, || work(state))
+            Some(run_in_lane(class, lane, permit, || work(state)))
         })
         .await?)
     }
+}
+
+/// The body every lane task runs on its blocking thread: the class and the permit are installed
+/// where the closure can reach them (a promoted read gives its permit back, `pool::promote`).
+fn run_in_lane<T>(
+    class: Class,
+    lane: WorkLane,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    work: impl FnOnce() -> T,
+) -> T {
+    let mut held = Some(permit);
+    if matches!(lane, WorkLane::Read) {
+        READ_LANE.with(|slot| slot.borrow_mut().replace(held.take().expect("lane permit")));
+    }
+    let _slot = LaneSlot;
+    crate::metrics::CLASS.sync_scope(class, work)
 }
 
 #[cfg(test)]

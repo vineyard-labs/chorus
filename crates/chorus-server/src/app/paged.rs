@@ -331,7 +331,8 @@ mod tests {
     /// One queued item, released as the socket writer would: whether it was a paged prefix, and
     /// its frames in order.
     fn take(queue: &super::queue::Queue, rx: &mut mpsc::UnboundedReceiver<super::queue::Queued>) -> (bool, Vec<Frame>) {
-        let (item, written) = rx.try_recv().expect("an item is queued").take(queue);
+        let counters = queue.counters();
+        let (item, written) = rx.try_recv().expect("an item is queued").take(&counters);
         written();
         match item {
             Outgoing::Paged(prefix) => (true, prefix.frames()),
