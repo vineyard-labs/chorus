@@ -9,15 +9,21 @@
 // `seal_ad`, then opening with key rings of 1, 10 and 100 held keys, and the same for `w`
 // envelopes with three audiences. It also reports how many `crypto.subtle` calls one open makes,
 // and the plain/deflated sizes the wire budget is estimated from.
+//
+// The keys are `SealKey` handles (§4.10): they are imported once, outside every timer, because that
+// is what the app holds — `importSecret` derives a kid with one HKDF call, and a reader's keys are
+// already imported when the envelope arrives. The opens below therefore measure opening, not key
+// import, and the `crypto.subtle` count for one open is the app's count.
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { deflateSync } from 'node:zlib';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { loadCore } from '../core';
-import { b64 } from './bytes';
+import { unb64 } from './bytes';
 import type { Bytes } from './bytes';
 import * as seal from './index';
+import type { SealKey } from './index';
 
 const MEASURE = process.env.SEAL_COST === '1';
 
@@ -102,21 +108,22 @@ async function messageAd(i: number): Promise<string> {
 }
 
 /** A nonce that differs per envelope: 12 bytes of 0x5a with the index in the first four. */
-function nonce(i: number): string {
+function nonce(i: number): Bytes {
   const n = new Uint8Array(12).fill(0x5a);
   new DataView(n.buffer).setUint32(0, i);
-  return b64(n);
+  return n;
 }
 
-/** A key ring of `n` keys, the last of which is the key the values are sealed under. */
-function ring(n: number): Bytes[] {
-  const keys: Bytes[] = [];
-  for (let i = 1; i < n; i++) keys.push(new Uint8Array(32).fill(i));
-  keys.push(SEAL_KEY);
+/**
+ * A key ring of `n` keys, the last of which is the key the values are sealed under, as the handles a
+ * reader holds. Imported here, so no timer below includes a key import.
+ */
+async function ring(n: number): Promise<SealKey[]> {
+  const keys: SealKey[] = [];
+  for (let i = 1; i < n; i++) keys.push(await seal.importSecret(new Uint8Array(32).fill(i)));
+  keys.push(await seal.importSecret(SEAL_KEY));
   return keys;
 }
-
-const enc = (keys: Bytes[]): string[] => keys.map((k) => b64(k));
 
 /** Counts `crypto.subtle` calls over one call, then puts the real `crypto` back. */
 function countSubtle(): { calls: () => number; restore: () => void } {
@@ -160,74 +167,81 @@ describe.skipIf(!MEASURE)('sealing cost on WebCrypto (E1f, by hand)', () => {
     const adStart = performance.now();
     for (let i = 0; i < COUNT; i++) ads.push(await messageAd(i));
     const adMs = ms(adStart);
+    const adBytes = ads.map((ad) => unb64(ad));
     console.log(`associated data (seal_ad, wasm)      total ${adMs.toFixed(1)} ms   ${per(adMs)}`);
     const values = plain.map((text) => ({ text }));
 
+    // The ring the app holds, imported once (§4.10): the seal key is the last of the 100.
+    const sealKey = (await ring(1))[0];
     const sealStart = performance.now();
     const sealed: unknown[] = [];
     for (let i = 0; i < COUNT; i++) {
-      sealed.push(await seal.seal({ key: b64(SEAL_KEY), nonce: nonce(i), ad: ads[i], value: values[i] }));
+      sealed.push(await seal.seal({ key: sealKey, nonce: nonce(i), ad: adBytes[i], value: values[i] }));
     }
     const sealMs = ms(sealStart);
     console.log(`seal k (one key)                     total ${sealMs.toFixed(1)} ms   ${per(sealMs)}`);
 
     const wire = sealed.map((e) => JSON.stringify(e));
-    const rings = [1, 10, 100];
-    for (const held of rings) {
-      const keys = enc(ring(held));
+    const ringSizes = [1, 10, 100];
+    for (const held of ringSizes) {
+      const keys = await ring(held);
       const start = performance.now();
       for (let i = 0; i < COUNT; i++) {
-        await seal.open({ envelope: sealed[i], keys, ad: ads[i] });
+        await seal.open({ envelope: sealed[i], keys, ad: adBytes[i] });
       }
       const total = ms(start);
       // One checked outside the timer: an assertion per envelope would be measured as sealing cost.
-      expect(await seal.open({ envelope: sealed[0], keys, ad: ads[0] })).toEqual(values[0]);
+      expect(await seal.open({ envelope: sealed[0], keys, ad: adBytes[0] })).toEqual(values[0]);
       console.log(`open k (ring of ${String(held).padEnd(3)})               total ${total.toFixed(1)} ms   ${per(total)}`);
     }
 
     // The same value for three audiences: an item key wrapped under each audience key (§3.5).
     const contentKey = new Uint8Array(32).fill(0x11);
     const audienceKeys = [0, 1, 2].map((a) => new Uint8Array(32).fill(0xa1 + a));
-    const audiences = audienceKeys.map((key, a) => {
-      const wrapNonce = new Uint8Array(12).fill(0x33);
-      wrapNonce[0] = a;
-      return { key: b64(key), wrap_nonce: b64(wrapNonce) };
-    });
+    const audiences = await Promise.all(
+      audienceKeys.map(async (key, a) => {
+        const wrapNonce = new Uint8Array(12).fill(0x33);
+        wrapNonce[0] = a;
+        return { key: await seal.importSecret(key), wrapNonce };
+      }),
+    );
     const sealStartW = performance.now();
     const sealedW: unknown[] = [];
     for (let i = 0; i < COUNT; i++) {
       sealedW.push(
-        await seal.sealMulti({ content_key: b64(contentKey), nonce: nonce(i), ad: ads[i], value: values[i], audiences }),
+        await seal.sealMulti({ content: contentKey, nonce: nonce(i), ad: adBytes[i], value: values[i], audiences }),
       );
     }
     const sealWMs = ms(sealStartW);
     console.log(`seal w (3 audiences)                 total ${sealWMs.toFixed(1)} ms   ${per(sealWMs)}`);
 
     const wireW = sealedW.map((e) => JSON.stringify(e));
-    for (const held of rings) {
-      const keys = enc([...ring(held), ...audienceKeys]);
+    const audienceHandles = audiences.map((a) => a.key);
+    for (const held of ringSizes) {
+      const keys = [...(await ring(held)), ...audienceHandles];
       const start = performance.now();
       for (let i = 0; i < COUNT; i++) {
-        await seal.open({ envelope: sealedW[i], keys, ad: ads[i] });
+        await seal.open({ envelope: sealedW[i], keys, ad: adBytes[i] });
       }
       const total = ms(start);
-      expect(await seal.open({ envelope: sealedW[0], keys, ad: ads[0] })).toEqual(values[0]);
+      expect(await seal.open({ envelope: sealedW[0], keys, ad: adBytes[0] })).toEqual(values[0]);
       console.log(
         `open w (audience keys + ring of ${String(held).padEnd(3)}) total ${total.toFixed(1)} ms   ${per(total)}`,
       );
     }
 
-    // How many `crypto.subtle` calls one open makes: the kid of every held key, then the cipher.
-    const oneOpen = async (envelope: unknown, keys: string[], ad: string): Promise<number> => {
+    // How many `crypto.subtle` calls one open makes: a held key is looked up by its kid, so the
+    // count is the cipher's calls alone (plus one unwrap per `w` audience that opens).
+    const oneOpen = async (envelope: unknown, keys: SealKey[], ad: Bytes): Promise<number> => {
       const count = countSubtle();
       await seal.open({ envelope, keys, ad });
       const calls = count.calls();
       count.restore();
       return calls;
     };
-    for (const held of rings) {
-      const k = await oneOpen(sealed[0], enc(ring(held)), ads[0]);
-      const w = await oneOpen(sealedW[0], enc([...ring(held), ...audienceKeys]), ads[0]);
+    for (const held of ringSizes) {
+      const k = await oneOpen(sealed[0], await ring(held), adBytes[0]);
+      const w = await oneOpen(sealedW[0], [...(await ring(held)), ...audienceHandles], adBytes[0]);
       console.log(`crypto.subtle calls for one open, ring of ${String(held).padEnd(3)}: k ${k}, w/3 ${w}`);
     }
 
