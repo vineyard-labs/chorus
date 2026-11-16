@@ -1796,3 +1796,56 @@ the reference (the differential test compares its frames too).
 
 Next numbered step: narrowing the digest invalidation, then the reviews left over from step 2 and
 the measurements of both kept-seed shapes under the machine-wide lock.
+
+## Sealing cost (E1f, 2026-11-16)
+
+Measured by hand on the owner's PC (Ryzen 5 5600X, Windows 11), six times-tabulated runs with the
+gate lock free and no `rustc` running. Code: `chorus-core` at the E1f commit and
+`web/src/lib/seal/` at the same commit; the class table (which field is sealed, E1d) is not merged
+here, so a payload is sealed directly at `text` with the associated data §3.3 gives a message's
+text. The full table, the raw logs and the per-run notes are in
+`F:\DunBuild\revisit-scratch\laneB-e1f-measurements.md`.
+
+Reproduce (both print 5 000 envelopes from the same fixed xorshift32 sequence, so the byte totals
+must agree between the languages):
+
+```
+. F:\DunBuild\chorus-env-revisit-b.ps1
+cargo test -p chorus-core --features seal --profile gate --test seal_cost -- --ignored --nocapture --test-threads=1
+
+cd web; $env:SEAL_COST='1'
+npx vitest run src/lib/seal/cost.bench.test.ts --disableConsoleIntercept
+```
+
+`--test-threads=1` because the two `#[ignore]`d tests in one binary otherwise run at once and
+measure each other wrong; `--disableConsoleIntercept` because vitest otherwise swallows the
+`console.log` of a passing test, so the run printed no numbers at all.
+
+1. **Reconnect with 5 000 queued ops ≤ 10 s: comfortable on native.** 17–20 ms to seal all 5 000
+   and 41–47 ms to open them with a small key ring, still under 0.5 s with a ring of 100. Sealing
+   is nowhere near this budget on Android.
+2. **The same budget on the web is tight to over.** 0.88–0.95 s to open 5 000 with a ring of 1,
+   but 11.6–12.4 s with a ring of 100: 200 of an open's 204 `crypto.subtle` calls at that size were
+   kid derivations, one HKDF per held key per open. Precomputed kid → key, and `CryptoKey` handles
+   (E1g), are what makes this comfortable; without them a large ring breaks the budget on any
+   client.
+3. **"A short message's op is about 2× on the wire" is over, and it is the base64 that does it.**
+   A `k` envelope is 1.78× the plain payload but **2.28×** the deflated plaintext that sync frames
+   carry; a `w` envelope for 3 audiences is 3.70×. If 2× is a budget, the envelope's base64url
+   (or binary in the frame) is the first thing to change.
+4. **Files: 1.02–1.03× the file size on the wire, and fast; memory is the cost.** A 50 MB file
+   seals in ~0.2 s and opens in ~0.17–0.24 s (≈220–320 MB/s of AES-GCM), but peaks at ~2.6× the
+   file size above baseline, so a phone sealing photos this way wants the chunked path rather than
+   the whole-file one.
+5. **Sizes look comfortable except the web's opening-JS headroom.** The Android `.so` is 2.64–3.28
+   MiB per ABI (the ciphers' share of it is not separable without a second checkout, so §10's
+   150–250 KB estimate stays untested), the wasm is 340 KB gz of its 500 KB budget, and the opening
+   JS is **294 KB gz of its 300 KB budget with 6 KB left** while the seal module that must live in
+   it gzips to 11.8 KB before minification. That budget is likely to fail in E2 unless the opening
+   script imports less.
+
+One caveat on the numbers: **the web numbers for a large key ring were taken before the handle API
+(E1g).** It removed the per-open key-id derivation, which is what made a ring of 100 take 11.6–12.4 s
+and 204 `crypto.subtle` calls an open, so those rows (open with a ring of 10 and 100, `k` and `w`)
+must be measured again with `cost.bench.test.ts` as it stands now; the other web rows and every
+native and byte row are unaffected.
