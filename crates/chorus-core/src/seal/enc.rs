@@ -57,9 +57,13 @@ impl Buf {
     }
 
     /// `ls(xs) = u16be(count) ‖ lp(x₁) ‖ …` in the order given (sort first where the document
-    /// says "sorted"; [`sorted`] does that bytewise).
+    /// says "sorted"; [`sorted`] does that bytewise). Every element's length is checked before the
+    /// count is written, so a refusal leaves the buffer untouched.
     pub fn ls<S: AsRef<str>>(&mut self, xs: &[S]) -> Result<&mut Self> {
         let n = u16::try_from(xs.len()).map_err(|_| Error::TooLong("an ls list"))?;
+        for x in xs {
+            u16::try_from(x.as_ref().len()).map_err(|_| Error::TooLong("an lp value"))?;
+        }
         self.u16(n);
         for x in xs {
             self.lp(x.as_ref())?;
@@ -110,10 +114,13 @@ fn b64_val(c: u8) -> Option<u32> {
 /// bits of the last character must be zero, so every byte string has exactly one text.
 pub fn unb64(s: &str, what: &'static str) -> Result<Vec<u8>> {
     let b = s.as_bytes();
-    if b.len() % 4 == 1 {
+    let rest = b.len() % 4;
+    if rest == 1 {
         return Err(Error::BadBase64(what));
     }
-    let mut out = Vec::with_capacity(b.len() * 3 / 4);
+    // capacity from the text length without an intermediate `len * 3` that a 32-bit target can
+    // overflow: 4 characters are 3 bytes, a 2- or 3-character tail is 1 or 2
+    let mut out = Vec::with_capacity(b.len() / 4 * 3 + rest.saturating_sub(1));
     for c in b.chunks(4) {
         let mut n = 0u32;
         for (i, &ch) in c.iter().enumerate() {
@@ -131,13 +138,23 @@ pub fn unb64(s: &str, what: &'static str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// [`unb64`] that also checks the decoded length.
-pub fn unb64_len(s: &str, len: usize, what: &'static str) -> Result<Vec<u8>> {
-    let v = unb64(s, what)?;
-    if v.len() != len {
-        return Err(Error::BadLength { what, got: v.len() });
+/// The number of bytes a canonical base64url text of `chars` characters holds, or `None` for a
+/// length no text can have.
+fn unb64_len_of(chars: usize) -> Option<usize> {
+    match chars % 4 {
+        1 => None,
+        rest => Some(chars / 4 * 3 + rest.saturating_sub(1)),
     }
-    Ok(v)
+}
+
+/// [`unb64`] that also checks the decoded length — against the text's length first, so a huge text
+/// for a small expected length is refused before anything is decoded.
+pub fn unb64_len(s: &str, len: usize, what: &'static str) -> Result<Vec<u8>> {
+    let got = unb64_len_of(s.len()).ok_or(Error::BadBase64(what))?;
+    if got != len {
+        return Err(Error::BadLength { what, got });
+    }
+    unb64(s, what)
 }
 
 /// [`unb64_len`] into a fixed array.
@@ -153,7 +170,8 @@ pub const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// Crockford base32, bits most significant first; a last partial group is filled with zero bits.
 pub fn crockford(x: &[u8]) -> String {
-    let mut out = String::with_capacity((x.len() * 8).div_ceil(5));
+    // an upper bound on the output without an `len * 8` that a 32-bit target can overflow
+    let mut out = String::with_capacity(x.len().div_ceil(5).saturating_mul(8));
     let (mut acc, mut bits) = (0u32, 0u32);
     for &b in x {
         acc = (acc << 8) | u32::from(b);
@@ -171,9 +189,12 @@ pub fn crockford(x: &[u8]) -> String {
 }
 
 /// Decode Crockford base32 typed by a person: case, spaces and hyphens are ignored, `I`/`L`
-/// read as 1 and `O` as 0. Exactly `len` bytes must come out, with the spare bits zero.
+/// read as 1 and `O` as 0. Exactly `len` bytes must come out, with the spare bits zero. The
+/// symbol count is computed with checked arithmetic and the first symbol past it stops the walk, so
+/// a long text costs no allocation.
 pub fn uncrockford(s: &str, len: usize) -> Result<Vec<u8>> {
-    let mut vals = Vec::with_capacity(s.len());
+    let expected = len.checked_mul(8).ok_or(Error::BadCode)?.div_ceil(5);
+    let mut vals: Vec<u32> = Vec::with_capacity(expected.min(s.len()));
     for ch in s.chars() {
         let c = match ch.to_ascii_uppercase() {
             ' ' | '-' => continue,
@@ -182,9 +203,12 @@ pub fn uncrockford(s: &str, len: usize) -> Result<Vec<u8>> {
             c => c,
         };
         let v = CROCKFORD.iter().position(|&a| char::from(a) == c).ok_or(Error::BadCode)?;
+        if vals.len() == expected {
+            return Err(Error::BadCode); // one symbol past the count `len` needs
+        }
         vals.push(v as u32);
     }
-    if vals.len() != (len * 8).div_ceil(5) {
+    if vals.len() != expected {
         return Err(Error::BadCode);
     }
     let mut out = Vec::with_capacity(len);
@@ -237,6 +261,11 @@ mod tests {
         let many = vec![""; 65_536];
         assert_eq!(Buf::new().ls(&many).unwrap_err().code(), "too_long");
         assert_eq!(Buf::new().ls(&many[..65_535]).unwrap().0.len(), 2 + 2 * 65_535);
+        // one element over the bound leaves the buffer untouched: no count without its elements
+        let mut b = Buf::new();
+        let long = "x".repeat(65_536);
+        assert_eq!(b.ls(&["ok", long.as_str()]).unwrap_err().code(), "too_long");
+        assert!(b.0.is_empty());
         let mut b = Buf::new();
         b.lp32(vec![7u8; 70_000]).unwrap();
         assert_eq!(&b.0[..4], &70_000u32.to_be_bytes());
@@ -265,10 +294,13 @@ mod tests {
             let v: Vec<u8> = (0..n).map(|i| (i * 37 + 11) as u8).collect();
             assert_eq!(unb64(&b64(&v), "x").unwrap(), v);
         }
-        // padding, the standard alphabet, a stray length and non-zero spare bits are refused
-        for bad in ["Zg==", "Zm9v+", "a", "Zh", "Zm/v", "Zm9v Yg"] {
+        // padding, the standard alphabet, a stray length and non-zero spare bits are refused —
+        // in a 2-character tail ("Zh") and in a 3-character one ("Zm9": the last symbol's low
+        // two bits must be zero, and '9' has 01 there)
+        for bad in ["Zg==", "Zm9v+", "a", "Zh", "Zm9", "Zm/v", "Zm9v Yg"] {
             assert!(unb64(bad, "x").is_err(), "{bad}");
         }
+        assert_eq!(unb64("Zm8", "x").unwrap(), b"fo");
         assert_eq!(b64(&[0u8; 16]).len(), 22);
         assert_eq!(b64(&[0u8; 12]).len(), 16);
         assert_eq!(b64(&[0u8; 32]).len(), 43);
@@ -276,6 +308,20 @@ mod tests {
         assert_eq!(b64(&[0u8; 64]).len(), 86);
         assert_eq!(b64(&[0u8; 125]).len(), 167);
         assert_eq!(b64(&[0u8; 126]).len(), 168);
+    }
+
+    #[test]
+    fn unb64_len_checks_the_text_length_first() {
+        assert_eq!(unb64_len("Zm9v", 3, "x").unwrap(), b"foo");
+        assert_eq!(unb64_len("Zm8", 2, "x").unwrap(), b"fo");
+        assert_eq!(unb64_len("Zg", 1, "x").unwrap(), b"f");
+        assert_eq!(unb64_len("", 0, "x").unwrap(), b"");
+        // a length no text can hold, and a text for a different length, without decoding it
+        assert_eq!(unb64_len("Z", 1, "x").unwrap_err().code(), "bad_base64");
+        assert_eq!(unb64_len("Zm9v", 2, "x").unwrap_err().code(), "bad_length");
+        assert_eq!(unb64_len("Zm8", 3, "x").unwrap_err().code(), "bad_length");
+        let huge = "A".repeat(100_000_000);
+        assert_eq!(unb64_len(&huge, 32, "k").unwrap_err().code(), "bad_length");
     }
 
     #[test]
@@ -293,5 +339,28 @@ mod tests {
         assert_eq!(uncrockford("000000000000000", 10).unwrap_err(), Error::BadCode);
         assert_eq!(uncrockford("11", 1).unwrap_err(), Error::BadCode); // spare bits set
         assert_eq!(group4("ABCDEFGH"), "ABCD-EFGH");
+    }
+
+    #[test]
+    fn crockford_spare_bits_case_and_count() {
+        // 5 bytes are 40 bits: 8 symbols, no spare bits at all
+        let five: Vec<u8> = (0..5).map(|i| (i * 51 + 3) as u8).collect();
+        assert_eq!(uncrockford(&crockford(&five), 5).unwrap(), five);
+        assert_eq!(crockford(&five).len(), 8);
+        // 2 bytes are 16 bits in 4 symbols: 4 spare bits, and they must be zero
+        assert_eq!(uncrockford("0000", 2).unwrap(), [0, 0]);
+        assert_eq!(uncrockford("0001", 2).unwrap_err(), Error::BadCode);
+        // a person types I, L and O for 1, 1 and 0, in any case
+        assert_eq!(uncrockford("IL0O", 2).unwrap(), uncrockford("1100", 2).unwrap());
+        assert_eq!(uncrockford("il0o", 2).unwrap(), uncrockford("1100", 2).unwrap());
+        // no bytes at all is no symbols; one symbol is already too many
+        assert_eq!(uncrockford("", 0).unwrap(), Vec::<u8>::new());
+        assert_eq!(uncrockford("0", 0).unwrap_err(), Error::BadCode);
+        // a symbol outside the alphabet, including non-ASCII, is refused
+        assert_eq!(uncrockford("0000é000", 5).unwrap_err(), Error::BadCode);
+        assert_eq!(uncrockford("é", 1).unwrap_err(), Error::BadCode);
+        // a long text of symbols that are all valid costs one pass and no huge allocation
+        let long = "0".repeat(10_000_000);
+        assert_eq!(uncrockford(&long, 5).unwrap_err(), Error::BadCode);
     }
 }
