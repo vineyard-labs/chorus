@@ -429,6 +429,15 @@ skips it until then, `tick(now)` sends it once the time has come, `held()` lists
 and `cancel_held(id)` drops one before it is sent (it leaves through `Changes.removed`). Other
 retryable errors stay pending and go again with the next pump, as before.
 
+**A parent that has not arrived (D-167 finding 6).** An op is never sent before the op that
+creates what it names: while an earlier op of this device that creates a message, channel or
+member is in flight or held, a later op that names it waits (`ClientEngine::pump`). The server
+refuses such an op for good (`forbidden`, `retry: false`: it cannot tell "not there yet" from
+"never there"), and a refused op is never sent again, so this is what keeps a dependent offline
+write — a reaction to a message held through a suspension, a send into a channel made offline, an
+op by a member made offline — from being lost when a held parent is answered after it. Within one
+batch, creation order already does the job; the wait is for the parent's acceptance.
+
 **Suspended accounts (D-167).** While an account is suspended the server refuses every op it pushes
 with `{"code":"suspended","retry":true,"retry_after_ms":30000}`: the held-op path above keeps the op
 on the device (never `reject`, so nothing is lost) and sends it again half a minute later, without a

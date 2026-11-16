@@ -408,7 +408,10 @@ since schema-15 servers reject the unknown field even if its value is null.
   mode (`settings.slow_mode_s`) too soon after the account's last one there, counted on arrival,
   is acked `slow_mode` with the wait (OPEN_QUESTIONS Q17; those who may `manage` it are exempt).
   A pushed op the permissions refuse is acked `forbidden` with the reason
-  (e.g. "you don't have the send permission in this channel"). API tokens with `read:messages`
+  (e.g. "you don't have the send permission in this channel"). An op naming a channel, message or
+  member the server has not seen is refused the same way — the client keeps such an op behind the
+  op that creates what it names (SYNC §6.5), so a well-behaved device never sends one early; one
+  sent early is accepted by the same id once the parent is there. API tokens with `read:messages`
   get only their own account's messages (§2.3).
 - **Handles** (`handles.rs`, D-126): a `member.create`/`member.set` whose `handles` holds a handle
   another member claims or an account has, or an `account.set` taking a handle a member claims or

@@ -2797,6 +2797,123 @@ async fn offline_writes_survive_a_suspension_and_sync_after_resume() {
     assert_eq!(stored, 1, "the op is in the server's log");
 }
 
+/// D-167 finding 6, with the real client engine and no restart: the order in which a held op and a
+/// dependent one are answered around a resume must not lose either. A non-owner member writes a
+/// message offline; the account is suspended, the device comes back and the send is held; the
+/// operator resumes; the person reacts to that message, which is still held on the device. The
+/// reaction reaches the server before its parent and is held there too (`unknown_parent`) instead
+/// of being rejected for good — the old answer made the client drop it from its outbox, and the
+/// change was gone even though the message arrived thirty seconds later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_between_a_held_op_and_a_new_one_loses_neither() {
+    let s = start().await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 161, "stars").await;
+    let friend = enrol(&s, auth::InviteKind::Person, None, 162, "alex").await;
+    let friend_id = friend["account_id"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&friend, 162);
+    let mut owner = Device::new(&sys, 161);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    owner.connect(&s).await;
+    owner.drain(Q).await;
+    let http = reqwest::Client::new();
+    let url = |p: &str| format!("http://{}/api/v1{p}", s.base);
+    let tok = |e: &Value| e["session"].as_str().unwrap().to_string();
+    let acct = phone.scope("account:");
+    let owner_acct = owner.scope("account:");
+    // a shared space needs the two accounts connected first (spaces.rs check_invitees)
+    let f: Value = http
+        .post(url("/follows"))
+        .bearer_auth(tok(&friend))
+        .json(&json!({"target": "stars"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    owner.drain(Q).await;
+    owner.create("follow.accept", &owner_acct, f["id"].as_str().unwrap(), json!({})).await;
+    owner.drain(Q).await;
+    phone.drain(Q).await;
+    let club_res = http
+        .post(url("/spaces"))
+        .bearer_auth(tok(&sys))
+        .json(&json!({"kind": "shared", "name": "Club", "accounts": [friend_id]}))
+        .send()
+        .await
+        .unwrap();
+    let status = club_res.status();
+    let club: Value = club_res.json().await.unwrap();
+    assert!(club["id"].is_string(), "space creation: {status} {club}");
+    let scope = format!("space:{}", club["id"].as_str().unwrap());
+    let channel: String = {
+        let c = s.state.db.lock().unwrap();
+        c.query_row(
+            "SELECT id FROM channel WHERE space_id = ?1 AND kind = 'text'",
+            [&club["id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    phone.drain(Q).await;
+    owner.drain(Q).await;
+    let kai = new_id(5, [161; 10]);
+    phone.create("member.create", &acct, &kai, json!({"name": "Kai"})).await;
+    phone.drain(Q).await;
+    owner.drain(Q).await;
+
+    // a day offline: the message is written, and the account is suspended meanwhile
+    phone.disconnect();
+    let msg = new_id(6, [162; 10]);
+    let written = phone.queue(
+        "message.send",
+        &scope,
+        &msg,
+        json!({"channel_id": channel, "authors": [kai], "text": "hello", "entities": []}),
+    );
+    suspend(&s, &friend_id);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "a held write is not rejected: {:?}", phone.store.rejected);
+    assert!(phone.store.ops[&written].seq.is_none(), "the send is held, not stored");
+
+    // resumed: the user reacts to the message that is still held on the device
+    resume(&s, &friend_id);
+    let reaction = phone.queue(
+        "reaction.add",
+        &scope,
+        &msg,
+        json!({"target_type": "message", "target_id": msg, "emoji": "💜", "member_id": kai}),
+    );
+    phone.flush().await;
+    phone.drain(Q).await;
+    assert!(
+        phone.store.rejected.is_empty(),
+        "the reaction waits for its message instead of being rejected: {:?}",
+        phone.store.rejected
+    );
+    assert!(phone.store.ops[&reaction].seq.is_none(), "held by the server, still pending");
+
+    // the hold is thirty seconds; when it is over both go out again, the message first
+    phone.engine.now += 31_000;
+    phone.flush().await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "nothing was lost: {:?}", phone.store.rejected);
+    assert!(phone.store.ops[&written].seq.is_some(), "the offline send synced");
+    assert!(phone.store.ops[&reaction].seq.is_some(), "the reaction synced after its message");
+    let stored: i64 = s
+        .state
+        .db
+        .read(chorus_server::metrics::Class::Other)
+        .query_row("SELECT count(*) FROM op WHERE id IN (?1, ?2)", [&written, &reaction], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, 2, "both are in the server's log");
+    owner.disconnect();
+    phone.disconnect();
+    s.state.shutdown();
+}
+
 /// Every op id of `scope` the account may receive in catch-up, from the server itself.
 fn visible_ops(state: &app::AppState, account: &str, scope: &str) -> Vec<String> {
     let conn = state.db.lock().unwrap();

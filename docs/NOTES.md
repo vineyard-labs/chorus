@@ -351,6 +351,24 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
     helpers in `app/http.rs`), uploads, and a new sign-in. Reads, catch-up, digests, exports and
     blob reads are untouched, so a suspended account is indistinguishable from a quiet one to
     everyone else; its pending reveals still fire on time.
+  - Review finding 6 (second reviewer's P1): **a dependent offline write is no longer lost when a
+    held parent is answered after it.** The client engine now keeps an op behind the ops of its own
+    device that create what it names: while the message a reaction targets, the channel a send goes
+    into or the member a message speaks as is still in flight or held, `ClientEngine::pump` does not
+    send the dependent (`held_creates`, `unaccepted_creates`, `names_created_by` in
+    `chorus-core/src/sync.rs`). Creation order inside a batch already held; the wait covers the
+    cases that order alone cannot — a parent held through a suspension while the person writes more,
+    a dependent queued while the parent is unacknowledged. The server keeps refusing an op it cannot
+    resolve (`forbidden`, no retry): it cannot tell "not there yet" from "never there", and a held
+    op would sit in a device's outbox forever when the parent is gone — `tests/chaos.rs` proved it
+    by timing out on the held variant. Tests: `chorus-core` `a_dependent_op_waits_for_the_one_it_names`
+    (in flight, held, then accepted; a pin written meanwhile waits for the ack) and
+    `tests/sync_e2e.rs` `a_resume_between_a_held_op_and_a_new_one_loses_neither` (the real engine,
+    no restart: the send held through a suspension, the account resumed, the person reacts while it
+    is still held; neither op is rejected, both are stored after the hold).
+    `tests/ingest.rs` `a_dependent_op_sent_before_its_parent_is_refused_until_the_parent_arrives`
+    states the server's half: the early op is refused, and the same id is accepted once the parent
+    lands.
 
 - G3b 5b.4 (review of `f15d9fda`): **the lane bounds and the off-worker property are tested.**
   `app::work::tests::the_three_lanes_are_bounded_as_designed` asserts all three (Read two, Write one,

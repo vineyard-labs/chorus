@@ -462,6 +462,95 @@ fn nobody_speaks_as_another_accounts_member() {
     );
 }
 
+/// D-167 finding 6, the server's half of the contract: an op that names a message, channel or
+/// member the server has not seen is refused for good (`forbidden`, no retry). The server cannot
+/// tell "not there yet" from "never there" — holding it would leave an op pending forever on a
+/// device whose parent is gone (the chaos suite makes that concrete: a held op never drains when
+/// the client's clock does not move). So the *client* keeps such an op behind the op that creates
+/// what it names: `ClientEngine::pump` does not send an op naming the entity of an in-flight or
+/// held op of the same device (`chorus-core/src/sync.rs`, D-167 finding 6), which is what stops a
+/// reaction to a message held through a suspension from being refused. A dependent op sent early
+/// is still refused, and accepted by the same id once the parent is here.
+#[test]
+fn a_dependent_op_sent_before_its_parent_is_refused_until_the_parent_arrives() {
+    let (c, a, b) = setup();
+    let y = new_id(2, [60; 10]);
+    let sy = format!("space:{y}");
+    let (cy, later_cy) = (new_id(2, [61; 10]), new_id(2, [62; 10]));
+    for who in [&a, &b] {
+        ingest::grant(&c, who, &sy).unwrap();
+    }
+    // b owns the space, a is an ordinary member (its ops go through the permission rules)
+    ingest::server_op(&c, &b, "space.create", &sy, Some(&y), json!({"kind": "shared", "name": "Y"}), NOW).unwrap();
+    ingest::server_op(&c, &b, "space.join", &sy, Some(&y), json!({"account_id": b}), NOW).unwrap();
+    ingest::server_op(&c, &b, "space.join", &sy, Some(&y), json!({"account_id": a}), NOW).unwrap();
+    ingest::server_op(&c, &b, "channel.create", &sy, Some(&cy), json!({"space_id": y, "name": "y"}), NOW).unwrap();
+
+    let s = session(&a, 0);
+    let unknown_message = new_id(2, [63; 10]);
+    let refused = |n: u8, kind: &str, entity: Option<String>, payload: Value| {
+        let mut o = op(n, kind, &sy, payload, NOW);
+        o.entity_id = entity.or(o.entity_id);
+        let (r, new) = ingest::accept(&c, &s, o, NOW, false).unwrap();
+        assert!(new.is_none(), "{kind} must not be stored while its parent is missing");
+        let e = r.error.unwrap_or_else(|| panic!("{kind} was accepted without its parent"));
+        assert_eq!(e.code, "forbidden", "{kind}: {e:?}");
+        assert!(!e.retry, "{kind}: the client would keep it forever, so it must not send it early: {e:?}");
+        assert_eq!(e.retry_after_ms, None, "{kind}");
+    };
+    // a reaction to and a pin on a message that has not arrived
+    refused(
+        90,
+        "reaction.add",
+        Some(unknown_message.clone()),
+        json!({"target_type": "message", "target_id": unknown_message, "emoji": "👍", "member_id": a}),
+    );
+    refused(92, "message.pin", Some(unknown_message.clone()), json!({}));
+    // an own edit that arrives before its send is a member's to make (the projection folds it
+    // under the send when that lands), so it is stored rather than refused; the client keeps it
+    // behind its send anyway, which is what makes the text right rather than silently unedited
+    {
+        let mut o =
+            op(91, "message.edit", &sy, json!({"message_id": unknown_message, "text": "edited", "entities": []}), NOW);
+        o.entity_id = Some(unknown_message.clone());
+        let (r, new) = ingest::accept(&c, &s, o, NOW, false).unwrap();
+        assert!(r.error.is_none(), "{:?}", r.error);
+        assert!(new.is_some());
+    }
+    // and a send into a channel the server has not seen (made offline on the same device)
+    refused(93, "message.send", None, json!({"channel_id": later_cy, "text": "first", "authors": []}));
+
+    // the parents arrive, and the same ops, sent again by id, are accepted — nothing is lost
+    ingest::server_op(
+        &c,
+        &a,
+        "message.send",
+        &sy,
+        Some(&unknown_message),
+        json!({"channel_id": cy, "text": "parent", "authors": []}),
+        NOW + 1,
+    )
+    .unwrap();
+    ingest::server_op(&c, &b, "channel.create", &sy, Some(&later_cy), json!({"space_id": y, "name": "later"}), NOW + 1)
+        .unwrap();
+    for (n, kind, entity, payload) in [
+        (
+            90u8,
+            "reaction.add",
+            Some(unknown_message.clone()),
+            json!({"target_type": "message", "target_id": unknown_message, "emoji": "👍", "member_id": a}),
+        ),
+        (92, "message.pin", Some(unknown_message.clone()), json!({})),
+        (93, "message.send", None, json!({"channel_id": later_cy, "text": "first", "authors": []})),
+    ] {
+        let mut o = op(n, kind, &sy, payload, NOW);
+        o.entity_id = entity.or(o.entity_id);
+        let (r, new) = ingest::accept(&c, &s, o, NOW + 2, false).unwrap();
+        assert!(r.error.is_none(), "{kind} must be accepted once its parent is here: {:?}", r.error);
+        assert!(new.is_some(), "{kind} is stored on the retry");
+    }
+}
+
 /// Moderators delete and pin other people's messages; nobody edits them, the space's owner
 /// included (D-073).
 #[test]
