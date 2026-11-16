@@ -273,8 +273,18 @@ Learned so far:
 - **E1's code is under the same two-reviewer rule** (running since 10:40): seven bounded
   Hydrogen tasks (`e1-code-h1a.md`, `h1b`, `h2`, `h3`, `hw1`, `hw2`, `hw3` in the reviews folder)
   and two Astra tasks (`e1-code-astra-rust.md`, `e1-code-astra-web.md`). The shared brief is
-  `reviews/briefs/e1-code-review-common.txt`. Next: read every file, verify each finding against
-  the code, give the fixes to DeepSeek with a failing test first, gate, `READY` for E1.
+  `reviews/briefs/e1-code-review-common.txt`. Done at 11:10 except Astra, which stopped at its
+  usage limit after 13 findings (back at 14:05; read what it adds when it resumes). Nothing
+  breaks the claim. Both families found the same main faults: `cipher::open` stops at the first
+  held key of a `w` envelope instead of trying the next; `$s: 0` reads as "newer version";
+  compressed SPKI accepted; unbounded work in `shamir::recover` and `file::plan`; overflow in
+  the padding arithmetic; JavaScript canonical JSON differs from serde_json for fractions, big
+  integers and lone surrogates. The orchestrator's decision on each of the 16 items, test first,
+  is the brief `reviews/briefs/e1-fixes.txt`: give it to DeepSeek **when E1c has finished** (same
+  checkout), then gate, then `READY` for E1. Decided against two findings: readers keep
+  refusing an unsorted wrap list (the document is being changed to say so, D-305), and a
+  repeated JSON member is not an error (the last one stands in every parser used). Astra's
+  point that the web module must take `CryptoKey` handles, not raw secrets, is E2's first job.
 - **E1, built so far** (all through the full gate on 2026-11-16, 05:30, before the rebase):
   - 227fa23c* `seal` and `keys` in `chorus-core`, ciphers behind the `seal` feature, anchored on
     published answers (Opus). (*hashes changed at the rebase; `git log --grep E1a`.)
