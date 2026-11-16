@@ -430,6 +430,61 @@ mod tests {
     }
 
     #[test]
+    fn signature_and_point_refusals() {
+        let d = secret_from_scalar(&[3; 32]).unwrap();
+        let q = d.public_key();
+        let sig = sign(&d, b"x");
+        verify(&q, b"x", &sig).unwrap();
+        // a wrong length is malformed, never a verification answer
+        for bad in [&sig[..63], &sig[..32], &[&sig[..], &[0]].concat()[..]] {
+            assert_eq!(verify(&q, b"x", bad).unwrap_err(), Error::BadSignature);
+        }
+        // r or s zero, and r or s at the curve order
+        let n = hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
+        for bad in [
+            [&[0u8; 32][..], &sig[32..]].concat(),   // r = 0
+            [&sig[..32], &[0u8; 32]].concat(),       // s = 0
+            [&n[..], &sig[32..]].concat(),           // r = n
+            [&sig[..32], &n[..]].concat(),           // s = n
+            [&[0xff; 32][..], &[0xff; 32]].concat(), // r = s = 2^256 - 1
+        ] {
+            assert_eq!(signature(&bad).unwrap_err(), Error::BadSignature);
+            assert_eq!(verify(&q, b"x", &bad).unwrap_err(), Error::BadSignature);
+        }
+        // parsing and verifying are separate: a parsed signature over another statement is false
+        let parsed = signature(&sig).unwrap();
+        assert!(verifies(&q, b"x", &parsed));
+        assert!(!verifies(&q, b"y", &parsed));
+        assert!(signature(&[0u8; 64]).is_err());
+
+        // an uncompressed point on the curve is a point; a compressed, hybrid, identity or
+        // off-curve one is not
+        let point = point(&q);
+        assert!(public_from_point(&point).is_ok());
+        let mut compressed = vec![0x02];
+        compressed.extend_from_slice(&point[1..33]);
+        assert_eq!(public_from_point(&compressed).unwrap_err(), Error::BadPoint);
+        let mut hybrid = point.to_vec();
+        hybrid[0] = 0x06;
+        assert_eq!(public_from_point(&hybrid).unwrap_err(), Error::BadPoint);
+        assert_eq!(public_from_point(&[0x00]).unwrap_err(), Error::BadPoint);
+        assert_eq!(public_from_point(&[&[0x04][..], &[0u8; 64]].concat()).unwrap_err(), Error::BadPoint);
+        // and a wrap shorter than E || nonce || tag is a length error, not a point one
+        let f = WrapFor { what: "w", to: "key:x", context: b"" };
+        assert_eq!(ecies_unwrap(&d, &[0u8; 91], f).unwrap_err().code(), "bad_length");
+        // exactly the shortest wrap, with an all-zero E: a length that fits, a point that does not
+        assert_eq!(ecies_unwrap(&d, &[0u8; 91 + 1], f).unwrap_err().code(), "bad_length");
+        assert_eq!(ecies_unwrap(&d, &[0u8; 93], f).unwrap_err(), Error::BadPoint);
+        // an uncompressed off-curve E is refused as well
+        let mut off = ecies_wrap(&secret_from_scalar(&[4; 32]).unwrap(), &q, &[1; 12], &[9; 32], f).unwrap();
+        off[64] ^= 1;
+        assert_eq!(ecies_unwrap(&d, &off, f).unwrap_err(), Error::BadPoint);
+        // and a wrap under another key does not open
+        let w = ecies_wrap(&secret_from_scalar(&[4; 32]).unwrap(), &q, &[1; 12], &[9; 32], f).unwrap();
+        assert_eq!(ecies_unwrap(&d, &w, WrapFor { to: "key:y", ..f }).unwrap_err(), Error::OpenFailed);
+    }
+
+    #[test]
     fn lengths_and_round_trips() {
         let s = [5u8; 32];
         assert_eq!(kid_secret(&s).len(), 22);

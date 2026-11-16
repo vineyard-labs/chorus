@@ -123,12 +123,31 @@ mod tests {
     }
 
     #[test]
+    fn exact_answers_from_an_independent_implementation() {
+        // SHA-512 and SHA-256 with node's crypto, and the Crockford text written out by hand from
+        // the document: these do not come from this crate.
+        let s: [u8; 16] = core::array::from_fn(|i| (i * 17) as u8);
+        assert_eq!(recovery_code(&s), "008J-4CT4-ANK7-F24S-NAXW-SQFE-ZZV3-0PVT");
+        let fp = fingerprint("chorus-fingerprint/1", &[b"a", &[1; 91]]).unwrap();
+        assert_eq!(
+            fp,
+            [
+                "41073", "49434", "54401", "42737", "16222", "98453", "16278", "65517", "41706", "51896", "80489",
+                "00800"
+            ]
+        );
+    }
+
+    #[test]
     fn recovery_round_trip_and_typo() {
         let s: [u8; 16] = core::array::from_fn(|i| (i * 17) as u8);
         let code = recovery_code(&s);
         assert_eq!(code.len(), 39);
         assert_eq!(decode_recovery_code(&code).unwrap(), s);
         assert_eq!(decode_recovery_code(&code.to_lowercase().replace('-', "")).unwrap(), s);
+        // as a person types it: spaces for hyphens, I or l for 1, O or o for 0
+        assert_eq!(decode_recovery_code(&code.replace('-', " ").replace('1', "I").replace('0', "o")).unwrap(), s);
+        assert_eq!(decode_recovery_code(&code.replace('-', " ").replace('1', "l").replace('0', "O")).unwrap(), s);
         let mut typo: Vec<char> = code.chars().collect();
         typo[0] = if typo[0] == 'A' { 'B' } else { 'A' };
         let typo: String = typo.into_iter().collect();
