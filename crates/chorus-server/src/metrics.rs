@@ -257,7 +257,8 @@ pub struct Live {
     pub db_bytes: u64,
     pub wal_bytes: u64,
     pub op_count: i64,
-    pub disk_free: Option<u64>,
+    /// The data and backups volumes (D-167). `None` where the platform can't say.
+    pub disk: crate::disk::Report,
 }
 
 fn gauge(out: &mut String, name: &str, help: &str, value: impl std::fmt::Display) {
@@ -427,8 +428,32 @@ pub fn render(live: &Live) -> String {
     gauge(&mut o, "chorus_db_bytes", "Size of the database file.", live.db_bytes);
     gauge(&mut o, "chorus_wal_bytes", "Size of the write-ahead log.", live.wal_bytes);
     gauge(&mut o, "chorus_ops", "Applied ops in the log.", live.op_count);
-    if let Some(free) = live.disk_free {
-        gauge(&mut o, "chorus_disk_free_bytes", "Free space where the data directory lives.", free);
+    // D-167. A series is absent where the platform can't say, so a scrape shows "unknown" rather
+    // than a false 0. `chorus_disk_alarm` is 1 below the threshold, 0 at or above it.
+    gauge(
+        &mut o,
+        "chorus_disk_alarm_configured_bytes",
+        "Free space below which the disk alarm is on (0: off).",
+        live.disk.threshold_bytes,
+    );
+    for (name, volume) in live.disk.volumes() {
+        if let Some(free) = volume.free_bytes {
+            let _ = writeln!(
+                o,
+                "# HELP chorus_disk_free_bytes Free space where a volume's directory lives.\n\
+                 # TYPE chorus_disk_free_bytes gauge\n\
+                 chorus_disk_free_bytes{{volume=\"{name}\"}} {free}"
+            );
+        }
+        if let Some(on) = volume.alarm {
+            let _ = writeln!(
+                o,
+                "# HELP chorus_disk_alarm 1 when a volume is below the disk alarm threshold.\n\
+                 # TYPE chorus_disk_alarm gauge\n\
+                 chorus_disk_alarm{{volume=\"{name}\"}} {}",
+                u8::from(on)
+            );
+        }
     }
     o
 }

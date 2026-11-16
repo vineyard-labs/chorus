@@ -69,6 +69,21 @@ async fn health_requires_admin_session_and_reports_live_counts() {
     assert_eq!(health["last_backup"]["size_bytes"], 13);
     assert_eq!(health["last_error"]["source"], "backup");
     assert_eq!(health["ntfy_reachable"], true);
+    // D-167: free space and the alarm for the data and backups volumes. On Windows the server has
+    // no safe way to ask, so the numbers are null rather than wrong.
+    assert_eq!(health["disk"]["threshold_bytes"], 5u64 << 30);
+    for volume in ["data", "backups"] {
+        let entry = &health["disk"]["volumes"][volume];
+        assert!(entry.get("free_bytes").is_some(), "{volume} free_bytes is reported");
+        assert!(entry.get("alarm").is_some(), "{volume} alarm is reported");
+        if cfg!(unix) {
+            assert!(entry["free_bytes"].as_u64().is_some_and(|b| b > 0), "{volume}: {entry}");
+            assert_eq!(entry["alarm"], false, "a fresh test volume is not near its floor");
+        } else {
+            assert!(entry["free_bytes"].is_null(), "{volume}: {entry}");
+            assert!(entry["alarm"].is_null(), "unknown is never an alarm");
+        }
+    }
     assert_eq!(health["restore_window"], serde_json::json!({"open": false, "closes_at": null, "devices": []}));
     server.abort();
     let _ = server.await;

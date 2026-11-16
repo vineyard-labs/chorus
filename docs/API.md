@@ -614,7 +614,10 @@ connected peers and open sockets (signed in or not), hello and catch-up duration
 queue depth, digest time, fan-out time and peers visited, notification lag and push delivery time,
 outcome and timeouts by transport (`fcm`, `webpush`, `ntfy`), ops accepted, duplicate and rejected,
 ingest batch time, blob bytes served, and the process's resident memory (Linux), database and WAL
-size, op count and free disk. Nothing in it names an account, device, handle or scope. Scrape it with an admin device's
+size, op count, free space and the disk alarm for the data and backups volumes
+(`chorus_disk_free_bytes{volume="data"|"backups"}`, `chorus_disk_alarm{volume=…}`,
+`chorus_disk_alarm_configured_bytes`, D-167). Nothing in it names an account, device, handle or
+scope. Scrape it with an admin device's
 session token as the bearer (Prometheus `authorization.credentials`); a session slides on use, so
 a scrape every minute keeps it alive. It is the same token check as `/admin/health`, so a public
 server never serves it to an ordinary account or an anonymous caller.

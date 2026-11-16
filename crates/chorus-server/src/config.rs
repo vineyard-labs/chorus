@@ -41,6 +41,9 @@ pub struct Server {
     pub db_readers: usize,
     /// Async worker count; omitted uses Tokio's one worker per available CPU default.
     pub worker_threads: Option<usize>,
+    /// Free space (gibibytes, 1024^3) below which `/metrics` and the health check raise the disk
+    /// alarm for the data and backups volumes (D-167). Default 5. 0 turns the alarm off.
+    pub disk_alarm_gb: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -167,6 +170,7 @@ impl Default for Server {
         }
     }
 }
+            disk_alarm_gb: 5,
 
 impl Push {
     pub fn limits(&self) -> PushLimits {

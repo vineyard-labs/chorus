@@ -368,6 +368,15 @@ async fn counters_move_with_traffic_and_name_nobody() {
     assert!(after["chorus_peers"] >= 1.0, "the device is registered");
     assert!(after["chorus_ops"] >= 1.0);
     assert!(after["chorus_db_bytes"] >= 0.0 && after.contains_key("chorus_wal_bytes"));
+    // D-167: the disk alarm is always configured, and each volume reports what the platform says.
+    assert_eq!(after["chorus_disk_alarm_configured_bytes"], (5u64 << 30) as f64);
+    if cfg!(unix) {
+        assert!(after["chorus_disk_free_bytes{volume=\"data\"}"] > 0.0);
+        assert!(after.contains_key("chorus_disk_free_bytes{volume=\"backups\"}"));
+        assert_eq!(after["chorus_disk_alarm{volume=\"data\"}"], 0.0);
+    } else {
+        assert!(!after.keys().any(|k| k.starts_with("chorus_disk_free_bytes")), "no guessing on Windows");
+    }
     // the +Inf bucket is the count, buckets only grow
     let cnt = after["chorus_hello_seconds_count"];
     assert_eq!(after["chorus_hello_seconds_bucket{le=\"+Inf\"}"], cnt);

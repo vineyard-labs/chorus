@@ -14,6 +14,7 @@ pub mod config;
 pub mod db;
 pub mod digests;
 pub mod drain;
+pub mod disk;
 pub mod export_job;
 pub mod exports;
 pub mod fcm;

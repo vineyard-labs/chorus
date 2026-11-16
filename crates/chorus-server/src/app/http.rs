@@ -666,7 +666,7 @@ async fn metrics_text(State(s): State<AppState>, headers: axum::http::HeaderMap)
             op_count: conn
                 .query_row("SELECT count(*) FROM op WHERE status='applied'", [], |r| r.get(0))
                 .map_err(anyhow::Error::from)?,
-            disk_free: crate::export_job::free_space(&s.cfg.server.data_dir),
+            disk: crate::disk::report(&s.cfg),
         })
     })
     .await

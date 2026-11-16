@@ -66,6 +66,7 @@ listen = "127.0.0.1:5250"
 # metrics = true                          # GET /api/v1/metrics for an admin session (§7); off by default
 # worker_threads = 1                      # optional; default: one async worker per available CPU
 # db_readers = 2                          # read-only WAL pool, 1..16; 2 MiB page cache per reader
+# disk_alarm_gb = 5                       # disk alarm floor for the data and backups volumes (OPS §7); 0 = off
 public_url = "https://chorus.vayne.garden"
 data_dir = "C:/Users/pcuser/selfhost/chorus/data"
 
@@ -202,6 +203,23 @@ chorus-server migrate                   # run pending schema migrations (also au
 - `npm run dev` in `web/` → Vite on 5252 proxying `/api` to 5251.
 - Android emulator reaches the dev server at `http://10.0.2.2:5251` (cleartext allowed only in
   the debug build's network security config).
+- **Disk alarm** (D-167). `[server] disk_alarm_gb` (default 5; gibibytes; 0 turns it off) is the  free-space floor for two volumes: the one holding `data_dir` (database, blobs, export work) and
+  the one holding the backups directory. `/metrics` carries `chorus_disk_free_bytes{volume="data"|
+  "backups"}`, `chorus_disk_alarm{volume=…}` (1 below the floor, 0 at or above) and
+  `chorus_disk_alarm_configured_bytes`; `/admin/health` carries the same under
+  `disk.{threshold_bytes, volumes.{data,backups}.{free_bytes,alarm}}`, and `chorus-server check`
+  prints it and exits non-zero while an alarm is on, so a nightly `check` notices a filling disk.
+  `last_backup` is on the same page: watch its age too. Nothing here can fail a request or hold an
+  async worker — the syscall runs on the blocking pool the handlers already use, and an unknown
+  answer is a missing series, never a false alarm.
+  **To add the Windows side:** there is no safe call in the crates this workspace pins
+  (`GetDiskFreeSpaceExW` is in `windows-sys`, which is `unsafe`, and the workspace forbids
+  `unsafe_code`), so on Windows both volumes read `null`/absent — the PC install is the stopped
+  fallback and the live server is Linux. The safe crate to add is `sysinfo` (`default-features =
+  false, features = ["disk"]`), pinned to the then-current minor, used only in
+  `crates/chorus-server/src/disk.rs`; it would also give `chorus_process_resident_bytes` on Windows,
+  which is Linux-only today for the same reason.
+
 - Seed data: `chorus-server seed --members 300 --switches 20000 --messages 100000 --to data-seed`
   for performance testing against the SPEC §9 budgets. The destination must be a new directory;
   the command refuses to overwrite even an empty existing directory. Omit `--to` only when the
