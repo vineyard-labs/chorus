@@ -898,6 +898,14 @@ fn walk(kind: &str, path: &str, value: &Value, prefs: PrefClass, out: &mut Class
     if kind == "feed.set" && path == "query_ast" {
         return walk_query_node(kind, path, value, out);
     }
+    // an empty object or array with no class is an unknown field that would slip through every
+    // check; only a listed container may be empty (`poll: {}` is a poll with nothing in it)
+    if value.as_object().is_some_and(Map::is_empty) || value.as_array().is_some_and(Vec::is_empty) {
+        if container(kind, path) {
+            return Ok(());
+        }
+        return Err(format!("{kind}: no class for payload path {path}"));
+    }
     match value {
         Value::Object(m) => {
             for (key, child) in m {
@@ -1698,6 +1706,13 @@ mod tests {
     /// Every payload path of every kind is classified, and every kind has a payload to check
     /// (ENCRYPTION §2.1). A field later added to a generator or a payload fails this test until a
     /// table entry classifies it.
+    ///
+    /// What this proves: every path in the samples is classified, every table entry occurs in
+    /// some sample, and every field this crate's lists and rules expose is in the samples (see
+    /// `every_field_a_kind_accepts_is_in_its_samples`). It is not a derivation of the schema: a
+    /// shape `payload_shape` accepts but `SHAPE_FIELDS` misses, or a nested variant nobody wrote
+    /// a sample for, can still escape; the transcribed list and the container tests are the
+    /// guard against that, and both must move with `op.rs`.
     #[test]
     fn every_payload_path_of_every_kind_is_classified() {
         let kinds: BTreeSet<&str> = CATALOGUE.iter().map(|spec| spec.kind).collect();
@@ -1952,7 +1967,9 @@ mod tests {
 
     /// Fields a kind accepts that `KindSpec.fields` and `FIELD_RULES` do not expose: transcribed
     /// from `op::payload_shape`'s match arms, the front parsers and DATA_MODEL §3, because `op.rs`
-    /// has no data form for them. Every one must appear in that kind's samples.
+    /// has no data form for them. Every one must appear in that kind's samples. This list is the
+    /// limit of the derivation: a shape `payload_shape` accepts and this list misses is not
+    /// caught, so a change to `op.rs`'s kind-specific arms must update it in the same commit.
     const SHAPE_FIELDS: &[(&str, &[&str])] = &[
         (
             "attachment.create",
@@ -2178,6 +2195,121 @@ mod tests {
                 assert!(carried, "{}: the samples never carry the field {field}", spec.kind);
             }
         }
+    }
+
+    /// The value at a dotted path, as `seal::op` resolves one (an array element by id or index).
+    fn at<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+        let mut cur = root;
+        for segment in path.split('.') {
+            cur = match cur {
+                Value::Object(map) => map.get(segment)?,
+                Value::Array(items) => items
+                    .iter()
+                    .find(|v| v.get("id").and_then(Value::as_str) == Some(segment))
+                    .or_else(|| segment.parse::<usize>().ok().and_then(|i| items.get(i)))?,
+                _ => return None,
+            };
+        }
+        Some(cur)
+    }
+
+    /// The class a path should have, from the tables alone, with §2.2's conditional cases spelled
+    /// out here (so a rule that disagrees with its table entry, like `post.attachment`, fails).
+    fn expected(kind: &str, payload: &Value, path: &str) -> Option<KeyRule> {
+        if kind == "pref.set" && path == "value" {
+            let key = payload.get("key").and_then(Value::as_str).unwrap_or_default();
+            if key.starts_with(crate::member_state::KEY_PREFIX) || server_reads_pref(key) {
+                return None;
+            }
+            return Some(KeyRule::Private);
+        }
+        let mut found: Option<KeyRule> = None;
+        for (entry_kind, pattern, rule) in SEALED.iter().chain(SEALED_AHEAD.iter()) {
+            if *entry_kind != kind || !matches_entry(kind, pattern, path) {
+                continue;
+            }
+            if kind == "feed.set" && *pattern == "query_ast.value" {
+                let parent = path.rsplit_once('.').map(|(parent, _)| parent).unwrap_or_default();
+                let op = at(payload, parent).and_then(|node| node.get("op")).and_then(Value::as_str);
+                if !matches!(op, Some("text" | "tag" | "mood" | "in")) {
+                    continue;
+                }
+            }
+            found = Some(*rule);
+        }
+        found
+    }
+
+    /// Every sampled path's class is the one the tables give it — pinned independently of
+    /// `classify`, so a rules mismatch or a sealed path reported plain fails here.
+    #[test]
+    fn every_sampled_path_has_the_rule_the_tables_say() {
+        for (kind, payload) in samples() {
+            let classified = classify(kind, &payload).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            for (path, rule) in &classified.sealed {
+                assert_eq!(expected(kind, &payload, path), Some(*rule), "{kind}: {path} ({payload})");
+            }
+            for path in &classified.plain {
+                assert_eq!(expected(kind, &payload, path), None, "{kind}: {path} is plain but sealed by a table");
+            }
+        }
+    }
+
+    /// Every `feed::Expr` operator is classified by the node's own `op` (§6.7): the words are
+    /// sealed, the rest plain, and every variant is exercised.
+    #[test]
+    fn every_feed_operator_kind_is_classified() {
+        let cases: &[(&str, Value, Option<&str>)] = &[
+            ("and", json!({"op":"and","args":[]}), None),
+            ("or", json!({"op":"or","args":[{"op":"tag","value":"x"}]}), Some("query_ast.args.0.value")),
+            ("not", json!({"op":"not","arg":{"op":"mood","value":"t"}}), Some("query_ast.arg.value")),
+            ("from-name", json!({"op":"from","from":{"type":"name","name":"kai"}}), Some("query_ast.from.name")),
+            (
+                "from-list",
+                json!({"op":"from","from":{"type":"list","name":"close friends"}}),
+                Some("query_ast.from.name"),
+            ),
+            ("kind", json!({"op":"kind","value":"entry"}), None),
+            ("tag", json!({"op":"tag","value":"vent"}), Some("query_ast.value")),
+            ("mood", json!({"op":"mood","value":"tired"}), Some("query_ast.value")),
+            ("has", json!({"op":"has","value":"image"}), None),
+            ("reply", json!({"op":"reply","value":true}), None),
+            ("in", json!({"op":"in","value":"therapy notes"}), Some("query_ast.value")),
+            ("since", json!({"op":"since","at":{"type":"ago","ms":1}}), None),
+            ("until", json!({"op":"until","at":{"type":"date","date":"2026-11-01"}}), None),
+            ("fronting", json!({"op":"fronting","value":true}), None),
+            ("text", json!({"op":"text","value":"free words"}), Some("query_ast.value")),
+        ];
+        for (name, node, wanted) in cases {
+            let payload = json!({"name":"x","query":"q","query_ast":node,"visibility":{"mode":"private"}});
+            let c = classify("feed.set", &payload).unwrap_or_else(|e| panic!("{name}: {e}"));
+            match wanted {
+                Some(path) => assert!(
+                    c.sealed.iter().any(|(p, r)| p == path && *r == KeyRule::Audience("visibility")),
+                    "{name}: {path} is sealed: {:?}",
+                    c.sealed
+                ),
+                None => assert!(
+                    c.sealed.iter().all(|(p, _)| *p == "name" || *p == "query"),
+                    "{name}: only the feed's own words are sealed: {:?}",
+                    c.sealed
+                ),
+            }
+        }
+    }
+
+    /// An empty object or array with no class is an unknown field (every check would pass it
+    /// silently); only a listed container may be empty.
+    #[test]
+    fn an_unknown_empty_object_or_array_is_refused() {
+        for bogus in [json!({}), json!([])] {
+            let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"bogus":bogus});
+            assert!(classify("message.send", &payload).is_err(), "{payload}");
+        }
+        let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"poll":{}});
+        assert!(classify("message.send", &payload).is_ok());
+        let payload = json!({"device":"","key":"theme","value":{}});
+        assert!(classify("pref.set", &payload).is_ok());
     }
 
     fn parts<'a>(
