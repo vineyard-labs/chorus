@@ -628,6 +628,7 @@ Each socket's outgoing queue is bounded (SYNC.md §6.6), and its series say how 
 | `chorus_socket_queue_bytes_high_water` | gauge | Most bytes one socket's queue held, taken when a frame was admitted (not sampled at dequeue). |
 | `chorus_socket_queue_ops_high_water` | gauge | Most ops one socket's queue held, same moment. |
 | `chorus_socket_queue_closed_total` | counter | Sockets closed because a device went past its bound; it was told `slow_consumer` and catches up by the paged path. |
+| `chorus_snapshot_oldest_seconds` | gauge | Age of the oldest open catch-up read snapshot (present only while one is open). It pins the WAL until it closes; a segmented catch-up keeps it to one segment. |
 | `chorus_socket_queue_depth` | histogram | Frames waiting behind the one a socket's writer took, sampled at dequeue (the older, coarser view). |
 | `chorus_socket_queue_depth_max` / `_high_water` | gauge | Deepest queue across sockets now / since start, in frames. |
 

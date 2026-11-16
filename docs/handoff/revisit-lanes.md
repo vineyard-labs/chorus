@@ -286,6 +286,45 @@ add `welcome.read_only` (`"suspended"`, sharing the field with `"upgrade_require
 `app/sync.rs`, record `age` and `hmac` in §Versions, tick G3 and G4, tell lane B (migration
 0029 is `0029_operator_powers.sql`; its own start at 0030).
 
+### State at 19:00 on 2026-11-16
+
+- **D2**, first pass done on the integration branch (`eda71ab8` to `0d26f636`): the hidden-op
+  case closed with no wire change, the bounded queue, the fan-out index, narrowed digest
+  invalidation, the read-lane fixes. **G3's measurements did not complete**: on the VPS-shaped
+  run a new device never finished its catch-up under traffic and the WAL grew to 1 GB. The two
+  reviews of Codex's paged catch-up (Hydrogen, Astra: `g3b-step2-astra.md`; Hydrogen's text is
+  in `briefs/d2b-g3b-catchup-fixes.txt`) had found the cause: the retry loop resets every
+  cursor to zero and has no bound, the read snapshot stays open across all pages, spill files
+  are unbounded. Second pass running from that brief; it ends with both load shapes and one
+  run on the 2 M-op seed. Its first-pass commits are under review by Hydrogen (three tasks) and
+  Astra (`briefs/rv-g3b2.txt`; notes `g3b2-*.md`).
+- **D1** (`t3/stream-blobs-parallel-pushes`, tip `cd92bc92` when it reported): merged the
+  integration branch once, fixed the push timeout, typing while suspended and the cross-account
+  follow bug. Queue, in order: merge the integration branch again; Astra's finding that a
+  resume between batches can lose dependent offline writes (`g4-operator-astra.md`); uploads
+  without the writer held; push delivery out of the reveal tick; partial uploads in the quota
+  and their expiry; the clients' handling of a final upload refusal; sign-in for an enrolled
+  device of a suspended account (allowed, decided 2026-11-16) and no new devices; then the
+  offsite backups. Twice it produced a commit that does not build alone (`35fca85f` needs
+  `cd92bc92`); it has been told to keep the tree clean between items.
+- **D3** (`t3/identity-core-resolver`, `c1f28020`): the identity resolver's first slice in
+  core, 30 fixtures, agreement tests, the bench inside its targets (cold resolve about 1.2 ms
+  against 10). Seven SPEC QUESTIONS marked in the code for the orchestrator to settle. Under
+  Hydrogen review (`i1-core-hydrogen.md`). Not merged.
+- **D4** (`t3/identity-server-consumer-tests`, `b3ea98b7`): 55 tests pinning today's answers at
+  IDENTITY §2's server rows; D2 merges it first thing in its second pass. It found one place
+  where two routes answer differently (a kept chat readable through the messages route and
+  hidden from search and blob reads) and eight server call sites missing from §2's table.
+- **D5/D6** (env `-f`): the 2 M-op seed is at `F:\DunBuild\revisit-scratch\seed-2m` (3.73 GB,
+  schema 27, sessions valid to 2026-12-15; six hours to make, 84 % of it in the notifier,
+  whose drain per window grows with the history). The same thread is now finding and fixing
+  why the notifier's cost grows with history size; it may add migration 0031.
+- Decided by the orchestrator today, for the owner to overturn: no wire change for a device
+  holding an op that has become hidden (the existing digest repair, per D-164); `age` and
+  hand-rolled SigV4 with `hmac` for the offsite backups; an enrolled device of a suspended
+  account still signs in, a new device is not enrolled; `welcome.read_only` is one string and
+  `"upgrade_required"` wins over `"suspended"`.
+
 ## 9. Starting lane B
 
 A new top-level T3 thread: provider **Claude Foxglove**, model **Fable 5.2**, the existing worktree

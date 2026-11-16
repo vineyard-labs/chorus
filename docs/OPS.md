@@ -195,6 +195,11 @@ chorus-server migrate                   # run pending schema migrations (also au
   now measure reference computations only. Look for hits and near-zero refolds during a warm
   full-replica storm; cold fills and changed window cutoffs still refold.
 
+- A catch-up opens one read snapshot per segment (at most 64 pages) and drops it before the lane is
+  given back, so no snapshot outlives a segment; `chorus_snapshot_oldest_seconds` is its age while
+  one is open (it pins the WAL, so a value that keeps growing is the thing to look at when the WAL
+  grows). `chorus_wal_bytes` is the WAL's size.
+
 - Socket queues are bounded per device (`[server] sync_queue_bytes`, default 128 KiB, and
   `sync_queue_ops`, default 512; SYNC.md §6.6). `chorus_socket_queue_bytes` and
   `chorus_socket_queue_ops` are the totals across open sockets now;

@@ -116,7 +116,18 @@ fn send(queue: &queue::Queue, f: Frame) {
 
 enum SocketStep {
     Continue,
+    /// The socket has another segment of a catch-up to do; the work lane is released between
+    /// segments, so other devices' catch-ups are admitted first (the lane semaphore is fair).
+    Again,
     Close,
+}
+
+/// What a hello needs at its handoff, kept from the frame it arrived in.
+struct HelloState {
+    now: i64,
+    offset: i64,
+    outbox: usize,
+    epoch: String,
 }
 
 struct SocketSession {
@@ -125,16 +136,29 @@ struct SocketSession {
     me: Option<ingest::Session>,
     window: Option<i64>,
     close: Arc<tokio::sync::Notify>,
+    /// Set by `run_socket` when the client closes or the connection dies, so a catch-up in flight
+    /// stops at its next page instead of running to the end for nobody.
+    gone: Arc<std::sync::atomic::AtomicBool>,
+    catchup: Option<super::paged::Catchup>,
+    hello: Option<HelloState>,
+    /// Metrics for one hello across all its segments.
+    hello_started: Option<std::time::Instant>,
+    sent_before: u64,
 }
 
 impl SocketSession {
-    fn new(unsigned: Unsigned) -> Self {
+    fn new(unsigned: Unsigned, gone: Arc<std::sync::atomic::AtomicBool>) -> Self {
         Self {
             unsigned: Some(unsigned),
             signed: None,
             me: None,
             window: None,
             close: Arc::new(tokio::sync::Notify::new()),
+            gone,
+            catchup: None,
+            hello: None,
+            hello_started: None,
+            sent_before: 0,
         }
     }
 
@@ -156,12 +180,21 @@ impl SocketSession {
         match (&self.me, frame) {
             (None, Frame::Hello { token, epoch, cursors, clock, outbox, window, .. }) => {
                 self.window = window;
-                match hello(s, queue, &token, HelloIn { epoch, cursors, clock, outbox, window }) {
-                    Ok(session) => {
+                let h = HelloIn { epoch, cursors, clock, outbox, window };
+                match hello_start(s, queue, &token, &h) {
+                    Ok((session, catchup, state)) => {
                         self.unsigned = None;
                         self.signed = Some(Signed::add(s, &session.account_id, self.close.clone()));
                         self.me = Some(session);
-                        Ok(SocketStep::Continue)
+                        self.hello = state;
+                        self.catchup = catchup;
+                        if self.catchup.is_some() {
+                            self.hello_started = Some(std::time::Instant::now());
+                            self.sent_before = crate::metrics::get().catchup_ops_sent.load(Relaxed);
+                            self.advance(s, queue)
+                        } else {
+                            Ok(SocketStep::Continue)
+                        }
                     }
                     Err(e) => {
                         let code = if matches!(e, AuthError::Internal(_)) { "internal" } else { "unauthenticated" };
@@ -178,23 +211,166 @@ impl SocketSession {
                 push(s, queue, sess, batch, ops, restore)?;
                 Ok(SocketStep::Continue)
             }
-            (Some(sess), Frame::Pull { scope, after }) => match pull(s, queue, sess, scope, after, self.window) {
-                Ok(step) => Ok(step),
-                Err(error) => {
-                    tracing::warn!(%error, "paged pull stopped");
-                    send(
-                        queue,
-                        Frame::Error { code: "internal".into(), message: "catch-up stopped; reconnect".into() },
-                    );
-                    Ok(SocketStep::Close)
+            (Some(sess), Frame::Pull { scope, after }) => {
+                // Frames are handled in order, so no second catch-up can start before this one
+                // finishes; a repeated pull for the same scope waits in the socket's buffer.
+                match pull_start(s, queue, sess, &scope, after, self.window)? {
+                    None => Ok(SocketStep::Continue),
+                    Some(catchup) => {
+                        self.catchup = Some(catchup);
+                        self.advance(s, queue)
+                    }
                 }
-            },
+            }
             (Some(_), Frame::Ping { .. }) => {
                 send(queue, Frame::Pong { server_time: now_ms() });
                 Ok(SocketStep::Continue)
             }
             (Some(_), _) => Ok(SocketStep::Continue),
         }
+    }
+
+    /// One segment of the catch-up in flight: stage on a fresh snapshot, then hand off under the
+    /// writer. `Again` means another segment is needed (the lane is released in between).
+    fn advance(&mut self, s: &AppState, queue: &queue::Queue) -> anyhow::Result<SocketStep> {
+        let Some(mut c) = self.catchup.take() else { return Ok(SocketStep::Continue) };
+        let gone = self.gone.clone();
+        let closed = queue.clone();
+        let cancel = move || gone.load(Relaxed) || closed.closed();
+        match super::paged::stage(s, &mut c, super::paged::PAGES_PER_SEGMENT, &cancel)? {
+            super::paged::Staged::More => {
+                self.catchup = Some(c);
+                return Ok(SocketStep::Again);
+            }
+            super::paged::Staged::Restarted => {
+                self.catchup = Some(c);
+                return Ok(SocketStep::Again);
+            }
+            super::paged::Staged::Gone => {
+                self.finish_catchup();
+                return Ok(SocketStep::Continue);
+            }
+            super::paged::Staged::GiveUp => return Ok(self.give_up(queue)),
+            super::paged::Staged::Drained => {}
+        }
+        let sess = self.me.clone().expect("a catch-up runs for a signed-in device");
+        let conn = s.db.write(Class::Catchup);
+        if !auth::device_active(&conn, &sess.device_id) {
+            send(queue, Frame::Error { code: "unauthenticated".into(), message: "this device was signed out".into() });
+            return Ok(SocketStep::Close);
+        }
+        // A pull from zero is the repair path: it must be exact (see `paged::finish`).
+        let exact = c.after() == Some(0);
+        match super::paged::finish(s, &conn, &mut c, exact, &cancel)? {
+            super::paged::Fate::More | super::paged::Fate::Restarted => {
+                self.catchup = Some(c);
+                drop(conn);
+                return Ok(SocketStep::Again);
+            }
+            super::paged::Fate::Gone => {
+                drop(conn);
+                self.finish_catchup();
+                return Ok(SocketStep::Continue);
+            }
+            super::paged::Fate::GiveUp => {
+                drop(conn);
+                return Ok(self.give_up(queue));
+            }
+            super::paged::Fate::Done => {}
+        }
+        // Publish under the writer this handoff already holds: Welcome, the pages, the digest
+        // frames and the registration cannot be interleaved with an accepted op or a scope change.
+        let now = now_ms();
+        let hello = self.hello.as_ref().map(|h| (h.now, h.offset, h.outbox, h.epoch.clone()));
+        if let Some((hello_now, hello_offset, hello_outbox, hello_epoch)) = hello {
+            let server_epoch = s.epoch(&conn);
+            let lost_ops = c.ends.iter().any(|(scope, max)| c.origin_gt(scope, *max));
+            if hello_epoch != server_epoch || lost_ops {
+                // The epoch moved (or a cursor is past what the log has) while the pages were
+                // built: they belong to another epoch. Ask for reconciliation instead.
+                let scopes = ingest::scopes_of(&conn, &sess.account_id)?;
+                let max_seq: BTreeMap<String, i64> = scopes
+                    .iter()
+                    .map(|sc| Ok((sc.clone(), oplog::max_seq(&conn, sc)?)))
+                    .collect::<anyhow::Result<_>>()?;
+                send(
+                    queue,
+                    Frame::Welcome {
+                        server_time: now,
+                        epoch: server_epoch,
+                        account_id: sess.account_id.clone(),
+                        offset_ms: hello_offset,
+                        scopes: scopes.clone(),
+                        max_seq,
+                        reconcile: true,
+                        core_min: "0.1.0".into(),
+                    },
+                );
+                register(s, &conn, queue, &sess.account_id, &sess.device_id, scopes, self.window);
+                drop(conn);
+                self.finish_catchup();
+                return Ok(SocketStep::Continue);
+            }
+            send(
+                queue,
+                Frame::Welcome {
+                    server_time: hello_now,
+                    epoch: server_epoch,
+                    account_id: sess.account_id.clone(),
+                    offset_ms: hello_offset,
+                    scopes: c.scopes(),
+                    max_seq: c.ends.clone(),
+                    reconcile: false,
+                    core_min: "0.1.0".into(),
+                },
+            );
+            if let Err(e) = crate::reconcile::hello(&conn, &sess.device_id, hello_outbox, now) {
+                tracing::warn!(error = %e, "can't note a reconciled device");
+            }
+            let prefix = c.take_prefix();
+            super::paged::enqueue(queue, prefix);
+            register(s, &conn, queue, &sess.account_id, &sess.device_id, c.scopes(), self.window);
+            drop(conn);
+            self.finish_catchup();
+        } else {
+            // A pull: its one scope's pages, then unpause it (still under the writer).
+            let prefix = c.take_prefix();
+            let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(peer) = peers.get_mut(&sess.device_id).filter(|p| p.queue.same_channel(queue)) else {
+                drop(peers);
+                drop(conn);
+                anyhow::bail!("socket was replaced");
+            };
+            super::paged::enqueue(queue, prefix);
+            if let Some(only) = &c.only {
+                peer.paused.remove(only);
+            }
+            drop(peers);
+            drop(conn);
+            self.finish_catchup();
+        }
+        Ok(SocketStep::Continue)
+    }
+
+    /// Metrics for a finished (or abandoned) hello, once.
+    fn finish_catchup(&mut self) {
+        self.catchup = None;
+        if let Some(started) = self.hello_started.take() {
+            let m = crate::metrics::get();
+            m.hello_seconds.since(started);
+            m.hello_ops.observe(m.catchup_ops_sent.load(Relaxed).saturating_sub(self.sent_before));
+        }
+        self.hello = None;
+    }
+
+    /// The attempt bound was reached: tell the device to reconnect (it keeps its cursors, so this
+    /// costs no progress) and give the lane to the next catch-up.
+    fn give_up(&mut self, queue: &queue::Queue) -> SocketStep {
+        let message = "catch-up kept restarting; reconnect and try again".into();
+        send(queue, Frame::Error { code: "catchup_restarting".into(), message });
+        self.catchup = None;
+        self.hello_started = None;
+        SocketStep::Close
     }
 }
 
@@ -203,7 +379,6 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
     let limits = s.cfg.security.sync_limits();
     // every frame the device sends takes one from its budget (OPS.md §9)
     let mut budget = crate::ratelimit::Bucket::full(limits.frame_burst, std::time::Instant::now());
-    let mut session = SocketSession::new(unsigned);
     let (mut sink, mut stream) = socket.split();
     // Bounded in accounted bytes and ops (queue.rs): a slow device is closed, never waited for.
     let (queue, mut rx) = queue::Queue::new(s.cfg.server.sync_queue_bytes, s.cfg.server.sync_queue_ops);
@@ -214,6 +389,7 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
         id
     };
     let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut session = SocketSession::new(unsigned, gone.clone());
     let writer = {
         let counters = queue.counters();
         let gone = gone.clone();
@@ -243,83 +419,94 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
     // Frames that arrive while this socket waits for a work lane are kept (in order) for the next
     // turns; dropping one would lose a pipelined push and its ack.
     let mut buffered: std::collections::VecDeque<Message> = std::collections::VecDeque::new();
+    // A catch-up asks for another segment with `Again`; that runs before any buffered frame, so
+    // nothing a client pipelined (a push and its ack) can overtake the Welcome.
+    let mut resume = false;
     loop {
-        // on a public server anyone can open a socket: one that hasn't signed in with a Hello
-        // within HELLO_WITHIN is closed rather than held open
-        let next = if let Some(msg) = buffered.pop_front() {
-            Some(Ok(msg))
-        } else if session.me.is_none() {
-            match tokio::time::timeout(HELLO_WITHIN, stream.next()).await {
-                Ok(n) => n,
-                Err(_) => break,
-            }
+        let frame: Option<Frame> = if resume {
+            resume = false;
+            None
         } else {
-            tokio::select! {
-                n = stream.next() => n,
-                // a newer socket of this account went over its limit: this one is the oldest
-                () = session.close.notified() => {
-                    let message = "too many open connections for this account; closing the oldest".into();
-                    send(&queue, Frame::Error { code: "too_many_connections".into(), message });
-                    break;
+            // on a public server anyone can open a socket: one that hasn't signed in with a Hello
+            // within HELLO_WITHIN is closed rather than held open
+            let next = if let Some(msg) = buffered.pop_front() {
+                Some(Ok(msg))
+            } else if session.me.is_none() {
+                match tokio::time::timeout(HELLO_WITHIN, stream.next()).await {
+                    Ok(n) => n,
+                    Err(_) => break,
                 }
-                // too far behind to catch up live: say so, close, and let the paged path do it
-                () = queue.overflow() => {
-                    let message = "this device is not keeping up; reconnect and catch up".into();
-                    queue.closing(Frame::Error { code: "slow_consumer".into(), message });
-                    tracing::info!("closing a sync socket that went past its queue bound");
-                    break;
+            } else {
+                tokio::select! {
+                    n = stream.next() => n,
+                    // a newer socket of this account went over its limit: this one is the oldest
+                    () = session.close.notified() => {
+                        let message = "too many open connections for this account; closing the oldest".into();
+                        send(&queue, Frame::Error { code: "too_many_connections".into(), message });
+                        break;
+                    }
+                    // too far behind to catch up live: say so, close, and let the paged path do it
+                    () = queue.overflow() => {
+                        let message = "this device is not keeping up; reconnect and catch up".into();
+                        queue.closing(Frame::Error { code: "slow_consumer".into(), message });
+                        tracing::info!("closing a sync socket that went past its queue bound");
+                        break;
+                    }
                 }
+            };
+            let Some(Ok(msg)) = next else { break };
+            if matches!(msg, Message::Close(_)) {
+                break;
             }
-        };
-        let Some(Ok(msg)) = next else { break };
-        if matches!(msg, Message::Close(_)) {
-            break;
-        }
-        if limits.frames_per_second > 0.0
-            && budget.take(limits.frame_burst, limits.frames_per_second, std::time::Instant::now()).is_err()
-        {
-            send(&queue, Frame::Error { code: "rate_limited".into(), message: "too many frames; slow down".into() });
-            break;
-        }
-        let Message::Text(text) = msg else { continue };
-        let text = text.to_string();
-        if serde_json::from_str::<serde_json::Value>(&text).ok().is_some_and(|v| v["t"] == "typing") {
-            if let Some(sess) = &session.me {
-                let device = sess.device_id.clone();
-                let sender = queue.clone();
-                let _ = s
-                    .db_task(Class::Other, WorkLane::Read, move |s| {
-                        let conn = s.db.read(crate::metrics::current_class());
-                        let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
-                        if auth::device_active(&conn, &device)
-                            && peers.get(&device).is_some_and(|p| p.queue.same_channel(&sender))
-                            && let Ok(frame) = serde_json::from_str::<typing::Input>(&text)
-                        {
-                            typing::receive(
-                                &conn,
-                                &mut peers.by_device,
-                                &device,
-                                frame,
-                                now_ms(),
-                                &mut s.typing_starts.lock().unwrap_or_else(|e| e.into_inner()),
-                            );
-                        }
-                    })
-                    .await;
+            if limits.frames_per_second > 0.0
+                && budget.take(limits.frame_burst, limits.frames_per_second, std::time::Instant::now()).is_err()
+            {
+                send(
+                    &queue,
+                    Frame::Error { code: "rate_limited".into(), message: "too many frames; slow down".into() },
+                );
+                break;
             }
-            continue;
-        }
-        let frame: Frame = match serde_json::from_str(&text) {
-            Ok(f) => f,
-            Err(e) => {
-                send(&queue, Frame::Error { code: "bad_request".into(), message: format!("bad frame: {e}") });
+            let Message::Text(text) = msg else { continue };
+            let text = text.to_string();
+            if serde_json::from_str::<serde_json::Value>(&text).ok().is_some_and(|v| v["t"] == "typing") {
+                if let Some(sess) = &session.me {
+                    let device = sess.device_id.clone();
+                    let sender = queue.clone();
+                    let _ = s
+                        .db_task(Class::Other, WorkLane::Read, move |s| {
+                            let conn = s.db.read(crate::metrics::current_class());
+                            let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
+                            if auth::device_active(&conn, &device)
+                                && peers.get(&device).is_some_and(|p| p.queue.same_channel(&sender))
+                                && let Ok(frame) = serde_json::from_str::<typing::Input>(&text)
+                            {
+                                typing::receive(
+                                    &conn,
+                                    &mut peers.by_device,
+                                    &device,
+                                    frame,
+                                    now_ms(),
+                                    &mut s.typing_starts.lock().unwrap_or_else(|e| e.into_inner()),
+                                );
+                            }
+                        })
+                        .await;
+                }
                 continue;
+            }
+            match serde_json::from_str::<Frame>(&text) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    send(&queue, Frame::Error { code: "bad_request".into(), message: format!("bad frame: {e}") });
+                    continue;
+                }
             }
         };
         let (class, lane) = match &frame {
-            Frame::Hello { .. } | Frame::Pull { .. } => (Class::Catchup, WorkLane::Catchup),
-            Frame::Push { .. } => (Class::Ingest, WorkLane::Write),
-            _ => (Class::Other, WorkLane::Read),
+            None | Some(Frame::Hello { .. } | Frame::Pull { .. }) => (Class::Catchup, WorkLane::Catchup),
+            Some(Frame::Push { .. }) => (Class::Ingest, WorkLane::Write),
+            Some(_) => (Class::Other, WorkLane::Read),
         };
         let sender = queue.clone();
         // The work may wait for a lane here; a client that goes away meanwhile must not be caught
@@ -337,7 +524,10 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                         lane,
                         move || !live.load(Relaxed) && !is_closed.closed(),
                         move |s| {
-                            let result = session.dispatch(&s, &sender, frame);
+                            let result = match frame {
+                                Some(frame) => session.dispatch(&s, &sender, frame),
+                                None => session.advance(&s, &sender),
+                            };
                             (session, result)
                         },
                     )
@@ -383,10 +573,12 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
         session = returned;
         match result {
             Ok(SocketStep::Continue) => {}
+            Ok(SocketStep::Again) => resume = true,
             Ok(SocketStep::Close) => break,
             Err(e) => {
                 tracing::error!(error = %e, "sync error");
                 send(&queue, Frame::Error { code: "internal".into(), message: "internal error".into() });
+                break;
             }
         }
     }
@@ -437,71 +629,37 @@ struct HelloIn {
     window: Option<i64>,
 }
 
-fn hello(s: &AppState, queue: &queue::Queue, token: &str, h: HelloIn) -> Result<ingest::Session, AuthError> {
-    let HelloIn { epoch, mut cursors, clock, outbox, window } = h;
-    let now = now_ms();
+fn hello_start(
+    s: &AppState,
+    queue: &queue::Queue,
+    token: &str,
+    h: &HelloIn,
+) -> Result<(ingest::Session, Option<super::paged::Catchup>, Option<HelloState>), AuthError> {
     let started = std::time::Instant::now();
-    let sent_before = crate::metrics::get().catchup_ops_sent.load(Relaxed);
-    let offset = now - clock.wall;
-    let who = {
-        let conn = s.db.write(Class::Catchup);
-        let who = auth::authenticate(&conn, token, now, s.session_ttl())?;
-        conn.execute("UPDATE device SET clock_offset_ms = ?2 WHERE id = ?1", rusqlite::params![who.device_id, offset])?;
-        let scopes = ingest::scopes_of(&conn, &who.account_id)?;
-        let max_seq: BTreeMap<String, i64> =
-            scopes.iter().map(|sc| Ok((sc.clone(), oplog::max_seq(&conn, sc)?))).collect::<anyhow::Result<_>>()?;
-        let server_epoch = s.epoch(&conn);
-        if epoch.as_ref().is_some_and(|e| *e != server_epoch)
-            || cursors.iter().any(|(sc, c)| *c > *max_seq.get(sc).unwrap_or(&0))
-        {
-            send(
-                queue,
-                Frame::Welcome {
-                    server_time: now,
-                    epoch: server_epoch,
-                    account_id: who.account_id.clone(),
-                    offset_ms: offset,
-                    scopes: scopes.clone(),
-                    max_seq,
-                    reconcile: true,
-                    core_min: "0.1.0".into(),
-                },
-            );
-            register(s, &conn, queue, &who.account_id, &who.device_id, scopes, window);
-            crate::metrics::get().hello_seconds.since(started);
-            crate::metrics::get().hello_ops.observe(0);
-            return Ok(ingest::Session {
-                account_id: who.account_id,
-                device_id: who.device_id,
-                sample: ClockSample { server_time: now, mono: clock.mono, boot_id: clock.boot_id, offset_ms: offset },
-            });
-        }
-        who
+    let now = now_ms();
+    let offset = now - h.clock.wall;
+    let conn = s.db.write(Class::Catchup);
+    let who = auth::authenticate(&conn, token, now, s.session_ttl())?;
+    conn.execute("UPDATE device SET clock_offset_ms = ?2 WHERE id = ?1", rusqlite::params![who.device_id, offset])?;
+    let scopes = ingest::scopes_of(&conn, &who.account_id)?;
+    let max_seq: BTreeMap<String, i64> =
+        scopes.iter().map(|sc| Ok((sc.clone(), oplog::max_seq(&conn, sc)?))).collect::<anyhow::Result<_>>()?;
+    let server_epoch = s.epoch(&conn);
+    let session = ingest::Session {
+        account_id: who.account_id.clone(),
+        device_id: who.device_id.clone(),
+        sample: ClockSample {
+            server_time: now,
+            mono: h.clock.mono,
+            boot_id: h.clock.boot_id.clone(),
+            offset_ms: offset,
+        },
     };
-    loop {
-        let draft = super::paged::build(s, &who.account_id, &cursors, window, None, || {
-            anyhow::ensure!(!queue.closed(), "socket closed during catch-up");
-            Ok(())
-        })?;
-        let conn = s.db.write(Class::Catchup);
-        if !auth::device_active(&conn, &who.device_id) {
-            return Err(AuthError::UnknownDevice);
-        }
-        let scopes = draft.scopes();
-        let max_seq = draft.ends();
-        let server_epoch = s.epoch(&conn);
-        let reconcile = epoch.as_ref().is_some_and(|e| *e != server_epoch)
-            || cursors.iter().any(|(sc, c)| *c > *max_seq.get(sc).unwrap_or(&0));
-        // A restore hello only requests reconciliation; its subsequent Pulls carry history.
-        let prefix = if reconcile {
-            None
-        } else {
-            let Some(prefix) = super::paged::finish(s, &conn, &who.account_id, window, draft)? else {
-                cursors.values_mut().for_each(|cursor| *cursor = 0);
-                continue;
-            };
-            Some(prefix)
-        };
+    // A restore hello (the epoch moved), or cursors past what the log has, only asks for
+    // reconciliation: its subsequent Pulls carry the history.
+    if h.epoch.as_ref().is_some_and(|e| *e != server_epoch)
+        || h.cursors.iter().any(|(sc, c)| *c > *max_seq.get(sc).unwrap_or(&0))
+    {
         send(
             queue,
             Frame::Welcome {
@@ -511,29 +669,21 @@ fn hello(s: &AppState, queue: &queue::Queue, token: &str, h: HelloIn) -> Result<
                 offset_ms: offset,
                 scopes: scopes.clone(),
                 max_seq,
-                reconcile,
+                reconcile: true,
                 core_min: "0.1.0".into(),
             },
         );
-        if let Some(prefix) = prefix {
-            if let Err(e) = crate::reconcile::hello(&conn, &who.device_id, outbox, now) {
-                tracing::warn!(error = %e, "can't note a reconciled device");
-            }
-            super::paged::enqueue(queue, prefix);
-        }
-        register(s, &conn, queue, &who.account_id, &who.device_id, scopes, window);
-        break;
+        register(s, &conn, queue, &who.account_id, &who.device_id, scopes, h.window);
+        drop(conn);
+        let m = crate::metrics::get();
+        m.hello_seconds.since(started);
+        m.hello_ops.observe(0);
+        return Ok((session, None, None));
     }
-    let m = crate::metrics::get();
-    m.hello_seconds.since(started);
-    m.hello_ops.observe(m.catchup_ops_sent.load(Relaxed).saturating_sub(sent_before));
-    Ok(ingest::Session {
-        account_id: who.account_id,
-        device_id: who.device_id,
-        sample: ClockSample { server_time: now, mono: clock.mono, boot_id: clock.boot_id, offset_ms: offset },
-    })
+    drop(conn);
+    let catchup = super::paged::Catchup::new(&who.account_id, h.window, None, h.cursors.clone());
+    Ok((session, Some(catchup), Some(HelloState { now, offset, outbox: h.outbox, epoch: server_epoch })))
 }
-
 pub(super) fn register(
     s: &AppState,
     conn: &Connection,
@@ -559,56 +709,39 @@ pub(super) fn register(
     );
 }
 
-fn pull(
+/// Start a pull: check the device and its access to the one scope, pause that scope and stage it on
+/// later segments. `None` means there is nothing to send (the scope is not the account's any more).
+fn pull_start(
     s: &AppState,
     queue: &queue::Queue,
     sess: &ingest::Session,
-    scope: String,
+    scope: &str,
     after: i64,
     window: Option<i64>,
-) -> anyhow::Result<SocketStep> {
-    {
-        let conn = s.db.write(Class::Catchup);
-        if !auth::device_active(&conn, &sess.device_id) {
-            send(queue, Frame::Error { code: "unauthenticated".into(), message: "this device was signed out".into() });
-            return Ok(SocketStep::Close);
-        }
-        if !ingest::can_access(&conn, &sess.account_id, &scope)? {
-            return Ok(SocketStep::Continue);
-        }
-        let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
-        let peer = peers
-            .get_mut(&sess.device_id)
-            .filter(|p| p.queue.same_channel(queue))
-            .ok_or_else(|| anyhow::anyhow!("socket was replaced"))?;
-        peer.paused.insert(scope.clone());
+) -> anyhow::Result<Option<super::paged::Catchup>> {
+    let conn = s.db.write(Class::Catchup);
+    if !auth::device_active(&conn, &sess.device_id) {
+        send(queue, Frame::Error { code: "unauthenticated".into(), message: "this device was signed out".into() });
+        return Ok(None);
     }
-    let mut cursors = BTreeMap::from([(scope.clone(), after)]);
-    loop {
-        let draft = super::paged::build(s, &sess.account_id, &cursors, window, Some(&scope), || {
-            anyhow::ensure!(!queue.closed(), "socket closed during catch-up");
-            Ok(())
-        })?;
-        let conn = s.db.write(Class::Catchup);
-        if !auth::device_active(&conn, &sess.device_id) {
-            send(queue, Frame::Error { code: "unauthenticated".into(), message: "this device was signed out".into() });
-            return Ok(SocketStep::Close);
-        }
-        let Some(prefix) = super::paged::finish(s, &conn, &sess.account_id, window, draft)? else {
-            cursors.insert(scope.clone(), 0);
-            continue;
-        };
-        let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
-        let peer = peers
-            .get_mut(&sess.device_id)
-            .filter(|p| p.queue.same_channel(queue))
-            .ok_or_else(|| anyhow::anyhow!("socket was replaced"))?;
-        super::paged::enqueue(queue, prefix);
-        peer.paused.remove(&scope);
-        return Ok(SocketStep::Continue);
+    if !ingest::can_access(&conn, &sess.account_id, scope)? {
+        return Ok(None);
     }
+    let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
+    let peer = peers
+        .get_mut(&sess.device_id)
+        .filter(|p| p.queue.same_channel(queue))
+        .ok_or_else(|| anyhow::anyhow!("socket was replaced"))?;
+    peer.paused.insert(scope.to_string());
+    drop(peers);
+    drop(conn);
+    Ok(Some(super::paged::Catchup::new(
+        &sess.account_id,
+        window,
+        Some(scope),
+        BTreeMap::from([(scope.to_string(), after)]),
+    )))
 }
-
 fn push(
     s: &AppState,
     queue: &queue::Queue,
@@ -1242,7 +1375,28 @@ mod tests {
         let worker = s.clone();
         let q = queue.clone();
         let scope_id = scope(10);
-        let pulling = std::thread::spawn(move || super::pull(&worker, &q, &session, scope_id, 0, None));
+        let socket_session = session.clone();
+        let pulling = std::thread::spawn(move || {
+            // The socket's own pull path: a segment or more, then the writer handoff, which
+            // rechecks that the device is still signed in before anything is queued.
+            let mut socket = SocketSession {
+                unsigned: None,
+                signed: None,
+                me: Some(socket_session),
+                window: None,
+                close: Arc::new(tokio::sync::Notify::new()),
+                gone: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                catchup: None,
+                hello: None,
+                hello_started: None,
+                sent_before: 0,
+            };
+            let mut step = socket.dispatch(&worker, &q, Frame::Pull { scope: scope_id, after: 0 })?;
+            while matches!(step, SocketStep::Again) {
+                step = socket.advance(&worker, &q)?;
+            }
+            anyhow::Ok(step)
+        });
         // Wait until the pull has paused the scope (its first writer block is done, so it is or is
         // about to be reading pages), then sign the device out and accept one more op, all under
         // the writer the handoff will have to wait for.

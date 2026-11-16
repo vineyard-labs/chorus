@@ -80,27 +80,6 @@ pub fn digest_in(conn: &Connection, account: &str, scope: &str, window: Option<i
     result
 }
 
-/// Seed a snapshot miss after the caller proves that the visibility version is unchanged and
-/// folds the complete new tail. Existing rows are left alone; digest_in records use/LRU.
-pub(crate) fn seed_snapshot(
-    conn: &Connection,
-    account: &str,
-    scope: &str,
-    window: Option<i64>,
-    digest: &Digest,
-    at: i64,
-) -> anyhow::Result<()> {
-    let cutoff = if scope.starts_with("space:") { window.unwrap_or(FULL) } else { FULL };
-    if cached_in(conn, account, scope, cutoff)?.is_none() {
-        store(conn, account, scope, cutoff, digest, at)?;
-        if cutoff != FULL {
-            touch(conn, account, scope, cutoff)?;
-            evict(conn, account, scope)?;
-        }
-    }
-    Ok(())
-}
-
 /// Mark one window row as used now. Recency is a per-pair counter (`used_at` = the pair's largest
 /// value plus one), so no clock or global state decides which cutoff goes; a read-only snapshot
 /// cannot record the use and simply leaves the order alone. The full row never needs one.

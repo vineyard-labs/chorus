@@ -811,6 +811,7 @@ async fn metrics_text(State(s): State<AppState>, headers: axum::http::HeaderMap)
                 queue_max: sockets.iter().map(|q| q.queued_ops()).max().unwrap_or(0),
                 queue_bytes: sockets.iter().map(|q| q.queued_bytes()).sum(),
                 queue_ops: sockets.iter().map(|q| q.queued_ops()).sum(),
+                snapshot_oldest_ms: s.db.oldest_snapshot_ms(),
                 db_bytes: size(db_path.clone()),
                 wal_bytes: size(db_path.with_extension("db-wal")),
                 op_count: conn
