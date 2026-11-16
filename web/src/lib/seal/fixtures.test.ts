@@ -89,7 +89,7 @@ const table: Record<string, Entry> = {
   seal_ecies_wrap: { impl: 'webcrypto', run: (f) => seal.eciesWrap(obj(f) as unknown as seal.EciesWrapInput) },
   seal_ecies_unwrap: {
     impl: 'webcrypto',
-    run: (f) => seal.eciesUnwrap(obj(f) as unknown as seal.EciesUnwrapInput),
+    run: (f) => runEciesUnwrap(f),
   },
   seal_mac: { impl: 'webcrypto', run: (f) => seal.mac(f.args[0] as string, f.args[1] as string) },
   seal_mac_verify: {
@@ -206,9 +206,39 @@ async function runSign(fixture: Fixture): Promise<void> {
   expect(await seal.verify(spki, statement, mine)).toBe(true);
 }
 
+const ECDH = { name: 'ECDH', namedCurve: 'P-256' } as const;
+
+/**
+ * `seal_ecies_unwrap`: a vector carries only the recipient's PKCS#8, so this adapter derives the
+ * public point here and passes it, which is what the app does (it has the point from the key it
+ * made). Test-only: nothing in the module exports a private key to learn its point.
+ */
+async function runEciesUnwrap(fixture: Fixture): Promise<unknown> {
+  const o = obj(fixture) as {
+    private_pkcs8: string;
+    wrapped: string;
+    what: string;
+    to: string;
+    context?: string | null;
+  };
+  const key = await crypto.subtle.importKey('pkcs8', unb64(o.private_pkcs8), ECDH, true, ['deriveBits']);
+  const jwk = (await crypto.subtle.exportKey('jwk', key)) as { x?: string; y?: string };
+  const point = new Uint8Array(65);
+  point[0] = 0x04;
+  point.set(unb64(String(jwk.x)), 1);
+  point.set(unb64(String(jwk.y)), 33);
+  return seal.eciesUnwrap({
+    private_pkcs8: o.private_pkcs8,
+    public_point: b64(point),
+    wrapped: o.wrapped,
+    what: o.what,
+    to: o.to,
+    context: o.context,
+  });
+}
+
 const counts: Record<string, number> = { wasm: 0, webcrypto: 0, sw: 0 };
 let ran = 0;
-
 describe('fixtures/crypto through the web module', () => {
   for (const file of files) {
     const fixture = JSON.parse(readFileSync(dir + file, 'utf8')) as Fixture;
