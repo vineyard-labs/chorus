@@ -818,7 +818,7 @@ pub fn seal_is_padded_len(n: u32) -> String {
 /// Padded bytes: the plaintext, `0x80`, then `0x00` up to the padded length (§3.4).
 pub fn seal_pad(plain_b64: &str) -> Result<String, String> {
     let plain = enc::unb64(plain_b64, "plaintext").map_err(code_err)?;
-    Ok(js(&enc::b64(&pad::pad(&plain))))
+    Ok(js(&enc::b64(&pad::pad(&plain).map_err(code_err)?)))
 }
 
 /// The plaintext of padded bytes; anything but `0x80` then zeros is `bad_padding` (§3.4).
@@ -999,7 +999,7 @@ mod seal_crypto_api {
         let nonce = nonce_arg(&text(&o, "nonce")?)?;
         let ad = bytes(&o, "ad")?;
         let plain = envelope::canonical_value(value_at(&o, "value")?).map_err(code_err)?;
-        Ok(js(&cipher::seal_k(&key, &nonce, &ad, plain.as_bytes()).to_value()))
+        Ok(js(&cipher::seal_k(&key, &nonce, &ad, plain.as_bytes()).map_err(code_err)?.to_value()))
     }
 
     /// Seal a JSON value for several audiences: `{"content_key","nonce","ad","value","audiences":

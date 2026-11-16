@@ -20,9 +20,9 @@ pub fn key_to(s: &[u8]) -> String {
 }
 
 /// Seal `plain` (a value's canonical JSON text) under `s`: a `k` envelope.
-pub fn seal_k(s: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], ad: &[u8], plain: &[u8]) -> Envelope {
-    let ct = aes_seal(&hkdf(s, Label::Seal), nonce, ad, &pad(plain));
-    Envelope { nonce: *nonce, ct, sealer: Sealer::Key(kid_secret_bytes(s)) }
+pub fn seal_k(s: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], ad: &[u8], plain: &[u8]) -> Result<Envelope> {
+    let padded = pad(plain)?;
+    Ok(Envelope { nonce: *nonce, ct: aes_seal(&hkdf(s, Label::Seal), nonce, ad, &padded), sealer: Sealer::Key(kid_secret_bytes(s)) })
 }
 
 /// One audience of a `w` envelope: its key and the nonce of its wrap.
@@ -59,7 +59,8 @@ pub fn seal_w(
     }
     // the list is written sorted by kid text (§3.1); readers refuse any other order
     wraps.sort_by_cached_key(|(kid, _)| b64(kid));
-    let ct = aes_seal(&hkdf(d, Label::Seal), nonce, ad, &pad(plain));
+    let padded = pad(plain)?;
+    let ct = aes_seal(&hkdf(d, Label::Seal), nonce, ad, &padded);
     Ok(Envelope { nonce: *nonce, ct, sealer: Sealer::Wraps(wraps) })
 }
 
@@ -105,20 +106,19 @@ pub fn file_key(f: &[u8; KEY_LEN], thumb: bool) -> [u8; KEY_LEN] {
     hkdf(f, if thumb { Label::Thumb } else { Label::File })
 }
 
-/// Seal a plain file under `F` (blob or thumbnail key) with the caller's 7-byte prefix.
+/// Seal a plain file under `F` (blob or thumbnail key) with the caller's 7-byte prefix. A file
+/// whose padded length is over [`file::MAX_PADDED`] is `bad_size`.
 pub fn file_seal(f: &[u8; KEY_LEN], thumb: bool, prefix: &[u8; file::PREFIX_LEN], plain: &[u8]) -> Result<Vec<u8>> {
     let key = file_key(f, thumb);
-    let padded = pad(plain);
+    let padded = pad(plain)?;
     let plan = file::plan(plain.len() as u64, prefix)?;
-    let mut blob = Vec::with_capacity(plan.blob_len as usize);
+    let blob_len = usize::try_from(plan.blob_len).map_err(|_| Error::TooLong("the file"))?;
+    let mut blob: Vec<u8> = Vec::new();
+    blob.try_reserve_exact(blob_len).map_err(|_| Error::TooLong("the file"))?;
     blob.extend_from_slice(&file::header(prefix));
     for c in &plan.chunks {
-        blob.extend_from_slice(&aes_seal(
-            &key,
-            &c.nonce,
-            CHUNK_AD,
-            &padded[c.plain.start as usize..c.plain.end as usize],
-        ));
+        let (start, end) = range(&c.plain)?;
+        blob.extend_from_slice(&aes_seal(&key, &c.nonce, CHUNK_AD, &padded[start..end]));
     }
     Ok(blob)
 }
@@ -128,11 +128,25 @@ pub fn file_seal(f: &[u8; KEY_LEN], thumb: bool, prefix: &[u8; file::PREFIX_LEN]
 pub fn file_open(f: &[u8; KEY_LEN], thumb: bool, blob: &[u8]) -> Result<Vec<u8>> {
     let key = file_key(f, thumb);
     let (_, chunks) = file::parse(blob)?;
-    let mut padded = Vec::with_capacity(chunks.last().map_or(0, |c| c.plain.end as usize));
+    let total = chunks.last().map_or(0, |c| c.plain.end);
+    let total = usize::try_from(total).map_err(|_| Error::BadSize("file"))?;
+    let mut padded: Vec<u8> = Vec::new();
+    padded.try_reserve_exact(total).map_err(|_| Error::TooLong("the file"))?;
     for c in &chunks {
-        padded.extend(aes_open(&key, &c.nonce, CHUNK_AD, &blob[c.blob.start as usize..c.blob.end as usize])?);
+        let (start, end) = range(&c.blob)?;
+        padded.extend(aes_open(&key, &c.nonce, CHUNK_AD, &blob[start..end])?);
     }
     Ok(unpad(&padded)?.to_vec())
+}
+
+/// A chunk range as `usize`, refused rather than truncated on a 32-bit target.
+fn range(r: &std::ops::Range<u64>) -> Result<(usize, usize)> {
+    let start = usize::try_from(r.start).map_err(|_| Error::BadSize("file"))?;
+    let end = usize::try_from(r.end).map_err(|_| Error::BadSize("file"))?;
+    if start > end {
+        return Err(Error::BadSize("file"));
+    }
+    Ok((start, end))
 }
 
 #[cfg(test)]
@@ -145,7 +159,7 @@ mod tests {
 
     #[test]
     fn k_envelope() {
-        let env = seal_k(&S, &[3; 12], b"ad", br#""hi""#);
+        let env = seal_k(&S, &[3; 12], b"ad", br#""hi""#).unwrap();
         assert!(is_padded_len(env.ct.len() as u64 - 16));
         let back = Envelope::from_json(&env.to_json()).unwrap();
         assert_eq!(open(&back, held_in(&[T, S]), b"ad").unwrap(), br#""hi""#);

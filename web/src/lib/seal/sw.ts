@@ -81,7 +81,8 @@ function unb64url(text: string): Bytes {
   return out;
 }
 
-function concat(...parts: Bytes[]): Bytes {
+/** Concatenate a list of byte strings into one buffer; no argument-count limit can be hit. */
+function concat(parts: Bytes[]): Bytes {
   let total = 0;
   for (const part of parts) total += part.length;
   const out = new Uint8Array(total);
@@ -95,7 +96,7 @@ function concat(...parts: Bytes[]): Bytes {
 
 function lp(bytes: Bytes): Bytes {
   if (bytes.length > 0xffff) throw new SwError('too_long');
-  return concat(new Uint8Array([(bytes.length >> 8) & 0xff, bytes.length & 0xff]), bytes);
+  return concat([new Uint8Array([(bytes.length >> 8) & 0xff, bytes.length & 0xff]), bytes]);
 }
 
 function lpText(text: string): Bytes {
@@ -151,7 +152,7 @@ export function buildAd(input: SwAdInput): Bytes {
     if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string') throw new SwError('bad_input');
     parts.push(lpText(pair[0]), lpText(boundText(pair[1])));
   }
-  return concat(...parts);
+  return concat(parts);
 }
 
 /** Padmé of `l` (§3.4): the same arithmetic as core's and `./pad`'s. */
@@ -282,7 +283,7 @@ export async function unwrap(
   const wrapped = unb64url(wrappedB64);
   if (wrapped.length < NONCE_LEN + TAG_LEN) throw new SwError('bad_length');
   const context = contextB64 === '' ? new Uint8Array(0) : unb64url(contextB64);
-  const ad = concat(utf8('chorus-wrap/1'), new Uint8Array([0]), lpText(what), lpText(to), lp(context));
+  const ad = concat([utf8('chorus-wrap/1'), new Uint8Array([0]), lpText(what), lpText(to), lp(context)]);
   return aesOpen(await hkdfLabel(key, 'chorus/v1/wrap'), wrapped.slice(0, NONCE_LEN), wrapped.slice(NONCE_LEN), ad);
 }
 

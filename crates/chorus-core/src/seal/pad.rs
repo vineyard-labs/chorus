@@ -12,36 +12,50 @@ pub const MIN_PADDED: u64 = 32;
 /// Padmé of `l`: `E = ⌊log₂ L⌋`, `S = ⌊log₂ E⌋ + 1`, `z = E − S`, round `l` up to a multiple of
 /// `2ᶻ`. Defined here as `l` itself for `l < 2`, where `log₂ E` is undefined; padding never
 /// asks for those (its input is at least 32).
+///
+/// Saturating: a length whose rounding up would leave `u64` answers `u64::MAX`, which is never a
+/// padded size, so [`is_padded_len`] refuses it and every size check downstream refuses the length
+/// instead of seeing a wrapped, smaller one.
 pub fn padme(l: u64) -> u64 {
+    padme_checked(l).unwrap_or(u64::MAX)
+}
+
+fn padme_checked(l: u64) -> Option<u64> {
     if l < 2 {
-        return l;
+        return Some(l);
     }
     let e = 63 - u64::from(l.leading_zeros()); // ⌊log₂ l⌋ ≥ 1
     let s = 63 - u64::from(e.leading_zeros()) + 1; // ⌊log₂ e⌋ + 1
     let z = e - s; // e ≥ s for every e ≥ 1
     let mask = (1u64 << z) - 1;
-    (l + mask) & !mask
+    l.checked_add(mask).map(|x| x & !mask)
 }
 
-/// The padded length of a plaintext of `len` bytes.
+/// The padded length of a plaintext of `len` bytes. A `len` at or too near `u64::MAX` answers
+/// `u64::MAX` (saturating, never a wrap): no padded size exists for it.
 pub fn padded_len(len: u64) -> u64 {
-    padme(MIN_PADDED.max(len + 1))
+    match len.checked_add(1) {
+        Some(l) => padme(MIN_PADDED.max(l)),
+        None => u64::MAX,
+    }
 }
 
 /// Whether `n` is a length padding can produce: the server's check on `ciphertext − 16`
 /// (`must_seal`, §3.4), so a client that forgot to pad is caught.
 pub fn is_padded_len(n: u64) -> bool {
-    n >= MIN_PADDED && padme(n) == n
+    n >= MIN_PADDED && padme_checked(n) == Some(n)
 }
 
-/// `plain ‖ 0x80 ‖ 0x00…` to [`padded_len`].
-pub fn pad(plain: &[u8]) -> Vec<u8> {
-    let total = padded_len(plain.len() as u64) as usize;
-    let mut out = Vec::with_capacity(total);
+/// `plain ‖ 0x80 ‖ 0x00…` to [`padded_len`]. A plaintext whose padded length does not fit this
+/// target's `usize` or cannot be reserved is [`Error::TooLong`], never a panic (32-bit wasm).
+pub fn pad(plain: &[u8]) -> Result<Vec<u8>> {
+    let total = usize::try_from(padded_len(plain.len() as u64)).map_err(|_| Error::TooLong("the plaintext"))?;
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve_exact(total).map_err(|_| Error::TooLong("the plaintext"))?;
     out.extend_from_slice(plain);
     out.push(0x80);
     out.resize(total, 0);
-    out
+    Ok(out)
 }
 
 /// Strip trailing `0x00` bytes, then one `0x80`. The result must be exactly what [`pad`] would
@@ -82,15 +96,29 @@ mod tests {
     }
 
     #[test]
+    fn near_u64_max_saturates_instead_of_wrapping() {
+        // 0xfe00_0000_0000_0001 is the first length whose rounding to a 2^57 multiple overflows
+        for l in [0xfe00_0000_0000_0001u64, u64::MAX - 1, u64::MAX] {
+            assert_eq!(padme(l), u64::MAX, "padme({l})");
+            assert!(!is_padded_len(l), "is_padded_len({l})");
+        }
+        assert_eq!(padded_len(u64::MAX), u64::MAX);
+        assert_eq!(padded_len(u64::MAX - 1), u64::MAX);
+        assert!(!is_padded_len(u64::MAX));
+        // the last length that still has a padded size
+        assert_eq!(padded_len(0xfe00_0000_0000_0000 - 1), padme(MIN_PADDED.max(0xfe00_0000_0000_0000)));
+    }
+
+    #[test]
     fn pad_round_trip() {
         for n in [0usize, 1, 30, 31, 32, 100, 5000] {
             let plain: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
-            let p = pad(&plain);
+            let p = pad(&plain).unwrap();
             assert_eq!(p.len() as u64, padded_len(n as u64));
             assert_eq!(unpad(&p).unwrap(), &plain[..]);
         }
         // a plaintext that itself ends in 0x00 bytes keeps them
-        assert_eq!(unpad(&pad(b"a\0\0")).unwrap(), b"a\0\0");
+        assert_eq!(unpad(&pad(b"a\0\0").unwrap()).unwrap(), b"a\0\0");
         for bad in [&b""[..], b"\0\0", b"abc", b"a\x80\x01", b"a\x81\0"] {
             assert_eq!(unpad(bad).unwrap_err(), Error::BadPadding);
         }

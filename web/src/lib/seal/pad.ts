@@ -33,7 +33,14 @@ export function isPaddedLen(n: number): boolean {
 /** `plain ‖ 0x80 ‖ 0x00…` up to the padded length. */
 export function pad(plain: Bytes): Bytes {
   const total = paddedLen(plain.length);
-  const out = new Uint8Array(total);
+  // a size this target cannot allocate is an answer, not a RangeError: core refuses it the same way
+  if (!Number.isSafeInteger(total) || total < MIN_PADDED) throw new SealError('bad_size');
+  let out: Bytes;
+  try {
+    out = new Uint8Array(total);
+  } catch {
+    throw new SealError('bad_size');
+  }
   out.set(plain);
   out[plain.length] = 0x80;
   return out;
