@@ -9,35 +9,63 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.chorus_ffi.CoreException
 import uniffi.chorus_ffi.sealAd
+import uniffi.chorus_ffi.sealApprove
+import uniffi.chorus_ffi.sealApproveCheck
+import uniffi.chorus_ffi.sealApproveCode
+import uniffi.chorus_ffi.sealApproveCodeDecode
 import uniffi.chorus_ffi.sealBound
 import uniffi.chorus_ffi.sealClasses
 import uniffi.chorus_ffi.sealClassify
 import uniffi.chorus_ffi.sealCoordinates
+import uniffi.chorus_ffi.sealDeviceMac
+import uniffi.chorus_ffi.sealDeviceMacCheck
 import uniffi.chorus_ffi.sealEciesUnwrap
 import uniffi.chorus_ffi.sealEciesWrap
 import uniffi.chorus_ffi.sealEnvelopeCheck
 import uniffi.chorus_ffi.sealFileOpen
 import uniffi.chorus_ffi.sealFilePlan
 import uniffi.chorus_ffi.sealFileSeal
+import uniffi.chorus_ffi.sealFingerprint
 import uniffi.chorus_ffi.sealHkdf
 import uniffi.chorus_ffi.sealIsPaddedLen
 import uniffi.chorus_ffi.sealKeypair
 import uniffi.chorus_ffi.sealKid
 import uniffi.chorus_ffi.sealKidPublic
+import uniffi.chorus_ffi.sealLinked
+import uniffi.chorus_ffi.sealLinkedCheck
+import uniffi.chorus_ffi.sealLinkedStatement
 import uniffi.chorus_ffi.sealMac
 import uniffi.chorus_ffi.sealMacStatement
 import uniffi.chorus_ffi.sealMacVerify
 import uniffi.chorus_ffi.sealOpen
 import uniffi.chorus_ffi.sealPad
 import uniffi.chorus_ffi.sealPaddedLen
+import uniffi.chorus_ffi.sealProof
+import uniffi.chorus_ffi.sealProofCheck
 import uniffi.chorus_ffi.sealRecoveryCode
 import uniffi.chorus_ffi.sealRecoveryCodeDecode
+import uniffi.chorus_ffi.sealRecoveryMac
+import uniffi.chorus_ffi.sealRecoveryMacCheck
+import uniffi.chorus_ffi.sealRecoverySecret
+import uniffi.chorus_ffi.sealRecoverySecretDecode
+import uniffi.chorus_ffi.sealRequest
+import uniffi.chorus_ffi.sealRequestCheck
+import uniffi.chorus_ffi.sealRootFields
+import uniffi.chorus_ffi.sealRootMac
+import uniffi.chorus_ffi.sealRootMacCheck
+import uniffi.chorus_ffi.sealRootSig
+import uniffi.chorus_ffi.sealRootSigCheck
 import uniffi.chorus_ffi.sealSeal
 import uniffi.chorus_ffi.sealSealMulti
+import uniffi.chorus_ffi.sealSealSig
+import uniffi.chorus_ffi.sealSealSigCheck
+import uniffi.chorus_ffi.sealSealSigInput
 import uniffi.chorus_ffi.sealShamirCombine
 import uniffi.chorus_ffi.sealShamirSplit
 import uniffi.chorus_ffi.sealSigStatement
 import uniffi.chorus_ffi.sealSign
+import uniffi.chorus_ffi.sealTokenMac
+import uniffi.chorus_ffi.sealTokenMacCheck
 import uniffi.chorus_ffi.sealUnpad
 import uniffi.chorus_ffi.sealUnwrap
 import uniffi.chorus_ffi.sealVerify
@@ -85,6 +113,34 @@ class SealConformanceTest {
         "seal_classify" to { a -> sealClassify(a.text(0)) },
         "seal_coordinates" to { a -> sealCoordinates(a.text(0), a.text(1)) },
         "seal_bound" to { a -> sealBound(a.text(0), a.text(1), a.text(2)) },
+        "seal_root_fields" to { a -> sealRootFields(a.text(0)) },
+        "seal_linked_statement" to { a -> sealLinkedStatement(a.text(0)) },
+        "seal_seal_sig_input" to { a -> sealSealSigInput(a.text(0)) },
+        "seal_recovery_secret" to { a -> sealRecoverySecret(a.text(0)) },
+        "seal_recovery_secret_decode" to { a -> sealRecoverySecretDecode(a.text(0)) },
+        "seal_approve_code" to { a -> sealApproveCode(a.text(0)) },
+        "seal_approve_code_decode" to { a -> sealApproveCodeDecode(a.text(0)) },
+        "seal_fingerprint" to { a -> sealFingerprint(a.text(0)) },
+        "seal_root_mac" to { a -> sealRootMac(a.text(0)) },
+        "seal_root_mac_check" to { a -> sealRootMacCheck(a.text(0)) },
+        "seal_root_sig" to { a -> sealRootSig(a.text(0)) },
+        "seal_root_sig_check" to { a -> sealRootSigCheck(a.text(0)) },
+        "seal_device_mac" to { a -> sealDeviceMac(a.text(0)) },
+        "seal_device_mac_check" to { a -> sealDeviceMacCheck(a.text(0)) },
+        "seal_linked" to { a -> sealLinked(a.text(0)) },
+        "seal_linked_check" to { a -> sealLinkedCheck(a.text(0)) },
+        "seal_seal_sig" to { a -> sealSealSig(a.text(0)) },
+        "seal_seal_sig_check" to { a -> sealSealSigCheck(a.text(0)) },
+        "seal_token_mac" to { a -> sealTokenMac(a.text(0)) },
+        "seal_token_mac_check" to { a -> sealTokenMacCheck(a.text(0)) },
+        "seal_recovery_mac" to { a -> sealRecoveryMac(a.text(0)) },
+        "seal_recovery_mac_check" to { a -> sealRecoveryMacCheck(a.text(0)) },
+        "seal_approve" to { a -> sealApprove(a.text(0)) },
+        "seal_approve_check" to { a -> sealApproveCheck(a.text(0)) },
+        "seal_request" to { a -> sealRequest(a.text(0)) },
+        "seal_request_check" to { a -> sealRequestCheck(a.text(0)) },
+        "seal_proof" to { a -> sealProof(a.text(0)) },
+        "seal_proof_check" to { a -> sealProofCheck(a.text(0)) },
         "seal_hkdf" to { a -> sealHkdf(a.text(0), a.text(1)) },
         "seal_kid" to { a -> sealKid(a.text(0)) },
         "seal_keypair" to { a -> sealKeypair(a.text(0)) },

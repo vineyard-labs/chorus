@@ -14,7 +14,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { loadCore } from '../core';
-import { b64, unb64 } from './bytes';
+import { b64, unb64, utf8 } from './bytes';
 import { isSealCode, SealError } from './errors';
 import * as seal from './index';
 import * as raw from './raw';
@@ -125,6 +125,37 @@ const table: Record<string, Entry> = {
   },
   seal_file_seal: { impl: 'webcrypto', run: (f) => raw.fileSeal(obj(f) as unknown as raw.FileSealInput) },
   seal_file_open: { impl: 'webcrypto', run: (f) => raw.fileOpen(obj(f) as unknown as raw.FileOpenInput) },
+
+  // Stage 1's records (§4.1, §4.2, §4.8, §4.9): ./stage1 on WebCrypto. The statements are the same
+  // bytes core builds; the MACs, tags and signatures are WebCrypto's here and p256's there.
+  seal_root_fields: { impl: 'wasm', run: (f) => seal.sealRootFields(JSON.parse(String(f.args[0]))) },
+  seal_root_mac: { impl: 'webcrypto', run: (f) => seal.sealRootMac(rootArgs(f) as never) },
+  seal_root_mac_check: { impl: 'webcrypto', run: (f) => seal.sealRootMacCheck(rootArgs(f) as never) },
+  seal_root_sig: { impl: 'webcrypto', run: (f) => runRootSig(f) },
+  seal_root_sig_check: { impl: 'webcrypto', run: (f) => seal.sealRootSigCheck(rootArgs(f) as never) },
+  seal_device_mac: { impl: 'webcrypto', run: (f) => seal.sealDeviceMac(obj(f) as never) },
+  seal_device_mac_check: { impl: 'webcrypto', run: (f) => seal.sealDeviceMacCheck(obj(f) as never) },
+  seal_linked_statement: { impl: 'wasm', run: (f) => seal.sealLinkedStatement(obj(f) as never) },
+  seal_linked: { impl: 'webcrypto', run: (f) => seal.sealLinked(obj(f) as never) },
+  seal_linked_check: { impl: 'webcrypto', run: (f) => seal.sealLinkedCheck(obj(f) as never) },
+  seal_seal_sig_input: { impl: 'wasm', run: (f) => seal.sealSealSigInput(obj(f) as never) },
+  seal_seal_sig: { impl: 'webcrypto', run: (f) => runSealSig(f) },
+  seal_seal_sig_check: { impl: 'webcrypto', run: (f) => seal.sealSealSigCheck(obj(f) as never) },
+  seal_token_mac: { impl: 'webcrypto', run: (f) => seal.sealTokenMac(obj(f) as never) },
+  seal_token_mac_check: { impl: 'webcrypto', run: (f) => seal.sealTokenMacCheck(obj(f) as never) },
+  seal_recovery_mac: { impl: 'webcrypto', run: (f) => seal.sealRecoveryMac(obj(f) as never) },
+  seal_recovery_mac_check: { impl: 'webcrypto', run: (f) => seal.sealRecoveryMacCheck(obj(f) as never) },
+  seal_recovery_secret: { impl: 'wasm', run: (f) => seal.sealRecoverySecret(obj(f) as never) },
+  seal_recovery_secret_decode: { impl: 'wasm', run: (f) => seal.sealRecoverySecretDecode(f.args[0] as string) },
+  seal_approve_code: { impl: 'wasm', run: (f) => seal.sealApproveCode(obj(f) as never) },
+  seal_approve_code_decode: { impl: 'wasm', run: (f) => seal.sealApproveCodeDecode(f.args[0] as string) },
+  seal_approve: { impl: 'webcrypto', run: (f) => seal.sealApprove(obj(f) as never) },
+  seal_approve_check: { impl: 'webcrypto', run: (f) => seal.sealApproveCheck(obj(f) as never) },
+  seal_request: { impl: 'webcrypto', run: (f) => seal.sealRequest(obj(f) as never) },
+  seal_request_check: { impl: 'webcrypto', run: (f) => seal.sealRequestCheck(obj(f) as never) },
+  seal_proof: { impl: 'webcrypto', run: (f) => seal.sealProof(obj(f) as never) },
+  seal_proof_check: { impl: 'webcrypto', run: (f) => seal.sealProofCheck(obj(f) as never) },
+  seal_fingerprint: { impl: 'wasm', run: (f) => seal.sealFingerprint(obj(f) as never) },
 };
 
 const swTable: Record<string, (fixture: Fixture) => Promise<unknown> | unknown> = {
@@ -226,6 +257,52 @@ async function runSign(fixture: Fixture): Promise<void> {
   expect(await raw.verify(spki, statement, mine)).toBe(true);
 }
 
+/** A stage 1 root case: the record's fields and whatever else the entry point reads. */
+interface RootCase extends seal.RootInput {
+  kmac?: string;
+  roster?: seal.Roster;
+  revoked?: string[];
+  tag?: string;
+  signer?: seal.Signer;
+  signing_pkcs8?: string;
+  signing_spki?: string;
+  sig?: string;
+}
+
+const rootArgs = (fixture: Fixture): RootCase => JSON.parse(String(fixture.args[0])) as RootCase;
+
+/** The SPKI of a key pair from its PKCS#8 (the vector's form of a signing key). */
+async function spkiOfPkcs8(pkcs8B64: string): Promise<string> {
+  const key = await crypto.subtle.importKey('pkcs8', unb64(pkcs8B64), ECDSA, true, ['sign']);
+  return spkiOfPrivate(key);
+}
+
+/**
+ * `seal_root_sig`: core's `p256` signs deterministically (RFC 6979), WebCrypto's ECDSA is
+ * randomised, so the statement must be equal and both signatures must verify under the vector's
+ * signing key.
+ */
+async function runRootSig(fixture: Fixture): Promise<void> {
+  const o = rootArgs(fixture);
+  const want = fixture.expect as { statement: string; sig: string } | { error: true; message: string };
+  if (expectedError(want)) return expectCode(async () => seal.sealRootSig(o as Parameters<typeof seal.sealRootSig>[0]), String((want as { message: string }).message));
+  const mine = await seal.sealRootSig(o as Parameters<typeof seal.sealRootSig>[0]);
+  expect(mine.statement).toBe((want as { statement: string }).statement);
+  const spki = await spkiOfPkcs8(String(o.signing_pkcs8));
+  expect(await raw.verify(spki, (want as { statement: string }).statement, (want as { sig: string }).sig)).toBe(true);
+  expect(await raw.verify(spki, mine.statement, mine.sig)).toBe(true);
+}
+
+/** `seal_seal_sig`: the same, over the text the device signs (§4.1). */
+async function runSealSig(fixture: Fixture): Promise<void> {
+  const o = obj(fixture) as { device_id: string; seal_spki: string; device_pkcs8: string };
+  const want = fixture.expect as { statement: string; sig: string };
+  const mine = await seal.sealSealSig(o);
+  expect(mine.statement).toBe(want.statement);
+  const spki = await spkiOfPkcs8(o.device_pkcs8);
+  expect(await raw.verify(spki, b64(utf8(want.statement)), want.sig)).toBe(true);
+  expect(await raw.verify(spki, b64(utf8(mine.statement)), mine.sig)).toBe(true);
+}
 const ECDH = { name: 'ECDH', namedCurve: 'P-256' } as const;
 
 /**
@@ -260,6 +337,9 @@ async function runEciesUnwrap(fixture: Fixture): Promise<unknown> {
 const counts: Record<string, number> = { wasm: 0, webcrypto: 0, sw: 0 };
 let ran = 0;
 
+/** The `fn`s whose `run` does its own comparison instead of deep-equalling `expect`. */
+const SPECIAL = new Set(['seal_keypair', 'seal_sign', 'seal_root_sig', 'seal_seal_sig']);
+
 describe('fixtures/crypto through the web module', () => {
   for (const file of files) {
     const fixture = JSON.parse(readFileSync(dir + file, 'utf8')) as Fixture;
@@ -268,8 +348,10 @@ describe('fixtures/crypto through the web module', () => {
       const entry = table[fixture.fn];
       if (!entry) throw new Error(`no implementation for fn ${fixture.fn}`);
       counts[entry.impl]++;
-      // The two deviations do their own checking (and their own error handling).
-      if (fixture.fn === 'seal_keypair' || fixture.fn === 'seal_sign') return entry.run(fixture);
+      // The deviations do their own checking (and their own error handling): a key that cannot be
+      // made from a scalar, an ECDSA signature WebCrypto randomises, and the two stage 1
+      // signatures whose bytes differ from core's for the same reason.
+      if (SPECIAL.has(fixture.fn)) return entry.run(fixture);
       const error = expectedError(fixture.expect);
       if (error) return expectCode(async () => entry.run(fixture), error);
       expect(await entry.run(fixture)).toEqual(fixture.expect);

@@ -491,6 +491,60 @@ pub fn seal_bound(op_json: &str, path: &str, created_json: &str) -> Result<Strin
     wrap(api::seal_bound(op_json, path, created_json))
 }
 
+// ---- stage 1's statements (docs/ENCRYPTION.md §4.1, §4.2, §4.8, §4.9) ----
+//
+// Only the ones that need no cipher: the statements themselves, the recovery secret's framing, the
+// comparison code's text and the fingerprint. MACs, signatures and tags are the web's own
+// (WebCrypto), because the wasm build has the `seal` feature off.
+
+/// A root's one statement: epoch, kid, p, both SPKIs, reason and at (§4.9), base64url.
+#[wasm_bindgen(js_name = sealRootFields)]
+pub fn seal_root_fields(input_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_root_fields(input_json))
+}
+
+/// The statement the link key's HMAC covers (§4.9).
+#[wasm_bindgen(js_name = sealLinkedStatement)]
+pub fn seal_linked_statement(input_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_linked_statement(input_json))
+}
+
+/// The text `seal_sig` signs (§4.1).
+#[wasm_bindgen(js_name = sealSealSigInput)]
+pub fn seal_seal_sig_input(input_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_seal_sig_input(input_json))
+}
+
+/// The recovery secret of §4.9, base64url.
+#[wasm_bindgen(js_name = sealRecoverySecret)]
+pub fn seal_recovery_secret(input_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_recovery_secret(input_json))
+}
+
+/// A recovery secret back to its four parts; `bad_input` for a wrong label or a trailing byte.
+#[wasm_bindgen(js_name = sealRecoverySecretDecode)]
+pub fn seal_recovery_secret_decode(secret_b64: &str) -> Result<String, JsError> {
+    wrap(api::seal_recovery_secret_decode(secret_b64))
+}
+
+/// The comparison code's 10 secret bytes as a person reads them (§4.9).
+#[wasm_bindgen(js_name = sealApproveCode)]
+pub fn seal_approve_code(input_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_approve_code(input_json))
+}
+
+/// A typed comparison code back to its 10 bytes; `bad_code` when it is not one.
+#[wasm_bindgen(js_name = sealApproveCodeDecode)]
+pub fn seal_approve_code_decode(typed: &str) -> Result<String, JsError> {
+    wrap(api::seal_approve_code_decode(typed))
+}
+
+/// A pinned signing key's fingerprint, 12 groups of five digits (§4.7).
+#[wasm_bindgen(js_name = sealFingerprint)]
+pub fn seal_fingerprint(input_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_fingerprint(input_json))
+}
+
 /// Stage plan (screenshot view): items + definition → `{"rows", "names"}`.
 #[wasm_bindgen(js_name = stagePlan)]
 pub fn stage_plan(items_json: &str, definition_json: &str) -> Result<String, JsError> {

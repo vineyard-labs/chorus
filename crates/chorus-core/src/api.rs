@@ -1044,11 +1044,168 @@ pub fn seal_file_plan(len: u32, prefix_b64: &str) -> Result<String, String> {
     Ok(js(&serde_json::json!({"padded_len": p.padded_len, "blob_len": p.blob_len, "chunks": chunks})))
 }
 
+// ---- stage 1's records (docs/ENCRYPTION.md §4.1, §4.2, §4.8, §4.9) ----
+//
+// One object carries a record's fields; the entry points here build the bytes a device signs,
+// checks, MACs or wraps, and the cipher-backed half is in `seal_crypto_api`. A record's own strings
+// are the ones the document's statement tables name (ids and base64url values as their ASCII).
+
+use crate::keys::{approve, device, recovery, root};
+
+/// A `key.root`'s fields as the entry points take them: the payload's own strings and two SPKIs.
+struct RootArgs {
+    account: String,
+    epoch: u32,
+    kid: String,
+    p: String,
+    exchange_spki: Vec<u8>,
+    sign_spki: Vec<u8>,
+    reason: String,
+    at: String,
+}
+
+impl RootArgs {
+    fn read(o: &Value) -> Result<RootArgs, String> {
+        let epoch =
+            o.get("epoch").and_then(Value::as_u64).filter(|e| *e <= u64::from(u32::MAX)).ok_or_else(bad_input)?;
+        Ok(RootArgs {
+            account: text(o, "account")?,
+            epoch: epoch as u32,
+            kid: text(o, "kid")?,
+            p: text(o, "p")?,
+            exchange_spki: enc::unb64(&text(o, "exchange_spki")?, "exchange_spki").map_err(code_err)?,
+            sign_spki: enc::unb64(&text(o, "sign_spki")?, "sign_spki").map_err(code_err)?,
+            reason: text(o, "reason")?,
+            at: text(o, "at")?,
+        })
+    }
+
+    fn record(&self) -> root::RootRecord<'_> {
+        root::RootRecord {
+            account: &self.account,
+            epoch: self.epoch,
+            kid: &self.kid,
+            p: &self.p,
+            exchange_spki: &self.exchange_spki,
+            sign_spki: &self.sign_spki,
+            reason: &self.reason,
+            at: &self.at,
+        }
+    }
+}
+
+/// The roster of a `key.root`: a JSON array of `[to, kid]` pairs, in the record's order (§4.8).
+#[cfg(feature = "seal")]
+fn roster(v: &Value, key: &str) -> Result<Vec<root::RosterEntry>, String> {
+    let list = v.get(key).and_then(Value::as_array).ok_or_else(bad_input)?;
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        let pair = item.as_array().filter(|p| p.len() == 2).ok_or_else(bad_input)?;
+        let to = pair[0].as_str().ok_or_else(bad_input)?;
+        let kid = pair[1].as_str().ok_or_else(bad_input)?;
+        out.push(root::RosterEntry::new(to, kid));
+    }
+    Ok(out)
+}
+
+/// A JSON array of strings, taken as given (a record's `revoked`; a split's `holders`).
+#[cfg(feature = "seal")]
+fn texts(v: &Value, key: &str) -> Result<Vec<String>, String> {
+    let list = v.get(key).and_then(Value::as_array).ok_or_else(bad_input)?;
+    list.iter().map(|x| x.as_str().map(str::to_string).ok_or_else(bad_input)).collect()
+}
+
+/// A tag or signature argument: base64url text, decoded by the typed check.
+#[cfg(feature = "seal")]
+fn tag_arg(v: &Value, key: &str) -> Result<String, String> {
+    text(v, key)
+}
+
+/// The root fields of §4.9, the statement `self`, `chain` and the MAC all cover first.
+pub fn seal_root_fields(input_json: &str) -> Result<String, String> {
+    let o = in_obj(input_json)?;
+    let a = RootArgs::read(&o)?;
+    Ok(js(&enc::b64(&a.record().fields().map_err(code_err)?)))
+}
+
+/// The `link` tag's statement of §4.9, without the link key: what `HKDF(L, "chorus/v1/link")` keys.
+pub fn seal_linked_statement(input_json: &str) -> Result<String, String> {
+    let o = in_obj(input_json)?;
+    let (account, device_id) = (text(&o, "account")?, text(&o, "device_id")?);
+    let spki = enc::unb64(&text(&o, "seal_spki")?, "seal_spki").map_err(code_err)?;
+    let l = device::LinkTag { account: &account, device_id: &device_id, seal_spki: &spki };
+    Ok(js(&enc::b64(&l.statement().map_err(code_err)?)))
+}
+
+/// The text a device signs with `seal_sig` (§4.1):
+/// `"chorus-seal-key\n" + device_id + "\n" + b64(SPKI(seal key))`, no trailing newline.
+pub fn seal_seal_sig_input(input_json: &str) -> Result<String, String> {
+    let o = in_obj(input_json)?;
+    let device_id = text(&o, "device_id")?;
+    let spki = enc::unb64(&text(&o, "seal_spki")?, "seal_spki").map_err(code_err)?;
+    let s = device::SealSig { device_id: &device_id, seal_spki: &spki };
+    Ok(js(&s.text().map_err(code_err)?))
+}
+
+/// A recovery secret (§4.9): `"chorus-recovery-key/1" 0x00 lp(account id) u32be(e₀)
+/// lp(SPKI(G_e₀)) lp(PKCS#8)`, base64url out.
+pub fn seal_recovery_secret(input_json: &str) -> Result<String, String> {
+    let o = in_obj(input_json)?;
+    let epoch =
+        o.get("anchor_epoch").and_then(Value::as_u64).filter(|e| *e <= u64::from(u32::MAX)).ok_or_else(bad_input)?;
+    let (account, sign_spki, private_pkcs8) = (
+        text(&o, "account")?,
+        enc::unb64(&text(&o, "sign_spki")?, "sign_spki").map_err(code_err)?,
+        enc::unb64(&text(&o, "private_pkcs8")?, "private_pkcs8").map_err(code_err)?,
+    );
+    let s = recovery::RecoverySecret {
+        account: &account,
+        anchor_epoch: epoch as u32,
+        sign_spki: &sign_spki,
+        private_pkcs8: &private_pkcs8,
+    };
+    Ok(js(&enc::b64(&s.encode().map_err(code_err)?)))
+}
+
+/// A recovery secret back to its four parts; a wrong label, a truncation or a trailing byte is
+/// `bad_input` (§4.9).
+pub fn seal_recovery_secret_decode(secret_b64: &str) -> Result<String, String> {
+    let bytes = enc::unb64(secret_b64, "secret").map_err(code_err)?;
+    let s = recovery::RecoverySecret::decode(&bytes).map_err(code_err)?;
+    Ok(js(&serde_json::json!({
+        "account": s.account,
+        "anchor_epoch": s.anchor_epoch,
+        "sign_spki": enc::b64(&s.sign_spki),
+        "private_pkcs8": enc::b64(&s.private_pkcs8),
+    })))
+}
+
+/// The comparison code of a's 10 secret bytes: 16 Crockford characters, `XXXX-XXXX-XXXX-XXXX`.
+pub fn seal_approve_code(input_json: &str) -> Result<String, String> {
+    let o = in_obj(input_json)?;
+    let a = enc::unb64_arr::<{ approve::CODE_BYTES }>(&text(&o, "a")?, "a").map_err(code_err)?;
+    Ok(js(&approve::code_text(&a)))
+}
+
+/// A typed comparison code back to its 10 secret bytes; `bad_code` when it is not one.
+pub fn seal_approve_code_decode(typed: &str) -> Result<String, String> {
+    Ok(js(&enc::b64(&approve::code_bytes(typed).map_err(code_err)?)))
+}
+
+/// `fp = SHA-512("chorus-fingerprint/1" 0x00 lp(account id) lp(SPKI(G)))[0..60]` as 12 groups of
+/// five digits (§4.7).
+pub fn seal_fingerprint(input_json: &str) -> Result<String, String> {
+    let o = in_obj(input_json)?;
+    let spki = enc::unb64(&text(&o, "sign_spki")?, "sign_spki").map_err(code_err)?;
+    Ok(js(&root::fingerprint(&text(&o, "account")?, &spki).map_err(code_err)?))
+}
+
 /// The ciphers of track E (feature `seal`): the same argument and result shapes as above.
 #[cfg(feature = "seal")]
 mod seal_crypto_api {
     use super::*;
     use crate::keys::crypto::{self, Label, WrapFor};
+    use crate::keys::token;
     use crate::seal::cipher::{self, Audience};
     use crate::seal::envelope::Envelope;
     use sha2::{Digest, Sha256};
@@ -1250,6 +1407,299 @@ mod seal_crypto_api {
         let thumb = flag(&o, "thumb")?;
         let blob = bytes(&o, "blob")?;
         Ok(js(&enc::b64(&cipher::file_open(&f, thumb, &blob).map_err(code_err)?)))
+    }
+
+    // ---- stage 1's MACs, signatures and tags (docs/ENCRYPTION.md §4.1, §4.8, §4.9) ----
+
+    /// `"self"` or `"chain"`: which key signs a root statement.
+    fn signer_arg(o: &Value) -> Result<root::Signer, String> {
+        match o.get("signer").and_then(Value::as_str) {
+            Some("self") => Ok(root::Signer::SelfKey),
+            Some("chain") => Ok(root::Signer::Previous),
+            _ => Err(bad_input()),
+        }
+    }
+
+    /// A `key.token`'s fields as these entry points take them (the record's own strings).
+    struct TokenArgs {
+        account: String,
+        token_id: String,
+        root: String,
+        ring: String,
+        revoked: bool,
+    }
+
+    impl TokenArgs {
+        fn read(o: &Value) -> Result<TokenArgs, String> {
+            Ok(TokenArgs {
+                account: text(o, "account")?,
+                token_id: text(o, "token_id")?,
+                root: text(o, "root")?,
+                ring: text(o, "ring")?,
+                revoked: flag(o, "revoked")?,
+            })
+        }
+
+        fn record(&self) -> token::TokenRecord<'_> {
+            token::TokenRecord { token_id: &self.token_id, root: &self.root, ring: &self.ring, revoked: self.revoked }
+        }
+    }
+
+    /// A `key.recovery`'s fields as these entry points take them.
+    struct RecoveryArgs {
+        account: String,
+        rid: String,
+        kind: recovery::Kind,
+        public_spki: Vec<u8>,
+        private: String,
+        threshold: Option<u8>,
+        holders: Vec<String>,
+    }
+
+    impl RecoveryArgs {
+        fn read(o: &Value) -> Result<RecoveryArgs, String> {
+            let threshold = match o.get("threshold") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(u8::try_from(v.as_u64().ok_or_else(bad_input)?).map_err(|_| bad_input())?),
+            };
+            let holders = match o.get("holders") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(_) => texts(o, "holders")?,
+            };
+            Ok(RecoveryArgs {
+                account: text(o, "account")?,
+                rid: text(o, "rid")?,
+                kind: recovery::Kind::parse(&text(o, "kind")?).map_err(|_| bad_input())?,
+                public_spki: bytes(o, "public_spki")?,
+                private: text(o, "private")?,
+                threshold,
+                holders,
+            })
+        }
+
+        fn record(&self) -> recovery::RecoveryRecord<'_> {
+            recovery::RecoveryRecord {
+                rid: &self.rid,
+                kind: self.kind,
+                public_spki: &self.public_spki,
+                private: &self.private,
+                threshold: self.threshold,
+                holders: &self.holders,
+            }
+        }
+    }
+
+    /// A comparison code's 10 secret bytes.
+    fn code_arg(o: &Value) -> Result<[u8; approve::CODE_BYTES], String> {
+        let a = enc::unb64_arr::<{ approve::CODE_BYTES }>(&text(o, "a")?, "a").map_err(code_err)?;
+        Ok(a)
+    }
+
+    /// A `key.root`'s `mac`: the root's object plus `kmac`, `roster` and `revoked` (§4.9).
+    pub fn seal_root_mac(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let a = RootArgs::read(&o)?;
+        let kmac = bytes(&o, "kmac")?;
+        let (r, rev) = (roster(&o, "roster")?, texts(&o, "revoked")?);
+        a.record().mac(&kmac, &r, &rev).map_err(code_err)
+    }
+
+    /// Whether a root's `mac` is the one this record makes: `false` for a changed field, another
+    /// key, or a reordered roster (§4.9).
+    pub fn seal_root_mac_check(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let a = RootArgs::read(&o)?;
+        let kmac = bytes(&o, "kmac")?;
+        let (r, rev) = (roster(&o, "roster")?, texts(&o, "revoked")?);
+        let tag = tag_arg(&o, "tag")?;
+        Ok(js(&a.record().mac_verifies(&kmac, &r, &rev, &tag).map_err(code_err)?))
+    }
+
+    /// A root's `self` or `chain`: `{"statement", "sig"}` (§4.9). `signer` picks the key's purpose
+    /// and epoch, so `chain` states `epoch - 1` (and has none at epoch 1).
+    pub fn seal_root_sig(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let a = RootArgs::read(&o)?;
+        let signer = signer_arg(&o)?;
+        let key = bytes(&o, "signing_pkcs8")?;
+        let rec = a.record();
+        let statement = rec.sig_statement_for(signer).map_err(code_err)?;
+        let sig = rec.sign(signer, &key).map_err(code_err)?;
+        Ok(js(&serde_json::json!({"statement": enc::b64(&statement), "sig": sig})))
+    }
+
+    /// Whether a root signature verifies under `signing_spki` (§4.9); a well-formed one over
+    /// another statement is `false`.
+    pub fn seal_root_sig_check(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let a = RootArgs::read(&o)?;
+        let signer = signer_arg(&o)?;
+        let spki = bytes(&o, "signing_spki")?;
+        let sig = tag_arg(&o, "sig")?;
+        Ok(js(&a.record().sig_verifies(signer, &spki, &sig).map_err(code_err)?))
+    }
+
+    /// A `key.device`'s `mac`: `{"account","device_id","seal_spki","kmac"}` (§4.9, purpose
+    /// `device`).
+    pub fn seal_device_mac(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let (account, device_id) = (text(&o, "account")?, text(&o, "device_id")?);
+        let spki = bytes(&o, "seal_spki")?;
+        let kmac = bytes(&o, "kmac")?;
+        device::SealKeyStatement { device_id: &device_id, seal_spki: &spki }.mac(&kmac, &account).map_err(code_err)
+    }
+
+    /// Whether a `key.device`'s `mac` is the one this record makes.
+    pub fn seal_device_mac_check(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let (account, device_id) = (text(&o, "account")?, text(&o, "device_id")?);
+        let spki = bytes(&o, "seal_spki")?;
+        let kmac = bytes(&o, "kmac")?;
+        let tag = tag_arg(&o, "tag")?;
+        Ok(js(&device::SealKeyStatement { device_id: &device_id, seal_spki: &spki }
+            .mac_verifies(&kmac, &account, &tag)
+            .map_err(code_err)?))
+    }
+
+    /// The `link` tag of §4.9: `{"account","device_id","seal_spki","link_secret"}` gives 43
+    /// characters, keyed by `HKDF(L, "chorus/v1/link")` where `L` is the Link's 16-byte secret.
+    pub fn seal_linked(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let (account, device_id) = (text(&o, "account")?, text(&o, "device_id")?);
+        let spki = bytes(&o, "seal_spki")?;
+        let link = bytes(&o, "link_secret")?;
+        device::LinkTag { account: &account, device_id: &device_id, seal_spki: &spki }.tag(&link).map_err(code_err)
+    }
+
+    /// Whether a `link` tag is this device's under that Link secret.
+    pub fn seal_linked_check(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let (account, device_id) = (text(&o, "account")?, text(&o, "device_id")?);
+        let spki = bytes(&o, "seal_spki")?;
+        let link = bytes(&o, "link_secret")?;
+        let tag = tag_arg(&o, "tag")?;
+        Ok(js(&device::LinkTag { account: &account, device_id: &device_id, seal_spki: &spki }
+            .tag_verifies(&link, &tag)
+            .map_err(code_err)?))
+    }
+
+    /// `seal_sig` (§4.1): `{"device_id","seal_spki","device_pkcs8"}` gives `{"statement", "sig"}`,
+    /// the text the device key signed and its `r ‖ s`.
+    pub fn seal_seal_sig(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let device_id = text(&o, "device_id")?;
+        let spki = bytes(&o, "seal_spki")?;
+        let key = bytes(&o, "device_pkcs8")?;
+        let s = device::SealSig { device_id: &device_id, seal_spki: &spki };
+        let text = s.text().map_err(code_err)?;
+        let sig = s.sign(&key).map_err(code_err)?;
+        Ok(js(&serde_json::json!({"statement": text, "sig": sig})))
+    }
+
+    /// Whether `seal_sig` verifies under the device's own `device_spki` (§4.1).
+    pub fn seal_seal_sig_check(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let device_id = text(&o, "device_id")?;
+        let spki = bytes(&o, "seal_spki")?;
+        let dev = bytes(&o, "device_spki")?;
+        let sig = tag_arg(&o, "sig")?;
+        Ok(js(&device::SealSig { device_id: &device_id, seal_spki: &spki }.verifies(&dev, &sig).map_err(code_err)?))
+    }
+
+    /// A `key.token`'s `mac`: `{"account","token_id","root","ring","revoked","kmac"}` (§4.9).
+    pub fn seal_token_mac(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let rec = TokenArgs::read(&o)?;
+        let kmac = bytes(&o, "kmac")?;
+        rec.record().mac(&kmac, &rec.account).map_err(code_err)
+    }
+
+    /// Whether a `key.token`'s `mac` is the one this record makes.
+    pub fn seal_token_mac_check(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let rec = TokenArgs::read(&o)?;
+        let kmac = bytes(&o, "kmac")?;
+        let tag = tag_arg(&o, "tag")?;
+        Ok(js(&rec.record().mac_verifies(&kmac, &rec.account, &tag).map_err(code_err)?))
+    }
+
+    /// A `key.recovery`'s `mac` (§4.9).
+    pub fn seal_recovery_mac(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let rec = RecoveryArgs::read(&o)?;
+        let kmac = bytes(&o, "kmac")?;
+        rec.record().mac(&kmac, &rec.account).map_err(code_err)
+    }
+
+    /// Whether a `key.recovery`'s `mac` is the one this record makes.
+    pub fn seal_recovery_mac_check(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let rec = RecoveryArgs::read(&o)?;
+        let kmac = bytes(&o, "kmac")?;
+        let tag = tag_arg(&o, "tag")?;
+        Ok(js(&rec.record().mac_verifies(&kmac, &rec.account, &tag).map_err(code_err)?))
+    }
+
+    /// The `approve` tag (§4.9): `{"a","account","device_id","seal_spki"}`, 43 characters.
+    pub fn seal_approve(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let ka = approve::key(&code_arg(&o)?);
+        let (account, device_id) = (text(&o, "account")?, text(&o, "device_id")?);
+        let spki = bytes(&o, "seal_spki")?;
+        approve::ApproveTag { account: &account, device_id: &device_id, seal_spki: &spki }.tag(&ka).map_err(code_err)
+    }
+
+    /// Whether an `approve` tag is this device's under that code (`false` for another code).
+    pub fn seal_approve_check(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let ka = approve::key(&code_arg(&o)?);
+        let tag = tag_arg(&o, "tag")?;
+        let (account, device_id) = (text(&o, "account")?, text(&o, "device_id")?);
+        let spki = bytes(&o, "seal_spki")?;
+        let t = approve::ApproveTag { account: &account, device_id: &device_id, seal_spki: &spki };
+        Ok(js(&t.tag_verifies(&ka, &tag).map_err(code_err)?))
+    }
+
+    /// The `request` tag of §4.9, one per holder: the `approve` object plus `holder`.
+    pub fn seal_request(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let ka = approve::key(&code_arg(&o)?);
+        let (account, device_id, holder) = (text(&o, "account")?, text(&o, "device_id")?, text(&o, "holder")?);
+        let spki = bytes(&o, "seal_spki")?;
+        let t = approve::RequestTag { account: &account, device_id: &device_id, seal_spki: &spki, holder: &holder };
+        t.tag(&ka).map_err(code_err)
+    }
+
+    /// Whether a `request` tag is this holder's under that code.
+    pub fn seal_request_check(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let ka = approve::key(&code_arg(&o)?);
+        let tag = tag_arg(&o, "tag")?;
+        let (account, device_id, holder) = (text(&o, "account")?, text(&o, "device_id")?, text(&o, "holder")?);
+        let spki = bytes(&o, "seal_spki")?;
+        let t = approve::RequestTag { account: &account, device_id: &device_id, seal_spki: &spki, holder: &holder };
+        Ok(js(&t.tag_verifies(&ka, &tag).map_err(code_err)?))
+    }
+
+    /// The `proof` tag of §4.9: `{"a","account","device_id","root_kid","sign_spki"}`.
+    pub fn seal_proof(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let ka = approve::key(&code_arg(&o)?);
+        let (account, device_id, root_kid) = (text(&o, "account")?, text(&o, "device_id")?, text(&o, "root_kid")?);
+        let spki = bytes(&o, "sign_spki")?;
+        let t = approve::ProofTag { account: &account, device_id: &device_id, root_kid: &root_kid, sign_spki: &spki };
+        t.tag(&ka).map_err(code_err)
+    }
+
+    /// Whether a `proof` tag is this approval's under that code (`false` for another root).
+    pub fn seal_proof_check(input_json: &str) -> Result<String, String> {
+        let o = in_obj(input_json)?;
+        let ka = approve::key(&code_arg(&o)?);
+        let tag = tag_arg(&o, "tag")?;
+        let (account, device_id, root_kid) = (text(&o, "account")?, text(&o, "device_id")?, text(&o, "root_kid")?);
+        let spki = bytes(&o, "sign_spki")?;
+        let t = approve::ProofTag { account: &account, device_id: &device_id, root_kid: &root_kid, sign_spki: &spki };
+        Ok(js(&t.tag_verifies(&ka, &tag).map_err(code_err)?))
     }
 }
 

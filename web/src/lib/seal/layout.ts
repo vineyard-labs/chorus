@@ -190,3 +190,65 @@ export async function sealBound(
     json<[string, BoundValue][]>,
   );
 }
+
+// ---- stage 1's statements (ENCRYPTION.md §4.1, §4.2, §4.8, §4.9) ----
+//
+// The ones that need no cipher, from the wasm export of `chorus_core::api`: the statements, the
+// recovery secret's framing, the comparison code's text and the fingerprint. The MACs, signatures
+// and tags are WebCrypto's, in `./stage1`.
+
+/** A root's one statement, base64url (§4.9). */
+export async function sealRootFields(input: Record<string, unknown>): Promise<string> {
+  return call(() => wasm.sealRootFields(JSON.stringify(input)), json<string>);
+}
+
+/** The statement a `link` tag covers (§4.9), base64url. */
+export async function sealLinkedStatement(input: {
+  account: string;
+  device_id: string;
+  seal_spki: string;
+}): Promise<string> {
+  return call(() => wasm.sealLinkedStatement(JSON.stringify(input)), json<string>);
+}
+
+/** The text `seal_sig` signs (§4.1). */
+export async function sealSealSigInput(input: { device_id: string; seal_spki: string }): Promise<string> {
+  return call(() => wasm.sealSealSigInput(JSON.stringify(input)), json<string>);
+}
+
+/** The recovery secret of §4.9, base64url. */
+export async function sealRecoverySecret(input: {
+  account: string;
+  anchor_epoch: number;
+  sign_spki: string;
+  private_pkcs8: string;
+}): Promise<string> {
+  return call(() => wasm.sealRecoverySecret(JSON.stringify(input)), json<string>);
+}
+
+/** A recovery secret back to its four parts (§4.9). */
+export interface RecoverySecretParts {
+  account: string;
+  anchor_epoch: number;
+  sign_spki: string;
+  private_pkcs8: string;
+}
+
+export async function sealRecoverySecretDecode(secretB64: string): Promise<RecoverySecretParts> {
+  return call(() => wasm.sealRecoverySecretDecode(secretB64), json<RecoverySecretParts>);
+}
+
+/** The comparison code's 10 secret bytes as a person reads them (§4.9). */
+export async function sealApproveCode(input: { a: string }): Promise<string> {
+  return call(() => wasm.sealApproveCode(JSON.stringify(input)), json<string>);
+}
+
+/** A typed comparison code back to its 10 bytes (§4.9). */
+export async function sealApproveCodeDecode(typed: string): Promise<string> {
+  return call(() => wasm.sealApproveCodeDecode(typed), json<string>);
+}
+
+/** A pinned signing key's fingerprint, 12 groups of five digits (§4.7). */
+export async function sealFingerprint(input: { account: string; sign_spki: string }): Promise<string[]> {
+  return call(() => wasm.sealFingerprint(JSON.stringify(input)), json<string[]>);
+}

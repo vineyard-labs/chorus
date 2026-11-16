@@ -42,22 +42,31 @@ export { open, seal, sealMulti } from './envelope';
 export { eciesUnwrap, eciesWrap, importPublicKey, sign, verify } from './device';
 
 // The layouts: associated data, padding, envelope parsing, statements, ids, codes, Shamir, the
-// classes and bound values of a sealed path (§2.1, §2.2, §3.3), and the file plan.
+// classes and bound values of a sealed path (§2.1, §2.2, §3.3), the file plan, and stage 1's
+// statements that need no cipher (§4.1, §4.2, §4.8, §4.9).
 export {
   sealAd,
+  sealApproveCode,
+  sealApproveCodeDecode,
   sealBound,
   sealClasses,
   sealClassify,
   sealCoordinates,
   sealEnvelopeCheck,
   sealFilePlan,
+  sealFingerprint,
   sealIsPaddedLen,
   sealKidPublic,
+  sealLinkedStatement,
   sealMacStatement,
   sealPad,
   sealPaddedLen,
   sealRecoveryCode,
   sealRecoveryCodeDecode,
+  sealRecoverySecret,
+  sealRecoverySecretDecode,
+  sealRootFields,
+  sealSealSigInput,
   sealShamirCombine,
   sealShamirSplit,
   sealSigStatement,
@@ -66,6 +75,7 @@ export {
 } from './layout';
 export type {
   BoundValue,
+  RecoverySecretParts,
   SealAdInput,
   SealClassified,
   SealClassRow,
@@ -74,6 +84,31 @@ export type {
   SealFilePlanChunk,
   SealOpInput,
 } from './layout';
+
+// Stage 1's MACs, signatures and tags, in WebCrypto (§4.1, §4.2, §4.8, §4.9).
+export {
+  sealApprove,
+  sealApproveCheck,
+  sealDeviceMac,
+  sealDeviceMacCheck,
+  sealLinked,
+  sealLinkedCheck,
+  sealProof,
+  sealProofCheck,
+  sealRecoveryMac,
+  sealRecoveryMacCheck,
+  sealRequest,
+  sealRequestCheck,
+  sealRootMac,
+  sealRootMacCheck,
+  sealRootSig,
+  sealRootSigCheck,
+  sealSealSig,
+  sealSealSigCheck,
+  sealTokenMac,
+  sealTokenMacCheck,
+} from './stage1';
+export type { Roster, RootInput, Signer } from './stage1';
 
 export interface WrapInput {
   key: SealKey;

@@ -1,0 +1,580 @@
+// Stage 1's records on the web (ENCRYPTION.md §4.1, §4.2, §4.8, §4.9): the root, device, token,
+// recovery, approval and link statements, their MACs and signatures, the comparison code's text,
+// the recovery secret's framing and the fingerprint.
+//
+// Written from the document, not from the Rust code: `keys/root.rs` and its siblings in core build
+// the same bytes with the same primitives, and `fixtures/crypto/`'s stage 1 vectors are what proves
+// the two agree. A statement is pure bytes (§4.9's `lp`, `ls`, the frames); a MAC, a signature or a
+// tag uses WebCrypto here and `p256`/`hmac` there.
+//
+// Nothing here keeps a key: the caller passes the key it holds (32 raw bytes for a MAC's key, the
+// PKCS#8 of a signing key for a signature), and the module derives what it needs per call.
+
+import { b64, concat, lp, lpText, ls, u16be, u32be, u8, unb64, utf8 } from './bytes';
+import type { Bytes } from './bytes';
+import {
+  canonicalSpki,
+  hkdf,
+  hmacSha256,
+  importHmacKey,
+  importSigningPrivate,
+  importSigningPublic,
+  macMatches,
+  signWith,
+  sigStatement,
+  verifyWith,
+  macStatement,
+} from './crypto';
+import { SealError } from './errors';
+
+/** The root fields of a statement (§4.9): what `self`, `chain` and the MAC all cover first. */
+export interface RootInput {
+  account: string;
+  epoch: number;
+  kid: string;
+  p: string;
+  /** base64url of `SPKI(Xₑ)`. */
+  exchange_spki: string;
+  /** base64url of `SPKI(Gₑ)`. */
+  sign_spki: string;
+  reason: string;
+  /** The writing device's HLC, its 26-character text. */
+  at: string;
+}
+
+/** `u32be(epoch) lp(kid) lp(p) lp(SPKI(Xₑ)) lp(SPKI(Gₑ)) lp(reason) lp(at)`. */
+export function rootFields(o: RootInput): Bytes {
+  return concat(
+    u32be(o.epoch),
+    lpText(o.kid),
+    lpText(o.p),
+    lp(canonicalSpki(unb64(o.exchange_spki))),
+    lp(canonicalSpki(unb64(o.sign_spki))),
+    lpText(o.reason),
+    lpText(o.at),
+  );
+}
+
+/** A roster entry: the name a root is wrapped to and the id of the key its wrap is addressed to. */
+export type Roster = [string, string][];
+
+/**
+ * The root MAC statement (§4.9): the fields, then the roster **in the record's order**, then
+ * `revoked` sorted. A reordered roster is another statement; a reordered `revoked` is not.
+ */
+export function rootMacStatement(o: RootInput, roster: Roster, revoked: string[]): Bytes {
+  const head = concat(u16be(roster.length), ...roster.map(([to, kid]) => concat(lpText(to), lpText(kid))));
+  return macStatement('root', o.account, concat(rootFields(o), head, ls(sortedTexts(revoked))));
+}
+
+/** Bytewise ascending, as §4.9's `ls(…, sorted)` means (JS's default sort compares UTF-16 units). */
+function sortedTexts(xs: string[]): string[] {
+  return [...xs].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+/** The comparison code's 16 Crockford characters, grouped `XXXX-XXXX-XXXX-XXXX` (§4.9). */
+export function codeText(a: Bytes): string {
+  if (a.length !== 10) throw new SealError('bad_length');
+  return group4(crockford(a));
+}
+
+/** A typed comparison code back to its 10 secret bytes; `bad_code` when it is not one. */
+export function codeBytes(typed: string): Bytes {
+  return uncrockford(typed, 10);
+}
+
+const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+
+/** Crockford base32, bits most significant first (§4.9). */
+function crockford(x: Bytes): string {
+  let bits = '';
+  for (const b of x) bits += b.toString(2).padStart(8, '0');
+  bits += '0'.repeat((5 - (bits.length % 5)) % 5);
+  let out = '';
+  for (let i = 0; i < bits.length; i += 5) out += CROCKFORD[Number.parseInt(bits.slice(i, i + 5), 2)];
+  return out;
+}
+
+/** Decode what a person types: case, spaces and hyphens ignored, `I`/`L` as 1 and `O` as 0. */
+function uncrockford(typed: string, n: number): Bytes {
+  const symbols: number[] = [];
+  for (const ch of typed.toUpperCase()) {
+    if (ch === ' ' || ch === '-') continue;
+    const c = ch === 'I' || ch === 'L' ? '1' : ch === 'O' ? '0' : ch;
+    const v = CROCKFORD.indexOf(c);
+    if (v < 0) throw new SealError('bad_code');
+    symbols.push(v);
+  }
+  if (symbols.length !== Math.ceil((n * 8) / 5)) throw new SealError('bad_code');
+  let bits = '';
+  for (const v of symbols) bits += v.toString(2).padStart(5, '0');
+  if (bits.slice(n * 8).includes('1')) throw new SealError('bad_code'); // the spare bits must be zero
+  const out = new Uint8Array(n);
+  for (let i = 0; i < n; i++) out[i] = Number.parseInt(bits.slice(i * 8, i * 8 + 8), 2);
+  return out;
+}
+
+/** `XXXX-XXXX-…`: a hyphen every four characters. */
+function group4(s: string): string {
+  return (s.match(/.{1,4}/g) ?? []).join('-');
+}
+
+/** `"chorus-fingerprint/1" 0x00 lp(account id) lp(SPKI(G))`, hashed by SHA-512 (§4.7). */
+export async function sealFingerprint(o: { account: string; sign_spki: string }): Promise<string[]> {
+  const input = concat(utf8('chorus-fingerprint/1'), u8(0), lpText(o.account), lp(canonicalSpki(unb64(o.sign_spki))));
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-512', input));
+  const out: string[] = [];
+  for (let i = 0; i < 12; i++) {
+    let n = 0n;
+    for (const b of digest.subarray(5 * i, 5 * i + 5)) n = (n << 8n) | BigInt(b);
+    out.push((n % 100000n).toString().padStart(5, '0'));
+  }
+  return out;
+}
+
+/** The recovery secret of §4.9: `"chorus-recovery-key/1" 0x00 lp(account) u32be(e₀) lp(SPKI) lp(PKCS#8)`. */
+export function recoverySecret(o: {
+  account: string;
+  anchor_epoch: number;
+  sign_spki: string;
+  private_pkcs8: string;
+}): string {
+  const pkcs8 = unb64(o.private_pkcs8);
+  if (pkcs8.length === 0) throw new SealError('bad_length');
+  return b64(
+    concat(
+      utf8('chorus-recovery-key/1'),
+      u8(0),
+      lpText(o.account),
+      u32be(o.anchor_epoch),
+      lp(canonicalSpki(unb64(o.sign_spki))),
+      lp(pkcs8),
+    ),
+  );
+}
+
+/** A recovery secret back to its four parts; a wrong label, a truncation or a trailing byte is `bad_input`. */
+export function recoverySecretDecode(secretB64: string): {
+  account: string;
+  anchor_epoch: number;
+  sign_spki: string;
+  private_pkcs8: string;
+} {
+  const b = unb64(secretB64);
+  let at = 0;
+  const take = (n: number): Bytes => {
+    if (at + n > b.length) throw new SealError('bad_length');
+    const out = b.subarray(at, at + n);
+    at += n;
+    return out;
+  };
+  const len16 = (): number => {
+    const v = take(2);
+    return (v[0] << 8) | v[1];
+  };
+  const label = utf8('chorus-recovery-key/1');
+  for (const want of label) if (take(1)[0] !== want) throw new SealError('bad_input');
+  if (take(1)[0] !== 0) throw new SealError('bad_input');
+  const accountBytes = take(len16());
+  let account: string;
+  try {
+    account = new TextDecoder('utf-8', { fatal: true }).decode(accountBytes);
+  } catch {
+    throw new SealError('bad_input');
+  }
+  const e = take(4);
+  const sign = take(len16());
+  const pkcs8 = take(len16());
+  if (at !== b.length) throw new SealError('bad_input');
+  canonicalSpki(sign);
+  if (pkcs8.length === 0) throw new SealError('bad_length');
+  return {
+    account,
+    anchor_epoch: (e[0] << 24) | (e[1] << 16) | (e[2] << 8) | e[3],
+    sign_spki: b64(sign),
+    private_pkcs8: b64(pkcs8),
+  };
+}
+
+/** The text `seal_sig` signs (§4.1): `"chorus-seal-key\n" + device_id + "\n" + b64(SPKI(seal key))`. */
+export function sealSigInput(o: { device_id: string; seal_spki: string }): string {
+  const spki = canonicalSpki(unb64(o.seal_spki));
+  return `chorus-seal-key\n${o.device_id}\n${b64(spki)}`;
+}
+
+/** The tag of a statement under an HMAC key, 43 characters. */
+async function tagOf(key: Bytes, statement: Bytes): Promise<string> {
+  return b64(await hmacSha256(await importHmacKey(key), statement));
+}
+
+/** Whether a tag is that statement's under that key. */
+async function tagMatches(key: Bytes, statement: Bytes, tagB64: string): Promise<boolean> {
+  return macMatches(await importHmacKey(key), statement, unb64(tagB64));
+}
+
+// ---- the entry points, one per `chorus_core::api` function (same arguments, same answers) ----
+
+/** `seal_root_fields`: the root fields, base64url (§4.9). */
+export async function sealRootFields(o: RootInput): Promise<string> {
+  return b64(rootFields(o));
+}
+
+/** `seal_root_mac`: the `root` MAC over the fields, the roster and `revoked` (§4.9). */
+export async function sealRootMac(o: RootInput & { kmac: string; roster: Roster; revoked: string[] }): Promise<string> {
+  return b64(await hmacSha256(await importHmacKey(unb64(o.kmac)), rootMacStatement(o, o.roster, o.revoked)));
+}
+
+/** `seal_root_mac_check`: whether a tag is this root's MAC under that key. */
+export async function sealRootMacCheck(
+  o: RootInput & { kmac: string; roster: Roster; revoked: string[]; tag: string },
+): Promise<boolean> {
+  return tagMatches(unb64(o.kmac), rootMacStatement(o, o.roster, o.revoked), o.tag);
+}
+
+/** The two signature purposes of a root statement (§4.9). */
+export type Signer = 'self' | 'chain';
+
+function signerPurpose(signer: Signer, epoch: number): { purpose: string; e: number } {
+  if (signer === 'self') return { purpose: 'root-self', e: epoch };
+  if (epoch < 2) throw new SealError('bad_input');
+  return { purpose: 'root', e: epoch - 1 };
+}
+
+/** `seal_root_sig`: `{statement, sig}` for `self` or `chain` (§4.9). */
+export async function sealRootSig(
+  o: RootInput & { signer: Signer; signing_pkcs8: string },
+): Promise<{ statement: string; sig: string }> {
+  const { purpose, e } = signerPurpose(o.signer, o.epoch);
+  const statement = sigStatement(purpose, o.account, e, rootFields(o));
+  const key = await importSigningPrivate(unb64(o.signing_pkcs8));
+  return { statement: b64(statement), sig: b64(await signWith(key, statement)) };
+}
+
+/** `seal_root_sig_check`: whether a signature is this record's under that key. */
+export async function sealRootSigCheck(
+  o: RootInput & { signer: Signer; signing_spki: string; sig: string },
+): Promise<boolean> {
+  const { purpose, e } = signerPurpose(o.signer, o.epoch);
+  const statement = sigStatement(purpose, o.account, e, rootFields(o));
+  const key = await importSigningPublic(canonicalSpki(unb64(o.signing_spki)));
+  return verifyWith(key, statement, unb64(o.sig));
+}
+
+/** `seal_device_mac`: the `device` MAC over the device id and the seal key's SPKI (§4.9). */
+export async function sealDeviceMac(o: {
+  account: string;
+  device_id: string;
+  seal_spki: string;
+  kmac: string;
+}): Promise<string> {
+  const statement = macStatement(
+    'device',
+    o.account,
+    concat(lpText(o.device_id), lp(canonicalSpki(unb64(o.seal_spki)))),
+  );
+  return b64(await hmacSha256(await importHmacKey(unb64(o.kmac)), statement));
+}
+
+/** `seal_device_mac_check`: whether a tag is this record's MAC. */
+export async function sealDeviceMacCheck(o: {
+  account: string;
+  device_id: string;
+  seal_spki: string;
+  kmac: string;
+  tag: string;
+}): Promise<boolean> {
+  const statement = macStatement(
+    'device',
+    o.account,
+    concat(lpText(o.device_id), lp(canonicalSpki(unb64(o.seal_spki)))),
+  );
+  return macMatches(await importHmacKey(unb64(o.kmac)), statement, unb64(o.tag));
+}
+
+/** The statement the `link` tag covers (§4.9), without the link key. */
+export function linkedStatement(o: { account: string; device_id: string; seal_spki: string }): Bytes {
+  return concat(
+    utf8('chorus-linked/1'),
+    u8(0),
+    lpText(o.account),
+    lpText(o.device_id),
+    lp(canonicalSpki(unb64(o.seal_spki))),
+  );
+}
+
+/** `seal_linked_statement`: those bytes, base64url. */
+export async function sealLinkedStatement(o: { account: string; device_id: string; seal_spki: string }): Promise<string> {
+  return b64(linkedStatement(o));
+}
+
+/** `seal_linked`: the tag under `HKDF(L, "chorus/v1/link")` (§4.9). */
+export async function sealLinked(o: {
+  account: string;
+  device_id: string;
+  seal_spki: string;
+  link_secret: string;
+}): Promise<string> {
+  const key = await hkdf(unb64(o.link_secret), 'chorus/v1/link');
+  return b64(await hmacSha256(await importHmacKey(key), linkedStatement(o)));
+}
+
+/** `seal_linked_check`: whether that Link secret made the tag. */
+export async function sealLinkedCheck(o: {
+  account: string;
+  device_id: string;
+  seal_spki: string;
+  link_secret: string;
+  tag: string;
+}): Promise<boolean> {
+  const key = await hkdf(unb64(o.link_secret), 'chorus/v1/link');
+  return macMatches(await importHmacKey(key), linkedStatement(o), unb64(o.tag));
+}
+
+/** `seal_seal_sig_input`: the text the device key signs (§4.1). */
+export async function sealSealSigInput(o: { device_id: string; seal_spki: string }): Promise<string> {
+  return sealSigInput(o);
+}
+
+/** `seal_seal_sig`: `{statement, sig}` for the device's seal key (§4.1). */
+export async function sealSealSig(o: {
+  device_id: string;
+  seal_spki: string;
+  device_pkcs8: string;
+}): Promise<{ statement: string; sig: string }> {
+  const statement = sealSigInput(o);
+  const key = await importSigningPrivate(unb64(o.device_pkcs8));
+  return { statement, sig: b64(await signWith(key, utf8(statement))) };
+}
+
+/** `seal_seal_sig_check`: whether the device's own key made it. */
+export async function sealSealSigCheck(o: {
+  device_id: string;
+  seal_spki: string;
+  device_spki: string;
+  sig: string;
+}): Promise<boolean> {
+  const key = await importSigningPublic(canonicalSpki(unb64(o.device_spki)));
+  return verifyWith(key, utf8(sealSigInput(o)), unb64(o.sig));
+}
+
+/** The `token` MAC statement (§4.9). */
+export function tokenMacStatement(o: {
+  account: string;
+  token_id: string;
+  root: string;
+  ring: string;
+  revoked: boolean;
+}): Bytes {
+  return macStatement('token', o.account, concat(lpText(o.token_id), lpText(o.root), lpText(o.ring), u8(o.revoked ? 1 : 0)));
+}
+
+/** `seal_token_mac`: id, root kid, the wrapped ring and the revoked byte (§4.9). */
+export async function sealTokenMac(o: {
+  account: string;
+  token_id: string;
+  root: string;
+  ring: string;
+  revoked: boolean;
+  kmac: string;
+}): Promise<string> {
+  return b64(await hmacSha256(await importHmacKey(unb64(o.kmac)), tokenMacStatement(o)));
+}
+
+/** `seal_token_mac_check`: whether a tag is this record's MAC. */
+export async function sealTokenMacCheck(o: {
+  account: string;
+  token_id: string;
+  root: string;
+  ring: string;
+  revoked: boolean;
+  kmac: string;
+  tag: string;
+}): Promise<boolean> {
+  return macMatches(await importHmacKey(unb64(o.kmac)), tokenMacStatement(o), unb64(o.tag));
+}
+
+/** The `recovery` MAC statement (§4.9). */
+export function recoveryMacStatement(o: {
+  account: string;
+  rid: string;
+  kind: string;
+  public_spki: string;
+  private: string;
+  threshold?: number | null;
+  holders?: string[] | null;
+}): Bytes {
+  if (o.kind !== 'code' && o.kind !== 'shares') throw new SealError('bad_input');
+  return macStatement(
+    'recovery',
+    o.account,
+    concat(
+      lpText(o.rid),
+      lpText(o.kind),
+      lp(canonicalSpki(unb64(o.public_spki))),
+      lpText(o.private),
+      u8(o.threshold ?? 0),
+      ls(sortedTexts(o.holders ?? [])),
+    ),
+  );
+}
+
+/** `seal_recovery_mac`: a recovery record's MAC (§4.9). */
+export async function sealRecoveryMac(o: {
+  account: string;
+  rid: string;
+  kind: string;
+  public_spki: string;
+  private: string;
+  threshold?: number | null;
+  holders?: string[] | null;
+  kmac: string;
+}): Promise<string> {
+  return b64(await hmacSha256(await importHmacKey(unb64(o.kmac)), recoveryMacStatement(o)));
+}
+
+/** `seal_recovery_mac_check`: whether a tag is this record's MAC. */
+export async function sealRecoveryMacCheck(o: {
+  account: string;
+  rid: string;
+  kind: string;
+  public_spki: string;
+  private: string;
+  threshold?: number | null;
+  holders?: string[] | null;
+  kmac: string;
+  tag: string;
+}): Promise<boolean> {
+  return macMatches(await importHmacKey(unb64(o.kmac)), recoveryMacStatement(o), unb64(o.tag));
+}
+
+/** `seal_recovery_secret`: the recovery secret of §4.9, base64url. */
+export async function sealRecoverySecret(o: {
+  account: string;
+  anchor_epoch: number;
+  sign_spki: string;
+  private_pkcs8: string;
+}): Promise<string> {
+  return recoverySecret(o);
+}
+
+/** `seal_recovery_secret_decode`: the four parts back. */
+export async function sealRecoverySecretDecode(secretB64: string): Promise<{
+  account: string;
+  anchor_epoch: number;
+  sign_spki: string;
+  private_pkcs8: string;
+}> {
+  return recoverySecretDecode(secretB64);
+}
+
+/** `seal_approve_code`: the 10 secret bytes as a person reads them (§4.9). */
+export async function sealApproveCode(o: { a: string }): Promise<string> {
+  return codeText(unb64(o.a));
+}
+
+/** `seal_approve_code_decode`: a typed code back to its bytes. */
+export async function sealApproveCodeDecode(typed: string): Promise<string> {
+  return b64(codeBytes(typed));
+}
+
+/** `Ka = HKDF(a, "chorus/v1/approve")` (§4.9). */
+async function approveKey(a: string): Promise<Bytes> {
+  return hkdf(unb64(a), 'chorus/v1/approve');
+}
+
+/** The `approve` statement (§4.9). */
+function approveStatement(o: { account: string; device_id: string; seal_spki: string }): Bytes {
+  return concat(
+    utf8('chorus-approve/1'),
+    u8(0),
+    lpText(o.account),
+    lpText(o.device_id),
+    lp(canonicalSpki(unb64(o.seal_spki))),
+  );
+}
+
+/** `seal_approve`: the tag under that code (§4.9). */
+export async function sealApprove(o: { a: string; account: string; device_id: string; seal_spki: string }): Promise<string> {
+  return tagOf(await approveKey(o.a), approveStatement(o));
+}
+
+/** `seal_approve_check`: whether that code made the tag. */
+export async function sealApproveCheck(o: {
+  a: string;
+  account: string;
+  device_id: string;
+  seal_spki: string;
+  tag: string;
+}): Promise<boolean> {
+  return tagMatches(await approveKey(o.a), approveStatement(o), o.tag);
+}
+
+/** The `request` statement, the holder's account id last (§4.9). */
+function requestStatement(o: { account: string; device_id: string; seal_spki: string; holder: string }): Bytes {
+  return concat(
+    utf8('chorus-recovery-request/1'),
+    u8(0),
+    lpText(o.account),
+    lpText(o.device_id),
+    lp(canonicalSpki(unb64(o.seal_spki))),
+    lpText(o.holder),
+  );
+}
+
+/** `seal_request`: the tag one holder checks (§4.9). */
+export async function sealRequest(o: {
+  a: string;
+  account: string;
+  device_id: string;
+  seal_spki: string;
+  holder: string;
+}): Promise<string> {
+  return tagOf(await approveKey(o.a), requestStatement(o));
+}
+
+/** `seal_request_check`: whether it is this holder's tag under that code. */
+export async function sealRequestCheck(o: {
+  a: string;
+  account: string;
+  device_id: string;
+  seal_spki: string;
+  holder: string;
+  tag: string;
+}): Promise<boolean> {
+  return tagMatches(await approveKey(o.a), requestStatement(o), o.tag);
+}
+
+/** The `proof` statement: the approved root's kid and signing key (§4.9). */
+function proofStatement(o: { account: string; device_id: string; root_kid: string; sign_spki: string }): Bytes {
+  return concat(
+    utf8('chorus-approved/1'),
+    u8(0),
+    lpText(o.account),
+    lpText(o.device_id),
+    lpText(o.root_kid),
+    lp(canonicalSpki(unb64(o.sign_spki))),
+  );
+}
+
+/** `seal_proof`: the tag written beside the root wrap (§4.9). */
+export async function sealProof(o: {
+  a: string;
+  account: string;
+  device_id: string;
+  root_kid: string;
+  sign_spki: string;
+}): Promise<string> {
+  return tagOf(await approveKey(o.a), proofStatement(o));
+}
+
+/** `seal_proof_check`: whether the code made it for that root. */
+export async function sealProofCheck(o: {
+  a: string;
+  account: string;
+  device_id: string;
+  root_kid: string;
+  sign_spki: string;
+  tag: string;
+}): Promise<boolean> {
+  return tagMatches(await approveKey(o.a), proofStatement(o), o.tag);
+}

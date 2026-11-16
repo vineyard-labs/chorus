@@ -347,6 +347,174 @@ pub fn seal_bound(op_json: String, path: String, created_json: String) -> Result
     wrap(api::seal_bound(&op_json, &path, &created_json))
 }
 
+/// A root's one statement: epoch, kid, p, both SPKIs, reason and at (§4.9), base64url.
+#[uniffi::export]
+pub fn seal_root_fields(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_root_fields(&input_json))
+}
+
+/// The statement the link key's HMAC covers (§4.9).
+#[uniffi::export]
+pub fn seal_linked_statement(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_linked_statement(&input_json))
+}
+
+/// The text `seal_sig` signs (§4.1).
+#[uniffi::export]
+pub fn seal_seal_sig_input(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_seal_sig_input(&input_json))
+}
+
+/// The recovery secret of §4.9, base64url.
+#[uniffi::export]
+pub fn seal_recovery_secret(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_recovery_secret(&input_json))
+}
+
+/// A recovery secret back to its four parts.
+#[uniffi::export]
+pub fn seal_recovery_secret_decode(secret_b64: String) -> Result<String, CoreError> {
+    wrap(api::seal_recovery_secret_decode(&secret_b64))
+}
+
+/// The comparison code's 10 secret bytes as a person reads them (§4.9).
+#[uniffi::export]
+pub fn seal_approve_code(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_approve_code(&input_json))
+}
+
+/// A typed comparison code back to its 10 bytes.
+#[uniffi::export]
+pub fn seal_approve_code_decode(typed: String) -> Result<String, CoreError> {
+    wrap(api::seal_approve_code_decode(&typed))
+}
+
+/// A pinned signing key's fingerprint, 12 groups of five digits (§4.7).
+#[uniffi::export]
+pub fn seal_fingerprint(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_fingerprint(&input_json))
+}
+
+/// A root's MAC: `mac` over the fields, the roster and `revoked` (§4.9).
+#[uniffi::export]
+pub fn seal_root_mac(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_root_mac(&input_json))
+}
+
+/// Whether a root's MAC is the one this record makes.
+#[uniffi::export]
+pub fn seal_root_mac_check(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_root_mac_check(&input_json))
+}
+
+/// A root's `self` or `chain`: `{"statement", "sig"}` (§4.9).
+#[uniffi::export]
+pub fn seal_root_sig(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_root_sig(&input_json))
+}
+
+/// Whether a root signature verifies under that key.
+#[uniffi::export]
+pub fn seal_root_sig_check(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_root_sig_check(&input_json))
+}
+
+/// A `key.device`'s MAC (§4.9).
+#[uniffi::export]
+pub fn seal_device_mac(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_device_mac(&input_json))
+}
+
+/// Whether a `key.device`'s MAC is the one this record makes.
+#[uniffi::export]
+pub fn seal_device_mac_check(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_device_mac_check(&input_json))
+}
+
+/// The `link` tag of a device that redeemed a Link (§4.9).
+#[uniffi::export]
+pub fn seal_linked(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_linked(&input_json))
+}
+
+/// Whether a `link` tag is this device's under that Link secret.
+#[uniffi::export]
+pub fn seal_linked_check(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_linked_check(&input_json))
+}
+
+/// `seal_sig`: `{"statement", "sig"}` for the device's seal key (§4.1).
+#[uniffi::export]
+pub fn seal_seal_sig(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_seal_sig(&input_json))
+}
+
+/// Whether `seal_sig` verifies under the device's own key.
+#[uniffi::export]
+pub fn seal_seal_sig_check(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_seal_sig_check(&input_json))
+}
+
+/// A `key.token`'s MAC (§4.9).
+#[uniffi::export]
+pub fn seal_token_mac(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_token_mac(&input_json))
+}
+
+/// Whether a `key.token`'s MAC is the one this record makes.
+#[uniffi::export]
+pub fn seal_token_mac_check(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_token_mac_check(&input_json))
+}
+
+/// A `key.recovery`'s MAC (§4.9).
+#[uniffi::export]
+pub fn seal_recovery_mac(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_recovery_mac(&input_json))
+}
+
+/// Whether a `key.recovery`'s MAC is the one this record makes.
+#[uniffi::export]
+pub fn seal_recovery_mac_check(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_recovery_mac_check(&input_json))
+}
+
+/// The `approve` tag under a comparison code (§4.9).
+#[uniffi::export]
+pub fn seal_approve(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_approve(&input_json))
+}
+
+/// Whether that code made the `approve` tag.
+#[uniffi::export]
+pub fn seal_approve_check(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_approve_check(&input_json))
+}
+
+/// The `request` tag one friend checks (§4.9).
+#[uniffi::export]
+pub fn seal_request(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_request(&input_json))
+}
+
+/// Whether it is this holder's `request` tag under that code.
+#[uniffi::export]
+pub fn seal_request_check(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_request_check(&input_json))
+}
+
+/// The `proof` tag written beside an approved root's wrap (§4.9).
+#[uniffi::export]
+pub fn seal_proof(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_proof(&input_json))
+}
+
+/// Whether that code made the `proof` tag for that root.
+#[uniffi::export]
+pub fn seal_proof_check(input_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_proof_check(&input_json))
+}
+
 /// `HKDF-SHA256(ikm = input, salt = empty, info = label)`, 32 bytes (§4.9).
 #[uniffi::export]
 pub fn seal_hkdf(input_b64: String, label: String) -> Result<String, CoreError> {

@@ -82,6 +82,10 @@ export function concat(...parts: Bytes[]): Bytes {
   return out;
 }
 
+export function u8(n: number): Bytes {
+  return new Uint8Array([n & 0xff]);
+}
+
 export function u16be(n: number): Bytes {
   return new Uint8Array([(n >>> 8) & 0xff, n & 0xff]);
 }
