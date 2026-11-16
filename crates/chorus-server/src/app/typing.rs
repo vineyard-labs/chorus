@@ -77,6 +77,12 @@ pub(super) fn receive(
 ) {
     let Some(peer) = peers.get(device) else { return };
     let account = peer.account.clone();
+    // D-167: a suspended account sends no presence of any kind to anyone. It still reads and
+    // exports; typing is the one live signal that is not an op, so it is refused here (before any
+    // relay) and nothing is stored for it either.
+    if crate::accounts::suspended(conn, &account).unwrap_or(true) {
+        return;
+    }
     if channel(conn, &account, &f.channel).is_none() {
         return;
     }
@@ -300,6 +306,28 @@ mod tests {
         f.take("desk");
         f.send(None, Audience::All, State::Start, 9000);
         assert!(f.take("desk").is_empty());
+    }
+
+    /// D-167 (G2): a suspended account sends no presence of any kind to anyone, not even its own
+    /// other devices or an opted-in shared channel; nothing is stored for it either.
+    #[test]
+    fn a_suspended_account_types_to_nobody() {
+        let mut f = Fixture::new("shared");
+        f.opt_in();
+        assert!(crate::accounts::suspend(&f.conn, "own", "test", 1).unwrap());
+        f.send(Some("kai"), Audience::All, State::Start, 1000);
+        for device in ["desk", "tablet", "friend", "blocked"] {
+            assert!(f.take(device).is_empty(), "{device} learned a suspended account was typing");
+        }
+        disconnect(&f.conn, &mut f.peers, "sender", 2000);
+        for device in ["desk", "friend"] {
+            assert!(f.take(device).is_empty(), "{device} got a stop frame");
+        }
+        assert_eq!(f.conn.query_row("SELECT count(*) FROM op", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert!(crate::accounts::resume(&f.conn, "own", 3000).unwrap());
+        f.send(Some("kai"), Audience::All, State::Start, 4000);
+        assert_eq!(f.take("desk")[0]["state"], "start");
+        assert_eq!(f.take("friend")[0]["state"], "start");
     }
 
     #[test]
