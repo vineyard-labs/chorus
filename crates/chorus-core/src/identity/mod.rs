@@ -241,13 +241,57 @@ pub struct Prefs {
     /// `chat.hide_private`, on unless false (§9.6, D-155). It covers internal chats only.
     #[serde(default = "default_true")]
     pub hide_private: bool,
-    /// `member_subsystem:<member>` → (group id or null, winning clock). The fallback of §5.6/§3.6.
-    #[serde(default)]
-    pub member_subsystem: BTreeMap<String, (Option<String>, Hlc)>,
+    /// `member_subsystem:<member>` → (group id or null, winning clock, winning op id). The fallback
+    /// of §5.6/§3.6; an equal clock is broken by the smaller op id.
+    #[serde(default, with = "pref_links")]
+    pub member_subsystem: BTreeMap<String, PrefLink>,
     /// `chat_exclude:<channel>` → our members the chat is closed to (§5.7). I1 never applies it
     /// (exclusions are I4); the field is carried so the input shape does not change.
     #[serde(default)]
     pub chat_exclude: BTreeMap<String, Vec<String>>,
+}
+
+/// One `member_subsystem:` write: its value, its clock, and the op that carried it (§3.6). The op
+/// id may be left out of the fixture JSON, where it is only needed to break an equal clock.
+pub type PrefLink = (Option<String>, Hlc, String);
+
+mod pref_links {
+    use super::{Hlc, PrefLink};
+    use serde::ser::SerializeMap;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S: Serializer>(links: &BTreeMap<String, PrefLink>, s: S) -> Result<S::Ok, S::Error> {
+        let mut map = s.serialize_map(Some(links.len()))?;
+        for (member, (value, clock, op)) in links {
+            if op.is_empty() {
+                map.serialize_entry(member, &(value, clock))?;
+            } else {
+                map.serialize_entry(member, &(value, clock, op))?;
+            }
+        }
+        map.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, PrefLink>, D::Error> {
+        let raw: BTreeMap<String, Vec<Value>> = BTreeMap::deserialize(d)?;
+        let mut out = BTreeMap::new();
+        for (member, items) in raw {
+            if items.len() != 2 && items.len() != 3 {
+                return Err(serde::de::Error::custom(format!("a pref link takes 2 or 3 items, not {}", items.len())));
+            }
+            let value: Option<String> = serde_json::from_value(items[0].clone()).map_err(serde::de::Error::custom)?;
+            let clock: Hlc = serde_json::from_value(items[1].clone()).map_err(serde::de::Error::custom)?;
+            let op = if items.len() == 3 {
+                serde_json::from_value::<String>(items[2].clone()).map_err(serde::de::Error::custom)?
+            } else {
+                String::new()
+            };
+            out.insert(member, (value, clock, op));
+        }
+        Ok(out)
+    }
 }
 
 fn default_true() -> bool {
@@ -587,6 +631,10 @@ pub struct Relation {
     /// the pref's winning clock is its clock.
     #[serde(default)]
     pub link_clock: Option<Hlc>,
+    /// The op that carried that control: an equal clock is broken by the smaller op id (§3.6), and
+    /// a control without one loses to a control that has one.
+    #[serde(default)]
+    pub link_op: Option<String>,
 }
 
 impl Default for Relation {
@@ -605,6 +653,7 @@ impl Default for Relation {
             created_seq: None,
             created_hlc: None,
             link_clock: None,
+            link_op: None,
         }
     }
 }

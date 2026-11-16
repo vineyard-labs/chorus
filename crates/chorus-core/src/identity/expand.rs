@@ -612,6 +612,21 @@ fn in_force(r: &Relation, at: i64) -> bool {
     r.since_at.is_none_or(|s| s <= at) && r.until_at.is_none_or(|u| at < u)
 }
 
+/// §3.6's link order: the greatest clock wins, and an equal clock is decided by the **smaller** op
+/// id, a control without one losing to a control that has one.
+fn link_after(a: (Hlc, Option<&str>), b: (Hlc, Option<&str>)) -> bool {
+    match a.0.cmp(&b.0) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => match (a.1.filter(|op| !op.is_empty()), b.1.filter(|op| !op.is_empty())) {
+            (Some(x), Some(y)) => x < y,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => false,
+        },
+    }
+}
+
 /// One member's containment link after the pref bridge.
 struct Link {
     member: String,
@@ -654,8 +669,8 @@ fn containment_links(cfg: &Config) -> Vec<Link> {
             .cloned()
     };
     for (member, row) in &candidates {
-        let Some((value, clock)) = cfg.prefs.member_subsystem.get(*member) else { continue };
-        if *clock > row.link_clock.unwrap_or_default() {
+        let Some((value, clock, op)) = cfg.prefs.member_subsystem.get(*member) else { continue };
+        if link_after((*clock, Some(op.as_str())), (row.link_clock.unwrap_or_default(), row.link_op.as_deref())) {
             out.push(Link {
                 member: (*member).to_string(),
                 group: pref_group(value),
@@ -666,7 +681,7 @@ fn containment_links(cfg: &Config) -> Vec<Link> {
             });
         }
     }
-    for (member, (value, clock)) in &cfg.prefs.member_subsystem {
+    for (member, (value, clock, _op)) in &cfg.prefs.member_subsystem {
         if candidates.contains_key(member.as_str()) {
             continue; // competed above
         }

@@ -198,6 +198,128 @@
           { "call": "profile_posts", "member": "garden", "expect": ["garden"] }
         ]
       }
+    },
+    {
+      "name": "equal clocks: the smaller op id decides, the row's here",
+      "why": "§3.6: the greatest clock, the smaller op id breaking a tie, so the row's group stands",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" }, "fern": { "id": "fern" } },
+        "groups": {
+          "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] },
+          "gB": { "id": "gB", "kind": "subsystem", "members": ["fern"] }
+        },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "26f0f512-9280-8ecd-9524-2b91f64204d0",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gB" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001",
+            "link_op": "op-a"
+          }
+        ],
+        "prefs": { "member_subsystem": { "garden": ["gA", "000000000001-0000-00000001", "op-b"] } }
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [
+              { "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }
+            ],
+            "posts": [
+              { "from": "garden", "to": "fern", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }
+            ],
+            "see": [
+              { "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }
+            ],
+            "side": [
+              { "from": "fern", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }
+            ]
+          },
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
+        },
+        "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden", "fern"] }]
+      }
+    },
+    {
+      "name": "equal clocks: the smaller op id decides, the pref's here",
+      "why": "§3.6: with the smaller op id on the pref write, the pref's group replaces the row's group",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" }, "fern": { "id": "fern" } },
+        "groups": {
+          "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] },
+          "gB": { "id": "gB", "kind": "subsystem", "members": ["fern"] }
+        },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "26f0f512-9280-8ecd-9524-2b91f64204d0",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gB" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001",
+            "link_op": "op-b"
+          }
+        ],
+        "prefs": { "member_subsystem": { "garden": ["gA", "000000000001-0000-00000001", "op-a"] } }
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [
+              { "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }
+            ],
+            "posts": [
+              { "from": "garden", "to": "moss", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }
+            ],
+            "see": [
+              { "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }
+            ],
+            "side": [
+              { "from": "moss", "to": "garden", "relation": "26f0f512-9280-8ecd-9524-2b91f64204d0", "reltype": "contains", "kind": "direct", "transitive": true }
+            ]
+          },
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
+        },
+        "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden", "moss"] }]
+      }
     }
   ]
 }

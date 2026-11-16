@@ -359,7 +359,9 @@ fn containment_account() -> impl Strategy<Value = (Config, BTreeMap<String, Opti
                 0 => {}
                 1 => {
                     // a pref alone
-                    cfg.prefs.member_subsystem.insert(who.into(), (Some(group.clone()), Hlc::new(1, 0, 1)));
+                    cfg.prefs
+                        .member_subsystem
+                        .insert(who.into(), (Some(group.clone()), Hlc::new(1, 0, 1), String::new()));
                     expected.insert(who.into(), Some(group.clone()));
                 }
                 2 => {
@@ -370,19 +372,25 @@ fn containment_account() -> impl Strategy<Value = (Config, BTreeMap<String, Opti
                 }
                 3 => {
                     // a pref naming an ordinary group: no link at all
-                    cfg.prefs.member_subsystem.insert(who.into(), (Some(group_name(i, 2)), Hlc::new(1, 0, 1)));
+                    cfg.prefs
+                        .member_subsystem
+                        .insert(who.into(), (Some(group_name(i, 2)), Hlc::new(1, 0, 1), String::new()));
                     expected.insert(who.into(), None);
                 }
                 4 => {
                     // both, the pref newer: its group replaces the row's
                     cfg.relations.push(legacy_row(who, &other, i as u64 + 1, Hlc::new(1, 0, 1)));
-                    cfg.prefs.member_subsystem.insert(who.into(), (Some(group.clone()), Hlc::new(2, 0, 1)));
+                    cfg.prefs
+                        .member_subsystem
+                        .insert(who.into(), (Some(group.clone()), Hlc::new(2, 0, 1), String::new()));
                     expected.insert(who.into(), Some(group.clone()));
                 }
                 5 => {
                     // both, the row newer: it keeps its own group
                     cfg.relations.push(legacy_row(who, &other, i as u64 + 1, Hlc::new(3, 0, 1)));
-                    cfg.prefs.member_subsystem.insert(who.into(), (Some(group.clone()), Hlc::new(2, 0, 1)));
+                    cfg.prefs
+                        .member_subsystem
+                        .insert(who.into(), (Some(group.clone()), Hlc::new(2, 0, 1), String::new()));
                     expected.insert(who.into(), Some(other.clone()));
                 }
                 _ => {
@@ -800,7 +808,7 @@ fn config_from_projection(projection: &Value, case: &Value) -> (Config, BTreeMap
             value = over.get("value").cloned();
         }
         if let Some(group) = value.as_ref().and_then(Value::as_str) {
-            cfg.prefs.member_subsystem.insert(id, (Some(group.to_string()), Hlc::new(1, 0, 1)));
+            cfg.prefs.member_subsystem.insert(id, (Some(group.to_string()), Hlc::new(1, 0, 1), String::new()));
         }
     }
     let mut chats = BTreeMap::new();
