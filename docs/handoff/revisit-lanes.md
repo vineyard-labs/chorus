@@ -358,6 +358,58 @@ Drive C: was at 2.5 GB free at 23:50 (lane B reported 1.96 GB at 17:30). Worktre
 each without `node_modules`, so removing them frees nothing; no lane may run `npm ci` in a
 new checkout until the owner has freed space.
 
+### State at 06:30 on 2026-11-17
+
+Overnight results. Nothing below is merged into the integration branch unless it says so;
+D2 is the integration checkout's one writer, so merges wait for a D2 item boundary.
+
+- **D2** (integration branch): `76f5518a` (order-independent projectors, the witness narrowed
+  and split from `scope_changing`; committed while builds were dying for lack of memory, gated
+  since), `5333a3ee` (C2, the property test's generator widened), `606d7032` (file-backed tests
+  clean up). Now on the catch-up redesign (`briefs/d2d-catchup-astra.txt`, both reviews of
+  `e5a59794` found the same three high defects: revoked content published, never finishing
+  with an unbounded spool, whole-scope refolds under the writer). Then the rest of the review
+  lists, the server half of the same-batch rule, the `count(*)` in `/metrics`, then measure.
+  Plan: `briefs/d2e-remaining.txt`; its running notes: `d2e-running-notes.txt`.
+- **D1** (`t3/stream-blobs-parallel-pushes`): `d913992f` G5, `6b4e1be3` the dependent-op rule
+  fixed after two reviews (starvation, not transitive, parent and dependent in one batch, every
+  op blocking, restart order), `73fded2d` repair checked by digest, `5016ebe7` test cleanup,
+  `1504c92a` uploads without the writer, `19469cfc` upload reservations and expiry, `6d89afa6`
+  operator change and audit line in one transaction, `8f3d8d07` the web uploader's 507. Queue:
+  `held` metric, push sends out of the reveal tick, `welcome.read_only`, OPS §8, merge. The
+  offsite backups moved to D7.
+- **D3** (`t3/identity-core-resolver`): R1 to R8 and Q5 fixed in eleven commits (`f43fb847` to
+  `4bc03ef9`), 50 fixture cases, bench inside its targets (cold 1.1 ms, warm 1.0 ms, may_speak
+  40 µs). Its list of what it built beyond §1.2/§1.3 is for the orchestrator to amend
+  IDENTITY.md from (in its report). Now on the third pass (`briefs/d3c-identity-shadow.txt`:
+  a read-only loader on the server and agreement tests), integration already merged in
+  (`07a58619`).
+- **D7** (was D4's checkout): Android tests at IDENTITY §2's rows done on
+  `t3/identity-client-consumer-tests` (`85c1a15b`, `b24609b7`, `4ea98776`; 43 tests; tests
+  only; to merge). Found seven places where Android disagrees with itself or the document and
+  a dozen Android call sites missing from §2 (in its report). Now on the offsite backups (D-165)
+  on `t3/offsite-backups` (`briefs/d7b-offsite-backups.txt`). It is told to report one conflict
+  in D-165: the server holds only the public key, so it cannot itself restore and check a
+  backup; the brief builds a server-side integrity check and an owner-run restore command.
+- **D8** (`t3/seed-large-load-db`): scale audit of all 665 statements on a copy of the 2 M seed
+  (`F:\DunBuild\revisit-scratch\d8-plans.md`). No index added: none turned a scan into a
+  seek. Worst: message search 87 s for a common word; the author card 12 s per message;
+  `count(*)` over `op` in `/metrics` 14.7 s cold; `oplog::digest` 3.1 s per 19 000-op scope.
+  Cold archive (D-166): 98.8 % of `read.mark` ops are superseded (9.8 % of op rows) but none
+  is older than 90 days in a 30-day seed. Backup of 3.73 GB takes 278 s, 228 s of it the
+  throttle. Now **D9**: rewriting search and the author card with equivalence tests
+  (`briefs/d9-scale-rewrites.txt`); the metrics count and the digest went to D2.
+
+Reviews running (brief `rv-morning.txt`): M1 D3's second pass (Hydrogen; a Codex review to
+follow when Codex has room), M2 D1's engine fixes (Hydrogen, Sol: `d1-pump2-sol.md`), M3 D1's
+operator fixes (Hydrogen; Codex to follow), M4 `76f5518a` (Hydrogen, Astra:
+`g3b-76f5-astra.md`).
+
+Machine: memory ran out overnight (74 of 80 GB committed, most of it outside the builds);
+every env script now caps parallel compiles (6 for the integration checkout, 3 elsewhere) and
+sends temp files to `F:\DunBuild\tmp`. Tests had left 341 directories in the temp folder on
+C:; cleared, and the tests now remove what they create.
+
 ## 9. Starting lane B
 
 A new top-level T3 thread: provider **Claude Foxglove**, model **Fable 5.2**, the existing worktree
