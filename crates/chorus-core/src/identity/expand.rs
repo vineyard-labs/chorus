@@ -470,6 +470,11 @@ fn live_rows(cfg: &Config, at: i64) -> Vec<Row> {
         if r.deleted || !r.certain || !in_force(&r, at) {
             continue;
         }
+        // §5.3 step 1: a row is live only when its condition is true. I1 cannot evaluate §9.2's
+        // grammar, and an unevaluated condition is not true: the row is inactive until I4 (§9.4).
+        if r.condition.is_some() {
+            continue;
+        }
         let effects = r.effects.merged_over(&ty.effects);
         out.push(Row {
             id: r.id.clone(),
