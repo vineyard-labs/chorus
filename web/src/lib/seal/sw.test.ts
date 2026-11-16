@@ -1,0 +1,179 @@
+// The service worker's own edge cases (ENCRYPTION.md §3.1, §3.3, §3.5, §4.9). The fixtures hold
+// it to core on the shared vectors; this file pins the inputs a vector cannot carry: an object
+// that is not plain JSON, a bound value outside §3.3's four kinds, an over-full bound list, a
+// padded plaintext that `pad` could not have produced, and the byte order of wrap key ids.
+
+import { describe, expect, it } from 'vitest';
+import { buildAd, open, parseEnvelope, SwError } from './sw';
+
+const utf8 = (s: string) => new TextEncoder().encode(s);
+const b64url = (bytes: Uint8Array): string =>
+  Buffer.from(bytes).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+function codeOf(run: () => unknown): string {
+  try {
+    run();
+  } catch (e) {
+    expect(e).toBeInstanceOf(SwError);
+    return (e as SwError).code;
+  }
+  throw new Error('expected a refusal, but the call succeeded');
+}
+
+async function codeOfAsync(run: () => Promise<unknown>): Promise<string> {
+  try {
+    await run();
+  } catch (e) {
+    expect(e).toBeInstanceOf(SwError);
+    return (e as SwError).code;
+  }
+  throw new Error('expected a refusal, but the call succeeded');
+}
+
+const nonce = 'oaGhoaGhoaGhoaGh'; // 12 bytes of 0xa1
+const ct = 'NduO_VmkY8EzvO6Kqa4WJlbG7xB-B3vNmH_M6BB9agMMaRepGWPtCt50it7EwtW9';
+const kid = '0sZvhVnrQKNe6Dgp8XsBgQ';
+
+describe('parseEnvelope: the version', () => {
+  it('answers bad_envelope for 0, -0 and a non-integer, newer_version only above 1', () => {
+    for (const $s of [0, -0, -1, 1.5, '1', null]) {
+      expect(codeOf(() => parseEnvelope({ $s }))).toBe('bad_envelope');
+    }
+    expect(codeOf(() => parseEnvelope({ $s: 2 }))).toBe('newer_version');
+    expect(codeOf(() => parseEnvelope({ $s: 2, z: 1, c: 7 }))).toBe('newer_version');
+  });
+});
+
+describe('parseEnvelope: a plain object with own data members only', () => {
+  const ok = { $s: 1, c: ct, k: kid, n: nonce };
+
+  it('accepts a plain object and a null-prototype one', () => {
+    expect(parseEnvelope({ ...ok }).form).toBe('k');
+    const bare = Object.create(null) as Record<string, unknown>;
+    Object.assign(bare, ok);
+    expect(parseEnvelope(bare).form).toBe('k');
+  });
+
+  it('refuses an inherited member, an accessor and an array', () => {
+    const inherited = Object.create(ok) as Record<string, unknown>;
+    expect(codeOf(() => parseEnvelope(inherited))).toBe('bad_envelope');
+    const getter = { ...ok } as Record<string, unknown>;
+    Object.defineProperty(getter, 'k', { get: () => kid, enumerable: true });
+    expect(codeOf(() => parseEnvelope(getter))).toBe('bad_envelope');
+    expect(codeOf(() => parseEnvelope([ok]))).toBe('bad_envelope');
+    expect(codeOf(() => parseEnvelope('an envelope'))).toBe('bad_envelope');
+    expect(codeOf(() => parseEnvelope(null))).toBe('bad_envelope');
+  });
+
+  it('counts k and w as present even when one is undefined', () => {
+    expect(codeOf(() => parseEnvelope({ ...ok, w: undefined }))).toBe('bad_envelope');
+    expect(codeOf(() => parseEnvelope({ $s: 1, c: ct, n: nonce, k: undefined }))).toBe('bad_envelope');
+  });
+});
+
+describe('the wrap list is sorted by key id text, in ASCII order', () => {
+  const kidText = (first: number) => b64url(new Uint8Array(16).fill(first));
+  // base64url's alphabet in ASCII order: - < 0…9 < A…Z < _ < a…z
+  const order = [0xf8, 0xd0, 0x00, 0xfc, 0x68].map(kidText);
+
+  it('accepts ascending ids and refuses any other order', () => {
+    expect(order.map((t) => t[0])).toEqual(['-', '0', 'A', '_', 'a']);
+    const wrap = (k: string) => [k, 'A'.repeat(80)];
+    const ascending = order.map(wrap);
+    const envelope = { $s: 1, c: ct, n: nonce, w: ascending };
+    expect(parseEnvelope(envelope).form).toBe('w');
+    // two ids swapped is not the writer's order
+    const swapped = [ascending[1], ascending[0]];
+    expect(codeOf(() => parseEnvelope({ ...envelope, w: swapped }))).toBe('bad_envelope');
+    // and one id twice is refused
+    expect(codeOf(() => parseEnvelope({ ...envelope, w: [ascending[0], ascending[0]] }))).toBe('bad_envelope');
+  });
+});
+
+describe('buildAd: the bound values of §3.3', () => {
+  const base = { scope: 'space:s1', table: 'message', row: 'm1', path: 'text' };
+
+  it('takes null, a string, a safe integer and a flat list of strings', () => {
+    for (const value of [null, 'a"\\\n', 0, -1, 9_007_199_254_740_991, ['a', 'b'], []]) {
+      expect(buildAd({ ...base, bound: [['n', value]] }).length).toBeGreaterThan(0);
+    }
+  });
+
+  it('refuses a float, an unsafe integer, a boolean, an object and a nested list', () => {
+    for (const value of [1.5, 1e21, -0, true, { a: 1 }, [['a']], [1], new Date()]) {
+      expect(codeOf(() => buildAd({ ...base, bound: [['n', value]] }))).toBe('bad_input');
+    }
+  });
+
+  it('refuses an unpaired surrogate in a value, a name or a coordinate', () => {
+    expect(codeOf(() => buildAd({ ...base, bound: [['n', '\uD800']] }))).toBe('bad_input');
+    expect(codeOf(() => buildAd({ ...base, bound: [['\uD800', 'x']] }))).toBe('bad_input');
+    expect(codeOf(() => buildAd({ ...base, row: 'm\uDFFF' }))).toBe('bad_input');
+  });
+
+  it('writes each bound value as serde_json would: escaped, with astral characters as UTF-8', () => {
+    // lp("e") then lp("\"😀\""): the emoji is 4 UTF-8 bytes, not an escape
+    const withEmoji = buildAd({ ...base, bound: [['e', '\u{1F600}']] });
+    expect(Array.from(withEmoji.slice(-11))).toEqual([0, 1, 0x65, 0, 6, 0x22, 0xf0, 0x9f, 0x98, 0x80, 0x22]);
+    // lp("q") then lp("\"a\\\"\\\\\"") for the value a, quote, backslash: 7 bytes
+    const withQuotes = buildAd({ ...base, bound: [['q', 'a"\\']] });
+    expect(Array.from(withQuotes.slice(-12))).toEqual([0, 1, 0x71, 0, 7, 0x22, 0x61, 0x5c, 0x22, 0x5c, 0x5c, 0x22]);
+  });
+
+  it('refuses 65 536 bound values before building anything, and takes 65 535', () => {
+    const many = Array.from({ length: 0xffff }, () => ['n', null] as [string, null]);
+    expect(buildAd({ ...base, bound: many }).length).toBeGreaterThan(0xffff);
+    expect(codeOf(() => buildAd({ ...base, bound: [...many, ['n', null]] }))).toBe('too_long');
+  });
+});
+
+describe('open: a padded plaintext that pad could not have produced', () => {
+  // A `k` envelope we seal here with WebCrypto, so the padding itself can be wrong: 16, 17 and 36
+  // byte plaintexts, a plaintext that is all zeros, and the shapes §3.4 refuses.
+  const key = new Uint8Array(32).fill(0x11);
+  const ad = new Uint8Array(0);
+
+  async function seal(padded: Uint8Array<ArrayBuffer>): Promise<Record<string, unknown>> {
+    const base = await crypto.subtle.importKey('raw', key, 'HKDF', false, ['deriveBits']);
+    const bits = await crypto.subtle.deriveBits(
+      { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: utf8('chorus/v1/seal') },
+      base,
+      256,
+    );
+    const k = await crypto.subtle.importKey('raw', bits, 'AES-GCM', false, ['encrypt']);
+    const sealed = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: new Uint8Array(12).fill(0xa1), additionalData: ad, tagLength: 128 },
+      k,
+      padded,
+    );
+    const kidBits = await crypto.subtle.deriveBits(
+      { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: utf8('chorus/v1/kid') },
+      base,
+      128,
+    );
+    return { $s: 1, c: b64url(new Uint8Array(sealed)), k: b64url(new Uint8Array(kidBits)), n: nonce };
+  }
+
+  it('opens exactly pad(null)', async () => {
+    const plain = utf8('null');
+    const padded = new Uint8Array(32);
+    padded.set(plain);
+    padded[plain.length] = 0x80;
+    const envelope = await seal(padded);
+    expect(await open(envelope, [key], ad)).toBe(null);
+  });
+
+  it('refuses a short, non-Padmé, over-padded or unterminated plaintext', async () => {
+    const cases = [
+      [0x80], // 1 byte: shorter than the smallest padded length
+      [...new Array(16).fill(0), 0x80], // 17 bytes: not a padded size
+      [...new Array(34).fill(0), 0x22, 0x22], // 36 bytes, no marker
+      [...new Array(32).fill(0)], // 32 zeros: no marker at all
+      [...new Array(32).fill(0x22)], // 32 marker-looking bytes
+    ];
+    for (const bytes of cases) {
+      const envelope = await seal(new Uint8Array(bytes));
+      expect(await codeOfAsync(() => open(envelope, [key], ad))).toBe('bad_padding');
+    }
+  });
+});
