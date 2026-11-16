@@ -286,12 +286,25 @@ pub fn sign(g: &SecretKey, statement: &[u8]) -> [u8; 64] {
     out
 }
 
-/// Verify `r ‖ s`; either `s` or its negation is accepted (WebCrypto doesn't normalise).
-pub fn verify(q: &PublicKey, statement: &[u8], sig: &[u8]) -> Result<()> {
-    let sig = Signature::from_slice(sig).map_err(|_| Error::BadSignature)?;
-    let vk = VerifyingKey::from(q);
+/// A parsed `r ‖ s` signature. Only 64 bytes with `1 ≤ r, s < n` is a signature; a wrong length, a
+/// zero `r` or `s`, or one at or above the curve order is [`Error::BadSignature`] (§4.9).
+pub fn signature(sig: &[u8]) -> Result<Signature> {
+    Signature::from_slice(sig).map_err(|_| Error::BadSignature)
+}
+
+/// Whether a parsed signature verifies over `statement`; either `s` or its negation is accepted
+/// (WebCrypto doesn't normalise).
+pub fn verifies(q: &PublicKey, statement: &[u8], sig: &Signature) -> bool {
     // p256 accepts both `s` already; normalising first keeps that true whatever the crate does
-    vk.verify(statement, &sig.normalize_s()).map_err(|_| Error::BadSignature)
+    VerifyingKey::from(q).verify(statement, &sig.normalize_s()).is_ok()
+}
+
+/// Verify `r ‖ s`: a malformed signature and a well-formed one over another statement are both
+/// [`Error::BadSignature`]. [`signature`] plus [`verifies`] tells the two apart, which is what the
+/// api's `seal_verify` reports as an error against `false`.
+pub fn verify(q: &PublicKey, statement: &[u8], sig: &[u8]) -> Result<()> {
+    let sig = signature(sig)?;
+    if verifies(q, statement, &sig) { Ok(()) } else { Err(Error::BadSignature) }
 }
 
 /// `r ‖ (n − s)`: the other valid form of a signature (for vectors and tests).

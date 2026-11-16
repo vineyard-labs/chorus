@@ -1114,21 +1114,16 @@ mod seal_crypto_api {
         Ok(js(&enc::b64(&crypto::sign(&g, &statement))))
     }
 
-    /// Whether a signature verifies (either `s` or its negation): `false` when it does not, and
-    /// `bad_point`/`bad_signature` for a malformed key or signature.
+    /// Whether a signature verifies (either `s` or its negation): `false` when a well-formed
+    /// signature is over another statement, and `bad_point`/`bad_signature` for a malformed key or
+    /// a signature that is not 64 bytes or whose `r`/`s` are out of range.
     pub fn seal_verify(spki_b64: &str, statement_b64: &str, sig_b64: &str) -> Result<String, String> {
         let q = crypto::public_from_spki(&enc::unb64(spki_b64, "spki").map_err(code_err)?).map_err(code_err)?;
         let statement = enc::unb64(statement_b64, "statement").map_err(code_err)?;
-        let sig = enc::unb64(sig_b64, "signature").map_err(code_err)?;
-        if sig.len() != 64 {
-            return Err(code_err(crate::seal::Error::BadSignature));
-        }
-        match crypto::verify(&q, &statement, &sig) {
-            Ok(()) => Ok(js(&true)),
-            // a well-formed signature over another statement is a `false`, not an error
-            Err(crate::seal::Error::BadSignature) => Ok(js(&false)),
-            Err(e) => Err(code_err(e)),
-        }
+        let raw = enc::unb64(sig_b64, "signature").map_err(code_err)?;
+        // parse first: a malformed signature is an error, so only a well-formed one can answer false
+        let sig = crypto::signature(&raw).map_err(code_err)?;
+        Ok(js(&crypto::verifies(&q, &statement, &sig)))
     }
 
     /// Seal a whole file: `{"file_key","thumb","prefix","plain"}` gives `{"blob","size","hash"}`

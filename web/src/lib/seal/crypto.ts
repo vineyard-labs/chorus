@@ -281,18 +281,31 @@ export async function signStatement(privatePkcs8: Bytes, statement: Bytes): Prom
 
 /**
  * Whether a signature verifies. A well-formed signature over another statement is `false`, not an
- * error; a malformed key is `bad_point` and a signature that is not 64 bytes is `bad_signature`
- * (§4.9, matching `seal_verify`). Either a signature or its negation verifies: only `R`'s x
- * coordinate matters, so no normalisation is needed.
+ * error; a malformed key is `bad_point` and a signature that is not 64 bytes, or whose `r` or `s`
+ * is zero or not below the curve order, is `bad_signature` (§4.9, matching `seal_verify`).
+ * WebCrypto answers `false` for both a malformed and a non-verifying signature, so the ranges are
+ * checked here first. Either a signature or its negation verifies: only `R`'s x coordinate
+ * matters, so no normalisation is needed.
  */
 export async function verifyStatement(spki: Bytes, statement: Bytes, sig: Bytes): Promise<boolean> {
   const key = await importEcdsaPublic(spki);
   if (sig.length !== 64) throw new SealError('bad_signature');
+  if (!inRange(sig.subarray(0, 32)) || !inRange(sig.subarray(32))) throw new SealError('bad_signature');
   try {
     return await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, sig, statement);
   } catch {
     throw new SealError('bad_signature');
   }
+}
+
+/** The order of P-256's base point (§4.9): `r` and `s` are in `[1, n)`. */
+const CURVE_ORDER = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+
+/** Whether 32 big-endian bytes are a scalar in `[1, n)`. */
+function inRange(bytes: Bytes): boolean {
+  let n = 0n;
+  for (const b of bytes) n = (n << 8n) | BigInt(b);
+  return n > 0n && n < CURVE_ORDER;
 }
 
 // ---- statement frames (layout, but the callers need them as bytes) ----
