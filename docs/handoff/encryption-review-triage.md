@@ -297,7 +297,7 @@ its build, each small enough for two independent reviews to converge:
 
 | Stage | Sections | Before | Status |
 | --- | --- | --- | --- |
-| 1. Roots, devices, recovery with the code, account-private data | §4.1, §4.2, the root, device and recovery records of §4.8 and their statements in §4.9, §5.1 (without audiences), §5.2, §5.6 (the root's part), §5.7, §5.9, §9.1, §9.2 for the account's own scope | E2, E3 | Being rewritten (round 4) |
+| 1. Roots, devices, recovery with the code, account-private data | §4.1, §4.2, the root, device and recovery records of §4.8 and their statements in §4.9, §5.1 (without audiences), §5.2, §5.6 (the root's part), §5.7, §5.9, §9.1, §9.2 for the account's own scope | E2, E3 | Rewritten (round 4), awaiting its two reviews |
 | 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Not signed off; direction below |
 | 3. Spaces | §4.4, §4.11's space half, §5.5, §5.6 steps 3 to 5 | E5 | Not signed off; direction below |
 | 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 | E6, E7, E8 | Not re-reviewed since round 2 |
@@ -359,3 +359,34 @@ overwrite a newer state with an older one:
   without `history`, so any holder can serve it later.
 - Older epochs are for reading: a grant of one is opened when signed by a holder of the newest
   live epoch the device accepts, or by the signer the person accepted at the join.
+
+## Round 4: stage 1 rewritten (2026-11-16, lane B design agent)
+
+Stage 1 only; stages 2 to 4 are marked "not signed off" in ENCRYPTION.md and their rules were not
+touched, except where a stage 1 rule had to be cut out of them (the restatement of device,
+recovery and token records in §4.11, the internal space in §4.4). Decisions D-300 to D-304.
+
+| Round 3 part 2 finding | Closed by | Where |
+| --- | --- | --- |
+| 2. `revoked` outside the statement, read from any record | D-300 | §4.2 "The roster", §4.8 `key.root`, §4.9 MAC `root` and the roster bytes: `mac` covers the roster and `revoked`; both are read only from root records on the adopted chain |
+| 3. Linked devices and devices whose certifier is gone are dropped | D-300 | §4.2 "Who holds root e", "A rotation", "An addition the rotating device had not seen", "The device that added a name": the roster carries every holder forward; nothing is certified again |
+| 6. A forged `reset` root stops every device | D-302 | §4.2 "A device never adopts a reset root", §5.9 step 4: listed under Sync issues, writing goes on; a real reset signs the device out |
+| 7. Setup interrupted after the first root loses the recovery code | D-301 | §4.2 recovery keys, §4.8 `key.root.recovery`, §5.1 steps 4 to 6, §5.6 step 6, §5.9 step 3: a recovery key made with a root travels inside it |
+| 10. Link-then-rotate race strands the linked device | D-300, D-302 | §4.1, §4.2, §4.9 "Linked devices", §5.2 step 5: the linked device's `key.device` carries `link`; the Link's maker adds it again under the newest root, or it is approved; the tag can be published again |
+
+Changed from the orchestrator's brief, with the reason:
+
+- **The roster binds each name's key id, not only the name** (`roster` = `[to, kid]` pairs,
+  D-300). The setup device has no `key.device`, and after a rotation nothing is restated, so with
+  names only a rotating device would take a roster device's seal key from the server, and the
+  operator could put in its own and receive the next root.
+- **A linked device always writes its `key.device` under its Link's root** (D-302), even when it
+  already sees a newer root, and asks for approval at the same time. One rule instead of two, the
+  maker's automatic path stays open, and it is safe: once e + 1 is applied no rotation counts a
+  record under e.
+- **The maker re-adds whenever a device it added is missing from the newest roster**, not only
+  once after e + 1, so a second unseen rotation is handled by the same rule.
+- **Private posts moved from E3 to E4**: their item keys are §4.6, which is stage 2.
+
+The other round 3 findings (part 1; part 2 findings 1, 4, 5, 8, 9, 11, 12, 13) stay open under
+their stage.
