@@ -255,25 +255,26 @@ Learned so far:
 
 *(lane B keeps this current: slice, next concrete step, files touched, what is half-done)*
 
-- **E0b round 3 is running** (2026-11-16, 05:50). History: the first revision (D-220 to D-232)
-  was reviewed by Codex `gpt-6-astra` (30 findings; `encryption-e0b-review-a.md` and `-b.md`
-  under `F:/DunBuild/revisit-scratch/reviews/`); round 2 (13e75591 to 6ca58c7c before the
-  rebase, D-233 to D-253) closed them; Gemini 4 Hydrogen xHigh re-reviewed round 2 in three
-  bounded parts (`encryption-r2-part1.md` to `part3.md`, 24 findings, two rated as breaking the
-  claim). The orchestrator read all three and judged them sound: round 2 compared device clock
-  values across devices and let a device accept a chat's first key with no person involved, and
-  both fail in ordinary use. Round 3 (the lane's Claude Opus, `docs/` only, D-254 to D-259,
-  which uses up lane B's range) removes clock comparisons from every authority rule (authority
-  only from ops under the current root, everything restated after a rotation; signatures bounded
-  by a per-member root-epoch floor, not by time), makes first acceptance of a chat's keys the
-  person opening the invitation, keeps checkpoints to one chain, gives `key.root` its own wrap
-  checks and a `revoked` list, and reorders recovery (one code per friend, each recovery key
-  anchored where it is made). The brief is that child's first message in lane B's thread
-  ("REVISIT E0b round 3"); it commits after each of five groups.
-- **After it:** read the diff; one more bounded re-review of §4.11 and §5.5 to §5.8 (Hydrogen
-  xHigh, double-checked); tick E0b with `board.py done`; `READY`. If a fourth round is needed
-  for the space chain, consider cutting scope instead: build E2 to E4 (account-private data and
-  audiences), which do not need the space chain, and settle spaces before E5.
+- **The design is now signed off in stages** (2026-11-16, 10:50; the plan and the reasons are
+  the last section of `docs/handoff/encryption-review-triage.md`, the board rows are E0b to E0e).
+  Round 3 (D-254 to D-259) was re-reviewed by Hydrogen xHigh (`encryption-r3-part1.md`,
+  `-part2.md` under `F:/DunBuild/revisit-scratch/reviews/`): 21 findings, 12 of them rules that
+  honest devices cannot follow, again in the same two areas (whose word counts in an account
+  after a root change; the space key chain). So: stage 1 (roots, devices, recovery with the
+  code, account-private data: what E2 and E3 need) is rewritten now as round 4 by the lane's
+  Claude Opus, D-300 to D-304 (lane B's numbers are D-300 to D-339 from here): the root record
+  is the roster, what is born with a root travels inside it, a reset does not freeze devices,
+  an internal space with no guest seals under `P`. Stages 2 (audiences, before E4), 3 (spaces,
+  before E5) and 4 (sealing in place, friends, tokens) are marked "not signed off" in the
+  document; the direction for 2 and 3 is written in the triage file.
+- **After round 4:** two independent reviews of stage 1 only (Hydrogen xHigh in bounded parts
+  and Codex `gpt-6-astra`, neither seeing the other's notes: the owner's rule for critical work,
+  contract §5), fix, tick E0b, then E2.
+- **E1's code is under the same two-reviewer rule** (running since 10:40): seven bounded
+  Hydrogen tasks (`e1-code-h1a.md`, `h1b`, `h2`, `h3`, `hw1`, `hw2`, `hw3` in the reviews folder)
+  and two Astra tasks (`e1-code-astra-rust.md`, `e1-code-astra-web.md`). The shared brief is
+  `reviews/briefs/e1-code-review-common.txt`. Next: read every file, verify each finding against
+  the code, give the fixes to DeepSeek with a failing test first, gate, `READY` for E1.
 - **E1, built so far** (all through the full gate on 2026-11-16, 05:30, before the rebase):
   - 227fa23c* `seal` and `keys` in `chorus-core`, ciphers behind the `seal` feature, anchored on
     published answers (Opus). (*hashes changed at the rebase; `git log --grep E1a`.)
@@ -283,13 +284,14 @@ Learned so far:
   - Android unit tests need the generated UniFFI bindings (`scripts/build-android-core.ps1`,
     output ignored by git); a fresh worktree fails `:core-bridge:compileDebugUnitTestKotlin`
     without them.
-- **E1, running: E1b (DeepSeek V4.1 Flash):** wasm exports of the layout functions,
+- **E1b, done (DeepSeek V4.1 Flash; gate passed through the lock, 787 web tests):** wasm exports of the layout functions,
   `web/src/lib/seal/` on WebCrypto written from the document and the vectors (it is told not to
   read `seal/cipher.rs` or `keys/crypto.rs`), a vitest that runs every file of
   `fixtures/crypto/`, and the service worker's own small opener. Its list of vectors it could
   not reproduce from the document is the independent check of §3 and §4.9.
+- **E1, running: E1c (DeepSeek V4.1 Flash):** UniFFI exports of the 31 sealing functions and
+  `SealConformanceTest` in `android/core-bridge` running every file of `fixtures/crypto/`.
 - **E1, next, one writer per path at a time:**
-  - E1c: UniFFI exports and Android JVM tests on the same vectors (DeepSeek).
   - E1a-3: what round 2 and 3 changed in §4.9: the MAC and signature purposes with their
     fields, root statements, `seal_sig`, secret codes with tags and proof, the recovery secret
     layout, fingerprints, release records; vectors `mac_*`, `sig_*`, `code_*`, `recovery_*`,
