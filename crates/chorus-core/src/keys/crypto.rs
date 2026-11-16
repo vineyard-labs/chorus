@@ -182,8 +182,13 @@ pub fn spki(pk: &PublicKey) -> Vec<u8> {
     pk.to_public_key_der().map(|d| d.as_bytes().to_vec()).unwrap_or_default()
 }
 
-/// A public key from its SPKI; [`Error::BadPoint`] if the point is not on the curve.
+/// A public key from its SPKI. Only the canonical 91-byte encoding is a key (§4.9): the fixed
+/// 27-byte header, `0x04` and the two coordinates; a compressed, hybrid or other DER encoding is
+/// [`Error::BadPoint`], as WebCrypto refuses it too.
 pub fn public_from_spki(der: &[u8]) -> Result<PublicKey> {
+    if !crate::keys::code::is_canonical_spki(der) {
+        return Err(Error::BadPoint);
+    }
     PublicKey::from_public_key_der(der).map_err(|_| Error::BadPoint)
 }
 

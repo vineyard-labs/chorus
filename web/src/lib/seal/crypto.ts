@@ -117,17 +117,42 @@ export async function unwrapSecret(
 
 // ---- P-256 keys ----
 
+/**
+ * The fixed 27-byte start of a canonical P-256 `SPKI(Q)` (§4.9): the DER header for id-ecPublicKey
+ * on prime256v1 with a 66-byte BIT STRING whose first content byte is `0x04`.
+ */
+const SPKI_PREFIX: Bytes = new Uint8Array([
+  0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce,
+  0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+]);
+
+/**
+ * A public key argument: exactly the canonical 91-byte SPKI, `bad_point` otherwise. WebCrypto would
+ * import a compressed or hybrid encoding of the same point, which is not the key's one encoding
+ * (§4.9) and whose `kid(Q)` would differ.
+ */
+export function canonicalSpki(spki: Bytes): Bytes {
+  if (spki.length !== SPKI_PREFIX.length + 64) throw new SealError('bad_point');
+  for (let i = 0; i < SPKI_PREFIX.length; i++) {
+    if (spki[i] !== SPKI_PREFIX[i]) throw new SealError('bad_point');
+  }
+  return spki;
+}
+
 /** A P-256 private key from its PKCS#8; `bad_key` when it is not one. */
-export async function importEcdsaPrivate(pkcs8: Bytes): Promise<CryptoKey> {
+export async function importEcdsaPrivate(pkcs8: Bytes, extractable = false): Promise<CryptoKey> {
   try {
-    return await crypto.subtle.importKey('pkcs8', pkcs8, { name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign']);
+    return await crypto.subtle.importKey('pkcs8', pkcs8, { name: 'ECDSA', namedCurve: 'P-256' }, extractable, [
+      'sign',
+    ]);
   } catch {
     throw new SealError('bad_key');
   }
 }
 
-/** A P-256 public key from its SPKI; `bad_point` when it is not on the curve. */
+/** A P-256 public key from its SPKI; `bad_point` when it is not the canonical encoding. */
 export async function importEcdsaPublic(spki: Bytes): Promise<CryptoKey> {
+  canonicalSpki(spki);
   try {
     return await crypto.subtle.importKey('spki', spki, { name: 'ECDSA', namedCurve: 'P-256' }, true, ['verify']);
   } catch {
@@ -144,8 +169,9 @@ export async function importEcdhPrivate(pkcs8: Bytes, extractable = false): Prom
   }
 }
 
-/** A P-256 public key for ECDH; `bad_point` when it is not on the curve. */
+/** A P-256 public key for ECDH; `bad_point` when it is not the canonical encoding. */
 export async function importEcdhPublic(spki: Bytes): Promise<CryptoKey> {
+  canonicalSpki(spki);
   try {
     return await crypto.subtle.importKey('spki', spki, { name: 'ECDH', namedCurve: 'P-256' }, true, []);
   } catch {
