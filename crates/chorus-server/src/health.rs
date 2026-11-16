@@ -73,6 +73,7 @@ pub fn snapshot(conn: &Connection, cfg: &Config, connected_devices: usize) -> an
         "op_count": op_count,
         "connected_devices": connected_devices,
         "pending_notifications": pending_notifications,
+        "suspended_accounts": crate::accounts::suspended_count(conn)?,
         "last_backup": latest_backup(cfg)?,
         "last_error": last_error,
         "ntfy_configured": cfg.push.ntfy_url.is_some(),

@@ -191,3 +191,249 @@ async fn proving_another_accounts_file_is_charged_and_reading_it_is_not() {
     s.state.shutdown();
 }
 
+/// Suspended: reads and exports keep working; every REST write is refused with `suspended`; a new
+/// sign-in is refused; resuming restores writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_suspended_account_reads_and_exports_but_writes_nothing() {
+    let s = Server::new(Config::default()).await;
+    let client = reqwest::Client::new();
+    let alice = |method: reqwest::Method, path: &str| {
+        client.request(method, format!("{}{path}", s.base)).bearer_auth(ALICE_TOKEN)
+    };
+    // a space, a channel and a message, so there is something to read and export
+    let now = chorus_server::now_ms();
+    let space = chorus_core::id::new_id(1, [9; 10]);
+    let channel = chorus_core::id::new_id(2, [9; 10]);
+    {
+        let conn = s.conn();
+        conn.execute("INSERT INTO space(id,owner_account_id,kind,created_at) VALUES (?1,'alice','shared',0)", [&space])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO channel(id,space_id,kind,created_at) VALUES (?1,?2,'text',0)",
+            params![channel, space],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO member(id,account_id,name,created_at) VALUES ('alice-member','alice','Alice',0)", [])
+            .unwrap();
+        ingest::grant(&conn, ALICE, &format!("space:{space}")).unwrap();
+        drop(conn);
+    }
+    let sent = alice(reqwest::Method::POST, &format!("/channels/{channel}/messages"))
+        .json(&json!({"text": "before", "authors": ["Alice"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), 201, "{}", sent.text().await.unwrap());
+    let bytes = content(1024);
+    assert_eq!(upload(&client, &s.base, ALICE_TOKEN, &bytes).await.status(), 201);
+
+    let reason = "operator test";
+    assert!(accounts::suspend(&s.conn(), ALICE, reason, now).unwrap());
+
+    // reads and exports
+    assert_eq!(alice(reqwest::Method::GET, "/members").send().await.unwrap().status(), 200);
+    assert_eq!(alice(reqwest::Method::GET, "/front").send().await.unwrap().status(), 200);
+    assert_eq!(alice(reqwest::Method::GET, "/exports/ops.jsonl").send().await.unwrap().status(), 200);
+    assert_eq!(alice(reqwest::Method::GET, "/notifications").send().await.unwrap().status(), 200);
+    assert_eq!(
+        alice(reqwest::Method::GET, &format!("/blobs/{}", hash(&bytes))).send().await.unwrap().status(),
+        200,
+        "files stay readable"
+    );
+
+    // every write the account makes by REST, each with the body its handler expects
+    let requests = vec![
+        alice(reqwest::Method::POST, &format!("/channels/{channel}/messages"))
+            .json(&json!({"text": "after", "authors": ["Alice"]})),
+        alice(reqwest::Method::POST, "/tokens").json(&json!({"name": "x", "scopes": ["read:front"]})),
+        alice(reqwest::Method::POST, "/devices/invite"),
+        alice(reqwest::Method::POST, "/follows").json(&json!({"target": "@bob"})),
+        alice(reqwest::Method::POST, "/webhooks")
+            .json(&json!({"url": "https://example.invalid/hook", "events": ["front.switch"]})),
+        alice(reqwest::Method::POST, "/front/switch").json(&json!({"entries": []})),
+        alice(reqwest::Method::PUT, &format!("/blobs/{}", hash(&content(2048))))
+            .header("content-range", "bytes 0-2047/2048")
+            .body(content(2048)),
+        alice(reqwest::Method::PUT, "/devices/push").json(&json!({
+            "endpoint": "https://push.example/up",
+            "p256dh": "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+            "auth": "BTBZMqHH6r4Tts7J_aSIgg",
+        })),
+        alice(reqwest::Method::DELETE, "/devices/push"),
+    ];
+    for (n, request) in requests.into_iter().enumerate() {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 403, "write #{n}: {}", response.text().await.unwrap());
+    }
+    // exporting is a read for D-167: a suspended account can still take its data out
+    let export = alice(reqwest::Method::POST, "/exports").json(&json!({"kind": "full"})).send().await.unwrap();
+    let status = export.status().as_u16();
+    assert!(matches!(status, 201 | 202), "{}", export.text().await.unwrap());
+    // signing a device out only removes access, so it stays possible while suspended
+    {
+        let conn = s.conn();
+        conn.execute(
+            "INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at)
+             VALUES ('alice-lost-phone','alice','lost','lost','android','k',0)",
+            [],
+        )
+        .unwrap();
+    }
+    let revoked = alice(reqwest::Method::POST, "/devices/alice-lost-phone/revoke").send().await.unwrap();
+    assert_eq!(revoked.status(), 204, "{}", revoked.text().await.unwrap());
+    let gone: Option<i64> =
+        s.conn().query_row("SELECT revoked_at FROM device WHERE id = 'alice-lost-phone'", [], |r| r.get(0)).unwrap();
+    assert!(gone.is_some(), "the device is signed out");
+    // the last message was not written
+    let messages: i64 =
+        s.conn().query_row("SELECT count(*) FROM message WHERE channel_id=?1", [&channel], |r| r.get(0)).unwrap();
+    assert_eq!(messages, 1);
+
+    // a new sign-in is refused (the challenge is fine; the session is what writes)
+    let device: String =
+        s.conn().query_row("SELECT id FROM device WHERE account_id = ?1", [ALICE], |r| r.get(0)).unwrap();
+    let challenge: Value = client
+        .post(format!("{}/auth/challenge", s.base))
+        .json(&json!({"device_id": device}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session = client
+        .post(format!("{}/auth/session", s.base))
+        .json(&json!({"device_id": device, "nonce": challenge["nonce"], "signature": "00"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(session.status(), 403, "{}", session.text().await.unwrap());
+    let sessions: i64 =
+        s.conn().query_row("SELECT count(*) FROM session WHERE device_id = ?1", [&device], |r| r.get(0)).unwrap();
+    assert_eq!(sessions, 1, "a refused sign-in writes no session");
+
+    // resume: the same write works again
+    assert!(accounts::resume(&s.conn(), ALICE, now + 1).unwrap());
+    let sent = alice(reqwest::Method::POST, &format!("/channels/{channel}/messages"))
+        .json(&json!({"text": "after", "authors": ["Alice"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), 201, "{}", sent.text().await.unwrap());
+    s.state.shutdown();
+}
+
+/// Suspend and resume are idempotent, survive a restart and a backup, and leave a record.
+#[tokio::test]
+async fn suspension_survives_a_restart_and_a_backup_and_is_logged_once_per_change() {
+    let root = std::env::temp_dir().join(format!("chorus-operator-db-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("chorus.db");
+    let mut conn = db::open(&path).unwrap();
+    db::migrate(&mut conn).unwrap();
+    conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+
+    assert!(accounts::suspend(&conn, "a", "abuse", 10).unwrap());
+    assert!(!accounts::suspend(&conn, "a", "second reason", 20).unwrap(), "idempotent");
+    assert_eq!(accounts::status(&conn, "a").unwrap().unwrap().reason, "abuse", "the first stands");
+    let backup = root.join("backup.db");
+    db::backup_to(&conn, &backup).unwrap();
+    drop(conn);
+
+    // a restart
+    let conn = db::open(&path).unwrap();
+    assert!(accounts::suspended(&conn, "a").unwrap(), "still suspended after a restart");
+    // and the backup carries it too
+    let copy = db::open(&backup).unwrap();
+    assert!(accounts::suspended(&copy, "a").unwrap(), "a restored backup keeps the suspension");
+    assert_eq!(accounts::records(&copy, "a", 10).unwrap().len(), 1, "one log line for the change");
+
+    assert!(accounts::resume(&conn, "a", 30).unwrap());
+    assert!(!accounts::resume(&conn, "a", 40).unwrap());
+    assert!(!accounts::suspended(&conn, "a").unwrap());
+    let actions: Vec<String> = accounts::records(&conn, "a", 10).unwrap().into_iter().map(|r| r.action).collect();
+    assert_eq!(actions, ["resume", "suspend"]);
+    drop(copy);
+    drop(conn);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A suspension is invisible to everyone else: a pending reveal still fires with the same text and
+/// the same view, exactly as if the account had simply gone quiet.
+#[test]
+fn a_suspension_changes_nothing_a_follower_can_see() {
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    let sys = chorus_core::id::new_id(1, [1; 10]);
+    let friend = chorus_core::id::new_id(1, [2; 10]);
+    conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'system','stars',0)", [&sys]).unwrap();
+    conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person','alex',0)", [&friend]).unwrap();
+    for a in [&sys, &friend] {
+        ingest::grant(&conn, a, &format!("account:{a}")).unwrap();
+    }
+    let now: i64 = 1_790_000_000_000;
+    let mut n = 0u8;
+    let mut write = |kind: &str, entity: &str, payload: Value, at: i64| {
+        n += 1;
+        let o = chorus_core::op::Op {
+            id: chorus_core::id::new_id(at as u64, [n; 10]),
+            kind: kind.into(),
+            v: 1,
+            scope: format!("account:{sys}"),
+            entity_id: Some(entity.into()),
+            hlc: chorus_core::hlc::Hlc::new(at as u64, u16::from(n), 1),
+            device_at: at,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: chorus_core::time::TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload,
+            seq: None,
+            account_id: None,
+            device_id: None,
+            occurred_at: None,
+            received_at: None,
+        };
+        let session = ingest::Session {
+            account_id: sys.clone(),
+            device_id: "phone".into(),
+            sample: chorus_core::time::ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
+        };
+        let (r, _) = ingest::accept(&conn, &session, o, at, false).unwrap();
+        assert!(r.error.is_none(), "{kind}: {:?}", r.error);
+    };
+    let kai = chorus_core::id::new_id(now as u64, [50; 10]);
+    write("member.create", &kai, json!({"name": "Kai", "notify_policy": {"announce": "everyone"}}), now - 10_000);
+    let (follow, _) = follows::request(&conn, &friend, "@stars", now - 5_000).unwrap();
+    write("follow.accept", &follow, json!({}), now - 4_000);
+    write(
+        "follow.set_ceiling",
+        &follow,
+        json!({"ceiling": {"delay": {"min_s": 60, "max_s": 60}, "time": {"mode": "exact"}, "levels": ["front"]}}),
+        now - 3_000,
+    );
+    let switch = chorus_core::id::new_id(now as u64, [80; 10]);
+    write(
+        "front.switch",
+        &switch,
+        json!({"entries": [{"subject_type": "member", "subject_id": kai, "level": "front"}]}),
+        now,
+    );
+
+    // suspended while its own switch is still waiting to be revealed
+    assert!(accounts::suspend(&conn, &sys, "quiet", now + 1).unwrap());
+    let due = now + 15_000 + 60_000;
+    notifier::process_due(&conn, due - 1).unwrap();
+    let before = notifier::follower_view(&conn, &friend, &sys).unwrap().unwrap();
+    assert!(before["entries"].as_array().unwrap().is_empty(), "nothing before the reveal");
+
+    notifier::process_due(&conn, due).unwrap();
+    assert_eq!(notifier::list(&conn, &friend, 50).unwrap()["items"][0]["text"], "Kai is fronting");
+    let view = notifier::follower_view(&conn, &friend, &sys).unwrap().unwrap();
+    assert_eq!(view["entries"][0]["name"], "Kai");
+    let seen = format!("{view} {}", notifier::list(&conn, &friend, 50).unwrap());
+    assert!(!seen.to_lowercase().contains("suspend"), "a follower can tell: {seen}");
+    assert!(accounts::resume(&conn, &sys, now + 2).unwrap());
+}

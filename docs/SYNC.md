@@ -395,6 +395,14 @@ skips it until then, `tick(now)` sends it once the time has come, `held()` lists
 and `cancel_held(id)` drops one before it is sent (it leaves through `Changes.removed`). Other
 retryable errors stay pending and go again with the next pump, as before.
 
+**Suspended accounts (D-167).** While an account is suspended the server refuses every op it pushes
+with `{"code":"suspended","retry":true,"retry_after_ms":30000}`: the held-op path above keeps the op
+on the device (never `reject`, so nothing is lost) and sends it again half a minute later, without a
+push/ack spin. Pulls, catch-up and digests are unaffected, so the device still reads everything it
+may read, and an account resumed later gets its queued writes accepted on the next try. REST writes
+answer `403 suspended`, uploads `403 suspended`, and a new sign-in `403 suspended`; exporting stays
+possible (D-167: read and export, no writes).
+
 Local tables mirror the server's (`op` with `seq` nullable for pending ops, plus projections).
 
 ```

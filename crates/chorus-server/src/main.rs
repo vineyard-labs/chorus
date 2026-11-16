@@ -254,6 +254,28 @@ fn main() -> anyhow::Result<()> {
             if chorus_server::reconcile::open(&conn, chorus_server::now_ms())? {
                 println!("restore window: open (see chorus-server reconcile-status)");
             }
+            // D-167: the same disk alarm /metrics and /admin/health carry; an alarm fails `check`,
+            // so a nightly check on the server notices a filling disk.
+            let report = chorus_server::disk::report(&cfg);
+            let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+            println!("disk alarm: below {:.1} GiB", gib(report.threshold_bytes));
+            let mut alarmed = false;
+            for (name, volume) in report.volumes() {
+                match volume.free_bytes {
+                    Some(free) => {
+                        let on = volume.alarm == Some(true);
+                        alarmed |= on;
+                        println!("  {name}: {:.1} GiB free{}", gib(free), if on { " (ALARM)" } else { "" });
+                    }
+                    None => println!("  {name}: free space not reported on this platform"),
+                }
+            }
+            if alarmed {
+                anyhow::bail!(
+                    "disk alarm: a volume is below {:.1} GiB free (D-167; `[server] disk_alarm_gb`)",
+                    gib(report.threshold_bytes)
+                );
+            }
         }
         Cmd::ReconcileStatus => {
             use chorus_server::reconcile;
@@ -278,28 +300,6 @@ fn main() -> anyhow::Result<()> {
                 println!("  {:<16} {:<20} {:<8} {seen:<16} {back}", d.account, d.name, d.platform);
             }
             println!("{} of {} devices back", devices.len() - waiting, devices.len());
-            // D-167: the same disk alarm /metrics and /admin/health carry; an alarm fails `check`,
-            // so a nightly check on the server notices a filling disk.
-            let report = chorus_server::disk::report(&cfg);
-            let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-            println!("disk alarm: below {:.1} GiB", gib(report.threshold_bytes));
-            let mut alarmed = false;
-            for (name, volume) in report.volumes() {
-                match volume.free_bytes {
-                    Some(free) => {
-                        let on = volume.alarm == Some(true);
-                        alarmed |= on;
-                        println!("  {name}: {:.1} GiB free{}", gib(free), if on { " (ALARM)" } else { "" });
-                    }
-                    None => println!("  {name}: free space not reported on this platform"),
-                }
-            }
-            if alarmed {
-                anyhow::bail!(
-                    "disk alarm: a volume is below {:.1} GiB free (D-167; `[server] disk_alarm_gb`)",
-                    gib(report.threshold_bytes)
-                );
-            }
         }
         Cmd::ReconcileClose => {
             let conn = chorus_server::open_and_migrate(&cfg)?;

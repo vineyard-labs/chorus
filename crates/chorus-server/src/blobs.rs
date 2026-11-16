@@ -315,6 +315,11 @@ pub async fn put_blob(
     }
     let conn = s.db.write(crate::metrics::current_class());
     let me = authenticate(&s, &conn, &h)?;
+    // D-167: a suspended account's devices read and export, but write nothing (the op log says so
+    // in `ingest`; this is the file side of the same rule).
+    if crate::accounts::suspended(&conn, &me.account_id).map_err(internal)? {
+        return Err(BlobError(StatusCode::FORBIDDEN, "suspended"));
+    }
     let mut current = row(&conn, &hash)?;
     if let Some(r) = &mut current {
         recover_complete(&conn, &hash, &dest, r)?
@@ -327,11 +332,6 @@ pub async fn put_blob(
             if r.uploader == me.account_id || holds(&conn, &hash, &me.account_id)? {
                 return Ok(StatusCode::OK.into_response());
             }
-            return prove(&conn, &dest, &hash, &me.account_id, r.size, (start, end, total), &bytes);
-        }
-        if r.uploader != me.account_id {
-            return Err(BlobError(StatusCode::FORBIDDEN, "forbidden"));
-        }
             // proving it holds someone else's file makes it the caller's file too (it may then
             // name it in its own ops), so it is charged at the stored size — at the first chunk,
             // and again where that proof completes
@@ -341,21 +341,26 @@ pub async fn put_blob(
             if end + 1 == total && !crate::accounts::fits(&conn, &s.cfg, &me.account_id, r.size).map_err(internal)? {
                 return Err(quota());
             }
+            return prove(&conn, &dest, &hash, &me.account_id, r.size, (start, end, total), &bytes);
+        }
+        if r.uploader != me.account_id {
+            return Err(BlobError(StatusCode::FORBIDDEN, "forbidden"));
+        }
         if r.size != total || r.received != start {
             return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
         }
-    } else if start != 0 {
-        return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
-    }
-    let part = dest.with_extension("part");
-    if current.is_some() && part.metadata().map(|m| m.len() < start).unwrap_or(true) {
         // a continuation: the quota was checked when it started, and is checked again when the
         // bytes are final (below), which is where a lowered quota or a race lands
-        return Err(BlobError(StatusCode::CONFLICT, "upload_partial_missing"));
-    }
+    } else if start != 0 {
+        return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
     } else if !crate::accounts::fits(&conn, &s.cfg, &me.account_id, total).map_err(internal)? {
         // the earliest point the size is known: the first chunk of a new file declares its total
         return Err(quota());
+    }
+    let part = dest.with_extension("part");
+    if current.is_some() && part.metadata().map(|m| m.len() < start).unwrap_or(true) {
+        return Err(BlobError(StatusCode::CONFLICT, "upload_partial_missing"));
+    }
     fs::create_dir_all(dest.parent().ok_or_else(|| internal("missing blob parent"))?).map_err(internal)?;
     let mut f = OpenOptions::new().create(true).truncate(false).write(true).open(&part).map_err(internal)?;
     if current.is_some() {
@@ -381,11 +386,6 @@ pub async fn put_blob(
     if end + 1 < total {
         return Ok((StatusCode::ACCEPTED, [("upload-offset", (end + 1).to_string())]).into_response());
     }
-    let mut f = fs::File::open(&part).map_err(internal)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = f.read(&mut buf).map_err(internal)?;
     // D-167 once more, now that the size is final: a quota lowered while this upload ran, or two
     // uploads that each started under the limit. The partial is not a stored file — it is removed
     // and the account is told why — and nothing else is touched.
@@ -394,6 +394,11 @@ pub async fn put_blob(
         conn.execute("DELETE FROM blob WHERE hash = ?1 AND is_complete = 0", [&hash]).map_err(internal)?;
         return Err(quota());
     }
+    let mut f = fs::File::open(&part).map_err(internal)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f.read(&mut buf).map_err(internal)?;
         if n == 0 {
             break;
         }

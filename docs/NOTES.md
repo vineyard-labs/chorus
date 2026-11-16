@@ -293,6 +293,41 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   touching the cache, so the export is one consistent snapshot, identical rows either way, and
   nothing is written through it. `fronts::current` is unchanged, so the HTTP routes that
   deliberately take the writer keep repairing. The old "Out of G2's scope" bullet is gone.
+  **G4 operator powers** (D-167; same lane, same day).
+  - `LimitNOFILE=8192` in `deploy/linux/files/chorus.service`, derived at the load target: 1 500
+    sync sockets doubled for reconnect churn (3 000), the writer plus the reader pool at 16 with
+    database/`-wal`/`-shm` each (51), ~512 open blob files for downloads and uploads in flight, and
+    ~100 for exports, backups, temp files, listeners and the journal — about 3 700, so 2x
+    headroom while a leak still reaches the limit. `deploy/linux/test/check.sh` asserts it after an
+    install. Caddy has its own limit for the same sockets; OPS §9 says to check it.
+  - Disk alarm: `[server] disk_alarm_gb` (5 GiB default) over two volumes, the data directory and
+    the backups directory. `/metrics` carries `chorus_disk_free_bytes{volume=…}` (absent where the
+    platform can't say), `chorus_disk_alarm{volume=…}` and `chorus_disk_alarm_configured_bytes`;
+    `/admin/health` carries `disk.{threshold_bytes, volumes.{data,backups}.{free_bytes,alarm}}`;
+    `chorus-server check` prints it and exits non-zero while an alarm is on. The syscall runs on
+    the blocking pool the two handlers already use (a network share can block for seconds), and an
+    unknown answer is a missing series, never a false alarm. Unix asks `statvfs` through `rustix`
+    (already a dependency, as the export jobs did); **Windows has no safe call** among the pinned
+    crates — `GetDiskFreeSpaceExW` is in `windows-sys`, which is `unsafe`, and the workspace
+    forbids `unsafe_code` — so it reports `null` and the PC install shows "unknown". The safe crate
+    to add is `sysinfo` (`default-features = false, features = ["disk"]`), pinned; it would also
+    give the Windows resident-memory gauge.
+  - Quota (`accounts.rs`, migration 0029): charge = `blob.size` for completed blobs the account
+    uploaded **plus** completed `blob_holder` rows it did not upload, so a file it can merely read
+    is free and re-sending another account's bytes is not a way around the limit. Refused with
+    `507 quota` and `retry:false` at the first chunk (size known from `Content-Range`) and again at
+    the completing chunk; a refused completion removes only that upload's own `.part`. A lowered
+    quota never deletes or hides anything. The override is a row in `account_operator`, not an op,
+    and `chorus-server account show` prints use, files and the operator log.
+  - Suspension: `account_operator.suspended_at` + `operator_log`. Enforced where ops are accepted
+    (`ingest::accept_op`, after the idempotency check so a re-sent op the server already has is
+    still acknowledged) with the D-076 held ack — `suspended`, `retry: true`,
+    `retry_after_ms: 30000` — so an **unmodified** client keeps the op and retries later instead of
+    rejecting it, without a push/ack spin; and at every REST write (`writing`/`writing_principal`
+    helpers in `app/http.rs`), uploads, and a new sign-in. Reads, catch-up, digests, exports and
+    blob reads are untouched, so a suspended account is indistinguishable from a quiet one to
+    everyone else; its pending reveals still fire on time.
+
 
 ## Load baseline
 

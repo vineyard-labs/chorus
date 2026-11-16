@@ -101,6 +101,22 @@ fn accept_op(
     if let Some(existing) = oplog::by_id(conn, &o.id)? {
         return Ok((AckResult::ok(&existing), None));
     }
+    // D-167: a suspended account's devices read, export and sync down, but nothing they push is
+    // stored. `later` keeps the op pending on an unmodified client — it is held for
+    // `SUSPENDED_RETRY_MS` and sent again, never rejected — so an account suspended while a
+    // device was offline finds every op still on the device when it is resumed (SYNC §6.3).
+    // A duplicate above is acknowledged first: the op is already stored, nothing is lost.
+    if crate::accounts::suspended(conn, &s.account_id)? {
+        return Ok((
+            AckResult::later(
+                o.id,
+                "suspended",
+                "this account is suspended: it can read and export, not write".into(),
+                crate::accounts::SUSPENDED_RETRY_MS,
+            ),
+            None,
+        ));
+    }
     // History may retain an old shape only inside the bounded restore window (SYNC §7.3).
     // The wire flag alone must not let a fresh write bypass today's value rules.
     let restoring = restore && restore_open(conn, now)?;

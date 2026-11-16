@@ -2614,3 +2614,135 @@ async fn typing_uses_only_the_socket_and_disconnect_cleans_it_up() {
     desk.disconnect();
     s.state.shutdown();
 }
+
+// ─── D-167: a suspended account keeps every offline write ──────────────────────────────────────
+
+fn suspend(s: &Server, account: &str) {
+    let conn = s.state.db.write(chorus_server::metrics::Class::Notifier);
+    chorus_server::accounts::suspend(&conn, account, "test", chorus_server::now_ms()).unwrap();
+}
+
+fn resume(s: &Server, account: &str) {
+    let conn = s.state.db.write(chorus_server::metrics::Class::Notifier);
+    chorus_server::accounts::resume(&conn, account, chorus_server::now_ms()).unwrap();
+}
+
+/// The refusal a client sees is the D-076 "held" ack: the op is not rejected, so an unmodified
+/// client keeps it and sends it again later. A pull still works: the device reads as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suspended_device_is_told_its_push_is_held_but_can_still_pull() {
+    let s = start().await;
+    let a = enrol(&s, auth::InviteKind::System, None, 1, "stars").await;
+    let account = a["account_id"].as_str().unwrap().to_string();
+    let account_scope = format!("account:{account}");
+    let token = a["session"].as_str().unwrap().to_string();
+    let device = a["device_id"].as_str().unwrap().to_string();
+    suspend(&s, &account);
+
+    let mut ws = signed_socket(&s, &token, &device).await;
+    let now = chorus_server::now_ms();
+    let op = Op {
+        id: new_id(now as u64, rand::random()),
+        kind: "pref.set".into(),
+        v: 1,
+        scope: account_scope.clone(),
+        entity_id: Some(account.clone()),
+        hlc: HlcClock::new(9).tick(now as u64),
+        device_at: now,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload: json!({"device": "", "key": "suspended.test", "value": true}),
+        seq: None,
+        account_id: None,
+        device_id: None,
+        occurred_at: None,
+        received_at: None,
+    };
+    let id = op.id.clone();
+    let push = Frame::Push { batch: "b1".into(), ops: vec![op], restore: false };
+    ws.send(Message::Text(serde_json::to_string(&push).unwrap().into())).await.unwrap();
+    let ack = loop {
+        match next_frame(&mut ws).await {
+            Some(Frame::Ack { results, .. }) => break results,
+            Some(Frame::Error { message, .. }) => panic!("socket error: {message}"),
+            Some(_) => {}
+            None => panic!("closed before the ack"),
+        }
+    };
+    assert_eq!(ack.len(), 1);
+    assert_eq!(ack[0].id, id);
+    assert!(ack[0].seq.is_none(), "a held op is not stored");
+    let error = ack[0].error.as_ref().expect("the push is refused");
+    assert_eq!(error.code, "suspended");
+    assert!(error.retry, "the client keeps the op");
+    assert_eq!(error.retry_after_ms, Some(chorus_server::accounts::SUSPENDED_RETRY_MS), "held, not a spin");
+
+    // reading is untouched: a pull answers for the account's own scope
+    ws.send(Message::Text(serde_json::to_string(&Frame::Pull { scope: account_scope, after: 0 }).unwrap().into()))
+        .await
+        .unwrap();
+    loop {
+        match next_frame(&mut ws).await {
+            Some(Frame::Caught { .. }) => break,
+            Some(Frame::Error { message, .. }) => panic!("pull refused: {message}"),
+            Some(_) => {}
+            None => panic!("closed during the pull"),
+        }
+    }
+    let stored: i64 = s
+        .state
+        .db
+        .read(chorus_server::metrics::Class::Other)
+        .query_row("SELECT count(*) FROM op WHERE id = ?1", [&id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, 0, "nothing was written for a suspended account");
+}
+
+/// The whole point of D-167: a device that wrote while offline keeps those ops across a
+/// suspension, does not lose them to a `retry: false` rejection, and syncs them after a resume.
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_writes_survive_a_suspension_and_sync_after_resume() {
+    let s = start().await;
+    let a = enrol(&s, auth::InviteKind::System, None, 1, "stars").await;
+    let account = a["account_id"].as_str().unwrap().to_string();
+    let device_id = a["device_id"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&a, 1);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let scope = phone.scope("account:");
+    phone.disconnect();
+
+    // offline, the device writes
+    let member = new_id(chorus_server::now_ms() as u64, [77; 10]);
+    let written = phone.create("member.create", &scope, &member, json!({"name": "Kai"})).await;
+
+    // the account is suspended while the device is away, then the device comes back
+    suspend(&s, &account);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "a refused write must not be rejected: {:?}", phone.store.rejected);
+    assert!(
+        phone.store.ops.contains_key(&written) && phone.store.ops[&written].seq.is_none(),
+        "the op is still pending on the device"
+    );
+    phone.disconnect();
+
+    // resumed, and the app restarted (a new engine over the same store: the hold is in memory)
+    resume(&s, &account);
+    phone.engine = ClientEngine::new(&device_id);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty());
+    assert!(phone.store.ops[&written].seq.is_some(), "the offline write synced after the resume");
+    let stored: i64 = s
+        .state
+        .db
+        .read(chorus_server::metrics::Class::Other)
+        .query_row("SELECT count(*) FROM op WHERE id = ?1", [&written], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, 1, "the op is in the server's log");
+}

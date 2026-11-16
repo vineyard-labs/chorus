@@ -170,10 +170,10 @@ impl Default for Server {
             metrics: false,
             db_readers: 2,
             worker_threads: None,
+            disk_alarm_gb: 5,
         }
     }
 }
-            disk_alarm_gb: 5,
 
 impl Push {
     pub fn limits(&self) -> PushLimits {

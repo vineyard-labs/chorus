@@ -175,8 +175,8 @@ chorus-server migrate                   # run pending schema migrations (also au
 ## 7. Observability
 
 - Structured logs (JSON lines) in `logs/`, rolled daily, 14 days.
-- `GET /admin/health`: DB/WAL size, op count, connected devices, pending notifications, ntfy
-  reachability, last backup, last error.
+- `GET /admin/health`: DB/WAL size, op count, connected devices, pending notifications,
+  suspended accounts, ntfy reachability, last backup, last error, and the disk alarm (§7 below).
 - Optional Prometheus `GET /api/v1/metrics` (Advanced; `[server] metrics = true`, off by default and
   then a 404). Same guard as `/admin/health`: an admin device's session token as the bearer, so
   Caddy can stay public and no ordinary account or anonymous caller reads it. Aggregates only (API.md §8
@@ -203,13 +203,6 @@ chorus-server migrate                   # run pending schema migrations (also au
   now measure reference computations only. Look for hits and near-zero refolds during a warm
   full-replica storm; cold fills and changed window cutoffs still refold.
 
-## 8. Dev setup (for agents)
-
-- `cargo run -p chorus-server -- serve --dev` → data in `./data-dev`, port 5251, relaxed auth
-  (dev invite printed on start), CORS for Vite.
-- `npm run dev` in `web/` → Vite on 5252 proxying `/api` to 5251.
-- Android emulator reaches the dev server at `http://10.0.2.2:5251` (cleartext allowed only in
-  the debug build's network security config).
 - **Disk alarm** (D-167). `[server] disk_alarm_gb` (default 5; gibibytes; 0 turns it off) is the  free-space floor for two volumes: the one holding `data_dir` (database, blobs, export work) and
   the one holding the backups directory. `/metrics` carries `chorus_disk_free_bytes{volume="data"|
   "backups"}`, `chorus_disk_alarm{volume=…}` (1 below the floor, 0 at or above) and
@@ -227,6 +220,13 @@ chorus-server migrate                   # run pending schema migrations (also au
   `crates/chorus-server/src/disk.rs`; it would also give `chorus_process_resident_bytes` on Windows,
   which is Linux-only today for the same reason.
 
+## 8. Dev setup (for agents)
+
+- `cargo run -p chorus-server -- serve --dev` → data in `./data-dev`, port 5251, relaxed auth
+  (dev invite printed on start), CORS for Vite.
+- `npm run dev` in `web/` → Vite on 5252 proxying `/api` to 5251.
+- Android emulator reaches the dev server at `http://10.0.2.2:5251` (cleartext allowed only in
+  the debug build's network security config).
 - Seed data: `chorus-server seed --members 300 --switches 20000 --messages 100000 --to data-seed`
   for performance testing against the SPEC §9 budgets. The destination must be a new directory;
   the command refuses to overwrite even an empty existing directory. Omit `--to` only when the
@@ -411,6 +411,18 @@ updates). What differs from the PC:
 - **Layout**: `/opt/chorus/{app,data,backups}` (data and backups owned by the `chorus` user),
   `/etc/chorus/chorus.toml`, unit `chorus.service` (sandboxed: only data and backups writable),
   Caddy site `/etc/caddy/sites/chorus.caddy`, imported from the main Caddyfile.
+- **File descriptors** (D-167): the unit sets `LimitNOFILE=8192`. 1 500 connected devices are
+  1 500 sync sockets (Caddy proxies each one, so the server sees one connection per device);
+  double that for a reconnecting device holding its new socket while the old one closes (3 000);
+  the writer plus the reader pool at its maximum of 16, each SQLite connection with its database,
+  `-wal` and `-shm` (51); one open file per blob download or upload in flight, budgeted at 512;
+  and about 100 for export jobs, backups, temp files, listeners and the journal. That is roughly
+  3 700, so 8 192 leaves 2x headroom and is still low enough that a descriptor leak reaches the
+  limit (and `Too many open files` in the journal) rather than consuming kernel memory quietly.
+  Raise it if the instance outgrows about 3 000 devices. **Caddy has its own descriptor limit**
+  for the same sockets — check `systemctl show caddy -p LimitNOFILE`; the packaged unit wants
+  `1048576`, and Caddy's default from systemd is whatever `DefaultLimitNOFILE` says, which on
+  older systems is 1024. `deploy/linux/test/check.sh` asserts the server's limit after an install.
 - **Updates**: rerun `install.sh` from a newer bundle; it swaps `app/` and restarts. No binary
   watcher (`CHORUS_RESTART_ON_CHANGE` is a Windows deploy trick). The server stops cleanly on SIGTERM.
 - **Moving data**: `install.sh --import [--replace-data]` goes through `chorus-server restore`
@@ -436,18 +448,6 @@ updates). What differs from the PC:
   10 per second per token or session (else per client address), sign-in 20 burst / 1 per second
   per address; over it, `429 rate_limited` with `Retry-After`. Blob reads aren't counted.
   The sync socket has its own limits (`[security]` `sync_*`, above): an account keeps at most 20
-- **File descriptors** (D-167): the unit sets `LimitNOFILE=8192`. 1 500 connected devices are
-  1 500 sync sockets (Caddy proxies each one, so the server sees one connection per device);
-  double that for a reconnecting device holding its new socket while the old one closes (3 000);
-  the writer plus the reader pool at its maximum of 16, each SQLite connection with its database,
-  `-wal` and `-shm` (51); one open file per blob download or upload in flight, budgeted at 512;
-  and about 100 for export jobs, backups, temp files, listeners and the journal. That is roughly
-  3 700, so 8 192 leaves 2x headroom and is still low enough that a descriptor leak reaches the
-  limit (and `Too many open files` in the journal) rather than consuming kernel memory quietly.
-  Raise it if the instance outgrows about 3 000 devices. **Caddy has its own descriptor limit**
-  for the same sockets — check `systemctl show caddy -p LimitNOFILE`; the packaged unit wants
-  `1048576`, and Caddy's default from systemd is whatever `DefaultLimitNOFILE` says, which on
-  older systems is 1024. `deploy/linux/test/check.sh` asserts the server's limit after an install.
   open sockets (a 21st closes its oldest with the error frame `too_many_connections`); an
   address may hold 30 sockets that haven't signed in yet (more are refused with `429
   too_many_connections`; signing in or closing frees the slot); and each socket may send 200
