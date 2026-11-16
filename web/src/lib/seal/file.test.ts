@@ -6,7 +6,7 @@
 import { describe, expect, it } from 'vitest';
 import { b64 } from './bytes';
 import { chunkPlan, MAX_PADDED } from './file';
-import { fileOpen, fileSeal } from './index';
+import { fileOpen, fileSeal } from './raw';
 import { SealError } from './errors';
 import { unb64 } from './bytes';
 

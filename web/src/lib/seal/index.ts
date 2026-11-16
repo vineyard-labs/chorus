@@ -1,55 +1,47 @@
-// Content sealing for the web (ENCRYPTION.md §3, §4.9).
+// Content sealing for the web (ENCRYPTION.md §3, §4.9): the module's main interface, on key handles.
 //
-// One import for app code: the ciphers on WebCrypto (this file) and the layouts from the wasm core
-// (re-exported from `./layout`). The arguments and results are the ones `chorus_core::api` takes
-// and gives for the same functions, and a refusal is a `SealError` whose `code` is the stable text
-// the vectors use (`bad_envelope`, `open_failed`, `no_key`, …).
+// A key here is a handle, not bytes. A device holds keys as non-extractable `CryptoKey`s in IndexedDB
+// (§4.10), so `SealKey` is `{ kid, seal, wrap }` and an `ExchangeKey` keeps its private half beside
+// the public point and SPKI. `importSecret` is the one function that takes a raw symmetric secret;
+// everything else takes a handle, and no function exports a private key. The raw-bytes form the
+// conformance vectors use is `./raw`, for tests only.
 //
-// Nothing here stores keys: a caller passes the raw 32-byte keys it holds (or the PKCS#8/SPKI of a
-// P-256 key), and the module derives what it needs with `crypto.subtle` per call. See
-// `docs/ENCRYPTION.md` §4.10 for where the app is expected to keep them.
+// A refusal is a `SealError` whose `code` is the stable text the vectors use (`bad_envelope`,
+// `open_failed`, `no_key`, `bad_length`, …), the same codes core reports for the same input.
+//
+// To keep a key across a reload: `structuredClone` the handle into IndexedDB — a `CryptoKey` clones
+// and stays non-extractable — and read it back on start (§4.10's `keys` store).
 
-import { b64, unb64 } from './bytes';
+import { unwrapWith, wrapWith } from './crypto';
+import { importSecret } from './keys';
+import type { SealKey } from './keys';
 import type { Bytes } from './bytes';
-import {
-  eciesUnwrap as eciesUnwrapBytes,
-  eciesWrap as eciesWrapBytes,
-  hkdf,
-  hmacSha256,
-  key32,
-  kidSecret,
-  macMatches,
-  nonce12,
-  parseLabel,
-  signStatement,
-  unwrapSecret,
-  verifyStatement,
-  wrapSecret,
-} from './crypto';
-import { openEnvelope, sealK, sealW } from './envelope';
-import type { EnvelopeK, EnvelopeW } from './envelope';
-import { SealError } from './errors';
-import { fileOpen as fileOpenBytes, fileSeal as fileSealBytes } from './file';
-import type { FileOpenInput, FileSealed, FileSealInput } from './file';
 
 export { SealError, isSealCode, SEAL_CODES } from './errors';
 export type { SealCode } from './errors';
+export type { Envelope, EnvelopeCheck, EnvelopeK, EnvelopeW, ParsedEnvelope } from './envelope';
+export type { Audience, OpenInput, SealInput, SealMultiInput } from './envelope';
+export { importSecret, kidOf } from './keys';
+export type { SealKey } from './keys';
+export { generateExchangeKey, generateSigningKey } from './device';
 export type {
-  Audience,
-  Envelope,
-  EnvelopeCheck,
-  EnvelopeK,
-  EnvelopeW,
-  OpenInput,
-  ParsedEnvelope,
-  SealKInput,
-  SealWInput,
-} from './envelope';
-export type { FileChunkPlan, FileOpenInput, FilePlan, FileSealed, FileSealInput } from './file';
-export type { HkdfLabel } from './crypto';
+  EciesUnwrapInput,
+  EciesWrapInput,
+  ExchangeKey,
+  ExchangePrivate,
+  SignInput,
+  SigningKey,
+  SigningPrivate,
+  VerifyInput,
+} from './device';
 export { HKDF_LABELS } from './crypto';
+export type { HkdfLabel } from './crypto';
 
-// The layouts: associated data, padding, envelope parsing, statements, ids, codes, Shamir, files.
+// The handle operations: seal, open, wrap, unwrap, ECIES and signatures.
+export { open, seal, sealMulti } from './envelope';
+export { eciesUnwrap, eciesWrap, importPublicKey, sign, verify } from './device';
+
+// The layouts: associated data, padding, envelope parsing, statements, ids, codes, Shamir.
 export {
   sealAd,
   sealEnvelopeCheck,
@@ -69,164 +61,46 @@ export {
 } from './layout';
 export type { BoundValue, SealAdInput, SealFilePlan, SealFilePlanChunk } from './layout';
 
-/** `HKDF-SHA256(ikm = input, salt = empty, info = label)`, 32 bytes, base64url (§4.9). */
-export async function hkdfLabel(inputB64: string, label: string): Promise<string> {
-  return b64(await hkdf(unb64(inputB64), parseLabel(label)));
-}
-
-/** `kid(S)` = the first 16 bytes of HKDF(S, "chorus/v1/kid"), base64url (§4.9). */
-export async function kid(secretB64: string): Promise<string> {
-  return kidSecret(unb64(secretB64));
-}
-
-/** Seal a JSON value under one key: the `k` envelope of §3.1. */
-export async function seal(input: { key: string; nonce: string; ad: string; value: unknown }): Promise<EnvelopeK> {
-  return sealK(input);
-}
-
-/** Seal a JSON value for several audiences: the `w` envelope of §3.5. */
-export async function sealMulti(input: {
-  content_key: string;
-  nonce: string;
-  ad: string;
-  value: unknown;
-  audiences: { key: string; wrap_nonce: string }[];
-}): Promise<EnvelopeW> {
-  return sealW(input);
-}
-
-/** Open a `k` or `w` envelope with any key held: the value; `no_key`/`open_failed` otherwise. */
-export async function open(input: { envelope: unknown; keys: string[]; ad: string }): Promise<unknown> {
-  return openEnvelope(input);
-}
-
 export interface WrapInput {
-  key: string;
-  nonce: string;
-  secret: string;
+  key: SealKey;
+  nonce: Bytes;
+  /** The secret being wrapped, as bytes: it is the input, not a key the caller keeps. */
+  secret: Bytes;
   what: string;
   to: string;
-  /** Absent or `null` is no context bytes. */
-  context?: string | null;
+  /** The wrap's context bytes; absent is no context (§4.9). */
+  context?: Bytes;
+}
+
+/** A symmetric wrap of a secret under a held key's `wrap` handle (§4.9). */
+export async function wrap(input: WrapInput): Promise<Bytes> {
+  return wrapWith(input.key.wrap, input.nonce, input.secret, input.what, input.to, input.context ?? EMPTY);
 }
 
 export interface UnwrapInput {
-  key: string;
-  wrapped: string;
+  key: SealKey;
+  wrapped: Bytes;
   what: string;
   to: string;
-  context?: string | null;
-}
-
-/** A symmetric wrap of a secret under a key, base64url (§4.9). */
-export async function wrap(input: WrapInput): Promise<string> {
-  const wrapped = await wrapSecret(
-    key32(unb64(input.key)),
-    nonce12(unb64(input.nonce)),
-    unb64(input.secret),
-    input.what,
-    input.to,
-    contextBytes(input.context),
-  );
-  return b64(wrapped);
-}
-
-/** The secret of a symmetric wrap; `open_failed` when the `what`, `to` or `context` differs. */
-export async function unwrap(input: UnwrapInput): Promise<string> {
-  const secret = await unwrapSecret(
-    key32(unb64(input.key)),
-    unb64(input.wrapped),
-    input.what,
-    input.to,
-    contextBytes(input.context),
-  );
-  return b64(secret);
-}
-
-export interface EciesWrapInput {
-  /** The ephemeral key's PKCS#8, base64url: WebCrypto cannot import the raw scalar. */
-  ephemeral_pkcs8: string;
-  /** The vector's scalar form; carried so a vector object can be passed as is, not used here. */
-  ephemeral?: string;
-  nonce: string;
-  recipient_spki: string;
-  secret: string;
-  what: string;
-  to: string;
-  context?: string | null;
-}
-
-export interface EciesUnwrapInput {
-  private_pkcs8: string;
-  /** The recipient's 65-byte uncompressed public point, base64url: the caller holds it. */
-  public_point: string;
-  wrapped: string;
-  what: string;
-  to: string;
-  context?: string | null;
-}
-
-/** An ECIES wrap to a recipient's public key, base64url (§4.9). */
-export async function eciesWrap(input: EciesWrapInput): Promise<string> {
-  if (typeof input.ephemeral_pkcs8 !== 'string') throw new SealError('bad_input');
-  const wrapped = await eciesWrapBytes(
-    unb64(input.ephemeral_pkcs8),
-    unb64(input.recipient_spki),
-    nonce12(unb64(input.nonce)),
-    unb64(input.secret),
-    input.what,
-    input.to,
-    contextBytes(input.context),
-  );
-  return b64(wrapped);
-}
-
-/** Open an ECIES wrap with the recipient's PKCS#8 and public point; `bad_point` for a bad `E`. */
-export async function eciesUnwrap(input: EciesUnwrapInput): Promise<string> {
-  const secret = await eciesUnwrapBytes(
-    unb64(input.private_pkcs8),
-    unb64(input.public_point),
-    unb64(input.wrapped),
-    input.what,
-    input.to,
-    contextBytes(input.context),
-  );
-  return b64(secret);
-}
-
-/** `HMAC-SHA256(key, statement)`, 32 bytes, base64url (§4.9). */
-export async function mac(keyB64: string, statementB64: string): Promise<string> {
-  return b64(await hmacSha256(unb64(keyB64), unb64(statementB64)));
-}
-
-/** Whether a MAC tag matches, in constant time (§4.9). */
-export async function macVerify(keyB64: string, statementB64: string, tagB64: string): Promise<boolean> {
-  return macMatches(unb64(keyB64), unb64(statementB64), unb64(tagB64));
-}
-
-/** ECDSA P-256/SHA-256 over a signature statement: `r ‖ s`, 64 bytes, base64url (§4.9). */
-export async function sign(privatePkcs8B64: string, statementB64: string): Promise<string> {
-  return b64(await signStatement(unb64(privatePkcs8B64), unb64(statementB64)));
+  /** The wrap's context bytes; absent is no context (§4.9). */
+  context?: Bytes;
 }
 
 /**
- * Whether a signature verifies; `false` for a well-formed signature over another statement,
- * `bad_point`/`bad_signature` for a malformed key or signature (§4.9).
+ * The secret of a symmetric wrap, as a handle: what a reader keeps. `open_failed` when the `what`,
+ * `to` or `context` differs, `bad_length` when the secret is not a 32-byte key.
  */
-export async function verify(spkiB64: string, statementB64: string, sigB64: string): Promise<boolean> {
-  return verifyStatement(unb64(spkiB64), unb64(statementB64), unb64(sigB64));
+export async function unwrap(input: UnwrapInput): Promise<SealKey> {
+  return importSecret(await unwrapBytes(input));
 }
 
-/** Seal a whole file: `{blob, size, hash}` with `hash` the SHA-256 of the blob (§3.6). */
-export async function fileSeal(input: FileSealInput): Promise<FileSealed> {
-  return fileSealBytes(input);
+/**
+ * The bytes of a symmetric wrap, for a caller with a stated reason to keep them (a secret that is
+ * not a key the device holds, a test). A held key comes back as a handle through `unwrap`.
+ */
+export async function unwrapBytes(input: UnwrapInput): Promise<Bytes> {
+  return unwrapWith(input.key.wrap, input.wrapped, input.what, input.to, input.context ?? EMPTY);
 }
 
-/** Open a whole file; `open_failed` when a chunk does not open (§3.6). */
-export async function fileOpen(input: FileOpenInput): Promise<string> {
-  return fileOpenBytes(input);
-}
-
-function contextBytes(context: string | null | undefined): Bytes {
-  return context === undefined || context === null ? new Uint8Array(0) : unb64(context);
-}
+/** The empty context of a wrap that has none. */
+const EMPTY = new Uint8Array(0);

@@ -17,6 +17,7 @@ import { loadCore } from '../core';
 import { b64, unb64 } from './bytes';
 import { isSealCode, SealError } from './errors';
 import * as seal from './index';
+import * as raw from './raw';
 import { SwError, swFixtureApi } from './sw';
 
 interface Fixture {
@@ -77,34 +78,34 @@ const table: Record<string, Entry> = {
 
   // Ciphers: ./index on WebCrypto. `seal_file_seal`/`seal_file_open` use the plan in ./file (the
   // chunk offsets a blob already in memory needs) and the same AES-GCM and padding as the rest.
-  seal_hkdf: { impl: 'webcrypto', run: (f) => seal.hkdfLabel(f.args[0] as string, f.args[1] as string) },
-  seal_kid: { impl: 'webcrypto', run: (f) => seal.kid(f.args[0] as string) },
+  seal_hkdf: { impl: 'webcrypto', run: (f) => raw.hkdfLabel(f.args[0] as string, f.args[1] as string) },
+  seal_kid: { impl: 'webcrypto', run: (f) => raw.kid(f.args[0] as string) },
   // Native-only parts: see runKeypair's note. The check imports the vector's JWK instead.
   seal_keypair: { impl: 'webcrypto', run: (f) => runKeypair(f) },
-  seal_seal: { impl: 'webcrypto', run: (f) => seal.seal(obj(f) as unknown as seal.SealKInput) },
-  seal_seal_multi: { impl: 'webcrypto', run: (f) => seal.sealMulti(obj(f) as unknown as seal.SealWInput) },
-  seal_open: { impl: 'webcrypto', run: (f) => seal.open(obj(f) as unknown as seal.OpenInput) },
-  seal_wrap: { impl: 'webcrypto', run: (f) => seal.wrap(obj(f) as unknown as seal.WrapInput) },
-  seal_unwrap: { impl: 'webcrypto', run: (f) => seal.unwrap(obj(f) as unknown as seal.UnwrapInput) },
-  seal_ecies_wrap: { impl: 'webcrypto', run: (f) => seal.eciesWrap(obj(f) as unknown as seal.EciesWrapInput) },
+  seal_seal: { impl: 'webcrypto', run: (f) => raw.seal(obj(f) as unknown as raw.SealInput) },
+  seal_seal_multi: { impl: 'webcrypto', run: (f) => raw.sealMulti(obj(f) as unknown as raw.SealMultiInput) },
+  seal_open: { impl: 'webcrypto', run: (f) => raw.open(obj(f) as unknown as raw.OpenInput) },
+  seal_wrap: { impl: 'webcrypto', run: (f) => raw.wrap(obj(f) as unknown as raw.WrapInput) },
+  seal_unwrap: { impl: 'webcrypto', run: (f) => raw.unwrap(obj(f) as unknown as raw.UnwrapInput) },
+  seal_ecies_wrap: { impl: 'webcrypto', run: (f) => raw.eciesWrap(obj(f) as unknown as raw.EciesWrapInput) },
   seal_ecies_unwrap: {
     impl: 'webcrypto',
     run: (f) => runEciesUnwrap(f),
   },
-  seal_mac: { impl: 'webcrypto', run: (f) => seal.mac(f.args[0] as string, f.args[1] as string) },
+  seal_mac: { impl: 'webcrypto', run: (f) => raw.mac(f.args[0] as string, f.args[1] as string) },
   seal_mac_verify: {
     impl: 'webcrypto',
-    run: (f) => seal.macVerify(f.args[0] as string, f.args[1] as string, f.args[2] as string),
+    run: (f) => raw.macVerify(f.args[0] as string, f.args[1] as string, f.args[2] as string),
   },
   // WebCrypto's ECDSA is randomised, so the bytes differ from core's RFC 6979 signature; the check
   // verifies the vector's signature with this module's verify, then signs and verifies its own.
   seal_sign: { impl: 'webcrypto', run: (f) => runSign(f) },
   seal_verify: {
     impl: 'webcrypto',
-    run: (f) => seal.verify(f.args[0] as string, f.args[1] as string, f.args[2] as string),
+    run: (f) => raw.verify(f.args[0] as string, f.args[1] as string, f.args[2] as string),
   },
-  seal_file_seal: { impl: 'webcrypto', run: (f) => seal.fileSeal(obj(f) as unknown as seal.FileSealInput) },
-  seal_file_open: { impl: 'webcrypto', run: (f) => seal.fileOpen(obj(f) as unknown as seal.FileOpenInput) },
+  seal_file_seal: { impl: 'webcrypto', run: (f) => raw.fileSeal(obj(f) as unknown as raw.FileSealInput) },
+  seal_file_open: { impl: 'webcrypto', run: (f) => raw.fileOpen(obj(f) as unknown as raw.FileOpenInput) },
 };
 
 const swTable: Record<string, (fixture: Fixture) => Promise<unknown> | unknown> = {
@@ -200,10 +201,10 @@ async function runSign(fixture: Fixture): Promise<void> {
   const expected = fixture.expect as string;
   const privateKey = await crypto.subtle.importKey('pkcs8', unb64(privatePkcs8), ECDSA, true, ['sign']);
   const spki = await spkiOfPrivate(privateKey);
-  expect(await seal.verify(spki, statement, expected)).toBe(true);
-  const mine = await seal.sign(privatePkcs8, statement);
+  expect(await raw.verify(spki, statement, expected)).toBe(true);
+  const mine = await raw.sign(privatePkcs8, statement);
   expect(unb64(mine).length).toBe(64);
-  expect(await seal.verify(spki, statement, mine)).toBe(true);
+  expect(await raw.verify(spki, statement, mine)).toBe(true);
 }
 
 const ECDH = { name: 'ECDH', namedCurve: 'P-256' } as const;
@@ -227,7 +228,7 @@ async function runEciesUnwrap(fixture: Fixture): Promise<unknown> {
   point[0] = 0x04;
   point.set(unb64(String(jwk.x)), 1);
   point.set(unb64(String(jwk.y)), 33);
-  return seal.eciesUnwrap({
+  return raw.eciesUnwrap({
     private_pkcs8: o.private_pkcs8,
     public_point: b64(point),
     wrapped: o.wrapped,
