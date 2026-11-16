@@ -1,0 +1,71 @@
+// The canonical-JSON rules ENCRYPTION.md §3.4 puts on a sealed value, which no shared vector can
+// hold: vectors arrive as JSON text in the fixture file, and a lone UTF-16 surrogate or a nesting
+// depth is either inexpressible there or already refused by Rust's parser. Core refuses the same
+// values (`envelope::canonical_value`), so this pins the web half of that rule.
+
+import { describe, expect, it } from 'vitest';
+import { canonicalJson, MAX_DEPTH } from './json';
+import { SealError } from './errors';
+
+function codeOf(run: () => unknown): string {
+  try {
+    run();
+  } catch (e) {
+    expect(e).toBeInstanceOf(SealError);
+    return (e as SealError).code;
+  }
+  throw new Error('expected a refusal, but the call succeeded');
+}
+
+describe('canonical JSON: numbers', () => {
+  it('writes the safe integers as digits', () => {
+    expect(canonicalJson(0)).toBe('0');
+    expect(canonicalJson(-1)).toBe('-1');
+    expect(canonicalJson(9_007_199_254_740_991)).toBe('9007199254740991');
+    expect(canonicalJson(-9_007_199_254_740_991)).toBe('-9007199254740991');
+    expect(canonicalJson({ b: 2, a: [1, 2] })).toBe('{"a":[1,2],"b":2}');
+  });
+
+  it('refuses a fraction, negative zero, a non-finite number and a larger integer', () => {
+    for (const n of [1.5, 1e21, -0, 9_007_199_254_740_992, Infinity, NaN]) {
+      expect(codeOf(() => canonicalJson(n))).toBe('bad_input');
+    }
+  });
+
+  it('cannot tell an exponent or .0 token from its integer value, and seals the integer', () => {
+    // `1e3` and `1000.0` are the same JS number; only core, which reads the JSON text, can refuse
+    // the token. This writer seals 1000, which is what the value is after parsing.
+    expect(canonicalJson(1e3)).toBe('1000');
+    expect(canonicalJson(1_000.0)).toBe('1000');
+  });
+});
+
+describe('canonical JSON: strings', () => {
+  it('accepts a paired surrogate and escapes what serde_json escapes', () => {
+    expect(canonicalJson('\u{1F600}')).toBe('"\u{1F600}"');
+    expect(canonicalJson('a"\\\n')).toBe('"a\\"\\\\\\n"');
+    expect(canonicalJson({ '\u{1F600}': 'x' })).toBe('{"\u{1F600}":"x"}');
+  });
+
+  it('refuses an unpaired surrogate in a value or a key', () => {
+    expect(codeOf(() => canonicalJson('\uD800'))).toBe('bad_input');
+    expect(codeOf(() => canonicalJson('\uDC00'))).toBe('bad_input');
+    expect(codeOf(() => canonicalJson(['a', '\uD800']))).toBe('bad_input');
+    expect(codeOf(() => canonicalJson({ '\uD800': 1 }))).toBe('bad_input');
+    expect(codeOf(() => canonicalJson({ a: { b: '\uDFFF' } }))).toBe('bad_input');
+  });
+});
+
+describe('canonical JSON: depth', () => {
+  const nest = (depth: number): unknown => {
+    let v: unknown = null;
+    for (let i = 0; i < depth; i++) v = [v];
+    return v;
+  };
+
+  it(`accepts ${MAX_DEPTH} levels and refuses one more`, () => {
+    expect(canonicalJson(nest(MAX_DEPTH))).toBe('['.repeat(MAX_DEPTH) + 'null' + ']'.repeat(MAX_DEPTH));
+    expect(codeOf(() => canonicalJson(nest(MAX_DEPTH + 1)))).toBe('bad_input');
+    expect(codeOf(() => canonicalJson(nest(5000)))).toBe('bad_input');
+  });
+});

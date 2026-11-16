@@ -3,9 +3,10 @@
 // `JSON.stringify` is not an option: it keeps insertion order and formats numbers differently.
 //
 // The shapes here are the ones the document lets a sealed value hold: strings, integers, arrays,
-// objects, `null` and booleans. A non-integer number is formatted the way serde_json's ryu prints
-// it where that is unambiguous (shortest round-trip, `e+` spelled `e`); a caller that needs
-// byte-exact agreement on fractional values must get the text from core instead.
+// objects, `null` and booleans, nested at most 128 deep. Anything else is `bad_input`, because core
+// or the vector contract refuses it: a fraction, an exponent form, negative zero and an integer
+// above 2^53 − 1 have no text both platforms agree on, and a string with an unpaired surrogate
+// cannot exist in Rust at all.
 
 import { SealError } from './errors';
 import { utf8 } from './bytes';
@@ -13,12 +14,23 @@ import type { Bytes } from './bytes';
 
 const encoder = new TextEncoder();
 
+/** How deeply a sealed value may nest: the same limit as core's `envelope::MAX_DEPTH`. */
+export const MAX_DEPTH = 128;
+
+/** An unpaired UTF-16 surrogate: a string Rust could not hold (§4.9's UTF-8 text). */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+/** Refuse a string that is not well-formed UTF-16; `bad_input`, as core refuses the text. */
+function text(s: string): string {
+  if (LONE_SURROGATE.test(s)) throw new SealError('bad_input');
+  return s;
+}
+
 function numberText(n: number): string {
-  if (!Number.isFinite(n)) throw new SealError('bad_input');
-  if (Number.isInteger(n) && Math.abs(n) <= Number.MAX_SAFE_INTEGER) return String(n);
-  // ryu never writes a `+` in an exponent and keeps `.0` on whole floats; JavaScript's shortest
-  // form drops the `.0`, which cannot be told apart from the integer after parsing (see the note).
-  return String(n).replace('e+', 'e');
+  // only integers in ±(2^53 − 1): a fraction, an exponent form or −0 has no canonical text that
+  // another platform reproduces
+  if (!Number.isSafeInteger(n) || Object.is(n, -0)) throw new SealError('bad_input');
+  return String(n);
 }
 
 function compareText(a: string, b: string): number {
@@ -32,8 +44,7 @@ function compareText(a: string, b: string): number {
   return ab.length - bb.length;
 }
 
-/** The canonical JSON text of a value: no spaces, keys sorted bytewise, UTF-8 characters as is. */
-export function canonicalJson(value: unknown): string {
+function inner(value: unknown, depth: number): string {
   if (value === null) return 'null';
   switch (typeof value) {
     case 'boolean':
@@ -41,18 +52,24 @@ export function canonicalJson(value: unknown): string {
     case 'number':
       return numberText(value);
     case 'string':
-      return JSON.stringify(value);
+      return JSON.stringify(text(value));
     case 'object': {
-      if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+      if (depth >= MAX_DEPTH) throw new SealError('bad_input');
+      if (Array.isArray(value)) return `[${value.map((x) => inner(x, depth + 1)).join(',')}]`;
       const entries = Object.entries(value as Record<string, unknown>);
       entries.sort(([a], [b]) => compareText(a, b));
-      const body = entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',');
+      const body = entries.map(([k, v]) => `${JSON.stringify(text(k))}:${inner(v, depth + 1)}`).join(',');
       return `{${body}}`;
     }
     default:
       // undefined, functions, symbols: not a JSON value
       throw new SealError('bad_input');
   }
+}
+
+/** The canonical JSON text of a value: no spaces, keys sorted bytewise, UTF-8 characters as is. */
+export function canonicalJson(value: unknown): string {
+  return inner(value, 0);
 }
 
 /** Canonical JSON as bytes. */

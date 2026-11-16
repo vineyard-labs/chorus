@@ -99,38 +99,34 @@ function lp(bytes: Bytes): Bytes {
 }
 
 function lpText(text: string): Bytes {
-  return lp(utf8(text));
+  return lp(utf8(swText(text)));
 }
 
-function compareText(a: string, b: string): number {
-  if (a === b) return 0;
-  const ab = encoder.encode(a);
-  const bb = encoder.encode(b);
-  const n = Math.min(ab.length, bb.length);
-  for (let i = 0; i < n; i++) if (ab[i] !== bb[i]) return ab[i] - bb[i];
-  return ab.length - bb.length;
+/** Refuse a string that is not well-formed UTF-16; core's `String` cannot hold one (§4.9). */
+function swText(s: string): string {
+  if (LONE_SURROGATE.test(s)) throw new SwError('bad_input');
+  return s;
 }
 
-/** Canonical JSON text for the bound values of §3.3: strings, integers, lists and `null`. */
-function canonicalJson(value: unknown): string {
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+function boundText(value: unknown): string {
   if (value === null) return 'null';
-  switch (typeof value) {
-    case 'boolean':
-      return value ? 'true' : 'false';
-    case 'number':
-      if (!Number.isInteger(value)) throw new SwError('bad_input');
-      return String(value);
-    case 'string':
-      return JSON.stringify(value);
-    case 'object': {
-      if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-      const entries = Object.entries(value as Record<string, unknown>);
-      entries.sort(([a], [b]) => compareText(a, b));
-      return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
-    }
-    default:
-      throw new SwError('bad_input');
+  if (typeof value === 'string') return JSON.stringify(swText(value));
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || Object.is(value, -0)) throw new SwError('bad_input');
+    return String(value);
   }
+  if (Array.isArray(value)) {
+    // a bound list is flat strings and nothing else; no recursion, so no depth to bound
+    return `[${value
+      .map((item) => {
+        if (typeof item !== 'string') throw new SwError('bad_input');
+        return JSON.stringify(swText(item));
+      })
+      .join(',')}]`;
+  }
+  throw new SwError('bad_input');
 }
 
 export interface SwAdInput {
@@ -153,7 +149,7 @@ export function buildAd(input: SwAdInput): Bytes {
   parts.push(new Uint8Array([(bound.length >> 8) & 0xff, bound.length & 0xff]));
   for (const pair of bound) {
     if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string') throw new SwError('bad_input');
-    parts.push(lpText(pair[0]), lpText(canonicalJson(pair[1])));
+    parts.push(lpText(pair[0]), lpText(boundText(pair[1])));
   }
   return concat(...parts);
 }

@@ -837,7 +837,7 @@ pub fn seal_ad(input_json: &str) -> Result<String, String> {
         for item in b.as_array().ok_or_else(bad_input)? {
             let pair = item.as_array().filter(|p| p.len() == 2).ok_or_else(bad_input)?;
             let name = pair[0].as_str().ok_or_else(bad_input)?;
-            bound.push((name.to_string(), envelope::canonical(&pair[1])));
+            bound.push((name.to_string(), ad::bound_text(&pair[1]).map_err(code_err)?));
         }
     }
     let at = ad::Coordinates { scope: &scope, table: &table, row: &row, path: &path };
@@ -998,7 +998,7 @@ mod seal_crypto_api {
         let key = key_arg(&text(&o, "key")?)?;
         let nonce = nonce_arg(&text(&o, "nonce")?)?;
         let ad = bytes(&o, "ad")?;
-        let plain = envelope::canonical(value_at(&o, "value")?);
+        let plain = envelope::canonical_value(value_at(&o, "value")?).map_err(code_err)?;
         Ok(js(&cipher::seal_k(&key, &nonce, &ad, plain.as_bytes()).to_value()))
     }
 
@@ -1009,7 +1009,7 @@ mod seal_crypto_api {
         let content_key = key_arg(&text(&o, "content_key")?)?;
         let nonce = nonce_arg(&text(&o, "nonce")?)?;
         let ad = bytes(&o, "ad")?;
-        let plain = envelope::canonical(value_at(&o, "value")?);
+        let plain = envelope::canonical_value(value_at(&o, "value")?).map_err(code_err)?;
         let mut keys: Vec<[u8; 32]> = Vec::new();
         let mut nonces: Vec<[u8; 12]> = Vec::new();
         for item in list(&o, "audiences")? {

@@ -143,6 +143,52 @@ pub fn canonical(v: &Value) -> String {
     serde_json::to_string(v).unwrap_or_default()
 }
 
+/// The largest magnitude an integer may have in a sealed value or a bound value (§3.4): 2⁵³ − 1,
+/// the largest integer every platform holds exactly.
+pub const MAX_INT: i64 = 9_007_199_254_740_991;
+
+/// How deeply a sealed value may nest (§3.4): 128 containers.
+pub const MAX_DEPTH: usize = 128;
+
+/// Whether a number may appear in a sealed value: an integer in ±[`MAX_INT`]. A fraction, an
+/// exponent form (serde_json keeps those as floats), negative zero and a larger integer are all
+/// refused, because another platform cannot reproduce their text.
+pub fn is_canonical_number(n: &serde_json::Number) -> bool {
+    match (n.as_i64(), n.as_u64()) {
+        (Some(i), _) => (-MAX_INT..=MAX_INT).contains(&i),
+        (None, Some(u)) => u <= MAX_INT as u64,
+        _ => false,
+    }
+}
+
+fn check_value(v: &Value, depth: usize) -> Result<()> {
+    match v {
+        Value::Null | Value::Bool(_) | Value::String(_) => Ok(()),
+        Value::Number(n) if is_canonical_number(n) => Ok(()),
+        Value::Number(n) => Err(Error::BadInput(format!("{n} is not an integer in ±(2^53 - 1)"))),
+        Value::Array(xs) => {
+            if depth >= MAX_DEPTH {
+                return Err(Error::BadInput(format!("a sealed value nests deeper than {MAX_DEPTH}")));
+            }
+            xs.iter().try_for_each(|x| check_value(x, depth + 1))
+        }
+        Value::Object(o) => {
+            if depth >= MAX_DEPTH {
+                return Err(Error::BadInput(format!("a sealed value nests deeper than {MAX_DEPTH}")));
+            }
+            o.values().try_for_each(|x| check_value(x, depth + 1))
+        }
+    }
+}
+
+/// [`canonical`] for a value that is about to be sealed: refuses a number that is not an integer
+/// in ±[`MAX_INT`] and nesting deeper than [`MAX_DEPTH`] (§3.4), so the writer's bytes and every
+/// other platform's are the same.
+pub fn canonical_value(v: &Value) -> Result<String> {
+    check_value(v, 0)?;
+    Ok(canonical(v))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

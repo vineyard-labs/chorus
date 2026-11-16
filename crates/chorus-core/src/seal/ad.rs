@@ -8,7 +8,9 @@
 //! op (`seal::coordinates`), belong to E1d; it feeds this function.
 
 use super::enc::Buf;
+use super::envelope::{canonical, is_canonical_number};
 use super::error::{Error, Result};
+use serde_json::Value;
 
 pub const AD_LABEL: &str = "chorus-seal/1";
 
@@ -19,6 +21,31 @@ pub struct Coordinates<'a> {
     pub table: &'a str,
     pub row: &'a str,
     pub path: &'a str,
+}
+
+/// The canonical JSON text of one bound value (§3.3): `null`, a string, an integer in ±(2⁵³ − 1),
+/// or a list of strings. Nothing else is a bound value, so an object, a boolean or a nested list
+/// is [`Error::BadInput`] rather than text no other platform would produce.
+pub fn bound_text(v: &Value) -> Result<String> {
+    match v {
+        Value::Null | Value::String(_) => Ok(canonical(v)),
+        Value::Number(n) if is_canonical_number(n) => Ok(canonical(v)),
+        Value::Number(n) => Err(Error::BadInput(format!("{n} is not an integer in ±(2^53 - 1)"))),
+        Value::Array(xs) if xs.iter().all(|x| matches!(x, Value::String(_))) => Ok(canonical(v)),
+        Value::Array(_) => Err(Error::BadInput("a bound list holds only strings".into())),
+        other => Err(Error::BadInput(format!("{} is not a bound value", kind(other)))),
+    }
+}
+
+fn kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "an object",
+    }
 }
 
 /// The associated data for `at` with its bound values, each given as `(name, value)` where the
