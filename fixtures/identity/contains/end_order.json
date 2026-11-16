@@ -1,0 +1,117 @@
+{
+  "description": "§5.3 step 3: ends expand in stored order but the answer must not depend on that order. Contains excludes its own `from` from `to`, not the reverse.",
+  "cases": [
+    {
+      "name": "a row stored with its `to` end first still yields its pair",
+      "why": "§5.3 step 3: the `to` group contains the `from` member, and the pair is direction from→to, whatever order the ends are stored in",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["garden", "moss"] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "ends": [
+              { "role": "to", "kind": "group", "id": "gA" },
+              { "role": "from", "kind": "member", "id": "garden" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }
+            ],
+            "posts": [
+              { "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }
+            ],
+            "see": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }
+            ],
+            "side": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }
+            ]
+          },
+          "shown": [],
+          "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
+        },
+        "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden", "moss"] }]
+      }
+    },
+    {
+      "name": "the same row stored the other way round gives the same answer",
+      "why": "§5.3 step 3: stored end order is not part of the answer",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["garden", "moss"] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }
+            ],
+            "posts": [
+              { "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }
+            ],
+            "see": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }
+            ],
+            "side": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }
+            ]
+          },
+          "shown": [],
+          "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
+        },
+        "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden", "moss"] }]
+      }
+    }
+  ]
+}

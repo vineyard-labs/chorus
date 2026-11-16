@@ -295,8 +295,27 @@ struct Row {
     order: (bool, u64, Hlc, String),
 }
 
+/// §5.3 step 2's visit order: accepted rows by (first accepted creation seq, row id), pending rows
+/// last by (creation HLC, row id). An accepted row's clock does not take part, and a pending one
+/// has no seq.
+impl Row {
+    /// This row's unexpanded endpoint keys, member ends read through lineage (§5.3 step 2).
+    fn keys(&self, cfg: &Config, at: i64) -> Vec<(EndKind, String)> {
+        let mut out = Vec::new();
+        for (kind, ids) in end_keys(cfg, &self.ends, at) {
+            for id in ids {
+                out.push((kind, id));
+            }
+        }
+        out
+    }
+}
+
 fn row_order(r: &Relation) -> (bool, u64, Hlc, String) {
-    (r.created_seq.is_none(), r.created_seq.unwrap_or(0), r.created_hlc.unwrap_or_default(), r.id.clone())
+    match r.created_seq {
+        Some(seq) => (false, seq, Hlc::default(), r.id.clone()),
+        None => (true, 0, r.created_hlc.unwrap_or_default(), r.id.clone()),
+    }
 }
 
 /// The resolved edge graphs of one account at one time.
@@ -312,7 +331,7 @@ struct Graph {
 /// §5.3 steps 1–4 for every live row at `at`.
 fn edges(cfg: &Config, at: i64) -> Graph {
     let rows = live_rows(cfg, at);
-    let (rows, aside) = exclusivity(rows);
+    let (rows, aside) = exclusivity(cfg, at, rows);
     let mut claims: Vec<Claim> = Vec::new();
     let mut present_claims: BTreeMap<String, Vec<Claim>> = BTreeMap::new();
     for row in &rows {
@@ -491,6 +510,17 @@ fn live_rows(cfg: &Config, at: i64) -> Vec<Row> {
         if r.condition.is_some() {
             continue;
         }
+        // §5.3 step 1: a row whose ends, after lineage, name fewer than two distinct keys is
+        // degenerate — inactive, and it claims nothing in step 2.
+        let mut keys: BTreeSet<(EndKind, String)> = BTreeSet::new();
+        for (kind, ids) in end_keys(cfg, &r.ends, at) {
+            for id in ids {
+                keys.insert((kind, id));
+            }
+        }
+        if keys.len() < 2 {
+            continue;
+        }
         let effects = r.effects.merged_over(&ty.effects);
         out.push(Row {
             id: r.id.clone(),
@@ -526,7 +556,7 @@ fn live_rows(cfg: &Config, at: i64) -> Vec<Row> {
             symmetric: contains.is_symmetric,
             directional: contains.directional,
             transitive: contains.transitive,
-            order: (true, 0, Hlc::default(), link.relation.clone()),
+            order: (true, 0, link.clock, link.relation.clone()),
         });
     }
     out
@@ -553,6 +583,9 @@ fn in_force(r: &Relation, at: i64) -> bool {
 struct Link {
     member: String,
     group: Option<String>,
+    /// The pref's winning clock: a pref-sourced row has no creation of its own, so this is its
+    /// exclusivity visit clock (§5.3 step 2).
+    clock: Hlc,
     /// The relation id a pref-sourced link reports (§1.5): there is no row yet.
     relation: String,
     /// The pref won and no row exists, so the shipped template supplies the effects.
@@ -594,12 +627,13 @@ fn containment_links(cfg: &Config) -> Vec<Link> {
                 member: (*member).to_string(),
                 group: pref_group(value),
                 relation: super::legacy_contains_id(&cfg.account_id, member),
+                clock: *clock,
                 from_pref_only: false,
                 replaces: Some(row.id.clone()),
             });
         }
     }
-    for (member, (value, _clock)) in &cfg.prefs.member_subsystem {
+    for (member, (value, clock)) in &cfg.prefs.member_subsystem {
         if candidates.contains_key(member.as_str()) {
             continue; // competed above
         }
@@ -608,6 +642,7 @@ fn containment_links(cfg: &Config) -> Vec<Link> {
             member: member.clone(),
             group: Some(group),
             relation: super::legacy_contains_id(&cfg.account_id, member),
+            clock: *clock,
             from_pref_only: true,
             replaces: None,
         });
@@ -618,8 +653,9 @@ fn containment_links(cfg: &Config) -> Vec<Link> {
 
 /// §5.3 step 2: an exclusive type's unexpanded endpoints are claimed by at most one live row.
 /// Groups claim their own keys, never their parts, so adding or removing a group member never
-/// changes which row holds an endpoint.
-fn exclusivity(rows: Vec<Row>) -> (Vec<Row>, Vec<String>) {
+/// changes which row holds an endpoint. Member ends are read through lineage (stage 1), so a remap
+/// that makes two rows collide is decided here and needs no change in I3.
+fn exclusivity(cfg: &Config, at: i64, rows: Vec<Row>) -> (Vec<Row>, Vec<String>) {
     let mut by_type: BTreeMap<String, Vec<Row>> = BTreeMap::new();
     for row in rows {
         by_type.entry(row.type_id.clone()).or_default().push(row);
@@ -634,7 +670,7 @@ fn exclusivity(rows: Vec<Row>) -> (Vec<Row>, Vec<String>) {
         }
         let mut claimed: BTreeSet<(EndKind, String)> = BTreeSet::new();
         for row in group {
-            let keys: Vec<(EndKind, String)> = row.ends.iter().map(|e| (e.kind, e.id.clone())).collect();
+            let keys: Vec<(EndKind, String)> = row.keys(cfg, at);
             if keys.iter().any(|k| claimed.contains(k)) {
                 aside.push(row.id);
                 continue;
@@ -654,7 +690,6 @@ fn exclusivity(rows: Vec<Row>) -> (Vec<Row>, Vec<String>) {
 /// end never expands, because blend-state presence is I6, so a row that only has one is inactive.
 fn expand_ends(cfg: &Config, row: &Row, at: i64) -> Vec<(EndRole, Vec<String>)> {
     let mut out: Vec<(EndRole, Vec<String>)> = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
     for end in &row.ends {
         let mut ids: Vec<String> = Vec::new();
         match end.kind {
@@ -669,10 +704,23 @@ fn expand_ends(cfg: &Config, row: &Row, at: i64) -> Vec<(EndRole, Vec<String>)> 
             }
             EndKind::State => {}
         }
+        // Only repeats inside one end are dropped: a member named by two ends of the row keeps
+        // both roles, so the answer never depends on the order the ends are stored in.
+        let mut seen: BTreeSet<String> = BTreeSet::new();
         ids.retain(|id| seen.insert(id.clone()));
         out.push((end.role, ids));
     }
     out
+}
+
+/// A row's ends as (kind, ids after lineage): the keys §5.3 steps 1–2 claim and compare.
+fn end_keys(cfg: &Config, ends: &[End], at: i64) -> Vec<(EndKind, Vec<String>)> {
+    ends.iter()
+        .map(|e| match e.kind {
+            EndKind::Member => (e.kind, lineage::resolve(&cfg.lineage, &e.id, 0, at, Reading::Current).ids),
+            _ => (e.kind, vec![e.id.clone()]),
+        })
+        .collect()
 }
 
 /// The role groups step 3's pairs come from, in stored order without repeats.
