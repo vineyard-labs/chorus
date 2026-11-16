@@ -95,6 +95,83 @@ async fn upload(client: &reqwest::Client, url: &str, bytes: &[u8]) {
     }
 }
 
+/// The writer is not held while an upload's bytes are written, synced or hashed: with one async
+/// worker and an in-memory database (whose reads take the writer), a read that answers while a big
+/// upload is still being hashed proves it — before, that read waited for the whole upload, which on
+/// a 100 MB file is seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_read_answers_while_a_large_upload_is_being_hashed() {
+    let s = Server::new().await;
+    let client = reqwest::Client::new();
+    // big enough that hashing it in a test build takes long enough to notice
+    let bytes = content(80 * 1024 * 1024);
+    let digest = hash(&bytes);
+    let url = format!("{}/{digest}", s.base);
+    // every chunk but the last: the last one completes the file and hashes all of it
+    let chunks: Vec<(usize, usize)> = {
+        let mut v = Vec::new();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let end = (offset + 4 * 1024 * 1024).min(bytes.len());
+            v.push((offset, end));
+            offset = end;
+        }
+        v
+    };
+    for (offset, end) in &chunks[..chunks.len() - 1] {
+        let response = client
+            .put(&url)
+            .bearer_auth(ALICE_TOKEN)
+            .header("content-range", format!("bytes {offset}-{}/{}", end - 1, bytes.len()))
+            .header("content-type", MIME)
+            .body(bytes[*offset..*end].to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 202, "chunk {offset}");
+    }
+    let (last_offset, last_end) = chunks[chunks.len() - 1];
+    let finishing = {
+        let client = client.clone();
+        let url = url.clone();
+        let body = bytes[last_offset..last_end].to_vec();
+        let total = bytes.len();
+        tokio::spawn(async move {
+            client
+                .put(&url)
+                .bearer_auth(ALICE_TOKEN)
+                .header("content-range", format!("bytes {last_offset}-{}/{total}", last_end - 1))
+                .header("content-type", MIME)
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+    };
+    // the bytes are on disk (so the upload is now hashing them), and a read still answers
+    let part = s.data.join("blobs").join(&digest[..2]).join(&digest[2..4]).join(format!("{digest}.part"));
+    let started = std::time::Instant::now();
+    while part.metadata().map(|m| m.len()).unwrap_or(0) < bytes.len() as u64 {
+        assert!(started.elapsed() < std::time::Duration::from_secs(60), "the bytes never reached the disk");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(!finishing.is_finished(), "the finishing chunk should still be hashing");
+    let t = std::time::Instant::now();
+    // a Read-lane handler, which on an in-memory database takes the writer for its query
+    let members = s.base.trim_end_matches("/blobs").to_string() + "/members";
+    let read = client.get(members).bearer_auth(ALICE_TOKEN).send().await.unwrap();
+    assert_eq!(read.status(), 200, "{}", read.text().await.unwrap());
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(2),
+        "a read waited {:?} for an upload that holds no writer",
+        t.elapsed()
+    );
+    assert_eq!(finishing.await.unwrap(), 201);
+    s.state.shutdown();
+}
+
 /// The headers a whole-file read answered before G3b, in full: the type the uploader gave, the
 /// exact length, a private year-long cache, no sniffing, no scripting, and ranges. A streamed
 /// response keeps every one of them — including that it is still one Content-Length message, not

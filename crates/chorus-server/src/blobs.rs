@@ -322,84 +322,120 @@ pub async fn put_blob(
     if total > limit {
         return Err(BlobError(StatusCode::PAYLOAD_TOO_LARGE, "blob_too_large"));
     }
-    // The upload is SQLite work plus blocking file IO (the part file, its hash, the rename): it
-    // runs on a write lane, off the async workers, like every database handler since G3b step 1.
+    // Off the async workers on the write lane (G3b step 1), but the **writer is not held while the
+    // bytes are written, synced or hashed**: on a 100 MB file that is seconds of disk time, and every
+    // other write would wait for it. The writer is taken twice — to check and claim this chunk, and
+    // to settle the completed file — and the file work happens between.
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let dest = path(&s, &hash)?;
-        let conn = s.db.write(crate::metrics::current_class());
-        let me = authenticate(&s, &conn, &h)?;
-        // D-167: a suspended account's devices read and export, but write nothing (the op log says so
-        // in `ingest`; this is the file side of the same rule).
-        if crate::accounts::suspended(&conn, &me.account_id).map_err(internal)? {
-            return Err(BlobError(StatusCode::FORBIDDEN, "suspended"));
-        }
-        let mut current = row(&conn, &hash)?;
-        if let Some(r) = &mut current {
-            recover_complete(&conn, &hash, &dest, r)?
-        }
-        if let Some(r) = &current {
-            // content-addressed: a finished blob is the same bytes whoever sends them again (a
-            // device re-uploading its files after a restore, SYNC.md §7.3), so that's a success.
-            // Refusing it made the device retry forever. Another account proves it has the bytes.
-            if r.complete {
-                if r.uploader == me.account_id || holds(&conn, &hash, &me.account_id)? {
-                    return Ok(StatusCode::OK.into_response());
-                }
-                // proving it holds someone else's file makes it the caller's file too (it may then
-                // name it in its own ops), so it is charged at the stored size — at the first chunk,
-                // and again where that proof completes
-                if !crate::accounts::fits(&conn, &s.cfg, &me.account_id, r.size).map_err(internal)? {
-                    return Err(quota());
-                }
-                if end + 1 == total
-                    && !crate::accounts::fits(&conn, &s.cfg, &me.account_id, r.size).map_err(internal)?
-                {
-                    return Err(quota());
-                }
-                return prove(&conn, &dest, &hash, &me.account_id, r.size, (start, end, total), &bytes);
-            }
-            if r.uploader != me.account_id {
-                return Err(BlobError(StatusCode::FORBIDDEN, "forbidden"));
-            }
-            if r.size != total || r.received != start {
-                return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
-            }
-            // a continuation: the quota was checked when it started, and is checked again when the
-            // bytes are final (below), which is where a lowered quota or a race lands
-        } else if start != 0 {
-            return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
-        } else if !crate::accounts::fits(&conn, &s.cfg, &me.account_id, total).map_err(internal)? {
-            // the earliest point the size is known: the first chunk of a new file declares its total
-            return Err(quota());
-        }
         let part = dest.with_extension("part");
-        if current.is_some() && part.metadata().map(|m| m.len() < start).unwrap_or(true) {
-            return Err(BlobError(StatusCode::CONFLICT, "upload_partial_missing"));
-        }
-        fs::create_dir_all(dest.parent().ok_or_else(|| internal("missing blob parent"))?).map_err(internal)?;
-        let mut f = OpenOptions::new().create(true).truncate(false).write(true).open(&part).map_err(internal)?;
-        if current.is_some() {
-            f.set_len(start).map_err(internal)?; // recover when a crash wrote bytes before updating SQLite
-        } else {
-            f.set_len(0).map_err(internal)?;
-        }
-        f.seek(SeekFrom::Start(start)).map_err(internal)?;
-        f.write_all(&bytes).map_err(internal)?;
-        f.sync_all().map_err(internal)?;
-        drop(f);
-        let mime = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream");
-        if current.is_none() {
-            conn.execute(
-            "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete) VALUES (?1,?2,?3,?4,?5,?6,0)",
-            params![hash, total as i64, mime, now_ms(), me.account_id, (end + 1) as i64],
-        )
-        .map_err(internal)?;
-        } else {
-            conn.execute("UPDATE blob SET received = ?2 WHERE hash = ?1", params![hash, (end + 1) as i64])
+        // ── 1. writer: who, whether this chunk may go, and the claim ─────────────────────────────
+        let me = {
+            let conn = s.db.write(crate::metrics::current_class());
+            let me = authenticate(&s, &conn, &h)?;
+            // D-167: a suspended account's devices read and export, but write nothing (the op log
+            // says so in `ingest`; this is the file side of the same rule).
+            if crate::accounts::suspended(&conn, &me.account_id).map_err(internal)? {
+                return Err(BlobError(StatusCode::FORBIDDEN, "suspended"));
+            }
+            let mut current = row(&conn, &hash)?;
+            if let Some(r) = &mut current {
+                recover_complete(&conn, &hash, &dest, r)?
+            }
+            if let Some(r) = &current {
+                // content-addressed: a finished blob is the same bytes whoever sends them again (a
+                // device re-uploading its files after a restore, SYNC.md §7.3), so that's a success.
+                // Refusing it made the device retry forever. Another account proves it has the bytes.
+                if r.complete {
+                    if r.uploader == me.account_id || holds(&conn, &hash, &me.account_id)? {
+                        return Ok(StatusCode::OK.into_response());
+                    }
+                    // proving it holds someone else's file makes it the caller's file too (it may then
+                    // name it in its own ops), so it is charged at the stored size — at the first chunk,
+                    // and again where that proof completes
+                    if !crate::accounts::fits(&conn, &s.cfg, &me.account_id, r.size).map_err(internal)? {
+                        return Err(quota());
+                    }
+                    if end + 1 == total
+                        && !crate::accounts::fits(&conn, &s.cfg, &me.account_id, r.size).map_err(internal)?
+                    {
+                        return Err(quota());
+                    }
+                    return prove(&conn, &dest, &hash, &me.account_id, r.size, (start, end, total), &bytes);
+                }
+                if r.uploader != me.account_id {
+                    return Err(BlobError(StatusCode::FORBIDDEN, "forbidden"));
+                }
+                if r.size != total {
+                    return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
+                }
+                // The bytes on disk are the truth: a crash between claiming a chunk and writing it
+                // leaves the row ahead of the file, so a restarted upload lands on what is there.
+                let on_disk = part.metadata().map(|m| m.len()).unwrap_or(0).min(r.size);
+                if on_disk != r.received {
+                    conn.execute("UPDATE blob SET received = ?2 WHERE hash = ?1", params![hash, on_disk as i64])
+                        .map_err(internal)?;
+                }
+                if on_disk != start {
+                    return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
+                }
+                // a continuation: the quota was checked when it started, and is checked again when the
+                // bytes are final (below), which is where a lowered quota or a race lands
+            } else if start != 0 {
+                return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
+            } else if !crate::accounts::fits(&conn, &s.cfg, &me.account_id, total).map_err(internal)? {
+                // the earliest point the size is known: the first chunk of a new file declares its total
+                return Err(quota());
+            }
+            let mime = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream");
+            // claim this range before the bytes are written: another request for it (a second tab, a
+            // resumed upload, a retry) finds the offset taken and answers 409 instead of writing over
+            if current.is_none() {
+                conn.execute(
+                    "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete) VALUES (?1,?2,?3,?4,?5,?6,0)",
+                    params![hash, total as i64, mime, now_ms(), me.account_id, (end + 1) as i64],
+                )
                 .map_err(internal)?;
+            } else {
+                conn.execute("UPDATE blob SET received = ?2 WHERE hash = ?1", params![hash, (end + 1) as i64])
+                    .map_err(internal)?;
+            }
+            me
+        };
+        // ── 2. no writer: the bytes ─────────────────────────────────────────────────────────────
+        fs::create_dir_all(dest.parent().ok_or_else(|| internal("missing blob parent"))?).map_err(internal)?;
+        {
+            let mut f = OpenOptions::new().create(true).truncate(false).write(true).open(&part).map_err(internal)?;
+            if start == 0 {
+                f.set_len(0).map_err(internal)?; // an upload starting again, or the first chunk
+            }
+            f.seek(SeekFrom::Start(start)).map_err(internal)?;
+            f.write_all(&bytes).map_err(internal)?;
+            f.sync_all().map_err(internal)?;
         }
         if end + 1 < total {
             return Ok((StatusCode::ACCEPTED, [("upload-offset", (end + 1).to_string())]).into_response());
+        }
+        // ── 3. no writer: the hash, before any final quota check spends writer time ──────────────
+        let matches = {
+            let mut f = fs::File::open(&part).map_err(internal)?;
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 65536];
+            loop {
+                let n = f.read(&mut buf).map_err(internal)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            format!("{:x}", hasher.finalize()) == hash
+        };
+        // ── 4. writer: the verdict, the final quota check, and the rename ───────────────────────
+        let conn = s.db.write(crate::metrics::current_class());
+        if !matches {
+            let _ = fs::remove_file(&part);
+            conn.execute("DELETE FROM blob WHERE hash = ?1 AND is_complete = 0", [&hash]).map_err(internal)?;
+            return Err(bad("hash_mismatch"));
         }
         // D-167 once more, now that the size is final: a quota lowered while this upload ran, or two
         // uploads that each started under the limit. The partial is not a stored file — it is removed
@@ -408,22 +444,6 @@ pub async fn put_blob(
             let _ = fs::remove_file(&part);
             conn.execute("DELETE FROM blob WHERE hash = ?1 AND is_complete = 0", [&hash]).map_err(internal)?;
             return Err(quota());
-        }
-        let mut f = fs::File::open(&part).map_err(internal)?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 65536];
-        loop {
-            let n = f.read(&mut buf).map_err(internal)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        drop(f);
-        if format!("{:x}", hasher.finalize()) != hash {
-            fs::remove_file(&part).map_err(internal)?;
-            conn.execute("DELETE FROM blob WHERE hash = ?1 AND is_complete = 0", [&hash]).map_err(internal)?;
-            return Err(bad("hash_mismatch"));
         }
         fs::rename(&part, &dest).map_err(internal)?;
         conn.execute("UPDATE blob SET is_complete = 1, received = size WHERE hash = ?1", [&hash]).map_err(internal)?;

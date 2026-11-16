@@ -415,6 +415,37 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
     restart could put a parent after its dependent. The whole order is merged by clock now; test:
     metadata listing only the newer op, restored order is parent first.
 
+- Catch-up review (same night, `ClientEngine` repair): **a repair pull can deliver less than the set
+  its sweep is judged against**, and the old code ended the repair without comparing digests. The
+  server stops live fan-out for a scope only once it has processed the pull, so an op fanned out in
+  between is recorded in the repair's set as if the pull had delivered it; a permission change that
+  hides it from the pull's snapshot then leaves the device holding an op it may not see. `caught`
+  now always compares the digest after the sweep: one that still differs starts another repair
+  (`start_repair`), bounded per connection (`REPAIR_ATTEMPTS = 3`, first plus two more) and left to
+  the next connect past that — never a pull loop. Telling the repair's own ops from live ones is not
+  possible without a wire change (both are `ops` frames, and the pull's snapshot boundary is not on
+  the wire), so the digest is the authority. A non-repair `caught` that arrives while a pull is
+  queued sweeps with an empty/partial set — a momentary whole-scope eviction that the pull's pages
+  re-deliver, nothing lost — and is no longer trusted to end the repair. Tests: the incident frame
+  by frame (`a_repair_leaves_no_op_its_pull_did_not_deliver`, which fails without the digest check),
+  the bound (`a_mismatch_that_never_settles_stops_repairing_on_this_connection`), and the existing
+  repair test whose third differing digest now repairs once more before stopping. No fixture pins
+  the repair.
+
+- `put_blob` (`blobs.rs`, review follow-up): **the database writer is no longer held while an
+  upload's bytes are written, synced or hashed.** The writer is taken twice — to authenticate, check
+  the chunk and *claim* it (`received = end+1`, so a second request for the same range answers 409
+  instead of writing over it), and to settle the completed file (hash verdict, final quota check,
+  rename, `is_complete`) — and the file work runs between, on the same blocking lane as before. The
+  bytes on disk are the truth on entry: a crash between claiming and writing leaves the row ahead of
+  the file, so `received` is clamped to the part's length (or 0 if the part is gone) and the upload
+  resumes from what is there. The remaining trade-off, stated on purpose: two chunks of one upload
+  written *concurrently* from different devices are no longer serialized by the writer; the final
+  hash catches any interleaving and the upload restarts — no silent corruption. Test:
+  `tests/blob_streaming.rs` `a_read_answers_while_a_large_upload_is_being_hashed` (one async worker,
+  in-memory database so a read takes the writer: a `GET /members` answers while an 80 MB upload is
+  being hashed; it fails when a writer-sized sleep is put back under the guard).
+
 - G3b 5b.4 (review of `f15d9fda`): **the lane bounds and the off-worker property are tested.**
   `app::work::tests::the_three_lanes_are_bounded_as_designed` asserts all three (Read two, Write one,
   Catch-up one) rather than only the catch-up lane, so deleting a bound fails a test.
