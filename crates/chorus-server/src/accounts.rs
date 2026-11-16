@@ -156,6 +156,19 @@ pub fn fits(conn: &Connection, cfg: &crate::config::Config, account: &str, add: 
     Ok(used.saturating_add(add) <= limit)
 }
 
+/// An account by id or handle, with whether it is an admin (the CLI's operator commands). Handles
+/// are case-insensitive and the `@` prefix is optional, as the clients write them.
+pub fn resolve(conn: &Connection, given: &str) -> anyhow::Result<(String, bool)> {
+    let wanted = given.strip_prefix('@').unwrap_or(given).to_lowercase();
+    conn.query_row(
+        "SELECT id, is_admin FROM account WHERE id = ?1 OR lower(handle) = ?2 ORDER BY (id = ?1) DESC LIMIT 1",
+        params![given, wanted],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()?
+    .ok_or_else(|| anyhow::anyhow!("no account {given}"))
+}
+
 pub fn records(conn: &Connection, account: &str, limit: usize) -> anyhow::Result<Vec<Record>> {
     let mut st = conn.prepare_cached(
         "SELECT at, account_id, action, detail FROM operator_log WHERE account_id = ?1 ORDER BY at DESC, id DESC LIMIT ?2",

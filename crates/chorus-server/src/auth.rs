@@ -201,6 +201,16 @@ pub fn redeem(
     if expires_at < now || uses >= max_uses {
         return Err(AuthError::BadInvite);
     }
+    // D-167 (G5): a suspended account enrolls no new device. Refused exactly as an invalid code is
+    // (same error, and the code is not used up, so it works again after a resume): the caller has
+    // authenticated nothing and must not learn that the account exists or is suspended. The
+    // account's existing devices still sign in (the session handler) and renew.
+    if kind == "device"
+        && let Some(account) = &inv_account
+        && crate::accounts::suspended(&tx, account)?
+    {
+        return Err(AuthError::BadInvite);
+    }
     tx.execute("UPDATE invite SET uses = uses + 1 WHERE code_hash = ?1", [hash(code)])?;
 
     let account_id = if kind == "device" {

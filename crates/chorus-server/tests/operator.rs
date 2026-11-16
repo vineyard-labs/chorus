@@ -91,19 +91,23 @@ impl Drop for Server {
     }
 }
 
+/// A P-256 public key as the server stores it (SPKI, base64).
+fn pubkey(seed: u8) -> String {
+    let sk = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
+    base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().to_public_key_der().unwrap().as_bytes())
+}
+
 /// A device of `account` with a real P-256 key (the seeded ones carry a placeholder). Returns the
 /// signing key, so a test can sign a challenge the way an app renews its session.
 fn add_device(s: &Server, id: &str, account: &str, seed: u8) -> p256::ecdsa::SigningKey {
-    let sk = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
-    let der = sk.verifying_key().to_public_key_der().unwrap();
     s.conn()
         .execute(
             "INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at,last_seen_at)
              VALUES (?1,?2,?1,?1,'cli',?3,0,0)",
-            params![id, account, base64::engine::general_purpose::STANDARD.encode(der.as_bytes())],
+            params![id, account, pubkey(seed)],
         )
         .unwrap();
-    sk
+    p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap()
 }
 
 /// Challenge then session with `signature`, as an app does when it renews. A challenge that is
@@ -126,6 +130,52 @@ async fn sign_in(client: &reqwest::Client, base: &str, device: &str, signature: 
     let status = response.status().as_u16();
     let body = response.text().await.unwrap();
     // an error is JSON; keep a non-JSON body visible in a failure instead of panicking on it
+    (status, serde_json::from_str(&body).unwrap_or_else(|_| json!({ "raw": body })))
+}
+
+/// Challenge + session signed with `key`: a real renewal (or first sign-in after a lapse).
+async fn signed_in(client: &reqwest::Client, s: &Server, device: &str, key: &p256::ecdsa::SigningKey) -> (u16, Value) {
+    use p256::ecdsa::signature::Signer as _;
+    let challenge: Value = client
+        .post(format!("{}/auth/challenge", s.base))
+        .json(&json!({"device_id": device}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let nonce = challenge["nonce"].as_str().expect("a challenge for a known device");
+    let message = auth::challenge_message(nonce, device, &s.state.instance_id);
+    let signature: p256::ecdsa::Signature = key.sign(message.as_bytes());
+    let response = client
+        .post(format!("{}/auth/session", s.base))
+        .json(&json!({
+            "device_id": device,
+            "nonce": nonce,
+            "signature": base64::engine::general_purpose::STANDARD.encode(signature.to_bytes()),
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap();
+    (status, serde_json::from_str(&body).unwrap_or_else(|_| json!({ "raw": body })))
+}
+
+/// POST /auth/redeem with a fresh device key.
+async fn redeem(client: &reqwest::Client, base: &str, code: &str, seed: u8) -> (u16, Value) {
+    let response = client
+        .post(format!("{base}/auth/redeem"))
+        .json(&json!({
+            "code": code,
+            "device": {"name": format!("device {seed}"), "platform": "android", "public_key": pubkey(seed)},
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap();
     (status, serde_json::from_str(&body).unwrap_or_else(|_| json!({ "raw": body })))
 }
 
@@ -372,6 +422,125 @@ async fn a_failed_sign_in_learns_nothing_about_a_suspended_account() {
         assert_eq!(sessions, 0, "{device}: a failed sign-in writes no session");
     }
     s.state.shutdown();
+}
+
+/// G5 (the reviewer's finding 7, and the owner's decision): a suspended account's *enrolled* device
+/// signs in as usual — a long suspension outlives its session, and the account still reads and
+/// exports — and learns of the suspension only there, after proving it holds the device's key.
+/// Writes stay refused, and a resume clears the notice on the next sign-in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_enrolled_device_signs_in_while_suspended_and_learns_of_it() {
+    let s = Server::new(Config::default()).await;
+    let client = reqwest::Client::new();
+    let key = add_device(&s, "alice-phone", ALICE, 31);
+    let now = chorus_server::now_ms();
+    assert!(accounts::suspend(&s.conn(), ALICE, "test", now).unwrap());
+
+    let (status, body) = signed_in(&client, &s, "alice-phone", &key).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["suspended"], true, "it learns of the suspension after authenticating: {body}");
+    let token = body["session"].as_str().expect("a session").to_string();
+    // the session is a normal one: reads and export work (what D-167 keeps open), writes do not
+    let http =
+        |method: reqwest::Method, path: &str| client.request(method, format!("{}{path}", s.base)).bearer_auth(&token);
+    assert_eq!(http(reqwest::Method::GET, "/members").send().await.unwrap().status(), 200);
+    assert_eq!(http(reqwest::Method::GET, "/exports/ops.jsonl").send().await.unwrap().status(), 200);
+    let write = http(reqwest::Method::POST, "/tokens")
+        .json(&json!({"name": "x", "scopes": ["read:front"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(write.status(), 403);
+    assert_eq!(write.json::<Value>().await.unwrap()["error"]["code"], "suspended");
+
+    // resumed: the same device signs in and is told of nothing
+    assert!(accounts::resume(&s.conn(), ALICE, now + 1).unwrap());
+    let (status, body) = signed_in(&client, &s, "alice-phone", &key).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["suspended"], false);
+    s.state.shutdown();
+}
+
+/// G5: enrolling a *new* device of a suspended account is refused at redemption, and refused
+/// exactly as an invalid code is — the caller has authenticated nothing and must not learn that the
+/// account exists or is suspended. The code is not used up: after a resume the same link works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_device_cannot_enrol_on_a_suspended_account() {
+    let s = Server::new(Config::default()).await;
+    let client = reqwest::Client::new();
+    let now = chorus_server::now_ms();
+    let code = {
+        let conn = s.conn();
+        auth::create_invite(&conn, auth::InviteKind::Device, Some(ALICE), "cli", auth::INVITE_TTL_MS, 1, now).unwrap()
+    };
+    assert!(accounts::suspend(&s.conn(), ALICE, "test", now).unwrap());
+
+    let (refused, refusal) = redeem(&client, &s.base, &code, 41).await;
+    let (invalid, invalid_body) = redeem(&client, &s.base, "not-a-code", 42).await;
+    assert_eq!(refused, 400, "{refusal}");
+    assert_eq!((refused, &refusal), (invalid, &invalid_body), "the same answer an invalid code gets");
+    let uses: i64 =
+        s.conn().query_row("SELECT uses FROM invite WHERE code_hash = ?1", [auth::hash(&code)], |r| r.get(0)).unwrap();
+    assert_eq!(uses, 0, "the code is not used up by the refusal");
+    let enrolled: i64 =
+        s.conn().query_row("SELECT count(*) FROM device WHERE account_id = ?1", [ALICE], |r| r.get(0)).unwrap();
+    assert_eq!(enrolled, 1, "only the seeded device exists");
+
+    // resumed, the very same link enrols a device as usual
+    assert!(accounts::resume(&s.conn(), ALICE, now + 1).unwrap());
+    let (status, body) = redeem(&client, &s.base, &code, 41).await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["account_id"], ALICE);
+    // and it was single-use after all: the refusal above did not consume it, this did
+    let (again, _) = redeem(&client, &s.base, &code, 43).await;
+    assert_eq!(again, 400);
+    s.state.shutdown();
+}
+
+/// G5 through the operator's own door: `invite --kind device` refuses a suspended account (the
+/// operator gets a plain reason), while account/person invites — which create someone new — are
+/// not about an existing account and are unaffected.
+#[test]
+fn the_cli_refuses_a_device_invite_for_a_suspended_account() {
+    let root = std::env::temp_dir().join(format!("chorus-operator-cli-{}", rand::random::<u64>()));
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    {
+        let mut c = db::open(&data.join("chorus.db")).unwrap();
+        db::migrate(&mut c).unwrap();
+        for who in [ALICE, BOB] {
+            c.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person',?1,0)", [who]).unwrap();
+        }
+        assert!(accounts::suspend(&c, ALICE, "test", 1).unwrap());
+    }
+    std::fs::write(
+        root.join("chorus.toml"),
+        format!(
+            "[server]\ndata_dir = '{}'\npublic_url = 'https://example.invalid'\n",
+            data.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_chorus-server"))
+            .arg("--config")
+            .arg(root.join("chorus.toml"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let refused = run(&["invite", "--kind", "device", "--account", "alice"]);
+    assert!(!refused.status.success(), "a suspended account enrolls no device");
+    let why = String::from_utf8_lossy(&refused.stderr);
+    assert!(why.contains("suspended"), "{why}");
+    let fine = run(&["invite", "--kind", "device", "--account", "bob"]);
+    assert!(fine.status.success(), "{}", String::from_utf8_lossy(&fine.stderr));
+    assert!(String::from_utf8_lossy(&fine.stdout).contains("/i/"), "{}", String::from_utf8_lossy(&fine.stdout));
+    // an unknown account is still its own error, not a suspension answer
+    let unknown = run(&["invite", "--kind", "device", "--account", "nobody"]);
+    assert!(!unknown.status.success());
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("no account nobody"));
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Suspend and resume are idempotent, survive a restart and a backup, and leave a record.

@@ -361,8 +361,26 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
     nonce that is not this device's all answer `401 unauthenticated` with the identical body for a
     suspended and a quiet account, a device that does not exist answers `403 forbidden`, and no
     session row is written in either case (`tests/operator.rs`
-    `a_failed_sign_in_learns_nothing_about_a_suspended_account`). What an existing device learns
-    after authenticating is G5.
+    `a_failed_sign_in_learns_nothing_about_a_suspended_account`). See G5 for what an existing
+    device learns after authenticating.
+  - Review finding 7 (**G5**, and the owner's decision): **an enrolled device of a suspended
+    account signs in and reads; only a new device is refused.** A 30-day session can lapse during a
+    long suspension, and the first version refused every suspension victim's sign-in, which left
+    the account unable to read or export until the operator resumed it — the one thing D-167 keeps
+    open. `POST /auth/session` now signs in as usual and answers `suspended: true` (with the
+    session, `expires_at` and `is_admin`), so the device learns of the suspension only after
+    proving it holds its key; its writes are the usual `suspended` refusals. Enrolling a *new*
+    device is refused at redemption, and the API's answer is exactly an invalid code's (`400`, the
+    code not used up): the caller has authenticated nothing, so it must not learn that the account
+    exists or is suspended. `chorus-server invite --kind device` refuses for a suspended account
+    with a plain reason (the operator is not an unauthenticated stranger). `accounts::resolve` is
+    the one id-or-handle lookup the CLI commands share now. Tests: `tests/operator.rs`
+    `an_enrolled_device_signs_in_while_suspended_and_learns_of_it` (a real P-256 signature, the
+    notice, reads and export work, a write is refused, a resume clears the notice),
+    `a_new_device_cannot_enrol_on_a_suspended_account` (the refusal equals an invalid code's, the
+    code still enrols after a resume, then it is used up) and
+    `the_cli_refuses_a_device_invite_for_a_suspended_account` (the binary: refusal with a reason,
+    a quiet account's link prints, an unknown account is its own error).
   - Review finding 6 (second reviewer's P1): **a dependent offline write is no longer lost when a
     held parent is answered after it.** The client engine now keeps an op behind the ops of its own
     device that create what it names: while the message a reaction targets, the channel a send goes

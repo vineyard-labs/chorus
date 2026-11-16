@@ -298,14 +298,25 @@ async fn session(State(s): State<AppState>, Json(b): Json<SessionIn>) -> Result<
             }
             Err(e) => return Err(e.into()),
         };
-        let is_admin: bool = conn
+        // D-152/D-167 (G5): an enrolled device of a suspended account signs in as usual — a long
+        // suspension outlives its session, and the account still reads and exports — and learns of
+        // the suspension here, after proving it holds the device's key. Every write is refused
+        // (`suspended`) until the operator resumes it.
+        let (is_admin, account_id): (bool, String) = conn
             .query_row(
-                "SELECT a.is_admin FROM account a JOIN device d ON d.account_id = a.id WHERE d.id = ?1",
+                "SELECT a.is_admin, a.id FROM account a JOIN device d ON d.account_id = a.id WHERE d.id = ?1",
                 [&b.device_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(anyhow::Error::from)?;
-        Ok(Json(json!({"session": token, "expires_at": now + ttl, "is_admin": is_admin})).into_response())
+        let suspended = crate::accounts::suspended(&conn, &account_id)?;
+        Ok(Json(json!({
+            "session": token,
+            "expires_at": now + ttl,
+            "is_admin": is_admin,
+            "suspended": suspended,
+        }))
+        .into_response())
     })
     .await?
 }

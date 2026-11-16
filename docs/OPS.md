@@ -111,6 +111,8 @@ Every option also has a default in code; the file may be empty.
 ```
 chorus-server serve                     # what the service runs
 chorus-server invite --kind system|person [--expires 7d]   # prints URL + QR in terminal
+chorus-server invite --kind device --account <account>     # new device link; refused while the account is
+                                                           # suspended (its devices still sign in and read)
 chorus-server account suspend <account> [--reason "why"]   # D-167: read and export only, nothing deleted
 chorus-server account resume <account>                     # write again (both are idempotent)
 chorus-server account quota <account> <MiB>|none           # stored-file quota; `none` = config default,

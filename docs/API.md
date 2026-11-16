@@ -22,9 +22,9 @@ is for reads, auth, blobs, exports and third-party scripts.
   `rate_limited`, `too_many_connections`, `unsupported_version`, `internal`; per op in a sync
   `ack`, also `unprocessable` (valid-looking, but the server couldn't store it; never retried,
   and a gap in `op::validate` to fix: DATA_MODEL §2.2).
-  Operator powers (D-167) add two: `suspended` (`403` for every REST write and a new sign-in;
-  in a sync `ack` it is `retry: true` with `retry_after_ms`, so the device keeps the op and sends
-  it again — SYNC §6.5) and `quota` (`507 Insufficient Storage` with `retry: false` when an upload
+  Operator powers (D-167) add two: `suspended` (`403` for every REST write and for enrolling a new
+  device; in a sync `ack` it is `retry: true` with `retry_after_ms`, so the device keeps the op and sends
+  it again - SYNC §6.5) and `quota` (`507 Insufficient Storage` with `retry: false` when an upload
   would take the account over its stored-file quota; nothing already stored is touched).
 - Pagination: cursor-based, `?limit=100&before=<id>` / `after=<id>`; responses carry
   `{"items":[…],"next":"<cursor>|null"}`.
@@ -51,6 +51,12 @@ POST /auth/redeem
 `account.kind` is the joiner's own answer (D-093): `system` or `person` on either kind of account
 invite; omitted, the invite's kind stands. Anything else is `400 bad_request` and leaves the invite
 unused. A person account gets one self member and no internal space (D-003).
+
+A **suspended** account enrolls no new device (D-167, G5): redeeming its device invite answers
+exactly what an unknown, used-up or expired code answers (`400 bad_request`), so a caller who has
+authenticated nothing cannot tell that the account exists or is suspended. The code is not used up
+by that refusal — it works again after a resume. Its existing devices are not affected: they sign
+in and read as usual (§2.2 Sessions).
 
 Look at an invite without using it, so onboarding can ask the right question (a device invite
 needs only the link):
@@ -122,7 +128,11 @@ resolves to. A device can't make the server POST to the host's own services.
   `POST /auth/challenge {device_id}` → `{nonce, instance_id}` (also for a signed-out device; an
   unknown device is `403 forbidden`);
   `POST /auth/session {device_id, nonce, signature}` (ECDSA P-256 over
-  `"chorus-auth\n" + nonce + "\n" + device_id + "\n" + instance_id`) → `{session, expires_at}`.
+  `"chorus-auth\n" + nonce + "\n" + device_id + "\n" + instance_id`) →
+  `{session, expires_at, is_admin, suspended}`.
+  `suspended` (D-167, G5) is `true` while the account is read-and-export only: the device signs in
+  as usual — a long suspension outlives its 30-day session — and learns of the suspension here,
+  after proving it holds the device's key; every write is then refused `suspended` until a resume.
   Its refusals (D-152, D-153):
   - `401 unauthenticated`: the nonce is unknown, used, expired or another device's, or the
     signature can't be decoded. Ask for a new challenge.

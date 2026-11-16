@@ -455,6 +455,18 @@ fn main() -> anyhow::Result<()> {
             if kind == InviteKind::Device && account.is_none() {
                 anyhow::bail!("--account is required for device invites");
             }
+            // D-167 (G5): a suspended account enrolls no new device (its existing devices still
+            // sign in and read). The operator is told plainly; the API's answer stays an
+            // indistinguishable invalid code.
+            if kind == InviteKind::Device {
+                let given = account.as_deref().unwrap_or_default();
+                let (id, _) = chorus_server::accounts::resolve(&conn, given)?;
+                anyhow::ensure!(
+                    !chorus_server::accounts::suspended(&conn, &id)?,
+                    "{id} is suspended: its devices can sign in and read, but no new device may be enrolled \
+                     until it is resumed"
+                );
+            }
             let code = auth::create_invite(
                 &conn,
                 kind,
@@ -478,20 +490,9 @@ fn main() -> anyhow::Result<()> {
 /// operator would shut themselves out of the server's own administration), and prints what changed.
 fn account_command(cfg: &Config, action: AccountCmd) -> anyhow::Result<()> {
     use chorus_server::accounts;
-    use rusqlite::OptionalExtension as _;
     let conn = chorus_server::open_and_migrate(cfg)?;
     let now = chorus_server::now_ms();
-    let resolve = |given: &str| -> anyhow::Result<(String, bool)> {
-        let wanted = given.strip_prefix('@').unwrap_or(given).to_lowercase();
-        let found: Option<(String, bool)> = conn
-            .query_row(
-                "SELECT id, is_admin FROM account WHERE id = ?1 OR lower(handle) = ?2 ORDER BY (id = ?1) DESC LIMIT 1",
-                rusqlite::params![given, wanted],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        found.ok_or_else(|| anyhow::anyhow!("no account {given}"))
-    };
+    let resolve = |given: &str| accounts::resolve(&conn, given);
     match action {
         AccountCmd::Suspend { account, reason } => {
             let (id, admin) = resolve(&account)?;
