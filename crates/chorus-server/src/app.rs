@@ -28,11 +28,12 @@ use crate::{blobs, db, ingest, now_ms, oplog};
 mod http;
 mod jobs;
 mod paged;
+mod queue;
 mod reads;
 mod sync;
 mod typing;
 mod work;
-pub(crate) use work::WorkLane;
+pub(crate) use work::{WorkLane, release_read_lane};
 
 pub use http::{ApiError, router};
 use jobs::run_webhooks;
@@ -59,7 +60,80 @@ struct Peer {
     /// A windowed replica's window (SYNC §6.5), from its hello.
     window: Option<i64>,
     typing: typing::DeviceTyping,
-    tx: mpsc::UnboundedSender<Outgoing>,
+    /// The socket's bounded outgoing queue (queue.rs). Sending through it never waits.
+    queue: queue::Queue,
+}
+
+/// Registered devices, and the same set indexed by the scopes each holds (D-164: a fan-out
+/// touches only the devices a batch can reach). The two are updated together.
+#[derive(Default)]
+pub(crate) struct Peers {
+    by_device: HashMap<String, Peer>,
+    by_scope: HashMap<String, BTreeSet<String>>,
+}
+
+impl Peers {
+    pub(crate) fn len(&self) -> usize {
+        self.by_device.len()
+    }
+
+    fn get(&self, device: &str) -> Option<&Peer> {
+        self.by_device.get(device)
+    }
+
+    fn get_mut(&mut self, device: &str) -> Option<&mut Peer> {
+        self.by_device.get_mut(device)
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = (&String, &mut Peer)> {
+        self.by_device.iter_mut()
+    }
+
+    fn insert(&mut self, device: String, peer: Peer) {
+        let scopes = peer.scopes.clone();
+        if self.by_device.insert(device.clone(), peer).is_some() {
+            self.unindex(&device);
+        }
+        self.index(&device, &scopes);
+    }
+
+    fn remove(&mut self, device: &str) -> Option<Peer> {
+        self.unindex(device);
+        self.by_device.remove(device)
+    }
+
+    /// Note a device's new scope set after its `Peer` was updated in place.
+    fn reindex(&mut self, device: &str) {
+        let scopes = match self.by_device.get(device) {
+            Some(peer) => peer.scopes.clone(),
+            None => return,
+        };
+        self.unindex(device);
+        self.index(device, &scopes);
+    }
+
+    /// The devices that hold `scope`, in id order (so a fan-out's order is deterministic).
+    fn holders<'a>(&'a self, scope: &str) -> impl Iterator<Item = &'a String> {
+        self.by_scope.get(scope).into_iter().flatten()
+    }
+
+    /// How large the index is: one entry per (scope, device) pair. Reported in /metrics.
+    pub(crate) fn index_size(&self) -> usize {
+        self.by_scope.values().map(BTreeSet::len).sum()
+    }
+
+    fn index(&mut self, device: &str, scopes: &BTreeSet<String>) {
+        for scope in scopes {
+            self.by_scope.entry(scope.clone()).or_default().insert(device.to_string());
+        }
+    }
+
+    fn unindex(&mut self, device: &str) {
+        self.by_scope.retain(|_, devices| {
+            devices.remove(device);
+            !devices.is_empty()
+        });
+    }
 }
 
 /// Open sync sockets, for the per-address and per-account limits (OPS.md §9).
@@ -77,7 +151,7 @@ pub struct Shared {
     work_slots: [Arc<tokio::sync::Semaphore>; 3],
     pub cfg: Config,
     pub instance_id: String,
-    peers: Mutex<HashMap<String, Peer>>,
+    peers: Mutex<Peers>,
     typing_starts: Mutex<typing::Starts>,
     read_sent: Mutex<reads::Sent>,
     /// Live events for `/api/v1/stream`: (account id, event JSON).
@@ -87,8 +161,8 @@ pub struct Shared {
     hook_rx: Mutex<Option<mpsc::UnboundedReceiver<crate::webhooks::Delivery>>>,
     pub(crate) limiter: crate::ratelimit::Limiter,
     sockets: Mutex<Sockets>,
-    /// Each open socket's outgoing queue depth as its writer last saw it (metrics.rs).
-    queues: Mutex<HashMap<u64, Arc<AtomicUsize>>>,
+    /// Every open socket's outgoing queue, for the live `/metrics` gauges (queue.rs).
+    queues: Mutex<HashMap<u64, queue::Queue>>,
     /// Set by [`Shared::shutdown`]: the background tasks (webhook deliveries, the notifier) stop
     /// and let go of the state, and with it the database connection.
     stop: tokio::sync::watch::Sender<bool>,
@@ -120,7 +194,7 @@ impl Shared {
             ],
             cfg,
             instance_id,
-            peers: Mutex::new(HashMap::new()),
+            peers: Mutex::new(Peers::default()),
             typing_starts: Mutex::new(typing::Starts::default()),
             read_sent: Mutex::new(reads::Sent::default()),
             events,
@@ -172,6 +246,40 @@ impl Shared {
             let who = self.authenticate(conn, token, now).map_err(|_| crate::api_data::DataError::Unauthenticated)?;
             Ok(crate::api_data::Principal::owner(&who.account_id))
         }
+    }
+
+    /// [`Shared::authenticate`] on a read-only snapshot, for a handler that starts on the Read lane
+    /// and would rather stay there: `None` when the session is due for its once-a-minute refresh,
+    /// which writes its expiry and the device's touch, so the caller takes the writer and checks
+    /// again there. A token that is not a session fails exactly as `authenticate` fails it.
+    pub(crate) fn authenticate_on_read(
+        &self,
+        conn: &db::Guard<'_>,
+        token: &str,
+        now: i64,
+    ) -> Result<Option<auth::Authed>, AuthError> {
+        let (who, touch) = auth::check_session(conn, token, now, self.session_ttl())?;
+        Ok((!touch).then_some(who))
+    }
+
+    /// [`Shared::principal`] on a read-only snapshot, for a GET that would rather stay a read:
+    /// `None` when the request needs the writer — an API token records `last_used_at` on every use,
+    /// and a session due for its once-a-minute refresh moves its expiry and its device's touch.
+    /// The credential is validated here and again on the writer, so nothing is used that was only
+    /// checked on a snapshot.
+    pub(crate) fn principal_on_read(
+        &self,
+        conn: &db::Guard<'_>,
+        token: &str,
+        now: i64,
+    ) -> Result<Option<crate::api_data::Principal>, crate::api_data::DataError> {
+        if token.starts_with("chorus_") {
+            crate::api_data::check_token(conn, token)?;
+            return Ok(None);
+        }
+        let (who, touch) = auth::check_session(conn, token, now, self.session_ttl())
+            .map_err(|_| crate::api_data::DataError::Unauthenticated)?;
+        Ok((!touch).then(|| crate::api_data::Principal::owner(&who.account_id)))
     }
 
     /// Stop the background tasks started with this state ([`router`], [`serve`]), so they drop

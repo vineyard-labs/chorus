@@ -55,10 +55,9 @@ pub fn restore_window(conn: &Connection, now: i64) -> anyhow::Result<Value> {
     Ok(json!({"open": true, "closes_at": closes_at, "devices": devices}))
 }
 
-pub fn snapshot(conn: &Connection, cfg: &Config, connected_devices: usize) -> anyhow::Result<Value> {
-    let db_path = cfg.db_path();
-    let db_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
-    let wal_bytes = fs::metadata(db_path.with_extension("db-wal")).map(|m| m.len()).unwrap_or(0);
+/// The database part of `/admin/health`: the counts and the restore-window state, no file IO. A
+/// caller that must not hold a guard during the disk scan can take exactly this much.
+pub fn snapshot_db(conn: &Connection, connected_devices: usize) -> anyhow::Result<Value> {
     let op_count: i64 = conn.query_row("SELECT count(*) FROM op WHERE status='applied'", [], |r| r.get(0))?;
     let pending_notifications: i64 = conn.query_row(
         // handovers waiting for the next switch (D-132) aren't a backlog
@@ -68,19 +67,28 @@ pub fn snapshot(conn: &Connection, cfg: &Config, connected_devices: usize) -> an
     )?;
     let last_error = db::meta(conn, "last_error")?.and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
     Ok(json!({
-        "db_bytes": db_bytes,
-        "wal_bytes": wal_bytes,
         "op_count": op_count,
         "connected_devices": connected_devices,
         "pending_notifications": pending_notifications,
         "suspended_accounts": crate::accounts::suspended_count(conn)?,
-        "last_backup": latest_backup(cfg)?,
         "last_error": last_error,
+        "restore_window": restore_window(conn, crate::now_ms())?,
+    }))
+}
+
+/// The file part of `/admin/health`. It needs no database at all, so it can run with no guard held.
+pub fn snapshot_disk(cfg: &Config) -> anyhow::Result<Value> {
+    let db_path = cfg.db_path();
+    let db_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+    let wal_bytes = fs::metadata(db_path.with_extension("db-wal")).map(|m| m.len()).unwrap_or(0);
+    Ok(json!({
+        "db_bytes": db_bytes,
+        "wal_bytes": wal_bytes,
+        "last_backup": latest_backup(cfg)?,
         "ntfy_configured": cfg.push.ntfy_url.is_some(),
         "process_rss_bytes": crate::metrics::resident_bytes(),
         "disk_free_bytes": crate::disk::free_space(&cfg.server.data_dir),
         "disk": disk_json(cfg),
-        "restore_window": restore_window(conn, crate::now_ms())?,
     }))
 }
 
@@ -94,4 +102,13 @@ fn disk_json(cfg: &Config) -> Value {
         "threshold_bytes": report.threshold_bytes,
         "volumes": {"data": volume(report.data), "backups": volume(report.backups)},
     })
+}
+
+/// Both parts, for a caller that does not care which is which.
+pub fn snapshot(conn: &Connection, cfg: &Config, connected_devices: usize) -> anyhow::Result<Value> {
+    let mut value = snapshot_db(conn, connected_devices)?;
+    for (key, part) in snapshot_disk(cfg)?.as_object().cloned().unwrap_or_default() {
+        value[key] = part;
+    }
+    Ok(value)
 }

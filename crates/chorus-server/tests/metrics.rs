@@ -399,3 +399,251 @@ async fn counters_move_with_traffic_and_name_nobody() {
     drop(ws);
     s.state.shutdown();
 }
+
+/// The read-lane finding: a read that turns out to need the writer (a session due for its refresh)
+/// gives its Read-lane permit back before it waits for the writer, so two such requests cannot
+/// starve every other read. One async worker, a file-backed database, and the writer held by a
+/// separate OS thread for the whole window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn refresh_due_reads_release_the_read_lane_while_they_wait() {
+    let dir = common::http_test_dir("metrics-lane");
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.clone();
+    let mut conn = db::open(&cfg.db_path()).unwrap();
+    db::migrate(&mut conn).unwrap();
+    let state = app::Shared::new(conn, cfg).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = listener.local_addr().unwrap().to_string();
+    let router = app::router(state.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let s = Server { base, state };
+    let http = reqwest::Client::new();
+
+    // One account with three devices; two of their sessions are due for their once-a-minute touch.
+    let owner = enrol(&s, 91, "lanes").await;
+    let account = owner["account_id"].as_str().unwrap().to_string();
+    let mut devices = vec![owner];
+    for seed in [92u8, 93] {
+        let code = {
+            let c = s.state.db.lock().unwrap();
+            auth::create_invite(
+                &c,
+                auth::InviteKind::Device,
+                Some(&account),
+                "t",
+                auth::INVITE_TTL_MS,
+                1,
+                chorus_server::now_ms(),
+            )
+            .unwrap()
+        };
+        let r = http
+            .post(format!("http://{}/api/v1/auth/redeem", s.base))
+            .json(&json!({"code": code, "device": {"name": format!("dev{seed}"), "platform": "cli", "public_key": pubkey(seed)}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 201);
+        devices.push(r.json().await.unwrap());
+    }
+    let ttl = s.state.cfg.limits.session_days as i64 * 86_400_000;
+    {
+        let writer = s.state.db.write(metrics::Class::Other);
+        for device in &devices[..2] {
+            writer
+                .execute(
+                    "UPDATE session SET expires_at=?2 WHERE token_hash=?1",
+                    rusqlite::params![
+                        auth::hash(device["session"].as_str().unwrap()),
+                        chorus_server::now_ms() + ttl - 61_000
+                    ],
+                )
+                .unwrap();
+            writer
+                .execute("UPDATE device SET last_seen_at=0 WHERE id=?1", [device["device_id"].as_str().unwrap()])
+                .unwrap();
+        }
+    }
+    let members = format!("http://{}/api/v1/members", s.base);
+    let token = |i: usize| devices[i]["session"].as_str().unwrap().to_string();
+
+    // Hold the writer on a real thread (an OS thread, not an async worker that would be stranded).
+    let (ready_tx, ready) = std::sync::mpsc::channel();
+    let (release_tx, release) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let state = s.state.clone();
+        std::thread::spawn(move || {
+            let _writer = state.db.write(metrics::Class::Catchup);
+            ready_tx.send(()).unwrap();
+            let _ = release.recv();
+        })
+    };
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Two refresh-due reads: each must reach the writer and wait there.
+    let holds = metrics::get().reader_hold[metrics::Class::RestRead as usize].count();
+    let mut waiting = Vec::new();
+    for i in [0usize, 1] {
+        let http = http.clone();
+        let url = members.clone();
+        let t = token(i);
+        waiting
+            .push(tokio::spawn(async move { http.get(&url).bearer_auth(t).send().await.unwrap().status().as_u16() }));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while metrics::get().reader_hold[metrics::Class::RestRead as usize].count() < holds + 2 {
+        assert!(std::time::Instant::now() < deadline, "both reads should have returned their snapshots");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // A third read, whose session needs no refresh, must not queue behind them.
+    let fresh = tokio::time::timeout(Duration::from_secs(3), http.get(&members).bearer_auth(token(2)).send())
+        .await
+        .expect("a fresh-session read must not wait behind refresh-due reads")
+        .unwrap();
+    assert_eq!(fresh.status(), 200);
+    let _ = fresh.bytes().await.unwrap();
+    release_tx.send(()).unwrap();
+    for w in waiting {
+        assert_eq!(w.await.unwrap(), 200, "the refresh completes once the writer is free");
+    }
+    holder.join().unwrap();
+    {
+        // and the refreshes really happened
+        let reader = s.state.db.read(metrics::Class::Other);
+        for device in &devices[..2] {
+            let expires: i64 = reader
+                .query_row(
+                    "SELECT expires_at FROM session WHERE token_hash=?1",
+                    [auth::hash(device["session"].as_str().unwrap())],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(expires > chorus_server::now_ms() + ttl - 5_000);
+        }
+    }
+    s.state.shutdown();
+    let _ = dir;
+}
+
+/// The other half of the read-lane finding: a GET that only *might* need the writer (a lazy
+/// named-front repair) reads first, so it does not queue behind a held writer while its cache is
+/// valid, and it still repairs on the writer when the cache is stale.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_front_get_reads_without_the_writer_and_repairs_with_it() {
+    let dir = common::http_test_dir("metrics-front-lane");
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.clone();
+    let mut conn = db::open(&cfg.db_path()).unwrap();
+    db::migrate(&mut conn).unwrap();
+    let state = app::Shared::new(conn, cfg).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = listener.local_addr().unwrap().to_string();
+    let router = app::router(state.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let s = Server { base, state };
+    let http = reqwest::Client::new();
+    let admin = enrol(&s, 94, "frontlane").await;
+    let token = admin["session"].as_str().unwrap();
+    let account = admin["account_id"].as_str().unwrap();
+    let front = format!("http://{}/api/v1/front", s.base);
+    // The first read fills a valid cache (with the writer free).
+    assert_eq!(http.get(&front).bearer_auth(token).send().await.unwrap().status(), 200);
+    // With the writer held, the same read is a read: it must not wait.
+    let (ready_tx, ready) = std::sync::mpsc::channel();
+    let (release_tx, release) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let state = s.state.clone();
+        std::thread::spawn(move || {
+            let _writer = state.db.write(metrics::Class::Catchup);
+            ready_tx.send(()).unwrap();
+            let _ = release.recv();
+        })
+    };
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let cached = tokio::time::timeout(Duration::from_secs(2), http.get(&front).bearer_auth(token).send())
+        .await
+        .expect("a GET with a valid cache must not wait for the writer")
+        .unwrap();
+    assert_eq!(cached.status(), 200);
+    let _ = cached.bytes().await.unwrap();
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    // A stale cache still repairs, on the writer.
+    {
+        let writer = s.state.db.write(metrics::Class::Other);
+        writer
+            .execute(
+                "INSERT INTO front_system_cache(account_id,projection_version,last_front_seq,projection,append_guard)
+                 VALUES(?1,0,0,'{}','{}') ON CONFLICT(account_id) DO UPDATE SET projection_version=0",
+                [account],
+            )
+            .unwrap();
+    }
+    let repaired = http.get(&front).bearer_auth(token).send().await.unwrap();
+    assert_eq!(repaired.status(), 200);
+    let _ = repaired.bytes().await.unwrap();
+    let reader = s.state.db.read(metrics::Class::Other);
+    let stale: i64 = reader
+        .query_row("SELECT count(*) FROM front_system_cache WHERE projection_version=0", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stale, 0, "the invalid derived cache was repaired on the writer");
+    s.state.shutdown();
+}
+
+/// With one async worker, a write request waiting for a held writer must not stop the worker: a
+/// timer and a read both complete while it waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_timer_and_a_read_complete_while_a_write_waits_for_the_writer() {
+    let dir = common::http_test_dir("metrics-write-lane");
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.clone();
+    let mut conn = db::open(&cfg.db_path()).unwrap();
+    db::migrate(&mut conn).unwrap();
+    let state = app::Shared::new(conn, cfg).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = listener.local_addr().unwrap().to_string();
+    let router = app::router(state.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let s = Server { base, state };
+    let http = reqwest::Client::new();
+    let admin = enrol(&s, 95, "writelane").await;
+    let token = admin["session"].as_str().unwrap().to_string();
+
+    let (ready_tx, ready) = std::sync::mpsc::channel();
+    let (release_tx, release) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let state = s.state.clone();
+        std::thread::spawn(move || {
+            let _writer = state.db.write(metrics::Class::Catchup);
+            ready_tx.send(()).unwrap();
+            let _ = release.recv();
+        })
+    };
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    // A write request (a token is created on the writer) blocks.
+    let write = {
+        let http = http.clone();
+        let url = format!("http://{}/api/v1/tokens", s.base);
+        let token = token.clone();
+        tokio::spawn(async move {
+            http.post(url).bearer_auth(token).json(&json!({"name": "w", "scopes": ["read:members"]})).send().await
+        })
+    };
+    // The timer fires, and a read is answered, while it waits.
+    let timer = tokio::time::timeout(Duration::from_secs(2), tokio::time::sleep(Duration::from_millis(250))).await;
+    assert!(timer.is_ok(), "a blocked write must not stop the worker's timers");
+    let read = tokio::time::timeout(
+        Duration::from_secs(2),
+        http.get(format!("http://{}/api/v1/members", s.base)).bearer_auth(&token).send(),
+    )
+    .await
+    .expect("a read must be answered while a write waits for the writer")
+    .unwrap();
+    assert_eq!(read.status(), 200);
+    let _ = read.bytes().await.unwrap();
+    assert!(!write.is_finished(), "the write is still waiting for the writer");
+    release_tx.send(()).unwrap();
+    let written = write.await.unwrap().unwrap();
+    assert_eq!(written.status(), 201, "the write completes once the writer is free");
+    holder.join().unwrap();
+    s.state.shutdown();
+}

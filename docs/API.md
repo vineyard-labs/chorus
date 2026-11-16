@@ -628,6 +628,23 @@ session token as the bearer (Prometheus `authorization.credentials`); a session 
 a scrape every minute keeps it alive. It is the same token check as `/admin/health`, so a public
 server never serves it to an ordinary account or an anonymous caller.
 
+Each socket's outgoing queue is bounded (SYNC.md §6.6), and its series say how close it came:
+
+| Series | Kind | Means |
+| --- | --- | --- |
+| `chorus_socket_queue_bytes` | gauge | Accounted bytes queued for every open socket now. |
+| `chorus_socket_queue_ops` | gauge | Ops queued for every open socket now. |
+| `chorus_socket_queue_bytes_high_water` | gauge | Most bytes one socket's queue held, taken when a frame was admitted (not sampled at dequeue). |
+| `chorus_socket_queue_ops_high_water` | gauge | Most ops one socket's queue held, same moment. |
+| `chorus_socket_queue_closed_total` | counter | Sockets closed because a device went past its bound; it was told `slow_consumer` and catches up by the paged path. |
+| `chorus_socket_queue_depth` | histogram | Frames waiting behind the one a socket's writer took, sampled at dequeue (the older, coarser view). |
+| `chorus_socket_queue_depth_max` / `_high_water` | gauge | Deepest queue across sockets now / since start, in frames. |
+
+Accounted bytes are what a queue keeps in memory: an op frame's ops' serialized sizes (computed
+once per fan-out), a 64-byte allowance per frame, and a paged catch-up prefix at its resident size
+only — anything past 64 KiB of it is spilled to an unlinked file, so a cold replica does not count
+against the bound.
+
 Digest cache counters: `chorus_digests_total{result="cached"|"recomputed"|"dropped"}` count
 table responses, full refolds (including changed D-075 cutoffs), and actual rows invalidated.
 They have fixed aggregate labels only; reference digest timers count refolds (OPS §7).

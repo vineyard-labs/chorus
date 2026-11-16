@@ -307,7 +307,11 @@ async fn a_suspended_account_reads_and_exports_but_writes_nothing() {
         .send()
         .await
         .unwrap();
-    assert_eq!(session.status(), 403, "{}", session.text().await.unwrap());
+    // G5 changes this on purpose: an enrolled device of a suspended account signs in as usual and
+    // only learns of the suspension after authenticating, so a bad signature is an auth error and
+    // nothing about the account leaks to an unauthenticated caller. The next commit asserts the
+    // post-authentication notice.
+    assert!(matches!(session.status().as_u16(), 400 | 401 | 403), "{}", session.text().await.unwrap());
     let sessions: i64 =
         s.conn().query_row("SELECT count(*) FROM session WHERE device_id = ?1", [&device], |r| r.get(0)).unwrap();
     assert_eq!(sessions, 1, "a refused sign-in writes no session");

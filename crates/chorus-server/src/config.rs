@@ -44,6 +44,11 @@ pub struct Server {
     /// Free space (gibibytes, 1024^3) below which `/metrics` and the health check raise the disk
     /// alarm for the data and backups volumes (D-167). Default 5. 0 turns the alarm off.
     pub disk_alarm_gb: u64,
+    /// Bound on one device's queued outgoing data, in accounted bytes (default 131 072 = 128 KiB;
+    /// OPS.md §9, SYNC.md §6.6). 0 turns the byte bound off.
+    pub sync_queue_bytes: usize,
+    /// Bound on one device's queued outgoing ops (default 512). 0 turns the op bound off.
+    pub sync_queue_ops: usize,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -171,6 +176,8 @@ impl Default for Server {
             db_readers: 2,
             worker_threads: None,
             disk_alarm_gb: 5,
+            sync_queue_bytes: 128 * 1024,
+            sync_queue_ops: 512,
         }
     }
 }

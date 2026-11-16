@@ -67,6 +67,8 @@ listen = "127.0.0.1:5250"
 # worker_threads = 1                      # optional; default: one async worker per available CPU
 # db_readers = 2                          # read-only WAL pool, 1..16; 2 MiB page cache per reader
 # disk_alarm_gb = 5                       # disk alarm floor for the data and backups volumes (OPS §7); 0 = off
+# sync_queue_bytes = 131072               # bound on one device's queued outgoing data (§7, SYNC.md §6.6); 0 = off
+# sync_queue_ops = 512                    # … and on its queued ops; past either it is closed with slow_consumer
 public_url = "https://chorus.vayne.garden"
 data_dir = "C:/Users/pcuser/selfhost/chorus/data"
 
@@ -219,6 +221,18 @@ chorus-server migrate                   # run pending schema migrations (also au
   false, features = ["disk"]`), pinned to the then-current minor, used only in
   `crates/chorus-server/src/disk.rs`; it would also give `chorus_process_resident_bytes` on Windows,
   which is Linux-only today for the same reason.
+- Socket queues are bounded per device (`[server] sync_queue_bytes`, default 128 KiB, and
+  `sync_queue_ops`, default 512; SYNC.md §6.6). `chorus_socket_queue_bytes` and
+  `chorus_socket_queue_ops` are the totals across open sockets now;
+  `chorus_socket_queue_bytes_high_water` and `_ops_high_water` are the true peaks of one socket's
+  queue, taken at admission rather than sampled at dequeue; `chorus_socket_queue_closed_total`
+  counts the sockets closed for going past a bound (each was sent `slow_consumer` and reconnects
+  through the paged catch-up). The 128 KiB default bounds that memory at 1500 devices × 128 KiB =
+  197 MB (20.6% of the 955 MB budget), and 512 ops × 1500 = 768 k queued ops; a device that gets
+  that far behind on one core is closed rather than allowed to grow. `0` turns either bound off.
+  A single frame is always admitted into an empty queue, so one op larger than the bound still makes
+  progress (the peak may then exceed the bound by that frame). The older
+  `chorus_socket_queue_depth*` series still sample depth in frames at dequeue, for continuity.
 
 ## 8. Dev setup (for agents)
 
@@ -258,7 +272,16 @@ shared space per group, small shared spaces, DMs, a weighted history), starts th
 binary on it with `/metrics` on, and drives it with headless devices on the real client engine
 over real WebSockets: cold sync of every device, a connect storm, steady-state sends (latency
 send to receive), a brand-new device of the heaviest account catching up while REST reads run, and
-a reconnect storm. It prints one table, the server's lock, digest and fan-out numbers per scenario
+a reconnect storm. Steady traffic also performs the everyday acts real use does, so the storm
+scenarios after it measure the workload that invalidates digests: **5% of messages are followed by
+an edit** of one of the same device's own recent messages, **1% by a delete** of an older one,
+**a role definition and a space-permission change every two minutes** (denying `pin` to `everyone`),
+and **a spare channel archived and unarchived every three minutes** (one `channel.create` opens the
+channel, in the big shared space, so the REST samplers' channel is untouched). They are rare on
+purpose: each such op drops the digest rows of that space's members by design, so a frequent one
+would refold a large scope for every account in it, over and over. None of them changes what
+anybody may see, so the "every device equals the server's digest with no repairs" settle check
+still means what it says; they are the ops whose *invalidation* cost is being measured. It prints one table, the server's lock, digest and fan-out numbers per scenario
 (read from `/metrics`), and a `LOAD_JSON {...}` line (also appended to `CHORUS_LOAD_OUT`) so runs
 can be diffed. The small default (12 accounts, 36 devices, 3 000 history ops, about 12 s) and a
 six-device delayed-recipient regression are in the gate and assert correctness only. The full

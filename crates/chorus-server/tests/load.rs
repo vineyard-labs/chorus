@@ -581,7 +581,23 @@ struct Report {
 enum Cmd {
     Connect,
     Drop(oneshot::Sender<()>),
-    Send { scope: String, channel: String, member: String, text: String },
+    Send {
+        scope: String,
+        channel: String,
+        member: String,
+        text: String,
+    },
+    /// An edit of one of this device's own recent messages.
+    Edit,
+    /// A delete of an older one of its own messages.
+    Delete,
+    /// Any other op: the everyday acts of steady traffic (archive, role and permission changes).
+    Op {
+        kind: String,
+        scope: String,
+        entity: String,
+        payload: serde_json::Value,
+    },
     PauseInbound(bool),
     Report(oneshot::Sender<Report>),
 }
@@ -618,9 +634,38 @@ struct Device {
     ops_in: u64,
     got: HashSet<String>,
     inbound_paused: bool,
+    /// (scope, id) of the messages this device wrote, newest last, for the edits and deletes of
+    /// steady traffic.
+    recent: Vec<(String, String)>,
 }
 
 impl Device {
+    /// A local op of any kind, in the shape the server accepts from a device.
+    fn local_op(&mut self, kind: &str, scope: &str, entity: &str, payload: serde_json::Value) -> Op {
+        let now = chorus_server::now_ms();
+        Op {
+            id: new_id(now as u64, rand::random()),
+            kind: kind.into(),
+            v: 1,
+            scope: scope.into(),
+            entity_id: Some(entity.into()),
+            hlc: self.clock.tick(now as u64),
+            device_at: now,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: TimeSource::Auto,
+            seen_seq: self.store.cursor(scope),
+            member_id: None,
+            payload,
+            seq: None,
+            account_id: None,
+            device_id: None,
+            occurred_at: None,
+            received_at: None,
+        }
+    }
+
     async fn send(&mut self, frames: Vec<Frame>) {
         for f in frames {
             let Some(sink) = self.sink.as_mut() else { return };
@@ -746,7 +791,40 @@ impl Device {
                 if self.world.track.load(Relaxed) {
                     self.world.sent.lock().unwrap().insert(id.clone(), Instant::now());
                 }
+                self.recent.push((scope.clone(), id.clone()));
+                if self.recent.len() > 32 {
+                    self.recent.remove(0);
+                }
                 self.store.pending.insert(id, op);
+                let out = self.engine.pump(&self.store);
+                self.send(out).await;
+            }
+            Cmd::Edit => {
+                if let Some((scope, id)) = self.recent.last().cloned() {
+                    let op = self.local_op(
+                        "message.edit",
+                        &scope,
+                        &id,
+                        json!({"message_id": id, "text": "edited", "entities": []}),
+                    );
+                    self.store.pending.insert(op.id.clone(), op);
+                    let out = self.engine.pump(&self.store);
+                    self.send(out).await;
+                }
+            }
+            Cmd::Delete => {
+                // an older message, so the edit above is not the one removed
+                let pick = if self.recent.len() > 2 { self.recent.len() / 2 } else { 0 };
+                if let Some((scope, id)) = self.recent.get(pick).cloned() {
+                    let op = self.local_op("message.delete", &scope, &id, json!({}));
+                    self.store.pending.insert(op.id.clone(), op);
+                    let out = self.engine.pump(&self.store);
+                    self.send(out).await;
+                }
+            }
+            Cmd::Op { kind, scope, entity, payload } => {
+                let op = self.local_op(&kind, &scope, &entity, payload);
+                self.store.pending.insert(op.id.clone(), op);
                 let out = self.engine.pump(&self.store);
                 self.send(out).await;
             }
@@ -793,6 +871,7 @@ fn spawn_device(world: Arc<World>, idx: usize, device_id: &str, token: String) -
         ops_in: 0,
         got: HashSet::new(),
         inbound_paused: false,
+        recent: Vec::new(),
     };
     tokio::spawn(async move {
         loop {
@@ -919,6 +998,9 @@ struct Rig {
     owner: Vec<usize>,
     rng: Rng,
     rows: Vec<Row>,
+    /// Steady traffic's admin-shaped acts: (scope, spare channel, owner's device).
+    noise: Option<(String, String, usize)>,
+    ticks: u64,
 }
 
 fn peak_rss_mb(pid: u32) -> Option<f64> {
@@ -1214,7 +1296,11 @@ impl Rig {
         }
     }
 
-    /// One tick's worth of messages from random online devices into shared spaces and DMs.
+    /// One tick's worth of messages from random online devices into shared spaces and DMs, plus the
+    /// everyday acts a real fleet also performs: edits and deletes of its own messages, and now and
+    /// then a channel archive, a role definition and a space permission change (OPS.md, "Load
+    /// mode", states the rates). None of them changes what anyone may see, so `settle`'s digest and
+    /// zero-repair checks stay meaningful; what they exercise is the digest invalidation they cause.
     fn send_some(&mut self, n: usize) {
         for _ in 0..n {
             let d = self.rng.below(self.owner.len() as u64) as usize;
@@ -1231,6 +1317,48 @@ impl Rig {
             self.devs[d]
                 .send(Cmd::Send { scope: space.scope.clone(), channel: space.channel.clone(), member, text })
                 .unwrap();
+            // 5% of sends are followed by an edit of one of this device's own recent messages, and
+            // 1% by a delete of an older one.
+            if self.rng.chance(5) {
+                self.devs[d].send(Cmd::Edit).unwrap();
+            }
+            if self.rng.chance(1) {
+                self.devs[d].send(Cmd::Delete).unwrap();
+            }
+        }
+        self.churn();
+    }
+
+    /// The occasional admin-shaped act: a custom role redefined and a permission nobody's visibility
+    /// reads denied again every two minutes of steady traffic, and a spare channel archived and
+    /// unarchived every three. Rare on purpose: each one drops the digest rows of that space's
+    /// members by design, so a frequent one would refold a large scope for every account in it, over
+    /// and over (the first draft did that every 5 s and starved a one-core run).
+    fn churn(&mut self) {
+        self.ticks += 1;
+        let Some(noise) = self.noise.clone() else { return };
+        let (scope, channel, dev) = noise;
+        if self.ticks.is_multiple_of(2_400) {
+            self.devs[dev]
+                .send(Cmd::Op {
+                    kind: "space.set_roles".into(),
+                    scope: scope.clone(),
+                    entity: scope.strip_prefix("space:").unwrap_or_default().to_string(),
+                    payload: json!({"roles":[{"id":"load","name":"Load","perms":["view"]}]}),
+                })
+                .unwrap();
+            self.devs[dev]
+                .send(Cmd::Op {
+                    kind: "space.set_permission".into(),
+                    scope: scope.clone(),
+                    entity: scope.strip_prefix("space:").unwrap_or_default().to_string(),
+                    payload: json!({"target_type":"role","target_id":"everyone","allow":[],"deny":["pin"]}),
+                })
+                .unwrap();
+        }
+        if self.ticks.is_multiple_of(3_600) {
+            let kind = if (self.ticks / 3_600) % 2 == 1 { "channel.archive" } else { "channel.unarchive" };
+            self.devs[dev].send(Cmd::Op { kind: kind.into(), scope, entity: channel, payload: json!({}) }).unwrap();
         }
     }
 
@@ -1414,6 +1542,8 @@ async fn run(p: Params, exercise_delayed_inbound: bool) {
         owner,
         rng: Rng(0x10ad_10ad_10ad_u64),
         rows: Vec::new(),
+        noise: None,
+        ticks: 0,
     };
     let n = rig.devs.len();
     println!("server up; {n} devices, {} ops in the log", rig.seeded.ops);
@@ -1460,6 +1590,31 @@ async fn run(p: Params, exercise_delayed_inbound: bool) {
     row.lat = [pct(&mut lat, 0.5), pct(&mut lat, 0.95), pct(&mut lat, 0.99), pct(&mut lat, 1.0)];
     rig.fill(&mut row, &before, &after);
     rig.rows.push(row);
+
+    // A spare channel in the big shared space, so steady traffic can archive and unarchive one
+    // without touching what the REST samplers read; its space's owner performs the admin acts.
+    {
+        let club = rig
+            .seeded
+            .spaces
+            .iter()
+            .position(|s| s.accounts.len() > 2 && !s.dm && !s.home && s.accounts.contains(&1))
+            .expect("a shared space with several accounts");
+        let owner = rig.seeded.spaces[club].accounts[0];
+        let dev = (0..rig.owner.len()).find(|d| rig.owner[*d] == owner).unwrap();
+        let scope = rig.seeded.spaces[club].scope.clone();
+        let space_id = scope.strip_prefix("space:").unwrap_or_default().to_string();
+        let channel = new_id(chorus_server::now_ms() as u64, rand::random());
+        rig.devs[dev]
+            .send(Cmd::Op {
+                kind: "channel.create".into(),
+                scope: scope.clone(),
+                entity: channel.clone(),
+                payload: json!({"space_id": space_id, "kind": "text", "name": "noise"}),
+            })
+            .unwrap();
+        rig.noise = Some((scope, channel, dev));
+    }
 
     // c: steady state
     let before = rig.scrape().await;

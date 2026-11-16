@@ -369,6 +369,22 @@ account display name (or “Someone”).
 5. **Live**: new ops are pushed as they're accepted (fan-out to every connected device that can
    read them, including other devices of the same account).
 
+### 6.3a A slow device's socket
+
+Each socket's outgoing queue is bounded in accounted bytes and in ops (`[server]
+sync_queue_bytes`, default 128 KiB, and `sync_queue_ops`, default 512; OPS.md §7). Fan-out,
+catch-up and the socket's own replies only count and enqueue: no sender ever waits for a device.
+A device that goes past either bound (or one frame over it while its queue is empty — a single
+large op still makes progress) is told `{"t":"error","code":"slow_consumer"}` and closed. It
+reconnects with its existing cursors and catches up through the paged path above, so nothing is
+lost, per-connection order stays `seq` order, and a client that already saw a frame sees it again
+only if it had not advanced its cursor past it, which the engine tolerates (ops are idempotent
+by id). A stalled device costs its bounded queue, its socket and whatever part of one paged prefix
+is resident (at most 64 KiB); it cannot slow another device, the writer or fan-out. Pausing the
+live stream instead and resuming from a cursor was rejected: it needs the queued ops kept (the
+memory the bound exists to cap) or re-read from the log per device, and it makes "complete" depend
+on a resumption that a permanently dead device never reaches.
+
 ### 6.4 Digests
 
 Per (scope, account): `count` and `xor` = XOR of `sha256(op.id)` truncated to 128 bits over all
