@@ -1,6 +1,7 @@
 //! End to end: the real client engine (`chorus_core::sync::ClientEngine`) against the real server
 //! over a real WebSocket. Two devices of one account plus a friend; ops flow both ways, a device
 //! catches up after being offline, and invalid ops come back rejected.
+mod common;
 
 use std::time::Duration;
 
@@ -23,6 +24,38 @@ type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<t
 struct Server {
     base: String,
     state: app::AppState,
+    /// The router task, so dropping the server ends it (and with it the state clone it holds).
+    task: Option<tokio::task::JoinHandle<()>>,
+    /// A file-backed server's data directory: deleted when the server is dropped, pass or fail.
+    dir: Option<common::TestDir>,
+}
+
+impl Server {
+    /// The data directory of a file-backed server (the WAL assertions read it).
+    fn dir(&self) -> &std::path::Path {
+        self.dir.as_ref().expect("a file-backed server").path()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.state.shutdown();
+        // The router holds a clone of the state, and so does every open socket's task. End the
+        // router here (its task is aborted rather than drained: a test's keep-alive sockets would
+        // hold a graceful shutdown open); the directory guard's retries then wait out the socket
+        // tasks the runtime is ending, so Windows can delete the database.
+        if let Some(task) = self.task.take() {
+            task.abort();
+            // Only a directory needs the wait (and only a multi-thread runtime can make progress
+            // on the aborted task while this drop runs on the test's own thread).
+            if self.dir.is_some() {
+                let end = std::time::Instant::now() + Duration::from_secs(5);
+                while !task.is_finished() && std::time::Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
 }
 
 async fn start() -> Server {
@@ -38,8 +71,8 @@ async fn start_with(cfg: Config) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = app::router(state.clone());
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    Server { base: format!("127.0.0.1:{}", addr.port()), state }
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    Server { base: format!("127.0.0.1:{}", addr.port()), state, task: Some(task), dir: None }
 }
 
 fn pubkey(seed: u8) -> String {
@@ -425,10 +458,9 @@ async fn a_friend_follows_a_system() {
 
 #[tokio::test]
 async fn the_server_hosts_the_android_update() {
-    let dir = std::env::temp_dir().join(format!("chorus-apk-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TestDir::new("chorus-apk");
     let mut cfg = Config::default();
-    cfg.server.android_dir = Some(dir.clone());
+    cfg.server.android_dir = Some(dir.path().to_path_buf());
     let s = start_with(cfg).await;
     let http = reqwest::Client::new();
     let url = |p: &str| format!("http://{}{p}", s.base);
@@ -445,7 +477,8 @@ async fn the_server_hosts_the_android_update() {
     let r = http.get(url("/download/android")).send().await.unwrap();
     assert_eq!(r.headers()["content-type"], "application/vnd.android.package-archive");
     assert_eq!(r.bytes().await.unwrap().as_ref(), b"PK fake apk");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(http);
+    drop(s);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1611,11 +1644,10 @@ async fn sync_budgets() {
 /// The web app is served with a strict Content-Security-Policy; API responses aren't pages.
 #[tokio::test]
 async fn the_web_app_carries_a_content_security_policy() {
-    let dir = std::env::temp_dir().join(format!("chorus-web-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TestDir::new("chorus-web");
     std::fs::write(dir.join("index.html"), "<!doctype html><title>Chorus</title>").unwrap();
     let mut cfg = Config::default();
-    cfg.server.web_dir = Some(dir.clone());
+    cfg.server.web_dir = Some(dir.path().to_path_buf());
     let s = start_with(cfg).await;
     let http = reqwest::Client::new();
     for path in ["/", "/some/app/route"] {
@@ -1626,7 +1658,8 @@ async fn the_web_app_carries_a_content_security_policy() {
     }
     let api = http.get(format!("http://{}/api/v1/server", s.base)).send().await.unwrap();
     assert!(api.headers().get("content-security-policy").is_none());
-    let _ = std::fs::remove_dir_all(dir);
+    drop(http);
+    drop(s);
 }
 
 /// [`start_with`], but the server knows each client's address (as behind `serve`).
@@ -1639,8 +1672,8 @@ async fn start_with_addresses(cfg: Config) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = app::router(state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    Server { base: format!("127.0.0.1:{}", addr.port()), state }
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    Server { base: format!("127.0.0.1:{}", addr.port()), state, task: Some(task), dir: None }
 }
 
 /// A raw sync socket signed in with `token`, read up to its Welcome.
@@ -3065,12 +3098,12 @@ async fn a_stalled_device_is_closed_at_its_queue_bound_and_catches_up_in_order()
 // ─── the paged catch-up finishes under load (G3b step 1b) ────────────────────────────────────
 
 /// A file-backed server, so a catch-up stages from real WAL read snapshots (as on the VPS) and the
-/// writer stays available for steady writes. The directory is returned for the WAL assertions.
-async fn start_file(prefix: &str) -> (Server, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!("chorus-{prefix}-{}-{}", std::process::id(), chorus_server::now_ms()));
-    std::fs::create_dir_all(&dir).unwrap();
+/// writer stays available for steady writes. Its directory is deleted when the server is dropped
+/// (pass or fail), which is why the tests drop their devices before the server.
+async fn start_file(prefix: &str) -> Server {
+    let dir = common::TestDir::new(prefix);
     let mut cfg = Config::default();
-    cfg.server.data_dir = dir.clone();
+    cfg.server.data_dir = dir.path().to_path_buf();
     cfg.server.db_readers = 2;
     // Steady writes at 100/s: the server's REST rate limit is for clients, not for a test that
     // measures the catch-up behind them.
@@ -3083,8 +3116,8 @@ async fn start_file(prefix: &str) -> (Server, std::path::PathBuf) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = app::router(state.clone());
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (Server { base: format!("127.0.0.1:{}", addr.port()), state }, dir)
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    Server { base: format!("127.0.0.1:{}", addr.port()), state, task: Some(task), dir: Some(dir) }
 }
 
 /// Insert `n` applied message ops directly (no projection: the visibility fallback treats a
@@ -3218,7 +3251,7 @@ async fn catch_up_within(device: &mut Device, bound: Duration) -> std::collectio
 /// witness bump, so it never finished (the scenario-b stall).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_history_catch_up_finishes_under_steady_writes() {
-    let (s, dir) = start_file("catchup-writes").await;
+    let s = start_file("catchup-writes").await;
     let sys = enrol(&s, auth::InviteKind::System, None, 141, "stars").await;
     let account = sys["account_id"].as_str().unwrap().to_string();
     let mut phone = Device::new(&sys, 141);
@@ -3279,15 +3312,17 @@ async fn a_long_history_catch_up_finishes_under_steady_writes() {
         assert_eq!(newcomer.store.digest(&scope), expected, "the device's digest equals the server's");
     }
     println!("{sent} steady writes during the catch-up; {} pages caught", caught.len());
-    s.state.shutdown();
+    // Close every socket before the server: its directory is deleted when it is dropped, and an
+    // open socket's task holds the state (and the database) alive.
+    drop(newcomer);
+    drop(phone);
     drop(s);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Two empty replicas catching up at once both finish, in order.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_new_devices_finish_their_catch_ups_together() {
-    let (s, dir) = start_file("catchup-two").await;
+    let s = start_file("catchup-two").await;
     let sys = enrol(&s, auth::InviteKind::System, None, 151, "stars").await;
     let account = sys["account_id"].as_str().unwrap().to_string();
     let mut phone = Device::new(&sys, 151);
@@ -3309,9 +3344,10 @@ async fn two_new_devices_finish_their_catch_ups_together() {
     assert_eq!(first.store.digest(&scope), expected);
     assert_eq!(second.store.digest(&scope), expected);
     drop(conn);
-    s.state.shutdown();
+    drop(first);
+    drop(second);
+    drop(phone);
     drop(s);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A read snapshot is opened per segment and closed before the lane is given back, so catch-up
@@ -3319,14 +3355,14 @@ async fn two_new_devices_finish_their_catch_ups_together() {
 /// snapshot is left open afterwards.
 #[tokio::test(flavor = "multi_thread")]
 async fn many_catch_ups_do_not_grow_the_wal() {
-    let (s, dir) = start_file("catchup-wal").await;
+    let s = start_file("catchup-wal").await;
     let sys = enrol(&s, auth::InviteKind::System, None, 161, "stars").await;
     let account = sys["account_id"].as_str().unwrap().to_string();
     let mut phone = Device::new(&sys, 161);
     phone.connect(&s).await;
     phone.drain(Q).await;
     let (scope, ..) = history_fixture(&s, &mut phone, &account, 163, 20_000).await;
-    let wal = dir.join("chorus.db-wal");
+    let wal = s.dir().join("chorus.db-wal");
     let wal_len = || std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
     let bound = Duration::from_secs(90);
     let mut first = 0u64;
@@ -3351,7 +3387,6 @@ async fn many_catch_ups_do_not_grow_the_wal() {
         device.store = MemStore::default();
     }
     println!("WAL after six catch-ups: {} bytes (first: {first})", wal_len());
-    s.state.shutdown();
+    drop(phone);
     drop(s);
-    let _ = std::fs::remove_dir_all(dir);
 }

@@ -67,6 +67,13 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
 - Windows locks a running exe/DLL (rename works, overwrite doesn't). Run test servers from a copy
   outside the target dir; `deploy.ps1` swaps the PC binary by rename (the server exits when its
   binary changes and NSSM restarts it).
+- A test data directory must be deleted by a guard, not at the end of a test: an assertion panic
+  skips the tail, and the gate then keeps a directory per failed run (the `paged-*` and
+  `signed-out-pages-*` folders inside the cargo target dir were exactly that). `tests/common`
+  `TestDir` and `app::TestDir` delete on drop and retry, because Windows refuses while the SQLite
+  connection is open; a file-backed `tests/sync_e2e.rs` server aborts its router task when the
+  `Server` is dropped, so the socket tasks end and the database closes before the directory goes
+  (2026-11-17).
 - Windows discards a response the client already received when the server closes with unread
   request body (RST). `drain.rs` reads leftovers after early answers (401/404/413/415/429): keep
   that layer outermost. Sync sockets send Close and drain before dropping for the same reason.

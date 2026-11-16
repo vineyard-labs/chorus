@@ -453,16 +453,13 @@ mod tests {
 
     struct Fixture {
         s: AppState,
-        dir: std::path::PathBuf,
+        dir: TestDir,
     }
     impl Fixture {
         fn new() -> Self {
-            let root =
-                std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-            let dir = root.join(format!("paged-{}-{}", std::process::id(), NEXT_FILE.fetch_add(1, Relaxed)));
-            std::fs::create_dir_all(&dir).unwrap();
+            let dir = TestDir::new("paged");
             let mut cfg = Config::default();
-            cfg.server.data_dir = dir.clone();
+            cfg.server.data_dir = dir.path().to_path_buf();
             cfg.server.db_readers = 1;
             let mut conn = db::open(&cfg.db_path()).unwrap();
             db::migrate(&mut conn).unwrap();
@@ -791,15 +788,12 @@ mod tests {
                     }
                 }
                 assert!(
-                    !std::fs::read_dir(&fixture.dir).unwrap().any(|entry| entry
+                    !std::fs::read_dir(fixture.dir.path()).unwrap().any(|entry| entry
                         .unwrap()
                         .path()
                         .extension()
                         .is_some_and(|extension| extension == "tmp"))
                 );
-                let dir = fixture.dir.clone();
-                drop(fixture);
-                std::fs::remove_dir_all(dir).unwrap();
             }
         }
     }
@@ -847,9 +841,6 @@ mod tests {
         let mut frames = first;
         frames.extend(drain(&queue, &mut rx));
         check(s, scopes, frames, None);
-        let dir = fixture.dir.clone();
-        drop(fixture);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -886,9 +877,6 @@ mod tests {
         apply(&conn, 10, "message.send", id(91), json!({"channel_id":id(20),"text":"plain append"}));
         assert_eq!(crate::digests::visibility_version(&conn).unwrap(), version);
         drop(conn);
-        let dir = fixture.dir.clone();
-        drop(fixture);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -931,9 +919,6 @@ mod tests {
             .unwrap();
         assert_eq!(windows, [i64::MIN, 100, 300, 400, 500]);
         drop(conn);
-        let dir = fixture.dir.clone();
-        drop(fixture);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -974,8 +959,5 @@ mod tests {
         assert_eq!(received(&paused, &mut paused_rx), [scope(11)]);
         assert_eq!(received(&live, &mut live_rx), [scope(10), scope(11)]);
         drop(conn);
-        let dir = fixture.dir.clone();
-        drop(fixture);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

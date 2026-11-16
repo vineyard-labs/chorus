@@ -1315,12 +1315,9 @@ mod tests {
     /// the sign-out could then only land after the handoff (a race, not a test).
     #[test]
     fn a_device_signed_out_during_its_pages_receives_no_later_ops() {
-        let root =
-            std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = root.join(format!("signed-out-pages-{}-{}", std::process::id(), crate::now_ms()));
-        std::fs::create_dir_all(&root).unwrap();
+        let dir = crate::app::TestDir::new("signed-out-pages");
         let mut cfg = Config::default();
-        cfg.server.data_dir = root.clone();
+        cfg.server.data_dir = dir.path().to_path_buf();
         cfg.server.db_readers = 1;
         let mut conn = crate::db::open(&cfg.db_path()).unwrap();
         crate::db::migrate(&mut conn).unwrap();
@@ -1444,9 +1441,7 @@ mod tests {
         );
         drop(rx);
         s.shutdown();
-        std::thread::sleep(std::time::Duration::from_millis(50));
         drop(s);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A real listener with the real router, one enrolled system device, and its token and id.
