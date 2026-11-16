@@ -884,7 +884,7 @@ pub fn seal_sig_statement(purpose: &str, account: &str, e: u32, fields_b64: &str
 /// `kid(Q) = b64(SHA-256(SPKI(Q))[0..16])`, 22 characters (§4.9).
 pub fn seal_kid_public(spki_b64: &str) -> Result<String, String> {
     let spki = enc::unb64(spki_b64, "spki").map_err(code_err)?;
-    Ok(js(&crate::keys::code::kid_public(&spki)))
+    Ok(js(&crate::keys::code::kid_public(&spki).map_err(code_err)?))
 }
 
 /// The recovery code for its 16 secret bytes, `XXXX-XXXX-…` (§4.9).
