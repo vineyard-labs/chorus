@@ -1,0 +1,11 @@
+{
+  "args": [
+    "YYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  ],
+  "description": "36 bytes holds one byte but pad of one byte is 32, so over-padded",
+  "expect": {
+    "error": true,
+    "message": "bad_padding"
+  },
+  "fn": "seal_unpad"
+}

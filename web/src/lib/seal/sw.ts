@@ -158,11 +158,29 @@ export function buildAd(input: SwAdInput): Bytes {
   return concat(...parts);
 }
 
-/** Strip trailing `0x00` bytes, then one `0x80`; anything else is `bad_padding` (§3.4). */
+/** Padmé of `l` (§3.4): the same arithmetic as core's and `./pad`'s. */
+function padme(l: number): number {
+  if (l < 2) return l;
+  const e = 31 - Math.clz32(l);
+  const s = 31 - Math.clz32(e) + 1;
+  const unit = 2 ** (e - s);
+  return Math.ceil(l / unit) * unit;
+}
+
+/** The padded length of `len` bytes: `padme(max(32, len + 1))`. */
+function paddedLen(len: number): number {
+  return padme(Math.max(32, len + 1));
+}
+
+/**
+ * Strip trailing `0x00` bytes, then one `0x80`; the total must be exactly `pad`'s output for the
+ * bytes that remain, so an unterminated, non-Padmé or over-padded blob is `bad_padding` (§3.4).
+ */
 function unpad(padded: Bytes): Bytes {
   let end = padded.length - 1;
   while (end >= 0 && padded[end] === 0) end--;
   if (end < 0 || padded[end] !== 0x80) throw new SwError('bad_padding');
+  if (padded.length !== paddedLen(end)) throw new SwError('bad_padding');
   return padded.slice(0, end);
 }
 

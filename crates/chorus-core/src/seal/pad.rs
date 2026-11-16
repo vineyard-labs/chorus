@@ -44,10 +44,15 @@ pub fn pad(plain: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Strip trailing `0x00` bytes, then one `0x80`; anything else is an error.
+/// Strip trailing `0x00` bytes, then one `0x80`. The result must be exactly what [`pad`] would
+/// have produced for that plaintext (a padded length, and the smallest one that fits), so an
+/// unterminated, non-Padmé or over-padded blob is [`Error::BadPadding`].
 pub fn unpad(padded: &[u8]) -> Result<&[u8]> {
     let end = padded.iter().rposition(|&b| b != 0).ok_or(Error::BadPadding)?;
     if padded[end] != 0x80 {
+        return Err(Error::BadPadding);
+    }
+    if padded.len() as u64 != padded_len(end as u64) {
         return Err(Error::BadPadding);
     }
     Ok(&padded[..end])
@@ -89,5 +94,11 @@ mod tests {
         for bad in [&b""[..], b"\0\0", b"abc", b"a\x80\x01", b"a\x81\0"] {
             assert_eq!(unpad(bad).unwrap_err(), Error::BadPadding);
         }
+        // the total must be exactly pad's output for the bytes before the marker
+        let over = |n: usize| -> Vec<u8> { [&[b'a', 0x80][..], &vec![0u8; n]].concat() };
+        assert_eq!(unpad(&[0x80]).unwrap_err(), Error::BadPadding); // 1 byte, shorter than 32
+        assert_eq!(unpad(&over(31)).unwrap_err(), Error::BadPadding); // 33: not a padded size
+        assert_eq!(unpad(&over(34)).unwrap_err(), Error::BadPadding); // 36: over-padded for 1 byte
+        assert_eq!(unpad(&over(30)).unwrap(), b"a"); // 32: exactly pad(b"a")
     }
 }

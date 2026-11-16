@@ -39,10 +39,15 @@ export function pad(plain: Bytes): Bytes {
   return out;
 }
 
-/** Strip trailing `0x00` bytes, then one `0x80`; anything else is `bad_padding`. */
+/**
+ * Strip trailing `0x00` bytes, then one `0x80`. The length must be exactly what `pad` produces
+ * for that plaintext (a padded size, and the smallest one that fits), so an unterminated,
+ * non-Padmé or over-padded blob is `bad_padding` (§3.4).
+ */
 export function unpad(padded: Bytes): Bytes {
   let end = padded.length - 1;
   while (end >= 0 && padded[end] === 0) end--;
   if (end < 0 || padded[end] !== 0x80) throw new SealError('bad_padding');
+  if (padded.length !== paddedLen(end)) throw new SealError('bad_padding');
   return padded.slice(0, end);
 }
