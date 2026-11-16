@@ -171,39 +171,68 @@ pub fn closed_cycles(edges: &BTreeMap<Effect, Vec<Edge>>, present: &BTreeMap<Str
     cycles.into_iter().collect()
 }
 
-/// The strongly connected components of `edges` with more than one member and more than one
-/// relation, each sorted.
+/// The strongly connected components of `edges` with more than one member, each sorted. One
+/// iterative Tarjan pass per graph: the closures run on send and switch paths (SPEC §9), so the
+/// walk must not be quadratic in the account's size.
 fn strongly_connected(edges: &[Edge]) -> Vec<Vec<String>> {
-    let mut adjacency: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    let mut reverse: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut adjacency: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut nodes: BTreeSet<&str> = BTreeSet::new();
     for e in edges {
-        adjacency.entry(e.from.as_str()).or_default().insert(e.to.as_str());
-        reverse.entry(e.to.as_str()).or_default().insert(e.from.as_str());
+        adjacency.entry(e.from.as_str()).or_default().push(e.to.as_str());
+        nodes.insert(e.from.as_str());
+        nodes.insert(e.to.as_str());
     }
-    let reach = |start: &str, graph: &BTreeMap<&str, BTreeSet<&str>>| -> BTreeSet<String> {
-        let mut out: BTreeSet<String> = BTreeSet::new();
-        let mut todo = vec![start.to_string()];
-        while let Some(node) = todo.pop() {
-            for next in graph.get(node.as_str()).into_iter().flatten() {
-                if out.insert((*next).to_string()) {
-                    todo.push((*next).to_string());
-                }
-            }
-        }
-        out
-    };
-    let mut reported: BTreeSet<String> = BTreeSet::new();
-    let mut out = Vec::new();
-    for node in adjacency.keys() {
-        if reported.contains(*node) {
+    let mut index: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut low: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut on_stack: BTreeSet<&str> = BTreeSet::new();
+    let mut stack: Vec<&str> = Vec::new();
+    let mut counter = 0usize;
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for start in nodes {
+        if index.contains_key(start) {
             continue;
         }
-        let forward = reach(node, &adjacency);
-        let backward = reach(node, &reverse);
-        let component: BTreeSet<String> = forward.intersection(&backward).cloned().collect();
-        if component.len() > 1 && has_cycle_through_two_relations(edges, &component) {
-            reported.extend(component.iter().cloned());
-            out.push(component.into_iter().collect());
+        let mut work: Vec<(&str, usize)> = vec![(start, 0)];
+        while let Some((node, child)) = work.pop() {
+            if child == 0 {
+                index.insert(node, counter);
+                low.insert(node, counter);
+                counter += 1;
+                stack.push(node);
+                on_stack.insert(node);
+            }
+            let children = adjacency.get(node).map(Vec::as_slice).unwrap_or(&[]);
+            if let Some(next) = children.get(child) {
+                work.push((node, child + 1));
+                if !index.contains_key(next) {
+                    work.push((next, 0));
+                } else if on_stack.contains(next) {
+                    let low_node = low[node].min(index[next]);
+                    low.insert(node, low_node);
+                }
+            } else {
+                if low[node] == index[node] {
+                    let mut component = Vec::new();
+                    while let Some(top) = stack.pop() {
+                        on_stack.remove(top);
+                        component.push(top.to_string());
+                        if top == node {
+                            break;
+                        }
+                    }
+                    if component.len() > 1 {
+                        let set: BTreeSet<String> = component.iter().cloned().collect();
+                        if has_cycle_through_two_relations(edges, &set) {
+                            component.sort();
+                            out.push(component);
+                        }
+                    }
+                }
+                if let Some((parent, _)) = work.last() {
+                    let low_parent = low[parent].min(low[node]);
+                    low.insert(parent, low_parent);
+                }
+            }
         }
     }
     out
@@ -847,4 +876,101 @@ fn roles(row: &Row, expanded: &[(EndRole, Vec<String>)]) -> (Vec<String>, Vec<St
         }
     }
     (froms, tos, peers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edge(from: &str, to: &str, relation: &str) -> Edge {
+        Edge {
+            from: from.into(),
+            to: to.into(),
+            relation: relation.into(),
+            reltype: "t".into(),
+            kind: EdgeKind::Direct,
+            transitive: true,
+        }
+    }
+
+    fn graph(edges: &[Edge]) -> BTreeMap<Effect, Vec<Edge>> {
+        BTreeMap::from([(Effect::See, edges.to_vec())])
+    }
+
+    fn reaches(edges: &[Edge], from: &str, to: &str) -> bool {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut todo = vec![from];
+        while let Some(node) = todo.pop() {
+            if node == to {
+                return true;
+            }
+            for e in edges.iter().filter(|e| e.from == node) {
+                if seen.insert(e.to.as_str()) {
+                    todo.push(e.to.as_str());
+                }
+            }
+        }
+        false
+    }
+
+    /// One Tarjan pass must find exactly the mutual-reachability classes. Every edge carries its
+    /// own relation id here, so a class of two or more is also a cycle through two relations and
+    /// survives the §1.6 filter.
+    #[test]
+    fn the_sccs_are_the_mutual_reachability_classes() {
+        let nodes = ["a", "b", "c", "d", "e"];
+        let mut seed = 7u64;
+        let mut rand = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..300 {
+            let count = 2 + rand(4) as usize;
+            let edges: Vec<Edge> = (0..rand(9))
+                .map(|i| edge(nodes[rand(count as u64) as usize], nodes[rand(count as u64) as usize], &format!("r{i}")))
+                .collect();
+            let mut expected: Vec<Vec<String>> = Vec::new();
+            for node in &nodes[..count] {
+                if expected.iter().any(|c| c.iter().any(|m| m == node)) {
+                    continue;
+                }
+                let mut component: Vec<String> = nodes[..count]
+                    .iter()
+                    .filter(|other| reaches(&edges, node, other) && reaches(&edges, other, node))
+                    .map(|o| (*o).to_string())
+                    .collect();
+                component.sort();
+                component.dedup();
+                if component.len() > 1 {
+                    expected.push(component);
+                }
+            }
+            expected.sort();
+            let mut got = strongly_connected(&edges);
+            got.sort();
+            assert_eq!(got, expected, "edges {edges:?}");
+        }
+    }
+
+    /// §1.6: a cycle is reported only when a simple directed cycle turns through more than one
+    /// relation. Going out and back along one relation is not a cycle (§12.2's Sol-Luna-Lune).
+    #[test]
+    fn a_closed_cycle_turns_through_more_than_one_relation() {
+        let chain = vec![
+            edge("sol", "luna", "r1"),
+            edge("luna", "sol", "r1"),
+            edge("luna", "lune", "r2"),
+            edge("lune", "luna", "r2"),
+        ];
+        assert!(closed_cycles(&graph(&chain), &BTreeMap::new()).is_empty(), "two adjacent symmetric rows");
+        let triangle = vec![edge("a", "b", "r1"), edge("b", "c", "r2"), edge("c", "a", "r3")];
+        assert_eq!(
+            closed_cycles(&graph(&triangle), &BTreeMap::new()),
+            vec![vec!["a".to_string(), "b".to_string(), "c".to_string()]]
+        );
+        let pair = vec![edge("a", "b", "r1"), edge("b", "a", "r2")];
+        assert_eq!(closed_cycles(&graph(&pair), &BTreeMap::new()), vec![vec!["a".to_string(), "b".to_string()]]);
+        let repeated = vec![edge("a", "b", "r1"), edge("b", "a", "r2"), edge("a", "b", "r3"), edge("b", "a", "r4")];
+        assert_eq!(closed_cycles(&graph(&repeated), &BTreeMap::new()).len(), 1, "reported once");
+    }
 }
