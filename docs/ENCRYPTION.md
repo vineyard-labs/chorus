@@ -208,8 +208,8 @@ by its index (`forward_snapshot.0.text`).
 | --- | --- | --- |
 | `Private` | **P**, the account-private key | what only the account's own devices read |
 | `Audience(field)` | the key of the audience in `field` (`visibility`, a `field_visibility` part, a state's `audience`) | profile parts, relationships, lists, feeds, member states |
-| `Space` | **S**, the space's current epoch key; **P** when the message isn't public (`system_only` aside, members-only) | channels, messages in a space |
-| `Attached` | the key of the item that will list it: **S**, or the author's **P** for an aside or members-only message; for `attachment.set`, the key its attachment was sealed under | `attachment.create`, `attachment.set` |
+| `Space` | **S**, the space's current epoch key; **P** of the owning account in its internal space while that space has never had a guest (so has no epoch, §4.4); the author's **P** when the message isn't public (`system_only` aside, members-only) | channels, messages in a space |
+| `Attached` | the key of the item that will list it: the `Space` key of its message (**S**, or **P** as above); for `attachment.set`, the key its attachment was sealed under | `attachment.create`, `attachment.set` |
 | `Item` | **I**, the post's item key | posts, `post.attachment` |
 | `Card` | **C**, the card key (§4.5) | cards |
 
@@ -679,9 +679,10 @@ Families of account A: `followers`, `friends`, `following`, `bucket:<id>` (one p
   the joiner otherwise. When `history` is given later, the device of the person who gave it
   grants the older epochs it holds. No device grants an older epoch, or any epoch to an account
   that no signed epoch lists and no holder has granted, on its own (§4.11).
-- Internal spaces have epochs too, owned by the account and granted to the account itself and to
-  guests of its shared channels (D-047). A guest therefore holds the key of the whole internal
-  space while the server sends it one channel (open point 5).
+- **Internal spaces.** An internal space that has never had a guest has no epochs: its channels
+  and messages are account-private data, sealed under the account's `P` (§2.1, stage 1). It gets
+  epochs of its own only when it first has a guest of a shared channel (D-047); how, and what a
+  guest then holds (open point 5), is this stage's.
 
 ### 4.5 Cards
 
@@ -1786,8 +1787,8 @@ granted it, which is the side channel above. Nothing in NOTIFICATIONS §5 reads 
 
 In a sealed scope, at ingest of a new op: every path `SEALED` lists for the kind is an envelope
 (`must_seal`, retry: the device seals and sends again); each is well formed with a Padmé size; `k`
-or each `w` key is the one its `KeyRule` asks for (the space's epoch; the author's `P` for a
-non-public message, known to the server by `key.root.p`, projected as (account, root epoch) →
+or each `w` key is the one its `KeyRule` asks for (the space's epoch; the owning account's `P` in
+an internal space that has no epoch; the author's `P` for a non-public message, known to the server by `key.root.p`, projected as (account, root epoch) →
 private kid, never by deriving it; for `attachment.create` either of those; an item key of that post; the
 audience families of the field's audience; the card key), and for new writes the **current**
 epoch of its family (`stale_key`, retry: the device reseals pending ops under current keys and
@@ -1843,8 +1844,13 @@ readers who left.
   an envelope; its digests leave them out (the D-075 mechanism, `visibility::visible_digest_in`
   with one more rule), so no repair loop; its pushes into a sealed scope are refused
   `upgrade_required` (`retry: false`), which today's clients show in Sync issues with the
-  message "Update Chorus to keep syncing this chat". Welcome adds `"read_only": "upgrade_required"`
-  for clients that learn it.
+  message "Update Chorus to keep syncing this chat".
+- **`welcome.read_only`**: one string field, absent when the account may write. Its values are
+  `"suspended"` (lane A's: the account is suspended) and `"upgrade_required"` (this gate: the
+  device lacks a capability its sealed account needs, `account.needs`). When both apply it is
+  `"suspended"`. A client that doesn't know a value treats it as read-only. A device sent
+  `"upgrade_required"` may still push into a plain space; the server refuses only what lands in a
+  sealed scope.
 
 ### 9.2 Sealed and plain side by side (E3 to E6)
 
@@ -1862,7 +1868,8 @@ readers who left.
   locks out who hasn't set up. Admins can't seal (agent's proposal, D-222). Until it is sealed
   the header says "Not sealed yet: waiting for @owner" or "waiting for @b". Once sealed, a plain
   member can't read new messages and its pushes there are refused `must_seal` (its device says
-  to set up encryption). Internal spaces seal with their account.
+  to set up encryption). An internal space seals with its account, under `P` while it has never
+  had a guest (§2.1); its own epochs start with its first guest (stage 3, §4.4).
 - **A device never unseals a chat.** Each device keeps in its keyring the scopes it has seen
   sealed (an epoch it accepted), and every device of a sealed account writes the checkpoint
   `key.sealed` (§4.11) in its account scope when it first accepts an epoch there and when it
@@ -1986,7 +1993,7 @@ Record the measurements in NOTES.md; if a budget fails, E1 says what to change b
 | --- | --- | --- |
 | **E1** Core | `chorus_core::seal` (classes, coordinates, bound values, AD, Padmé, envelope plan/finish/open/check) and `chorus_core::keys` (keyring, `due` with §4.11's rules, the space chain, recovery code, comparison codes, fingerprints, Shamir, wraps, MAC and signature statements, file layout); `authors` and `attachments` added to `REVISE_IMMUTABLE_FIELDS`; the `seal` feature with the ciphers (aes-gcm 0.10, hkdf 0.12, hmac 0.12, sha2 0.10, p256 0.14 `ecdh`+`ecdsa`+`pkcs8`; all already in the lockfile); wasm exports of the layouts and statements; UniFFI exports of the whole; `web/src/lib/seal/` on WebCrypto; the SW's AD builder and one-level unwrap | Every vector in `fixtures/crypto/` and `fixtures/keys/` passes on Rust, wasm in Node, UniFFI in the Android JVM tests and WebCrypto in vitest (the SW's JS on `ad.json`, `envelope.json`, `wrap.json`, `multi_envelope.json`); the fuzzers generate envelopes and never fail a projection; §10's measurements are in NOTES |
 | **E2** Root and devices | Seal keys registered after redeem, `key.root` with signing keys, `p`, `at`, `self`, `chain`, `mac`, `wraps` (with their own server checks) and `revoked`, adoption by the `prev` chain, re-certification by the certifier, `key.wrap`, `key.device`, `key.recovery {code}`, `key.sealed`; the own-root checks (§4.2); Link with the fragment secret (the QR encoder moved into core); approving an existing device by the typed secret code with its tag and proof; recovery anchored in the code's secret; the new recovery code offered at sign-out, made before the rotation; restatement after a root change by rule (`keys::due`), and only current-root ops counting; setup with the code; restore with the code; sign-out rotation of the root; `op.auth` stored and forwarded; `caps` and the gate | On the emulator and the web against an isolated demo server: a second device links by QR and reads; with both signed out, a third restores with the code; a build without `seal1` gets no envelope and its push is refused; privacy_audit a32, a37, and a47's root and device cases |
-| **E3** Private data | `P`; the internal space's epochs with grants to the account itself (`key.space_epoch`, `key.space_grant`); private posts (item keys under `P`), asides, members-only messages, `mentions`, prefs, drafts, stages, front notes, the private names (§2.2), private profile parts, sort keys, sigils, proxy tags; **files** of everything sealed here; `must_seal`/`stale_key`; device-side exports; the server's exports refused for sealed data | A scan of the demo database after writing a private entry, aside, pref, note and photo on a sealed account finds no canary text and no plain file bytes; a device's export equals the server's export of the same data on a plain copy of the account (fixture); privacy_audit a38, a44 |
+| **E3** Private data | `P` (changing with the root, older values read through `prev`); the internal space's channels and messages under `P` while it has never had a guest (no space epochs); private posts (item keys under `P`), asides, members-only messages, `mentions`, prefs, drafts, stages, front notes, the private names (§2.2), private profile parts, sort keys, sigils, proxy tags; **files** of everything sealed here; `must_seal`/`stale_key`; device-side exports; the server's exports refused for sealed data | A scan of the demo database after writing a private entry, aside, pref, note and photo on a sealed account finds no canary text and no plain file bytes; a device's export equals the server's export of the same data on a plain copy of the account (fixture); privacy_audit a38, a44 |
 | **E4** Views and audiences | Views (§6.3), with `key.audience` filtered for other accounts; audience snapshots with `as_of`; "Only us" for an audience with no authenticated op; new item keys on an edit after a revocation; audience families with `members`, card keys, grants, `keys::due`; `auth` on the ops of §4.11 and on `POST /follows`; restated audiences; cards; posts' item keys; default handles from owning devices; feeds' three values; notifications rendered on devices (Android, web push, inbox) | privacy_audit a33–a35, a42, a46, a47's account cases and the extended reveal property test pass; a friend's profile and posts open offline; a follower's switch notification from a sealed account shows names on Android and in web push |
 | **E5** Spaces | Signed space epochs (start, leave, join without history, revoke) with their `after` and `grants`, grants delivered to every member, the checkpoints (with `gen`) and chain of §4.11, floors, the server's `conflict` and `stale_key` on epochs and grants, invitations opened by the person, lazy successors after another member's revoking change, space card keys, the owner's Seal now with its list, sealed-scope memory, guests, files in spaces | Two accounts chat on an isolated demo with the server holding only ciphertext (scan); a removed member's keys don't open a message written after; a joiner without `history` can't open earlier ciphertext of that epoch; privacy_audit a36, a47's space cases, a49; the chaos test (SYNC §9.3) runs with key ops and envelopes |
 | **E6** Seal in place | `/ops/{id}/seal`, `/ops/seal` with files, `resealed` frames and cursor with the compare, history epochs, projections regenerated, FTS dropped, plain blobs deleted, `secure_delete`, checkpoint and `VACUUM`, `seal-status` with `--scan`, the deletion script | On a copy of the live database: the run completes, the scan finds no plain content for sealed accounts, no free pages and an empty WAL, and lists the rest; a backup taken after is restored and scanned; the owner runs the deletion; privacy_audit a39, a45 |
@@ -2241,7 +2248,8 @@ Each with the default this design uses until the owner says otherwise.
 4. **When a shared space seals**: a DM when both sides are ready; a new space among sealed
    accounts at creation; an existing one when its owner confirms (§9.2, point 21). Alternative:
    seal at once and lock out members who haven't set up.
-5. **Guests of an internal channel** hold the whole internal space's key (§1.1 says what that
+5. **Guests of an internal channel** (stage 3: an internal space has no epochs, and nothing for a
+   guest to hold, until its first guest) hold the whole internal space's key (§1.1 says what that
    means). Alternative, which the review argued for: a key per channel shared with guests; it is
    not cheap (a key family per shared channel, with its own rotations), so the default stays.
 6. **Content tokens hold the root** (§6.9). Alternative: narrower keys per scope, at the cost of
