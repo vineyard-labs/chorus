@@ -1,5 +1,5 @@
-//! Resolver tests that need no fixture: the short forms of §1.4 and the wiring from stage 2's
-//! fronts to stage 3's pools.
+//! Resolver tests that need no fixture: the short forms of §1.4, the contract of `Settle`, and the
+//! bench the slice's budget names (§13).
 
 use super::*;
 use crate::front::SubjectType;
@@ -70,4 +70,167 @@ fn an_empty_account_resolves_to_empty_pools() {
     assert!(counted.hidden_fronts.is_empty());
     assert!(counted.hidden_lists.is_empty());
     assert!(counted.exclusive_set_aside.is_empty());
+}
+
+// ─── the I1 release bench (§13) ──────────────────────────────────────────────
+
+/// §13: 500 members, 60 Contains rows nested six deep, three named fronts with eight configured
+/// layers, 400 chats. Measure 400 channel queries after a switch, not 400 account resolves.
+///
+/// Run it alone, in release, like the front benches:
+/// `cargo test --release -p chorus-core identity::tests::resolve_500_members -- --ignored --nocapture`
+#[test]
+#[ignore = "release performance check"]
+fn resolve_500_members() {
+    use std::time::{Duration, Instant};
+
+    let cfg = bench_config();
+    let moments = bench_presence();
+    let moment = Moment { at: 1_000, presence: &moments, reader: None };
+
+    let started = Instant::now();
+    let resolved = resolve(&cfg, &moment);
+    let cold = started.elapsed();
+    assert!(resolved.counted.is_settled());
+    let counted = resolved.counted.value();
+
+    // A presence change: the same account, one switch later.
+    let switched = bench_presence_after_switch();
+    let moment = Moment { at: 1_001, presence: &switched, reader: None };
+    let started = Instant::now();
+    let warm = resolve(&cfg, &moment);
+    let presence_only = started.elapsed();
+    assert!(warm.counted.is_settled());
+
+    let chats = bench_chats(&cfg);
+    let started = Instant::now();
+    let mut visible = 0;
+    for channel in chats.keys() {
+        visible += usize::from(access::chat(&cfg, counted, &chats, channel, None).visible);
+    }
+    let queries = started.elapsed();
+
+    let started = Instant::now();
+    for channel in chats.keys() {
+        for member in ["m000", "m003", "m061"] {
+            std::hint::black_box(access::may_speak(&cfg, counted, &chats, channel, member));
+        }
+    }
+    let may_speak_total = started.elapsed();
+    let may_speak = may_speak_total / (chats.len() as u32 * 3);
+
+    eprintln!(
+        "identity resolve_500_members: cold {cold:?}; warm presence-only {presence_only:?}; \
+         400 channel queries {queries:?} ({visible} visible); may_speak {may_speak:?} each"
+    );
+    assert_eq!(chats.len(), 400);
+    assert!(cold <= Duration::from_millis(10), "full cold resolve {cold:?} over 10 ms");
+    assert!(presence_only <= Duration::from_millis(2), "warm presence-only resolve {presence_only:?} over 2 ms");
+    assert!(queries <= Duration::from_millis(400 * 2 / 10), "400 channel queries {queries:?} over 80 ms");
+    assert!(may_speak <= Duration::from_micros(200), "warm may_speak {may_speak:?} over 0.2 ms");
+}
+
+fn bench_members() -> BTreeMap<String, Member> {
+    (0..500).map(|i| (format!("m{i:03}"), Member { id: format!("m{i:03}"), ..Default::default() })).collect()
+}
+
+/// 60 Contains rows: ten chains of six levels, each subsystem holding the next part.
+fn bench_config() -> Config {
+    let mut cfg = Config { account_id: "acct".into(), members: bench_members(), ..Default::default() };
+    cfg.types.insert("contains".into(), RelType::contains());
+    let mut seq = 0;
+    for chain in 0..10 {
+        for level in 0..6 {
+            seq += 1;
+            let from = format!("m{:03}", chain * 50 + level);
+            let group = format!("g{chain}-{level}");
+            let parts = vec![format!("m{:03}", chain * 50 + level + 1), format!("m{:03}", chain * 50 + level + 7)];
+            cfg.groups.insert(
+                group.clone(),
+                Group { id: group.clone(), kind: GroupKind::Subsystem, members: parts, ..Default::default() },
+            );
+            cfg.relations.push(super::Relation {
+                id: format!("r{chain}-{level}"),
+                type_id: "contains".into(),
+                ends: vec![
+                    super::End { role: super::EndRole::From, kind: super::EndKind::Member, id: from },
+                    super::End { role: super::EndRole::To, kind: super::EndKind::Group, id: group.clone() },
+                ],
+                created_seq: Some(seq),
+                link_clock: Some(crate::hlc::Hlc::new(seq, 0, 1)),
+                ..Default::default()
+            });
+        }
+    }
+    cfg
+}
+
+/// Eight configured layers and three named fronts, plus Body.
+fn bench_system() -> System {
+    let layers: BTreeMap<String, crate::front_system::Layer> = (0..8)
+        .map(|i| {
+            let id = format!("l{i}");
+            (id.clone(), crate::front_system::Layer { id: id.clone(), name: id, level: i, deleted: false })
+        })
+        .collect();
+    let mut fronts = BTreeMap::new();
+    let mut body = Front::new("acct".into(), "Body".into());
+    body.authorship_layers = None;
+    body.notification_layers = None;
+    body.set_presence(vec![entry("m000", "front"), entry("m050", "cocon"), entry("m100", "present")]);
+    fronts.insert("acct".into(), body);
+    for (n, id) in ["front-a", "front-b", "front-c"].into_iter().enumerate() {
+        let mut front = Front::new(id.into(), id.into());
+        front.authorship_layers = cset(&["l0", "l1"]);
+        front.notification_layers = cset(&["l0"]);
+        for (i, purpose) in expand::PURPOSES.iter().cycle().take(8).enumerate() {
+            let layer = format!("l{}", (i + n) % 8);
+            front.purpose_layers.insert((*purpose).to_string(), cset(&[layer.as_str()]));
+        }
+        front.set_presence(vec![entry(&format!("m{:03}", n * 3), "l0"), entry(&format!("m{:03}", n * 3 + 1), "l3")]);
+        fronts.insert(id.into(), front);
+    }
+    System { layers, fronts }
+}
+
+fn cset(layers: &[&str]) -> Option<std::collections::BTreeSet<String>> {
+    Some(layers.iter().map(|l| (*l).to_string()).collect())
+}
+
+fn bench_presence() -> crate::front_projection::Current {
+    let system = bench_system();
+    let resolved = system.resolve();
+    crate::front_projection::Current { system, resolved }
+}
+
+fn bench_presence_after_switch() -> crate::front_projection::Current {
+    let mut system = bench_system();
+    system.fronts.get_mut("acct").unwrap().set_presence(vec![entry("m060", "front"), entry("m000", "cocon")]);
+    let resolved = system.resolve();
+    crate::front_projection::Current { system, resolved }
+}
+
+/// 400 chats: half a DM kept to a subsystem, half an internal channel kept to one member.
+fn bench_chats(cfg: &Config) -> access::Chats {
+    let mut chats = BTreeMap::new();
+    for i in 0..400 {
+        let id = format!("c{i:03}");
+        let (space, listed) = if i % 2 == 0 {
+            (access::SpaceKind::Dm, vec![format!("m{:03}", (i / 2) % 10 * 50)])
+        } else {
+            (access::SpaceKind::Internal, vec![format!("m{:03}", (i / 2) % 500)])
+        };
+        let listed = listed.into_iter().filter(|m| cfg.members.contains_key(m)).collect();
+        chats.insert(
+            id.clone(),
+            access::Chat {
+                id,
+                kind: access::ChannelKind::MemberDm,
+                space,
+                listed: Ok(listed),
+                thread_parent_channel: None,
+            },
+        );
+    }
+    chats
 }
