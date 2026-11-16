@@ -496,7 +496,8 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   the pattern of `DatabaseKey`; erased with the copy (D-152). ECDH runs in core through UniFFI.
 - Registered by `PUT /devices/seal-key {seal_key, seal_sig, approve?}` (`device.seal_key`,
   `device.seal_sig`; `approve` the tag of a device waiting to be approved, §4.9, shown to the
-  account's devices beside the seal key), always after enrolment, never inside `POST /auth/redeem`: the server draws
+  account's devices beside the seal key; the call may be made again with the same seal key to add
+  or replace the tag), always after enrolment, never inside `POST /auth/redeem`: the server draws
   the device id inside redeem (`auth.rs`, `redeem`) and the device learns it only from the
   answer. `seal_key` is `b64(SPKI(seal key))`.
 
@@ -1381,14 +1382,18 @@ once per sign-out.
    device id, `link` and `link_kid`, then registers its seal key (`PUT /devices/seal-key`, §4.1).
    D1 need not be online.
 5. D2 opens `RKₑ` with `L`, checks its kid, syncs its account scope and opens the rest; writes
-   `key.device` for itself and a root wrap to itself. If the account scope shows a root newer
-   than `RKₑ` (a rotation between steps 4 and 5), D2 writes no certificate under the older root:
-   it asks to be approved instead (§5.1 step 7, its code typed on a device that holds the current
-   root), and adopts the current root from that approval. A link with a `k` part tells D2 the
-   account is sealed, so even when the server's answer has no `link` D2 writes nothing plain
-   (step 6, §9.2).
-6. A rotation between steps 1 and 4 deletes the stored link (§4.8); D2 enrols without keys and
-   is told "That link expired; make a new one, or approve this device from another one" (§5.1
+   `key.device` for itself under e, with `link` (§4.9), and a `key.wrap` of `RKₑ` to itself. D1
+   is the device that added it (§4.2). If D2 is then in no roster of a root newer than e (a
+   rotation after step 4, by a device that had not seen D2's record), D1 adds it under the newest
+   root once D1 holds it; meanwhile, and in case D1 was the device signed out, D2 publishes an
+   approval tag (`PUT /devices/seal-key` again) and asks to be approved (§5.1 step 7). Whichever
+   comes first gives it the newest root, which it adopts by `prev` down to `RKₑ`. D2 writes its
+   `key.device` under e even when it already sees a newer root: that record, read with the link
+   key, is the only way D1 can tell D2 from a device the operator made, and once e + 1 is applied
+   no rotation counts a record under e (§4.2). A link with a `k` part tells D2 the account is
+   sealed, so even when the server's answer has no `link` D2 writes nothing plain (step 6, §9.2).
+6. A rotation between steps 1 and 4 deletes the stored link (§4.8), and D1 forgets its link key;
+   D2 enrols without keys and is told "That link expired; make a new one, or approve this device from another one" (§5.1
    step 7).
 
 ### 5.3 A new follower or friend gets an audience key
