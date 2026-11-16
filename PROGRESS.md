@@ -99,7 +99,10 @@ Deployed 2026-11-06; the live-DB audit found nothing. Left: the
 ### REVISIT — track E encryption (R10)
 
 - [x] E0 `docs/ENCRYPTION.md`: threat model, field table, key tree, the honest claim; D-170 to D-179. Its §0 lists sixteen places where plan §3 was wrong against the code; §13 lists eighteen open points with the default built for, all for the owner to confirm.
-- [~] E0b `docs/ENCRYPTION.md` revised for its 2026-11-15 review (`docs/handoff/encryption-review-triage.md`): forged structure driving key grants, unverifiable key changes, uncertified recovery keys, grindable comparison codes, old files and freed pages left plain by the seal, spaces held plain; the revision reviewed again. Before E1.
+- [~] E0b `docs/ENCRYPTION.md` revised for its 2026-11-15 review (`docs/handoff/encryption-review-triage.md`): forged structure driving key grants, unverifiable key changes, uncertified recovery keys, grindable comparison codes, old files and freed pages left plain by the seal, spaces held plain; the revision reviewed again. Before E1. **Narrowed 2026-11-16 to stage 1 (roots, devices, recovery with the code, account-private data), which is what E2 and E3 need; the later stages are E0c to E0e.**
+- [ ] E0c Stage 2 of the design (audiences and whose word counts in an account: §4.3, §4.5 to §4.7, §4.11's account half, §5.3, §5.4) rewritten on the direction in `docs/handoff/encryption-review-triage.md` and passed by two independent reviewers. Before E4.
+- [ ] E0d Stage 3 of the design (the space key chain: §4.4, §4.11's space half, §5.5) rewritten on that direction and passed by two independent reviewers. Before E5.
+- [ ] E0e Stage 4 of the design (sealing in place, friends, tokens: §9.3 to §9.5, §5.8, §6.9) re-reviewed by two independent reviewers. Before E6.
 - [~] E1 Core: envelope, key derivation, wrap and unwrap; test vectors through Rust, wasm, UniFFI and WebCrypto.
 - [ ] E2 Root key, device wraps, Link a device, recovery phrase, the version gate.
 - [ ] E3 Account-private data sealed for new writes; device-side exports.
