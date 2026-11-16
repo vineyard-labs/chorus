@@ -154,7 +154,17 @@ Learned so far:
   wrote the payload-only shapes that do, chose a migration over a hack and said why, and
   updated DATA_MODEL because it would otherwise disagree. Both passed the gate and review by
   reading. It is fast (level 2 took about an hour including two gates) and its reports are
-  honest about what went wrong. (3) three small features with the design left to it is running.
+  honest about what went wrong. (3) three small features with the design left to it (streamed
+  blob downloads, concurrent pushes with a timeout, an export fix): done with a behaviour
+  inventory first, sensible rejected alternatives and tests that tell old from new; the review
+  confirmed them correct and found one design weakness it had inherited (sending inside the
+  reveal tick) and two test gaps. (4) decisions instead of requirements (D-167: quota, disk
+  alarm, suspension): it chose the held ack so a suspended device loses nothing, listed every
+  write path with a verdict, refused to let an admin suspend itself, and wrote a sound design
+  for the offsite backups. It flagged its own mistake (three commits that do not build alone).
+  The owner says its limits are generous and it runs long without help: **it is now the main
+  implementer**, in several worktrees at once (§8a). Codex and Opus are kept for what it
+  cannot do or for a second opinion; Hydrogen reviews everything it writes.
   How to brief it: say what must be true and how it will be judged, name the files it must not
   touch, give the exact build and commit commands, and tell it to stop and report after two
   failed attempts. It has not yet been tried on concurrency-critical code.
@@ -238,6 +248,31 @@ Learned so far:
   not Claude or Gemini 4 Argon's own draft (Codex `gpt-6-astra` at high is untried here and a fair
   first use). Record changed decisions in D-220 onward and amend D-170 to D-179 where they change.
   Then E1.
+
+## 8a. Lane A's parallel DeepSeek lanes (2026-11-16)
+
+The owner cleared the Dun project's build folders (52 GB), so several build directories fit.
+Each lane has its own checkout and its own env script in `F:\DunBuild`; all gates go through
+the lock (§6). The briefs are in `F:\DunBuild\revisit-scratch\reviews\briefs\`
+(`ds-common.txt` is the shared "how to work here"); reviews land in
+`F:\DunBuild\revisit-scratch\reviews\`. Lane A's orchestrator merges every branch.
+
+| Lane | Checkout and branch | Env script | Work | Brief |
+| --- | --- | --- | --- | --- |
+| D1 | `t3-0a506175…`, `t3/stream-blobs-parallel-pushes` | `chorus-env-revisit-c.ps1` | Done: streamed blobs, concurrent pushes, export fix, G4's D-167 half (quota, disk alarm, suspension, fd limit). Queued: merge the integration branch in, the review's five findings, its own follow-ups, then the offsite backups (D-165: the `age` crate and hand-rolled SigV4, both approved under D-163) | in its thread |
+| D2 | the integration checkout | `chorus-env-revisit.ps1` | Finish G3b after Codex's steps 1 and 2: close step 2 with no wire change (the existing digest repair, per D-164), bound the socket queue, index fan-out by scope, narrow digest invalidation, measure both shapes | `d2-g3b-finish.txt` |
+| D3 | own worktree | `-d.ps1` | I1, core part only: `chorus_core::identity` with containment, fixtures first, agreement with today's code, the 500-member bench. Nothing stored or wired (the encryption prerequisite of IDENTITY §13) | `d3-identity-core.txt` |
+| D4 | own worktree | `-e.ps1` | Tests only: pin today's behaviour at every server row of IDENTITY §2, so rewiring cannot change it by accident | in its thread |
+| D5 | own worktree | `-f.ps1` | Execution only: seed the 2 M-op load database (`F:\DunBuild\revisit-scratch\seed-2m`) for D-164's target | in its thread |
+
+Reviews running (Hydrogen, brief `rv-g3b.txt`): Codex's blocking lanes (`f15d9fda`), its paged
+catch-up (`08a1ef3a`), DeepSeek's operator powers. Merge order when they report: D1's branch
+into the integration branch at a D2 commit boundary (D1 merges the integration tip into its own
+branch first, so the final step is a fast-forward or a clean merge); D4's tests any time; D3
+after lane B's next READY, since both add modules to `chorus-core/src/lib.rs`. After D1 is in:
+add `welcome.read_only` (`"suspended"`, sharing the field with `"upgrade_required"`, D-178) in
+`app/sync.rs`, record `age` and `hmac` in §Versions, tick G3 and G4, tell lane B (migration
+0029 is `0029_operator_powers.sql`; its own start at 0030).
 
 ## 9. Starting lane B
 
