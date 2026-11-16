@@ -125,6 +125,13 @@ impl Device {
     }
 
     async fn create(&mut self, kind: &str, scope: &str, entity: &str, payload: Value) -> String {
+        let id = self.queue(kind, scope, entity, payload);
+        self.flush().await;
+        id
+    }
+
+    /// A local op kept unsent: two of them sent by [`Device::flush`] travel in one batch.
+    fn queue(&mut self, kind: &str, scope: &str, entity: &str, payload: Value) -> String {
         let now = chorus_server::now_ms();
         let o = Op {
             id: new_id(now as u64, rand::random()),
@@ -149,12 +156,55 @@ impl Device {
         };
         let id = o.id.clone();
         self.store.add_local(o);
+        id
+    }
+
+    /// Send whatever [`Device::pump`] would: the outbox, including an offline backlog.
+    async fn flush(&mut self) {
         if self.ws.is_some() {
             let out = self.engine.pump(&self.store);
             self.send(out).await;
         }
-        id
     }
+
+    /// [`Device::drain`], counting the frames that say how the server's digests were reached: a
+    /// pull is one repair round trip, a caught frame one end of catch-up for a scope.
+    async fn drain_counted(&mut self, quiet: Duration) -> Counts {
+        let mut counts = Counts::default();
+        loop {
+            let ws = self.ws.as_mut().unwrap();
+            let msg = match tokio::time::timeout(quiet, ws.next()).await {
+                Ok(Some(Ok(Message::Text(t)))) => t,
+                Ok(Some(Ok(_))) => continue,
+                _ => return counts,
+            };
+            let f: Frame = serde_json::from_str(&msg).unwrap();
+            if let Frame::Caught { .. } = &f {
+                counts.caught += 1;
+            }
+            if let Frame::Scope { remove, .. } = &f
+                && !remove.is_empty()
+            {
+                counts.scope_removed += remove.len();
+            }
+            if let Frame::Error { message, .. } = &f {
+                panic!("server error: {message}");
+            }
+            let out = self.engine.on_frame(&mut self.store, f);
+            counts.pulls += out.iter().filter(|f| matches!(f, Frame::Pull { .. })).count();
+            self.send(out).await;
+        }
+    }
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+struct Counts {
+    /// Far end of the socket asking for a scope from zero: one repair round trip each.
+    pulls: usize,
+    /// Scope catch-ups that ended with the server's digest.
+    caught: usize,
+    /// Scopes the server took away (the reset the repair must not need).
+    scope_removed: usize,
 }
 
 const Q: Duration = Duration::from_millis(250);
@@ -2612,5 +2662,215 @@ async fn typing_uses_only_the_socket_and_disconnect_cleans_it_up() {
         before
     );
     desk.disconnect();
+    s.state.shutdown();
+}
+
+/// Every op id of `scope` the account may receive in catch-up, from the server itself.
+fn visible_ops(state: &app::AppState, account: &str, scope: &str) -> Vec<String> {
+    let conn = state.db.lock().unwrap();
+    let mut ids = Vec::new();
+    let mut after = 0;
+    loop {
+        let page = chorus_server::oplog::scope_after(&conn, scope, after, 1000).unwrap();
+        let Some(last) = page.last().and_then(|o| o.seq) else { break };
+        after = last;
+        for o in &page {
+            if chorus_server::visibility::op_visible_to(&conn, account, o).unwrap() {
+                ids.push(o.id.clone());
+            }
+        }
+    }
+    ids.sort();
+    ids
+}
+
+fn held_in(device: &Device, scope: &str) -> Vec<String> {
+    let mut ids: Vec<String> = device.store.confirmed().filter(|o| o.scope == scope).map(|o| o.id.clone()).collect();
+    ids.sort();
+    ids
+}
+
+/// G3b step 1 (D-164: no behaviour a client can see changes): a reconnecting device that already
+/// holds confirmed ops its account may no longer see — one through a view denial, the rest through
+/// the history rule after a rejoin — is cleaned up by the existing digest repair of the paged
+/// catch-up, at one repair round trip per affected scope, and loses no pending op (unsent or one
+/// queued for restore).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hidden_confirmed_op_is_evicted_by_the_digest_repair() {
+    let s = start().await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 151, "stars").await;
+    let friend = enrol(&s, auth::InviteKind::Person, None, 152, "alex").await;
+    let friend_id = friend["account_id"].as_str().unwrap().to_string();
+    let alex: String = {
+        let c = s.state.db.lock().unwrap();
+        c.query_row("SELECT id FROM member WHERE account_id = ?1 AND deleted_at IS NULL", [&friend_id], |r| r.get(0))
+            .unwrap()
+    };
+    let mut phone = Device::new(&sys, 151);
+    let mut laptop = Device::new(&friend, 152);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    laptop.connect(&s).await;
+    laptop.drain(Q).await;
+
+    let http = reqwest::Client::new();
+    let url = |p: &str| format!("http://{}/api/v1{p}", s.base);
+    let tok = |e: &Value| e["session"].as_str().unwrap().to_string();
+    // alex follows stars and stars accepts, so a shared space may name it
+    let f: Value = http
+        .post(url("/follows"))
+        .bearer_auth(tok(&friend))
+        .json(&json!({"target": "stars"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    phone.drain(Q).await;
+    let acct = phone.scope("account:");
+    phone.create("follow.accept", &acct, f["id"].as_str().unwrap(), json!({})).await;
+    phone.drain(Q).await;
+    let club: Value = http
+        .post(url("/spaces"))
+        .bearer_auth(tok(&sys))
+        .json(&json!({"kind": "shared", "name": "Club", "accounts": [friend_id]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let club_id = club["id"].as_str().unwrap().to_string();
+    let scope = format!("space:{club_id}");
+    phone.drain(Q).await;
+    laptop.drain(Q).await;
+    let (open, secret) = (new_id(21, [1; 10]), new_id(21, [2; 10]));
+    phone.create("channel.create", &scope, &open, json!({"space_id": club_id, "kind": "text", "name": "open"})).await;
+    phone
+        .create("channel.create", &scope, &secret, json!({"space_id": club_id, "kind": "text", "name": "secret"}))
+        .await;
+    let kai = new_id(1, [153; 10]);
+    phone.create("member.create", &acct, &kai, json!({"name": "Kai"})).await;
+    let say =
+        |channel: &str, text: &str| json!({"channel_id": channel, "authors": [kai], "text": text, "entities": []});
+    let say_alex =
+        |channel: &str, text: &str| json!({"channel_id": channel, "authors": [alex], "text": text, "entities": []});
+    let kept = phone.create("message.send", &scope, &new_id(22, [3; 10]), say(&open, "in the open")).await;
+    let hidden = phone.create("message.send", &scope, &new_id(22, [4; 10]), say(&secret, "in secret")).await;
+    phone.drain(Q).await;
+    laptop.drain(Q).await;
+    assert!(laptop.store.confirmed().any(|o| o.id == hidden), "the device holds the op that will be hidden");
+    assert!(laptop.store.confirmed().any(|o| o.id == kept));
+
+    // The device goes away. It writes one message it has not sent yet, and a view denial hides the
+    // other channel from its account while it is offline.
+    laptop.disconnect();
+    let pending = laptop.queue("message.send", &scope, &new_id(23, [5; 10]), say_alex(&open, "written offline"));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    phone
+        .create(
+            "channel.set_permission",
+            &scope,
+            &secret,
+            json!({"target_type": "account", "target_id": friend_id, "allow": [], "deny": ["view"]}),
+        )
+        .await;
+    phone.drain(Q).await;
+
+    // Reconnect through the paged catch-up: the digest the device holds includes an op it may no
+    // longer see, so the existing repair re-pulls the scope and sweeps what the pull did not send.
+    laptop.connect(&s).await;
+    let counts = laptop.drain_counted(Q * 2).await;
+    assert_eq!(laptop.engine.repairs, 1, "one digest check failed: {counts:?}");
+    assert_eq!(counts.pulls, 1, "one repair round trip for the affected scope: {counts:?}");
+    assert!(counts.caught >= 2, "the catch-up ended for every scope: {counts:?}");
+    let visible = visible_ops(&s.state, &friend_id, &scope);
+    assert!(!visible.contains(&hidden), "the server no longer offers the hidden message");
+    assert_eq!(held_in(&laptop, &scope), visible, "exactly the ops the server says it may see");
+    assert!(!laptop.store.confirmed().any(|o| o.id == hidden), "the hidden confirmed op was evicted");
+    assert!(laptop.store.confirmed().any(|o| o.id == kept), "the visible one stayed");
+    assert!(
+        laptop.store.confirmed().any(|o| o.id == pending),
+        "the op written offline was pushed, acknowledged and kept"
+    );
+    assert!(laptop.store.pending(&Default::default(), usize::MAX, false).is_empty());
+    {
+        let conn = s.state.db.lock().unwrap();
+        let expected = chorus_server::visibility::visible_digest_in(&conn, &friend_id, &scope, None).unwrap();
+        assert_eq!(laptop.store.digest(&scope), expected, "the device's digest equals the server's");
+    }
+
+    // The other way an op the device already holds becomes hidden: messages it was present for are
+    // no longer readable once it leaves and rejoins without the `history` permission (D-133). Both
+    // leave and join travel in one batch, so the account never loses the scope and no scope-removal
+    // reset happens: only the digest repair is left to clean up.
+    laptop.disconnect();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    phone
+        .create(
+            "space.set_permission",
+            &scope,
+            &club_id,
+            json!({"target_type": "role", "target_id": "everyone", "allow": [], "deny": ["history"]}),
+        )
+        .await;
+    phone.queue("space.leave", &scope, &club_id, json!({"account_id": friend_id}));
+    phone.queue("space.join", &scope, &club_id, json!({"account_id": friend_id}));
+    phone.flush().await;
+    phone.drain(Q).await;
+    laptop.connect(&s).await;
+    let counts = laptop.drain_counted(Q * 2).await;
+    assert_eq!(laptop.engine.repairs, 2, "one more repair, for the history change: {counts:?}");
+    assert_eq!(counts.pulls, 1, "one repair round trip for the second hiding: {counts:?}");
+    assert_eq!(counts.scope_removed, 0, "the account never lost the scope, so no reset was used");
+    let visible = visible_ops(&s.state, &friend_id, &scope);
+    assert!(!visible.contains(&kept), "history hides the message it was present for");
+    assert!(visible.contains(&pending), "its own message stays: the sender always keeps its own ops");
+    assert_eq!(held_in(&laptop, &scope), visible, "again exactly what the server says it may see");
+
+    // Restore copies survive the same sweep: a device queuing a whole scope back for restore keeps
+    // them, and the repair that runs in that scope does not discard them.
+    laptop.disconnect();
+    laptop.store.demote_for_restore(&scope);
+    assert!(laptop.store.pending(&Default::default(), usize::MAX, true).len() > 1, "the scope is queued for restore");
+    let copies: Vec<String> = laptop.store.restoring.clone();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    phone
+        .create(
+            "channel.set_permission",
+            &scope,
+            &open,
+            json!({"target_type": "account", "target_id": friend_id, "allow": [], "deny": ["view"]}),
+        )
+        .await;
+    phone.drain(Q).await;
+    laptop.connect(&s).await;
+    let counts = laptop.drain_counted(Q * 2).await;
+    assert_eq!(counts.pulls, 1, "one repair round trip with the restore copies queued: {counts:?}");
+    assert!(laptop.store.restoring.is_empty(), "every restore copy was re-sent and answered");
+    // The sweep keeps what the account may still see, and never silently drops a copy the server
+    // does not have: a copy it no longer shows goes only after the server acknowledged it.
+    let (mut kept_copies, mut known) = (0, 0);
+    {
+        let conn = s.state.db.lock().unwrap();
+        for id in &copies {
+            if laptop.store.ops.contains_key(id) {
+                kept_copies += 1;
+            } else {
+                assert!(
+                    chorus_server::oplog::by_id(&conn, id).unwrap().is_some(),
+                    "a restore copy was dropped before the server had it: {id}"
+                );
+                known += 1;
+            }
+        }
+    }
+    println!("restore copies: {} kept, {} swept after the server acknowledged them", kept_copies, known);
+    let visible = visible_ops(&s.state, &friend_id, &scope);
+    for id in [&kept, &hidden] {
+        assert!(!visible.contains(id), "both of the other account's messages are hidden now");
+    }
+    assert_eq!(held_in(&laptop, &scope), visible);
     s.state.shutdown();
 }

@@ -884,8 +884,7 @@ and memory remains above 955 MB. G3's second half still owns scheduling, paging 
   read snapshot on blocking threads. Nearly all current sync SQL still blocks async workers.
 - Bound the socket queue and measure its true enqueue peak: the current sampled dequeue depth
   does not explain or cap the process's memory peak.
-- Fan-out still visits every peer and rechecks scopes per device; blobs and pushes are untouched.
-- The existing invalid named-front-cache export snapshot issue (Server and SQLite above) remains.
+- Fan-out still visits every peer and rechecks scopes per device.
 
 ### Incremental digest implementation and invalidation audit (G3a)
 
@@ -1449,13 +1448,23 @@ The normal client repair protocol for stale data already held before connecting 
 place; staging never uses scope removal as a general reset and cannot discard pending restore
 copies. Restore reconciliation hellos skip building an unused prefix and retain their old flow.
 
-Before completing step 2, settle the pre-existing-cache case with the owner: if a reconnecting
-client already holds a confirmed op hidden during pagination, the existing frames only evict
-it through digest repair or scope removal. Scope removal also drops restore copies. The staged
-prefix tests start with an empty replica; they prove no new divergence is introduced by pages,
-but do not prove no-repair eviction from an already populated replica. An optional `ops` reset
-flag could start a confirmed-only sweep using the existing repair eviction machinery without
-an extra pull or discarding pending history; no such wire change is implemented or approved yet.
+**Decision (D-164, "no behaviour a client can see changes"): no wire change.** A reconnecting client
+that already holds a confirmed op which became hidden to it — while it was offline, or while its
+catch-up pages were being read — is cleaned up by the existing digest repair, exactly as it was
+before paging existed. `tests/sync_e2e.rs`
+`a_hidden_confirmed_op_is_evicted_by_the_digest_repair` proves it with the real client engine and a
+populated replica, in three rounds: a view denial on one channel; the history rule after a
+leave+rejoin in one batch (both travel in one `push`, so the account never loses the scope and no
+`Scope` remove is used); and a whole scope queued for restore while a channel is denied. Each
+round costs **one repair round trip** (one `pull` from zero for the affected scope, then the
+`sweep` at its `caught`), the device ends with exactly the op ids the server's
+`visible_digest_in`/`op_visible_to` say it may see, the unsent op it held is pushed and kept, and
+its restore copies are all re-sent. No op kind can change a message's `visibility` after its send
+(`REVISE_IMMUTABLE_FIELDS`, D-123), so "a message made private" cannot happen literally; the second
+round is the nearest real shape, a message the account was present for becoming unreadable through
+the history rule. After the acks, a restore copy of an op the account may no longer see is swept
+like any confirmed op (8 of 9 stayed in this run because those channels were still visible); it is
+never dropped before the server has acknowledged it.
 
 Then the next numbered step bounds the live socket queue in bytes and ops, closes stalled consumers, and
 measure true enqueue peaks. The typed live queue is still unbounded here; no load acceptance
