@@ -264,6 +264,9 @@ pub struct Live {
     pub wal_bytes: u64,
     pub op_count: i64,
     pub disk_free: Option<u64>,
+    /// Age of the oldest open bulk snapshot (a catch-up segment): while one is open the WAL
+    /// cannot be checkpointed past it.
+    pub snapshot_oldest_ms: Option<i64>,
 }
 
 fn gauge(out: &mut String, name: &str, help: &str, value: impl std::fmt::Display) {
@@ -454,6 +457,14 @@ pub fn render(live: &Live) -> String {
     }
     gauge(&mut o, "chorus_db_bytes", "Size of the database file.", live.db_bytes);
     gauge(&mut o, "chorus_wal_bytes", "Size of the write-ahead log.", live.wal_bytes);
+    if let Some(age) = live.snapshot_oldest_ms {
+        gauge(
+            &mut o,
+            "chorus_snapshot_oldest_seconds",
+            "Age of the oldest open catch-up snapshot; it pins the WAL until it closes.",
+            age as f64 / 1000.0,
+        );
+    }
     gauge(&mut o, "chorus_ops", "Applied ops in the log.", live.op_count);
     if let Some(free) = live.disk_free {
         gauge(&mut o, "chorus_disk_free_bytes", "Free space where the data directory lives.", free);

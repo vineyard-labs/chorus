@@ -18,6 +18,15 @@ pub struct Db {
     writer: Mutex<Connection>,
     readers: Option<Readers>,
     bulk: Mutex<Option<Connection>>,
+    /// Open bulk snapshots, and when the oldest of them began. A snapshot pins the WAL: while one
+    /// is open SQLite cannot checkpoint past it (`/metrics` reports the age).
+    snapshots: Snapshots,
+}
+
+#[derive(Default)]
+struct Snapshots {
+    open: std::sync::atomic::AtomicUsize,
+    oldest_ms: std::sync::atomic::AtomicI64,
 }
 
 struct Readers {
@@ -45,7 +54,30 @@ impl Db {
             }
             Some(Readers { idle: Mutex::new(idle), available: Condvar::new(), path: path.into() })
         };
-        Ok(Self { writer: Mutex::new(conn), readers, bulk: Mutex::new(None) })
+        Ok(Self { writer: Mutex::new(conn), readers, bulk: Mutex::new(None), snapshots: Snapshots::default() })
+    }
+
+    /// How long the oldest bulk snapshot has been open, in milliseconds (`None` when none is).
+    pub fn oldest_snapshot_ms(&self) -> Option<i64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let open = self.snapshots.open.load(Relaxed);
+        let oldest = self.snapshots.oldest_ms.load(Relaxed);
+        (open > 0 && oldest > 0).then(|| crate::now_ms() - oldest)
+    }
+
+    fn snapshot_opened(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = crate::now_ms();
+        if self.snapshots.open.fetch_add(1, Relaxed) == 0 {
+            self.snapshots.oldest_ms.store(now, Relaxed);
+        }
+    }
+
+    fn snapshot_closed(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.snapshots.open.fetch_sub(1, Relaxed) == 1 {
+            self.snapshots.oldest_ms.store(0, Relaxed);
+        }
     }
 
     /// The single writer. Keep the guard through a transaction and its ordered fan-out.
@@ -108,7 +140,7 @@ impl Db {
 
     /// A bulk snapshot has its own connection so even a one-reader pool remains available for
     /// REST. The catch-up work lane bounds these connections. Private memory DBs still serialize.
-    pub(crate) fn snapshot(&self, class: Class) -> anyhow::Result<Snapshot<'_>> {
+    pub fn snapshot(&self, class: Class) -> anyhow::Result<Snapshot<'_>> {
         let Some(pool) = &self.readers else { return Ok(Snapshot::Memory(self.read(class))) };
         let asked = Instant::now();
         let conn = match self.bulk.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -118,11 +150,12 @@ impl Db {
         conn.execute_batch("BEGIN DEFERRED")?;
         let got = Instant::now();
         metrics::get().reader_wait[class as usize].observe_time(got - asked);
+        self.snapshot_opened();
         Ok(Snapshot::File { conn: Some(conn), db: self, class, got })
     }
 }
 
-pub(crate) enum Snapshot<'a> {
+pub enum Snapshot<'a> {
     Memory(Guard<'a>),
     File { conn: Option<Connection>, db: &'a Db, class: Class, got: Instant },
 }
@@ -140,6 +173,7 @@ impl Deref for Snapshot<'_> {
 impl Drop for Snapshot<'_> {
     fn drop(&mut self) {
         if let Self::File { conn, db, class, got } = self {
+            db.snapshot_closed();
             metrics::get().reader_hold[*class as usize].since(*got);
             if let Some(conn) = conn.take()
                 && reset_reader(&conn).is_ok()

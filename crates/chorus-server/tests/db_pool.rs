@@ -105,3 +105,18 @@ fn ended_snapshot_and_unwinding_never_lose_a_reader() {
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn an_open_snapshot_has_an_age_and_none_when_it_closes() {
+    let (dir, db) = file_db(1);
+    assert_eq!(db.oldest_snapshot_ms(), None);
+    {
+        let snapshot = db.snapshot(Class::Catchup).unwrap();
+        let age = db.oldest_snapshot_ms().expect("an open snapshot has an age");
+        assert!((0..60_000).contains(&age), "age {age} ms");
+        drop(snapshot);
+    }
+    assert_eq!(db.oldest_snapshot_ms(), None, "closing the snapshot clears the age");
+    drop(db);
+    std::fs::remove_dir_all(dir).ok();
+}

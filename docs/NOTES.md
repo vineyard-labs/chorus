@@ -1613,6 +1613,77 @@ the history rule. After the acks, a restore copy of an op the account may no lon
 like any confirmed op (8 of 9 stayed in this run because those channels were still visible); it is
 never dropped before the server has acknowledged it.
 
+## G3b step 1b: the catch-up finishes under load (2026-11-16)
+
+Two independent reviews of `08a1ef3a` found, from the code, why scenario b never finished: `hello`
+and `pull` ran `build` + `finish` in an unbounded loop while holding the **single** catch-up lane,
+and every `None` reset every cursor to zero. A `None` came from a changed scope list *and* from a
+changed visibility witness *and* from a tail over 4 096 ops, so under steady traffic a device with a
+long history re-paged from zero for ever; a pull could stay paused for ever; and the read snapshot
+was held across the whole build, pinning the WAL (the 1 GB WAL in the run). Cancellation could not
+be seen either: nothing had been queued, so `!tx.is_closed()` was always false. All of that is
+fixed here, and the fixes are the ones the reviews asked for.
+
+**Segments.** `paged::stage` opens a **fresh read snapshot per segment** and pages at most 64 pages
+(per-scope cursors carried across segments), then returns; `SocketStep::Again` sends the socket
+round the loop and the work lane is released in between. One snapshot is therefore never older
+than one segment, so a WAL checkpoint can run past it; `/metrics` gained
+`chorus_snapshot_oldest_seconds` (the age of the oldest open catch-up snapshot, `db::Db::
+oldest_snapshot_ms`) next to the existing `chorus_wal_bytes`.
+
+**The handoff.** `paged::finish` runs under the writer: it re-validates the account's scope list
+(a hello) or the single scope (a pull), folds a bounded tail (4 096 ops and one 256 KiB page per
+scope) into the prefix, computes each scope's digest **at that sequence, under the writer**, with
+`digest_in`, appends `caught`, and then `sync.rs` sends `Welcome`, enqueues the prefix and registers
+the peer — all before the guard is dropped. A `caught` digest is therefore never seeded from a
+snapshot and can never be a stale prediction; `digests::seed_snapshot` (the prediction seed) is
+gone.
+
+**Bounded attempts, and what the bound does.** A tail over the allowance asks for another segment,
+which continues from the staged cursors (progress, not a restart). After 8 handoffs that still find
+a tail, the remainder is read in the same bounded pages **while the writer is held**: the log cannot
+grow under that guard, so the pass terminates, and memory stays one page. At most 4 restarts are
+allowed. A hello restarts when its account's scope list changed (a new scope has no pages yet; a
+lost one must not be delivered). A pull from zero — the repair path, whose end the client sweeps
+without re-checking the digest — also restarts when the visibility witness changed, because its
+pages must be exact. At the bound the device gets
+`{"t":"error","code":"catchup_restarting"}` and the socket closes; it reconnects with its cursors,
+so it loses no progress and stops holding the lane. The server never resets a cursor to zero.
+
+**Fairness.** The catch-up lane is one fair semaphore and the permit is released between segments,
+so a waiter queued behind a long catch-up is admitted before that catch-up's next segment: a
+catch-up holds the lane for one segment of pages at a time, never for a whole history.
+
+**Cancellation.** The page callback checks the socket's `gone` flag (set by `run_socket` when the
+client closes or dies) and `queue.closed()`, so a dead client stops at the next page instead of
+finishing its build for nobody. `!tx.is_closed()` alone could not see it, exactly as the review
+said: nothing had been queued yet.
+
+**A witness change does not throw a hello's pages away.** The digest computed at the handoff is the
+truth at that sequence, so if an op became hidden (or a late public send revealed an earlier one)
+while the pages were being built, the device's digest disagrees and it re-pulls that scope — the
+same repair a catch-up already ends with. Discarding the pages there would reintroduce the
+starvation the reviews found. Only the `after: 0` repair pull must be exact (above). This leans on
+`digest_in` being computed at the handoff rather than predicted: a stale seeded digest is the one
+form of this that a client cannot detect.
+
+**Measured (new tests in `tests/sync_e2e.rs`, file-backed server so the snapshots are real).**
+`a_long_history_catch_up_finishes_under_steady_writes`: 60 000 ops of history in one scope, a
+second device of the same account sending through REST at 100 msg/s for the whole catch-up, and a
+third device with an empty replica; it registered in **5.2 s** (the test's stated bound is 90 s)
+and ended holding exactly the server's visible ids, with the server's digest, and no repair.
+`two_new_devices_finish_their_catch_ups_together`: two empty replicas at once, both complete and in
+order (3.3 s). `many_catch_ups_do_not_grow_the_wal`: six catch-ups of a 20 000-op scope leave the
+WAL at **17 407 032 bytes after the first and after the sixth** (the test allows +8 MiB), and
+`oldest_snapshot_ms()` is `None` after each. `tests/db_pool.rs::
+an_open_snapshot_has_an_age_and_none_when_it_closes` covers the gauge. The 5 000-line paging test
+now calls `staged`/`publish` helpers, and its `check` asserts every `caught` digest is the truth at
+its `to` — so a stale digest fails it — with the exact op-set assertion only where the client asked
+for no repair.
+
+Not done here: the witness is still global and conservative (Hydrogen's C1 narrows it so ordinary
+edits and deletes stop bumping it), and the cold-digest refold is still unbounded in memory
+(Astra's finding 5, item 2). Both are the next items, before the measurements.
 ## G3b: the bounded socket queue (2026-11-16)
 
 `app/queue.rs` replaces `mpsc::UnboundedSender<Outgoing>` behind each socket with an accounting
