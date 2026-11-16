@@ -196,12 +196,104 @@ pub(crate) fn before_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     if !visibility_changing(conn, o)? {
         return Ok(());
     }
-    // The invalidation predicate and deleted rows are unchanged. Record its occurrence
-    // even when no cache is warm: a read snapshot may be computing the first row now.
+    // The witness is deliberately NOT narrowed: a snapshot's digest could be invalidated by any
+    // of these ops, and discarding a draft is always safe. Only the rows are narrowed.
     change_visibility_version(conn)?;
-    let n = conn.execute("DELETE FROM scope_digest WHERE scope GLOB 'space:*'", [])?;
+    let n = invalidate(conn, o)?;
     metrics::get().digests_dropped.fetch_add(n as u64, Relaxed);
     Ok(())
+}
+
+/// The rows one visibility-changing op can actually affect, and nothing else. A dropped row is
+/// always safe; a surviving one must still be right, so every rule below is justified from
+/// `visibility.rs` and `perms.rs` in NOTES' table "Rule-deletion check (G3b)".
+///
+/// The scopes it reaches are wider than the op's own: an op of *another* scope can name one of
+/// this space's messages, channels or files (an order the log allows before the target arrives),
+/// and that op's visibility for an account is then decided by this space's permissions. So a drop
+/// is "every space scope, for these accounts" — never just the op's own scope — unless the op
+/// changes no visibility input at all.
+fn invalidate(conn: &Connection, o: &Op) -> anyhow::Result<usize> {
+    let kind = o.kind.as_str();
+    let space = o.scope.strip_prefix("space:").unwrap_or_default();
+    // Every space scope's rows for one account: its answers about this space's items can change,
+    // and another scope's ops that name them change with it.
+    let for_account = |account: &str| -> rusqlite::Result<usize> {
+        conn.execute("DELETE FROM scope_digest WHERE scope GLOB 'space:*' AND account_id=?1", [account])
+    };
+    // The same for every account whose role or membership rules `perms.rs` applies in this space:
+    // its present members and its owner (who is not always a member row).
+    let for_members = || -> rusqlite::Result<usize> {
+        conn.execute(
+            "DELETE FROM scope_digest WHERE scope GLOB 'space:*' AND account_id IN (
+                 SELECT account_id FROM space_member WHERE space_id=?1 AND is_present
+                 UNION SELECT owner_account_id FROM space WHERE id=?1)",
+            [space],
+        )
+    };
+    let everywhere =
+        || -> rusqlite::Result<usize> { conn.execute("DELETE FROM scope_digest WHERE scope GLOB 'space:*'", []) };
+    let target = o.payload.get("target_type").and_then(serde_json::Value::as_str);
+    let target_id = o.payload.get("target_id").and_then(serde_json::Value::as_str);
+    let named = o.payload.get("account_id").and_then(serde_json::Value::as_str);
+    Ok(if matches!(kind, "message.send" | "message.forward") {
+        // A message links files whose `attachment.create` op can live in another space, and an op
+        // accepted earlier while its target was unknown can name this message from another space
+        // (`backfill_for_public_send`, `foreign_space`). Who may see it depends on this space.
+        everywhere()?
+    } else if kind.starts_with("space.") {
+        match kind {
+            // Membership: `perms::is_member`, `can_sql`'s role join and the history rule's
+            // `joined_at` answer for that account only, in this space's items.
+            "space.join" | "space.leave" => match named {
+                Some(account) => for_account(account)?,
+                None => everywhere()?,
+            },
+            // A role *assignment* changes that account's answers (its base set and role overrides);
+            // a role *definition* changes every present member's.
+            "space.set_role" => match named {
+                Some(account) => for_account(account)?,
+                None => for_members()?,
+            },
+            "space.set_roles" => for_members()?,
+            // Only `history` is read here, for the named account or for the members a role-level
+            // override applies to (a guest has no role, so `one_sql` never reaches a role rule).
+            "space.set_permission" => match (target, target_id) {
+                (Some("account"), Some(account)) => for_account(account)?,
+                _ => for_members()?,
+            },
+            // Visibility reads no field of these (`kind` is create-only and the rest are names,
+            // settings, colours and the sharing policy, which is a view/notification rule).
+            "space.set" | "space.set_sharing" => 0,
+            // `space.create` (and anything a later kind adds): the space row itself decides whether
+            // this space's items are visible at all, to members, the owner and guests alike.
+            _ => everywhere()?,
+        }
+    } else if kind.starts_with("channel.") {
+        match kind {
+            // A new channel becomes visible to the space's members and owner, and a repeat create
+            // can move an id an old or forged log already had elsewhere (the server refuses that
+            // now, but a log that predates the check can be replayed): be wide rather than guess.
+            "channel.create" => everywhere()?,
+            "channel.set_permission" => match (target, target_id) {
+                (Some("account"), Some(account)) => for_account(account)?,
+                _ => for_members()?,
+            },
+            // `channel.set` cannot change `space_id`/`kind`/`parent_message_id`/`special`
+            // (create-only, refused by `op::validate`), and no predicate reads `archived_at` or
+            // `deleted_at`, so renames, settings, archive, unarchive and delete/restore change
+            // nothing.
+            _ => 0,
+        }
+    } else if kind == "message.edit" && o.payload.get("attachments").is_some() {
+        // The link set changes, and the `attachment.create` op it reaches can be in another space.
+        everywhere()?
+    } else {
+        // The rest of `message.*` (edit without `attachments`, delete, restore, poll_close): the
+        // structural fields `visibility.rs` reads — `visibility`, `channel_id`, `received_at`,
+        // `account_id`, a thread's parent — are create-only, and no predicate reads `deleted_at`.
+        0
+    })
 }
 
 /// After all projections for this op; hidden appends still advance the row's watermark.

@@ -246,7 +246,14 @@ shared space per group, small shared spaces, DMs, a weighted history), starts th
 binary on it with `/metrics` on, and drives it with headless devices on the real client engine
 over real WebSockets: cold sync of every device, a connect storm, steady-state sends (latency
 send to receive), a brand-new device of the heaviest account catching up while REST reads run, and
-a reconnect storm. It prints one table, the server's lock, digest and fan-out numbers per scenario
+a reconnect storm. Steady traffic also performs the everyday acts real use does, so the storm
+scenarios after it measure the workload that invalidates digests: **5% of messages are followed by
+an edit** of one of the same device's own recent messages, **1% by a delete** of an older one,
+**a role definition and a space-permission change every 5 s** (denying `pin` to `everyone`), and
+**a spare channel archived and unarchived every 60 s** (one `channel.create` opens the channel,
+in the big shared space, so the REST samplers' channel is untouched). None of them changes what
+anybody may see, so the "every device equals the server's digest with no repairs" settle check
+still means what it says; they are the ops whose *invalidation* cost is being measured. It prints one table, the server's lock, digest and fan-out numbers per scenario
 (read from `/metrics`), and a `LOAD_JSON {...}` line (also appended to `CHORUS_LOAD_OUT`) so runs
 can be diffed. The small default (12 accounts, 36 devices, 3 000 history ops, about 12 s) and a
 six-device delayed-recipient regression are in the gate and assert correctness only. The full

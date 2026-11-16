@@ -923,9 +923,15 @@ Visibility cases traced from `visibility.rs`, `perms.rs`, `project.rs` and `inge
 Invalidation deliberately crosses space boundaries: attachment ids can be reused in another
 space by their owner, and an offline reference can precede a target created elsewhere. Clearing
 space rows is conservative and safe; account/server rows survive. Ordinary sends and storms do
-not perform that clearing. This first version favors exactness over retaining unaffected space
+not perform that clearing.
+
+That table above is G3a's *predicate* (which kinds are risky) and it is still what decides the
+witness and the checkpoint; G3b narrowed **which rows** each of those kinds drops — everyday acts
+(edits, deletes, archives, renames, settings, poll closes) now drop none, and the rest drop only
+the accounts whose answers can have moved (`digests::invalidate`). The authoritative table is
+"Rule-deletion check (G3b)" below. This first version favors exactness over retaining unaffected space
 rows during permission/history/visibility churn; narrowing those invalidations can follow if
-measurements call for it. Follows, buckets, profile/sharing policies and notifier releases change
+measurements call for it (G3b did narrow them — see below). Follows, buckets, profile/sharing policies and notifier releases change
 REST/views, not the raw-op visibility predicates; their account-scope ops increment normally.
 Future physical op rewrites or compaction must invalidate/update this cache in their transaction.
 
@@ -957,47 +963,82 @@ actual rows dropped; like other process counters they include attempted work lat
 Two reviews found that the first version of `tests/incremental_digests.rs` proved less than it
 claimed: the property test passed a new window cutoff every step, so the row it compared was
 always a miss (a recompute against a recompute), comparisons ran on an empty cache after every
-invalidating op, and several invalidation rules had no test that could fail. The test now:
+invalidating op, and several invalidation rules had no test that could fail.
 
-- asks for a small fixed set of cutoffs (`2, 9, 40`) that repeat on consecutive steps, so the
-  window row a comparison reads was warmed by an earlier step and then updated by the op;
-- proves the row exists before comparing it (`stored()` mirrors `cached_in`'s query, including
-  `at_seq = max(seq)`), and asserts `digests::verify` reports at least one row after an ordinary
-  append on a warm cache;
-- after an op that invalidates, rebuilds the cache with `digest_in`, applies one more ordinary
-  append and only then compares, so the incremental path on a freshly rebuilt row is covered;
-- generates every kind of op `before_project` reacts to, and has one named regression per rule.
+**G3b narrowed which rows each rule drops.** Until now any "risky" op deleted every `space:*` row
+for every account, so everyday acts (an edit, a delete, an archive) threw away every device's
+digest and the next reconnect refolded the whole log — the cost incremental digests exist to
+remove. `before_project` now keeps its witness and its set of risky kinds exactly as they were
+(see "no behaviour a client can see changes": the paged catch-up restarts on any of them) and only
+the deletion is narrowed, in `digests::invalidate`. Two facts decide every rule:
 
-Each rule was then commented out on its own (the `EXISTS` arms inside the shared SQL by replacing
-that arm with `0` or deleting its line) and `cargo test --profile gate -p chorus-server --test
-incremental_digests` run. Every rule that drops rows fails at least one test:
+- **What visibility reads.** `visibility.rs` answers from: `space.owner_account_id`,
+  `space.kind`, `space.roles`, `space_member.is_present/role/joined_at`, `space_permission`,
+  `channel_permission`, `channel.space_id/kind/parent_message_id/special`, `message.channel_id/
+  visibility/received_at/account_id`, and `item_attachment`. `perms.rs` reads those same rows
+  (plus nothing else). No predicate reads `space.set`'s fields, a channel's name/settings/
+  `archived_at`/`deleted_at`, a message's text, `deleted_at` or a poll's state, and `kind`,
+  `space_id`, `parent_message_id` and a message's `visibility` are **create-only**
+  (`op::validate` refuses them on a `Set`/`Revise`), so those ops change no input at all.
+- **Scopes are not isolated.** An op in scope T can name a message, channel or file of scope S
+  while it is unknown (`foreign_space` only checks what is already projected), and its visibility
+  is then decided by S's permissions. So a drop is "every space scope, for these accounts" unless
+  the op changes no visibility input. The property test found exactly this the first time it ran
+  with the narrower version: a `space.set_roles` in one space changed an op's visibility in
+  another, because the other scope's op named a message of the first.
 
-| Rule in `before_project` (op kinds it matches) | What it drops | Test that fails without it |
-| --- | --- | --- |
-| Gate: the op's scope is not `space:*` | nothing; returns before any lookup | no test fails: no account- or server-scope kind starts with `space.`, `channel.` or `message.`, so the gate only avoids work. Kept. |
-| Gate: no `space:*` row is stored | nothing | no test fails: the risky-op queries then just find nothing to do. A work-saving gate, kept. |
-| `space.*` | every `space:*` row | `space_role_definition_and_assignment_hide_earlier_messages`, `space_settings_sharing_and_channel_changes_drop_warm_rows`, `new_message_storm_preserves_warmed_rows_and_rollback_preserves_digests` (`space.leave`), proptest |
-| `channel.*` | every `space:*` row | `a_guest_override_reveals_earlier_channel_messages`, `a_late_channel_create_reveals_messages_that_named_it`, `space_settings_sharing_and_channel_changes_drop_warm_rows` (`channel.set`), proptest |
-| `message.send`/`message.forward` carrying a non-empty `attachments` | every `space:*` row | `an_attachment_link_reveals_an_earlier_attach_op` |
-| send/forward whose id an earlier op names as `entity_id` | every `space:*` row | `a_pin_before_its_message_is_found_when_the_message_arrives`, proptest |
-| send/forward whose id an earlier op names as `payload.message_id` | every `space:*` row | `a_payload_only_message_reference_is_found_when_the_message_arrives`, proptest |
-| send/forward whose id an earlier op names as `payload.target_id` | every `space:*` row | `a_payload_only_reaction_target_is_found_when_the_message_arrives` |
-| send/forward whose id an earlier op names as `payload.parent_message_id` | every `space:*` row | `late_parent_of_a_superseded_thread_create_changes_old_visibility`, proptest |
-| send/forward whose id a projected `channel.parent_message_id` names | every `space:*` row | no test fails: a channel's parent is create-only, always written from some `channel.create` payload, so the `$.parent_message_id` arm above already matches every case this one can. Kept as a second, index-backed net. |
-| any other `message.*` (all but `message.pin`, `message.unpin`, `message.poll_tally`) | every `space:*` row | `a_message_edit_that_links_a_file_reveals_the_earlier_attach_op`, proptest |
-| the `DELETE FROM scope_digest WHERE scope GLOB 'space:*'` itself | every `space:*` row | 12 of the 16 tests, e.g. `a_late_channel_create_reveals_messages_that_named_it` and the proptest |
+| Op (kind) | What it drops now | Why exactly that (from `visibility.rs`, `perms.rs`) | Fails when narrowed one step further |
+| --- | --- | --- | --- |
+| Gate: the op's scope is not `space:*`, or no row is stored | nothing; returns before any lookup | no account- or server-scope kind starts with `space.`/`channel.`/`message.`, and no account/server-scope op is read by a space's visibility at all (follows, buckets, blocks, prefs change views and notifications, not predicates) | — (work-saving gates) |
+| `space.join`, `space.leave` | every `space:*` row **of the named account** (all accounts if the payload names none) | `perms::is_member`, `can_sql`'s `space_member` join and the history rule's `joined_at` change for that account only; other accounts' answers do not read its membership | drop nothing: `new_message_storm_preserves_warmed_rows_and_rollback_preserves_digests` (the leave) and the proptest |
+| `space.set_role` | every `space:*` row of the named account | a role assignment changes that account's base set and role overrides, for this space's items | drop nothing: proptest |
+| `space.set_roles` | every `space:*` row of this space's **present members and owner** | a role definition is read as each holder's base set (`base_sql`); the owner's rows are dropped with them (harmless, one query) | only the op author's row: `space_role_definition_and_assignment_hide_earlier_messages` and the proptest |
+| `space.set_permission`, account target | every `space:*` row of that account | `can_space_sql`'s account-level override, and it is the only level a guest is affected by | drop nothing: `a_guest_override_reveals_earlier_channel_messages` and the proptest |
+| `space.set_permission`, role or everyone target | every `space:*` row of present members and owner | `can_space_sql`'s role levels; a guest has no role, so `role IS NULL` returns before any role rule and a guest cannot be affected | only the op author's row: `a_space_history_denial_hides_messages_from_before_a_rejoin` |
+| `space.set`, `space.set_sharing` | **nothing** | `SPACE_FIELDS` minus the create-only `kind` are name/icon/colour/description/settings, and `space_sharing` is a view/notification policy; no predicate reads either | — (it is the narrowing; the proptest compares every pair after these ops) |
+| `space.create` (and any kind added later) | every `space:*` row | the space row decides whether this space's items are visible at all — to members, the owner **and** guests (`can_sql`'s join on `space`), and to other scopes' ops that name them | drop nothing or only members: proptest |
+| `channel.create` | every `space:*` row | a channel that did not exist becomes visible to members and owner, and a repeat create can move an id an old or forged log already had elsewhere (`foreign_space` refuses it now, a pre-check log can still be replayed) | drop nothing: `a_late_channel_create_reveals_messages_that_named_it` and the proptest |
+| `channel.set_permission`, account target | every `space:*` row of that account | `can_sql`'s account override decides `view`/`history` for it, for this space's channels, threads and messages | drop nothing: `a_guest_override_reveals_earlier_channel_messages` and the proptest |
+| `channel.set_permission`, role or everyone target | every `space:*` row of present members and owner | `can_sql`'s role levels; guests are answered before any role rule | only the op author's row: `renames_settings_sharing_archive_and_edits_keep_every_warm_row` |
+| `channel.set`, `channel.archive`, `channel.unarchive`, `channel.delete`, `channel.restore` | **nothing** | the create-only fields cannot change, and no predicate reads a channel's name, settings, `archived_at` or `deleted_at` | — (the narrowing; asserted by `renames_settings_sharing_archive_and_edits_keep_every_warm_row`) |
+| `message.send`, `message.forward` that are risky (a file, or an earlier reference to the id) | every `space:*` row | the message becomes visible, its `attachment.create` op can live in another space, and an op elsewhere that named it becomes visible with it | any narrowing: the five `late ...`/`attach` regressions and the proptest |
+| `message.edit` whose payload carries `attachments` | every `space:*` row | the link set changes; the `attachment.create` op it reaches can be in another space | any narrowing: `a_message_edit_that_links_a_file_reveals_the_earlier_attach_op` |
+| other `message.*` (edit without `attachments`, delete, restore, `poll_close`; `pin`/`unpin`/`poll_tally` were never risky) | **nothing** | `visibility`, `channel_id`, `received_at`, `account_id` and a thread's parent are create-only, the text is not read, and no predicate reads `deleted_at` or a poll's state | — (the narrowing; the proptest compares every pair after these ops) |
 
-Two of those regressions use op shapes the clients do not produce: an edit anchored to an entity
+The property test now has **three spaces and all three accounts present in each**, and after
+**every** op it (a) runs `digests::verify` — every surviving row must still equal an independent
+full refold, in every scope and for every account and window, which is exactly what a drop that is
+too narrow breaks — and (b) warms and compares **every (scope, account) pair** at two cutoffs
+against the reference. The named regressions call `after_change`, which checks survivors *before*
+any refill can mask them, then rebuilds, applies one ordinary append and compares. A guest account
+that is in no space (`GUEST`) covers the account-target rules.
+
+Each rule above was then narrowed one step further (dropped entirely, or reduced to the op
+author's own row) and `cargo test --profile gate -p chorus-server --test incremental_digests` run;
+the last column is what failed. `a_space_history_denial_hides_messages_from_before_a_rejoin` was
+added because the first narrowing of `space.set_permission` (role target) to the author's row
+passed: the setup joins every account *before* its messages, so denying `history` hid nothing for
+them. It now leaves and rejoins one account, so the history rule really does hide an earlier
+message and a stale row shows up.
+
+Two of the regressions use op shapes the clients do not produce: an edit anchored to an entity
 that is not the message (only `payload.message_id` names it) and a reaction whose entity is not
-its target (only `payload.target_id` names it). `op::validate` accepts both — it checks the
-envelope, not which entity a payload points at — and the reference digest decides their
-visibility from the payload, so the cache's rule has to as well. Without them, removing the
-`$.message_id` or `$.target_id` arm changed no test result: every op the other tests built named
-the same message in `entity_id` too.
+its target (only `payload.target_id` names it). `op::validate` accepts both - it checks the
+envelope, not which entity a payload points at - and the reference digest decides their
+visibility from the payload, so the cache's rule has to as well.
 
 The proptest also found that `message.edit` cannot change a message's `visibility` (it is in
 `REVISE_IMMUTABLE_FIELDS`), but it can change `attachments`, which is what the `message.*` rule
 protects: a linked file makes an earlier `attachment.create` reachable.
+
+**Everyday acts in the load run.** The steady traffic of `tests/load.rs` now also performs what
+real use does, at rates stated in OPS.md's "Load mode": 5% of messages are followed by an edit of
+the same device's recent message, 1% by a delete of an older one, a role definition and a
+space-permission change (denying `pin` to `everyone`) every 5 s, and a spare channel archived and
+unarchived every 60 s. None of them changes what anybody may see — they are the acts whose
+*invalidation* cost was measured, not a repair — so `settle`'s "every device equals the server's
+digest with zero repairs" still means something. Before this, the storm scenarios measured a
+workload that never edited, deleted, archived or changed a role.
 
 #### Several window cutoffs per pair (G3b)
 
