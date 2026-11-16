@@ -36,6 +36,7 @@
 
 use serde_json::{Map, Value};
 
+use super::ad;
 use crate::op;
 
 /// Which key seals a value (ENCRYPTION §2.1, §4).
@@ -825,6 +826,216 @@ fn walk_query_node(kind: &str, path: &str, value: &Value, out: &mut Classified) 
     Ok(())
 }
 
+// ─── coordinates (§3.3) ──────────────────────────────────────────────────────
+
+/// ENCRYPTION §3.3's `scope`, `table`, `row` and `path`, owned so [`coordinates`] can return them.
+/// [`OwnedCoordinates::borrow`] gives the [`ad::Coordinates`] the byte builder takes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedCoordinates {
+    pub scope: String,
+    pub table: &'static str,
+    pub row: String,
+    pub path: String,
+}
+
+impl OwnedCoordinates {
+    pub fn borrow(&self) -> ad::Coordinates<'_> {
+        ad::Coordinates { scope: &self.scope, table: self.table, row: &self.row, path: &self.path }
+    }
+}
+
+/// The identity parts of an op that decide where a sealed value lives. The HLC, device and times
+/// do not, so a caller may leave them out.
+#[derive(Clone, Copy, Debug)]
+pub struct OpParts<'a> {
+    pub kind: &'a str,
+    pub scope: Option<&'a str>,
+    pub entity_id: Option<&'a str>,
+    pub account_id: Option<&'a str>,
+    pub payload: &'a Value,
+}
+
+/// Where the sealed value at `path` lives (§3.3): the op's scope, the projection table
+/// (`KindSpec::table`, `card` for a card), the row key `chorus_core::model` keys that table by,
+/// and the path itself. `path` must be a sealed path of the op's kind and must occur in its
+/// payload (that is how a member state's `value` is told from a preference's).
+pub fn coordinates(op: OpParts<'_>, path: &str) -> Result<OwnedCoordinates, String> {
+    let classified = classify(op.kind, op.payload)?;
+    if !classified.sealed.iter().any(|(p, _)| p == path) {
+        return Err(format!("{}: {path} is not a sealed path of this op", op.kind));
+    }
+    let scope = op.scope.ok_or_else(|| format!("{}: an op needs its scope", op.kind))?;
+    let payload = op.payload;
+    let spec = op::spec(op.kind);
+    if spec.is_none() && !SEALED_AHEAD.iter().any(|(k, _, _)| *k == op.kind) {
+        return Err(format!("{} is not in the catalogue", op.kind));
+    }
+    let field = |key: &str| payload.get(key).and_then(Value::as_str).map(str::to_string);
+    let required = |key: &str| field(key).ok_or_else(|| format!("{}: {key} is required", op.kind));
+
+    // §3.3's special rows, then the catalogue's table keyed by the entity id (what model.rs does)
+    let (table, row): (&'static str, String) = match op.kind {
+        // §4.5: one card per (space or none, subject)
+        "card.set" => (
+            "card",
+            format!(
+                "{}|{}|{}",
+                field("space_id").unwrap_or_default(),
+                field("of_type").unwrap_or_default(),
+                field("of_id").unwrap_or_default()
+            ),
+        ),
+        // pref rows are `<account>|<device>|<key>` (model.rs `pref.set`)
+        "pref.set" => (
+            "pref",
+            format!(
+                "{}|{}|{}",
+                op.account_id.unwrap_or_default(),
+                field("device").unwrap_or_default(),
+                field("key").unwrap_or_default()
+            ),
+        ),
+        // field values are `<member>|<field>` (model.rs `field.set_value`)
+        "field.set_value" => ("field_value", format!("{}|{}", required("member_id")?, required("field_id")?)),
+        // a layer lives under its `layer_id` in the account's front system; validate lets the op
+        // leave entity_id out, so the payload names it
+        "front.layer" => (
+            "front_layer",
+            field("layer_id")
+                .or_else(|| op.entity_id.map(str::to_string))
+                .ok_or_else(|| format!("{}: needs a layer_id", op.kind))?,
+        ),
+        // a legacy amend's note becomes the note of the switch it amends, whose row id is the
+        // target op id; `front.change` amend stays in its front's history row
+        "front.amend" => (
+            "switch",
+            field("target_op_id")
+                .or_else(|| op.entity_id.map(str::to_string))
+                .ok_or_else(|| format!("{}: needs a target_op_id", op.kind))?,
+        ),
+        // a front's own row: `<account>` for the default front, the named front's id otherwise
+        "front.change" | "front.define" => (
+            "named_front",
+            op.entity_id.map(str::to_string).ok_or_else(|| format!("{}: needs its entity id", op.kind))?,
+        ),
+        _ => {
+            let table = spec.map(|s| s.table).ok_or_else(|| format!("{} has no table", op.kind))?;
+            let row = op.entity_id.map(str::to_string).ok_or_else(|| format!("{} needs its entity id", op.kind))?;
+            (table, row)
+        }
+    };
+    Ok(OwnedCoordinates { scope: scope.to_string(), table, row, path: path.to_string() })
+}
+
+// ─── bound values (§3.3) ─────────────────────────────────────────────────────
+
+/// The payload whose values an op's envelopes bind (§3.3): for an edit, the creating op's payload
+/// the caller supplied; otherwise the op's own.
+fn binding_payload<'a>(kind: &str, payload: &'a Value, created: Option<&'a Value>) -> &'a Value {
+    match kind {
+        "message.edit" | "post.edit" | "attachment.set" => created.unwrap_or(payload),
+        _ => payload,
+    }
+}
+
+/// A bound value as §3.3 asks for it: the plain value as JSON text in core's canonical form, and
+/// `null` when it is absent.
+fn bound_text(payload: &Value, key: &str) -> String {
+    match payload.get(key) {
+        None | Some(Value::Null) => "null".to_string(),
+        Some(value) => super::envelope::canonical(value),
+    }
+}
+
+/// The index of an array whose elements are named by index (quotes and snapshots), from a path
+/// like `quote.items.2.text` or `forward_snapshot.0.attachments.a1.filename`.
+fn element_index<'a>(path: &'a str, array: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix(array)?.strip_prefix('.')?;
+    let index = rest.split('.').next()?;
+    index.parse::<usize>().ok().map(|_| index)
+}
+
+/// The plain values a sealed value binds, in §3.3's order, as `(name, canonical JSON text)` pairs
+/// for [`ad::ad`]. `created` is the creating op's payload for an edit: during E1 only
+/// `message.edit`, `post.edit` and `attachment.set` bind anything, and §3.3 says an edit's
+/// envelopes bind the item's values, so the caller supplies that op's payload. Pass `None` when
+/// the op binds its own payload.
+pub fn bound_values_opt(
+    kind: &str,
+    account_id: Option<&str>,
+    payload: &Value,
+    path: &str,
+    created: Option<&Value>,
+) -> Result<Vec<(String, String)>, String> {
+    let source = binding_payload(kind, payload, created);
+    let account = account_id.map_or_else(|| "null".to_string(), |a| super::envelope::canonical(&Value::from(a)));
+    let mut bound: Vec<(String, String)> = Vec::new();
+    let table = match kind {
+        "card.set" => "card",
+        other => op::spec(other).map(|s| s.table).ok_or_else(|| format!("{other} is not in the catalogue"))?,
+    };
+    match table {
+        "message" => {
+            bound.push(("account".into(), account));
+            for key in ["channel_id", "authors", "attachments"] {
+                bound.push((key.into(), bound_text(source, key)));
+            }
+            if path == "quote.text" || path == "quote.entities" {
+                bound.push(("quote.message_id".into(), bound_text(&source["quote"], "message_id")));
+            } else if path.starts_with("quote.items.") {
+                let index = element_index(path, "quote.items").ok_or_else(|| format!("{path} names no quote item"))?;
+                let quote = &source["quote"];
+                let item = quote["items"]
+                    .get(index.parse::<usize>().unwrap_or(usize::MAX))
+                    .ok_or_else(|| format!("{path} names no quote item"))?;
+                for key in ["message_id", "authors", "occurred_at"] {
+                    bound.push((format!("quote.items.{index}.{key}"), bound_text(item, key)));
+                }
+            } else if path.starts_with("forward_snapshot.") {
+                let index =
+                    element_index(path, "forward_snapshot").ok_or_else(|| format!("{path} names no snapshot"))?;
+                let item = source["forward_snapshot"]
+                    .get(index.parse::<usize>().unwrap_or(usize::MAX))
+                    .ok_or_else(|| format!("{path} names no snapshot"))?;
+                for key in ["message_id", "authors", "occurred_at"] {
+                    bound.push((format!("forward_snapshot.{index}.{key}"), bound_text(item, key)));
+                }
+            }
+        }
+        "post" => {
+            bound.push(("account".into(), account));
+            for key in ["authors", "attachments"] {
+                bound.push((key.into(), bound_text(source, key)));
+            }
+        }
+        "attachment" => {
+            bound.push(("account".into(), account));
+            for key in ["blob_hash", "thumb_blob_hash", "size"] {
+                bound.push((key.into(), bound_text(source, key)));
+            }
+        }
+        // §3.3: a member's avatar or banner key binds the blob it came with
+        "member" => {
+            let blob = if path == "banner_key" { "banner_blob" } else { "avatar_blob" };
+            bound.push((blob.into(), bound_text(source, blob)));
+        }
+        "member_group" | "channel" => bound.push(("avatar_blob".into(), bound_text(source, "avatar_blob"))),
+        "card" => bound.push(("avatar_blob".into(), bound_text(source, "avatar_blob"))),
+        _ => {}
+    }
+    Ok(bound)
+}
+
+/// [`bound_values_opt`] for an op that binds its own payload.
+pub fn bound_values(
+    kind: &str,
+    account_id: Option<&str>,
+    payload: &Value,
+    path: &str,
+) -> Result<Vec<(String, String)>, String> {
+    bound_values_opt(kind, account_id, payload, path, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1392,5 +1603,205 @@ mod tests {
         let err = classify("member.set", &json!({"nickname":"Kai"})).unwrap_err();
         assert!(err.contains("nickname"), "{err}");
         assert!(classify("not.a.kind", &json!({})).is_err());
+    }
+
+    fn parts<'a>(
+        kind: &'a str,
+        scope: &'a str,
+        entity: Option<&'a str>,
+        account: &'a str,
+        payload: &'a Value,
+    ) -> OpParts<'a> {
+        OpParts { kind, scope: Some(scope), entity_id: entity, account_id: Some(account), payload }
+    }
+
+    /// §3.3: the table is the projection's, the row key is `model`'s, and the special rows are the
+    /// ones §3.3 lists.
+    #[test]
+    fn coordinates_name_the_table_and_the_row_model_keys() {
+        let text = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[]});
+        let here = coordinates(parts("message.send", "space:s1", Some("msg1"), "acc", &text), "text").unwrap();
+        assert_eq!(
+            here,
+            OwnedCoordinates { scope: "space:s1".into(), table: "message", row: "msg1".into(), path: "text".into() }
+        );
+        // the AD these coordinates feed (§3.3)
+        let bytes = ad::ad(&here.borrow(), &[("account", "\"acc\""), ("channel_id", "\"ch1\"")]).unwrap();
+        assert!(bytes.starts_with(b"chorus-seal/1\0"));
+
+        let value = json!({"member_id":"m1","field_id":"f1","value":"host"});
+        assert_eq!(
+            coordinates(parts("field.set_value", "account:acc", None, "acc", &value), "value").unwrap().row,
+            "m1|f1"
+        );
+
+        let pref = json!({"device":"d1","key":"bookmark:p1","value":true});
+        let here = coordinates(parts("pref.set", "account:acc", None, "acc", &pref), "value").unwrap();
+        assert_eq!((here.table, here.row.as_str()), ("pref", "acc|d1|bookmark:p1"));
+
+        let card = json!({"of_type":"member","of_id":"m1","card":"env","avatar_blob":"h"});
+        let here = coordinates(parts("card.set", "account:acc", None, "acc", &card), "card").unwrap();
+        assert_eq!((here.table, here.row.as_str()), ("card", "|member|m1"));
+        let card = json!({"space_id":"s1","of_type":"member","of_id":"m1","card":"env","avatar_blob":"h"});
+        assert_eq!(
+            coordinates(parts("card.set", "account:acc", None, "acc", &card), "card").unwrap().row,
+            "s1|member|m1"
+        );
+
+        // a layer is keyed by its layer_id, which validate lets an op carry without an entity
+        let layer = json!({"layer_id":"quiet","name":"Quiet"});
+        let here = coordinates(parts("front.layer", "account:acc", None, "acc", &layer), "name").unwrap();
+        assert_eq!((here.table, here.row.as_str()), ("front_layer", "quiet"));
+
+        // a legacy amend's note lands on the switch it amends
+        let amend = json!({"target_op_id":"op_5","note":"fixed"});
+        let here = coordinates(parts("front.amend", "account:acc", Some("op_new"), "acc", &amend), "note").unwrap();
+        assert_eq!((here.table, here.row.as_str()), ("switch", "op_5"));
+    }
+
+    #[test]
+    fn coordinates_refuse_a_path_that_is_not_sealed() {
+        let text = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[]});
+        let here = parts("message.send", "space:s1", Some("msg1"), "acc", &text);
+        assert!(coordinates(here, "authors").is_err());
+        assert!(coordinates(here, "text.extra").is_err());
+        // a sealed path absent from this payload has no coordinates: a member state's words are
+        // `value.sealed`, a preference's are `value`
+        let plain_pref = json!({"device":"","key":"bookmark:p1","value":true});
+        let here = parts("pref.set", "account:acc", None, "acc", &plain_pref);
+        assert!(coordinates(here, "value.sealed").is_err());
+        assert!(coordinates(here, "value").is_ok());
+    }
+
+    /// §3.3's bound table, row by row, in its order.
+    #[test]
+    fn bound_values_follow_the_table_and_its_order() {
+        let message = json!({"channel_id":"ch1","authors":["m1","m2"],"attachments":["a1"],
+            "text":"hi","quote":{"message_id":"m0","text":"old","entities":[],
+            "items":[{"message_id":"m9","authors":["m3"],"occurred_at":7,"text":"q"}]},
+            "forward_of_id":"m0",
+            "forward_snapshot":[{"message_id":"m8","authors":["m4"],"occurred_at":8,"text":"s"}]});
+        let text = bound_values("message.send", Some("acc"), &message, "text").unwrap();
+        assert_eq!(
+            text,
+            vec![
+                ("account".to_string(), "\"acc\"".to_string()),
+                ("channel_id".to_string(), "\"ch1\"".to_string()),
+                ("authors".to_string(), "[\"m1\",\"m2\"]".to_string()),
+                ("attachments".to_string(), "[\"a1\"]".to_string()),
+            ]
+        );
+        let quoted = bound_values("message.send", Some("acc"), &message, "quote.text").unwrap();
+        assert_eq!(quoted.last().unwrap(), &("quote.message_id".to_string(), "\"m0\"".to_string()));
+        assert_eq!(quoted.len(), 5);
+        let item = bound_values("message.send", Some("acc"), &message, "quote.items.0.text").unwrap();
+        assert_eq!(
+            &item[4..],
+            &[
+                ("quote.items.0.message_id".to_string(), "\"m9\"".to_string()),
+                ("quote.items.0.authors".to_string(), "[\"m3\"]".to_string()),
+                ("quote.items.0.occurred_at".to_string(), "7".to_string()),
+            ]
+        );
+        let snapshot = bound_values("message.forward", Some("acc"), &message, "forward_snapshot.0.text").unwrap();
+        assert_eq!(
+            &snapshot[4..],
+            &[
+                ("forward_snapshot.0.message_id".to_string(), "\"m8\"".to_string()),
+                ("forward_snapshot.0.authors".to_string(), "[\"m4\"]".to_string()),
+                ("forward_snapshot.0.occurred_at".to_string(), "8".to_string()),
+            ]
+        );
+        // absent is null, never left out
+        let bare = json!({"text":"hi"});
+        let bound = bound_values("message.send", None, &bare, "text").unwrap();
+        assert_eq!(
+            bound,
+            vec![
+                ("account".to_string(), "null".to_string()),
+                ("channel_id".to_string(), "null".to_string()),
+                ("authors".to_string(), "null".to_string()),
+                ("attachments".to_string(), "null".to_string()),
+            ]
+        );
+
+        let post = json!({"authors":["m1"],"attachments":[],"text":"hi"});
+        assert_eq!(
+            bound_values("post.create", Some("acc"), &post, "text").unwrap(),
+            vec![
+                ("account".to_string(), "\"acc\"".to_string()),
+                ("authors".to_string(), "[\"m1\"]".to_string()),
+                ("attachments".to_string(), "[]".to_string()),
+            ]
+        );
+        let file = json!({"blob_hash":"h1","size":12,"filename":"a.txt","file_key":"env"});
+        assert_eq!(
+            bound_values("attachment.create", Some("acc"), &file, "file_key").unwrap(),
+            vec![
+                ("account".to_string(), "\"acc\"".to_string()),
+                ("blob_hash".to_string(), "\"h1\"".to_string()),
+                ("thumb_blob_hash".to_string(), "null".to_string()),
+                ("size".to_string(), "12".to_string()),
+            ]
+        );
+
+        let member = json!({"avatar_blob":"av","banner_blob":"bn","avatar_key":"env1","banner_key":"env2"});
+        assert_eq!(
+            bound_values("member.set", Some("acc"), &member, "avatar_key").unwrap(),
+            vec![("avatar_blob".to_string(), "\"av\"".to_string())]
+        );
+        assert_eq!(
+            bound_values("member.set", Some("acc"), &member, "banner_key").unwrap(),
+            vec![("banner_blob".to_string(), "\"bn\"".to_string())]
+        );
+        let group = json!({"avatar_blob":"av","avatar_key":"env3"});
+        assert_eq!(
+            bound_values("group.set", Some("acc"), &group, "avatar_key").unwrap(),
+            vec![("avatar_blob".to_string(), "\"av\"".to_string())]
+        );
+        let channel = json!({"avatar_blob":"av","avatar_key":"env4"});
+        assert_eq!(
+            bound_values("channel.set", Some("acc"), &channel, "avatar_key").unwrap(),
+            vec![("avatar_blob".to_string(), "\"av\"".to_string())]
+        );
+        let card = json!({"card":"env","avatar_blob":null});
+        assert_eq!(
+            bound_values("card.set", Some("acc"), &card, "card").unwrap(),
+            vec![("avatar_blob".to_string(), "null".to_string())]
+        );
+        // kinds §3.3's table does not list bind nothing
+        let note = json!({"note":"tired"});
+        assert!(bound_values("front.switch", Some("acc"), &note, "note").unwrap().is_empty());
+    }
+
+    /// §3.3: an edit's envelopes bind the values of the item it edits, which the caller supplies.
+    #[test]
+    fn an_edit_binds_the_created_items_values() {
+        let created = json!({"channel_id":"ch1","authors":["m1"],"attachments":["a1"],"text":"hi"});
+        let edit = json!({"message_id":"msg1","text":"hi!","entities":[],"segments":[]});
+        let bound = bound_values_opt("message.edit", Some("acc"), &edit, "text", Some(&created)).unwrap();
+        assert_eq!(
+            bound,
+            vec![
+                ("account".to_string(), "\"acc\"".to_string()),
+                ("channel_id".to_string(), "\"ch1\"".to_string()),
+                ("authors".to_string(), "[\"m1\"]".to_string()),
+                ("attachments".to_string(), "[\"a1\"]".to_string()),
+            ]
+        );
+        // without it the values are the edit's own, which is not what the creating op bound
+        let alone = bound_values("message.edit", Some("acc"), &edit, "text").unwrap();
+        assert_eq!(alone[1], ("channel_id".to_string(), "null".to_string()));
+
+        let file = json!({"blob_hash":"h1","size":12});
+        let set = json!({"alt_text":"A lamp","is_spoiler":false});
+        let bound = bound_values_opt("attachment.set", Some("acc"), &set, "alt_text", Some(&file)).unwrap();
+        assert_eq!(bound[1], ("blob_hash".to_string(), "\"h1\"".to_string()));
+        assert_eq!(bound[3], ("size".to_string(), "12".to_string()));
+
+        let post = json!({"authors":["m1"],"attachments":[],"text":"hi"});
+        let edited = json!({"post_id":"pst1","title":"t","text":"hi again","entities":[],"tags":[]});
+        let bound = bound_values_opt("post.edit", Some("acc"), &edited, "title", Some(&post)).unwrap();
+        assert_eq!(bound[1], ("authors".to_string(), "[\"m1\"]".to_string()));
     }
 }

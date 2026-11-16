@@ -18,4 +18,7 @@ pub mod pad;
 pub use error::{Error, Result};
 
 /// ENCRYPTION §2's classes, at `seal::SEALED` as §2.1 names them.
-pub use classes::{Classified, KeyRule, PLAIN_PATHS, SEALED, SEALED_AHEAD, classify};
+pub use classes::{
+    Classified, KeyRule, OpParts, OwnedCoordinates, PLAIN_PATHS, SEALED, SEALED_AHEAD, bound_values, bound_values_opt,
+    classify, coordinates,
+};
