@@ -1,0 +1,519 @@
+#!/usr/bin/env python3
+"""Stage 1's vectors, computed outside the Rust code (ENCRYPTION.md §4.1, §4.2, §4.8, §4.9).
+
+This is the independent anchor for `fixtures/crypto/`'s stage 1 cases: the statement bytes, the
+MACs, the tags, the proofs, the fingerprints, the recovery secret's framing and the comparison
+code's text, all built here from the document with nothing but the standard library. It cannot do
+ECDSA, so a signature's `sig` member is the one part of a vector it does not check; it checks the
+statement the signature covers, and `crates/chorus-core/tests/stage1_vectors.rs` checks the rest.
+
+    python crates/chorus-core/tests/stage1_vectors.py            # print what it computes (JSON)
+    python crates/chorus-core/tests/stage1_vectors.py --check    # compare with the files, exit 1 on a difference
+    python crates/chorus-core/tests/stage1_vectors.py --write     # write the files (the args are here)
+
+The Rust test runs the default mode and compares its JSON with the vectors; `--write` is how the
+files were made, so a reader can regenerate them and see that the expects are not Rust's output.
+"""
+import base64
+import hashlib
+import hmac
+import json
+import os
+import struct
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FIXTURES = os.path.abspath(os.path.join(HERE, "..", "..", "..", "fixtures", "crypto"))
+
+# ---- §4.9's encodings ----
+
+
+def u8(n):
+    return bytes([n])
+
+
+def u16(n):
+    return struct.pack(">H", n)
+
+
+def u32(n):
+    return struct.pack(">I", n)
+
+
+def lp(x):
+    return u16(len(x)) + x
+
+
+def lpt(s):
+    return lp(s.encode())
+
+
+def ls(xs):
+    xs = sorted(xs)
+    return u16(len(xs)) + b"".join(lpt(x) for x in xs)
+
+
+def b64(x):
+    return base64.urlsafe_b64encode(x).decode().rstrip("=")
+
+
+def unb64(s):
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def hkdf(ikm, label):
+    """HKDF-SHA256, salt empty, info = label, 32 bytes (an empty salt is HashLen zero bytes)."""
+    prk = hmac.new(b"", ikm, hashlib.sha256).digest()
+    out, block, i = b"", b"", 1
+    while len(out) < 32:
+        block = hmac.new(prk, block + label.encode() + bytes([i]), hashlib.sha256).digest()
+        out += block
+        i += 1
+    return out[:32]
+
+
+def tag(key, statement):
+    return b64(hmac.new(key, statement, hashlib.sha256).digest())
+
+
+def mac_statement(purpose, account, fields):
+    return b"chorus-mac/1\x00" + lpt(purpose) + lpt(account) + fields
+
+
+def sig_statement(purpose, account, e, fields):
+    return b"chorus-sig/1\x00" + lpt(purpose) + lpt(account) + u32(e) + fields
+
+
+def labelled(label, parts):
+    return label + b"\x00" + b"".join(lp(p) for p in parts)
+
+
+CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def crockford(x):
+    bits = "".join(f"{b:08b}" for b in x)
+    bits += "0" * (-len(bits) % 5)
+    return "".join(CROCKFORD[int(bits[i:i + 5], 2)] for i in range(0, len(bits), 5))
+
+
+def group4(s):
+    return "-".join(s[i:i + 4] for i in range(0, len(s), 4))
+
+
+def uncrockford(typed, n):
+    """Decode what a person types: case, spaces and hyphens ignored, I/L as 1, O as 0."""
+    symbols = []
+    for ch in typed:
+        c = ch.upper()
+        if c in " -":
+            continue
+        if c in "IL":
+            c = "1"
+        if c == "O":
+            c = "0"
+        if c not in CROCKFORD:
+            raise ValueError("bad_code")
+        symbols.append(CROCKFORD.index(c))
+    want = -(-n * 8 // 5)
+    if len(symbols) != want:
+        raise ValueError("bad_code")
+    bits = "".join(f"{v:05b}" for v in symbols)
+    if len(bits) > n * 8 and int(bits[n * 8:] or "0", 2) != 0:
+        raise ValueError("bad_code")
+    return bytes(int(bits[i:i + 8], 2) for i in range(0, n * 8, 8))
+
+
+# ---- the keys the vectors use (scalars 1, 2, 3 from `seal_keypair`) ----
+
+X1_SPKI = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEb_A7lJJBzh2t1DUZ5pYOCoW0GmmgXDKBA6orzhWUyhY8T3U6Vb8B3FP2wLDH7ueLQMb_fSWpbiKCuYnO9xwUSg"
+G5_SPKI = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVQ9HEAPz35fD31Bqx5f2ch-xoft7j2-D0iRJimXIjiQTYJPXAS5QmnNxXL0LAKPMD_S1wBs_-hlqsfsycDa45g"
+G4_SPKI = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEWRq3ceu8_W2cuQlNEGUordGmnUTCwfYn8InsWLnGGt-fTmq_DQRcDGk6PGitfJfKcr5k3vSib-zSY92YqSeA8A"
+G5_PKCS8 = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgKhRANCAARVD0cQA_Pfl8PfUGrHl_ZyH7Gh-3uPb4PSJEmKZciOJBNgk9cBLlCac3FcvQsAo8wP9LXAGz_6GWqx-zJwNrjm"
+G4_PKCS8 = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwOhRANCAARZGrdx67z9bZy5CU0QZSit0aadRMLB9ifwiexYucYa359Oar8NBFwMaTo8aK18l8pyvmTe9KJv7NJj3ZipJ4Dw"
+DEVICE_SPKI = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMg"
+DEVICE_PKCS8 = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAShRANCAARzED7DCzzPV9quCOk1NK7xRKNZQM9ru6EqDPfL1dZaZNgsjJnp08RfkkW6myeYLJrqjsHblLGcRHlZQsDrIqoy"
+
+# the stand-in SPKIs of the vector's fabricated keys never appear: every field is a real encoding
+# except the seal key, which is scalar 1 and is printed by the Rust one-off that made this file
+
+KID = lambda n: b64(bytes((n + i) & 0xFF for i in range(16)))
+
+RK5 = KID(0x01)
+P5 = KID(0x11)
+RK1 = KID(0x21)
+P1 = KID(0x31)
+KID_D1 = KID(0x41)
+KID_D2 = KID(0x51)
+KID_R1 = KID(0x61)
+
+KMAC = bytes([0x5A]) * 32
+KMAC2 = bytes([0x5B]) * 32
+LINK = bytes(range(16))
+CODE = bytes(range(10))
+CODE2 = bytes((i * 7 + 3) & 0xFF for i in range(10))
+
+AT = "019a1b2c3d4e-0007-00000001"
+AT1 = "019a1b2c3d4e-0007-00000002"
+
+ROOT = {
+    "account": "acc_vayne",
+    "epoch": 5,
+    "kid": RK5,
+    "p": P5,
+    "exchange_spki": X1_SPKI,
+    "sign_spki": G5_SPKI,
+    "reason": "signout",
+    "at": AT,
+}
+ROOT1 = dict(ROOT, epoch=1, kid=RK1, p=P1, reason="setup", at=AT1, sign_spki=G4_SPKI, exchange_spki=X1_SPKI)
+ROSTER = [["device:d1", KID_D1], ["device:d2", KID_D2], ["recovery:r1", KID_R1]]
+REVOKED = ["device:d0", "token:t1"]
+DEVICE = {"account": "acc_vayne", "device_id": "dev_new", "seal_spki": DEVICE_SPKI}
+RECOVERY = {
+    "account": "acc_vayne",
+    "rid": "rid_1",
+    "kind": "code",
+    "public_spki": G5_SPKI,
+    "private": "c2VhbGVkLXByaXZhdGUtaGFsZi0zMmJ5dGVzLWxvbmc",
+}
+RECOVERY_SHARES = dict(RECOVERY, rid="rid_2", kind="shares", threshold=2, holders=["acc_b", "acc_a", "acc_c"])
+SECRET = {
+    "account": "acc_vayne",
+    "anchor_epoch": 5,
+    "sign_spki": G5_SPKI,
+    "private_pkcs8": G5_PKCS8,
+}
+TOKEN = {
+    "account": "acc_vayne",
+    "token_id": "tok_1",
+    "root": RK5,
+    "ring": "QUJD" * 20,
+    "revoked": False,
+}
+PROOF = {"account": "acc_vayne", "device_id": "dev_new", "root_kid": RK5, "sign_spki": G5_SPKI}
+
+
+def js(o):
+    return json.dumps(o, sort_keys=True, separators=(",", ":"))
+
+
+def obj(**kw):
+    o = dict(kw)
+    return js(o)
+
+
+# ---- the cases ----
+
+
+def root_fields(rec):
+    return u32(rec["epoch"]) + lpt(rec["kid"]) + lpt(rec["p"]) + lp(unb64(rec["exchange_spki"])) + lp(
+        unb64(rec["sign_spki"])) + lpt(rec["reason"]) + lpt(rec["at"])
+
+
+def root_mac(rec, kmac, roster, revoked):
+    tail = u16(len(roster)) + b"".join(lpt(to) + lpt(kid) for to, kid in roster) + ls(revoked)
+    return tag(kmac, mac_statement("root", rec["account"], root_fields(rec) + tail))
+
+
+def root_sig(rec, signer, key_pkcs8):
+    e = rec["epoch"] if signer == "self" else rec["epoch"] - 1
+    purpose = "root-self" if signer == "self" else "root"
+    return b64(sig_statement(purpose, rec["account"], e, root_fields(rec)))
+
+
+def link_statement(d):
+    return labelled(b"chorus-linked/1", [d["account"].encode(), d["device_id"].encode(), unb64(d["seal_spki"])])
+
+
+def seal_sig_input(d):
+    return "chorus-seal-key\n" + d["device_id"] + "\n" + d["seal_spki"]
+
+
+def recovery_secret(s):
+    return b"chorus-recovery-key/1\x00" + lpt(s["account"]) + u32(s["anchor_epoch"]) + lp(
+        unb64(s["sign_spki"])) + lp(unb64(s["private_pkcs8"]))
+
+
+def fingerprint(d):
+    fp = hashlib.sha512(labelled(b"chorus-fingerprint/1", [d["account"].encode(), unb64(d["sign_spki"])])).digest()[:60]
+    return [f"{int.from_bytes(fp[5 * i:5 * i + 5], 'big') % 100000:05d}" for i in range(12)]
+
+
+def approve_statement(d):
+    return labelled(b"chorus-approve/1", [d["account"].encode(), d["device_id"].encode(), unb64(d["seal_spki"])])
+
+
+def request_statement(d):
+    return labelled(b"chorus-recovery-request/1",
+                    [d["account"].encode(), d["device_id"].encode(), unb64(d["seal_spki"]), d["holder"].encode()])
+
+
+def proof_statement(d):
+    return labelled(b"chorus-approved/1",
+                    [d["account"].encode(), d["device_id"].encode(), d["root_kid"].encode(), unb64(d["sign_spki"])])
+
+
+def error(code):
+    return {"error": True, "message": code}
+
+
+PUT = {}
+
+
+def put(name, fn, args, description, expect, partial=False, ecdsa=False, computes=("statement",)):
+    assert name not in PUT, name
+    PUT[name] = {
+        "args": args,
+        "description": description,
+        "fn": fn,
+        "expect": expect,
+        "_partial": partial,
+        "_ecdsa": ecdsa,
+        "_computes": list(computes),
+    }
+
+
+def build():
+    PUT.clear()
+    root = js(ROOT)
+    root1 = js(ROOT1)
+
+    put("root_fields.json", "seal_root_fields", [root],
+        "a root's one statement: epoch, kid, p, both SPKIs, reason and at (ENCRYPTION 4.9)", b64(root_fields(ROOT)))
+    put("root_fields_epoch1.json", "seal_root_fields", [root1],
+        "the same fields at setup, epoch 1 (ENCRYPTION 4.9)", b64(root_fields(ROOT1)))
+    compressed = b64(b"\x02" + unb64(X1_SPKI)[27:59])
+    bad = dict(ROOT, exchange_spki=compressed)
+    put("root_fields_bad_spki.json", "seal_root_fields", [js(bad)],
+        "a compressed SPKI is not a key, so it has no statement (ENCRYPTION 4.9)", error("bad_point"))
+
+    tag1 = root_mac(ROOT, KMAC, ROSTER, REVOKED)
+    put("root_mac.json", "seal_root_mac", [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED))],
+        "the root MAC over the fields, the roster in order and revoked sorted (ENCRYPTION 4.9)", tag1)
+    put("root_mac_roster_reordered.json", "seal_root_mac",
+        [js(dict(ROOT, kmac=b64(KMAC), roster=list(reversed(ROSTER)), revoked=REVOKED))],
+        "the roster is in the statement in the record's order: swapped entries are another MAC",
+        root_mac(ROOT, KMAC, list(reversed(ROSTER)), REVOKED))
+    put("root_mac_revoked_unsorted.json", "seal_root_mac",
+        [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=list(reversed(REVOKED))))],
+        "revoked is sorted by the statement, so the caller's order does not change the MAC", tag1)
+    put("root_mac_check.json", "seal_root_mac_check",
+        [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, tag=tag1))],
+        "a device checks the root MAC it computed itself: true", True)
+    put("root_mac_check_wrong_key.json", "seal_root_mac_check",
+        [js(dict(ROOT, kmac=b64(KMAC2), roster=ROSTER, revoked=REVOKED, tag=tag1))],
+        "another Kmac does not make the same MAC: false", tag1 == root_mac(ROOT, KMAC2, ROSTER, REVOKED))
+    moved = dict(ROOT, at=AT1)
+    put("root_mac_check_changed_at.json", "seal_root_mac_check",
+        [js(dict(moved, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, tag=tag1))],
+        "one changed field (at) breaks the MAC: false",
+        tag1 == root_mac(moved, KMAC, ROSTER, REVOKED))
+
+    self_st = root_sig(ROOT, "self", G5_PKCS8)
+    put("root_self.json", "seal_root_sig", [js(dict(ROOT, signer="self", signing_pkcs8=G5_PKCS8))],
+        "self: a signature by G-e with e = the epoch over the root fields (ENCRYPTION 4.9)",
+        {"statement": self_st, "sig": ""}, partial=True)
+    chain_st = root_sig(ROOT, "chain", G4_PKCS8)
+    put("root_chain.json", "seal_root_sig", [js(dict(ROOT, signer="chain", signing_pkcs8=G4_PKCS8))],
+        "chain: a signature by G-e-1 with e one below, over the same fields (ENCRYPTION 4.9)",
+        {"statement": chain_st, "sig": ""}, partial=True)
+    put("root_chain_epoch1.json", "seal_root_sig", [js(dict(ROOT1, signer="chain", signing_pkcs8=G4_PKCS8))],
+        "epoch 1 has no previous signing key, so no chain (ENCRYPTION 4.8)", error("bad_input"))
+    put("root_self_check.json", "seal_root_sig_check",
+        [js(dict(ROOT, signer="self", signing_spki=G5_SPKI, sig="SIG_ROOT_SELF"))],
+        "a self signature verifies under G-e (ENCRYPTION 4.9)", True, ecdsa=True)
+    put("root_self_check_wrong_key.json", "seal_root_sig_check",
+        [js(dict(ROOT, signer="self", signing_spki=G4_SPKI, sig="SIG_ROOT_SELF"))],
+        "the same signature under G-e-1 does not verify: false", False, ecdsa=True)
+
+    dev_tag = tag(KMAC, mac_statement("device", "acc_vayne", lp(b"dev_new") + lp(unb64(DEVICE_SPKI))))
+    put("device_mac.json", "seal_device_mac", [js(dict(DEVICE, kmac=b64(KMAC)))],
+        "a key.device MAC over the device id and the seal key's SPKI (ENCRYPTION 4.9)", dev_tag)
+    put("device_mac_check_wrong_key.json", "seal_device_mac_check",
+        [js(dict(DEVICE, kmac=b64(KMAC2), tag=dev_tag))],
+        "another Kmac does not make the device MAC: false",
+        dev_tag == tag(KMAC2, mac_statement("device", "acc_vayne", lp(b"dev_new") + lp(unb64(DEVICE_SPKI)))))
+
+    link_st = b64(link_statement(dict(DEVICE, account="acc_vayne", device_id="dev_new")))
+    put("linked_statement.json", "seal_linked_statement",
+        [obj(account="acc_vayne", device_id="dev_new", seal_spki=DEVICE_SPKI)],
+        "the statement the link key's HMAC covers, which only the Link's maker can make (ENCRYPTION 4.9)", link_st)
+    link = tag(hkdf(LINK, "chorus/v1/link"), link_statement(dict(DEVICE, account="acc_vayne", device_id="dev_new")))
+    put("linked.json", "seal_linked",
+        [obj(account="acc_vayne", device_id="dev_new", seal_spki=DEVICE_SPKI, link_secret=b64(LINK))],
+        "the linked tag: HMAC under HKDF(L, chorus/v1/link), 43 characters (ENCRYPTION 4.9)", link)
+    put("linked_check_wrong_secret.json", "seal_linked_check",
+        [obj(account="acc_vayne", device_id="dev_new", seal_spki=DEVICE_SPKI, link_secret=b64(bytes(16)), tag=link)],
+        "another Link secret does not check the tag: false",
+        link == tag(hkdf(bytes(16), "chorus/v1/link"),
+                    link_statement(dict(DEVICE, account="acc_vayne", device_id="dev_new"))))
+
+    put("seal_sig_input.json", "seal_seal_sig_input", [obj(device_id="dev_new", seal_spki=DEVICE_SPKI)],
+        "the text seal_sig signs: chorus-seal-key, the device id and the seal key, no frame (ENCRYPTION 4.1)",
+        seal_sig_input(dict(DEVICE, device_id="dev_new")))
+    put("seal_sig.json", "seal_seal_sig",
+        [obj(device_id="dev_new", seal_spki=DEVICE_SPKI, device_pkcs8=DEVICE_PKCS8)],
+        "seal_sig: ECDSA by the device key over that text (ENCRYPTION 4.1)",
+        {"statement": seal_sig_input(dict(DEVICE, device_id="dev_new")), "sig": ""}, partial=True)
+    put("seal_sig_check_wrong_device.json", "seal_seal_sig_check",
+        [obj(device_id="dev_other", seal_spki=DEVICE_SPKI, device_spki=DEVICE_SPKI, sig="SIG_SEAL_SIG")],
+        "a seal_sig for another device id does not verify: false", False, ecdsa=True)
+
+    tok_tag = tag(KMAC, mac_statement("token", "acc_vayne", lpt("tok_1") + lpt(RK5) + lpt(TOKEN["ring"]) + u8(0)))
+    put("token_mac.json", "seal_token_mac", [js(dict(TOKEN, kmac=b64(KMAC)))],
+        "a key.token MAC: id, root kid, the wrapped ring and the revoked byte (ENCRYPTION 4.9)", tok_tag)
+    put("token_mac_check_revoked.json", "seal_token_mac_check",
+        [js(dict(TOKEN, revoked=True, kmac=b64(KMAC), tag=tok_tag))],
+        "flipping revoked changes the byte in the MAC: false",
+        tok_tag == tag(KMAC, mac_statement("token", "acc_vayne", lpt("tok_1") + lpt(RK5) + lpt(TOKEN["ring"]) + u8(1))))
+
+    rec_tag = tag(KMAC, mac_statement("recovery", "acc_vayne",
+                                      lpt("rid_1") + lpt("code") + lp(unb64(G5_SPKI)) + lpt(RECOVERY["private"]) + u8(0) + ls([])))
+    put("recovery_mac.json", "seal_recovery_mac", [js(dict(RECOVERY, kmac=b64(KMAC)))],
+        "a key.recovery MAC for the code: threshold 0 and no holders (ENCRYPTION 4.9)", rec_tag)
+    shares_tag = tag(KMAC, mac_statement(
+        "recovery", "acc_vayne",
+        lpt("rid_2") + lpt("shares") + lp(unb64(G5_SPKI)) + lpt(RECOVERY_SHARES["private"]) + u8(2)
+        + ls(RECOVERY_SHARES["holders"])))
+    put("recovery_mac_shares.json", "seal_recovery_mac", [js(dict(RECOVERY_SHARES, kmac=b64(KMAC)))],
+        "a split's MAC: the threshold byte and the holders sorted (ENCRYPTION 4.9)", shares_tag)
+    put("recovery_mac_check_wrong_key.json", "seal_recovery_mac_check",
+        [js(dict(RECOVERY, kmac=b64(KMAC2), tag=rec_tag))],
+        "another Kmac does not make the recovery MAC: false",
+        rec_tag == tag(KMAC2, mac_statement("recovery", "acc_vayne",
+                                           lpt("rid_1") + lpt("code") + lp(unb64(G5_SPKI)) + lpt(RECOVERY["private"])
+                                           + u8(0) + ls([]))))
+
+    secret = b64(recovery_secret(SECRET))
+    put("recovery_secret.json", "seal_recovery_secret", [js(SECRET)],
+        "a recovery secret: label, account, the anchor's epoch and signing key, the private half (ENCRYPTION 4.9)",
+        secret)
+    put("recovery_secret_decode.json", "seal_recovery_secret_decode", [secret],
+        "the same secret back to its four parts (ENCRYPTION 4.9)", SECRET)
+    put("recovery_secret_trailing.json", "seal_recovery_secret_decode", [b64(unb64(secret) + b"\x00")],
+        "a trailing byte after the private half is refused (ENCRYPTION 4.9)", error("bad_input"))
+    wrong = b"chorus-recovery-kez/1\x00" + unb64(secret)[22:]
+    put("recovery_secret_wrong_label.json", "seal_recovery_secret_decode", [b64(wrong)],
+        "a wrong label is not a recovery secret (ENCRYPTION 4.9)", error("bad_input"))
+
+    put("approve_code.json", "seal_approve_code", [obj(a=b64(CODE))],
+        "the 10 secret bytes as a person reads them: 16 Crockford characters in four groups (ENCRYPTION 4.9)",
+        group4(crockford(CODE)))
+    put("approve_code_decode.json", "seal_approve_code_decode", [group4(crockford(CODE)).lower().replace("-", " ")],
+        "a typed code back to its bytes, ignoring case, spaces and hyphens (ENCRYPTION 4.9)", b64(CODE))
+    put("approve_code_decode_bad.json", "seal_approve_code_decode", ["0000-0000-0000-000"],
+        "a code of the wrong length is refused (ENCRYPTION 4.9)", error("bad_code"))
+    ka = hkdf(CODE, "chorus/v1/approve")
+    approve = tag(ka, approve_statement(DEVICE))
+    put("approve_tag.json", "seal_approve", [js(dict(DEVICE, a=b64(CODE)))],
+        "the approve tag under Ka = HKDF(a, chorus/v1/approve) (ENCRYPTION 4.9)", approve)
+    put("approve_check_wrong_code.json", "seal_approve_check",
+        [js(dict(DEVICE, a=b64(CODE2), tag=approve))],
+        "another code does not make the tag: false", approve == tag(hkdf(CODE2, "chorus/v1/approve"), approve_statement(DEVICE)))
+
+    holder = dict(DEVICE, holder="acc_friend")
+    request = tag(ka, request_statement(holder))
+    put("request_tag.json", "seal_request", [js(dict(holder, a=b64(CODE)))],
+        "a request tag with the holder's account id last in its statement (ENCRYPTION 4.9)", request)
+    put("request_check_other_holder.json", "seal_request_check",
+        [js(dict(holder, a=b64(CODE), tag=tag(ka, request_statement(dict(holder, holder="acc_other")))))],
+        "another holder's request does not check under this one: false",
+        False)
+
+    proof = tag(ka, proof_statement(PROOF))
+    put("proof_tag.json", "seal_proof", [js(dict(PROOF, a=b64(CODE)))],
+        "the proof: the approved root's kid and signing key under the device's code (ENCRYPTION 4.9)", proof)
+    put("proof_check_wrong_root.json", "seal_proof_check",
+        [js(dict(PROOF, a=b64(CODE), tag=tag(ka, proof_statement(dict(PROOF, root_kid=KID(0x71))))))],
+        "a proof for another root does not check: false", False)
+
+    put("fingerprint.json", "seal_fingerprint", [obj(account="acc_vayne", sign_spki=G5_SPKI)],
+        "the fingerprint: SHA-512 of the account and the pinned signing key, 12 groups of five digits "
+        "(ENCRYPTION 4.7)", fingerprint(dict(account="acc_vayne", sign_spki=G5_SPKI)))
+    return PUT
+
+
+# ---- the three modes ----
+
+
+def stage1_files():
+    """Every fixture whose `fn` this script knows: those are the stage 1 vectors (and no other)."""
+    fns = {case["fn"] for case in PUT.values()}
+    out = []
+    for name in sorted(os.listdir(FIXTURES)):
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(FIXTURES, name), encoding="utf-8") as f:
+                fn = json.load(f).get("fn")
+        except (OSError, ValueError):
+            continue
+        if fn in fns:
+            out.append(name)
+    return out
+
+
+def main():
+    cases = build()
+    mode = sys.argv[1] if len(sys.argv) > 1 else "--print"
+    if mode == "--write":
+        for name, case in sorted(cases.items()):
+            out = {k: v for k, v in case.items() if not k.startswith("_")}
+            with open(os.path.join(FIXTURES, name), "w", encoding="utf-8", newline="\n") as f:
+                json.dump(out, f, indent=2, sort_keys=True, ensure_ascii=False)
+                f.write("\n")
+        print(f"wrote {len(cases)} vectors")
+        return 0
+
+    computed, ecdsa_only, problems = {}, [], []
+    for name, case in cases.items():
+        want = {k: v for k, v in case.items() if not k.startswith("_")}
+        path = os.path.join(FIXTURES, name)
+        if case["_ecdsa"]:
+            ecdsa_only.append(name)
+        elif case["_partial"]:
+            computed[name] = {key: want["expect"][key] for key in case["_computes"]}
+        else:
+            computed[name] = want["expect"]
+        if not os.path.exists(path):
+            problems.append(f"{name}: no such vector")
+            continue
+        with open(path, encoding="utf-8") as f:
+            have = json.load(f)
+        if have.get("fn") != want["fn"]:
+            problems.append(f"{name}: fn differs from the case this script computes")
+            continue
+        if case["_ecdsa"]:
+            continue  # ECDSA: the file's sig and its answer come from the device, not from here
+        if have.get("args") != want["args"]:
+            problems.append(f"{name}: args differ from the case this script computes")
+            continue
+        if case["_partial"]:
+            for key in case["_computes"]:
+                if have["expect"].get(key) != want["expect"][key]:
+                    problems.append(
+                        f"{name}: {key} differs (python {want['expect'][key]!r}, vector {have['expect'].get(key)!r})")
+        elif have["expect"] != want["expect"]:
+            problems.append(f"{name}: python {want['expect']!r}, vector {have['expect']!r}")
+
+    # a stage 1 vector this script does not know would be one that is only pinned by Rust
+    for name in stage1_files():
+        if name not in cases:
+            problems.append(f"{name}: a stage 1 vector this script cannot compute")
+
+    if problems:
+        for p in problems:
+            print(p, file=sys.stderr)
+        return 1
+    if mode == "--check":
+        print(f"{len(computed)} vectors agree with this script; {len(ecdsa_only)} are ECDSA only")
+        return 0
+    json.dump({"files": computed, "ecdsa_only": ecdsa_only, "fns": sorted({c["fn"] for c in cases.values()})},
+              sys.stdout, indent=2, sort_keys=True)
+    print()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

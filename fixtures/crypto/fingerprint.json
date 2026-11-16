@@ -1,0 +1,21 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"sign_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVQ9HEAPz35fD31Bqx5f2ch-xoft7j2-D0iRJimXIjiQTYJPXAS5QmnNxXL0LAKPMD_S1wBs_-hlqsfsycDa45g\"}"
+  ],
+  "description": "the fingerprint: SHA-512 of the account and the pinned signing key, 12 groups of five digits (ENCRYPTION 4.7)",
+  "expect": [
+    "11368",
+    "23997",
+    "33805",
+    "50053",
+    "03595",
+    "77560",
+    "24667",
+    "91744",
+    "41955",
+    "63308",
+    "55144",
+    "41372"
+  ],
+  "fn": "seal_fingerprint"
+}

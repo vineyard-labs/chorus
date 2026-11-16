@@ -1,0 +1,11 @@
+{
+  "args": [
+    "0000-0000-0000-000"
+  ],
+  "description": "a code of the wrong length is refused (ENCRYPTION 4.9)",
+  "expect": {
+    "error": true,
+    "message": "bad_code"
+  },
+  "fn": "seal_approve_code_decode"
+}

@@ -67,6 +67,41 @@ implementation can rebuild the same public keys and signatures; core signs deter
 | `seal_coordinates` | op (JSON text), `path` | `{scope, table, row, path}`: where that sealed value lives (3.3) |
 | `seal_bound` | op (JSON text), `path`, created payload (JSON text, or empty) | `[[name, value], .]`: the plain values the envelope binds, in 3.3's order, `null` where absent; an edit's created payload supplies the item's values |
 
+Stage 1's records (§4.1, §4.2, §4.8, §4.9) take one object holding the record's fields. The root
+object is `{account, epoch, kid, p, exchange_spki, sign_spki, reason, at}`; a MAC entry point adds
+`kmac` (32 bytes) and the record's own lists, and a check adds `tag` or `sig`.
+
+| `fn` | Arguments | Result |
+| --- | --- | --- |
+| `seal_root_fields` | root object (JSON text) | The root fields of §4.9: `u32be(epoch) lp(kid) lp(p) lp(SPKI(Xₑ)) lp(SPKI(Gₑ)) lp(reason) lp(at)` |
+| `seal_root_mac` | root object + `kmac`, `roster: [[to, kid], …]` in the record's order, `revoked` | The `root` MAC over the fields, the roster and `ls(revoked)`, sorted; 43 characters |
+| `seal_root_mac_check` | the same + `tag` | `true` when the tag is this record's MAC |
+| `seal_root_sig` | root object + `signer` (`self` or `chain`), `signing_pkcs8` | `{statement, sig}`: `root-self` with `e` = the epoch, or `root` with `e` one below (none at epoch 1: `bad_input`) |
+| `seal_root_sig_check` | root object + `signer`, `signing_spki`, `sig` | `true` when the signature verifies under that key |
+| `seal_linked_statement` | `{account, device_id, seal_spki}` | `"chorus-linked/1" 0x00 lp(account id) lp(device id) lp(SPKI(seal key))` |
+| `seal_linked` | the same + `link_secret` (16 bytes) | The `link` tag: HMAC under `HKDF(L, "chorus/v1/link")`, 43 characters |
+| `seal_linked_check` | the same + `tag` | `true` when that Link secret made the tag |
+| `seal_device_mac` | `{account, device_id, seal_spki, kmac}` | The `device` MAC over `lp(device_id) lp(SPKI(seal key))` |
+| `seal_device_mac_check` | the same + `tag` | `true` when the tag is this record's MAC |
+| `seal_seal_sig_input` | `{device_id, seal_spki}` | The text `seal_sig` signs: `"chorus-seal-key\n" + device_id + "\n" + b64(SPKI)`, no trailing newline |
+| `seal_seal_sig` | `{device_id, seal_spki, device_pkcs8}` | `{statement, sig}`: ECDSA by the device key over that text (86 characters) |
+| `seal_seal_sig_check` | `{device_id, seal_spki, device_spki, sig}` | `true` when the device's own key made it |
+| `seal_token_mac` | `{account, token_id, root, ring, revoked, kmac}` | The `token` MAC over `lp(token_id) lp(root) lp(ring) u8(revoked)` |
+| `seal_token_mac_check` | the same + `tag` | `true` when the tag is this record's MAC |
+| `seal_recovery_mac` | `{account, rid, kind, public_spki, private, threshold?, holders?, kmac}` | The `recovery` MAC over the rid, kind, public SPKI, private text, `u8(threshold, 0 if none)` and the holders sorted |
+| `seal_recovery_mac_check` | the same + `tag` | `true` when the tag is this record's MAC |
+| `seal_recovery_secret` | `{account, anchor_epoch, sign_spki, private_pkcs8}` | The recovery secret of §4.9, base64url |
+| `seal_recovery_secret_decode` | the secret (base64url) | `{account, anchor_epoch, sign_spki, private_pkcs8}`; `bad_input` for a wrong label or a trailing byte, `bad_point` for a second SPKI encoding |
+| `seal_approve_code` | `{a}` (10 secret bytes) | The code as a person reads it: 16 Crockford characters in four groups |
+| `seal_approve_code_decode` | `typed` | The 10 bytes; `bad_code` when it is not one |
+| `seal_approve` | `{a, account, device_id, seal_spki}` | The `approve` tag under `Ka = HKDF(a, "chorus/v1/approve")` |
+| `seal_approve_check` | the same + `tag` | `true` when that code made the tag |
+| `seal_request` | the `approve` object + `holder` | The `request` tag, the holder's account id last in its statement |
+| `seal_request_check` | the same + `tag` | `true` when it is this holder's tag under that code |
+| `seal_proof` | `{a, account, device_id, root_kid, sign_spki}` | The `proof` tag over the approved root's kid and signing key |
+| `seal_proof_check` | the same + `tag` | `true` when the code made it for that root |
+| `seal_fingerprint` | `{account, sign_spki}` | 12 groups of five digits: `SHA-512("chorus-fingerprint/1" 0x00 lp(account) lp(SPKI(G)))[0..60]` (§4.7) |
+
 A `seal_ecies_wrap` input also carries the ephemeral key in the two forms a platform can import
 (§4.9: "a vector gives the ephemeral private key (PKCS#8 and JWK), which every platform
 imports"): `ephemeral_pkcs8` (base64url of the PKCS#8) and `ephemeral_jwk` (the JWK object) for
@@ -116,6 +151,15 @@ implementation, and never blessed:
   wrap were computed with Node's WebCrypto (OpenSSL's ECDH) and the document's HKDF/AES-GCM, and
   the shared x starts with `00` — so the vector fails if either implementation strips that zero
   from the 32-byte HKDF input. The rust code reproduces it.
+- Every stage 1 vector (`root_`, `device_`, `linked_`, `seal_sig_`, `token_`, `recovery_`,
+  `approve_`, `request_`, `proof_`, `fingerprint_`): `crates/chorus-core/tests/stage1_vectors.py`
+  builds the same bytes from §4.1, §4.2, §4.8 and §4.9 with nothing but Python's standard library,
+  and `tests/stage1_vectors.rs` holds the folder to its answer. `--write` regenerates the files, so
+  the anchor is not the Rust output. The one exception is ECDSA, which Python has no arithmetic
+  for: a signature's bytes and a signature check's answer come from the device (`seal_sign`,
+  `seal_root_sig`, `seal_seal_sig` and their checks), as `sig_sign`'s always have; the script still
+  computes the statement a signature covers, and `seal_root_sig_check.json`,
+  `root_self_check_wrong_key.json` and `seal_sig_check_wrong_device.json` are declared ECDSA only.
 
 **Anchored only by having been produced by the Rust code and reproduced by the web.** Every other
 `expect` in this folder: the composed envelope, wrap, ECIES and file ciphertexts, the `kid` and

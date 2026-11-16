@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"kmac\":\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\",\"revoked\":false,\"ring\":\"QUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJD\",\"root\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"token_id\":\"tok_1\"}"
+  ],
+  "description": "a key.token MAC: id, root kid, the wrapped ring and the revoked byte (ENCRYPTION 4.9)",
+  "expect": "TxgOGIIjTbY3E4XG3aeM4bYr4s7zcrjl3S8zWrMIgjQ",
+  "fn": "seal_token_mac"
+}
