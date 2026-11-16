@@ -41,8 +41,11 @@ behave like today's unconfigured Body needs `"authorship_layers": null` and
 
 `expect.counted` is compared whole: `here`, `edges`, `present_edges`, `shown`, `present`,
 `hidden_fronts`, `hidden_lists`, `exclusive_set_aside`. Empty maps, lists and vectors are omitted
-(`skip_serializing_if`), so `"present"` is always present (its five keys always are) and `"edges"`
-may be missing.
+(`skip_serializing_if`), so `"present"` is always present (Body's five purposes always are) and
+`"edges"` may be missing.
+
+`present` is `{front: {purpose: pool}}` for every front the presence resolved: the default speaker
+and the readers read a named front's pool as well as Body's.
 
 `expect.queries[].call` is one of `chat` (fields: `channel`, optional `reader`), `may_speak`
 (`channel`, `member`), `side` (`speakers`), `profile_posts` (`member`).
@@ -51,10 +54,18 @@ may be missing.
 
 Reason (`§1.5`) objects are `{"here": {front, layers}}`, `{"edge": {relation, reltype, effect,
 from, to}}`, `{"listed": {chat, member}}`, `{"default": {rule}}` or the string `"read_as"`. A pool
-entry is `[member id, [reasons]]`, recorded seeds first and then breadth-first discovery (§1.3).
+entry is `{"member", "layers", "primary", "why"}`: recorded seeds first and then breadth-first
+discovery (§1.3), each with the layer it is recorded in (none for an inferred entry) and whether it
+is primary (never, for an inferred one, §1.4). `layers` and `primary` are written only when set.
+
+`chat_exclude` is not applied in this slice, and a row's `condition` makes it inactive (§5.3 step 1;
+I4 evaluates conditions).
+
+An edge is `{from, to, relation, reltype, kind, transitive}`; `transitive` is the deciding type's
+flag, because §5.3 step 5 lets a path use at most one edge whose flag is false.
 
 `default` rules stage 4 uses: `hide_private`, `hide_private_off`, `not_limited`, `shared_space`,
-`thread_parent`, `malformed`.
+`thread_parent`, `malformed`, `archived_channel`, `deleted_channel`.
 
 Edge lists are sorted by `(to, from, relation)`; `side` and `closed` are sorted. `kept` and
 `speakers` are in `kept_to`'s order: the listed members as listed, then everyone inside them,

@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::expand::{Counted, Pool, Walk, reach};
+use super::expand::{Counted, Entry, Pool, Walk, reach};
 use super::{Config, Effect, Reason};
 
 /// §1.2: channels live in `space:` scopes, so they are passed beside `Config` (§1.7).
@@ -197,28 +197,37 @@ fn chat_at(
     let own: Vec<&String> = listed.iter().filter(|id| cfg.members.contains_key(id.as_str())).collect();
     let seeds: Pool = own
         .iter()
-        .map(|m| ((*m).clone(), vec![Reason::Listed { chat: chat.id.clone(), member: (*m).clone() }]))
+        .map(|m| Entry {
+            member: (*m).clone(),
+            layers: Vec::new(),
+            primary: false,
+            why: vec![Reason::Listed { chat: chat.id.clone(), member: (*m).clone() }],
+        })
         .collect();
     let limits = matches!(chat.space, SpaceKind::Internal | SpaceKind::Dm) && !malformed;
     let see = c.edges.get(&Effect::See).map(Vec::as_slice).unwrap_or(&[]);
     let act = c.edges.get(&Effect::Act).map(Vec::as_slice).unwrap_or(&[]);
     let kept_pool: Pool = if limits { reach(&seeds, Effect::See, see, Walk::Against) } else { Vec::new() };
-    let kept: Vec<String> = kept_pool.iter().map(|(id, _)| id.clone()).collect();
+    let kept: Vec<String> = kept_pool.iter().map(|e| e.member.clone()).collect();
     // D-098: speakers are the ones who reach a listed member through `act`; an internal chat is
     // soft (D-097), and a shared space never limits. Empty = not limited.
     let speakers: Vec<String> = if !limits || chat.space != SpaceKind::Dm || kept.is_empty() {
         Vec::new()
     } else {
-        reach(&seeds, Effect::Act, act, Walk::Against).into_iter().map(|(id, _)| id).collect()
+        reach(&seeds, Effect::Act, act, Walk::Against).into_iter().map(|e| e.member).collect()
     };
 
-    let here: BTreeSet<&str> =
-        c.present.get("access").map(|p| p.iter().map(|(id, _)| id.as_str()).collect()).unwrap_or_default();
+    let here: BTreeSet<&str> = c
+        .present
+        .get(&cfg.account_id)
+        .and_then(|purposes| purposes.get("access"))
+        .map(|pool| pool.iter().map(|e| e.member.as_str()).collect())
+        .unwrap_or_default();
     // The reasons of the answer: each listed member (only where the list limits), then every edge
     // that put an inferred member there, once, then the rule that decided visibility (§1.5).
     let mut why: Vec<Reason> =
-        if limits { seeds.iter().flat_map(|(_, r)| r.iter().cloned()).collect() } else { Vec::new() };
-    for reason in kept_pool.iter().flat_map(|(_, chain)| chain.iter()) {
+        if limits { seeds.iter().flat_map(|e| e.why.iter().cloned()).collect() } else { Vec::new() };
+    for reason in kept_pool.iter().flat_map(|e| e.why.iter()) {
         if matches!(reason, Reason::Edge { .. }) && !why.contains(reason) {
             why.push(reason.clone());
         }
@@ -284,10 +293,11 @@ pub fn side(cfg: &Config, c: &Counted, speakers: &[String]) -> BTreeSet<String> 
     if out.is_empty() {
         return out;
     }
-    let seeds: Pool = out.iter().map(|m| (m.clone(), Vec::new())).collect();
+    let seeds: Pool =
+        out.iter().map(|m| Entry { member: m.clone(), layers: Vec::new(), primary: false, why: Vec::new() }).collect();
     let edges = c.edges.get(&Effect::Side).map(Vec::as_slice).unwrap_or(&[]);
-    for (id, _) in reach(&seeds, Effect::Side, edges, Walk::Against) {
-        out.insert(id);
+    for entry in reach(&seeds, Effect::Side, edges, Walk::Against) {
+        out.insert(entry.member);
     }
     out
 }
@@ -295,8 +305,8 @@ pub fn side(cfg: &Config, c: &Counted, speakers: &[String]) -> BTreeSet<String> 
 /// §1.3 stage 4 / §5.9: the authors `member`'s profile lists, `member` first, then everyone it
 /// reaches through `posts` (the parts of a subsystem, recursively, by default).
 pub fn profile_posts(cfg: &Config, c: &Counted, member: &str) -> Vec<String> {
-    let seeds: Pool = vec![(member.to_string(), Vec::new())];
+    let seeds: Pool = vec![Entry { member: member.to_string(), layers: Vec::new(), primary: false, why: Vec::new() }];
     let edges = c.edges.get(&Effect::Posts).map(Vec::as_slice).unwrap_or(&[]);
     let _ = cfg;
-    reach(&seeds, Effect::Posts, edges, Walk::With).into_iter().map(|(id, _)| id).collect()
+    reach(&seeds, Effect::Posts, edges, Walk::With).into_iter().map(|e| e.member).collect()
 }

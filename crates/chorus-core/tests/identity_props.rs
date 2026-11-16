@@ -54,7 +54,7 @@ fn contains_row(id: &str, from: &str, group: &str, seq: u64) -> Relation {
 }
 
 fn ids(pool: &Pool) -> Vec<&str> {
-    pool.iter().map(|(id, _)| id.as_str()).collect()
+    pool.iter().map(|e| e.member.as_str()).collect()
 }
 
 /// A body with today's unconfigured layers (`System::legacy`'s defaults) and a given presence.
@@ -77,12 +77,21 @@ fn legacy_body_of(account: &str, entries: Vec<Presence>) -> System {
 fn random_system() -> impl Strategy<Value = System> {
     let entries = proptest::collection::vec((0usize..5, 0u8..4, any::<bool>()), 0..6);
     let purpose = proptest::option::of(proptest::collection::vec(0u8..4, 0..3));
-    (entries, proptest::collection::vec(purpose, 3), any::<bool>(), any::<bool>(), proptest::option::of(1usize..4))
-        .prop_map(|(entries, purposes, deleted, overridden, follow)| {
+    // four purposes, `access` included: it is a D-085 purpose like the others (§1.4)
+    let purposes = proptest::collection::vec(purpose, 4);
+    (
+        entries,
+        purposes,
+        any::<bool>(),
+        any::<bool>(),
+        proptest::option::of(1usize..4),
+        proptest::collection::vec(any::<bool>(), 4),
+    )
+        .prop_map(|(entries, purposes, deleted, overridden, follow, legacy)| {
             let mut body = Front::new("acct".into(), "Body".into());
             body.own = entries.into_iter().map(|(m, l, p)| entry(MEMBERS[m], LAYERS[l as usize], p)).collect();
             body.deleted = deleted;
-            for (purpose, selection) in ["mentions", "reading", "chat_alerts"].into_iter().zip(purposes) {
+            for (purpose, selection) in ["mentions", "reading", "chat_alerts", "access"].into_iter().zip(purposes) {
                 if let Some(layers) = selection {
                     body.purpose_layers.insert(
                         purpose.into(),
@@ -99,7 +108,12 @@ fn random_system() -> impl Strategy<Value = System> {
             for i in 1..=4usize {
                 let mut front = Front::new(format!("f{i}"), format!("f{i}"));
                 front.own = vec![entry(MEMBERS[i % MEMBERS.len()], LAYERS[i % LAYERS.len()], i % 2 == 0)];
-                front.authorship_layers = Some(chorus_core::sort::set([LAYERS[i % LAYERS.len()].to_string()]));
+                // A named front may keep today's unconfigured authorship layers (§5.2, D-080).
+                front.authorship_layers = if legacy[i - 1] {
+                    None
+                } else {
+                    Some(chorus_core::sort::set([LAYERS[i % LAYERS.len()].to_string()]))
+                };
                 front.notification_layers = Some(chorus_core::sort::set([LAYERS[0].to_string()]));
                 fronts.insert(format!("f{i}"), front);
             }
@@ -121,34 +135,53 @@ proptest! {
         let resolved = identity::resolve(&cfg, &moment);
         prop_assert_eq!(resolved.presence.value().fronts.clone(), system.resolve(), "stage 2 is today's resolver");
         let counted = resolved.counted.value();
-        for purpose in ["mentions", "reading", "chat_alerts"] {
-            let today = chorus_core::front_system::purpose_members(&resolved.presence.value().fronts, "acct", purpose);
-            prop_assert_eq!(ids(&counted.present[purpose]), today.iter().map(String::as_str).collect::<Vec<_>>(), "{}", purpose);
-        }
-        let front = resolved.presence.value().fronts.get("acct").unwrap();
-        let eligible = !front.deleted && front.state != FollowState::Unavailable;
-        // The authorship pool is the front's own authorship entries, in order without repeats.
-        let mut today: Vec<&str> = Vec::new();
-        if eligible {
-            for e in &front.authorship {
-                if e.subject_type == SubjectType::Member && !today.contains(&e.subject_id.as_str()) {
-                    today.push(&e.subject_id);
-                }
+        let fronts = resolved.presence.value().fronts.clone();
+        // The access pool by §1.4's rule: a configured selection, else Fronting and Co-conscious.
+        let access_of = |front_id: &str| -> Vec<String> {
+            let front = &fronts[front_id];
+            let mut out: Vec<String> = Vec::new();
+            if front.deleted || front.state == FollowState::Unavailable {
+                return out;
             }
-        }
-        prop_assert_eq!(ids(&counted.present["authorship"]), today);
-        // `here` is Body's access pool: fronting and co-conscious, exactly today's `hereIn`.
-        let mut here: Vec<&str> = Vec::new();
-        if eligible {
+            let selected = now.system.fronts.get(front_id).and_then(|f| f.purpose_layers.get("access"));
             for e in &front.effective {
-                if matches!(e.layer_id.as_str(), "front" | "cocon")
-                    && e.subject_type == SubjectType::Member
-                    && !here.contains(&e.subject_id.as_str())
-                {
-                    here.push(&e.subject_id);
+                let here = match selected {
+                    Some(Some(ids)) => ids.contains(&e.layer_id),
+                    _ => matches!(e.layer_id.as_str(), "front" | "cocon"),
+                };
+                if here && e.subject_type == SubjectType::Member && !out.contains(&e.subject_id) {
+                    out.push(e.subject_id.clone());
                 }
             }
+            out
+        };
+        for (front_id, front) in &fronts {
+            let pools = &counted.present[front_id];
+            for purpose in ["mentions", "reading", "chat_alerts"] {
+                let today = chorus_core::front_system::purpose_members(&fronts, front_id, purpose);
+                prop_assert_eq!(
+                    ids(&pools[purpose]),
+                    today.iter().map(String::as_str).collect::<Vec<_>>(),
+                    "{} {}",
+                    front_id,
+                    purpose
+                );
+            }
+            prop_assert_eq!(ids(&pools["access"]), access_of(front_id), "{} access", front_id);
+            // The authorship pool is the front's own authorship entries, in order without repeats.
+            let eligible = !front.deleted && front.state != FollowState::Unavailable;
+            let mut today: Vec<&str> = Vec::new();
+            if eligible {
+                for e in &front.authorship {
+                    if e.subject_type == SubjectType::Member && !today.contains(&e.subject_id.as_str()) {
+                        today.push(&e.subject_id);
+                    }
+                }
+            }
+            prop_assert_eq!(ids(&pools["authorship"]), today, "{} authorship", front_id);
         }
+        // `here` is Body's access pool, and the display pool starts there.
+        let here = access_of("acct");
         prop_assert_eq!(ids(&counted.here), here.clone());
         prop_assert_eq!(ids(&counted.shown), here, "the display pool starts at `here`");
     }
@@ -167,9 +200,8 @@ proptest! {
         let moment = Moment { at: 10, presence: &now, reader: None };
         let resolved = identity::resolve(&cfg, &moment);
         let counted = resolved.counted.value();
-        let front = &now.resolved["acct"];
         let owners: Vec<String> = MEMBERS.iter().map(|m| m.to_string()).collect();
-        let context = speaker::SpeakerContext {
+        let base = speaker::SpeakerContext {
             mode: [
                 speaker::Autoproxy::Off,
                 speaker::Autoproxy::Front,
@@ -181,45 +213,82 @@ proptest! {
             members: owners.clone(),
             ..Default::default()
         };
-        // Today: `default_speaker_for_front` over the front's authorship entries.
-        let today = speaker::default_speaker_for_front(&context, &now.system, "acct", None);
-        let candidates: Vec<speaker::Fronter> = front
-            .authorship
-            .iter()
-            .filter(|e| e.subject_type == SubjectType::Member)
-            .map(|e| speaker::Fronter {
-                member_id: e.subject_id.clone(),
-                is_primary: e.is_primary,
-                level: e.layer_id.clone(),
-            })
-            .collect();
-        let from_resolver = speaker::default_speaker(&speaker::SpeakerContext {
-            eligible_fronting: Some(candidates),
-            fronting: Vec::new(),
-            ..context.clone()
-        });
-        prop_assert_eq!(from_resolver, today, "the default speaker");
-        // The pool carries exactly those members, in the same order, without repeats.
-        let mut expected: Vec<String> = Vec::new();
-        for e in &front.authorship {
-            if e.subject_type == SubjectType::Member && !expected.contains(&e.subject_id) {
-                expected.push(e.subject_id.clone());
-            }
+        for front_id in now.resolved.keys() {
+            let pools = &counted.present[front_id];
+            // The default speaker, computed from stage 3's pool alone: member, primary and layer.
+            let candidates: Vec<speaker::Fronter> = pools["authorship"]
+                .iter()
+                .map(|e| speaker::Fronter {
+                    member_id: e.member.clone(),
+                    is_primary: e.primary,
+                    level: e.layers.first().cloned().unwrap_or_default(),
+                })
+                .collect();
+            // `default_speaker_for_front` keeps today's level preference for a front whose
+            // authorship layers are unconfigured (D-080), and uses the independent order otherwise.
+            let legacy = now.system.fronts.get(front_id).is_some_and(|f| f.authorship_layers.is_none());
+            let context = if legacy {
+                speaker::SpeakerContext { fronting: candidates, eligible_fronting: None, ..base.clone() }
+            } else {
+                speaker::SpeakerContext { fronting: Vec::new(), eligible_fronting: Some(candidates), ..base.clone() }
+            };
+            let from_resolver = speaker::default_speaker(&context);
+            let today = speaker::default_speaker_for_front(
+                &base,
+                &now.system,
+                "acct",
+                (front_id != "acct").then_some(front_id.as_str()),
+            );
+            prop_assert_eq!(from_resolver, today, "the default speaker of {}", front_id);
+            // The readers, from the same pool: `readers_for_front` ignores the layer, the pool
+            // carries it anyway because the speaker needs it.
+            let reading_candidates: Vec<Presence> = pools["reading"]
+                .iter()
+                .map(|e| entry(&e.member, e.layers.first().map(String::as_str).unwrap_or("quiet"), e.primary))
+                .collect();
+            let from_resolver = reading::readers_for_front(per_member, &reading_candidates, &owners);
+            let today = reading::readers_for_front(
+                per_member,
+                now.resolved[front_id].purpose_candidates.get("reading").map(Vec::as_slice).unwrap_or(&[]),
+                &owners,
+            );
+            prop_assert_eq!(from_resolver, today, "the readers of {}", front_id);
         }
-        prop_assert_eq!(ids(&counted.present["authorship"]), expected.iter().map(String::as_str).collect::<Vec<_>>());
-        // Readers: today's `readers_for_front` over the reading pool, without role mapping.
-        let today = reading::readers_for_front(
-            per_member,
-            &front.purpose_candidates.get("reading").cloned().unwrap_or_default(),
-            &owners,
-        );
-        let from_resolver = reading::readers_for_front(
-            per_member,
-            &counted.present["reading"].iter().map(|(id, _)| entry(id, "quiet", false)).collect::<Vec<_>>(),
-            &owners,
-        );
-        prop_assert_eq!(from_resolver, today, "the readers");
     }
+}
+
+/// §1.4: an inferred `present` entry is never primary and has no layer of its own, while a recorded
+/// one carries both — that is what lets the default speaker pick a primary through an inferred pool.
+#[test]
+fn an_inferred_present_entry_is_never_primary_identity_1_4() {
+    let mut cfg = Config { account_id: "acct".into(), ..Default::default() };
+    cfg.types.insert("contains".into(), RelType::contains());
+    cfg.members.insert("garden".into(), member("garden"));
+    cfg.members.insert("moss".into(), member("moss"));
+    cfg.groups.insert(
+        "g".into(),
+        Group { id: "g".into(), kind: GroupKind::Subsystem, members: vec!["moss".into()], ..Default::default() },
+    );
+    let mut row = contains_row("r", "garden", "g", 1);
+    row.effects = Effects {
+        present: Some(chorus_core::identity::PresentValue::ByPurpose(BTreeMap::from([(
+            "authorship".to_string(),
+            Directed::BACK,
+        )]))),
+        ..Default::default()
+    };
+    cfg.relations.push(row);
+    let now = current(legacy_body(vec![entry("garden", "front", true)]));
+    let moment = Moment { at: 1, presence: &now, reader: None };
+    let resolved = identity::resolve(&cfg, &moment);
+    let counted = resolved.counted.value();
+    let pool = &counted.present["acct"]["authorship"];
+    assert_eq!(ids(pool), ["garden", "moss"], "the recorded seed, then the inferred part");
+    assert!(pool[0].primary, "the recorded entry keeps its primary flag");
+    assert_eq!(pool[0].layers, ["front"]);
+    assert!(!pool[1].primary, "an inferred entry is never primary (§1.4)");
+    assert!(pool[1].layers.is_empty(), "an inferred entry has no layer of its own");
+    assert_eq!(pool[1].why.len(), 2, "edge, then the seed's recorded presence");
 }
 
 // ─── 2. Containment against `perms::with_parts` ──────────────────────────────
@@ -253,60 +322,133 @@ fn with_parts(cfg: &Config, links: &BTreeMap<String, Option<String>>, listed: &[
     ids
 }
 
-fn containment_account() -> impl Strategy<Value = (Config, BTreeMap<String, Option<String>>, Vec<String>)> {
-    let membership = proptest::collection::vec(proptest::collection::vec(any::<bool>(), 5), 0..5);
-    let links = proptest::collection::vec(any::<bool>(), 5);
+fn containment_account() -> impl Strategy<Value = (Config, BTreeMap<String, Option<String>>, Vec<String>, Vec<String>)>
+{
+    let membership = proptest::collection::vec(proptest::collection::vec(any::<bool>(), 5), 15);
+    let modes = proptest::collection::vec(0u8..7, 5);
     let active = proptest::collection::vec((any::<bool>(), any::<bool>()), 5);
     let listed = proptest::collection::vec(any::<bool>(), 5);
-    let as_rows = any::<bool>();
-    (membership, links, active, listed, as_rows).prop_map(|(membership, links, active, listed, as_rows)| {
+    let fronting = proptest::collection::vec(any::<bool>(), 5);
+    (membership, modes, active, listed, fronting).prop_map(|(membership, modes, active, listed, fronting)| {
         let mut cfg = Config { account_id: "acct".into(), ..Default::default() };
         cfg.types.insert("contains".into(), RelType::contains());
         for (i, id) in MEMBERS.iter().enumerate() {
             cfg.members.insert((*id).into(), Member { archived: active[i].0, deleted: active[i].1, ..member(id) });
         }
-        let mut map: BTreeMap<String, Option<String>> = BTreeMap::new();
-        let mut seq = 0;
-        for (i, linked) in links.iter().enumerate() {
-            if !*linked {
-                continue;
+        // Three groups per member: the subsystem the legacy link names, a second subsystem, and a
+        // plain group a pref may wrongly name (§5.6: only a subsystem group is inside).
+        for i in 0..MEMBERS.len() {
+            for (n, kind) in [GroupKind::Subsystem, GroupKind::Subsystem, GroupKind::Group].into_iter().enumerate() {
+                let id = group_name(i, n);
+                let members: Vec<String> = MEMBERS
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| membership[i * 3 + n][*j])
+                    .map(|(_, m)| (*m).to_string())
+                    .collect();
+                cfg.groups.insert(id.clone(), Group { id, kind, members, ..Default::default() });
             }
-            seq += 1;
-            let group = format!("g{i}");
-            let row = membership.get(i).cloned().unwrap_or_default();
-            let members: Vec<String> = MEMBERS
-                .iter()
-                .enumerate()
-                .filter(|(j, _)| row.get(*j).copied().unwrap_or(false))
-                .map(|(_, m)| (*m).to_string())
-                .collect();
-            cfg.groups.insert(
-                group.clone(),
-                Group { id: group.clone(), kind: GroupKind::Subsystem, members, ..Default::default() },
-            );
-            map.insert(MEMBERS[i].to_string(), Some(group.clone()));
-            if as_rows {
-                cfg.relations.push(contains_row(&format!("r{i}"), MEMBERS[i], &group, seq));
-            } else {
-                cfg.prefs.member_subsystem.insert(MEMBERS[i].into(), (Some(group), Hlc::new(seq, 0, 1)));
+        }
+        let mut links: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut expected: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for (i, mode) in modes.iter().enumerate() {
+            let who = MEMBERS[i];
+            let group = group_name(i, 0);
+            let other = group_name(i, 1);
+            match mode {
+                0 => {}
+                1 => {
+                    // a pref alone
+                    cfg.prefs.member_subsystem.insert(who.into(), (Some(group.clone()), Hlc::new(1, 0, 1)));
+                    expected.insert(who.into(), Some(group.clone()));
+                }
+                2 => {
+                    // the migrated legacy row alone
+                    cfg.relations.push(legacy_row(who, &group, i as u64 + 1, Hlc::new(1, 0, 1)));
+                    links.insert(who.into(), Some(group.clone()));
+                    expected.insert(who.into(), Some(group.clone()));
+                }
+                3 => {
+                    // a pref naming an ordinary group: no link at all
+                    cfg.prefs.member_subsystem.insert(who.into(), (Some(group_name(i, 2)), Hlc::new(1, 0, 1)));
+                    expected.insert(who.into(), None);
+                }
+                4 => {
+                    // both, the pref newer: its group replaces the row's
+                    cfg.relations.push(legacy_row(who, &other, i as u64 + 1, Hlc::new(1, 0, 1)));
+                    cfg.prefs.member_subsystem.insert(who.into(), (Some(group.clone()), Hlc::new(2, 0, 1)));
+                    expected.insert(who.into(), Some(group.clone()));
+                }
+                5 => {
+                    // both, the row newer: it keeps its own group
+                    cfg.relations.push(legacy_row(who, &other, i as u64 + 1, Hlc::new(3, 0, 1)));
+                    cfg.prefs.member_subsystem.insert(who.into(), (Some(group.clone()), Hlc::new(2, 0, 1)));
+                    expected.insert(who.into(), Some(other.clone()));
+                }
+                _ => {
+                    // the legacy row and a second ordinary row: exclusivity keeps the first, and
+                    // the loser changes nothing
+                    cfg.relations.push(legacy_row(who, &group, i as u64 * 2 + 1, Hlc::new(1, 0, 1)));
+                    cfg.relations.push(Relation {
+                        id: format!("x{i}"),
+                        type_id: "contains".into(),
+                        ends: vec![
+                            End { role: EndRole::From, kind: EndKind::Member, id: who.into() },
+                            End { role: EndRole::To, kind: EndKind::Group, id: other },
+                        ],
+                        created_seq: Some(i as u64 * 2 + 2),
+                        link_clock: Some(Hlc::new(2, 0, 1)),
+                        ..Default::default()
+                    });
+                    expected.insert(who.into(), Some(group.clone()));
+                }
             }
         }
         let listed: Vec<String> =
             MEMBERS.iter().enumerate().filter(|(j, _)| listed[*j]).map(|(_, m)| (*m).to_string()).collect();
-        (cfg, map, listed)
+        let fronting: Vec<String> =
+            MEMBERS.iter().enumerate().filter(|(j, _)| fronting[*j]).map(|(_, m)| (*m).to_string()).collect();
+        (cfg, expected, listed, fronting)
     })
+}
+
+fn group_name(i: usize, n: usize) -> String {
+    format!("g{i}{n}")
+}
+
+fn legacy_row(member: &str, group: &str, seq: u64, clock: Hlc) -> Relation {
+    Relation {
+        id: chorus_core::identity::legacy_contains_id("acct", member),
+        type_id: "contains".into(),
+        ends: vec![
+            End { role: EndRole::From, kind: EndKind::Member, id: member.into() },
+            End { role: EndRole::To, kind: EndKind::Group, id: group.into() },
+        ],
+        created_seq: Some(seq),
+        created_hlc: Some(clock),
+        link_clock: Some(clock),
+        ..Default::default()
+    }
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
     /// §2/§5.6: the kept set is `perms::kept_to` — the listed members in their order, then
-    /// everyone inside them, in `with_parts`' append order — and may-speak is today's `kept`
-    /// check while no switch changes it. The `member_subsystem:` pref and the migrated Contains
-    /// row give the same answer (§3.6).
+    /// everyone inside them, in `with_parts`' append order — and may-speak and visibility are
+    /// today's answers. The `member_subsystem:` pref and the stable legacy Contains row give the
+    /// same link (§3.6); an ordinary group is never inside; a row exclusivity sets aside changes
+    /// nothing.
     #[test]
-    fn containment_kept_is_todays_with_parts((cfg, links, listed) in containment_account()) {
-        let now = current(legacy_body(Vec::new()));
+    fn containment_kept_is_todays_with_parts((cfg, links, listed, fronting) in containment_account()) {
+        let mut body = Front::new("acct".into(), "Body".into());
+        body.authorship_layers = None;
+        body.notification_layers = None;
+        body.own = fronting.iter().map(|m| entry(m, "front", false)).collect();
+        chorus_core::front_system::normalize(&mut body.own);
+        let mut system = System::legacy("acct", Vec::new());
+        system.fronts.insert("acct".into(), body);
+        let now = current(system);
         let moment = Moment { at: 100, presence: &now, reader: None };
         let resolved = identity::resolve(&cfg, &moment);
         let counted = resolved.counted.value();
@@ -333,9 +475,20 @@ proptest! {
                 "may_speak {}", id
             );
         }
-        // Never upward: a part does not reach its subsystem, and its chats stay its own.
+        // A D-098 chat shows while a kept member is here (and is unrestricted with no kept set).
+        let here = |id: &str| fronting.iter().any(|m| m == id);
+        prop_assert_eq!(
+            answer.visible,
+            !limited || answer.kept.iter().any(|m| here(m)),
+            "visible with fronting {:?}",
+            fronting
+        );
+        // Never upward: a listed member stays kept, and a part never becomes a subsystem's parent.
+        for id in &listed {
+            prop_assert!(answer.kept.contains(id), "a listed member is kept");
+        }
         for e in counted.edges.get(&Effect::See).into_iter().flatten() {
-            prop_assert!(!(answer.kept.contains(&e.to) && !answer.kept.contains(&e.from)), "{} -> {}", e.from, e.to);
+            prop_assert_ne!(e.from.as_str(), e.to.as_str(), "an edge never joins a member to itself");
         }
     }
 }

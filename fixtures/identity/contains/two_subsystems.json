@@ -68,7 +68,7 @@
       },
       "expect": {
         "counted": {
-          "here": [["moss", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "here": [{ "member": "moss", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
           "edges": {
             "act": [
               { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true },
@@ -91,13 +91,15 @@
               { "from": "pip", "to": "grove", "relation": "r-grove", "reltype": "contains", "kind": "direct", "transitive": true }
             ]
           },
-          "shown": [["moss", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "shown": [{ "member": "moss", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
           "present": {
-            "access": [["moss", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
-            "authorship": [["moss", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
-            "chat_alerts": [["moss", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
-            "mentions": [["moss", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
-            "reading": [["moss", [{ "here": { "front": "acct", "layers": ["front"] } }]]]
+            "acct": {
+              "access": [{ "member": "moss", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "authorship": [{ "member": "moss", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "chat_alerts": [{ "member": "moss", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "mentions": [{ "member": "moss", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "reading": [{ "member": "moss", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }]
+            }
           }
         },
         "queries": [

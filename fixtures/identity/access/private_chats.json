@@ -50,20 +50,22 @@
       },
       "expect": {
         "counted": {
-          "here": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "here": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
           "edges": {
             "act": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
             "posts": [{ "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
             "see": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
             "side": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }]
           },
-          "shown": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "shown": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
           "present": {
-            "access": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
-            "authorship": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
-            "chat_alerts": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
-            "mentions": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
-            "reading": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]]
+            "acct": {
+              "access": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "authorship": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "chat_alerts": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "mentions": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "reading": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }]
+            }
           }
         },
         "queries": [
@@ -142,20 +144,22 @@
       },
       "expect": {
         "counted": {
-          "here": [["moss", [{ "here": { "front": "acct", "layers": ["cocon"] } }]]],
+          "here": [{ "member": "moss", "layers": ["cocon"], "why": [{ "here": { "front": "acct", "layers": ["cocon"] } }] }],
           "edges": {
             "act": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
             "posts": [{ "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
             "see": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
             "side": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }]
           },
-          "shown": [["moss", [{ "here": { "front": "acct", "layers": ["cocon"] } }]]],
+          "shown": [{ "member": "moss", "layers": ["cocon"], "why": [{ "here": { "front": "acct", "layers": ["cocon"] } }] }],
           "present": {
-            "access": [["moss", [{ "here": { "front": "acct", "layers": ["cocon"] } }]]],
-            "authorship": [["moss", [{ "here": { "front": "acct", "layers": ["cocon"] } }]]],
-            "chat_alerts": [["moss", [{ "here": { "front": "acct", "layers": ["cocon"] } }]]],
-            "mentions": [["moss", [{ "here": { "front": "acct", "layers": ["cocon"] } }]]],
-            "reading": [["moss", [{ "here": { "front": "acct", "layers": ["cocon"] } }]]]
+            "acct": {
+              "access": [{ "member": "moss", "layers": ["cocon"], "why": [{ "here": { "front": "acct", "layers": ["cocon"] } }] }],
+              "authorship": [{ "member": "moss", "layers": ["cocon"], "why": [{ "here": { "front": "acct", "layers": ["cocon"] } }] }],
+              "chat_alerts": [{ "member": "moss", "layers": ["cocon"], "why": [{ "here": { "front": "acct", "layers": ["cocon"] } }] }],
+              "mentions": [{ "member": "moss", "layers": ["cocon"], "why": [{ "here": { "front": "acct", "layers": ["cocon"] } }] }],
+              "reading": [{ "member": "moss", "layers": ["cocon"], "why": [{ "here": { "front": "acct", "layers": ["cocon"] } }] }]
+            }
           }
         },
         "queries": [
@@ -205,11 +209,7 @@
         "cd": { "id": "cd", "kind": "member_dm", "space": "dm", "listed": ["kai", "rin"] }
       },
       "expect": {
-        "counted": {
-          "here": [],
-          "shown": [],
-          "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
-        },
+        "counted": { "here": [], "shown": [], "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } } },
         "queries": [
           {
             "call": "chat",
@@ -300,20 +300,22 @@
       },
       "expect": {
         "counted": {
-          "here": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "here": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
           "edges": {
             "act": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
             "posts": [{ "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
             "see": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
             "side": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }]
           },
-          "shown": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "shown": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
           "present": {
-            "access": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
-            "authorship": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
-            "chat_alerts": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
-            "mentions": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
-            "reading": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]]
+            "acct": {
+              "access": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "authorship": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "chat_alerts": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "mentions": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "reading": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }]
+            }
           }
         },
         "queries": [
@@ -473,20 +475,22 @@
       },
       "expect": {
         "counted": {
-          "here": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "here": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
           "edges": {
             "act": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
             "posts": [{ "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
             "see": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
             "side": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }]
           },
-          "shown": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "shown": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
           "present": {
-            "access": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
-            "authorship": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
-            "chat_alerts": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
-            "mentions": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
-            "reading": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]]
+            "acct": {
+              "access": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "authorship": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "chat_alerts": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "mentions": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "reading": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }]
+            }
           }
         },
         "queries": [

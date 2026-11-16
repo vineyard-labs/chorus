@@ -69,7 +69,7 @@
             ]
           },
           "shown": [],
-          "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
         },
         "queries": [
           { "call": "profile_posts", "member": "garden", "expect": ["garden", "moss"] },
@@ -137,7 +137,7 @@
             ]
           },
           "shown": [],
-          "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
         },
         "queries": [{ "call": "profile_posts", "member": "a", "expect": ["a", "b", "c"] }]
       }
@@ -187,7 +187,7 @@
             ]
           },
           "shown": [],
-          "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
         },
         "queries": [{ "call": "profile_posts", "member": "a", "expect": ["a", "b"] }]
       }
@@ -238,7 +238,7 @@
             ]
           },
           "shown": [],
-          "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
         },
         "queries": [{ "call": "profile_posts", "member": "a", "expect": ["a", "b", "c"] }]
       }

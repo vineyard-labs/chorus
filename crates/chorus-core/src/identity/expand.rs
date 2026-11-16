@@ -26,10 +26,28 @@ use super::{
     Settle,
 };
 
+/// §1.3's pool entry: the member, the front layer(s) it is recorded in (none for an inferred
+/// entry), whether it is primary there, and why it is in the pool. The layer and the primary flag
+/// are what `speaker::default_speaker` and `reading::readers_for_front` need, so a consumer can
+/// answer from stage 3 alone; an inferred entry is never primary (§1.4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Entry {
+    pub member: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub primary: bool,
+    pub why: Vec<Reason>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// §1.3: an ordered pool. Recorded seeds first, in their order, then inferred ids as discovered
 /// breadth-first (§5.3 step 5). A map keyed by id would put an inferred "aaron" before a fronting
 /// "moss".
-pub type Pool = Vec<(String, Vec<Reason>)>;
+pub type Pool = Vec<Entry>;
 
 /// The five D-085 purposes of §1.4. `access` is new; the others are `front_system`'s.
 pub const PURPOSES: [&str; 5] = ["access", "authorship", "chat_alerts", "mentions", "reading"];
@@ -74,8 +92,10 @@ pub struct Counted {
     pub present_edges: BTreeMap<String, Vec<Edge>>,
     /// Own display: `here`, then `shown` edges.
     pub shown: Pool,
-    /// purpose → its pool.
-    pub present: BTreeMap<String, Pool>,
+    /// front → purpose → its pool, for every front stage 2 resolved. §1.3's `present` is one map
+    /// per purpose; the default speaker and the readers read a named front's pool as well as
+    /// Body's, so the front is part of the key (Q6).
+    pub present: BTreeMap<String, BTreeMap<String, Pool>>,
     /// `one_shown` scope `fronts`: front id → hidden (§1.6). I1: `Contains` turns `one_shown`
     /// off, so this is empty until I4's general rows and the Φ₃ pass.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -94,18 +114,29 @@ pub fn counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
     let Graph { effects: edges, present: present_edges, set_aside: exclusive_set_aside } = edges(cfg, at);
     let body = cfg.account_id.as_str();
     let front = fronts.fronts.get(body).filter(|f| !f.deleted);
+    let _ = front;
     let access_entries = fronts.access.get(body).map(Vec::as_slice).unwrap_or(&[]);
     let here = seeds(access_entries, body);
-    let mut present = BTreeMap::new();
-    for purpose in PURPOSES {
-        let entries: &[Presence] = match purpose {
-            "access" => access_entries,
-            "authorship" => front.map(|f| f.authorship.as_slice()).unwrap_or(&[]),
-            other => front.and_then(|f| f.purpose_candidates.get(other)).map(Vec::as_slice).unwrap_or(&[]),
-        };
-        let expansion = present_edges.get(purpose).map(Vec::as_slice).unwrap_or(&[]);
-        present.insert(purpose.to_string(), reach(&seeds(entries, body), Effect::Present, expansion, Walk::Against));
+    let mut present: BTreeMap<String, BTreeMap<String, Pool>> = BTreeMap::new();
+    for (front_id, resolved) in &fronts.fronts {
+        let mut pools = BTreeMap::new();
+        for purpose in PURPOSES {
+            let entries: &[Presence] = match purpose {
+                "access" => fronts.access.get(front_id).map(Vec::as_slice).unwrap_or(&[]),
+                "authorship" => resolved.authorship.as_slice(),
+                other => resolved.purpose_candidates.get(other).map(Vec::as_slice).unwrap_or(&[]),
+            };
+            let expansion = present_edges.get(purpose).map(Vec::as_slice).unwrap_or(&[]);
+            pools.insert(
+                purpose.to_string(),
+                reach(&seeds(entries, front_id), Effect::Present, expansion, Walk::Against),
+            );
+        }
+        present.insert(front_id.clone(), pools);
     }
+    // Body is the account's own front: a caller reading its pools always finds the five, even on
+    // an account whose front system has no Body entry at all.
+    present.entry(body.to_string()).or_insert_with(|| PURPOSES.iter().map(|p| (p.to_string(), Vec::new())).collect());
     let shown = reach(&here, Effect::Shown, edges.get(&Effect::Shown).map(Vec::as_slice).unwrap_or(&[]), Walk::Against);
     let closed = closed_cycles(&edges, &present_edges);
     Settle::Settled {
@@ -197,8 +228,9 @@ fn seeds(entries: &[Presence], front: &str) -> Pool {
     let mut seen = BTreeSet::new();
     for e in entries {
         if e.subject_type == SubjectType::Member && seen.insert(e.subject_id.as_str()) {
-            let why = Reason::Here { front: front.to_string(), layers: vec![e.layer_id.clone()] };
-            out.push((e.subject_id.clone(), vec![why]));
+            let layers = vec![e.layer_id.clone()];
+            let why = Reason::Here { front: front.to_string(), layers: layers.clone() };
+            out.push(Entry { member: e.subject_id.clone(), layers, primary: e.is_primary, why: vec![why] });
         }
     }
     out
@@ -232,12 +264,12 @@ pub fn reach(seeds: &Pool, effect: Effect, edges: &[Edge], walk: Walk) -> Pool {
         };
         next.entry(key).or_default().push(e);
     }
-    let mut in_pool: BTreeSet<String> = out.iter().map(|(id, _)| id.clone()).collect();
+    let mut in_pool: BTreeSet<String> = out.iter().map(|e| e.member.clone()).collect();
     // A member can be reached without and with its one non-transitive edge; both states must be
     // walked, because only the second can go no further.
-    let mut seen: BTreeSet<(String, bool)> = seeds.iter().map(|(id, _)| (id.clone(), false)).collect();
+    let mut seen: BTreeSet<(String, bool)> = seeds.iter().map(|e| (e.member.clone(), false)).collect();
     let mut queue: std::collections::VecDeque<(String, bool, Vec<Reason>)> =
-        seeds.iter().map(|(id, why)| (id.clone(), false, why.clone())).collect();
+        seeds.iter().map(|e| (e.member.clone(), false, e.why.clone())).collect();
     while let Some((node, used, why)) = queue.pop_front() {
         for e in next.get(node.as_str()).map(Vec::as_slice).unwrap_or(&[]) {
             if used && !e.transitive {
@@ -270,7 +302,8 @@ pub fn reach(seeds: &Pool, effect: Effect, edges: &[Edge], walk: Walk) -> Pool {
                 }
             }
             if in_pool.insert(member.clone()) {
-                out.push((member.clone(), chain.clone()));
+                // §1.4: an inferred entry is never primary and has no layer of its own.
+                out.push(Entry { member: member.clone(), layers: Vec::new(), primary: false, why: chain.clone() });
             }
             queue.push_back((member.clone(), reached, chain));
         }

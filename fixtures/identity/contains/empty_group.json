@@ -35,11 +35,7 @@
       "presence": { "layers": {}, "fronts": {} },
       "chats": { "c": { "id": "c", "kind": "member_dm", "space": "dm", "listed": ["garden"] } },
       "expect": {
-        "counted": {
-          "here": [],
-          "shown": [],
-          "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
-        },
+        "counted": { "here": [], "shown": [], "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } } },
         "queries": [
           {
             "call": "chat",
@@ -103,12 +99,7 @@
       "presence": { "layers": {}, "fronts": {} },
       "chats": {},
       "expect": {
-        "counted": {
-          "here": [],
-          "shown": [],
-          "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] },
-          "exclusive_set_aside": ["r2"]
-        },
+        "counted": { "here": [], "shown": [], "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }, "exclusive_set_aside": ["r2"] },
         "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden"] }]
       }
     }

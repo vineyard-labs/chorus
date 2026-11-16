@@ -79,13 +79,7 @@
             ]
           },
           "shown": [],
-          "present": {
-            "access": [],
-            "authorship": [],
-            "chat_alerts": [],
-            "mentions": [],
-            "reading": []
-          },
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } },
           "exclusive_set_aside": ["r2"]
         },
         "queries": [

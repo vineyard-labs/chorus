@@ -45,21 +45,13 @@
         "counted": {
           "here": [],
           "edges": {
-            "act": [
-              { "from": "moss", "to": "garden", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }
-            ],
-            "posts": [
-              { "from": "garden", "to": "moss", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }
-            ],
-            "see": [
-              { "from": "moss", "to": "garden", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }
-            ],
-            "side": [
-              { "from": "moss", "to": "garden", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }
-            ]
+            "act": [{ "from": "moss", "to": "garden", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "posts": [{ "from": "garden", "to": "moss", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "see": [{ "from": "moss", "to": "garden", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "side": [{ "from": "moss", "to": "garden", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }]
           },
           "shown": [],
-          "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
         },
         "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden", "moss"] }]
       }
@@ -111,21 +103,13 @@
         "counted": {
           "here": [],
           "edges": {
-            "act": [
-              { "from": "moss", "to": "garden", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }
-            ],
-            "posts": [
-              { "from": "garden", "to": "moss", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }
-            ],
-            "see": [
-              { "from": "moss", "to": "garden", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }
-            ],
-            "side": [
-              { "from": "moss", "to": "garden", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }
-            ]
+            "act": [{ "from": "moss", "to": "garden", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "posts": [{ "from": "garden", "to": "moss", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "see": [{ "from": "moss", "to": "garden", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "side": [{ "from": "moss", "to": "garden", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }]
           },
           "shown": [],
-          "present": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] }
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
         },
         "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden", "moss"] }]
       }

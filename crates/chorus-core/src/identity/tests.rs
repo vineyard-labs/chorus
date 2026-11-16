@@ -45,12 +45,16 @@ fn a_fronting_member_seeds_here_and_the_purpose_pools() {
     let moment = Moment { at: 10, presence: &presence, reader: None };
     let resolved = resolve(&cfg, &moment);
     let counted = resolved.counted.value();
-    let ids = |pool: &expand::Pool| pool.iter().map(|(id, _)| id.clone()).collect::<Vec<String>>();
+    let ids = |pool: &expand::Pool| pool.iter().map(|e| e.member.clone()).collect::<Vec<String>>();
+    let body = &counted.present["acct"];
     assert_eq!(ids(&counted.here), ["moss"], "present is not in the access pool");
-    assert_eq!(ids(&counted.present["access"]), ["moss"]);
-    assert_eq!(ids(&counted.present["authorship"]), ["moss", "wren"], "Body's legacy authorship");
-    assert_eq!(ids(&counted.present["reading"]), ["moss"], "legacy channel purposes are front/cocon");
+    assert_eq!(ids(&body["access"]), ["moss"]);
+    assert_eq!(ids(&body["authorship"]), ["moss", "wren"], "Body's legacy authorship");
+    assert_eq!(ids(&body["reading"]), ["moss"], "legacy channel purposes are front/cocon");
     assert_eq!(ids(&counted.shown), ["moss"]);
+    // §1.4: a recorded entry carries its layer and primary flag, an inferred one never does.
+    assert_eq!(body["authorship"][0].layers, ["front"]);
+    assert!(!body["authorship"][0].primary);
 }
 
 #[test]
@@ -80,8 +84,9 @@ fn an_empty_account_resolves_to_empty_pools() {
     assert!(counted.here.is_empty());
     assert!(counted.edges.is_empty());
     assert!(counted.shown.is_empty());
-    assert_eq!(counted.present.len(), expand::PURPOSES.len());
-    assert!(counted.present.values().all(Vec::is_empty));
+    assert_eq!(counted.present.len(), 1, "the pool map is per resolved front");
+    assert_eq!(counted.present["acct"].len(), expand::PURPOSES.len());
+    assert!(counted.present.values().all(|purposes| purposes.values().all(Vec::is_empty)));
     assert!(counted.hidden_fronts.is_empty());
     assert!(counted.hidden_lists.is_empty());
     assert!(counted.exclusive_set_aside.is_empty());
