@@ -64,6 +64,12 @@ pub struct Chat {
     pub listed: Result<Vec<String>, Malformed>,
     #[serde(default)]
     pub thread_parent_channel: Option<String>,
+    /// The channel row's own flags. `CurrentView::channel` hides an archived or deleted channel
+    /// (and everything under it) before anything else, so stage 4 does too.
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub deleted: bool,
 }
 
 fn unlisted() -> Result<Vec<String>, Malformed> {
@@ -78,6 +84,8 @@ impl Default for Chat {
             space: SpaceKind::Internal,
             listed: Ok(Vec::new()),
             thread_parent_channel: None,
+            archived: false,
+            deleted: false,
         }
     }
 }
@@ -153,6 +161,12 @@ fn chat_at(
         // its query did not find.
         return ChatAccess::hidden(Vec::new());
     };
+    if chat.archived || chat.deleted {
+        // `search_view::CurrentView::channel` requires `deleted_at IS NULL AND archived_at IS NULL`
+        // on the channel before anything else; nothing is kept, spoken or shown.
+        let rule = if chat.deleted { "deleted_channel" } else { "archived_channel" };
+        return ChatAccess::hidden(vec![Reason::Default { rule }]);
+    }
     if chat.kind == ChannelKind::Thread {
         let Some(parent) = &chat.thread_parent_channel else {
             return ChatAccess::hidden(vec![Reason::Default { rule: "thread_parent" }]);

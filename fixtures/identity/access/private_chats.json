@@ -394,6 +394,124 @@
           }
         ]
       }
+    },
+    {
+      "name": "an archived or deleted channel is hidden, and a thread follows its parent",
+      "why": "§1.2: a Chat carries the channel's flags; stage 4 hides an archived or deleted channel as CurrentView::channel does today",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [{ "subject_type": "member", "subject_id": "garden", "layer_id": "front", "is_primary": false }],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "cd": { "id": "cd", "kind": "member_dm", "space": "dm", "listed": ["garden"] },
+        "ca": { "id": "ca", "kind": "member_dm", "space": "dm", "listed": ["garden"], "archived": true },
+        "cx": { "id": "cx", "kind": "member_dm", "space": "dm", "listed": ["garden"], "deleted": true },
+        "t": { "id": "t", "kind": "thread", "space": "dm", "listed": [], "thread_parent_channel": "ca" }
+      },
+      "expect": {
+        "counted": {
+          "here": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "edges": {
+            "act": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
+            "posts": [{ "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
+            "see": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }],
+            "side": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct" }]
+          },
+          "shown": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+          "present": {
+            "access": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "authorship": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "chat_alerts": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "mentions": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]],
+            "reading": [["garden", [{ "here": { "front": "acct", "layers": ["front"] } }]]]
+          }
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "cd",
+            "expect": {
+              "visible": true,
+              "kept": ["garden", "moss"],
+              "speakers": ["garden", "moss"],
+              "closed_for_us": false,
+              "why": [
+                { "listed": { "chat": "cd", "member": "garden" } },
+                { "edge": { "relation": "r-garden", "reltype": "contains", "effect": "see", "from": "moss", "to": "garden" } }
+              ]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "ca",
+            "expect": {
+              "visible": false,
+              "kept": [],
+              "speakers": [],
+              "closed_for_us": false,
+              "why": [{ "default": { "rule": "archived_channel" } }]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "cx",
+            "expect": {
+              "visible": false,
+              "kept": [],
+              "speakers": [],
+              "closed_for_us": false,
+              "why": [{ "default": { "rule": "deleted_channel" } }]
+            }
+          },
+          {
+            "call": "chat",
+            "channel": "t",
+            "expect": {
+              "visible": false,
+              "kept": [],
+              "speakers": [],
+              "closed_for_us": false,
+              "why": [{ "default": { "rule": "thread_parent" } }, { "default": { "rule": "archived_channel" } }]
+            }
+          }
+        ]
+      }
     }
   ]
 }

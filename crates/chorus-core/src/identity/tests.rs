@@ -223,13 +223,7 @@ fn bench_chats(cfg: &Config) -> access::Chats {
         let listed = listed.into_iter().filter(|m| cfg.members.contains_key(m)).collect();
         chats.insert(
             id.clone(),
-            access::Chat {
-                id,
-                kind: access::ChannelKind::MemberDm,
-                space,
-                listed: Ok(listed),
-                thread_parent_channel: None,
-            },
+            access::Chat { id, kind: access::ChannelKind::MemberDm, space, listed: Ok(listed), ..Default::default() },
         );
     }
     chats

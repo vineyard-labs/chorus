@@ -313,7 +313,14 @@ proptest! {
         let mut chats = BTreeMap::new();
         chats.insert(
             "c".to_string(),
-            Chat { id: "c".into(), kind: ChannelKind::MemberDm, space: SpaceKind::Dm, listed: Ok(listed.clone()), thread_parent_channel: None },
+            Chat {
+                id: "c".into(),
+                kind: ChannelKind::MemberDm,
+                space: SpaceKind::Dm,
+                listed: Ok(listed.clone()),
+                thread_parent_channel: None,
+                ..Default::default()
+            },
         );
         let answer = access::chat(&cfg, counted, &chats, "c", None);
         prop_assert_eq!(&answer.kept, &with_parts(&cfg, &links, &listed), "kept, in with_parts' order");
@@ -503,28 +510,30 @@ fn chat_visibility_agrees_with_ui_chat_visible() {
     assert!(checked >= 30, "every ui_chat_visible case ran (ran {checked})");
 }
 
-/// fixtures/ui_search_subsystems.json: the containment half of `search_view::CurrentView::channel`.
-/// A case that makes a channel archived or deleted is not stage 4's question (`Chat` has no such
-/// flag, §1.2) and a `chat_hidden` cutoff is a search rule, so those are skipped.
+/// fixtures/ui_search_subsystems.json: `search_view::CurrentView::channel` — the containment rules
+/// and the channel flags. A case with a `chat_hidden` cutoff tests the search rule, not this one,
+/// so it is skipped.
 #[test]
 fn chat_visibility_agrees_with_ui_search_subsystems() {
     let fixture = fixture("ui_search_subsystems.json");
     let projection = &fixture["projection"];
     let mut checked = 0;
     for case in fixture["cases"].as_array().expect("cases") {
-        let archived_channel = case["rows"]
-            .get("channel")
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-            .any(|(_, fields)| fields.get("archived_at").is_some() || fields.get("deleted_at").is_some());
         let cutoff = case["rows"]
             .get("pref")
             .and_then(Value::as_object)
             .into_iter()
             .flatten()
             .any(|(key, _)| key.contains("chat_hidden"));
-        if archived_channel || cutoff {
+        // A message's `members` audience is not stage 4's question (§0.13): with the parent
+        // message hidden, a thread is out of reach for a reason `Chat` does not model.
+        let message_audience = case["rows"]
+            .get("message")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .any(|(_, fields)| fields.get("visibility").is_some());
+        if cutoff || message_audience {
             continue;
         }
         let (cfg, chats) = config_from_projection(projection, case);
@@ -535,7 +544,7 @@ fn chat_visibility_agrees_with_ui_search_subsystems() {
         let moment = Moment { at: 100, presence: &now, reader: None };
         let resolved = identity::resolve(&cfg, &moment);
         let counted = resolved.counted.value();
-        for channel in ["root", "private-dm", "leaf-chat"] {
+        for channel in ["root", "private-dm", "leaf-chat", "child"] {
             assert_eq!(
                 access::chat(&cfg, counted, &chats, channel, None).visible,
                 expected_channel_visibility(&fixture, case, channel),
@@ -545,12 +554,6 @@ fn chat_visibility_agrees_with_ui_search_subsystems() {
             );
             checked += 1;
         }
-        // A thread is as private as its parent's channel (§1.2).
-        assert_eq!(
-            access::chat(&cfg, counted, &chats, "child", None).visible,
-            access::chat(&cfg, counted, &chats, "root", None).visible,
-            "thread of root"
-        );
     }
     assert!(checked >= 12, "checked {checked} channel answers");
 }
@@ -617,6 +620,8 @@ fn config_from_projection(projection: &Value, case: &Value) -> (Config, BTreeMap
         let space_id = projection["rows"]["channel"][id]["fields"]["space_id"].as_str().unwrap_or("home");
         let space = projection["rows"]["space"][space_id]["fields"]["kind"].as_str().unwrap_or("internal");
         let kind = field("channel", id, "kind").and_then(|k| k.as_str().map(str::to_string)).unwrap_or_default();
+        let archived = field("channel", id, "archived_at").is_some_and(|v| !v.is_null());
+        let deleted = field("channel", id, "deleted_at").is_some_and(|v| !v.is_null());
         let listed = match field("channel", id, "member_ids") {
             Some(Value::Array(ids)) => match ids.iter().map(|m| m.as_str()).collect::<Option<Vec<_>>>() {
                 Some(ids) => Ok(ids.iter().map(|m| (*m).to_string()).collect()),
@@ -644,6 +649,8 @@ fn config_from_projection(projection: &Value, case: &Value) -> (Config, BTreeMap
                 },
                 listed,
                 thread_parent_channel: parent,
+                archived,
+                deleted,
             },
         );
     }
