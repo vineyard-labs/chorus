@@ -27,6 +27,11 @@ pub const MAX_IN_FLIGHT: usize = 4;
 /// that list, and one `pump` sends at most [`MAX_IN_FLIGHT`] batches, so a call is a small constant
 /// number of passes over the outbox — linear in its size, never quadratic.
 pub const PUMP_SCAN: usize = BATCH_OPS * 4;
+/// How many repairs one scope may start on one connection (the first check plus two more): a
+/// repair that ends with the digests still differing tries again, so an op a repair could not
+/// settle (a live op recorded as delivered that its snapshot did not have) is swept by the next
+/// one; past this the scope is left to the next connect rather than pulling in a loop.
+pub const REPAIR_ATTEMPTS: u8 = 3;
 /// Catch-up page size.
 pub const PAGE_OPS: usize = 1000;
 
@@ -353,6 +358,8 @@ pub struct ClientEngine {
     /// far: at the next `caught` for the scope, confirmed ops not among them are swept (the
     /// account may no longer see them, e.g. it lost `view` on a channel).
     repairing: HashMap<String, BTreeSet<String>>,
+    /// Repairs started per scope on this connection, against [`REPAIR_ATTEMPTS`].
+    repair_attempts: HashMap<String, u8>,
     /// Keep only message-family ops written since this time (SYNC §6.5), `None`: everything.
     /// Takes effect at the next connect.
     pub window: Option<i64>,
@@ -421,6 +428,7 @@ impl ClientEngine {
             repairs: 0,
             account_id: None,
             repairing: HashMap::new(),
+            repair_attempts: HashMap::new(),
             window: None,
             held: BTreeMap::new(),
             held_creates: BTreeMap::new(),
@@ -586,6 +594,21 @@ impl ClientEngine {
         v
     }
 
+    /// Re-pull a scope whose digest differs. Ops are idempotent, so a repair is safe to repeat; it
+    /// is bounded per connection ([`REPAIR_ATTEMPTS`]) so a mismatch a full pull cannot settle
+    /// stops pulling and is left to the next connect, instead of looping on one socket.
+    fn start_repair(&mut self, store: &mut dyn ClientStore, scope: &str, out: &mut Vec<Frame>) {
+        let attempts = self.repair_attempts.entry(scope.to_string()).or_insert(0);
+        if *attempts >= REPAIR_ATTEMPTS {
+            return;
+        }
+        *attempts += 1;
+        self.repairs += 1;
+        store.reset_scope(scope);
+        self.repairing.insert(scope.to_string(), BTreeSet::new());
+        out.push(Frame::Pull { scope: scope.to_string(), after: 0 });
+    }
+
     pub fn on_frame(&mut self, store: &mut dyn ClientStore, frame: Frame) -> Vec<Frame> {
         let mut out = Vec::new();
         match frame {
@@ -598,6 +621,7 @@ impl ClientEngine {
                     store.forget(&gone);
                 }
                 self.repairing.clear();
+                self.repair_attempts.clear();
                 store.set_scopes(&scopes);
                 self.state = ClientState::Live;
                 if reconcile {
@@ -675,16 +699,18 @@ impl ClientEngine {
                 if to > store.cursor(&scope) {
                     store.set_cursor(&scope, to);
                 }
+                // A re-pull ended: what it didn't deliver, the account no longer sees.
                 if let Some(seen) = self.repairing.remove(&scope) {
-                    // a re-pull ended: what it didn't deliver, the account no longer sees. If the
-                    // digests still differ, stop here rather than loop; the next catch-up retries.
                     store.evict(&scope, &seen);
-                } else if store.digest(&scope) != digest {
-                    // Something diverged: re-pull the whole scope. Ops are idempotent.
-                    self.repairs += 1;
-                    store.reset_scope(&scope);
-                    self.repairing.insert(scope.clone(), BTreeSet::new());
-                    out.push(Frame::Pull { scope, after: 0 });
+                }
+                // Whether that ended a repair or this was a plain digest check, the device must not
+                // treat a scope as repaired while its digest still differs. Live ops can land in a
+                // repair's set: the server stops fan-out only once it has processed the pull, so an
+                // op fanned out in between is recorded as delivered when the pull's snapshot does
+                // not have it (a permission change hid it meanwhile). The sweep then keeps it and
+                // only the digest says so - so compare, and repair again (bounded).
+                if store.digest(&scope) != digest {
+                    self.start_repair(store, &scope, &mut out);
                 }
             }
             Frame::Scope { add, remove } => {
@@ -692,6 +718,7 @@ impl ClientEngine {
                 for r in &remove {
                     s.remove(r);
                     self.repairing.remove(r);
+                    self.repair_attempts.remove(r);
                     store.forget(r);
                 }
                 for a in &add {
@@ -1507,6 +1534,74 @@ mod tests {
 
     /// Losing sight of ops (a channel's `view` taken away, SYNC.md §4.2): the mismatch starts a
     /// re-pull, and what the re-pull doesn't deliver is swept, once — never a pull loop.
+    /// A repair pull can deliver less than the set its sweep is judged against. The server stops
+    /// live fan-out for a scope only once it has processed the pull, so an op fanned out in between
+    /// is recorded as arrived while the pull's snapshot (taken after a permission change hid it)
+    /// does not contain it: the sweep keeps it, and only the digest says the scope is not repaired.
+    /// The incoming digest therefore decides again - the scope is repaired once more, and with no
+    /// live op landing in that pull the hidden op is swept away.
+    #[test]
+    fn a_repair_leaves_no_op_its_pull_did_not_deliver() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let (a, b, c) = (confirmed(1, scope), confirmed(2, scope), confirmed(3, scope));
+        store.put_remote(a.clone());
+        store.put_remote(b.clone());
+        let visible = Digest::of([a.id.as_str(), b.id.as_str()]);
+        let with_c = Digest::of([a.id.as_str(), b.id.as_str(), c.id.as_str()]);
+        // 1. a mismatch: the server has an op this device does not
+        let out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 0, digest: with_c });
+        assert!(matches!(&out[..], [Frame::Pull { after: 0, .. }]), "a re-pull starts");
+        // 2. before the server processes the pull, another device's op is fanned out to this one
+        engine.on_frame(&mut store, Frame::Ops { scope: scope.into(), ops: vec![c.clone()], to: 3 });
+        // 3. a permission change hides it, so the pull's snapshot does not have it
+        // 4. the repair ends: the sweep keeps it (it was recorded as delivered) - the digest knows
+        engine.on_frame(&mut store, Frame::Ops { scope: scope.into(), ops: vec![a.clone(), b.clone()], to: 2 });
+        let out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 2, digest: visible });
+        assert!(matches!(&out[..], [Frame::Pull { after: 0, .. }]), "the digest still differs: repair again");
+        // the second pull delivers the visible set and no live op lands in it
+        engine.on_frame(&mut store, Frame::Ops { scope: scope.into(), ops: vec![a.clone(), b.clone()], to: 2 });
+        let out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 2, digest: visible });
+        assert!(out.is_empty(), "settled, no third pull");
+        assert!(!store.ops.contains_key(&c.id), "the op no pull delivered is gone");
+        assert_eq!(store.digest(scope), visible, "and the device agrees with the server");
+        assert!(engine.repairing().is_empty());
+    }
+
+    /// A mismatch a full pull cannot settle stops repairing on this connection (the bound), and the
+    /// next connect tries again - never a pull loop on one socket.
+    #[test]
+    fn a_mismatch_that_never_settles_stops_repairing_on_this_connection() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let other = Digest::of(["other"]);
+        let mut pulls = 0;
+        for _ in 0..10 {
+            let out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 1, digest: other });
+            pulls += out.iter().filter(|f| matches!(f, Frame::Pull { .. })).count();
+        }
+        assert_eq!(pulls, REPAIR_ATTEMPTS as usize, "bounded on this connection");
+        let scopes = vec![scope.to_string(), "account:a".to_string()];
+        engine.on_frame(
+            &mut store,
+            Frame::Welcome {
+                server_time: 0,
+                epoch: "e1".into(),
+                account_id: "a".into(),
+                offset_ms: 0,
+                scopes,
+                max_seq: BTreeMap::new(),
+                reconcile: false,
+                core_min: String::new(),
+            },
+        );
+        let out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 1, digest: other });
+        assert_eq!(out.iter().filter(|f| matches!(f, Frame::Pull { .. })).count(), 1, "the next connect tries again");
+    }
+
+    /// Losing sight of ops (a channel's `view` taken away, SYNC.md §4.2): the mismatch starts a
     #[test]
     fn a_repair_sweeps_what_the_account_no_longer_sees() {
         let scope = "space:s";
@@ -1526,11 +1621,12 @@ mod tests {
         assert_eq!(store.digest(scope), kept, "swept down to what the server sends");
         assert!(!store.ops.contains_key(&ops[1].id));
         assert_eq!(store.removed, BTreeSet::from([ops[1].id.clone()]), "and told to storage");
-        // a digest that still differs after a sweep ends the repair instead of looping
+        // a digest that still differs after a sweep repairs again - and only so often per connection
         let out = engine.on_frame(&mut store, caught(Digest::of(["other"])));
         assert_eq!(out.len(), 1, "one new repair");
-        assert!(engine.on_frame(&mut store, caught(Digest::of(["other"]))).is_empty(), "and it ends");
-        assert_eq!(engine.repairs, 2);
+        assert!(matches!(&engine.on_frame(&mut store, caught(Digest::of(["other"])))[..], [Frame::Pull { .. }]));
+        assert!(engine.on_frame(&mut store, caught(Digest::of(["other"]))).is_empty(), "and then it stops");
+        assert_eq!(engine.repairs, REPAIR_ATTEMPTS as u64);
     }
 
     #[test]

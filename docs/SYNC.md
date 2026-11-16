@@ -469,11 +469,17 @@ user action
   inverse per op.
 - **Duplicates**: incoming op whose id is already local → set its `seq`, no re-apply.
 - **Repair** (`caught` digest ≠ local): the engine re-pulls the scope from 0, remembering which
-  ids the re-pull delivers; at the next `caught` for that scope it **sweeps** — confirmed ops of
-  the scope that weren't delivered are dropped (`ClientStore::evict`; pending and restoring ops
-  stay) and reported in `Changes.removed` so storage deletes them too. The repair ends there even
-  if the digests still differ; the next catch-up tries again, so a divergence can never become a
-  pull loop. This is how a device forgets a channel it lost `view` on (§4.2). A scope that goes
+  ids arrive while it is repairing; at the next `caught` for that scope it **sweeps** — confirmed
+  ops of the scope that weren't delivered are dropped (`ClientStore::evict`; pending and restoring
+  ops stay) and reported in `Changes.removed` so storage deletes them too. The digest is then
+  compared again, and one that still differs starts another repair: what a sweep is judged against
+  can hold more than the pull delivered, because the server stops live fan-out for a scope only
+  once it has processed the pull — an op fanned out in between is recorded as arrived while the
+  pull's snapshot (taken after a permission change hid it) does not contain it. Repairs are bounded
+  per connection (`REPAIR_ATTEMPTS`, three), so a divergence a full pull cannot settle stops
+  pulling and is left to the next catch-up: a device agrees with the server, or knows it does not
+  and retries later, but never a pull loop. This is how a device forgets a channel it lost `view`
+  on (§4.2). A scope that goes
   away (`scope.remove`, or missing from `welcome`) is forgotten (`ClientStore::forget`): its
   confirmed ops *and* the copies it was restoring to a restored server go; only the device's own
   unsent ops stay, to be refused with a reason. An ack for a batch whose scope went away while
