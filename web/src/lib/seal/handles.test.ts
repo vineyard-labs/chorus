@@ -1,0 +1,246 @@
+// The handle API (ENCRYPTION.md §4.10): a key is a `CryptoKey` handle, never raw bytes. The vectors
+// prove this code too — `raw.ts` is only a thin adapter over it — so what is left to test here is
+// what a vector cannot show: that a handle is really non-extractable, that opening picks by `kid`
+// and does not stop at a corrupt wrap, that a device key and a generated ephemeral round-trip, that
+// a signature needs the right statement, and that a handle survives the clone IndexedDB stores.
+
+import { describe, expect, it } from 'vitest';
+import { b64, concat, unb64, utf8 } from './bytes';
+import type { Bytes } from './bytes';
+import { SealError } from './errors';
+import {
+  eciesUnwrap,
+  eciesWrap,
+  generateExchangeKey,
+  generateSigningKey,
+  importSecret,
+  kidOf,
+  open,
+  seal,
+  sealMulti,
+  sign,
+  unwrap,
+  unwrapBytes,
+  verify,
+  wrap,
+} from './index';
+import type { SealKey } from './index';
+
+const nonce = new Uint8Array(12).fill(0xa1);
+const wrapNonce = new Uint8Array(12).fill(0xb2);
+const ad = utf8('chorus-seal/1 a test');
+
+const secretA = new Uint8Array(32).fill(0x11);
+const secretB = new Uint8Array(32).fill(0x22);
+
+async function codeOf(run: () => Promise<unknown>): Promise<string> {
+  try {
+    await run();
+  } catch (e) {
+    expect(e).toBeInstanceOf(SealError);
+    return (e as SealError).code;
+  }
+  throw new Error('expected a refusal, but the call succeeded');
+}
+
+describe('a held key is a handle, not bytes', () => {
+  it('has the kid of its secret and cannot be exported', async () => {
+    const key = await importSecret(secretA);
+    expect(key.kid).toBe(await kidOf(secretA));
+    expect(key.kid).toHaveLength(22);
+    for (const handle of [key.seal, key.wrap]) {
+      expect(handle.extractable).toBe(false);
+      expect(handle.algorithm).toMatchObject({ name: 'AES-GCM', length: 256 });
+      expect([...handle.usages].sort()).toEqual(['decrypt', 'encrypt']);
+    }
+  });
+
+  it('refuses to export either key, raw or as JWK', async () => {
+    const key = await importSecret(secretA);
+    for (const handle of [key.seal, key.wrap]) {
+      await expect(crypto.subtle.exportKey('raw', handle)).rejects.toThrow();
+      await expect(crypto.subtle.exportKey('jwk', handle)).rejects.toThrow();
+    }
+  });
+
+  it('refuses a secret that is not 32 bytes', async () => {
+    expect(await codeOf(() => importSecret(new Uint8Array(31)))).toBe('bad_length');
+    expect(await codeOf(() => importSecret(new Uint8Array(33)))).toBe('bad_length');
+  });
+
+  it('survives a structured clone, which is how IndexedDB keeps it', async () => {
+    const key = await importSecret(secretA);
+    const cloned = structuredClone(key) as SealKey;
+    expect(cloned.kid).toBe(key.kid);
+    expect(cloned.seal.extractable).toBe(false);
+    const envelope = await seal({ key, nonce, ad, value: { text: 'hello', n: 3 } });
+    expect(await open({ envelope, keys: [cloned], ad })).toEqual({ text: 'hello', n: 3 });
+    // and the clone seals bytes the original opens
+    const again = await seal({ key: cloned, nonce, ad, value: 'from the clone' });
+    expect(await open({ envelope: again, keys: [key], ad })).toBe('from the clone');
+  });
+});
+
+describe('seal and open with handles', () => {
+  it('round-trips a value and refuses the codes core refuses', async () => {
+    const key = await importSecret(secretA);
+    const other = await importSecret(secretB);
+    const envelope = await seal({ key, nonce, ad, value: ['a', 1, null] });
+    expect(await open({ envelope, keys: [key], ad })).toEqual(['a', 1, null]);
+    expect(await codeOf(() => open({ envelope, keys: [other], ad }))).toBe('no_key');
+    expect(await codeOf(() => open({ envelope, keys: [key], ad: utf8('other ad') }))).toBe('open_failed');
+    const corrupt = { ...envelope, c: b64(toggle(unb64(envelope.c), 0)) };
+    expect(await codeOf(() => open({ envelope: corrupt, keys: [key], ad }))).toBe('open_failed');
+  });
+
+  it('opens a w envelope by kid, falling through a corrupt wrap to the next held key', async () => {
+    const a = await importSecret(secretA);
+    const b = await importSecret(secretB);
+    const envelope = await sealMulti({
+      content: new Uint8Array(32).fill(0x66),
+      nonce,
+      ad,
+      value: 'shared',
+      audiences: [
+        { key: a, wrapNonce },
+        { key: b, wrapNonce: new Uint8Array(12).fill(0xb3) },
+      ],
+    });
+    expect(envelope.w).toHaveLength(2);
+    // each holds one audience key
+    expect(await open({ envelope, keys: [a], ad })).toBe('shared');
+    expect(await open({ envelope, keys: [b], ad })).toBe('shared');
+    // a corrupt first wrap is skipped while the second opens (§3.5)
+    const first = envelope.w[0];
+    const corruptFirst = { ...envelope, w: [[first[0], b64(toggle(unb64(first[1]), 20))], envelope.w[1]] };
+    expect(await open({ envelope: corruptFirst, keys: [a, b], ad })).toBe('shared');
+    // with only the key of the corrupt wrap it is open_failed; with neither, no_key
+    const corruptIsA = corruptFirst.w[0][0] === a.kid;
+    expect(await codeOf(() => open({ envelope: corruptFirst, keys: [corruptIsA ? a : b], ad }))).toBe('open_failed');
+    expect(await codeOf(() => open({ envelope, keys: [], ad }))).toBe('no_key');
+    // both wraps corrupt: still open_failed, not no_key
+    const both = {
+      ...envelope,
+      w: [
+        corruptFirst.w[0],
+        [envelope.w[1][0], b64(toggle(unb64(envelope.w[1][1]), 20))],
+      ] as [string, string][],
+    };
+    expect(await codeOf(() => open({ envelope: both, keys: [a, b], ad }))).toBe('open_failed');
+  });
+
+  it('refuses a w envelope with no audience or a repeated one', async () => {
+    const a = await importSecret(secretA);
+    expect(
+      await codeOf(() =>
+        sealMulti({ content: secretA, nonce, ad, value: 'x', audiences: [] }),
+      ),
+    ).toBe('bad_input');
+    expect(
+      await codeOf(() =>
+        sealMulti({ content: secretA, nonce, ad, value: 'x', audiences: [{ key: a, wrapNonce }, { key: a, wrapNonce }] }),
+      ),
+    ).toBe('bad_input');
+  });
+});
+
+describe('wrapping a secret under a handle', () => {
+  it('unwraps to a handle, or to bytes for a caller that says why', async () => {
+    const holder = await importSecret(secretA);
+    const held = await importSecret(secretB);
+    const wrapped = await wrap({ key: holder, nonce, secret: secretB, what: 'ring', to: `key:${held.kid}`, context: ad });
+
+    const back = await unwrap({ key: holder, wrapped, what: 'ring', to: `key:${held.kid}`, context: ad });
+    expect(back.kid).toBe(held.kid);
+    // the handle opens what the original key opens
+    const envelope = await seal({ key: held, nonce, ad, value: 'mine' });
+    expect(await open({ envelope, keys: [back], ad })).toBe('mine');
+    expect(await unwrapBytes({ key: holder, wrapped, what: 'ring', to: `key:${held.kid}`, context: ad })).toEqual(secretB);
+
+    // the wrap is bound to what it is and whom it is for
+    expect(await codeOf(() => unwrap({ key: holder, wrapped, what: 'link', to: `key:${held.kid}`, context: ad }))).toBe(
+      'open_failed',
+    );
+    expect(await codeOf(() => unwrap({ key: holder, wrapped, what: 'ring', to: 'key:other', context: ad }))).toBe(
+      'open_failed',
+    );
+    // a secret that is not a key is still wrap-able, and unwrapBytes is how it comes back
+    const share = new Uint8Array(33).fill(0x77);
+    const w2 = await wrap({ key: holder, nonce, secret: share, what: 'share:r1:1', to: 'account:a1', context: ad });
+    expect(await unwrapBytes({ key: holder, wrapped: w2, what: 'share:r1:1', to: 'account:a1', context: ad })).toEqual(share);
+    expect(
+      await codeOf(() => unwrap({ key: holder, wrapped: w2, what: 'share:r1:1', to: 'account:a1', context: ad })),
+    ).toBe('bad_length');
+  });
+});
+
+describe('device keys', () => {
+  it('round-trips ECIES with two generated exchange keys', async () => {
+    const recipient = await generateExchangeKey();
+    expect(recipient.privateKey.extractable).toBe(false);
+    expect(recipient.privateKey.usages).toEqual(['deriveBits']);
+    expect(recipient.publicPoint).toHaveLength(65);
+    expect(recipient.spki).toHaveLength(91);
+    await expect(crypto.subtle.exportKey('pkcs8', recipient.privateKey)).rejects.toThrow();
+
+    const secret = new Uint8Array(32).fill(0x33);
+    const wrapped = await eciesWrap({ recipient: recipient.spki, nonce, secret, what: 'device:d1', to: 'key:abc', context: ad });
+    // E (65) ++ nonce (12) ++ ciphertext with its tag (16)
+    expect(wrapped).toHaveLength(65 + 12 + 32 + 16);
+    expect(await eciesUnwrap({ key: recipient, wrapped, what: 'device:d1', to: 'key:abc', context: ad })).toEqual(secret);
+
+    // another device cannot open it, and the wrap is bound to what it is for
+    const other = await generateExchangeKey();
+    expect(await codeOf(() => eciesUnwrap({ key: other, wrapped, what: 'device:d1', to: 'key:abc', context: ad }))).toBe(
+      'open_failed',
+    );
+    expect(await codeOf(() => eciesUnwrap({ key: recipient, wrapped, what: 'device:d2', to: 'key:abc', context: ad }))).toBe(
+      'open_failed',
+    );
+    // a wrap too short to hold E, a nonce and a tag is a length error
+    expect(await codeOf(() => eciesUnwrap({ key: recipient, wrapped: wrapped.slice(0, 92), what: 'x', to: 'y', context: ad }))).toBe(
+      'bad_length',
+    );
+    // two wraps of the same secret differ: the ephemeral key is fresh each time
+    const again = await eciesWrap({ recipient: recipient.spki, nonce, secret, what: 'device:d1', to: 'key:abc', context: ad });
+    expect(again).not.toEqual(wrapped);
+  });
+
+  it('survives a clone of the exchange key handle', async () => {
+    const key = await generateExchangeKey();
+    const cloned = structuredClone(key);
+    const wrapped = await eciesWrap({ recipient: key.spki, nonce, secret: secretA, what: 'w', to: 't', context: ad });
+    expect(await eciesUnwrap({ key: cloned, wrapped, what: 'w', to: 't', context: ad })).toEqual(secretA);
+  });
+
+  it('signs and verifies with a generated signing key', async () => {
+    const key = await generateSigningKey();
+    expect(key.privateKey.extractable).toBe(false);
+    expect(key.privateKey.usages).toEqual(['sign']);
+    expect(key.spki).toHaveLength(91);
+    await expect(crypto.subtle.exportKey('pkcs8', key.privateKey)).rejects.toThrow();
+
+    const statement = utf8('a statement');
+    const signature = await sign({ key, statement });
+    expect(signature).toHaveLength(64);
+    expect(await verify({ key: key.spki, statement, signature })).toBe(true);
+    expect(await verify({ key: key.spki, statement: utf8('another statement'), signature })).toBe(false);
+    // a signature that is malformed is an error, not a false (as seal_verify answers)
+    expect(await codeOf(() => verify({ key: key.spki, statement, signature: signature.slice(0, 63) }))).toBe(
+      'bad_signature',
+    );
+    const zeros = new Uint8Array(64);
+    expect(await codeOf(() => verify({ key: key.spki, statement, signature: zeros }))).toBe('bad_signature');
+    expect(await codeOf(() => verify({ key: key.spki.slice(0, 90), statement, signature }))).toBe('bad_point');
+    // and another key's signature does not verify
+    const other = await generateSigningKey();
+    expect(await verify({ key: other.spki, statement, signature })).toBe(false);
+  });
+});
+
+/** A copy of `bytes` with one bit of one byte flipped. */
+function toggle(bytes: Bytes, at: number): Bytes {
+  const out = concat(bytes);
+  out[at] ^= 1;
+  return out;
+}
