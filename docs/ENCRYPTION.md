@@ -10,6 +10,16 @@ The revision's decisions are D-220 to D-232; D-170 to D-179 are amended where th
 Revised again 2026-11-16 for two independent reviews of that revision (round 2: A1 to A19, B1 to
 B11), triaged in the same file; its decisions start at D-233, and earlier ones are amended in place.
 
+The design is signed off in stages, each before its build (`docs/handoff/encryption-review-triage.md`,
+"Round 3's re-review, and the change of plan"). Build only from a stage that is signed off.
+
+| Stage | Sections | Build | Status |
+| --- | --- | --- | --- |
+| 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Not signed off yet: rewritten (round 4), awaiting its two reviews; see triage |
+| 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Not signed off, see triage |
+| 3. Spaces | §4.4, §4.11's space half, §5.5, §5.6 steps 3 to 5 | E5 | Not signed off, see triage |
+| 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 | E6, E7, E8 | Not signed off, see triage |
+
 What the owner chose (interview 2026-11-14): **the operator cannot read content.** Devices
 encrypt text, names, bios, field values and files; ids, times and permissions stay plain so the
 server keeps enforcing every privacy rule. Server search, server-written notification text and
@@ -624,6 +634,8 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
 
 ### 4.3 Audience keys
 
+*Stage 2: not signed off. Do not build from this section.*
+
 Families of account A: `followers`, `friends`, `following`, `bucket:<id>` (one per bucket), and
 `open` for the `server` audience.
 
@@ -653,6 +665,8 @@ Families of account A: `followers`, `friends`, `following`, `bucket:<id>` (one p
   said, but goes through the same code path as everything else.
 
 ### 4.4 Space keys
+
+*Stage 3: not signed off. Do not build from this section.*
 
 - Epochs `SK(s, n)` (`key.space_epoch`, listing the member accounts it is for, naming in `after`
   the live epoch it succeeds, carrying in `grants` its wrap to every listed account that has an
@@ -685,6 +699,8 @@ Families of account A: `followers`, `friends`, `following`, `bucket:<id>` (one p
   guest then holds (open point 5), is this stage's.
 
 ### 4.5 Cards
+
+*Stage 2: not signed off. Do not build from this section.*
 
 What another account must render by name, when it may not read the thing itself: a **card**,
 `card.set {space_id?, of_type, of_id, card, color?, avatar_blob?}` in the owner's account scope,
@@ -731,6 +747,8 @@ one per (space or none, subject). `card` is sealed and opens to:
 
 ### 4.6 Item and file keys
 
+*Stage 2: not signed off. Do not build from this section. (Files are §3.6, stage 1.)*
+
 - **Posts**: an item key `I` per post, made before `post.create` (with the post's id, so its
   `post.attachment`s, written first, can use it); every sealed field of the post, its edits and
   its attachments seal under `I`. `keys = {"<kid of I>": [["<audience kid>", "<wrap>"],
@@ -749,6 +767,8 @@ one per (space or none, subject). `card` is sealed and opens to:
   beside the plain hash, and in the member's cards.
 
 ### 4.7 Other accounts' keys
+
+*Stage 2: not signed off. Do not build from this section.*
 
 A device wrapping to account B uses B's current exchange key from `GET /accounts/{id}/keys` (or
 B's account view), and only from a **verified statement** (§4.9): one whose `self` signature
@@ -1128,6 +1148,8 @@ combine. In core, about sixty lines, no dependency.
 
 ### 4.11 Authenticated structure
 
+*Stages 2 and 3: not signed off. Do not build from this section, except its paragraph "Root recipients", which is stage 1 and restates §4.2.*
+
 Ops are not signed as a whole (§3.7), and the server can write any op into any scope. So nothing
 the server alone can write may make a device give a key to someone new, seal for a wider
 audience, or seal under a key the device didn't get from a holder. What decides those is
@@ -1399,6 +1421,8 @@ once per sign-out.
 
 ### 5.3 A new follower or friend gets an audience key
 
+*Stage 2: not signed off. Do not build from this section.*
+
 1. B asks to follow (`POST /follows`, with B's `auth` if B is sealed); A's person accepts and A's
    device writes `follow.accept` (maybe `bucket.assign`), each with `auth`, and in the same push
    `key.grant` of each family's current epoch to B's exchange key (§4.7): `followers`, `friends`
@@ -1418,6 +1442,8 @@ once per sign-out.
 
 ### 5.4 A follower is removed or moves between buckets
 
+*Stage 2: not signed off. Do not build from this section.*
+
 1. Removal (either side ends the follow, or a block): the server stops sending at once and sends
    null views for what B may no longer see.
 2. A's next device writes new epochs of `followers`, of `friends` if B was one, and of each bucket
@@ -1429,6 +1455,8 @@ once per sign-out.
 4. Pending reveals are re-planned by the server as today (D-115); ceilings and prefs change no key.
 
 ### 5.5 Joining and leaving a space
+
+*Stage 3: not signed off. Do not build from this section.*
 
 1. Join: the inviting device calls `POST /spaces/{id}/members` (the server writes `space.join`,
    D-160) and, in the same action, grants: for a joiner with `history`, every epoch it holds
@@ -1461,17 +1489,18 @@ once per sign-out.
    under it D1 had verified when the person chose the sign-out, less what it revokes (§4.2), and
    `recovery` holding the new code's `key.recovery` if one was made; the server drops unused link
    invites. The root's part of a sign-out ends here: nothing is certified again.
-3. D1 starts new epochs of every audience family (empty ones included), the card keys, and every
+3. *(Stages 2 and 3, not signed off.)* D1 starts new epochs of every audience family (empty ones included), the card keys, and every
    space the account is in (`reason: revoke`), with their grants, and restates the account's
-   audiences (§4.11). `P` changes with the root.
-4. Other accounts' devices see the revoking root change (§4.7) and rotate their own audience
+   audiences (§4.11). For stage 1, only this: `P` changes with the root (§4.2).
+4. *(Stages 2 and 3, not signed off.)* Other accounts' devices see the revoking root change (§4.7) and rotate their own audience
    families and card keys the account is in (§4.3, §4.5; open point 8). A space the account is in
    is rotated by the account itself (step 3); any other holder's device writes the successor
    lazily, before its next sealed write there, if none exists yet (§4.11). The server keeps one
    successor per epoch (§4.8), so these never fork.
 5. D3 learns it was signed out at renewal and erases its copy, keys included, at `wipe_at`
-   (D-152). If D1 stops part-way, any remaining device finishes: after any root change, what is
-   not yet stated under the current root is due (§4.11, restatement), whichever step D1 reached.
+   (D-152). The root's part needs no finishing: step 2's op is complete by itself. If D1 stops
+   after it, what stages 2 and 3 add is due on any remaining device that holds the root (§4.11,
+   not signed off).
 6. Before step 2, the sign-out screen offers "Make a new recovery code" (and a new split among
    friends, if set up): a device signed out after the recovery code was made, together with the
    operator, could forge a continuation of the account that a recovering device would take
@@ -1498,9 +1527,16 @@ once per sign-out.
    verifies. A wrap whose root doesn't descend from the anchor is ignored, however well it opens.
    The newest root so reached is the device's; roots before `e₀` come from `prev`, and with them
    everything.
-4. It certifies itself and wraps the root to itself.
+   If the account shows a root newer than the newest so reached and not wrapped to this
+   recovery key (the code was replaced since), the device says "That recovery code was replaced
+   by a newer one" and adopts nothing.
+4. It adds itself under that root: `key.device` for itself and a `key.wrap` to itself (§4.2). It
+   is then the device that added itself; if a rotation it had not seen leaves it out, it is
+   approved with a code or recovers again.
 5. It asks "Sign out your other devices?" (on by default after an admin invite, when they are
-   presumably lost); yes runs §5.6 with `reason: recovery`.
+   presumably lost); yes runs §5.6 steps 1, 2 and 6 with `reason: recovery`, so recovery ends
+   with a new root whose roster is this device, the recovery keys and the devices not signed
+   out (stages 2 and 3 add their steps).
 
 What the anchor doesn't stop: a device signed out after the code was made still holds a signing
 key of the chain, so with the operator (which withholds the real later roots) it could give a
@@ -1509,6 +1545,8 @@ by the root it is made with, or by the next root (§4.2). After an approved rese
 recovery keys get no more wraps and new ones are made, anchored at the reset.
 
 ### 5.8 Recovery with friends (default any 2 of 3)
+
+*Stage 4: not signed off. Do not build from this section.*
 
 Setting up:
 
@@ -1601,6 +1639,8 @@ history pages in over REST as now and is searched as it arrives.
 
 ### 6.2 Notification text
 
+*Stage 2: not signed off. Do not build from this section.*
+
 Rows (`notification.payload`) and pushes carry ids, plain account details (`{id, handle,
 display_name}`) and copies of envelopes the server already holds; devices write the words with
 core templates. `notifier::describe` moves into `chorus_core::notify` (fixtures
@@ -1644,6 +1684,8 @@ associated data binds.
 
 ### 6.3 Other accounts' profiles, directories, front names and posts
 
+*Stage 2: not signed off. Do not build from this section.*
+
 SYNC §4.3 views, built at last. The server pushes privacy-filtered rows with sealed fields over
 the socket (`{"t":"views", "records": [...], "to": view_seq}`), the device stores them, a null
 row evicts. Kinds: `member` (a profile: only the parts the viewer may see, as `profiles.rs`
@@ -1658,12 +1700,16 @@ fields for older code paths and tokens. Friends' posts are kept offline at last.
 
 ### 6.4 Follower front names
 
+*Stage 2: not signed off. Do not build from this section.*
+
 The view stays ids and levels; names, glyphs and avatars come from cards; a state is the
 `value.sealed` envelope the server copied into the entry when the change was queued, so it still
 shows only at a reveal (NOTIFICATIONS §5 rule 10). A rename shows in a follower's current view at
 once instead of at the next reveal; a name reveals nothing about fronting.
 
 ### 6.5 Default handles (D-126)
+
+*Stage 2: not signed off. Do not build from this section.*
 
 The owning account's devices compute every member's default with `chorus_core::handles` (they
 see every name, so collisions resolve as D-126 says) and put the shown handle in the member's
@@ -1694,6 +1740,8 @@ become the **sealed archive**: the account's ops and files as stored, openable w
 which is what moving servers needs.
 
 ### 6.9 API tokens, webhooks, SSE (D-019)
+
+*Stage 4: not signed off. Do not build from this section.*
 
 - Their bodies keep structure plain and content as envelopes.
 - A token created with **content access** (Advanced) gets a second, key part `T` shown once with
@@ -1889,10 +1937,14 @@ readers who left.
 
 ### 9.3 Turning it on for existing data
 
+*Stage 4: not signed off. Do not build from this section.*
+
 §5.1, then E6 seals the history. Between E3 and E6 an account's new writes are sealed and its
 older ones plain.
 
 ### 9.4 Sealing in place (E6)
+
+*Stage 4: not signed off. Do not build from this section.*
 
 `POST /ops/{id}/seal {payload}` and `POST /ops/seal {ops: [{id, payload}]}` (≤ 500): the device
 sends an op's payload with its sealed paths sealed.
@@ -1947,6 +1999,8 @@ sends an op's payload with its sealed paths sealed.
 
 ### 9.5 Backups and the old plain ones
 
+*Stage 4: not signed off. Do not build from this section.*
+
 1. Before E6 runs on the live server: a backup, verified by restoring it into a scratch
    directory (G4's check), and a dry run of the whole seal on a copy of the live database (the
    owner approves the run, D-163).
@@ -1992,19 +2046,58 @@ Record the measurements in NOTES.md; if a budget fails, E1 says what to change b
 | Phase | Work | Done when |
 | --- | --- | --- |
 | **E1** Core | `chorus_core::seal` (classes, coordinates, bound values, AD, Padmé, envelope plan/finish/open/check) and `chorus_core::keys` (keyring, `due` with §4.11's rules, the space chain, recovery code, comparison codes, fingerprints, Shamir, wraps, MAC and signature statements, file layout); `authors` and `attachments` added to `REVISE_IMMUTABLE_FIELDS`; the `seal` feature with the ciphers (aes-gcm 0.10, hkdf 0.12, hmac 0.12, sha2 0.10, p256 0.14 `ecdh`+`ecdsa`+`pkcs8`; all already in the lockfile); wasm exports of the layouts and statements; UniFFI exports of the whole; `web/src/lib/seal/` on WebCrypto; the SW's AD builder and one-level unwrap | Every vector in `fixtures/crypto/` and `fixtures/keys/` passes on Rust, wasm in Node, UniFFI in the Android JVM tests and WebCrypto in vitest (the SW's JS on `ad.json`, `envelope.json`, `wrap.json`, `multi_envelope.json`); the fuzzers generate envelopes and never fail a projection; §10's measurements are in NOTES |
-| **E2** Root and devices | Seal keys registered after redeem, `key.root` with signing keys, `p`, `at`, `self`, `chain`, `mac`, `wraps` (with their own server checks) and `revoked`, adoption by the `prev` chain, re-certification by the certifier, `key.wrap`, `key.device`, `key.recovery {code}`, `key.sealed`; the own-root checks (§4.2); Link with the fragment secret (the QR encoder moved into core); approving an existing device by the typed secret code with its tag and proof; recovery anchored in the code's secret; the new recovery code offered at sign-out, made before the rotation; restatement after a root change by rule (`keys::due`), and only current-root ops counting; setup with the code; restore with the code; sign-out rotation of the root; `op.auth` stored and forwarded; `caps` and the gate | On the emulator and the web against an isolated demo server: a second device links by QR and reads; with both signed out, a third restores with the code; a build without `seal1` gets no envelope and its push is refused; privacy_audit a32, a37, and a47's root and device cases |
-| **E3** Private data | `P` (changing with the root, older values read through `prev`); the internal space's channels and messages under `P` while it has never had a guest (no space epochs); private posts (item keys under `P`), asides, members-only messages, `mentions`, prefs, drafts, stages, front notes, the private names (§2.2), private profile parts, sort keys, sigils, proxy tags; **files** of everything sealed here; `must_seal`/`stale_key`; device-side exports; the server's exports refused for sealed data | A scan of the demo database after writing a private entry, aside, pref, note and photo on a sealed account finds no canary text and no plain file bytes; a device's export equals the server's export of the same data on a plain copy of the account (fixture); privacy_audit a38, a44 |
-| **E4** Views and audiences | Views (§6.3), with `key.audience` filtered for other accounts; audience snapshots with `as_of`; "Only us" for an audience with no authenticated op; new item keys on an edit after a revocation; audience families with `members`, card keys, grants, `keys::due`; `auth` on the ops of §4.11 and on `POST /follows`; restated audiences; cards; posts' item keys; default handles from owning devices; feeds' three values; notifications rendered on devices (Android, web push, inbox) | privacy_audit a33–a35, a42, a46, a47's account cases and the extended reveal property test pass; a friend's profile and posts open offline; a follower's switch notification from a sealed account shows names on Android and in web push |
-| **E5** Spaces | Signed space epochs (start, leave, join without history, revoke) with their `after` and `grants`, grants delivered to every member, the checkpoints (with `gen`) and chain of §4.11, floors, the server's `conflict` and `stale_key` on epochs and grants, invitations opened by the person, lazy successors after another member's revoking change, space card keys, the owner's Seal now with its list, sealed-scope memory, guests, files in spaces | Two accounts chat on an isolated demo with the server holding only ciphertext (scan); a removed member's keys don't open a message written after; a joiner without `history` can't open earlier ciphertext of that epoch; privacy_audit a36, a47's space cases, a49; the chaos test (SYNC §9.3) runs with key ops and envelopes |
-| **E6** Seal in place | `/ops/{id}/seal`, `/ops/seal` with files, `resealed` frames and cursor with the compare, history epochs, projections regenerated, FTS dropped, plain blobs deleted, `secure_delete`, checkpoint and `VACUUM`, `seal-status` with `--scan`, the deletion script | On a copy of the live database: the run completes, the scan finds no plain content for sealed accounts, no free pages and an empty WAL, and lists the rest; a backup taken after is restored and scanned; the owner runs the deletion; privacy_audit a39, a45 |
-| **E7** Friends | `key.recovery {shares}`, `key.share`, requests and releases (`recovery_release` records, their wrap and the subset search), one typed secret code per holder and the `tags` list, the split's own anchor, the recovery order of §5.8 step 7, the request shown and cancellable on the account's own devices | A restore with 2 of 3 friends on a demo; releases open only on the new device; privacy_audit a41, a48 |
-| **E8** Tokens | Content tokens with `key.token`, `chorus-open`, the overlay fragment key, webhooks and SSE with envelopes | A webhook consumer reads a message through the helper; the overlay shows names; revoking the token rotates; privacy_audit a40, a43 |
+| **E2** Root and devices (stage 1) | Seal keys registered after redeem, the call repeatable to add or replace the approval tag; `key.root` with signing keys, `p`, `at`, `self`, `chain`, `mac`, `wraps` and `roster` (with their own server checks), `revoked` and `recovery`; who holds a root (roster and additions) and the rotation's roster (§4.2); adoption by the `prev` chain; `key.wrap`, `key.device` with `link`, `key.recovery {code}`; `keys::due`'s root part (wraps to additions; each device adding again what it added, the Link's maker included); reset roots listed under Sync issues and never adopted; Link with the fragment secret (the QR encoder moved into core); approving a device by the typed secret code with its tag and proof; recovery anchored in the code's secret; the new recovery code offered at sign-out and carried in the rotation's root; setup with the code; restore with the code; sign-out rotation of the root; `caps`, the gate and `welcome.read_only` | On the emulator and the web against an isolated demo server: a second device links by QR and reads; a third links while the second signs a fourth out without having seen the third, and gets the newest root from the Link's maker; with all signed out, a new one restores with the code; a build without `seal1` gets no envelope, its push is refused and its welcome says `upgrade_required`; every stage 1 fixture of §11.2 passes; privacy_audit a32, a37, a57, and a47's root and device cases |
+| **E3** Private data (stage 1) | `P`, changing with the root (older values read through `prev`); the internal space's channels and messages under `P` while it has never had a guest (no space epochs); asides and members-only messages there, `mentions`, prefs, drafts, stages, front notes, the private names (§2.2), profile parts whose audience is private, sort keys, sigils, proxy tags; **files** of everything sealed here; `must_seal` and `stale_key` for `P` by the root's `p`; device-side exports; the server's exports refused for sealed data | A scan of the demo database after writing a private entry, aside, pref, note and photo on a sealed account finds no canary text and no plain file bytes; after a sign-out, older private values still open on the remaining devices and new ones are sealed under the new `P`; a device's export equals the server's export of the same data on a plain copy of the account (fixture); privacy_audit a38, a44 |
+| **E4** Views and audiences (stage 2) | `op.auth` stored and forwarded; only current-root ops counting; private posts (item keys under `P`) with the other posts; Views (§6.3), with `key.audience` filtered for other accounts; audience snapshots with `as_of`; "Only us" for an audience with no authenticated op; new item keys on an edit after a revocation; audience families with `members`, card keys, grants, `keys::due`; `auth` on the ops of §4.11 and on `POST /follows`; restated audiences; cards; posts' item keys; default handles from owning devices; feeds' three values; notifications rendered on devices (Android, web push, inbox) | privacy_audit a33–a35, a42, a46, a47's account cases and the extended reveal property test pass; a friend's profile and posts open offline; a follower's switch notification from a sealed account shows names on Android and in web push |
+| **E5** Spaces (stage 3) | `key.sealed`; an internal space's own epochs from its first guest; Signed space epochs (start, leave, join without history, revoke) with their `after` and `grants`, grants delivered to every member, the checkpoints (with `gen`) and chain of §4.11, floors, the server's `conflict` and `stale_key` on epochs and grants, invitations opened by the person, lazy successors after another member's revoking change, space card keys, the owner's Seal now with its list, sealed-scope memory, guests, files in spaces | Two accounts chat on an isolated demo with the server holding only ciphertext (scan); a removed member's keys don't open a message written after; a joiner without `history` can't open earlier ciphertext of that epoch; privacy_audit a36, a47's space cases, a49; the chaos test (SYNC §9.3) runs with key ops and envelopes |
+| **E6** Seal in place (stage 4) | `/ops/{id}/seal`, `/ops/seal` with files, `resealed` frames and cursor with the compare, history epochs, projections regenerated, FTS dropped, plain blobs deleted, `secure_delete`, checkpoint and `VACUUM`, `seal-status` with `--scan`, the deletion script | On a copy of the live database: the run completes, the scan finds no plain content for sealed accounts, no free pages and an empty WAL, and lists the rest; a backup taken after is restored and scanned; the owner runs the deletion; privacy_audit a39, a45 |
+| **E7** Friends (stage 4) | `key.recovery {shares}`, `key.share`, requests and releases (`recovery_release` records, their wrap and the subset search), one typed secret code per holder and the `tags` list, the split's own anchor, the recovery order of §5.8 step 7, the request shown and cancellable on the account's own devices | A restore with 2 of 3 friends on a demo; releases open only on the new device; privacy_audit a41, a48 |
+| **E8** Tokens (stage 4) | Content tokens with `key.token`, `chorus-open`, the overlay fragment key, webhooks and SSE with envelopes | A webhook consumer reads a message through the helper; the overlay shows names; revoking the token rotates; privacy_audit a40, a43 |
 
 ### 11.2 Fixtures (`fixtures/crypto/`, `fixtures/keys/`, `fixtures/notify/`)
 
 Each vector fixes its keys, nonces, ephemeral keys and randomness, so every platform must produce
 the same bytes. Private keys are given as PKCS#8 and as JWK (WebCrypto imports either), public keys
 as SPKI.
+
+**Stage 1's fixtures** (what E2 and E3 must pass; the rest below are later stages', and E1's are
+built). In `fixtures/keys/`, one file per group, each case a JSON object with its inputs, the
+exact bytes of every statement it makes and the expected result:
+
+- `root.json`: `key.root` records of epochs 1, 2 and a reset: the root fields, `self`
+  (`root-self`), `chain` (`root`), `mac` over the root fields, the roster and `revoked` (empty,
+  and with two names), a `recovery` entry with its own MAC; refused: a roster whose names differ
+  from `wraps` or are out of order, a `wraps` name that `revoked` names, a `mac` made without the
+  roster, a `recovery` entry whose rid is not in `wraps`.
+- `roster.json`: who holds root e (its roster and its verified additions); the roster of e + 1
+  computed from them less what is revoked; a sign-out whose addition written after the person
+  chose it is left out; a roster or `revoked` read from a record not on the adopted chain
+  ignored; an addition under an older root ignored; the writing device always in; a lone device
+  rotating and holding the new root.
+- `adopt.json`: a device that missed two rotations walks `prev` 3 → 2 → 1 and adopts 3 from
+  root 3's wrap alone; a walk ending at another root, or through a record that differs from one
+  it saw, refused; a `reset` root listed and not adopted, the device's writes unchanged; a device
+  in no roster of a newer root publishing its approval tag.
+- `link.json`: the `chorus-linked/1` statement's bytes and its tag; the maker recognising its
+  linked device in a `key.device` under e that root e + 1 left out, and writing `key.device` and
+  `key.wrap` under e + 1; a `key.device` under e with no `link`, or a `link` over another seal
+  key or device id, added by nobody; a device the maker added left out of a later roster added
+  again, and a revoked one not.
+- `approve.json`: from fixed `a`: the 16 characters, `Ka`, the `approve` tag and the `proof`;
+  decoding with case and I/L/O aliases; a record with another seal key, device id or account
+  refused; a proof over another root kid or signing key refused; the approver writing
+  `key.device` and `key.wrap` with `proof`.
+- `recovery.json`: a recovery secret (layout of §4.9) under `Krec`; the code key carried in the
+  first root's `recovery`; a recovering device given the genuine wrapped private half and a root
+  chain from the anchor accepts it; the genuine private half with a substituted root (its own
+  `self`, a valid wrap to the recovery key) refused; a root that chains from the anchor but whose
+  wrap opens to another kid refused; a code replaced at a sign-out, inside that root, and the
+  old code then reaching no root after it.
+- In `fixtures/crypto/` (E1's files, extended): `mac.json` for the purposes `root` (now with the
+  roster), `device` and `recovery`; `sig.json` for `root` and `root-self`; the `chorus-linked/1`
+  tag with them as `linked`.
+
+Every other fixture below is stage 2, 3 or 4's and changes with those stages.
 
 `fixtures/crypto/`:
 
@@ -2076,16 +2169,14 @@ as SPKI.
   audiences, the checkpoints again, and `revoked`), a sign-out whose writer stopped right after
   its root, finished by another device from the same rule; a post edited after a rotation (its
   audience written again first, from the verified copy); a device's own op under the older root
-  that still wins, written again by it, and another device's not written again by anyone; a
-  device certified under root 1 and missed by two rotations, certified again and wrapped root 3
-  by its certifier only; another member's revoking change above its floor, with the successor
-  written before the next sealed write; a recovery rid wrapped by a root with no `key.recovery`
-  ("Finish setting up your recovery code"); reset; card delivery inputs; and each forged input
+  that still wins, written again by it, and another device's not written again by anyone;
+  another member's revoking change above its floor, with the successor
+  written before the next sealed write; reset; card delivery inputs; and each forged input
   of a47 (unauthenticated accept, assign or audience change; an op under an old root; a join
   without a holder's grant; a space epoch or grant signed by a non-holder or below its signer's
   floor; `key.recovery` or `key.token` without a valid MAC; a `reset` root seen by a device holding
-  a root; a certificate under an old root for a device no remaining device certified; a revoked
-  device the server lists as active) giving no grant, wrap or seal.
+  a root; a `key.device` under an old root, written after the next root, for a device nobody
+  added; a revoked device the server lists as active) giving no grant, wrap or seal.
 - `chain.json`: other accounts' root chains accepted and refused (§4.7): a genuine signing key
   with a substituted exchange key refused (its `self` fails), a second statement for a pinned
   epoch refused, a space epoch signed by epoch 1's key verified after the signer rotated to epoch
@@ -2114,8 +2205,9 @@ as SPKI.
   applied and the loser and every other holder adopt it from the record alone; a second live
   successor of one space epoch refused `conflict`, and a space epoch or grant signed under an
   older root refused `stale_key`; a device writing no checkpoint for its own epoch before the
-  server acknowledges it; a newly linked device that finds a root newer than its Link's asking
-  for approval instead of certifying itself.
+  server acknowledges it; a newly linked device that finds a root newer than its Link's writing
+  its `key.device` under the Link's root, asking for approval, and added by the Link's maker
+  first.
 
 `fixtures/notify/describe.json`.
 
@@ -2124,6 +2216,9 @@ UniFFI (Android JVM tests through the host DLL, NOTES), and the SW's JS (the fil
 §6.2).
 
 ### 11.3 privacy_audit cases to add
+
+Stage 1: E2 adds a32, a37, a57 and a47's root and device cases (a `key.recovery` without a valid
+MAC, a `reset` root); E3 adds a38 (for `P`) and a44. The rest are later stages'.
 
 - a32 No root, exchange-private, audience or space secret is readable from the server's data:
   every one is wrapped (scan the key tables against the test's own keys).
