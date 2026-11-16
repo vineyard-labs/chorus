@@ -29,6 +29,7 @@ export type Envelope = EnvelopeK | EnvelopeW;
 const KID_LEN = 16;
 const TAG_LEN = 16;
 const NONCE_LEN = 12;
+const KEY_LEN = 32;
 const KEY_WRAP_LEN = NONCE_LEN + 32 + TAG_LEN;
 const ENVELOPE_KEYS = new Set(['$s', 'c', 'k', 'n', 'w']);
 
@@ -200,7 +201,10 @@ export async function openEnvelope(input: OpenInput): Promise<unknown> {
     // §3.5: the first wrap under a key we hold that opens decides; a failed one is skipped
     for (const index of at) {
       try {
-        opened = await unwrapSecret(held[index], wrap.wrap, 'env', `key:${wrap.kidText}`, ad);
+        const secret = await unwrapSecret(held[index], wrap.wrap, 'env', `key:${wrap.kidText}`, ad);
+        // a wrap that opens but does not carry a 32-byte content key is skipped, as core does
+        if (secret.length !== KEY_LEN) continue;
+        opened = secret;
         break;
       } catch (e) {
         if (!(e instanceof SealError) || e.code !== 'open_failed') throw e;

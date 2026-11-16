@@ -309,6 +309,8 @@ export async function openW(envelope: unknown, keys: Bytes[], ad: Bytes): Promis
         if (err instanceof SwError && err.code === 'open_failed') continue;
         throw err;
       }
+      // a wrap that opens but carries no 32-byte content key is skipped, as core does
+      if (content.length !== 32) continue;
       const k = await hkdfLabel(content, 'chorus/v1/seal');
       return openValue(await aesOpen(k, e.nonce, e.ct, ad));
     }

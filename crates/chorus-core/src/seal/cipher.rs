@@ -64,16 +64,31 @@ pub fn seal_w(
 }
 
 /// Open an envelope with the keys a reader holds (`held` maps a 16-byte kid to its key). For a
-/// `w` envelope the first listed key the reader holds is used. Returns the value's canonical
-/// JSON text, unpadded.
+/// `w` envelope every wrap under a key the reader holds is tried in list order and the first one
+/// that opens (and yields a 32-byte content key) decides; a wrap that fails to open is skipped
+/// (§3.5). `NoKey` when none of the named keys is held, `OpenFailed` when one is and none opened.
 pub fn open(env: &Envelope, held: impl Fn(&[u8; KID_LEN]) -> Option<[u8; KEY_LEN]>, ad: &[u8]) -> Result<Vec<u8>> {
     let content = match &env.sealer {
         Sealer::Key(kid) => held(kid).ok_or(Error::NoKey)?,
         Sealer::Wraps(wraps) => {
-            let (key, w) = wraps.iter().find_map(|(kid, w)| held(kid).map(|k| (k, w))).ok_or(Error::NoKey)?;
-            let to = key_to(&key);
-            let d = unwrap(&key, w, WrapFor { what: ENV_WHAT, to: &to, context: ad })?;
-            <[u8; KEY_LEN]>::try_from(d.as_slice()).map_err(|_| Error::OpenFailed)?
+            let mut held_one = false;
+            let mut opened = None;
+            for (kid, w) in wraps {
+                let Some(key) = held(kid) else { continue };
+                held_one = true;
+                let to = key_to(&key);
+                let Ok(d) = unwrap(&key, w, WrapFor { what: ENV_WHAT, to: &to, context: ad }) else {
+                    continue; // a corrupt or wrong-AD wrap is skipped, never fatal by itself
+                };
+                let Ok(content) = <[u8; KEY_LEN]>::try_from(d.as_slice()) else { continue };
+                opened = Some(content);
+                break;
+            }
+            match opened {
+                Some(content) => content,
+                None if held_one => return Err(Error::OpenFailed),
+                None => return Err(Error::NoKey),
+            }
         }
     };
     let padded = aes_open(&hkdf(&content, Label::Seal), &env.nonce, ad, &env.ct)?;
@@ -153,6 +168,16 @@ mod tests {
         assert_eq!(open(&back, held_in(&[[7; 32]]), b"ad").unwrap_err(), Error::NoKey);
         // the wrap is bound to the envelope's AD
         assert_eq!(open(&back, held_in(&[S]), b"ae").unwrap_err(), Error::OpenFailed);
+        // holding both keys: a corrupt first-listed wrap is skipped, the second one opens
+        let mut corrupt = back.clone();
+        let Sealer::Wraps(ws) = &mut corrupt.sealer else { panic!("a w envelope") };
+        ws[0].1[20] ^= 1;
+        assert_eq!(open(&corrupt, held_in(&[S, T]), b"ad").unwrap(), b"[]");
+        // ... and when no held wrap opens it is open_failed, not no_key
+        let Sealer::Wraps(ws) = &mut corrupt.sealer else { panic!("a w envelope") };
+        ws[1].1[20] ^= 1;
+        assert_eq!(open(&corrupt, held_in(&[S, T]), b"ad").unwrap_err(), Error::OpenFailed);
+        assert_eq!(open(&corrupt, held_in(&[[7; 32]]), b"ad").unwrap_err(), Error::NoKey);
         let dup = [aud[0], aud[0]];
         assert!(seal_w(&[9; 32], &[3; 12], &dup, b"ad", b"1").is_err());
     }
