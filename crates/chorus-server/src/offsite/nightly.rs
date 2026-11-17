@@ -410,6 +410,19 @@ pub async fn check(cfg: &Config, object: Option<&str>) -> anyhow::Result<Check> 
 /// then rename it to `into`. A failure leaves `into` (which must not exist) alone: only the staging
 /// directory this run created is removed.
 pub async fn restore(cfg: &Config, identity_file: &Path, into: &Path, object: Option<&str>) -> anyhow::Result<Verdict> {
+    restore_named(cfg, identity_file, into, object, None).await
+}
+
+/// [`restore`], with the staging and temporary names fixed by `suffix` when a test needs to force a
+/// collision. Production always passes `None` and gets a random suffix.
+#[doc(hidden)]
+pub async fn restore_named(
+    cfg: &Config,
+    identity_file: &Path,
+    into: &Path,
+    object: Option<&str>,
+    suffix: Option<&str>,
+) -> anyhow::Result<Verdict> {
     let offsite = &cfg.offsite;
     ensure!(offsite.configured(), "offsite backups are not configured");
     let identity = crypto::identity(&std::fs::read_to_string(identity_file).context("reading the identity file")?)?;
@@ -454,8 +467,14 @@ pub async fn restore(cfg: &Config, identity_file: &Path, into: &Path, object: Op
     // is renamed to the target only when every check has passed.
     let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
-    let temporary = parent.join(format!("chorus-offsite-{:08x}.age", rand::random::<u32>()));
-    let staging = parent.join(format!("chorus-offsite-{:08x}.part", rand::random::<u32>()));
+    let suffix = suffix.map(str::to_string).unwrap_or_else(|| format!("{:08x}", rand::random::<u32>()));
+    let temporary = parent.join(format!("chorus-offsite-{suffix}.age"));
+    let staging = parent.join(format!("chorus-offsite-{suffix}.part"));
+    // Both names are acquired exclusively, and the guards remove only what this run made: a name
+    // that already exists refuses the restore instead of being truncated or (worse) deleted.
+    let _temporary = OwnedFile::acquire(&temporary).map_err(|error| {
+        anyhow::anyhow!("the temporary ciphertext path is not free ({}): {error}", temporary.display())
+    })?;
     let download = download_to(&client, &key, &temporary).await;
     let outcome = match download {
         Ok((bytes, sha)) => {
@@ -465,36 +484,68 @@ pub async fn restore(cfg: &Config, identity_file: &Path, into: &Path, object: Op
                 lines.push("its SHA-256 or size does not match the manifest".into());
                 Err(anyhow::anyhow!("the object's hash does not match its manifest"))
             } else {
-                match restore_file(&identity, &temporary, &staging, &manifest, &mut lines) {
-                    Ok(()) => {
-                        // The target must still be absent: never merge into, or replace, a
-                        // directory that appeared while the restore was running.
-                        if target.exists() {
-                            Err(anyhow::anyhow!(
-                                "the restore destination appeared while restoring: {}",
-                                target.display()
-                            ))
-                        } else {
-                            std::fs::rename(&staging, &target)
-                                .with_context(|| format!("renaming {} to {}", staging.display(), target.display()))
-                        }
+                let staging_guard = OwnedDir::acquire(&staging).map_err(|error| {
+                    anyhow::anyhow!("the staging directory is not free ({}): {error}", staging.display())
+                })?;
+                let outcome = restore_file(&identity, &temporary, &staging, &manifest, &mut lines).and_then(|()| {
+                    // The target must still be absent: never merge into, or replace, a directory
+                    // that appeared while the restore was running.
+                    if target.exists() {
+                        Err(anyhow::anyhow!("the restore destination appeared while restoring: {}", target.display()))
+                    } else {
+                        std::fs::rename(&staging, &target)
+                            .with_context(|| format!("renaming {} to {}", staging.display(), target.display()))
                     }
-                    Err(error) => Err(error),
-                }
+                });
+                drop(staging_guard); // removes the staging tree unless the rename took it
+                outcome
             }
         }
         Err(error) => Err(error),
     };
-    let _ = std::fs::remove_file(&temporary);
     let ok = outcome.is_ok();
     if let Err(error) = outcome {
         lines.push(format!("failed: {error}"));
-        // Only the staging directory this run created: never the target, and never its parent.
-        if staging.is_dir() {
-            let _ = std::fs::remove_dir_all(&staging);
-        }
     }
     Ok(Verdict { object: key, ok, lines })
+}
+
+/// Create a file exclusively (fails if anything is at the path).
+fn create_exclusive_file(path: &Path) -> std::io::Result<()> {
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.sync_all()
+}
+
+/// A file this run created; removed when it goes out of scope.
+struct OwnedFile(PathBuf);
+
+impl OwnedFile {
+    fn acquire(path: &Path) -> std::io::Result<OwnedFile> {
+        create_exclusive_file(path)?;
+        Ok(OwnedFile(path.to_path_buf()))
+    }
+}
+
+impl Drop for OwnedFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A directory this run created; removed (only it, never a parent) when it goes out of scope.
+struct OwnedDir(PathBuf);
+
+impl OwnedDir {
+    fn acquire(path: &Path) -> std::io::Result<OwnedDir> {
+        std::fs::create_dir(path)?;
+        Ok(OwnedDir(path.to_path_buf()))
+    }
+}
+
+impl Drop for OwnedDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn restore_file(
@@ -506,7 +557,7 @@ fn restore_file(
 ) -> anyhow::Result<()> {
     let file = File::open(ciphertext)?;
     let mut reader = crypto::decrypt_reader(identity, Box::new(file))?;
-    let names = set::read_tar(&mut reader, into)?;
+    let names = set::read_tar_into(&mut reader, into)?;
     lines.push(format!("decrypted and unpacked {} files", names.len()));
     let database = into.join("snapshot/chorus.db");
     ensure!(database.is_file(), "the archive has no snapshot/chorus.db");

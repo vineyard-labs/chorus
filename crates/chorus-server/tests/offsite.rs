@@ -1125,3 +1125,49 @@ async fn a_completion_error_that_echoes_credentials_is_scrubbed() {
     assert!(text.contains("AccessDenied"), "the code still explains the failure: {text}");
     assert_eq!(stand.open_uploads(), 0, "a failed completion aborts the upload");
 }
+
+#[tokio::test]
+async fn a_preexisting_staging_or_temp_name_is_never_reused_or_removed() {
+    // The random names are fixed for this test so a collision can be forced (the module reads this
+    // only when a test sets it).
+    let stand = StandIn::start().await;
+    let dir = test_dir("collide");
+    let mut cfg = seeded(&dir.0);
+    let identity = dir.0.join("offsite.key");
+    let public = offsite::keygen(&identity).unwrap();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let snapshot = backup::create(&cfg, None).unwrap();
+    offsite::run_nightly(&cfg, &snapshot).await;
+    let suffix = "c0111de0";
+    let into = dir.0.join("restored");
+    let parent = dir.0.clone();
+
+    // a pre-existing staging directory is refused and left exactly as it was
+    let staging = parent.join(format!("chorus-offsite-{suffix}.part"));
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join("keep.txt"), b"keep").unwrap();
+    let error = offsite::restore_named(&cfg, &identity, &into, None, Some(suffix)).await.unwrap_err();
+    assert!(format!("{error:#}").contains("staging directory is not free"), "{error:#}");
+    assert_eq!(
+        std::fs::read(staging.join("keep.txt")).unwrap(),
+        b"keep",
+        "a directory this restore did not make is left alone"
+    );
+    assert!(!into.exists());
+
+    // a pre-existing temporary ciphertext path is refused and left alone
+    std::fs::remove_dir_all(&staging).unwrap();
+    let temporary = parent.join(format!("chorus-offsite-{suffix}.age"));
+    std::fs::write(&temporary, b"not ours").unwrap();
+    let error = offsite::restore_named(&cfg, &identity, &into, None, Some(suffix)).await.unwrap_err();
+    assert!(format!("{error:#}").contains("temporary ciphertext path is not free"), "{error:#}");
+    assert_eq!(std::fs::read(&temporary).unwrap(), b"not ours", "a file this restore did not make is left alone");
+    assert!(!into.exists());
+    let leftovers = std::fs::read_dir(&parent)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("chorus-offsite-"))
+        .count();
+    assert_eq!(leftovers, 1, "only the file this test made remains");
+    std::fs::remove_file(&temporary).unwrap();
+}

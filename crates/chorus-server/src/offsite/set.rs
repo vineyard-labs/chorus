@@ -195,9 +195,17 @@ pub fn allowed_name(name: &str) -> bool {
 
 /// Unpack a tar stream into `into`, a directory this function creates (so it must not exist yet).
 /// Only the names [`allowed_name`] accepts are written, each once. Returns the entry names.
-pub fn read_tar(mut input: impl Read, into: &Path) -> anyhow::Result<Vec<String>> {
+pub fn read_tar(input: impl Read, into: &Path) -> anyhow::Result<Vec<String>> {
     ensure!(!into.exists(), "the restore destination already exists: {}", into.display());
     std::fs::create_dir(into).with_context(|| format!("creating the restore directory {}", into.display()))?;
+    read_tar_into(input, into)
+}
+
+/// Unpack into a directory the caller created exclusively; it must be empty. Used by the owner's
+/// restore, which owns the directory and must never write into someone else's.
+pub fn read_tar_into(mut input: impl Read, into: &Path) -> anyhow::Result<Vec<String>> {
+    ensure!(into.is_dir(), "the restore directory is not a directory: {}", into.display());
+    ensure!(std::fs::read_dir(into)?.next().is_none(), "the restore directory is not empty: {}", into.display());
     let mut names = Vec::new();
     loop {
         let mut block = [0u8; BLOCK];

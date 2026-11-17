@@ -31,7 +31,7 @@ pub mod sigv4;
 
 pub use nightly::{
     Check, MAX_BUFFERED, Verdict, blocking_jobs, check, check_due, hash_jobs, keygen, reset_blocking_jobs, restore,
-    run_check, run_nightly, upload,
+    restore_named, run_check, run_nightly, upload,
 };
 
 use std::io::Write;
