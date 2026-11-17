@@ -282,7 +282,14 @@ chorus-server migrate                   # run pending schema migrations (also au
   `CARGO_PROFILE_DEV_DEBUG=line-tables-only`, `CARGO_PROFILE_TEST_DEBUG=line-tables-only` and
   `CARGO_INCREMENTAL=0` to limit disk use.
 
-### Load mode (G1; D-164)
+- A fresh checkout needs the generated core inputs before `scripts/verify.py`'s web and Android
+  stages: `npm ci` in `web/` and `pwsh scripts/build-web-core.ps1` (the wasm package the web bundle
+  imports from `web/src/lib/core/pkg`), and `pwsh scripts/build-android-core.ps1` (cargo-ndk native
+  libs plus the UniFFI Kotlin bindings the Android app compiles against; needs `cargo-ndk`, the two
+  Android Rust targets and an NDK - the script finds `ANDROID_NDK_HOME`, `NDK_HOME`, or the SDK's
+  `ndk`). Both write into gitignored directories, so a clean checkout has neither; without them the
+  stages fail on a missing package rather than on a real regression. `--changed` skips both stages
+  unless the change can affect them (D-118).
 
 G2's full mode repeats b/d across eight empty-replica connections of the newly enrolled heavy
 device (`CHORUS_LOAD_REST_TRIALS`, small mode defaults to one). REST uses eight concurrent samplers
