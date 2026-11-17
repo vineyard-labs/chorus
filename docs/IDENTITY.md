@@ -28,7 +28,10 @@ Words used below:
   switched".
 - **Here**: in Body's `access` pool (§1.4): the layers whose members' private chats show. Today
   that is Fronting and Co-conscious, hard-coded (`chat-list.ts` `hereIn`, `ChatOrganize.here`,
-  `search_view::CurrentView::new`).
+  `search_view::CurrentView::new`); with D-260 its default is the account's fronting layers.
+- **Fronting layers** (D-260): the layers that count as "fronting", an account setting naming
+  layers (pref `identity.fronting_layers`, §3.2), default Fronting and Co-conscious. Member
+  counts, the fronting list and the default `chat_alerts` and `access` pools read it (§1.4).
 - **Edge**: one directed pair of the account's own members carrying one effect, made from a
   relation row (§5.3).
 - **Counted**: who counts for an effect after edges are applied (stage 3).
@@ -183,6 +186,7 @@ pub struct Group { pub id: String, pub kind: GroupKind, pub parent: Option<Strin
     pub members: Vec<String> }                   // present memberships, by member id
 pub struct State { pub id: String, pub deleted: bool, pub composition: Vec<blend::Dated> } // no audience: never shown to others
 pub struct Prefs { pub hide_private: bool,      // `chat.hide_private`, on unless false
+    pub fronting_layers: Vec<String>,           // `identity.fronting_layers` (D-260, §1.4); absent → ["front", "cocon"]
     pub member_subsystem: BTreeMap<String, (Option<String>, Hlc)>,  // fallback, §5.6
     pub chat_exclude: BTreeMap<String, Vec<String>> }             // §5.7
 
@@ -264,6 +268,7 @@ pub type Pool = Vec<(String, Vec<Reason>)>;
 
 pub struct Counted {
     pub here: Pool,                                  // Body's `access` pool, recorded
+    pub fronting: Pool,                              // Body's recorded entries in the fronting layers (§1.4, D-260)
     pub edges: BTreeMap<Effect, Vec<Edge>>,          // after priority resolution (§5.3)
     pub shown: Pool,                                 // own display: here, then `shown` edges
     pub present: BTreeMap<String, Pool>,             // purpose → its pool
@@ -316,9 +321,33 @@ every purpose off. In the table, an edge x → y carries the effect.
 | `posts` | x's profile lists y's posts beside its own | profile journal (own devices; others only for posts they can read and relations they may see) | post audiences |
 
 The `access` pool is a D-085 purpose on Body: `purpose_layers.access`, missing or null meaning
-Fronting and Co-conscious, `[]` nobody, like `mentions`, `reading` and `chat_alerts`.
+the account's fronting layers (below), `[]` nobody, like `mentions`, `reading` and `chat_alerts`.
 `front_system::CHANNEL_PURPOSES` gains it, so it keeps that default instead of the "nobody" an
 unknown purpose gets. Today's three hard-coded readers become readers of this pool.
+
+**What counts as fronting (D-260).** The pref `identity.fronting_layers` names the layers whose
+members count as fronting; absent (an account that never set it) or null, it is
+`["front", "cocon"]`, today's answer. Stage 2 reads it in exactly three places, all on recorded
+presence:
+
+- `Counted.fronting`: Body's effective entries (members only, held ops left out) that sit in at
+  least one fronting layer, in Body's entry order. **Member counts** ("3 fronting") and the
+  **fronting list** (the member list's fronting section and badge) read this pool and nothing
+  else, on every client; Android's count of every layer goes.
+- The default of `chat_alerts`: a front with no explicit `purpose_layers.chat_alerts` selects
+  the fronting layers instead of the hard-coded Fronting and Co-conscious, so "only while
+  fronting" alerts follow the same choice. The server's unconfigured fallback
+  (`activity.rs::fronting`, §2) reads the same layers.
+- The default of `access`, because "here" is D-098's "fronts or is co-conscious" (the rule this
+  setting generalizes): a member counted as fronting has their private chats shown.
+
+An explicit per-front `purpose_layers.<purpose>` still wins over the setting, as D-085's
+per-front selection (an Advanced choice). `mentions`, `reading` and `authorship` keep their own
+legacy defaults: D-260 names counts, the list and chat alerts, and `access` is included only
+because "here" is defined as fronting. The front card, switcher, profile layer names and
+follower views still show the front exactly as switched, every layer (D-102); D-260 changes who
+is *counted* as fronting, never what is shown. A layer id in the setting that the account does
+not define selects nobody; the setting never maps a custom layer to a role by name (D-085).
 
 ### 1.5 Reasons
 
@@ -507,7 +536,7 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 
 | Where (today) | What it decides today | Replaced by | Must not change |
 | --- | --- | --- | --- |
-| core `front_system::System::resolve` | effective presence per front, follow state, purpose pools | stage 2 (`presence::resolve` wraps it) | D-080 following, sticky overrides, front-cycle cut by (clock, id); D-085 legacy defaults; custom layers never mapped to roles |
+| core `front_system::System::resolve` | effective presence per front, follow state, purpose pools | stage 2 (`presence::resolve` wraps it) | D-080 following, sticky overrides, front-cycle cut by (clock, id); D-085 legacy defaults, except that `chat_alerts` and `access` default to the fronting layers (D-260, equal to today until the pref is set); custom layers never mapped to roles |
 | core `front_system::purpose_members` | members of one purpose pool | stage 3 `present[purpose]` | groups/states are not members; deleted front reaches nobody |
 | core `speaker::default_speaker_for_front`, `default_speaker` | default author | stage 3 `present[authorship]` into the same `SpeakerContext` | D-103 modes; person's self member; an explicit empty pool selects nobody (FRONTS "Model boundary") |
 | core `reading::readers_for_front`, `readers` | who a read marks | stage 3 `present[reading]` | own members only, front order, account row first |
@@ -521,10 +550,10 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 | server `perms::write_denied` | calls `private_chat` in `dm` spaces | unchanged gate | D-155 |
 | server `search_view::CurrentView::channel` | current-front search, cards, blob reads | stage 4 `ChatAccess.visible`, using Body's resolved `present[access]` | never Read as (D-155); malformed membership never unrestricted (UI11b) |
 | server `search_view::CurrentView::audience`, `selection`, `message_sql`; `search.rs` author filter | message `members` audiences and `from:` | lineage-read audience ids (Current), matched only against lineage-read recorded front/cocon; author ids use Record at message time; identical mapping before SQL LIMIT and in context/card guards | never `see` or `present` expansion; no cross-account asides; callers `search.rs`, `blobs.rs`, `webhooks.rs` keep the same guard |
-| server `activity.rs` (`kept_to`, `member_rule`, `fronting`) | `member_dm` pings | stage 4 `kept` + stage 3 `present[chat_alerts]` at the message's time | D-098 rule defaults; D-147 only what sync would send; D-085 configuration at message time |
+| server `activity.rs` (`kept_to`, `member_rule`, `fronting`) | `member_dm` pings | stage 4 `kept` + stage 3 `present[chat_alerts]` at the message's time, its default the fronting layers (D-260) | D-098 rule defaults; D-147 only what sync would send; D-085 configuration at message time |
 | server `activity.rs` `kept_to(…).first()` | title "· for Kai", `reply_as` | first listed member, through lineage | D-098 wording |
 | server `activity::mentioned`, `fronting_at` (`@front`) | who `@front` reaches | stage 3 `present[mentions]` at message time | mentions rule (R22.3) |
-| server `fronts::purpose_members` | D-085 pools at a time | stage 3 | legacy accounts read `front_interval` front/cocon |
+| server `fronts::purpose_members` | D-085 pools at a time | stage 3 | legacy accounts read `front_interval` in the fronting layers (front/cocon until `identity.fronting_layers` is set, D-260) |
 | server `messages::default_author` | REST default author | stage 3 `present[authorship]` | explicit empty selects nobody |
 | server `notifier::front_presence`, `queue_front_change`, `policies`, `changes_policy` | follower views and reveals | stage 3 `one_shown_external` per follower (`Reveal`), blend policies, `stuck` on entries; more kinds re-plan (§10.2) | D-016, D-084, D-115, D-159 timing |
 | server `space_fronts::view_now`, `on_change`, `process_due` (from `notifier::process_due`, run by `app/jobs.rs`), `list` (`GET /spaces/{id}/fronts`, `app/http.rs`) | space front views, one shared row per (space, account) | as the row above, default ceiling; identity content from the per-space revision of §10.2 | NOTIFICATIONS §5 rule 11; D-160 timing |
@@ -540,23 +569,31 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 | server `app/http.rs` front routes, `app/sync.rs` live front SSE; `webhooks.rs` front events; `app/jobs.rs` due jobs | current/front event delivery and scheduled reveals | owner current through `api_data`; jobs release §10.2 snapshots | follower events never contain owner current or unreleased identity revisions |
 | server `activity.rs` `poll_nudge`, `named_front_text`, `own_switch_text`, inline `notify_chat.reply_as_mentioned` branch | poll reminders, own switch text, reply member | lineage/count grouping; held-filtered stage 2 (own display may use `shown`); unique active mapped reply member only if `may_speak`, else no suggested reply | external text uses released cards; server still validates inline replies; `reply_as_mentioned` is a pref branch, not a function |
 | Android `data/Subsystems.kt` `including` | D-110 chat membership | stage 4 through UniFFI | recursion, never upward, active only |
+| Android `data/Subsystems.kt` `groupOf`, `memberOf`, `parts`, `containers`, `wouldLoop`, `groupPayload`, `unlinkedGroups` (D7) | a member's subsystem link, its parts and containers, the Basic loop refusal, the link payload, unlinked groups; `MemberDirectory` and `SubsystemSheet` depend on them | Contains rows (§5.6) with the pref as fallback; `wouldLoop` asks the resolver's composition and Contains graph | D-092 refusal of loops in Basic; the pref fallback and dual write of §3.6 |
 | Android `data/Subsystems.kt` `expand` (via `ChatPresentation.aligned`) | bubble side | stage 4 `side` | D-102/D-103: anyone inside a speaker that is a subsystem |
 | Android `data/ChatOrganize.kt` `privateVisible`, `shown` | which chats show | stage 4 + the built-in view rule (§9.6) | D-097 Read as; D-098 never by Read as, ignores `hide_private` |
-| Android `data/SearchVisibility.kt`, `data/ChatManage.kt` `sides`, `ui/ChatDetails.kt` | search, chat sides, Chat info | stage 4 | as above |
+| Android `data/SearchVisibility.kt` `visible`, `context` (D7) | local search results and context | stage 4 `ChatAccess.visible`; message audiences as `ChatVisibility.memberVisible` with the **space's own kind** | today it applies `memberVisible(…, "internal", …)` in every space; owner default: search matches the chat, so a D-098 or shared-space chat is judged by its kind (a deliberate fix, fixture `contains/` search cases) |
+| Android `data/ChatManage.kt` `sides`, `inheritedSides` (D7); `ui/ChatDetails.kt` | chat sides, the sides a thread inherits, Chat info | stage 4 | as above; a thread is as private as its parent's channel (§1.2 `thread_parent_channel`) |
 | Android `data/ChatSpeaker.kt`, `data/ReadTracking.kt` | speakers, readers | stage 3 `present` | as core |
 | Android `data/ProfilePresentation.kt` `frontStatus` | "Fronting" on a profile | stage 3 `shown` | D-102: no "fronting with" until a `shown` edge exists |
 | Android `ui/Members.kt`, `ui/MemberProfile.kt`, `ui/SubsystemSheet.kt`, `data/MemberDirectory.kt` | subsystem labels, parts, linking | Contains rows (§5.6) with the pref as fallback | D-092 refusal of loops in Basic flows |
+| Android `data/MemberDirectory.kt` `frontingIds`, `counts`, `candidates` (D7) | who is fronting, member counts, picker candidates | `Counted.fronting` (§1.4, D-260); candidates through the Contains rows | `frontingIds` counts **any** layer today; D-260 replaces that with the account's fronting layers (default Fronting and Co-conscious), the one deliberate change on this row |
 | Android `widget/QuickSwitchWidget.kt`, `data/Front.kt` `tap` | widget switch | unchanged; on an I6 account writes v2 equivalents | D-013, D-014, D-058 |
+| Android `data/Front.kt` `tap` layer choice (D7) | which layer a tap switches into: `namedFronts.liveLayers.firstOrNull()?.id ?: "front"` | `FrontScene.layers(model)`, as the rest of the app (owner default: unify) | D-013/D-014 tap and Undo; Body's Fronting layer when the scene has none |
+| Android `widget/WidgetTiles.kt` `widgetTiles`, `widgetFolder` (D7) | the root grid's folder rule (which members a tile folds into a subsystem) | Contains rows with the pref as fallback, as `Subsystems` | D-058; the grid unchanged for an account with no Contains row |
 | Android `widget/FrontWidget.kt` | F3.8 front widget | gains the cycling option (§7.8) | D-058 |
 | Android `data/ChatPresentation.kt` `presence`, `recorded`, `aligned` | room presence, recorded speaker candidates, alignment | stage 2 recorded entries; purpose-specific stage 3 speakers; stage 4 side | recorded and shown entries remain distinct |
+| Android `data/ChatPresentation.kt` `layer`, `data/Model.kt` `frontLabel` (D7) | the layer name shown on profiles and chat headers; the front's label | stage 2 entries (v2 `layer_ids`: the first layer by level, as `FrontScene`) | custom layer names never imply roles (D-085); D-102 names exactly as switched |
+| Android `data/FrontScene.kt` `layers`, `build` (D7) | the shared front-card renderer behind `LockFront` and `Front.placeAll` | stage 2 with the v2 adapter; own `one_shown` `fronts` scope at rendering (§1.6) | all layers retained in the model; one renderer for card, lock-screen notification and placement |
 | Android `data/ChatVisibility.kt` `memberVisible` | chosen-member messages | lineage-read lists and recorded front/cocon, as `CurrentView::audience` | no relation expansion; shared-space audience rules unchanged |
+| Android `NotificationIcons.kt` (a private chat's icon from `manager.memberIds`), `MemberDms.kt` (`memberIds` set match), `PrivateReplies.kt` (`member_dm` with exactly two ids), `ChannelCompose.kt` (writes and clears `member_ids`), `MessageSearchApi.kt` and `Model.kt` (a stored `members` audience parsed into `visibleMemberIds`) (D7) | who a chat is for; who is in a message audience | lineage-read lists (Current) for display and matching; stage 4 `ChatAccess.kept` where a chat's members decide visibility; writes keep recorded ids | the stored `member_ids` and `members` are never rewritten by lineage (§0.12); an empty list stays "unrestricted"; no relation expansion of message audiences except D-265's `see_messages` (§5.8) |
 | Android `data/LockFront.kt` `layers`; `data/Model.kt` `current`, `frontLabel` | ongoing own front notification and canonical Body | stage 2 with v2 adapter; own display suppression only at rendering | all layers retained in model; no follower data from own display |
 | web `lib/subsystems.ts` `chatMembers`, `expandFront` | D-110 membership; side (`ui/Chat.svelte` `alignedIds`) | stage 4 through wasm | as Android |
 | web `lib/chat-list.ts` `privateVisible`, `isPrivate`, `hereIn`; `lib/chat-visible.ts` `chatShown`; `ui/ChatList.svelte`; `ui/HomeDashboard.svelte` | which chats show | stage 4 + built-in view rule | as Android |
 | web `lib/search-view.ts` `searchView` | local search guard | stage 4 | server owns delivery |
 | web `lib/hidden.ts` `activeViewers`, `memberVisible` | message audiences | lineage-read lists and recorded front/cocon, as CurrentView; no see/present expansion | same result without a remap |
 | web `lib/front-view.ts` `bodyPresence`, `bodyAuthors`; `lib/channel-front.ts`; `lib/room-speakers.ts` | Body presence, authorship pool, room speakers | stage 2 and stage 3 `present` | as core |
-| web `lib/member-directory.ts`, `ui/SubsystemSheet.svelte` | subsystem labels, linking | Contains rows with the pref as fallback | as Android |
+| web `lib/member-directory.ts`, `ui/SubsystemSheet.svelte` | subsystem labels, linking; fronting counts | Contains rows with the pref as fallback; counts from `Counted.fronting` (D-260) | as Android |
 
 Compatibility note: `activity.rs::fronting` currently ignores `at` on its unconfigured SQL
 fallback (`end_at IS NULL`); preserve that branch for accounts not on the model. Configured
@@ -616,6 +653,7 @@ field the server's stages read is plain. Unless said otherwise, ingest validatio
 | `view.rule` (new; entity: the rule; an upsert like `feed.set`) and `view.delete`, `view.restore` | `target`, `enabled`, `name`, `condition`, `result`, `mode`, `on_unknown`, `sort_key` | LWW-F per field; delete is a tombstone (SYNC §5.4a) | shape only on the server (the rest is sealed): `target` in the set, `enabled` a bool; devices check the grammar (§9.2) | `target`, `enabled` plain; the rest sealed (Private): the server never reads them |
 | `pref.set` `chat_exclude:<channel>` (new key) | `[member ids]` or null | LWW (pref) | own members (D-119, like `member_status:`) | plain (the server reads it; add it to ENCRYPTION §2.2's list of server-read keys) |
 | `pref.set` `identity.limit` (new key) | integer 1–32 | LWW (pref) | range | plain |
+| `pref.set` `identity.fronting_layers` (new key, D-260) | `[layer ids]` (1–16, unique, in the order shown in Settings) or null (= `["front", "cocon"]`) | LWW (pref) | shape only: an empty list is refused (a setting naming no layer would silently empty counts, alerts and `access`); unknown layer ids pass (offline) and select nobody. Any of the account's devices may set it, like every account pref (D-010): Settings › Fronting › "What counts as fronting", Advanced; an account that never sets it reads the default | plain (the server's `chat_alerts` and `access` defaults read it; add it to ENCRYPTION §2.2's server-read keys) |
 | `pref.set` `identity.hold_late` (new key) | bool: hold late offline switches (§8.2) | LWW (pref) | a bool | plain (the server's clash test reads it) |
 | `pref.set` `member_subsystem:<member>` (existing) | group id or null | LWW (pref) | unchanged | plain (already in E §2.2) |
 | `pref.set` `view.active` (I7) | list of manual-view names | LWW (pref) | envelope on server; devices check list of strings | sealed (Private); fixed key, never names in keys |
@@ -2065,7 +2103,8 @@ The migration of §3.6 sets no level (old devices keep reading the pref), nor do
 Contains template written unchanged, nor the stable legacy link row (`contains:<m>`) written with
 only `form`, `type_id`, `ends`, `note`, `to_label`, `visibility` or `migration_source` beside its
 pref (§3.6's dual write). `view.rule` sets none (it is soft and device-only; an old device ignores
-it harmlessly).
+it harmlessly), nor does `identity.fronting_layers` (D-260): an old device keeps counting by its
+own rule and writes nothing that conflicts; the server's pools already follow the setting.
 
 ### 11.2 Read-only, not cut off
 
@@ -2126,7 +2165,7 @@ and must get the same answers.
 | Folder | Slice | Covers |
 | --- | --- | --- |
 | `contains/` | I1 | the cases of `fixtures/ui_chat_visible.json` and `fixtures/ui_search_subsystems.json` through stage 4 with the same answers; D-110 recursion, never upward, archived parts out; pref/row fallback by HLC; each switch on alone |
-| `access/` | I1, I3, I4 | I1 containment kept/speaker/side/profile answers; I3 lineage and closed_for_us; I4 general effects/exclusions; member audiences never relation-expanded |
+| `access/` | I1, I3, I4 | I1 containment kept/speaker/side/profile answers; I1 `identity.fronting_layers` (D-260): absent equals today, `[front]` drops a co-conscious member from `fronting`, the `chat_alerts` default and `access`, an explicit `purpose_layers.chat_alerts` still wins, `[front, present]` counts a Present member; I3 lineage and closed_for_us; I4 general effects/exclusions; member audiences never relation-expanded |
 | `held/` | I2, I3, I6 | I2 generic prefix/resolution/Trash fixtures on v1 inputs; I3 lineage/late-remap cases; I6 real clash, lock, batch and turn-on cases (§8.2); finality under later corrections |
 | `lineage/` | I3 | modes, `past`, swaps, shifts, `until_at`, reversal, `recorded_as`, epochs, concurrent remaps |
 | `remap_preview/` | I3, I4, I6 | I3 gains/losses/dangling/counts/handles and existing Contains/front-level conflicts; I4 adds general effects; I6 adds mixed graph rounds, each only once implemented |
@@ -2538,3 +2577,8 @@ Each with the default this design is built for, until the owner says otherwise.
     widen nor narrow it; attributed time splits a part's share evenly among its heirs and
     leaves an ended part's share unattributed. Alternative: narrow over recorded parts and heirs
     together, and give an ended part's share to the remaining parts in proportion.
+35. **Decided (D-260): what counts as fronting** is the account's pref `identity.fronting_layers`
+    (§3.2), default Fronting and Co-conscious. Member counts and the fronting list read
+    `Counted.fronting`; the `chat_alerts` and `access` pools default to it, an explicit per-front
+    selection still winning (§1.4); `mentions`, `reading` and `authorship` keep their own
+    defaults. It sets no identity level (§11.1).
