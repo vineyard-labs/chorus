@@ -729,3 +729,16 @@ is left for the owner beyond round 11's list.
 Validation: `python scripts/api-check.py` and `python scripts/projection-check.py` pass before
 each commit. Check next: the three push checks in §6.2 against the lock's step order, and the
 move's step 1 against the unlock rule it now relies on.
+
+### Stage 1 signed off (orchestrator, 2026-11-17)
+
+Rounds 5 to 12 closed every finding of their re-reviews; since the owner's D-320 (concurrent key
+changes refused, not merged) each round's findings were fewer and more local, and the last two
+re-reviews (round 11: Sol, Hydrogen) found nothing breaking the key protocol, only web-vault
+details, which round 12 fixed. The orchestrator read every round 12 edit against its finding
+(self-contained upload records and the cache-only sweep; both device keys made in the move's
+first step; the three push checks and the stated bound; erase locks first and leases carry the
+vault id; the unlock order; the passphrase-change compare) and found each as asked. Stage 1 is
+built in E2 and E3. Owner choices still open but defaulted: retyping the passphrase on every
+reload (kept: tabs never share keys), the passphrase screen's suggestion and warning, Lock
+without an idle timer.
