@@ -30,6 +30,8 @@ pub mod ingest;
 pub mod messages;
 pub mod metrics;
 pub mod notifier;
+/// Offsite encrypted backups (D-165).
+pub mod offsite;
 pub mod oplog;
 pub mod perms;
 pub mod polls;

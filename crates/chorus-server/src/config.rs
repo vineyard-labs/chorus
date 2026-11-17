@@ -10,6 +10,8 @@ pub struct Config {
     pub server: Server,
     pub push: Push,
     pub backup: Backup,
+    /// Offsite encrypted backups (D-165, docs/OPS.md): empty by default, which turns them off.
+    pub offsite: Offsite,
     pub limits: Limits,
     pub security: Security,
     /// The file this was read from (Chorus Home's settings page writes it back; D-071).
@@ -66,6 +68,66 @@ pub struct Backup {
     pub keep_daily: u32,
     pub keep_weekly: u32,
     pub keep_monthly: u32,
+}
+
+/// Offsite encrypted backups (D-165): the nightly snapshot set is aged to `recipient` and sent to
+/// S3-compatible storage. All fields empty means off. The credentials never live in this file:
+/// either the environment variables named here, or a file whose first line is the access key id and
+/// second the secret (an optional third line is a session token), readable by the service only.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Offsite {
+    /// The service endpoint, without the bucket: `https://s3.example`, `http://127.0.0.1:9000`.
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    /// The key prefix objects live under (`<prefix>/<server>/<date>-<backup id>.age`).
+    pub prefix: String,
+    /// Path-style URLs (`endpoint/bucket/key`), as MinIO and most self-hosted gateways prefer;
+    /// false for virtual-host style (`bucket.endpoint/key`).
+    pub path_style: bool,
+    /// The owner's `age` public key (`age1…`). The private half never reaches the server.
+    pub recipient: String,
+    /// A file with the credentials, one per line: access key id, secret, optional session token.
+    pub credentials_file: String,
+    /// Environment variables to read the credentials from instead (both must be set).
+    pub access_key_env: String,
+    pub secret_key_env: String,
+    pub session_token_env: String,
+    /// Multipart part size in bytes (5 MiB minimum on real providers; the last part may be smaller).
+    pub part_bytes: u64,
+    /// How often the monthly check re-reads the newest object (D-165), in days.
+    pub check_days: i64,
+}
+
+impl Default for Offsite {
+    fn default() -> Self {
+        Offsite {
+            endpoint: String::new(),
+            bucket: String::new(),
+            region: "us-east-1".into(),
+            prefix: "chorus".into(),
+            path_style: true,
+            recipient: String::new(),
+            credentials_file: String::new(),
+            access_key_env: "CHORUS_S3_ACCESS_KEY_ID".into(),
+            secret_key_env: "CHORUS_S3_SECRET_ACCESS_KEY".into(),
+            session_token_env: "CHORUS_S3_SESSION_TOKEN".into(),
+            part_bytes: 8 * 1024 * 1024,
+            check_days: 30,
+        }
+    }
+}
+
+impl Offsite {
+    /// Offsite backups run only when all three of endpoint, bucket and recipient are set.
+    pub fn configured(&self) -> bool {
+        !self.endpoint.trim().is_empty() && !self.bucket.trim().is_empty() && !self.recipient.trim().is_empty()
+    }
+
+    pub fn part_size(&self) -> usize {
+        self.part_bytes.clamp(64 * 1024, 512 * 1024 * 1024) as usize
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

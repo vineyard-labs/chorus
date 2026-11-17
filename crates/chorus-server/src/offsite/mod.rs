@@ -1,0 +1,206 @@
+//! Offsite encrypted backups (D-165): the nightly snapshot set is encrypted with the owner's `age`
+//! public key and sent to S3-compatible storage.
+//!
+//! Everything here is written against the protocol, not an SDK:
+//!
+//! - [`sigv4`] signs requests (AWS Signature Version 4, service `s3`, path- and virtual-host
+//!   URLs, a hashed payload or `UNSIGNED-PAYLOAD`);
+//! - [`s3`] is the small client (multipart upload, get, list, put) over the server's existing HTTP
+//!   client;
+//! - [`set`] reads the finished local backup set and writes/reads the byte stream (a ustar tar);
+//! - [`crypto`] wraps `age` (streaming, X25519) and makes identities;
+//! - this module schedules the daily upload and the (approximately) monthly check, keeps the last
+//!   result for `/metrics` and the admin health answer, and holds the offsite manifest.
+//!
+//! **Memory bound.** The upload never holds a whole backup: the set is read, tarred and encrypted
+//! on a blocking thread into one bounded channel, and the async side keeps one multipart part in
+//! memory (`offsite.part_bytes`, 8 MiB by default) plus at most one queued 64 KiB chunk. The peak
+//! is therefore the part size times 1, plus a few hundred KiB of tar/age/HTTP buffers — never the
+//! backup's size. [`Uploaded::max_buffered`] reports the observed maximum, and the 200 MB test
+//! asserts it stays at or under the part size.
+//!
+//! **Secrets.** Credentials come from environment variables or a file named in config; they are
+//! never logged, never in an error message and never in `/metrics` or the health answer (see
+//! `Credentials`' redacted `Debug` and the tests in `s3`/`tests/offsite.rs`).
+
+pub mod sigv4;
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::config::Config;
+
+/// Where a failing step is reported from (`/metrics`, the health answer, the owner's log).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LastRun {
+    pub at: i64,
+    /// The object that run wrote or read, when it got that far.
+    pub object: Option<String>,
+    /// Why it failed; never contains a credential (see `s3::S3Error`).
+    pub reason: Option<String>,
+}
+
+/// What the server remembers between runs, so a restart does not forget the last success, the last
+/// failure or when the monthly check last ran. One small JSON file next to the database.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct State {
+    pub last_success: Option<LastRun>,
+    pub last_failure: Option<LastRun>,
+    /// The last monthly check: when, whether it passed, and the object it looked at.
+    pub last_check_at: Option<i64>,
+    pub last_check_ok: Option<bool>,
+    pub last_check_note: Option<String>,
+}
+
+impl State {
+    pub fn path(cfg: &Config) -> PathBuf {
+        cfg.server.data_dir.join("offsite-state.json")
+    }
+
+    pub fn read(cfg: &Config) -> State {
+        std::fs::read(Self::path(cfg)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    }
+
+    /// Write through a temporary file and rename: a crash mid-write never leaves a broken state.
+    pub fn write(&self, cfg: &Config) -> anyhow::Result<()> {
+        let path = Self::path(cfg);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let temporary = path.with_extension("json.tmp");
+        {
+            let mut file = std::fs::File::create(&temporary)?;
+            file.write_all(&serde_json::to_vec_pretty(self)?)?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&temporary, &path)?;
+        Ok(())
+    }
+
+    /// Note a success, keeping the failure history (a run after a failure clears nothing but the
+    /// "last success" pointer).
+    pub fn success(&mut self, at: i64, object: String) {
+        self.last_success = Some(LastRun { at, object: Some(object), reason: None });
+    }
+
+    pub fn failure(&mut self, at: i64, object: Option<String>, reason: String) {
+        self.last_failure = Some(LastRun { at, object, reason: Some(reason) });
+    }
+}
+
+/// The public half of the configuration, for the health answer: never a credential.
+pub fn health(cfg: &Config) -> serde_json::Value {
+    let state = State::read(cfg);
+    let o = &cfg.offsite;
+    serde_json::json!({
+        "configured": o.configured(),
+        "endpoint": if o.configured() { Some(o.endpoint.trim()) } else { None },
+        "bucket": if o.configured() { Some(o.bucket.trim()) } else { None },
+        "prefix": o.prefix.trim_matches('/'),
+        "recipient": if o.configured() { Some(o.recipient.trim()) } else { None },
+        "path_style": o.path_style,
+        "part_bytes": o.part_size(),
+        "last_success_at": state.last_success.as_ref().map(|r| r.at),
+        "last_success_object": state.last_success.as_ref().and_then(|r| r.object.clone()),
+        "last_failure_at": state.last_failure.as_ref().map(|r| r.at),
+        "last_failure": state.last_failure.as_ref().and_then(|r| r.reason.clone()),
+        "last_check_at": state.last_check_at,
+        "last_check_ok": state.last_check_ok,
+        "last_check_note": state.last_check_note,
+    })
+}
+
+/// The offsite manifest, stored as a small JSON object beside the encrypted set
+/// (`<prefix>/<server>/<date>-<id>.json`). Everything the monthly check and a restore need to judge
+/// the object without decrypting it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Manifest {
+    /// 1.
+    pub format: u32,
+    /// The local snapshot's own id (the random suffix of its directory name).
+    pub backup_id: String,
+    /// The server instance id, from the snapshot's database (`server_meta.instance_id`).
+    pub server_id: String,
+    /// When the local snapshot was made (ms since the epoch, from its own manifest).
+    pub created_at_ms: i64,
+    /// The `age` recipient the set was encrypted to (`age1…`), copied from config at upload time.
+    pub recipient: String,
+    /// Bytes of `chorus.db` and of the blobs the local manifest lists.
+    pub database_bytes: u64,
+    pub blob_bytes: u64,
+    /// Bytes of the tar stream before encryption, and of the ciphertext (the object's size).
+    pub tar_bytes: u64,
+    pub ciphertext_bytes: u64,
+    /// SHA-256 of the ciphertext, lowercase hex: the monthly check re-reads the object and compares.
+    pub ciphertext_sha256: String,
+    /// The schema version, `server_meta.epoch`, `max(seq)` and the row count of the backed-up
+    /// database, so a restore can compare what it opened with what was sent.
+    pub schema_version: u64,
+    pub epoch: u64,
+    pub max_seq: i64,
+    pub op_count: i64,
+    /// This build's version (`CARGO_PKG_VERSION`).
+    pub server_version: String,
+    /// How many multipart parts the object was written in.
+    pub parts: usize,
+    pub uploaded_at_ms: i64,
+    /// The object this describes, relative to the endpoint (`bucket` is implicit).
+    pub object: String,
+}
+
+impl Manifest {
+    pub fn to_json(&self) -> anyhow::Result<Vec<u8>> {
+        Ok(serde_json::to_vec_pretty(self)?)
+    }
+
+    pub fn from_json(bytes: &[u8]) -> anyhow::Result<Manifest> {
+        let manifest: Manifest = serde_json::from_slice(bytes).context("offsite manifest is not JSON")?;
+        ensure!(manifest.format == 1, "unsupported offsite manifest format {}", manifest.format);
+        Ok(manifest)
+    }
+}
+
+/// What one upload produced, for the caller's log and the state file.
+#[derive(Clone, Debug)]
+pub struct Uploaded {
+    pub object: String,
+    pub manifest_object: String,
+    pub manifest: Manifest,
+    /// The most bytes the uploader held at once (one part; the assertion in the memory test).
+    pub max_buffered: usize,
+}
+
+/// Object keys: `<prefix>/<server>/<UTC date>-<backup id>.age`, with the manifest beside it.
+pub fn object_keys(o: &crate::config::Offsite, server: &str, created_at_ms: i64, backup_id: &str) -> (String, String) {
+    let prefix = o.prefix.trim_matches('/');
+    let day = chorus_core::front::civil_date(created_at_ms.div_euclid(86_400_000));
+    let stem = format!("{prefix}/{server}/{day}-{backup_id}");
+    (format!("{stem}.age"), format!("{stem}.json"))
+}
+
+/// The `<UTC date>-<backup id>` stem of a listed object key, for "newest first" and for finding
+/// the manifest of an object.
+pub fn object_stem(key: &str) -> Option<&str> {
+    key.strip_suffix(".age")?.rsplit('/').next()
+}
+
+/// A guard that deletes a directory tree when dropped, pass or fail (the brief's rule for tests that
+/// make files). It only ever removes what it was given, and only when it looks like a directory.
+pub struct Tree(pub PathBuf);
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        if self.0.is_dir() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+/// The filesystem directory holding the backup set (for the CLI and tests).
+pub fn snapshot_dir(path: &Path) -> anyhow::Result<PathBuf> {
+    ensure!(path.is_dir(), "backup snapshot is not a directory: {}", path.display());
+    Ok(path.to_path_buf())
+}
