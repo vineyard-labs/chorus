@@ -912,3 +912,16 @@ wire field changes.
 Validation: `python scripts/api-check.py` and `python scripts/projection-check.py` pass before
 each commit. Check next: the pending-erase path at every tab start, the roll call's count, and
 the after-Finish absorption against Format's damage rule.
+
+### Stage 1 signed off (orchestrator, 2026-11-18)
+
+Round 16 was the last web vault round (D-345a, one active tab). Astra's final re-check walked
+R15-A1 to A5 and Hydrogen's round 15 findings against the round 16 diff and found one point:
+*Unlock* absorbed legacy entries before the passphrase, but absorbing (encrypting a plain op,
+merging a draft into its record) needs `VK`. The orchestrator moved absorption to right after
+`VK` opens, before the tab shows, syncs or grants a lease; a pending erase, which needs no key,
+still runs before the passphrase. §1.3, §4.10 ("After Finish", "What stays exposed"), the
+convergence test and D-345a now say a plain write lasts until the next successful unlock of an
+active tab. The three limits stated in round 16 (decryption after Lock in the worker, a crashed
+tab's lease up to 5 minutes, an older page the barrier cannot see) are accepted. Stage 1 is
+signed off; it is built in E1 to E3, with the gate release before E3.

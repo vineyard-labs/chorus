@@ -15,7 +15,7 @@ The design is signed off in stages, each before its build (`docs/handoff/encrypt
 
 | Stage | Sections | Build | Status |
 | --- | --- | --- | --- |
-| 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Revised (round 16): ready for sign-off by the orchestrator after a check of these edits; see triage |
+| 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Signed off 2026-11-18 (round 16; Astra's final re-check found one ordering point, absorbing legacy entries needs `VK`, fixed by the orchestrator: absorption moves to right after unlock) |
 | 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Not signed off, see triage |
 | 3. Spaces | §4.4, §4.11's space half, §5.5, §5.6 steps 3 to 5 | E5 | Not signed off, see triage |
 | 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 | E6, E7, E8 | Not signed off, see triage |
@@ -145,8 +145,8 @@ an older page the barrier cannot see can still run: one kept in the back-forward
 the move and restored (a gate-release page reloads at once; a page open since before the gate
 release runs its old code and can show and write plain data until it reloads; Safari caches
 lock-holding pages, so this applies there too), or, where no service worker can run, a page the
-person did not close. What such a page writes is plain on disk until the next active tab's start
-absorbs it (§4.10, "Old-build pages"). An unlocked session or a changed client build can
+person did not close. What such a page writes is plain on disk until the next successful unlock
+of an active tab absorbs it (§4.10, "Old-build pages"). An unlocked session or a changed client build can
 use the keys; the passphrase protects the stored copy, not a running app.
 
 Those steps, without changing an app:
@@ -1729,14 +1729,14 @@ combine. In core, about sixty lines, no dependency.
     neither does, has no vault at all and cannot seal (the device stays read-only for sealed
     data, as one without `seal1`, §9.1).
 
-  *Unlock.* The tab takes `chorus-active` first, finishes any pending erase (*Erase*) and absorbs
-  any legacy entry an older page left (*Old-build pages*, "After Finish"), then asks for the
-  passphrase. It derives `KEK`,
+  *Unlock.* The tab takes `chorus-active` first and finishes any pending erase (*Erase*), which
+  needs no key, then asks for the passphrase. It derives `KEK`,
   opens `VK` and imports it non-extractable, opens `device.auth` and `device.seal` (under `KEK`)
   and imports them non-extractable, drops `KEK` and zeroes every byte it opened, and opens the
   keyring's secrets as non-extractable handles the same way, reads `revoke` for its leases
-  (§6.2), and moves its own sessionStorage if it holds old keys (*Old-build pages*); then it shows
-  what it opened. No
+  (§6.2), absorbs any legacy entry an older page left (*Old-build pages*, "After Finish"; this
+  needs `VK`, so it comes here, before the tab shows, syncs or grants a lease), and moves its own
+  sessionStorage if it holds old keys (*Old-build pages*); then it shows what it opened. No
   other tab can lock, erase or replace the vault meanwhile, because only the holder can. A wrong
   passphrase fails the tag of the header's `key`: "That isn't the passphrase." No attempt count:
   the guessing that matters is offline. Every page that becomes active asks for the passphrase,
@@ -1919,8 +1919,9 @@ combine. In core, about sixty lines, no dependency.
     id exists (then the plain copy is deleted); a plain upload becomes an `upload` record; old
     drafts and UI values merge as in sessionStorage below, and old settings fill only keys
     `v1.settings` lacks; stale legacy `kv` singletons (`device`, `meta`, `hlc`, `snapshot`) and old
-    cached files are deleted, never written over a `v1.` record. The active tab does this at its
-    start, after any pending erase.
+    cached files are deleted, never written over a `v1.` record. The active tab does this at
+    unlock, right after it opens `VK` and before it shows, syncs or grants a lease (*Unlock*); a
+    pending erase, which needs no key, is finished before the passphrase is asked.
   - **What stays exposed, stated:** an older page the barrier cannot see. That is a page kept in
     the back-forward cache through the move (`clients.matchAll` does not list it, and it cannot
     answer) and then restored: a gate-release page reloads at its `pageshow`, so at most what it
@@ -1929,7 +1930,8 @@ combine. In core, about sixty lines, no dependency.
     pages that hold Web Locks in its back-forward cache, so there the gate release's lock does not
     keep its pages out, and the `pageshow` reload is what covers them. Without a service worker,
     any page the person did not close. Whatever such a page writes is plain on disk until the
-    next active tab's start absorbs it. The 30 days of the gate release make a pre-gate page
+    next successful unlock of an active tab absorbs it; a tab that starts but is never unlocked
+    leaves it plain. The 30 days of the gate release make a pre-gate page
     unlikely, not impossible.
 
   sessionStorage belongs to one tab, and a page can reach only its own, so the move finishes the
@@ -3450,7 +3452,7 @@ exact bytes of every statement it makes and the expected result:
   that confirmation with no other answer and no `chorus-sync` request. A page that appears between
   steps pauses the move before that step's first write and before Finish. *After Finish:* a
   pre-gate page restored from the back-forward cache runs its old code and writes a plain op, a
-  plain draft and its old `meta` and `snapshot`; the next active tab's start makes the op an `op`
+  plain draft and its old `meta` and `snapshot`; the next active tab's unlock makes the op an `op`
   record (or deletes it when that id has one), merges the draft (an equal value adds nothing), and
   deletes the old `meta` and `snapshot` without touching `v1.meta` or `v1.snapshot`; nothing reads
   as "damaged". An older build's device moves to the vault with a stop
