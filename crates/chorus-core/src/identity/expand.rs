@@ -652,27 +652,35 @@ fn live_rows(cfg: &Config, at: i64) -> Vec<Row> {
     }
     // A pref with no row of its own is the legacy link of the shipped Contains type: its id is the
     // one §3.6's migration writes, and the account's own type row supplies the values when it has
-    // one (a template is an ordinary editable type, §5.1).
+    // one (a template is an ordinary editable type, §5.1). §3.6 writes that type only "if absent",
+    // so a type row the account deleted is not replaced: deleting the Contains type takes
+    // containment away from its rows and its pref alike, which is the narrow answer.
     let contains_type = super::contains_type_id(&cfg.account_id);
-    let mut contains = cfg.types.get(&contains_type).filter(|t| !t.deleted).cloned().unwrap_or_else(RelType::contains);
-    contains.id = contains_type;
-    for link in links.iter().filter(|l| l.from_pref_only) {
-        let Some(group) = &link.group else { continue };
-        out.push(Row {
-            id: link.relation.clone(),
-            type_id: contains.id.clone(),
-            ends: vec![
-                End { role: EndRole::From, kind: EndKind::Member, id: link.member.clone() },
-                End { role: EndRole::To, kind: EndKind::Group, id: group.clone() },
-            ],
-            effects: contains.effects.clone(),
-            priority: contains.priority,
-            exclusive: contains.exclusive,
-            symmetric: contains.is_symmetric,
-            directional: contains.directional,
-            transitive: contains.transitive,
-            order: (true, 0, link.clock, link.relation.clone()),
-        });
+    let contains = match cfg.types.get(&contains_type) {
+        Some(ty) if ty.deleted => None,
+        Some(ty) => Some(ty.clone()),
+        None => Some(RelType::contains()),
+    };
+    if let Some(mut contains) = contains {
+        contains.id = contains_type;
+        for link in links.iter().filter(|l| l.from_pref_only) {
+            let Some(group) = &link.group else { continue };
+            out.push(Row {
+                id: link.relation.clone(),
+                type_id: contains.id.clone(),
+                ends: vec![
+                    End { role: EndRole::From, kind: EndKind::Member, id: link.member.clone() },
+                    End { role: EndRole::To, kind: EndKind::Group, id: group.clone() },
+                ],
+                effects: contains.effects.clone(),
+                priority: contains.priority,
+                exclusive: contains.exclusive,
+                symmetric: contains.is_symmetric,
+                directional: contains.directional,
+                transitive: contains.transitive,
+                order: (true, 0, link.clock, link.relation.clone()),
+            });
+        }
     }
     out
 }
