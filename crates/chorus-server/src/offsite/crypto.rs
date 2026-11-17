@@ -1,0 +1,193 @@
+//! `age` (X25519) wrapping for offsite backups (D-165): streaming in both directions, and the
+//! identity file the owner makes on their own PC.
+//!
+//! The server only ever holds the public half (`offsite.recipient`, `age1…`). Encryption streams:
+//! nothing is buffered here beyond `age`'s own small internal buffers.
+
+use std::io::{Read, Write};
+use std::path::Path;
+
+use age::secrecy::ExposeSecret;
+use anyhow::{Context, ensure};
+
+/// The `age` file magic; the first line of every age file.
+pub const MAGIC: &[u8] = b"age-encryption.org/v1\n";
+
+/// A new identity and its public half (the identity string starts `AGE-SECRET-KEY-1`).
+pub fn keygen() -> (String, String) {
+    let identity = age::x25519::Identity::generate();
+    let recipient = identity.to_public().to_string();
+    (identity.to_string().expose_secret().to_string(), recipient)
+}
+
+/// Parse a recipient (`age1…`), refusing anything else with a message that names no key material.
+pub fn recipient(text: &str) -> anyhow::Result<age::x25519::Recipient> {
+    text.trim()
+        .parse::<age::x25519::Recipient>()
+        .map_err(|_| anyhow::anyhow!("offsite.recipient is not an age1… public key"))
+}
+
+/// Parse an identity (`AGE-SECRET-KEY-1…`) from a file's text or the command line.
+pub fn identity(text: &str) -> anyhow::Result<age::x25519::Identity> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with('#')).unwrap_or_default();
+    ensure!(!line.is_empty(), "the identity file is empty");
+    line.parse::<age::x25519::Identity>()
+        .map_err(|_| anyhow::anyhow!("the identity file is not an AGE-SECRET-KEY-1… key"))
+}
+
+/// Encrypt to `recipient` while `produce` writes the plaintext; `age` streams it through.
+pub fn encrypt(
+    recipient: &age::x25519::Recipient,
+    out: &mut dyn Write,
+    produce: impl FnOnce(&mut dyn Write) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let encryptor = age::Encryptor::with_recipients(std::iter::once(recipient as &dyn age::Recipient))
+        .context("age could not start encrypting")?;
+    let mut writer = encryptor.wrap_output(out).context("age could not wrap the output")?;
+    produce(&mut writer)?;
+    writer.finish().context("age could not finish the file")?;
+    Ok(())
+}
+
+/// Decrypt `input` (an age stream) into `out` with one identity.
+pub fn decrypt(identity: &age::x25519::Identity, input: &mut dyn Read, out: &mut dyn Write) -> anyhow::Result<u64> {
+    let decryptor = age::Decryptor::new(input).context("this is not an age file")?;
+    let mut reader = decryptor
+        .decrypt(std::iter::once(identity as &dyn age::Identity))
+        .context("this identity cannot open the backup")?;
+    Ok(std::io::copy(&mut reader, out)?)
+}
+
+/// A `Read` of the decrypted stream, for a caller that unpacks while it reads (the CLI restore).
+pub fn decrypt_reader<'a>(
+    identity: &'a age::x25519::Identity,
+    input: Box<dyn Read + 'a>,
+) -> anyhow::Result<Box<dyn Read + 'a>> {
+    let decryptor = age::Decryptor::new(input).context("this is not an age file")?;
+    let reader = decryptor
+        .decrypt(std::iter::once(identity as &dyn age::Identity))
+        .context("this identity cannot open the backup")?;
+    Ok(Box::new(reader))
+}
+
+/// Whether `bytes` start like an age file.
+pub fn is_age(bytes: &[u8]) -> bool {
+    bytes.starts_with(MAGIC)
+}
+
+/// The first stanza's tag (`X25519` for an `age1…` recipient), read from the header without
+/// decrypting. The recipient key itself is not in the header — the stanza's second field is the
+/// ephemeral share — so a check that a backup was encrypted *to* a particular recipient can only
+/// compare its manifest (see `offsite::check`).
+pub fn stanza_tag(bytes: &[u8]) -> Option<String> {
+    if !is_age(bytes) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
+    text.lines()
+        .find_map(|line| line.strip_prefix("-> "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .map(str::to_string)
+}
+
+/// Write a new identity file for the owner's PC: 0600 where the platform has modes, never
+/// overwriting an existing file (a lost key cannot be regenerated).
+pub fn write_identity_file(path: &Path, identity: &str) -> anyhow::Result<()> {
+    ensure!(!path.exists(), "refusing to overwrite an existing identity file: {}", path.display());
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+        file.write_all(identity.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let root =
+            std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        root.join(format!("offsite-crypto-{name}-{:016x}", rand::random::<u64>()))
+    }
+
+    #[test]
+    fn a_generated_identity_encrypts_and_decrypts_a_stream() {
+        let (secret, public) = keygen();
+        assert!(secret.starts_with("AGE-SECRET-KEY-1"), "{secret}");
+        assert!(public.starts_with("age1"), "{public}");
+        let recipient = recipient(&public).unwrap();
+        let identity = identity(&format!("# a comment\n{secret}\n")).unwrap();
+        let plaintext = b"the backup set, many blocks of it".repeat(2000);
+        let mut ciphertext = Vec::new();
+        encrypt(&recipient, &mut ciphertext, |out| {
+            out.write_all(&plaintext)?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(is_age(&ciphertext));
+        assert_eq!(stanza_tag(&ciphertext).as_deref(), Some("X25519"));
+        let mut decrypted = Vec::new();
+        let n = decrypt(&identity, &mut &ciphertext[..], &mut decrypted).unwrap();
+        assert_eq!(n as usize, plaintext.len());
+        assert_eq!(decrypted, plaintext);
+        // the payload is compressed by age, so it is not literally present
+        assert!(!ciphertext.windows(16).any(|w| w == &plaintext[..16]));
+    }
+
+    #[test]
+    fn another_identity_cannot_open_it() {
+        let (_, public) = keygen();
+        let (other, _) = keygen();
+        let recipient = recipient(&public).unwrap();
+        let mut ciphertext = Vec::new();
+        encrypt(&recipient, &mut ciphertext, |out| {
+            out.write_all(b"secret")?;
+            Ok(())
+        })
+        .unwrap();
+        let error = decrypt(&identity(&other).unwrap(), &mut &ciphertext[..], &mut Vec::new()).unwrap_err();
+        assert!(!error.to_string().contains(&other), "the identity leaked into the error: {error}");
+    }
+
+    #[test]
+    fn garbage_and_wrong_keys_are_refused_without_key_material() {
+        assert!(!is_age(b"not an age file"));
+        assert_eq!(stanza_tag(b"not an age file"), None);
+        let error = decrypt(&identity(&keygen().0).unwrap(), &mut &b"hello"[..], &mut Vec::new()).unwrap_err();
+        assert!(error.to_string().contains("not an age file"), "{error}");
+        let error = match recipient("not-a-key") {
+            Ok(_) => panic!("a bogus recipient parsed"),
+            Err(error) => error,
+        };
+        assert!(!error.to_string().contains("not-a-key"), "{error}");
+        let error = match identity("not-a-key") {
+            Ok(_) => panic!("a bogus identity parsed"),
+            Err(error) => error,
+        };
+        assert!(!error.to_string().contains("not-a-key"), "{error}");
+    }
+
+    #[test]
+    fn an_identity_file_is_written_once_and_never_overwritten() {
+        let dir = temp("file");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("offsite.key");
+        let (secret, public) = keygen();
+        write_identity_file(&path, &secret).unwrap();
+        let read = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(identity(&read).unwrap().to_public().to_string(), public);
+        assert!(write_identity_file(&path, &keygen().0).is_err(), "an existing key is never replaced");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

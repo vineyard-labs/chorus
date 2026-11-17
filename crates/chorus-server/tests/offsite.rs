@@ -175,3 +175,312 @@ fn the_object_url_is_path_style_or_virtual_host() {
         ("https://chorus-test.s3.example:9443/chorus/a.age".into(), "/chorus/a.age".into())
     );
 }
+
+// ─── step 3: the nightly upload, the memory bound, the monthly check ─────────
+
+use std::path::Path as TestPath;
+
+use chorus_server::config::Config;
+use chorus_server::offsite::{self, Manifest, crypto, set};
+use chorus_server::{backup, db, health, ingest, metrics};
+use rusqlite::params;
+
+fn seeded(dir: &TestPath) -> Config {
+    let mut cfg = Config::default();
+    cfg.server.data_dir = dir.join("data");
+    cfg.backup.dir = Some(dir.join("backups"));
+    std::fs::create_dir_all(&cfg.server.data_dir).unwrap();
+    let mut conn = db::open(&cfg.db_path()).unwrap();
+    db::migrate(&mut conn).unwrap();
+    // The database through the real acceptance path (ingest), not rows written by hand.
+    let at = chorus_server::now_ms();
+    let account = chorus_core::id::new_id(at as u64, [9; 10]);
+    let scope = format!("account:{account}");
+    let device = chorus_core::id::new_id(at as u64, [8; 10]);
+    conn.execute(
+        "INSERT INTO account(id,kind,handle,is_admin,created_at) VALUES (?1,'system','alice',1,0)",
+        params![account],
+    )
+    .unwrap();
+    ingest::grant(&conn, &account, &scope).unwrap();
+    for i in 0..3u8 {
+        let member = chorus_core::id::new_id(at as u64, [i; 10]);
+        let (ack, op) = ingest::op_as(
+            &conn,
+            &account,
+            &device,
+            "member.create",
+            &scope,
+            Some(&member),
+            serde_json::json!({"name": format!("member {i}")}),
+            at + i64::from(i),
+            None,
+        )
+        .unwrap();
+        assert!(op.is_some(), "member.create was refused: {:?}", ack.error);
+    }
+    drop(conn);
+    cfg
+}
+
+/// A configured `[offsite]` whose credentials really reach the stand-in: a file, not the
+/// process's environment, so two tests never fight over a variable.
+fn storage_config(base: &str, recipient: &str, dir: &TestPath) -> Offsite {
+    let file = dir.join("s3-credentials");
+    std::fs::write(&file, format!("{ACCESS_KEY}\n{SECRET}\n")).unwrap();
+    Offsite {
+        endpoint: base.to_string(),
+        bucket: "chorus-test".into(),
+        region: "us-east-1".into(),
+        path_style: true,
+        recipient: recipient.to_string(),
+        part_bytes: 64 * 1024,
+        credentials_file: file.to_string_lossy().into_owned(),
+        access_key_env: "CHORUS_TEST_OFFSITE_UNSET_ACCESS".into(),
+        secret_key_env: "CHORUS_TEST_OFFSITE_UNSET_SECRET".into(),
+        ..Offsite::default()
+    }
+}
+
+fn test_dir(name: &str) -> offsite::Tree {
+    let root = std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let dir = root.join(format!("offsite-{name}-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    offsite::Tree(dir)
+}
+
+#[tokio::test]
+async fn a_nightly_upload_decrypts_to_exactly_the_backup_set() {
+    let stand = StandIn::start().await;
+    let (secret, public) = crypto::keygen();
+    let dir = test_dir("upload");
+    let mut cfg = seeded(&dir.0);
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let snapshot = backup::create(&cfg, None).unwrap();
+
+    let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
+    assert!(uploaded.object.starts_with("chorus/"), "{}", uploaded.object);
+    assert!(uploaded.object.ends_with(".age"));
+    assert_eq!(uploaded.manifest.recipient, public);
+    assert_eq!(uploaded.manifest.server_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(uploaded.manifest.schema_version as usize, db::MIGRATIONS.len());
+    assert_eq!(uploaded.manifest.max_seq, 3);
+    assert_eq!(uploaded.manifest.op_count, 3);
+    assert_eq!(
+        uploaded.manifest.backup_id,
+        snapshot.file_name().unwrap().to_string_lossy().rsplit('-').next().unwrap()
+    );
+
+    let ciphertext = stand.object(&uploaded.object).unwrap();
+    assert_eq!(ciphertext.len() as u64, uploaded.manifest.ciphertext_bytes);
+    assert_eq!(
+        uploaded.manifest.parts,
+        (uploaded.manifest.ciphertext_bytes as usize).div_ceil(cfg.offsite.part_size()),
+        "the object is split at the configured part size"
+    );
+    assert!(uploaded.max_buffered <= cfg.offsite.part_size());
+
+    // The manifest object beside it is the same document.
+    let stored = Manifest::from_json(&stand.object(&uploaded.manifest_object).unwrap()).unwrap();
+    assert_eq!(stored, uploaded.manifest);
+    assert_eq!(uploaded.manifest.ciphertext_sha256, chorus_server::offsite::s3::sha256_hex(&ciphertext));
+
+    // With the owner's identity it decrypts to a tar of the very files that were backed up.
+    let identity = crypto::identity(&secret).unwrap();
+    let mut plain = Vec::new();
+    crypto::decrypt(&identity, &mut &ciphertext[..], &mut plain).unwrap();
+    let into = dir.0.join("unpacked");
+    let names = set::read_tar(&plain[..], &into).unwrap();
+    assert!(names.contains(&"snapshot/chorus.db".to_string()));
+    assert!(names.contains(&"snapshot/manifest.json".to_string()));
+    assert_eq!(
+        std::fs::read(into.join("snapshot/chorus.db")).unwrap(),
+        std::fs::read(snapshot.join("chorus.db")).unwrap(),
+        "the restored database is byte for byte the snapshot's"
+    );
+}
+
+#[tokio::test]
+async fn the_upload_holds_one_part_and_not_the_backup() {
+    // A 200 MB set: one blob, written and hashed in 1 MiB chunks (never in one buffer).
+    let stand = StandIn::start().await;
+    let (secret, public) = crypto::keygen();
+    let dir = test_dir("large");
+    let mut cfg = seeded(&dir.0);
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    cfg.offsite.part_bytes = 8 * 1024 * 1024;
+    let size = 200u64 * 1024 * 1024;
+    let hash = {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        let staging = dir.0.join("staging.bin");
+        let mut file = std::fs::File::create(&staging).unwrap();
+        let chunk = vec![0u8; 1024 * 1024];
+        for _ in 0..200 {
+            std::io::Write::write_all(&mut file, &chunk).unwrap();
+            hasher.update(&chunk);
+        }
+        drop(file);
+        let hash: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        // the sharded path `blobs::sharded` uses (`pub(crate)`, so spelled out here)
+        let target = cfg.blob_dir().join(&hash[..2]).join(&hash[2..4]).join(&hash);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::rename(&staging, &target).unwrap();
+        let conn = db::open(&cfg.db_path()).unwrap();
+        conn.execute(
+            "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,is_complete) VALUES (?1,?2,'application/octet-stream',0,'a',1)",
+            params![hash, size as i64],
+        )
+        .unwrap();
+        hash
+    };
+    let snapshot = backup::create(&cfg, None).unwrap();
+    assert!(std::fs::metadata(snapshot.join("chorus.db")).unwrap().len() < 1024 * 1024);
+    assert!(hash.len() == 64);
+
+    let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
+    let part = cfg.offsite.part_size();
+    assert!(uploaded.max_buffered <= part, "buffered {} bytes for a {part}-byte part", uploaded.max_buffered);
+    assert_eq!(uploaded.manifest.parts, (uploaded.manifest.ciphertext_bytes as usize).div_ceil(part));
+    assert!(uploaded.manifest.ciphertext_bytes >= size, "the ciphertext carries the 200 MB blob");
+    assert_eq!(uploaded.manifest.blob_bytes, size);
+    assert_eq!(stand.object_size(&uploaded.object), Some(uploaded.manifest.ciphertext_bytes));
+    assert_eq!(
+        uploaded.manifest.ciphertext_sha256,
+        chorus_server::offsite::s3::sha256_hex(&stand.object(&uploaded.object).unwrap())
+    );
+    // The object is a coherent age stream of exactly the tar that was written: it decrypts (age
+    // authenticates every chunk) to the same bytes as a fresh tar of the same set.
+    let identity = crypto::identity(&secret).unwrap();
+    let mut reader = crypto::decrypt_reader(&identity, Box::new(stand.object_file(&uploaded.object).unwrap())).unwrap();
+    let mut plain_hasher = sha2::Sha256::new();
+    let mut plain_len = 0u64;
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        use sha2::Digest;
+        let n = std::io::Read::read(&mut reader, &mut chunk).unwrap();
+        if n == 0 {
+            break;
+        }
+        plain_hasher.update(&chunk[..n]);
+        plain_len += n as u64;
+    }
+    assert_eq!(plain_len, uploaded.manifest.tar_bytes, "the object decrypts to the tar's length");
+    let plain = plain_hasher.finalize().to_vec();
+    let set = set::Set::open(&snapshot).unwrap();
+    let mut expected = sha2::Sha256::new();
+    let written = set::write_tar(&set, &mut HashingWriter(&mut expected)).unwrap();
+    use sha2::Digest;
+    assert_eq!(written, plain_len);
+    assert_eq!(expected.finalize().to_vec(), plain, "and to the tar itself");
+}
+
+struct HashingWriter<'a>(&'a mut sha2::Sha256);
+
+impl std::io::Write for HashingWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn the_monthly_check_proves_the_object_is_intact_and_notices_a_changed_one() {
+    let stand = StandIn::start().await;
+    let (_, public) = crypto::keygen();
+    let dir = test_dir("check");
+    let mut cfg = seeded(&dir.0);
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let snapshot = backup::create(&cfg, None).unwrap();
+    let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
+
+    let found = offsite::check(&cfg, None).await.unwrap();
+    assert_eq!(found.object, uploaded.object);
+    assert_eq!(found.manifest, uploaded.manifest);
+    assert!(found.summary().contains("intact"));
+
+    // A tampered object: its hash no longer matches the manifest.
+    let mut tampered = stand.object(&uploaded.object).unwrap();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xff;
+    stand.put_raw(&uploaded.object, &tampered);
+    let error = offsite::check(&cfg, None).await.unwrap_err();
+    assert!(format!("{error:#}").contains("SHA-256"), "{error:#}");
+
+    // A manifest that names a different hash: refused too.
+    stand.put_raw(&uploaded.object, &stand.object(&uploaded.object).unwrap());
+    let mut manifest = uploaded.manifest.clone();
+    manifest.ciphertext_sha256 = "00".repeat(32);
+    stand.put_raw(&uploaded.manifest_object, &manifest.to_json().unwrap());
+    let error = offsite::check(&cfg, None).await.unwrap_err();
+    assert!(format!("{error:#}").contains("SHA-256"), "{error:#}");
+}
+
+#[tokio::test]
+async fn the_last_run_reaches_metrics_and_health_without_the_secret() {
+    let stand = StandIn::start().await;
+    let (_, public) = crypto::keygen();
+    let dir = test_dir("state");
+    let mut cfg = seeded(&dir.0);
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let snapshot = backup::create(&cfg, None).unwrap();
+
+    offsite::run_nightly(&cfg, &snapshot).await;
+    let state = offsite::State::read(&cfg);
+    assert!(state.last_success.is_some(), "a successful night is remembered");
+    assert!(state.last_failure.is_none());
+    let disk = health::snapshot_disk(&cfg).unwrap();
+    assert_eq!(disk["offsite"]["configured"], true);
+    assert!(disk["offsite"]["last_success_at"].as_i64().unwrap() > 0);
+    let text = metrics::render(&metrics::Live::default());
+    assert!(text.contains("chorus_offsite_last_success_timestamp"), "{text}");
+    assert!(text.contains("chorus_offsite_last_failure_timestamp"));
+
+    // A failure (a wrong secret) is recorded, and nothing carries the secret.
+    let secret_file = dir.0.join("wrong-credentials");
+    std::fs::write(&secret_file, format!("{ACCESS_KEY}\nthis-wrong-secret-91b3\n")).unwrap();
+    cfg.offsite.access_key_env = "CHORUS_TEST_OFFSITE_MISSING_A".into();
+    cfg.offsite.secret_key_env = "CHORUS_TEST_OFFSITE_MISSING_B".into();
+    cfg.offsite.credentials_file = secret_file.to_string_lossy().into_owned();
+    offsite::run_nightly(&cfg, &snapshot).await;
+    let state = offsite::State::read(&cfg);
+    let failure = state.last_failure.unwrap();
+    assert!(failure.reason.as_deref().unwrap_or_default().contains("403"), "{failure:?}");
+    let disk = health::snapshot_disk(&cfg).unwrap().to_string();
+    assert!(!disk.contains("this-wrong-secret-91b3"), "the health answer leaked the secret");
+    let text = metrics::render(&metrics::Live::default());
+    assert!(!text.contains("this-wrong-secret-91b3"));
+}
+
+#[tokio::test]
+async fn an_unconfigured_server_skips_quietly() {
+    let dir = test_dir("unconfigured");
+    let mut cfg = seeded(&dir.0);
+    cfg.offsite = Offsite::default();
+    let snapshot = backup::create(&cfg, None).unwrap();
+    offsite::run_nightly(&cfg, &snapshot).await;
+    assert!(offsite::State::read(&cfg).last_success.is_none());
+    assert!(offsite::check(&cfg, None).await.is_err(), "checking without config is an error");
+}
+#[tokio::test]
+async fn ten_eight_mib_parts_read_back_byte_for_byte() {
+    let stand = StandIn::start().await;
+    let s3 = client(&config(&stand.base), SECRET);
+    let key = "chorus/many.age";
+    let upload = s3.create_multipart(key, "application/octet-stream").await.unwrap();
+    let mut etags = Vec::new();
+    let mut expected = Vec::new();
+    for n in 1..=10u32 {
+        let len = if n < 10 { 8 * 1024 * 1024 } else { 123_456 };
+        let part: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_add(n as u8)).collect();
+        expected.extend_from_slice(&part);
+        let etag = s3.upload_part(key, &upload, n, part).await.unwrap();
+        etags.push((n, etag));
+    }
+    s3.complete_multipart(key, &upload, &etags).await.unwrap();
+    assert_eq!(stand.object(key), Some(expected));
+}

@@ -1,0 +1,612 @@
+//! The nightly upload, the monthly check and the CLI restore (D-165).
+//!
+//! [`upload`] streams a finished local snapshot (`set::Set`) through `age` into a multipart S3
+//! upload: the tar and the encryption run on a blocking thread and hand ciphertext to the async
+//! side through a one-slot channel, so at most one part (`offsite.part_bytes`, 8 MiB by default)
+//! plus one 64 KiB chunk is ever in memory — never the backup. The manifest object beside the
+//! `.age` object records what the check and a restore need.
+//!
+//! [`check`] is what the server can do without the private key: it downloads the newest object,
+//! hashes the ciphertext as it streams, compares it with the manifest, and checks the `age`
+//! header's stanza tag. It proves the bucket holds an intact copy; only the owner's identity can
+//! prove that it decrypts. (D-165 asks the server to "restore and check"; the server holds only
+//! the public half, so the second half is [`restore`], the CLI the owner runs where the key is.)
+//!
+//! Secrets never appear in a message from this module: `S3Error` scrubs them, and the state file's
+//! reason is that error's text.
+
+use std::fs::File;
+use std::io::Write;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, ensure};
+use rusqlite::OpenFlags;
+use sha2::{Digest, Sha256};
+
+use crate::config::Config;
+use crate::offsite::s3::{S3, hex};
+use crate::offsite::{Manifest, State, Uploaded, crypto, object_keys, set};
+
+/// The most bytes the uploader holds at once: one part. The memory test asserts this.
+pub const MAX_BUFFERED: usize = 8 * 1024 * 1024;
+
+/// What a check found.
+#[derive(Clone, Debug)]
+pub struct Check {
+    pub object: String,
+    pub ciphertext_bytes: u64,
+    pub ciphertext_sha256: String,
+    pub manifest: Manifest,
+}
+
+impl Check {
+    /// One sentence for the health answer and the log.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} is intact: {} bytes, SHA-256 {}, manifest {}/{}",
+            self.object, self.ciphertext_bytes, self.ciphertext_sha256, self.manifest.format, self.manifest.backup_id
+        )
+    }
+}
+
+/// The verdict of the owner's restore.
+#[derive(Clone, Debug)]
+pub struct Verdict {
+    pub object: String,
+    pub ok: bool,
+    pub lines: Vec<String>,
+}
+
+impl Verdict {
+    pub fn paragraph(&self) -> String {
+        let state = if self.ok { "Restored and verified" } else { "RESTORE FAILED" };
+        format!("{state}: {} — {}", self.object, self.lines.join("; "))
+    }
+}
+
+/// The database facts the manifest carries and a restore compares.
+struct DatabaseFacts {
+    instance_id: String,
+    schema_version: u64,
+    epoch: u64,
+    max_seq: i64,
+    op_count: i64,
+}
+
+fn database_facts(database: &Path) -> anyhow::Result<DatabaseFacts> {
+    let conn = rusqlite::Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("opening {}", database.display()))?;
+    let max_seq: i64 = conn.query_row("SELECT coalesce(max(seq),0) FROM op", [], |r| r.get(0))?;
+    let op_count: i64 = conn.query_row("SELECT count(*) FROM op", [], |r| r.get(0))?;
+    let epoch = crate::db::meta(&conn, "epoch")?.and_then(|v| v.parse().ok()).unwrap_or(1);
+    Ok(DatabaseFacts {
+        instance_id: crate::db::meta(&conn, "instance_id")?
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "server".into()),
+        schema_version: crate::db::schema_version(&conn)? as u64,
+        epoch,
+        max_seq,
+        op_count,
+    })
+}
+
+/// Encrypt and upload one snapshot; the manifest object goes beside it. Returns what was written.
+pub async fn upload(cfg: &Config, snapshot: &Path) -> anyhow::Result<Uploaded> {
+    let offsite = &cfg.offsite;
+    ensure!(offsite.configured(), "offsite backups are not configured");
+    let recipient = crypto::recipient(&offsite.recipient)?;
+    let client = S3::new(offsite, S3::credentials(offsite)?)?;
+    let part_bytes = offsite.part_size().min(MAX_BUFFERED);
+    ensure!(part_bytes > 0, "offsite.part_bytes must be positive");
+
+    // Read the finished set and the database facts on a blocking thread: no file IO on the worker.
+    let snapshot = snapshot.to_path_buf();
+    let (backup_set, facts) = tokio::task::spawn_blocking(move || {
+        let set = set::Set::open(&snapshot)?;
+        let facts = database_facts(&set.directory.join("chorus.db"))?;
+        Ok::<_, anyhow::Error>((set, facts))
+    })
+    .await
+    .context("the backup set could not be read")??;
+
+    let backup_id = backup_set.backup_id();
+    let created_at_ms = backup_set.manifest.created_at_ms;
+    let (database_bytes, blob_bytes) = backup_set.totals();
+    let (object, manifest_object) = object_keys(offsite, &facts.instance_id, created_at_ms, &backup_id);
+
+    // Producer: tar → age → a bounded channel, all on a blocking thread.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+    let hash_slot = Arc::new(Mutex::new((Sha256::new(), 0u64)));
+    let producer_hash = hash_slot.clone();
+    let producer = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
+        let mut sink = HashThenChannel::new(ChannelWriter::new(tx), producer_hash);
+        let mut tar_bytes = 0u64;
+        crypto::encrypt(&recipient, &mut sink, |out| {
+            tar_bytes = set::write_tar(&backup_set, out)?;
+            Ok(())
+        })?;
+        // age's `finish` may leave the last, short chunk in the writer: flush it, or the object
+        // would be missing its tail.
+        sink.flush().context("flushing the encrypted set")?;
+        Ok(tar_bytes)
+    });
+
+    let upload = client.create_multipart(&object, "application/octet-stream").await;
+    let upload_id = match upload {
+        Ok(id) => id,
+        Err(error) => {
+            // Dropping the receiver is what lets the encrypting thread stop.
+            drop(rx);
+            let _ = producer.await;
+            return Err(error.into());
+        }
+    };
+    let result = stream_parts(&client, &object, &upload_id, part_bytes, &mut rx).await;
+    let (etags, max_buffered, sent_bytes, sent_sha256) = match result {
+        Ok(value) => value,
+        Err(error) => {
+            // Abandoning the upload says nothing about the local backup, which stays.
+            drop(rx);
+            let produced = producer.await;
+            let _ = client.abort_multipart(&object, &upload_id).await;
+            return match produced {
+                Ok(Ok(_)) => Err(error),
+                // A producer that stopped because the receiver went away says nothing new; the
+                // upload's own error is the one worth reporting.
+                Ok(Err(produce_error)) if format!("{produce_error:#}").contains("the upload stopped reading") => {
+                    Err(error)
+                }
+                Ok(Err(produce_error)) => Err(produce_error.context("encrypting the backup set failed")),
+                Err(join) => Err(join.into()),
+            };
+        }
+    };
+    let tar_bytes = match producer.await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(error)) => {
+            // The stream ended early: never complete a truncated object.
+            let _ = client.abort_multipart(&object, &upload_id).await;
+            return Err(error.context("encrypting the backup set failed"));
+        }
+        Err(join) => {
+            let _ = client.abort_multipart(&object, &upload_id).await;
+            return Err(join.into());
+        }
+    };
+    let (hasher, ciphertext_bytes) = {
+        let slot = hash_slot.lock().expect("the hash slot is never poisoned");
+        (slot.0.clone(), slot.1)
+    };
+    let ciphertext_sha256 = hex(&hasher.finalize());
+    // The bytes that went on the wire are the bytes that were hashed and counted: a dropped or
+    // duplicated chunk is caught here, before anything is completed.
+    anyhow::ensure!(
+        sent_bytes == ciphertext_bytes && sent_sha256 == ciphertext_sha256,
+        "the upload sent {sent_bytes} bytes with SHA-256 {sent_sha256}, but produced {ciphertext_bytes} with {ciphertext_sha256}"
+    );
+
+    let manifest = Manifest {
+        format: 1,
+        backup_id,
+        server_id: facts.instance_id,
+        created_at_ms,
+        recipient: offsite.recipient.trim().to_string(),
+        database_bytes,
+        blob_bytes,
+        tar_bytes,
+        ciphertext_bytes,
+        ciphertext_sha256,
+        schema_version: facts.schema_version,
+        epoch: facts.epoch,
+        max_seq: facts.max_seq,
+        op_count: facts.op_count,
+        server_version: env!("CARGO_PKG_VERSION").to_string(),
+        parts: etags.len(),
+        uploaded_at_ms: crate::now_ms(),
+        object: object.clone(),
+    };
+    client.complete_multipart(&object, &upload_id, &etags).await?;
+    client.put_object(&manifest_object, manifest.to_json()?, "application/json").await?;
+    Ok(Uploaded { object, manifest_object, manifest, max_buffered })
+}
+
+/// Split the ciphertext stream into parts and upload each as it fills.
+async fn stream_parts(
+    client: &S3,
+    object: &str,
+    upload_id: &str,
+    part_bytes: usize,
+    rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+) -> anyhow::Result<(Vec<(u32, String)>, usize, u64, String)> {
+    let mut buf: Vec<u8> = Vec::with_capacity(part_bytes);
+    let mut etags: Vec<(u32, String)> = Vec::new();
+    let mut max_buffered = 0usize;
+    let mut number = 0u32;
+    let mut hasher = Sha256::new();
+    let mut sent = 0u64;
+    while let Some(chunk) = rx.recv().await {
+        buf.extend_from_slice(&chunk);
+        while buf.len() >= part_bytes {
+            number += 1;
+            ensure!(number <= 10_000, "an S3 object can have at most 10 000 parts");
+            // At a part boundary (the usual case: 64 KiB chunks and a part size that is a
+            // multiple of 64 KiB) the buffer is handed over whole, no copy. A straddling chunk
+            // takes a short copy path.
+            let part: Vec<u8> = if buf.len() == part_bytes {
+                std::mem::take(&mut buf)
+            } else {
+                let mut whole = Vec::with_capacity(part_bytes);
+                whole.extend_from_slice(&buf[..part_bytes]);
+                buf.drain(..part_bytes);
+                whole
+            };
+            max_buffered = max_buffered.max(part.len()).max(buf.len());
+            hasher.update(&part);
+            sent += part.len() as u64;
+            let etag = client.upload_part(object, upload_id, number, part).await?;
+            etags.push((number, etag));
+            if buf.capacity() == 0 {
+                buf = Vec::with_capacity(part_bytes);
+            }
+        }
+    }
+    if !buf.is_empty() {
+        number += 1;
+        ensure!(number <= 10_000, "an S3 object can have at most 10 000 parts");
+        hasher.update(&buf);
+        sent += buf.len() as u64;
+        let etag = client.upload_part(object, upload_id, number, buf).await?;
+        etags.push((number, etag));
+        max_buffered = max_buffered.max(part_bytes);
+    }
+    ensure!(!etags.is_empty(), "the backup set was empty");
+    Ok((etags, max_buffered, sent, hex(&hasher.finalize())))
+}
+
+/// Read the newest object (or `object`) and prove it is the object its manifest describes.
+pub async fn check(cfg: &Config, object: Option<&str>) -> anyhow::Result<Check> {
+    let offsite = &cfg.offsite;
+    ensure!(offsite.configured(), "offsite backups are not configured");
+    let client = S3::new(offsite, S3::credentials(offsite)?)?;
+    let key = match object {
+        Some(key) => key.to_string(),
+        None => {
+            client
+                .newest(offsite.prefix.trim_matches('/'))
+                .await?
+                .context("there is no offsite backup to check yet")?
+                .key
+        }
+    };
+    ensure!(key.ends_with(".age"), "not an offsite backup object: {key}");
+    let manifest_key = format!("{}.json", &key[..key.len() - ".age".len()]);
+    let manifest = Manifest::from_json(&client.get_bytes(&manifest_key).await?)?;
+    ensure!(manifest.object == key, "the manifest describes {}, not {key}", manifest.object);
+    ensure!(manifest.recipient.trim() == offsite.recipient.trim(), "the manifest names a different recipient");
+
+    let mut response = client.get(&key).await?;
+    let mut hasher = Sha256::new();
+    let mut bytes = 0u64;
+    let mut head: Vec<u8> = Vec::with_capacity(4096);
+    while let Some(chunk) = response.chunk().await.map_err(|e| anyhow::anyhow!("reading the object: {e}"))? {
+        if head.len() < 4096 {
+            head.extend_from_slice(&chunk[..chunk.len().min(4096 - head.len())]);
+        }
+        hasher.update(&chunk);
+        bytes += chunk.len() as u64;
+    }
+    ensure!(crypto::is_age(&head), "the object is not an age file");
+    let tag = crypto::stanza_tag(&head);
+    ensure!(tag.as_deref() == Some("X25519"), "the age header has no X25519 recipient stanza (found {tag:?})");
+    ensure!(
+        bytes == manifest.ciphertext_bytes,
+        "the object is {bytes} bytes, the manifest says {}",
+        manifest.ciphertext_bytes
+    );
+    let sha = hex(&hasher.finalize());
+    ensure!(sha == manifest.ciphertext_sha256, "the object's SHA-256 does not match its manifest");
+    Ok(Check { object: key, ciphertext_bytes: bytes, ciphertext_sha256: sha, manifest })
+}
+
+/// The owner's restore: download, verify, decrypt, unpack, and compare with the manifest.
+pub async fn restore(cfg: &Config, identity_file: &Path, into: &Path, object: Option<&str>) -> anyhow::Result<Verdict> {
+    let offsite = &cfg.offsite;
+    ensure!(offsite.configured(), "offsite backups are not configured");
+    let identity = crypto::identity(&std::fs::read_to_string(identity_file).context("reading the identity file")?)?;
+    ensure!(!into.exists(), "the restore destination already exists: {}", into.display());
+    let data = resolve(&cfg.server.data_dir);
+    let target = resolve(into);
+    ensure!(!target.starts_with(&data), "never restore into the server's own data directory");
+
+    let client = S3::new(offsite, S3::credentials(offsite)?)?;
+    let key = match object {
+        Some(key) => key.to_string(),
+        None => {
+            client
+                .newest(offsite.prefix.trim_matches('/'))
+                .await?
+                .context("there is no offsite backup to restore yet")?
+                .key
+        }
+    };
+    let manifest = Manifest::from_json(&client.get_bytes(&format!("{}.json", &key[..key.len() - 4])).await?)?;
+    let mut lines = vec![
+        format!("object {key}"),
+        format!(
+            "manifest: backup {} of {}, schema {}, {} ops (max seq {})",
+            manifest.backup_id, manifest.created_at_ms, manifest.schema_version, manifest.op_count, manifest.max_seq
+        ),
+    ];
+
+    // The ciphertext goes to a temporary file beside the destination, hashed as it streams; it is
+    // deleted before this returns.
+    let parent = into.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let temporary = parent.join(format!("chorus-offsite-{:08x}.age", rand::random::<u32>()));
+    let download = download_to(&client, &key, &temporary).await;
+    let outcome = match download {
+        Ok((bytes, sha)) => {
+            let hash_ok = bytes == manifest.ciphertext_bytes && sha == manifest.ciphertext_sha256;
+            lines.push(format!("downloaded {bytes} bytes, SHA-256 {sha}"));
+            if !hash_ok {
+                lines.push("its SHA-256 or size does not match the manifest".into());
+                Err(anyhow::anyhow!("the object's hash does not match its manifest"))
+            } else {
+                restore_file(&identity, &temporary, into, &manifest, &mut lines)
+            }
+        }
+        Err(error) => Err(error),
+    };
+    let _ = std::fs::remove_file(&temporary);
+    let ok = outcome.is_ok();
+    if let Err(error) = outcome {
+        lines.push(format!("failed: {error}"));
+        if into.is_dir() {
+            let _ = std::fs::remove_dir_all(into);
+        }
+    }
+    Ok(Verdict { object: key, ok, lines })
+}
+
+fn restore_file(
+    identity: &age::x25519::Identity,
+    ciphertext: &Path,
+    into: &Path,
+    manifest: &Manifest,
+    lines: &mut Vec<String>,
+) -> anyhow::Result<()> {
+    let file = File::open(ciphertext)?;
+    let mut reader = crypto::decrypt_reader(identity, Box::new(file))?;
+    let names = set::read_tar(&mut reader, into)?;
+    lines.push(format!("decrypted and unpacked {} files", names.len()));
+    let database = into.join("snapshot/chorus.db");
+    ensure!(database.is_file(), "the archive has no snapshot/chorus.db");
+    let conn = rusqlite::Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .context("opening the restored database read-only")?;
+    let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    ensure!(integrity == "ok", "the restored database's integrity_check says {integrity}");
+    let max_seq: i64 = conn.query_row("SELECT coalesce(max(seq),0) FROM op", [], |r| r.get(0))?;
+    let op_count: i64 = conn.query_row("SELECT count(*) FROM op", [], |r| r.get(0))?;
+    lines.push(format!("integrity_check ok, {op_count} ops (max seq {max_seq})"));
+    ensure!(
+        max_seq == manifest.max_seq && op_count == manifest.op_count,
+        "the database has {op_count} ops (max seq {max_seq}), the manifest says {} (max seq {})",
+        manifest.op_count,
+        manifest.max_seq
+    );
+    lines.push("matches the manifest; the snapshot at snapshot/ can be restored with `chorus-server restore`".into());
+    Ok(())
+}
+
+/// Stream an object to `path`, returning (bytes, lowercase hex SHA-256).
+async fn download_to(client: &S3, key: &str, path: &Path) -> anyhow::Result<(u64, String)> {
+    let mut response = client.get(key).await?;
+    let mut file = std::fs::File::create(path)?;
+    let mut hasher = Sha256::new();
+    let mut bytes = 0u64;
+    while let Some(chunk) = response.chunk().await.map_err(|e| anyhow::anyhow!("reading the object: {e}"))? {
+        file.write_all(&chunk)?;
+        hasher.update(&chunk);
+        bytes += chunk.len() as u64;
+    }
+    file.sync_all()?;
+    Ok((bytes, hex(&hasher.finalize())))
+}
+
+/// Generate an identity for the owner's PC and write it out; returns the public half to print.
+pub fn keygen(out: &Path) -> anyhow::Result<String> {
+    let (identity, recipient) = crypto::keygen();
+    crypto::write_identity_file(out, &identity)?;
+    Ok(recipient)
+}
+
+/// The nightly hook: upload one finished snapshot and record the result for `/metrics` and the
+/// health answer. A failure leaves the local backup alone; the next night tries again.
+pub async fn run_nightly(cfg: &Config, snapshot: &Path) {
+    if !cfg.offsite.configured() {
+        return;
+    }
+    let started = crate::now_ms();
+    let mut state = State::read(cfg);
+    match upload(cfg, snapshot).await {
+        Ok(uploaded) => {
+            tracing::info!(
+                object = %uploaded.object,
+                bytes = uploaded.manifest.ciphertext_bytes,
+                parts = uploaded.manifest.parts,
+                "offsite backup uploaded"
+            );
+            state.success(started, uploaded.object);
+            crate::metrics::get().note_offsite_success(started);
+        }
+        Err(error) => {
+            let reason = format!("{error:#}");
+            tracing::error!(object = %snapshot.display(), error = %reason, "offsite backup failed; the local backup is kept");
+            state.failure(started, Some(snapshot.display().to_string()), reason);
+            crate::metrics::get().note_offsite_failure(started);
+        }
+    }
+    if let Err(error) = state.write(cfg) {
+        tracing::error!(error = %error, "can't write the offsite state file");
+    }
+}
+
+/// The monthly hook: check the newest object and record the result.
+pub async fn run_check(cfg: &Config) {
+    if !cfg.offsite.configured() {
+        return;
+    }
+    let at = crate::now_ms();
+    let mut state = State::read(cfg);
+    state.last_check_at = Some(at);
+    match check(cfg, None).await {
+        Ok(found) => {
+            tracing::info!(object = %found.object, "offsite check passed: {}", found.summary());
+            state.last_check_ok = Some(true);
+            state.last_check_note = Some(found.summary());
+            crate::metrics::get().note_offsite_check(at, true);
+        }
+        Err(error) => {
+            let reason = format!("{error:#}");
+            tracing::error!(error = %reason, "offsite check failed");
+            state.last_check_ok = Some(false);
+            state.last_check_note = Some(reason);
+            crate::metrics::get().note_offsite_check(at, false);
+        }
+    }
+    if let Err(error) = state.write(cfg) {
+        tracing::error!(error = %error, "can't write the offsite state file");
+    }
+}
+
+/// Whether the monthly check is due, from the state file.
+pub fn check_due(cfg: &Config, now: i64) -> bool {
+    let state = State::read(cfg);
+    let days = cfg.offsite.check_days.max(1);
+    match state.last_check_at {
+        Some(at) => now - at >= days * 86_400_000,
+        None => true,
+    }
+}
+
+// ─── the streaming writers ───────────────────────────────────────────────────
+
+/// A `Write` that sends 64 KiB chunks to the async uploader, blocking while it is full: the
+/// back-pressure that keeps memory bounded.
+struct ChannelWriter {
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    chunk: Vec<u8>,
+}
+
+impl ChannelWriter {
+    fn new(tx: tokio::sync::mpsc::Sender<Vec<u8>>) -> ChannelWriter {
+        ChannelWriter { tx, chunk: Vec::with_capacity(64 * 1024) }
+    }
+
+    fn flush_chunk(&mut self) -> std::io::Result<()> {
+        if self.chunk.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::replace(&mut self.chunk, Vec::with_capacity(64 * 1024));
+        self.tx.blocking_send(chunk).map_err(|_| std::io::Error::other("the upload stopped reading"))
+    }
+}
+
+impl Write for ChannelWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut written = 0;
+        while written < bytes.len() {
+            let room = 64 * 1024 - self.chunk.len();
+            let take = room.min(bytes.len() - written);
+            self.chunk.extend_from_slice(&bytes[written..written + take]);
+            written += take;
+            if self.chunk.len() == 64 * 1024 {
+                self.flush_chunk()?;
+            }
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_chunk()
+    }
+}
+
+/// Hashes and counts the ciphertext on its way to the channel.
+struct HashThenChannel {
+    inner: ChannelWriter,
+    slot: Arc<Mutex<(Sha256, u64)>>,
+}
+
+impl HashThenChannel {
+    fn new(inner: ChannelWriter, slot: Arc<Mutex<(Sha256, u64)>>) -> HashThenChannel {
+        HashThenChannel { inner, slot }
+    }
+}
+
+impl Write for HashThenChannel {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(bytes)?;
+        let mut slot = self.slot.lock().expect("the hash slot is never poisoned");
+        slot.0.update(&bytes[..n]);
+        slot.1 += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// The absolute, lexically normalised form of a path (which need not exist yet): `.` dropped and
+/// `..` resolved, so a destination cannot sneak into the data directory through `..`.
+fn resolve(path: &Path) -> std::path::PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map(|dir| dir.join(path)).unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut out = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_channel_writer_chunks_exactly_and_never_grows_without_bound() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let reader = std::thread::spawn(move || {
+            let mut total = 0usize;
+            while let Some(chunk) = rx.blocking_recv() {
+                assert!(chunk.len() <= 64 * 1024);
+                total += chunk.len();
+            }
+            total
+        });
+        let mut writer = ChannelWriter::new(tx);
+        let payload = vec![7u8; 200_000];
+        writer.write_all(&payload).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        assert_eq!(reader.join().unwrap(), payload.len());
+    }
+
+    #[test]
+    fn a_relative_path_normalises_without_touching_the_disk() {
+        let resolved = resolve(Path::new("a/b/../c/./d"));
+        assert!(resolved.is_absolute());
+        assert!(resolved.ends_with("a/c/d"), "{}", resolved.display());
+    }
+}

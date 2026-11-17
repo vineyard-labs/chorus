@@ -407,9 +407,14 @@ fn parse_list(xml: &str) -> Vec<Object> {
     out
 }
 
-/// A lowercase hex SHA-256, for object and part names in the stand-in and for tests.
+/// Lowercase hex of some bytes (a digest, an ETag).
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A lowercase hex SHA-256: `sha256_hex(b)` is hex(SHA-256(b)), never a hash of a hash.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    hex(&Sha256::digest(bytes))
 }
 
 #[cfg(test)]

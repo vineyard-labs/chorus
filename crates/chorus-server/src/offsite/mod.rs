@@ -23,8 +23,13 @@
 //! never logged, never in an error message and never in `/metrics` or the health answer (see
 //! `Credentials`' redacted `Debug` and the tests in `s3`/`tests/offsite.rs`).
 
+pub mod crypto;
+pub mod nightly;
 pub mod s3;
+pub mod set;
 pub mod sigv4;
+
+pub use nightly::{Check, MAX_BUFFERED, Verdict, check, check_due, keygen, restore, run_check, run_nightly, upload};
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

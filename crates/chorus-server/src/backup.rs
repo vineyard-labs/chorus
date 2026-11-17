@@ -288,27 +288,41 @@ pub fn start_nightly(cfg: Config) -> anyhow::Result<()> {
         loop {
             let cfg = cfg.clone();
             let error_cfg = cfg.clone();
-            if let Err(error) = tokio::task::spawn_blocking(move || {
+            let task_cfg = cfg.clone();
+            let result = tokio::task::spawn_blocking(move || {
                 let (stamp, time) = local_stamp()?;
                 let date = &stamp[..8];
-                if time >= cfg.backup.time
-                    && !snapshots(&cfg.backup_dir())?.iter().any(|p| {
+                if time >= task_cfg.backup.time
+                    && !snapshots(&task_cfg.backup_dir())?.iter().any(|p| {
                         p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("chorus-{date}")))
                     })
                 {
-                    let snapshot = create(&cfg, None)?;
+                    let snapshot = create(&task_cfg, None)?;
                     tracing::info!(backup = %snapshot.display(), "nightly backup complete");
-                    rotate(&cfg)?;
+                    rotate(&task_cfg)?;
+                    return Ok::<_, anyhow::Error>(Some(snapshot));
                 }
-                Ok::<_, anyhow::Error>(())
+                Ok(None)
             })
             .await
-            .unwrap_or_else(|e| Err(e.into()))
-            {
-                tracing::error!(error = %error, "nightly backup failed");
-                if let Ok(conn) = db::open(&error_cfg.db_path()) {
-                    let detail = serde_json::json!({"source":"backup","at":now_ms(),"message":error.to_string()});
-                    let _ = db::set_meta(&conn, "last_error", &detail.to_string());
+            .unwrap_or_else(|e| Err(e.into()));
+            match result {
+                Ok(Some(snapshot)) => {
+                    // D-165: after the local snapshot is finished and closed, encrypt and upload it
+                    // offsite; once a month (check_days) also re-read the newest object. Both run
+                    // here, off the async worker for file work and after the DB writer is done.
+                    crate::offsite::run_nightly(&cfg, &snapshot).await;
+                    if cfg.offsite.configured() && crate::offsite::check_due(&cfg, now_ms()) {
+                        crate::offsite::run_check(&cfg).await;
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::error!(error = %error, "nightly backup failed");
+                    if let Ok(conn) = db::open(&error_cfg.db_path()) {
+                        let detail = serde_json::json!({"source":"backup","at":now_ms(),"message":error.to_string()});
+                        let _ = db::set_meta(&conn, "last_error", &detail.to_string());
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_secs(60)).await;

@@ -167,6 +167,12 @@ pub struct Metrics {
     pub hello_seconds: Hist,
     pub hello_ops: Hist,
     pub catchup_ops_sent: AtomicU64,
+    /// Offsite backups (D-165): the last success and last failure (ms since the epoch, 0 = never),
+    /// the last monthly check and its result (-1 unknown, 0 failed, 1 passed).
+    pub offsite_success: AtomicI64,
+    pub offsite_failure: AtomicI64,
+    pub offsite_check: AtomicI64,
+    pub offsite_check_ok: AtomicI64,
     pub queue_depth: Hist,
     pub queue_depth_high: AtomicU64,
     /// The true peak of a socket's queued data, taken when a frame is admitted (queue.rs).
@@ -229,6 +235,10 @@ static METRICS: Metrics = Metrics {
     ingest_batch_seconds: Hist::time(),
     blob_bytes: AtomicU64::new(0),
     blob_seconds: Hist::time(),
+    offsite_success: AtomicI64::new(0),
+    offsite_failure: AtomicI64::new(0),
+    offsite_check: AtomicI64::new(0),
+    offsite_check_ok: AtomicI64::new(-1),
     started: OnceLock::new(),
 };
 
@@ -248,6 +258,21 @@ impl Metrics {
     pub fn queue_seen(&self, depth: usize) {
         self.queue_depth.observe(depth as u64);
         self.queue_depth_high.fetch_max(depth as u64, Relaxed);
+    }
+
+    /// Offsite backups (D-165): a night's upload landed, or failed, at `at_ms`.
+    pub fn note_offsite_success(&self, at_ms: i64) {
+        self.offsite_success.store(at_ms, Relaxed);
+    }
+
+    pub fn note_offsite_failure(&self, at_ms: i64) {
+        self.offsite_failure.store(at_ms, Relaxed);
+    }
+
+    /// The monthly check ran at `at_ms` and passed or failed.
+    pub fn note_offsite_check(&self, at_ms: i64, ok: bool) {
+        self.offsite_check.store(at_ms, Relaxed);
+        self.offsite_check_ok.store(if ok { 1 } else { 0 }, Relaxed);
     }
 }
 
@@ -451,6 +476,32 @@ pub fn render(live: &Live) -> String {
         "histogram",
     );
     m.blob_seconds.write(&mut o, "chorus_blob_download_seconds", "");
+
+    // Offsite backups (D-165): when the last upload landed or failed and how the monthly check went.
+    gauge(
+        &mut o,
+        "chorus_offsite_last_success_timestamp",
+        "When the last offsite backup uploaded, seconds since the epoch (0 = never).",
+        m.offsite_success.load(Relaxed).max(0) / 1000,
+    );
+    gauge(
+        &mut o,
+        "chorus_offsite_last_failure_timestamp",
+        "When the last offsite backup failed, seconds since the epoch (0 = never).",
+        m.offsite_failure.load(Relaxed).max(0) / 1000,
+    );
+    gauge(
+        &mut o,
+        "chorus_offsite_check_timestamp",
+        "When the monthly offsite check last ran, seconds since the epoch (0 = never).",
+        m.offsite_check.load(Relaxed).max(0) / 1000,
+    );
+    gauge(
+        &mut o,
+        "chorus_offsite_check_ok",
+        "The last monthly offsite check: 1 passed, 0 failed, -1 not run yet.",
+        m.offsite_check_ok.load(Relaxed),
+    );
 
     if let Some(rss) = resident_bytes() {
         gauge(&mut o, "chorus_process_resident_bytes", "Resident memory of the server process.", rss);

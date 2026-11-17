@@ -87,6 +87,8 @@ pub fn snapshot_disk(cfg: &Config) -> anyhow::Result<Value> {
         "ntfy_configured": cfg.push.ntfy_url.is_some(),
         "process_rss_bytes": crate::metrics::resident_bytes(),
         "disk_free_bytes": crate::export_job::free_space(&cfg.server.data_dir),
+        // D-165: offsite backups, when configured. The state file holds the last run's result.
+        "offsite": crate::offsite::health(cfg),
     }))
 }
 

@@ -77,7 +77,11 @@ impl StandIn {
             refused: AtomicUsize::new(0),
             next_id: AtomicUsize::new(1),
         });
-        let app = Router::new().fallback(any(handle)).with_state(inner.clone());
+        let app = Router::new()
+            .fallback(any(handle))
+            // the client uploads 8 MiB parts by default; axum's limit is 2 MB unless raised
+            .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
+            .with_state(inner.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -104,6 +108,12 @@ impl StandIn {
     pub fn object(&self, key: &str) -> Option<Vec<u8>> {
         let meta = self.inner.objects.lock().unwrap().get(key).cloned()?;
         std::fs::read(meta.file).ok()
+    }
+
+    /// The object as a file, for a test that streams a large one instead of loading it whole.
+    pub fn object_file(&self, key: &str) -> Option<std::fs::File> {
+        let meta = self.inner.objects.lock().unwrap().get(key).cloned()?;
+        std::fs::File::open(meta.file).ok()
     }
 
     pub fn has_object(&self, key: &str) -> bool {
