@@ -699,7 +699,9 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
     throw the previous recovery code away. With a replacement code it says: "The new recovery code is in
     use. Keep your previous recovery code as well until another of your devices has built on this change.";
     when the new root's roster names no other device: "This is your only device with this
-    account's keys, so keep both recovery codes safe."
+    account's keys, so keep both recovery codes safe." A reset started over from earlier resets
+    (§5.9) uses neither sentence: it says §5.9's, which keeps every earlier code shown on this
+    device for starting over, however many.
   - **Confirmed:** an applied proposal that carried a new code is confirmed once another device of
     the account has visibly built on it: the device takes by `prev` a later root whose walk
     reaches the proposal and which it did not write itself (no receipt of its own has that root's
@@ -708,7 +710,9 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
     such a chain takes holding it, so a server that never gave the proposal to another device
     cannot fake either. Confirmation is recorded in the receipt and changes only what the device
     says about the previous code: if the newest root still holds the new code key, "Another of your devices has built on this change: the recovery code made on <date> is in use. You can now throw away
-    the one before it."; if a later root replaced it since, nothing more about either. The cost
+    the one before it."; for a reset started over, "… You can now throw away every earlier
+    recovery code shown on this device for starting over." (§5.9: all of them become void
+    together); if a later root replaced it since, nothing more about either. The cost
     the owner accepted: until then the previous paper is kept, and that paper, if stolen, still
     opens the roots up to e and so what was sealed before the change (and what a device still on
     e seals, if the server kept it there); on an account with one device both papers are kept until a
@@ -934,8 +938,9 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   the same way, stopping at the newest root it already holds (above).
 
   What a device keeps of its chain, from its first root on, is only what later checks need: for
-  each root since the last reset its epoch, kid, `mac` and signing public key (to place a record of
-  that epoch and to check a `chain` above it); each name a root revoked, with that root's epoch
+  each root since the last reset its epoch, kid, `mac`, signing public key and `at` (to place a
+  record of that epoch, to check a `chain` above it, and to date a code by the root that added it,
+  above); each name a root revoked, with that root's epoch
   (never to wrap to it, and to report what a replaced chain carried); each recovery key verified
   on the chain, with its rid, kid, public key and the epoch it was verified under; the newest
   root's whole record (its roster, for the next rotation); and the newest `RKₑ`, which opens the
@@ -1799,8 +1804,8 @@ combine. In core, about sixty lines, no dependency.
   records, the Keystore entries, the table.
 - The keyring is a cache: everything in it can be rebuilt from the root and the log, except the
   pins of other accounts' keys (§4.7), the scopes the device has seen sealed (§9.2), and what it
-  keeps of its own account's chain (§4.2, "A device's first root": each root's epoch, kid, `mac`
-  and signing key, the revocations, the verified recovery keys, the newest record, and after an
+  keeps of its own account's chain (§4.2, "A device's first root": each root's epoch, kid, `mac`,
+  signing key and `at`, the revocations, the verified recovery keys, the newest record, and after an
   approval replaced part of its chain the dropped roots' `P`, which no root on its chain opens any
   more), which it keeps beside it; so are its recorded proposals and their receipts (§4.2: the receipt, with the
   sessions still to end, is kept until a reset starts the device's chain again, and the receipt of
@@ -2958,7 +2963,7 @@ exact bytes of every statement it makes and the expected result:
   linked device given root 4 walks 4 → 3 → 2 → 1 and checks every record bottom-up before
   adopting; the same with root 3's `chain` made by another key, or root 2's `mac` not covering
   root 1's, adopting nothing; a recovery with `e₀` = 3 walking past 3 to the newest reset at 2;
-  what the device keeps after (each root's epoch, kid, `mac` and signing key, the revocations with
+  what the device keeps after (each root's epoch, kid, `mac`, signing key and `at`, the revocations with
   their epochs, the verified recovery keys, the newest record). **Replacement reports**: a device
   whose dropped e + 1 (its own, answered `applied` by the server) carried a new code key and the
   revocation of a device, approved onto a genuine e + 1 that carries neither: it reports the code
