@@ -105,6 +105,8 @@ tasks.withType<Test>().configureEach {
         .withPropertyName("chorusCoreHostLibrary").withPathSensitivity(PathSensitivity.NONE)
     val fixtures = rootProject.file("../fixtures")
     systemProperty("chorus.fixtures", fixtures.absolutePath)
+    // the app manifest, so a JVM test can pin that nothing is backed up (allowBackup)
+    systemProperty("chorus.manifest", project.file("src/main/AndroidManifest.xml").absolutePath)
     inputs.file(fixtures.resolve("front_runtime/channel_pools.json"))
         .withPropertyName("chorusFrontRuntimeFixture").withPathSensitivity(PathSensitivity.RELATIVE)
     inputs.file(fixtures.resolve("ui_chat_visible.json"))

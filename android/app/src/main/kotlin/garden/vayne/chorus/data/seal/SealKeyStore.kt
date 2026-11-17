@@ -1,22 +1,11 @@
 package garden.vayne.chorus.data.seal
 
 import android.content.Context
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
 import garden.vayne.chorus.data.DeviceKey
 import java.io.File
-import java.io.FileOutputStream
 import java.security.KeyFactory
-import java.security.KeyPairGenerator
-import java.security.KeyStore
-import java.security.SecureRandom
-import java.security.spec.ECGenParameterSpec
 import java.security.spec.PKCS8EncodedKeySpec
 import java.util.Base64
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 
 /**
  * This device's seal key (ENCRYPTION.md §4.1, §4.10): the P-256 key pair ECDH runs with in core.
@@ -24,8 +13,9 @@ import javax.crypto.spec.GCMParameterSpec
  * The private half is PKCS#8 wrapped by a non-exportable Android Keystore AES-256-GCM key
  * (`chorus_seal_wrap`, made on first use) and kept in `noBackupFilesDir`, the pattern of
  * `DatabaseKey`; the public half rides with it as its 91-byte SPKI, and the wrapped plaintext is
- * `PKCS#8 ‖ SPKI`, so the two can never disagree. Nothing here is called yet: the keyring and the
- * sync engine come later, and sign-out erases it with the copy (D-152, [eraseAll]).
+ * `PKCS#8 ‖ SPKI`, so the two can never disagree. [`SealKeyProvider`] holds the file, the lock and
+ * the typed failure; this object is the app's entry point. Nothing here is called yet: the keyring
+ * and the sync engine come later, and sign-out erases it with the copy (D-152, [eraseAll]).
  *
  * §4.1's `seal_sig` is made by the existing device key ([DeviceKey]): the harness signs
  * `"chorus-seal-key\n" + device_id + "\n" + b64(SPKI(seal key))`, the Keystore answers DER, and
@@ -35,15 +25,12 @@ internal object SealKeyStore {
     /** The Keystore key that wraps the seal key's PKCS#8 (§4.1). */
     private const val ALIAS = "chorus_seal_wrap"
     private const val FILE = "chorus-seal-key-v1"
-    private const val VERSION: Byte = 1
-    private const val IV_BYTES = 12
-    private const val TAG_BITS = 128
 
     /** The seal key's private half, PKCS#8, for core's ECIES unwrap (`seal_ecies_unwrap`). */
-    fun pkcs8(context: Context): ByteArray = material(context).first
+    fun pkcs8(context: Context): ByteArray = provider(context).material().first
 
     /** The seal key's public half: the 91-byte SPKI the server is told (§4.1). */
-    fun spki(context: Context): ByteArray = material(context).second
+    fun spki(context: Context): ByteArray = provider(context).material().second
 
     /** [pkcs8] as base64url without padding, the form core's `seal_ecies_unwrap` takes. */
     fun pkcs8Base64(context: Context): String = b64url(pkcs8(context))
@@ -58,63 +45,24 @@ internal object SealKeyStore {
         return b64url(derEcdsaToRaw(der))
     }
 
-    /** Forget the seal key and its wrapper (D-152's erase). A later run makes a new pair. */
+    /**
+     * Forget the seal key and its wrapper (D-152's erase). A later run makes a new pair. Throws
+     * nothing for a key that does not exist.
+     */
     fun eraseAll(context: Context) {
-        File(context.noBackupFilesDir, FILE).delete()
-        File(context.noBackupFilesDir, "$FILE.tmp").delete()
-        KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(ALIAS)
+        provider(context).eraseAll()
     }
 
-    /** `(PKCS#8, SPKI)`: unwrapped from the file, or made, wrapped and saved on first use. */
-    private fun material(context: Context): Pair<ByteArray, ByteArray> {
-        val file = File(context.noBackupFilesDir, FILE)
-        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        if (file.exists()) {
-            val key = store.getKey(ALIAS, null) as? SecretKey
-                ?: error("The seal key's wrapping key is missing; the seal key was not reset.")
-            val wrapped = file.readBytes()
-            require(wrapped.size > 1 + IV_BYTES + 16 && wrapped[0] == VERSION) { "The seal key is damaged." }
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, wrapped, 1, IV_BYTES))
-            val plain = cipher.doFinal(wrapped, 1 + IV_BYTES, wrapped.size - 1 - IV_BYTES)
-            require(plain.size > SPKI_LEN) { "The seal key is damaged." }
-            val spki = plain.copyOfRange(plain.size - SPKI_LEN, plain.size)
-            requireCanonicalSpki(spki)
-            return plain.copyOfRange(0, plain.size - SPKI_LEN) to spki
-        }
-
-        // Software P-256 (as §4.1 says): core does the ECDH, the harness only needs PKCS#8/SPKI.
-        val generator = KeyPairGenerator.getInstance("EC").apply {
-            initialize(ECGenParameterSpec("secp256r1"), SecureRandom())
-        }
-        val pair = generator.generateKeyPair()
-        val pkcs8 = pair.private.encoded ?: error("The seal key has no PKCS#8 form.")
-        val spki = requireCanonicalSpki(pair.public.encoded ?: error("The seal key has no SPKI form."))
-
-        val key = (store.getKey(ALIAS, null) as? SecretKey) ?: KeyGenerator.getInstance(
-            KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore",
-        ).run {
-            init(
-                KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .setKeySize(256)
-                    .build(),
-            )
-            generateKey()
-        }
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key)
-        check(cipher.iv.size == IV_BYTES)
-        val wrapped = byteArrayOf(VERSION) + cipher.iv + cipher.doFinal(pkcs8 + spki)
-        val temporary = File(file.parentFile, "$FILE.tmp")
-        FileOutputStream(temporary).use { output ->
-            output.write(wrapped)
-            output.fd.sync()
-        }
-        check(temporary.renameTo(file)) { "Could not save the seal key." }
-        return pkcs8 to spki
-    }
+    /**
+     * The file, the platform wrapper and the generator for this device. A key that exists but
+     * cannot be unwrapped throws [SealKeyLostException] rather than making a new pair: wraps
+     * addressed to the old SPKI would be unreadable otherwise.
+     */
+    private fun provider(context: Context) = SealKeyProvider(
+        file = File(context.noBackupFilesDir, FILE),
+        wrapper = { AndroidWrappingKey(ALIAS) },
+        generate = ::generateP256,
+    )
 }
 
 /** The seal key's SPKI length: a P-256 SubjectPublicKeyInfo with the uncompressed point. */

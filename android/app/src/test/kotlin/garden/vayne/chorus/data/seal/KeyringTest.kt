@@ -5,7 +5,6 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-
 /**
  * The keyring's table logic (ENCRYPTION.md §4.10) against an in-memory [SealKeyDao] that answers
  * the same queries. The real table is the Room entity in the SQLCipher database: its SQL and the
@@ -64,6 +63,37 @@ class KeyringTest {
         ring.put(key("c"))
         assertEquals(listOf("a", "c"), ring.getAll(listOf("c", "missing", "a")).map { it.kid })
         assertEquals(emptyList<String>(), ring.getAll(emptyList()).map { it.kid })
+    }
+
+    /** A dao that records what it is asked, so the chunking and deduplication are visible. */
+    private class RecordingDao(private val rows: FakeDao) : SealKeyDao {
+        val queries = mutableListOf<List<String>>()
+        override fun put(key: StoredSealKey) = rows.put(key)
+        override fun get(kid: String): StoredSealKey? = rows.get(kid)
+        override fun getMany(kids: List<String>): List<StoredSealKey> {
+            queries.add(kids)
+            return rows.getMany(kids)
+        }
+        override fun forRole(role: String): List<StoredSealKey> = rows.forRole(role)
+        override fun clear() = rows.clear()
+    }
+
+    @Test fun getAllAsksForIdsInChunksOfAtMostFiveHundredWithoutRepeats() {
+        // SQLite binds one parameter per id and refuses a statement over its limit: an envelope may
+        // name any number of recipients, so the query is split, never truncated
+        val rows = FakeDao()
+        val dao = RecordingDao(rows)
+        val ring = Keyring(dao)
+        val kids = (0 until 1201).map { "k%04d".format(it) }
+        for (kid in kids) ring.put(key(kid))
+        assertEquals(Keyring.MAX_KIDS_PER_QUERY, 500)
+        val found = ring.getAll(kids + kids + listOf(""))
+        assertEquals(kids.size, found.size)
+        assertEquals(kids.sorted(), found.map { it.kid })
+        assertEquals(3, dao.queries.size)
+        assertTrue(dao.queries.all { it.size <= Keyring.MAX_KIDS_PER_QUERY })
+        assertTrue(dao.queries.all { query -> query.toSet().size == query.size })
+        assertEquals(kids.toSet(), dao.queries.flatten().toSet())
     }
 
     @Test fun forRoleIsTheRolesNewestEpochFirst() {

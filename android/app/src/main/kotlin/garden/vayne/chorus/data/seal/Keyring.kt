@@ -48,6 +48,15 @@ interface SealKeyDao {
  * `scope` is the account or space the key is for, and the secret is what core's HKDF labels take.
  */
 internal class Keyring(private val dao: SealKeyDao) {
+    companion object {
+        /**
+         * How many ids one `IN (…)` may carry: SQLite binds one variable per id and refuses a
+         * statement over its limit (999 on older Android builds, 32766 on newer), and an envelope
+         * may name any number of recipients. The query is split, not truncated.
+         */
+        const val MAX_KIDS_PER_QUERY = 500
+    }
+
     data class Key(val kid: String, val role: String, val epoch: Long?, val scope: String?, val secret: ByteArray) {
         override fun equals(other: Any?): Boolean = other is Key &&
             kid == other.kid && role == other.role && epoch == other.epoch && scope == other.scope &&
@@ -67,9 +76,20 @@ internal class Keyring(private val dao: SealKeyDao) {
 
     fun get(kid: String): Key? = dao.get(kid)?.toKey()
 
-    /** The keys among `kids` this device holds, in key-id order; ids it doesn't know are left out. */
-    fun getAll(kids: Collection<String>): List<Key> =
-        if (kids.isEmpty()) emptyList() else dao.getMany(kids.toList()).map { it.toKey() }
+    /**
+     * The keys among `kids` this device holds, in key-id order; ids it doesn't know are left out.
+     * The ids are deduplicated and asked for in chunks of [MAX_KIDS_PER_QUERY], so a list of any
+     * length is one query per chunk rather than one statement over SQLite's variable limit.
+     */
+    fun getAll(kids: Collection<String>): List<Key> = kids
+        .asSequence()
+        .filter(String::isNotEmpty)
+        .distinct()
+        .toList()
+        .chunked(MAX_KIDS_PER_QUERY)
+        .flatMap { dao.getMany(it) }
+        .sortedBy { it.kid }
+        .map { it.toKey() }
 
     /** Every key of one role, newest epoch first (a role's current key is the first). */
     fun forRole(role: String): List<Key> = dao.forRole(role).map { it.toKey() }
