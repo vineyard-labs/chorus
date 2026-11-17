@@ -766,3 +766,54 @@ wire field changes. Nothing new is left for the owner.
 Validation: `python scripts/api-check.py` and `python scripts/projection-check.py` pass before
 each commit. Check next: the binding check's four places against A1's runs (erase with a frozen
 tab, with and without a new vault), and the per-tab gate against A2's.
+
+
+## Stage 1's round 13 re-check, and one active tab
+
+Revised (round 14): ready for sign-off by the orchestrator after a check of these edits. Design
+revision by claude-opus-5.5, 2026-11-17, from Astra's `stage1-r13-astra.md` (R13-A1 to A3) in
+`F:/DunBuild/revisit-scratch/reviews/`, read in full, and the owner's decision of the same day,
+recorded as **D-345a** (an amendment of D-344): only one tab of Chorus per browser profile is
+active, the holder of the exclusive Web Lock `chorus-active`. That removes the cause of every
+cross-tab finding since round 10 instead of fencing each one.
+
+| Item | Resolution | Sections and decisions |
+| --- | --- | --- |
+| R13-A1, high: a synchronous mirror check doesn't fence a cross-tab localStorage write; a stale tab can overwrite the replacement vault's drafts or journal | Disappears: a tab without `chorus-active` writes no store, and an erase or a new vault happens only in the holder, so no other tab is unlocked or writing then. The mirror and its check are removed. | §4.10 "One active tab", "Lock"; D-345a |
+| R13-A2, high: an unlock can bind to a vault erased and replaced under it | Disappears: the tab takes the lock before it asks the passphrase, and only the holder can lock, erase or make a vault, so nothing changes the vault during an unlock. The binding and the unlock ordering are removed. | §4.10 "Unlock"; D-345a |
+| R13-A3, high: a frozen older-build page runs old code and none of the new guards | What the current app does on an update, read from `web/plugins/service-worker.ts` and `web/src/lib/updates.svelte.ts`: the new worker precaches, `skipWaiting()`, `clients.claim()` and deletes old `chorus-*` caches, so new loads get the new build, but an open page keeps its old code until it reloads; its only hook is `updatefound`, which shows "A new version of Chorus is ready · Reload" and waits. No hook stops it. Every old page holds or waits for the Web Lock `chorus-sync`, which the new build never requests. **Chosen:** the move begins only when `navigator.locks.query()` shows no `chorus-sync` request, held or pending; it asks the person to close other Chorus tabs and checks every second and before each step's first write. A frozen old page keeps its request and is seen; a discarded one reloads into the new build. Remaining exposure, stated: a tab reloaded from the old build keeps its old session drafts and UI values plain until it becomes active (where it moves them) or is closed. | §1.3, §4.10 "Old-build pages, and each tab's own sessionStorage", §11.2; D-345a |
+| Astra's note on drafts | A value for a key the tab's record already holds is kept as a second draft, never dropped. | §4.10; D-345a |
+
+**Removed**, because each existed only for several unlocked tabs: the lock generation `lockgen`
+and its localStorage mirror `chorus-v1-vault`; the page binding to (`vault_id`, generation) and
+its checks on wake, renewal and every write; the lease's `gen` and `vault` fields and the
+worker's IndexedDB reads for them; the passphrase change's header compare; the unlock ordering
+against a `lock` broadcast; the `chorus-vault` channel; the move's own Web Lock; and their
+fixtures (lock races across tabs, erase with a frozen unlocked tab, the interrupted mirror, two
+tabs changing the passphrase).
+
+**Kept, and why:** the service worker's lease (pushes still open while the active tab is in the
+background or just closed, and the worker needs a bound when a tab goes without telling it);
+the worker's in-memory lock count with the checks after opening and after showing (decryption is
+asynchronous, so a `lock` can arrive mid-push); the locking tab closing opened notifications;
+the `lock` message (leases and lock now come from one client, which the worker receives in
+order); the self-contained upload records and the cache-only sweep (crash safety, not cross-tab);
+the move's both-identities record and reconciliation (crash safety).
+
+**What the person sees:** one tab works; any other shows "Chorus is open in another tab" with
+"Use it here", which locks the first and asks the passphrase in the second; an unresponsive
+first tab keeps it until it answers or is closed. A notification click opens or focuses the
+active tab. A second browser profile, or a private window, is another device with its own
+vault and active tab, unaffected. During a move from an older build: "Close your other Chorus
+tabs to continue" until no old page is running.
+
+For E3, outside this task's files: CLIENTS §4.1 "Tabs" (every tab usable, one syncs by
+`chorus-sync`) is superseded for builds with the vault and must be rewritten with E3; noted in
+D-345a.
+
+Relative to round 13: the vault format, records, AD and vectors are unchanged; no root, MAC,
+signature, wrap or recovery byte, no server check and no wire field changes.
+
+Validation: `python scripts/api-check.py` and `python scripts/projection-check.py` pass before
+each commit. Check next: that every write and every vault change in §4.10 and §6.2 now names
+the holder; the `chorus-sync` query as the old-build barrier against `web/src/lib/sync/client.ts`.

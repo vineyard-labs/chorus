@@ -15,7 +15,7 @@ The design is signed off in stages, each before its build (`docs/handoff/encrypt
 
 | Stage | Sections | Build | Status |
 | --- | --- | --- | --- |
-| 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Revised (round 13): ready for sign-off by the orchestrator after a check of these edits; see triage |
+| 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Revised (round 14): ready for sign-off by the orchestrator after a check of these edits; see triage |
 | 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Not signed off, see triage |
 | 3. Spaces | §4.4, §4.11's space half, §5.5, §5.6 steps 3 to 5 | E5 | Not signed off, see triage |
 | 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 | E6, E7, E8 | Not signed off, see triage |
@@ -3250,10 +3250,8 @@ exact bytes of every statement it makes and the expected result:
 
   The op record above still opens after the change. A wrong current passphrase changes nothing.
   The header and both device records are written in one transaction: a stop before its commit
-  leaves only the old passphrase working, after it only the new one. Two tabs validate the same
-  header and prepare different changes: the first commits, the second's transaction finds a
-  different header, aborts and writes nothing, and the first's new passphrase still opens the
-  vault.
+  leaves only the old passphrase working, after it only the new one. A tab without
+  `chorus-active` offers no passphrase change.
 
   *A stolen profile:* an IndexedDB, Cache Storage, localStorage and sessionStorage dump of a
   vault with a sealed account, a projection snapshot, drafts, an unsent op, a pending upload, a
@@ -3266,36 +3264,38 @@ exact bytes of every statement it makes and the expected result:
   *Files:* a file is queued for upload and the page is killed at once: the next start finds its
   self-contained `upload` record, learns its hash by opening it, and uploads it; the start-up
   sweep deletes nothing in `blob_uploads`. A cached download whose `files` entry was lost to a
-  stop, or to another tab's write of the map, is swept and fetched again when next shown.
+  stop is swept and fetched again when next shown.
 
-  *Lock:* correct unlock imports non-extractable handles and nothing extractable remains. A new
-  tab and a reload beside an unlocked tab ask the passphrase; no message gives a tab handles. Lock
-  commits `lockgen` + 1 before it broadcasts. Races, each opening nothing after the commit: a
-  tab's lease renewal reaching the worker after `lock`; one reaching it before `lock` and a push
-  after the commit; a tab frozen through the lock that wakes (`resume`, `pageshow` from the
-  back-forward cache, `visibilitychange`) and reloads to the unlock screen before showing or
-  renewing anything; a write by such a tab aborting on `lockgen`. A push after the lease's end,
-  after a worker restart, or with no unlocked page shows the generic line, and one after a fresh
-  unlock opens. A push whose opening is still pending when the lock commits shows the generic
-  line (second check); one whose `showNotification` is pending is closed once it resolves (third
-  check) or by the locking page's close, and replaced by the generic line. Unlock: a `lock`
-  arriving while a tab derives `KEK` or opens records sends it back to the unlock screen with
-  nothing shown; the generation it remembers is the one read after its opening succeeded.
-  Erasing (sign-out, "Forgot the passphrase?") with a live lease: the worker gets `lock`, and a
-  push after the erase finds no header and shows the generic line; after a new vault is made,
-  `lockgen` 0, a lease from the old vault is refused for its `vault` id.
-  *Erase with a frozen tab:* tab B is unlocked at generation 0 and frozen; tab A erases. (a) No
-  new vault: B wakes, finds no header (and no mirror), shows nothing opened, drops its memory and
-  reloads to onboarding; a write B had queued aborts in IndexedDB, and a web-storage write or a
-  `pagehide` journal is refused by the mirror check. (b) A new vault is made in A afterwards,
-  `lockgen` 0 again: B wakes, finds the new `vault_id` (generation equal, vault id not), and
-  reloads the same way; nothing of B's reaches the new stores, and a record planted there under
-  the old `VK` fails its tag and is discarded. (c) A lock interrupted after the mirror is set and
-  before `lockgen` commits: unlocked tabs reload, and the next unlock raises `lockgen` to the
-  mirror's value before it binds.
+  *One active tab (D-345a):* a second tab finds `chorus-active` held and shows "Chorus is open in
+  another tab"; while it shows it, a dump of every store before and after is identical (it opens
+  nothing, writes nothing, posts no lease). "Use it here": the holder writes its pending state
+  (an unsent op and a draft survive), posts `lock`, closes opened notifications, releases; the
+  second tab gets the lock and asks the passphrase. A holder frozen or hung keeps the lock, the
+  second tab says so and waits, and no `steal` is ever requested; closing the holder, or killing
+  its process, grants the lock. A crash of the holder with a live lease: the next tab takes the
+  lock, the old lease ends at most 5 minutes after its last renewal. A notification click with an
+  active tab focuses that tab; with none, opens one that asks the passphrase; with only a
+  waiting tab, focuses it. A second browser profile holds its own `chorus-active` and vault at the
+  same time, unaffected. R13-A1 and R13-A2 as cases that cannot arise: an erase and a new vault
+  run only in the holder, so no other tab is unlocked or writing then; the "pause B between its
+  check and its write" schedule has no B that writes.
+
+  *Lock:* correct unlock imports non-extractable handles and nothing extractable remains; a
+  reload of the active tab asks the passphrase; no message gives a tab handles. A push after the
+  lease's end, after a worker restart, or with no unlocked tab shows the generic line, and one
+  after a fresh unlock opens. A renewal and a `lock` posted in that order by the active tab reach
+  the worker in that order. A push whose opening is still pending when `lock` arrives shows the
+  generic line (second check); one whose `showNotification` is pending is closed once it resolves
+  (third check) or by the locking tab's close, and replaced by the generic line. Erasing
+  (sign-out, "Forgot the passphrase?") with a live lease: the worker gets `lock` before anything
+  is deleted, and a push after it shows the generic line.
 
   *Enrolment and the move:* enrolment by Link, by a keyless invite and by a reset asks the
-  passphrase before the device key exists. An older build's device moves to the vault with a stop
+  passphrase before the device key exists. *Old-build pages,* run as the actual older build (not
+  a new-build page seeded with legacy keys): with one open, active or waiting on `chorus-sync`,
+  or frozen holding it, the move does not start and asks to close other tabs; it starts within a
+  second of the last one closing or reloading; an old page that appears between steps pauses the
+  move before that step's first write. An older build's device moves to the vault with a stop
   injected inside every step: before and after step 1's commit (after it, a restart unlocks and
   opens both device keys, `v1.device.auth` and `v1.device.seal`, made in step 1, and does not
   sync while `v1.move` exists); inside an IndexedDB batch (no
@@ -3309,14 +3309,14 @@ exact bytes of every statement it makes and the expected result:
   the end exactly one device of this browser is enrolled, under the new key, with the old one
   signed out. "Forgot the passphrase?" erases the copy and enrols anew.
   *Each tab's sessionStorage:* two older-build tabs hold different plain session drafts and UI
-  values; A runs the move while B is frozen throughout. After step 6, B's values are still plain
-  in B's sessionStorage (the stated exposure). B wakes: it shows only the unlock screen, and after
-  the unlock its drafts are in its `drafts.session` and `ui.session` records and the old keys are
-  gone, before it shows or writes anything; A's drafts are untouched. The same for B restored
-  from session restore after a browser restart, from the back-forward cache, and as a discarded
-  tab reloaded; a stop between B's record write and its deletes leaves both, and the next start
-  finishes it with no draft lost or doubled. A legacy localStorage value written by an
-  older-build tab after the move is moved by the next start, not refused.
+  values; B is reloaded into the new build (keeping its sessionStorage) and waits while A runs the
+  move. After step 6, B's values are still plain in B's sessionStorage (the stated exposure), and
+  B wrote nothing. B becomes active ("Use it here"): after its unlock its drafts are in its
+  `drafts.session` and `ui.session` records and the old keys are gone, before it shows or writes
+  anything else; A's drafts are untouched; a value for a key B's record already holds is kept as
+  a second draft. The same for B restored from session restore after a browser restart and as a
+  discarded tab reloaded; a stop between B's record write and its deletes leaves both, and its
+  next activation finishes it with no draft lost or doubled.
 
 Every other fixture below is stage 2, 3 or 4's and changes with those stages.
 
