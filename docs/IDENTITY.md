@@ -1994,13 +1994,17 @@ discard, for operations that are not part of history because they were never app
 **Never applied**, exactly: an acked op O of this account such that
 
 1. O was out of the fold from its own ingest: its ingest judgment held it (a `late`, `unsettled`
-   or `lineage` item decided at ingest, §8.1), or O is a replacement (`replaces`, §8.5); and
-2. at no point in the account's resolution history did §8.1's combination fold O: replaying O's
-   item registers resolution by resolution, in `seq` order, never reaches "the op folds as
-   itself" (all `apply`) nor selects O through a winning `replaced` `by`; and
+   or `lineage` item decided at ingest, §8.1). A replacement (`replaces`, §8.5) has no held item
+   of its own, so no `review_id` reaches it: it is never erased by this path, and an unselected
+   one stays in the log, out of every fold; and
+2. at no point in the account's resolution history did §8.1's combination fold O **or anything
+   in its place**: replaying O's item registers resolution by resolution, in `seq` order, never
+   reaches "the op folds as itself" (all `apply`), nor `replaced` with a non-empty winning `by`
+   (its replacement ops then folded in O's place, and erasing O would leave them standing on a
+   purged op); and
 3. O is not a remap with a companion manifest (its companions are ordinary ops it explains), and
    no other op of the account names O except resolutions of O's own items and `by` lists of
-   resolutions that never won.
+   resolutions that never won. A `replaces` entry naming one of O's items (`held:<O>…`) names O.
 
 So a switch held `late` and then discarded is never applied; one that was applied, even for a
 moment before a `hold`, is applied. A switch that folded and only later became `lineage`-held
@@ -2010,8 +2014,10 @@ never erased by this: Trash only. Ops without a `seq` are an unsent outbox, not 
 
 **Record and effect.** "Delete forever" (in "Waiting for you" or Trash, confirmed: "This can't be
 undone") writes `front.review_resolve` v2 `{review_id, resolution: erase}` for each of O's whole-op
-items, in one batch. Ingest rechecks 1–3 over the complete account prefix (as §8.5's validation);
-if O is not eligible the batch is refused `forbidden` ("already part of history"), and nothing
+items, in one batch. Ingest rechecks 1–3 over the complete account prefix (as §8.5's validation)
+and that the batch erases **every** whole-op item O has (`held:<O>` and each of its `#lineage`,
+`#unsettled` items); if O is not eligible, or an item is missing, the batch is refused
+`forbidden` ("already part of history", or "erase every part of this change"), and nothing
 changes. If eligible, the server purges O as `chorus-server purge` does (DATA_MODEL "Rules": its
 payload becomes `{"purged":true}`, the id is kept, `data/purge.log` records the account, op id and
 "held erase"), in the same transaction that accepts the resolutions. A purged op is opaque
@@ -2329,7 +2335,7 @@ and must get the same answers.
 | --- | --- | --- |
 | `contains/` | I1 | the cases of `fixtures/ui_chat_visible.json` and `fixtures/ui_search_subsystems.json` through stage 4 with the same answers; D-110 recursion, never upward, archived parts out; pref/row fallback by HLC; each switch on alone |
 | `access/` | I1, I3, I4 | I1 containment kept/speaker/side/profile answers; I1 `identity.fronting_layers` (D-260): absent equals today, a value omitting `front` or `cocon` sets `ident1` while `[front, cocon, present]` and null set no level (§11.1), `[front]` drops a co-conscious member from `fronting`, the `chat_alerts` default and `access`, an explicit `purpose_layers.chat_alerts` still wins, `[front, present]` counts a Present member; I3 lineage and closed_for_us; I4 general effects/exclusions, `see_messages` widening a `members` audience (and `see` never doing so); `access::audience` (D-265): no `members` audience → `Readers::Any`, a stored `[A]` with A ended by a remap → `Readers::Only([])` and the message shows to nobody (never unrestricted), a stored `[]` → `Readers::Only([])` as today, hard in D-098 chats and D-264 space chats (§12.2's s1), soft in internal chats; member audiences never relation-expanded |
-| `held/` | I2, I3, I6 | I2 generic prefix/resolution/Trash fixtures on v1 inputs; `erase` (D-262): a held-then-discarded switch is purged, a once-applied one, a retracted "up to" switch and a lineage-held previously folded switch are refused; I3 lineage/late-remap cases; I6 real clash, lock, batch and turn-on cases (§8.2); finality under later corrections |
+| `held/` | I2, I3, I6 | I2 generic prefix/resolution/Trash fixtures on v1 inputs; `erase` (D-262): a held-then-discarded switch is purged, a once-applied one, a retracted "up to" switch and a lineage-held previously folded switch are refused; a held op once resolved `replaced` with a non-empty winning `by` (its replacement folded) and then discarded is refused; a batch erasing `held:<O>` but not `held:<O>#lineage` is refused; a replacement op has no item and cannot be erased; I3 lineage/late-remap cases; I6 real clash, lock, batch and turn-on cases (§8.2); finality under later corrections |
 | `lineage/` | I3 | modes, `past`, swaps, shifts, `until_at` (D-270: Record keeps epoch records after it, Current expires, §4.2's example), reversal, `recorded_as`, epochs, concurrent remaps |
 | `remap_preview/` | I3, I4, I6 | I3 gains/losses/dangling/counts/handles and existing Contains/front-level conflicts; I4 adds general effects; I6 adds mixed graph rounds, each only once implemented |
 | `tally/` | I3 | merged and split counts, closed polls final |
@@ -2690,7 +2696,7 @@ every other point keeps its stated default as the settled rule.
 2. **A replaced member's claimed handles** stay reserved on them (D-146); passing is a per-entry
    choice in the preview, default keep.
 3. **Decided (D-262):** "drops all succeeding operations" (R02) still sets them aside in Trash,
-   restorable; ops that were **never applied** (held from their own ingest and never folded, by
+   restorable; ops that were **never applied** (held from their own ingest, never folded and never replaced by a folded op, by
    §8.7's exact test) may also be erased for good (`resolution: erase`, purged as the CLI purge
    does). Applied history, including the switches "apply up to the remap" retracts, is never
    erased (§4.10, §8.5–§8.7).
