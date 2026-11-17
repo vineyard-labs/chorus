@@ -15,7 +15,7 @@ The design is signed off in stages, each before its build (`docs/handoff/encrypt
 
 | Stage | Sections | Build | Status |
 | --- | --- | --- | --- |
-| 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Revised (round 15): ready for sign-off by the orchestrator after a check of these edits; see triage |
+| 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Revised (round 16): ready for sign-off by the orchestrator after a check of these edits; see triage |
 | 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Not signed off, see triage |
 | 3. Spaces | §4.4, §4.11's space half, §5.5, §5.6 steps 3 to 5 | E5 | Not signed off, see triage |
 | 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 | E6, E7, E8 | Not signed off, see triage |
@@ -3419,21 +3419,41 @@ exact bytes of every statement it makes and the expected result:
   to open it. Posting is not handling: an erase whose `lock` message W2 has not handled yet when
   the deletion completes still opens nothing (`revoke` already committed). W1 killed between its
   `showNotification` and check 3, the notification appearing after the cleanup: the next Chorus
-  page start, active or waiting, closes it (`opened:<n>` with `n` below `revoke`). A stop after an
-  erase's revocation commit and before its deletion: no worker opens anything, and the erase runs
-  again when next asked.
+  page start, active or waiting, closes it (its tag `opened:<n>:<id>` parsed, `n` below
+  `revoke`). Two opened pushes under one lease keep two notifications (distinct `<id>`), and each
+  worker's check 3 closes only its own. *Decryption after the commit:* W1 passed check 1 before a
+  lock's commit and decrypts after it: check 2 drops the words, nothing is shown. *Late renewal:*
+  the tab sends a renewal and crashes; the worker processes it 4 minutes later: the lease still
+  ends at the `until` the tab set, 5 minutes after sending. *Leases and `revoke`:* a lease with no
+  `n`, or with an `n` other than `revoke`'s current value, is refused. Erase, then a new vault made
+  by enrolment in the same tab without a reload, then a push: the new lease carries the `revoke`
+  read when the vault was made, and opens. *Pending erase:* a stop after the commit of `revoke`
+  and `erase-pending`, (a) before any deletion, header and keys still there; (b) after some stores
+  are deleted: the next tab to take the lock finishes the erase before it shows any unlock, move or
+  enrolment, posts no lease, and clears the flag only after every deletion; no worker opens
+  anything meanwhile. An erase with unsent ops in memory and a `pagehide` during the deletion
+  writes no journal. *Handover:* a `revoke` commit failing on a full disk leaves the tab stopped
+  (no edits, no lease, sync socket closed) with only "Try again"; "Use it here" names holder `h1`,
+  and a later holder `h2` ignores that request; a waiting tab targeting `h2` that hears a late
+  `active` from `h2` keeps its queued request.
 
   *Enrolment and the move:* enrolment by Link, by a keyless invite and by a reset asks the
   passphrase before the device key exists. *Old-build pages,* run as the actual older builds
   (not a new-build page seeded with legacy keys): a pre-gate page frozen after `loadHead` and
   before its `chorus-sync` claim (no lock held or pending, plain data already read) is a window
-  client without `chorus-build-vault`, so the move does not start; it starts within a second of
-  that page reloading or closing. A gate-release page, active or frozen, blocks it the same way,
-  and on the move's `reload` reloads itself with its sessionStorage kept. A page that appears
-  between steps pauses the move before that step's first write and before Finish; legacy entries
-  written meanwhile (a pre-gate page restored from the back-forward cache after the move, run
-  with its old code) are found before Finish, or by the next start after it, and moved. An older
-  build's device moves to the vault with a stop An older build's device moves to the vault with a stop
+  client that does not answer the roll call, so the move does not start; it starts within a
+  second of that page reloading or closing. A gate-release page, active or frozen, blocks it the
+  same way, and on the move's `reload` reloads itself with its sessionStorage kept; restored from
+  the back-forward cache after a vault exists (Safari included), it reloads at `pageshow`. A tab
+  showing a `/api/` URL is not counted. The worker not yet active: the move registers it and waits;
+  no worker can run: the move asks the person to close other tabs and confirm, and runs only on
+  that confirmation with no other answer and no `chorus-sync` request. A page that appears between
+  steps pauses the move before that step's first write and before Finish. *After Finish:* a
+  pre-gate page restored from the back-forward cache runs its old code and writes a plain op, a
+  plain draft and its old `meta` and `snapshot`; the next active tab's start makes the op an `op`
+  record (or deletes it when that id has one), merges the draft (an equal value adds nothing), and
+  deletes the old `meta` and `snapshot` without touching `v1.meta` or `v1.snapshot`; nothing reads
+  as "damaged". An older build's device moves to the vault with a stop
   injected inside every step: before and after step 1's commit (after it, a restart unlocks and
   opens both device keys, `v1.device.auth` and `v1.device.seal`, made in step 1, and does not
   sync while `v1.move` exists); inside an IndexedDB batch (no
@@ -3456,7 +3476,8 @@ exact bytes of every statement it makes and the expected result:
   holds is dropped in favour of the record's. The same for B restored from session restore after
   a browser restart and as a discarded tab reloaded; a stop between B's record write and its
   deletes leaves both, and its next activation finishes it with no draft lost or doubled (the
-  `~<h>` key is found and nothing is added twice). *Erase, then a new vault, with a waiting tab:*
+  equal value is found and nothing is added twice; a different draft whose `~<h>` key is taken
+  goes under `~<h>-2`). *Erase, then a new vault, with a waiting tab:*
   B waits holding `chorus-v1-drafts` records in its sessionStorage under vault X; A erases X
   (B's sessionStorage is out of its reach) and makes vault Y. B becomes active under Y: its
   records fail their tag, are discarded, and nothing of X is shown; no "damaged" message.

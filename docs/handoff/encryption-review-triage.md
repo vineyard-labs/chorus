@@ -863,3 +863,52 @@ Validation: `python scripts/api-check.py` and `python scripts/projection-check.p
 each commit. Check next: the three worker reads of `revoke` against a replaced worker and an
 erase; the window-client count against `LockInfo.clientId`; the gate release's entry-module
 order.
+
+
+## Stage 1's round 15 re-check
+
+Revised (round 16): ready for sign-off by the orchestrator after a check of these edits. The last
+round for the web vault: what had a small sound fix is fixed, the rest is stated as a limit.
+Design revision by claude-opus-5.5, 2026-11-17, from Astra's `stage1-r15-astra.md` (R15-A1 to
+A5) and Hydrogen's `stage1-r15-h.md` (1 to 4) in `F:/DunBuild/revisit-scratch/reviews/`, both
+read in full. Amendments are to D-345a, in place.
+
+| Item | Fixed or stated | Sections |
+| --- | --- | --- |
+| R15-A1: an interrupted erase looks like a lock and can be reopened | Fixed: the erase commits `revoke` + 1 and the plain flag `erase-pending` together; every tab that takes the lock finishes a pending erase before any unlock, move, enrolment or lease; the flag is cleared only after every deletion succeeded. | §4.10 "Erase", "Unlock", plain list |
+| Hydrogen 4b: erase and unsent ops | Fixed: the erase drops the unsent ops in memory and turns off the `pagehide` journal before deleting. | §4.10 "Erase" |
+| R15-A2: a vault made after an erase has no read of `revoke` | Fixed: a tab reads `revoke` whenever it enters an unlocked state (unlock, enrolment, a move's Make, a new vault after an erase), before any lease; the worker refuses a lease whose `n` is missing or not `revoke`'s current value. | §4.10 "Lock", §6.2 |
+| R15-A3: "no worker starts opening after the commit" is too strong | Stated exactly: the commit stops display, not decryption; a worker past check 1 may decrypt into its memory after the commit, and check 2 drops it; nothing reaches the screen from a push whose check 2 runs after the commit. | §6.2 "The bounds" |
+| R15-A4: a late renewal restarts the lease after the tab died | Fixed: the lease carries `until`, set by the tab when it sends (at most 5 minutes), and the worker refuses one beyond 5 minutes of its own clock and ends it at `until`; the bound is 5 minutes after the tab sent its last renewal. | §6.2 "The lease" |
+| Hydrogen 2: `opened:<n>` tags replace each other | Fixed: `opened:<n>:<id>`; check 3 closes its own; start-up cleanup parses `n`. | §6.2 |
+| Hydrogen 1: the barrier relied on `LockInfo.clientId` = `Client.id`; no worker; non-app documents | Fixed: a roll call on `chorus-build` that every vault-release page answers; the move needs the distinct answers to equal the top-level window clients the worker lists (paths under `/api/`, which serve only JSON and file bytes, excluded; every other path serves the app) and no `chorus-sync` request. It registers the worker first; where none can run, it asks the person to close other tabs and confirm, which is stated as resting on the person. | §4.10 "Old-build pages" |
+| R15-A5 = Hydrogen 3: restored gate pages; legacy entries after Finish | Fixed in part: the vault release sets the localStorage marker `chorus-vault`, and gate-release pages reload at `pageshow` with `persisted` when it is set; after Finish, legacy entries are absorbed into `v1` records (an op or upload recorded, drafts merged, settings fill only missing keys) and stale legacy `kv` singletons and old cached files deleted, never written over `v1`. **Stated limit:** an older page the barrier cannot see (kept in the back-forward cache through the move and restored; Safari caches lock-holding pages, so the gate's lock does not keep pages out there; a pre-gate page runs its old code until it reloads), or a page the person did not close where no worker can run, can write plain data, which stays plain until the next active tab's start absorbs it. | §1.3, §4.10, D-345a |
+| Hydrogen 4a, c, d; Astra's notes | Fixed: Lock step 1 closes the sync socket; a failed revocation commit keeps the tab stopped with only "Try again"; an erase or move in progress finishes, then the tab "locks and releases"; "Use it here" names the holder id it targets, and a waiting tab aborts its queued request only on `active` from a different holder; second drafts are deduplicated by value, with `-2`, `-3` suffixes on a key clash. | §4.10 "One active tab", "Lock", sessionStorage |
+
+Also fixed: a phrase that round 15 left doubled in §11.2 ("An older build's device moves to the
+vault with a stop").
+
+**The remaining stated limits of the web vault, together:**
+- an unlocked tab, a changed build or a script in the page can use the keys (§1.3);
+- a stolen profile gives metadata: op ids (UUIDv7 times), counts and sizes, the revocation count;
+  each passphrase guess costs 600 000 PBKDF2 iterations;
+- after a lock or an erase, a push whose pre-show check ran before the commit can be on screen
+  until its post-show check or the locking tab's close, or, if its worker dies between, until the
+  next Chorus page starts; decryption itself may happen after the commit, in the worker's memory;
+  what the system did with a shown notification cannot be undone;
+- a tab that closes or crashes without a lock leaves its lease usable for at most 5 minutes
+  after it sent its last renewal;
+- an older page the barrier cannot see (a restored back-forward-cache page, Safari included, or
+  one the person did not close where no worker runs) can write plain data until the next active
+  tab's start absorbs it;
+- a tab reloaded from an older build that has not been active since keeps its old session
+  drafts and UI values plain until it is used or closed.
+
+Relative to round 15: the vault format, records, AD and vectors are unchanged; new plain values
+`erase-pending` (a flag) and the localStorage marker `chorus-vault` (no identity); leases carry
+`until` instead of `ms`. No root, MAC, signature, wrap or recovery byte, no server check and no
+wire field changes.
+
+Validation: `python scripts/api-check.py` and `python scripts/projection-check.py` pass before
+each commit. Check next: the pending-erase path at every tab start, the roll call's count, and
+the after-Finish absorption against Format's damage rule.
