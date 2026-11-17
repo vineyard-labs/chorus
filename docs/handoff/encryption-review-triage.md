@@ -450,3 +450,53 @@ and 6, §5.7 steps 3 and 5, §5.9 step 3, §8.2's first sentence, §9.1, §9.2, 
 stage 1 list. In particular: whether a chain replaced on approval (D-309) is safe in every order,
 and whether the intent rule (D-306) leaves a race in which two devices keep writing roots on top
 of each other's.
+
+## Stage 1's round 5 re-review
+
+Two independent re-reviews of round 5 (2026-11-17): Astra (`stage1-r5-astra`, A1 to A3) and
+Hydrogen (`stage1-r5-h`, H1 to H6), in `F:\DunBuild\revisit-scratch\reviews\`. Round 5 had merged
+concurrent key changes (a losing device wrote its change again on top of the winner), and the
+re-reviews found that merging was where the remaining faults lived. The owner decided
+(2026-11-17, D-320): **concurrent key changes are refused, not merged**; a device whose root
+loses discards its change, adopts the winner if it can, and tells the person, who does it again.
+Round 6 (lane B design agent, 2026-11-17) rewrites stage 1 on that rule; decisions D-320 to D-323.
+
+| Finding | Verdict | Closed by | Where |
+| --- | --- | --- | --- |
+| A1. A winner's roster carries an addition made after the sign-out's snapshot into the retried root | Breaks the claim (round 5); gone | D-320 | No root is ever written on top of a winner, so no snapshot is carried across a retry. The only snapshot left is inside one proposal (§4.2 "A rotation": the additions verified when the person chose the sign-out), and nothing else uses it: the redone change is a new proposal counting what the device verifies then, chosen by the person from the current device list (§4.2, §5.6 step 1) |
+| A2. A false adopted root is never repaired when the genuine root has the same epoch | Breaks the claim; fixed | D-321 | §4.2 "A root the device cannot place stops its writes": any other record at an epoch the device adopted stops it (with or without a wrap to it) until an approval, which replaces the chain from the newest root both hold; §1.1, §1.3 step 5, §5.6 step 6 state the limit |
+| A3. Intent completion has no durable historical rule (crash before the ack, competing codes) | Will not build (round 5); gone | D-320 | Completion is one recorded fact per proposal, applied or discarded, read from the server's answer or, after a stop, from the record at the proposal's epoch (§4.2); a device never asks whether a later root carries its change and never re-asserts it, and codes are never re-anchored. The crash-before-ack case is in `proposal.json` |
+| H1. A snapshot taken while holding a false root survives chain replacement and wraps the next root to an operator device | Breaks the claim (round 5); gone | D-320, D-321 | No intent outlives its proposal, and no snapshot outlives the proposal it was taken for. A device on a false root that makes a proposal either has it discarded or applied on the false chain; once stopped and approved, its dropped roots are reported to the person (D-321), and a redone change is a new proposal on the approved chain |
+| H2. Chain replacement never triggers when the genuine chain is at or below the false epoch | Breaks the claim; fixed | D-321 | as A2: lower and equal epochs are named in the rule; `adopt.json` has a case for each |
+| H3. The operator alone makes an honest device drop a confirmed code and a revocation (a forged "applied", then replacement) | Breaks the claim; fixed | D-321 | §4.2 "An approval replaces the chain": the device compares what its dropped roots carried with the approved chain and tells the person what is not on it (a sign-out not kept, with a yes that writes a new sign-out even when that device's session ended; a code not in use, with which code to keep); a proposal answered `conflict` that turns up on the approved chain was applied after all and its sessions are ended. The operator can still cost the person a redo; it cannot make the device silently lose the change |
+| H4. A first adoption at e > 1 cannot check its root out; replacement must walk down to the newest matching root | Will not build; fixed | D-322, D-321 | §4.2 "A device's first root" (walk to epoch 1 or the newest reset, every record checked bottom-up; what the device keeps; the cost, no bound and no checkpoint, with why), §4.10, §5.1 step 7, §5.2 step 5, §5.7 step 3; replacement walks to the newest root both hold (§4.2 "An approval replaces the chain") |
+| H5. §4.2 "keeps its intent" contradicts §5.7 step 5 "signs nobody out" for a recovering device that lost | Will not build; fixed | D-320, D-323 | One rule, §4.2 "Discarded": signs nobody out, adopts the winner by its own or the recovery key's wrap, else is stopped and asks to be approved, tells the person; §5.7 step 5 points to it |
+| H6. "The writing device is always in the new roster" is false for a recovering device; the session part must persist | Wording; fixed | D-320, D-323 | §4.2 "A rotation": a root is written only on a root held as a roster name or an applied addition, and a recovering device proposes only after its own `key.device` is applied (§5.7 steps 4 and 5); §4.2 "Applied": the sessions to end are recorded with the proposal and kept until each call succeeds |
+
+Changed from the orchestrator's brief, with the reason:
+
+- **What stops a device is any root it cannot place, not only one that checks out** (D-321). The
+  brief kept ignoring records that do not check out. A record with no wrap to the device, or a
+  garbled wrap, cannot be checked at all, and the operator can turn a genuine root that left the
+  device out into either; if those were ignored, the operator could show the device every genuine
+  root and still keep it on a false chain. An honest server never shows one, so the stop costs
+  nothing there. Adoption still needs a record that checks out.
+- **A `reset` root stops writes too** (D-321, amending D-302), for the same reason: otherwise a
+  genuine root dressed as a reset would be listed and passed over.
+- **A sign-out that was not kept is redone even for a device whose session already ended**, and a
+  lost code is reported with which code to keep and "a new one is offered at your next sign-out":
+  stage 1 has no way to make a code apart from a sign-out (§5.6 step 6), and adding one
+  would be a new root reason, a change left to the owner.
+- **A proposal answered `conflict` but found on the approved chain counts as applied** (D-321):
+  the operator can lie either way about the answer, and this closes the other direction of H3.
+- **Values the server stored under a dropped root** (only a lying server stores them) are listed
+  under Sync issues and written again by the person, not rewritten automatically: rewriting an
+  append-only value (a message) automatically would duplicate it.
+
+Byte layouts: none change in round 6; the server's checks are unchanged. Open for the short
+re-review: §1.1's signed-out row, §1.3 step 5, §4.2 from "A rotation" to "A device's first root",
+§4.8 "Who writes what" (last sentence) and "Epochs go alone", §4.10's keyring bullet, §5.1 step 7,
+§5.2 step 5, §5.6 steps 1 and 6, §5.7 steps 3 and 5, §5.9 steps 3 and 4, §11.2's stage 1 list. In
+particular: whether the stop rule ("cannot place") has a case in which an honest server stops a
+device that is not left out, and whether the report after a replacement misses anything a dropped
+root can carry.
