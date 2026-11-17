@@ -115,7 +115,10 @@ native code can keep using `ephemeral`. The Rust entry point ignores the two ext
 
 The `envelope_` files also cover the refusals of §3.1: a newer `$s` is `newer_version` whatever
 else the object holds, and both of `k` and `w`, neither of them, an unknown key, an unsorted `w`
-list, a repeated key id and a wrong-length nonce are `bad_envelope` or `bad_length`. The
+list, a repeated key id and a wrong-length nonce are `bad_envelope` or `bad_length`. A member named
+`__proto__` is an unknown key like any other (`envelope_open_proto_version`, where it is the only
+`$s`, and `envelope_open_proto_extra`, a valid envelope with one added): every reader sees it as a
+member and refuses it, never as the copy's prototype. The
 `ad_` files are the bound-value tables of §3.3 for a message, a post, a quoted item, a forwarded
 snapshot, an attachment file key and a card. The `classes_` files are §2.1's classes: one op of
 every kind (`seal_classify`), plus where a sealed value lives (`seal_coordinates`) and what it

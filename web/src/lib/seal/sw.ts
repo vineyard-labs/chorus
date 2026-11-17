@@ -200,17 +200,26 @@ export type SwEnvelope =
 
 /**
  * A plain JSON object's own data members, or `bad_envelope`: an array, another kind of value, an
- * object with a prototype of its own, or one that hides a member behind an accessor is refused.
- * Everything later reads this copy, so nothing inherited or computed is taken for a member.
+ * object with a prototype of its own, a symbol member, a member that is not an enumerable data
+ * property, or a member named `__proto__` is refused. Everything later reads this copy, so nothing
+ * inherited or computed is taken for a member.
+ *
+ * The copy is made with `Object.create(null)`: assigning `out["__proto__"] = …` on an ordinary
+ * object runs `Object.prototype`'s setter and sets the copy's *prototype* instead of making a
+ * member, which would hide that member from the key checks and supply inherited members in its
+ * place. JSON can carry such a member (`JSON.parse` makes it an own data property), and core sees
+ * it as an unknown key, so it is refused here rather than copied.
  */
 function plainObject(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new SwError('bad_envelope');
   const proto = Object.getPrototypeOf(value) as object | null;
   if (proto !== Object.prototype && proto !== null) throw new SwError('bad_envelope');
-  const out: Record<string, unknown> = Object.create(null);
-  for (const key of Object.keys(value as object)) {
+  if (Object.getOwnPropertySymbols(value).length > 0) throw new SwError('bad_envelope');
+  const out = Object.create(null) as Record<string, unknown>;
+  for (const key of Object.getOwnPropertyNames(value)) {
     const d = Object.getOwnPropertyDescriptor(value, key);
-    if (!d || !('value' in d)) throw new SwError('bad_envelope');
+    if (!d || !('value' in d) || !d.enumerable) throw new SwError('bad_envelope');
+    if (key === '__proto__') throw new SwError('bad_envelope');
     out[key] = d.value;
   }
   return out;
