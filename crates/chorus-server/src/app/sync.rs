@@ -329,11 +329,13 @@ impl SocketSession {
                 continue;
             }
             // Another segment: let the socket write what is already queued first, so the next
-            // segment's resident part fits within the queue's bound.
+            // segment's resident part fits within the queue's bound. A spilled prefix keeps ~0
+            // resident bytes, so its presence is what the wait is for: one paged item at a time
+            // (S1/Ha1 - otherwise a socket that reads nothing stacks spool files).
             self.catchup = Some(c);
             let room =
                 if queue.max_bytes() == 0 { 0 } else { queue.max_bytes().saturating_sub(super::paged::MEMORY_PREFIX) };
-            if queue.queued_bytes() > room {
+            if queue.paged_outstanding() > 0 || queue.queued_bytes() > room {
                 return Ok(SocketStep::Drain);
             }
             return Ok(SocketStep::Again);
@@ -666,7 +668,7 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                 let mut progress = queue.progress();
                 let bound = queue.max_bytes();
                 let room = if bound == 0 { 0 } else { bound.saturating_sub(super::paged::MEMORY_PREFIX) };
-                while queue.queued_bytes() > room {
+                while queue.paged_outstanding() > 0 || queue.queued_bytes() > room {
                     if progress.changed().await.is_err() {
                         break;
                     }
@@ -1947,6 +1949,99 @@ mod tests {
         }
         assert!(closed, "the client is told with a close frame, not a dropped connection");
         *test_hooks::PANIC_WHEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        s.shutdown();
+    }
+
+    /// S1/Ha1: a spilled segment keeps 0 resident bytes (its disk part is not charged to the
+    /// queue), so the byte bound alone let a socket that reads nothing stage segment after segment
+    /// (one unlinked 2 MiB spool file and descriptor each). The next segment may only be staged
+    /// once the previous paged item has been written or dropped.
+    #[test]
+    fn a_socket_that_reads_nothing_holds_one_spooled_segment() {
+        let dir = crate::app::TestDir::new("one-spool");
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir.path().to_path_buf();
+        cfg.server.db_readers = 1;
+        cfg.server.sync_catchup_pages = 1;
+        let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'system',0)", [id(1)]).unwrap();
+        conn.execute(
+            "INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at)
+             VALUES (?1,?2,?1,?1,'cli','key',0)",
+            rusqlite::params![id(9), id(1)],
+        )
+        .unwrap();
+        {
+            apply(&conn, 1, 10, "space.create", &id(10), json!({"name": "Club", "kind": "shared"}));
+            apply(&conn, 1, 10, "channel.create", &id(20), json!({"space_id": id(10), "kind": "text", "name": "chat"}));
+            ingest::grant(&conn, &id(1), &scope(10)).unwrap();
+            // A page is capped at 256 KiB: ~1 KiB messages make the first segment spill and leave
+            // a second page for another segment.
+            conn.execute_batch("SAVEPOINT big_scope").unwrap();
+            for n in 0..300u64 {
+                apply(
+                    &conn,
+                    1,
+                    10,
+                    "message.send",
+                    &new_id(n + 700_000, [245; 10]),
+                    json!({"channel_id": id(20), "text": "x".repeat(1024), "entities": []}),
+                );
+            }
+            conn.execute_batch("RELEASE big_scope").unwrap();
+        }
+        let s = Shared::new(conn, cfg).unwrap();
+        let scopes = {
+            let c = s.db.read(Class::Other);
+            ingest::scopes_of(&c, &id(1)).unwrap()
+        };
+        let epoch = {
+            let c = s.db.read(Class::Other);
+            s.epoch(&c)
+        };
+        let (queue, mut rx) = queue::Queue::new(128 * 1024, 512);
+        let mut socket = SocketSession {
+            unsigned: None,
+            signed: None,
+            me: Some(ingest::Session {
+                account_id: id(1),
+                device_id: id(9),
+                sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
+            }),
+            window: None,
+            close: Arc::new(tokio::sync::Notify::new()),
+            gone: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            catchup: Some(super::paged::Catchup::new(&id(1), None, None, BTreeMap::new(), scopes, &epoch)),
+            hello_started: None,
+            sent_before: 0,
+        };
+        let mut steps = 0;
+        loop {
+            steps += 1;
+            assert!(steps < 50, "the catch-up finishes in a few segments");
+            match socket.advance(&s, &queue).unwrap() {
+                SocketStep::Again => {}
+                SocketStep::Drain | SocketStep::Continue => break,
+                SocketStep::Close => panic!("the catch-up closed instead of draining"),
+            }
+        }
+        assert!(!rx.is_empty(), "the first segment is queued");
+        assert!(rx.len() <= 1, "a socket that reads nothing holds one paged segment, but {} are queued", rx.len());
+        assert_eq!(queue.paged_outstanding(), 1, "exactly one paged item is outstanding");
+        // And that one item really is a spilled (file-backed) prefix: its resident half is empty,
+        // which is why the queue's byte bound could not see it. (The spool gauges are process-wide,
+        // so a parallel test's spools would make an absolute count here a race; the per-socket
+        // count above is the bound.)
+        let counters = queue.counters();
+        let (item, written) = rx.try_recv().expect("the segment is queued").take(&counters);
+        let Outgoing::Paged(prefix) = item else { panic!("a catch-up segment is a paged prefix") };
+        assert_eq!(prefix.resident_bytes(), 0, "the segment spilled: its bytes are on disk, not in the queue");
+        assert!(prefix.ops > 0, "the segment carries ops");
+        written();
+        assert_eq!(queue.paged_outstanding(), 0, "writing the item releases its slot");
+        drop(prefix);
+        socket.catchup = None;
         s.shutdown();
     }
 }

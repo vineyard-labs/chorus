@@ -306,6 +306,16 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   additive; they shared one gate run).
 
 
+- G3b 5c.2 (N3 reviews, S1/Ha1): **one paged catch-up segment per socket at a time.** A catch-up
+  prefix past `MEMORY_PREFIX` is spooled to an unlinked file and its *resident* bytes are 0, so the
+  queue charged it 64 bytes, `advance`'s `queued_bytes > room` never held, and a socket that read
+  nothing staged segment after segment — ~1 000 × 2 MiB spools and descriptors. `queue::Counters`
+  now counts outstanding `Paged` items separately (`paged_outstanding`, charged in
+  `admit_outside`, released with the item, visible to `progress`); `advance` returns `Drain` while
+  one is outstanding, and `run_socket`'s drain wait uses the same condition. Test:
+  `app::sync::tests::a_socket_that_reads_nothing_holds_one_spooled_segment` — 300 KiB of messages,
+  one page per segment, the queue never drained; the parent leaves 4 paged items queued, now one,
+  with one spool file.
 - G3b 5c.1 (N3 reviews of `acfcdf6a`, Hb1): **a cursor past the log gives up instead of holding
   the one catch-up lane, and the handoff's delta bound is the scope's own ops.** `handoff` checked
   `origin_gt(scope, last)`, but `last` starts at the cursor, so a `Pull { after }` with
