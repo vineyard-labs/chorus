@@ -70,9 +70,20 @@ export function rootMacStatement(o: RootInput, roster: Roster, revoked: string[]
   return macStatement('root', o.account, concatAll([rootFields(o), head, ls(sortedTexts(revoked))]));
 }
 
-/** Bytewise ascending, as §4.9's `ls(…, sorted)` means (JS's default sort compares UTF-16 units). */
+/**
+ * Bytewise ascending, as §4.9's `ls(…, sorted)` means. Not JS's `<`, which compares UTF-16 code
+ * units and so puts an astral character (a `0xd800..` surrogate pair) before `U+E000..U+FFFF`;
+ * UTF-8's bytes put it after every code point below `U+10000`, which is what Rust's `str` order
+ * does — and a `revoked` or `holders` list sorted the other way is another MAC.
+ */
 function sortedTexts(xs: string[]): string[] {
-  return [...xs].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const encoded = xs.map((s) => [s, utf8(s)] as const);
+  encoded.sort((a, b) => {
+    const n = Math.min(a[1].length, b[1].length);
+    for (let i = 0; i < n; i++) if (a[1][i] !== b[1][i]) return a[1][i] - b[1][i];
+    return a[1].length - b[1].length;
+  });
+  return encoded.map(([s]) => s);
 }
 
 /** The comparison code's 16 Crockford characters, grouped `XXXX-XXXX-XXXX-XXXX` (§4.9). */

@@ -49,7 +49,9 @@ def lpt(s):
 
 
 def ls(xs):
-    xs = sorted(xs)
+    # §4.9's "sorted" is bytewise ascending: the UTF-8 encoding's bytes, which for valid text is
+    # the code points' order (a `str` sort would be too, but the rule is the bytes)
+    xs = sorted(xs, key=lambda s: s.encode())
     return u16(len(xs)) + b"".join(lpt(x) for x in xs)
 
 
@@ -309,6 +311,13 @@ def build():
         [js(dict(moved, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, tag=tag1))],
         "one changed field (at) breaks the MAC: false",
         tag1 == root_mac(moved, KMAC, ROSTER, REVOKED))
+    # §4.9's `sorted` is by UTF-8 bytes. "\ufffd" (ef bf bd) sorts below "\U0001f600" (f0 9f 98 80);
+    # a comparison by UTF-16 code units puts the surrogate pair (d83d) first and is another MAC.
+    ASTRAL = ["\U0001F600", "\uFFFD"]
+    put("root_mac_astral_revoked.json", "seal_root_mac",
+        [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=ASTRAL))],
+        "revoked is sorted by UTF-8 bytes: an astral character sorts after U+FFFD (ENCRYPTION 4.9)",
+        root_mac(ROOT, KMAC, ROSTER, ASTRAL))
 
     self_st = root_sig(ROOT, "self", G5_PKCS8)
     put("root_self.json", "seal_root_sig", [js(dict(ROOT, signer="self", signing_pkcs8=G5_PKCS8))],
@@ -378,6 +387,12 @@ def build():
         + ls(RECOVERY_SHARES["holders"])))
     put("recovery_mac_shares.json", "seal_recovery_mac", [js(dict(RECOVERY_SHARES, kmac=b64(KMAC)))],
         "a split's MAC: the threshold byte and the holders sorted (ENCRYPTION 4.9)", shares_tag)
+    put("recovery_mac_astral_holders.json", "seal_recovery_mac",
+        [js(dict(RECOVERY_SHARES, holders=["acc_\U0001F600", "acc_\uFFFD"], kmac=b64(KMAC)))],
+        "holders are sorted by UTF-8 bytes: an astral name sorts after U+FFFD (ENCRYPTION 4.9)",
+        tag(KMAC, mac_statement("recovery", "acc_vayne",
+                                lpt("rid_2") + lpt("shares") + lp(unb64(G5_SPKI)) + lpt(RECOVERY_SHARES["private"])
+                                + u8(2) + ls(["acc_\U0001F600", "acc_\uFFFD"]))))
     put("recovery_mac_check_wrong_key.json", "seal_recovery_mac_check",
         [js(dict(RECOVERY, kmac=b64(KMAC2), tag=rec_tag))],
         "another Kmac does not make the recovery MAC: false",
