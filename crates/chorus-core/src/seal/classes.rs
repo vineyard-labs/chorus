@@ -699,12 +699,86 @@ pub fn server_reads_pref(key: &str) -> bool {
 
 // ─── classification ──────────────────────────────────────────────────────────
 
+/// One segment of a concrete payload path (§2.1): an object key, the `id` of an element of an array
+/// the tables name by id (`poll.options.<id>.text`), or the index of an element of one they name by
+/// position (`quote.items.<i>.text`). Which of the last two applies is the tables' decision
+/// ([`id_addressed`]), so the two can never be confused: `{"id": "0"}` on the second element of
+/// `quote.items` is data, not the name of element 0, and a duplicate id in `poll.options` names two
+/// values rather than one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Segment {
+    Key(String),
+    Id(String),
+    Index(usize),
+}
+
+/// A path as [`walk`] builds it: the dotted text the tables match on (§2.1), and the typed segments
+/// [`crate::seal::op`] resolves it by. The two are built together and never re-derived from each
+/// other: a text path cannot say whether a number is an id or an index, which is the whole bug the
+/// segments exist to stop.
+#[derive(Clone, Debug)]
+struct Path {
+    text: String,
+    segments: Vec<Segment>,
+}
+
+impl Path {
+    fn root() -> Self {
+        Path { text: String::new(), segments: Vec::new() }
+    }
+
+    /// The child path `key`, reached through `segment` (`Key`, `Id` or `Index`).
+    fn child(&self, key: &str, segment: Segment) -> Self {
+        let mut segments = self.segments.clone();
+        segments.push(segment);
+        Path { text: join(&self.text, key), segments }
+    }
+
+    fn text(&self) -> &str {
+        &self.text
+    }
+}
+
 /// What [`classify`] found in one op's payload: sealed paths with their rule, and plain paths,
-/// both as concrete paths (array elements named by id or index) in sorted order.
+/// both as concrete paths (array elements named by id or index) in sorted order, plus the typed
+/// segments each one is resolved by ([`Classified::segments`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Classified {
     pub sealed: Vec<(String, KeyRule)>,
     pub plain: Vec<String>,
+    /// The typed segments of every path above, keyed by its text. Private so it cannot drift from
+    /// the paths: [`Classified::seal`] and [`Classified::mark_plain`] are the only writers.
+    segments: std::collections::BTreeMap<String, Vec<Segment>>,
+}
+
+impl Classified {
+    /// The typed segments `path` was recorded with, or `None` when this classification has no such
+    /// path. A consumer that has to resolve a path it was given ([`crate::seal::op::plan`],
+    /// `open`, `check`) treats `None` as an error, never as "nothing to do".
+    pub fn segments(&self, path: &str) -> Option<&[Segment]> {
+        self.segments.get(path).map(Vec::as_slice)
+    }
+
+    fn seal(&mut self, path: String, segments: Vec<Segment>, rule: KeyRule) -> Result<(), String> {
+        self.remember(&path, segments)?;
+        self.sealed.push((path, rule));
+        Ok(())
+    }
+
+    fn mark_plain(&mut self, path: String, segments: Vec<Segment>) -> Result<(), String> {
+        self.remember(&path, segments)?;
+        self.plain.push(path);
+        Ok(())
+    }
+
+    /// Record one path once. A second record of the same text would mean two values share one name
+    /// — the shadow a duplicate element id used to cause — so it is refused.
+    fn remember(&mut self, path: &str, segments: Vec<Segment>) -> Result<(), String> {
+        if self.segments.insert(path.to_string(), segments).is_some() {
+            return Err(format!("{path} names two values"));
+        }
+        Ok(())
+    }
 }
 
 /// Whether `pattern` names `path`: dotted segments, `*` for one array element.
@@ -771,9 +845,18 @@ fn plain_at(kind: &str, path: &str, prefs: PrefClass) -> bool {
     PLAIN_PATHS.iter().any(|(k, pattern)| *k == kind && matches_entry(kind, pattern, path))
 }
 
-/// The element segment for an array element: its `id` when it has one, else its index.
-fn element(value: &Value, index: usize) -> String {
-    value.get("id").and_then(Value::as_str).map_or_else(|| index.to_string(), str::to_string)
+/// Whether the tables name the elements of the array at `array` by `id` (§2.1: "an array element is
+/// named by its `id` where the schema has one, else by its index"): such an array has a `…*.id`
+/// entry (`poll.options.*.id`, `roles.*.id`). `quote.items`, `forward_snapshot` and a feed AST's
+/// `args` list no id, so their elements are named by index.
+fn id_addressed(kind: &str, array: &str) -> bool {
+    SEALED
+        .iter()
+        .map(|(k, pattern, _)| (*k, *pattern))
+        .chain(SEALED_AHEAD.iter().map(|(k, pattern, _)| (*k, *pattern)))
+        .chain(PLAIN_PATHS.iter().copied())
+        .filter(|(k, _)| *k == kind)
+        .any(|(_, pattern)| matches_entry(kind, pattern, &format!("{array}.*.id")))
 }
 
 fn join(path: &str, key: &str) -> String {
@@ -875,69 +958,89 @@ pub fn classify(kind: &str, payload: &Value) -> Result<Classified, String> {
     };
     plain_keys(payload)?;
     let prefs = pref_class(kind, obj);
+    let root = Path::root();
     for (key, value) in obj {
-        walk(kind, key, value, prefs, &mut out)?;
+        walk(kind, &root.child(key, Segment::Key(key.clone())), value, prefs, &mut out)?;
     }
     crate::sort::by(&mut out.sealed, |a, b| a.0.cmp(&b.0));
     crate::sort::ord(&mut out.plain);
     Ok(out)
 }
 
-fn walk(kind: &str, path: &str, value: &Value, prefs: PrefClass, out: &mut Classified) -> Result<(), String> {
-    if let Some(rule) = sealed_rule(kind, path, prefs) {
-        out.sealed.push((path.to_string(), rule));
-        return Ok(());
+fn walk(kind: &str, path: &Path, value: &Value, prefs: PrefClass, out: &mut Classified) -> Result<(), String> {
+    if let Some(rule) = sealed_rule(kind, path.text(), prefs) {
+        return out.seal(path.text.clone(), path.segments.clone(), rule);
     }
-    if plain_at(kind, path, prefs) {
-        out.plain.push(path.to_string());
-        return Ok(());
+    if plain_at(kind, path.text(), prefs) {
+        return out.mark_plain(path.text.clone(), path.segments.clone());
     }
     // a nullable container (§2.2): an explicit null is absence, so it is plain structure
-    if value.is_null() && container(kind, path) {
-        out.plain.push(path.to_string());
-        return Ok(());
+    if value.is_null() && container(kind, path.text()) {
+        return out.mark_plain(path.text.clone(), path.segments.clone());
     }
-    if kind == "feed.set" && path == "query_ast" {
+    if kind == "feed.set" && path.text() == "query_ast" {
         return walk_query_node(kind, path, value, out);
     }
     // an empty object or array with no class is an unknown field that would slip through every
     // check; only a listed container may be empty (`poll: {}` is a poll with nothing in it)
     if value.as_object().is_some_and(Map::is_empty) || value.as_array().is_some_and(Vec::is_empty) {
-        if container(kind, path) {
+        if container(kind, path.text()) {
             return Ok(());
         }
-        return Err(format!("{kind}: no class for payload path {path}"));
+        return Err(format!("{kind}: no class for payload path {}", path.text()));
     }
     match value {
         Value::Object(m) => {
             for (key, child) in m {
-                walk(kind, &join(path, key), child, prefs, out)?;
+                walk(kind, &path.child(key, Segment::Key(key.clone())), child, prefs, out)?;
             }
             Ok(())
         }
-        Value::Array(items) => {
-            for (index, child) in items.iter().enumerate() {
-                walk(kind, &join(path, &element(child, index)), child, prefs, out)?;
-            }
-            Ok(())
-        }
-        _ => Err(format!("{kind}: no class for payload path {path}")),
+        Value::Array(items) => walk_array(kind, path, items, prefs, out),
+        _ => Err(format!("{kind}: no class for payload path {}", path.text())),
     }
 }
 
-/// A `feed.set.query_ast` node (§6.7): `op` and the tree's shape are plain; only the operand of a
-/// `text`, `tag` or `mood` node is sealed.
+/// Descend into an array. An element of an id-addressed array must carry a distinct, non-empty `id`
+/// that is a valid path segment: without one the element has no name at all, and with a duplicate
+/// two values answer to the same name (§2.1). An index-addressed array's elements are named by
+/// where they sit, and their `id` (if they have one) is just another field.
+fn walk_array(kind: &str, path: &Path, items: &[Value], prefs: PrefClass, out: &mut Classified) -> Result<(), String> {
+    let by_id = id_addressed(kind, path.text());
+    let mut ids: Vec<&str> = Vec::with_capacity(items.len());
+    for (index, child) in items.iter().enumerate() {
+        let (key, segment) = if by_id {
+            let id = child
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty() && !id.contains('.') && !id.contains('*'))
+                .ok_or_else(|| {
+                    format!("{kind}: the elements of {} need a valid id (non-empty, no '.' or '*')", path.text())
+                })?;
+            if ids.contains(&id) {
+                return Err(format!("{kind}: {} has two elements with the id {id:?}", path.text()));
+            }
+            ids.push(id);
+            (id.to_string(), Segment::Id(id.to_string()))
+        } else {
+            (index.to_string(), Segment::Index(index))
+        };
+        walk(kind, &path.child(&key, segment), child, prefs, out)?;
+    }
+    Ok(())
+}
+
 /// A `feed.set.query_ast` node (§6.7): `op` and the tree's shape are plain, and only the operand of
 /// a `text`, `tag`, `mood` or `in` node is sealed. `in:` holds a typed channel name until a device
 /// resolves it to an id (`feed.rs` strips only a leading `#`), so it is content like a `from:`
 /// name. The node is checked against `feed::Expr`'s shape: an operator this core does not know, an
 /// object where a word belongs, or a key the operator does not take is refused, so arbitrary JSON
-/// cannot pass as a plain query.
-fn walk_query_node(kind: &str, path: &str, value: &Value, out: &mut Classified) -> Result<(), String> {
+/// cannot pass as a plain query. `args` is named by position: a node is a tree node, not a row.
+fn walk_query_node(kind: &str, path: &Path, value: &Value, out: &mut Classified) -> Result<(), String> {
     let Some(node) = value.as_object() else {
-        return Err(format!("{kind}: {path} must be a node"));
+        return Err(format!("{kind}: {} must be a node", path.text()));
     };
-    let bad = |what: &str| format!("{kind}: {path} is not a feed node: {what}");
+    let bad = |what: &str| format!("{kind}: {} is not a feed node: {what}", path.text());
     let op = node.get("op").and_then(Value::as_str).ok_or_else(|| bad("no op"))?;
     // (operator, the keys it takes besides `op`)
     let (word, keys): (bool, &[&str]) = match op {
@@ -954,14 +1057,14 @@ fn walk_query_node(kind: &str, path: &str, value: &Value, out: &mut Classified) 
             return Err(bad(&format!("{op} does not take {key:?}")));
         }
     }
-    let at = join(path, "op");
-    if !plain_at(kind, &at, PrefClass::default()) {
-        return Err(format!("{kind}: no class for payload path {at}"));
+    let op_at = path.child("op", Segment::Key("op".to_string()));
+    if !plain_at(kind, op_at.text(), PrefClass::default()) {
+        return Err(format!("{kind}: no class for payload path {}", op_at.text()));
     }
-    out.plain.push(at);
+    out.mark_plain(op_at.text.clone(), op_at.segments.clone())?;
     for key in keys {
         let child = node.get(*key).ok_or_else(|| bad(&format!("{op} needs {key}")))?;
-        let at = join(path, key);
+        let at = path.child(key, Segment::Key((*key).to_string()));
         match *key {
             "value" => {
                 // the one path whose class the node's own `op` decides; a word is a string and a
@@ -971,20 +1074,21 @@ fn walk_query_node(kind: &str, path: &str, value: &Value, out: &mut Classified) 
                     return Err(bad(&format!("{op}'s value is not a word")));
                 }
                 if word {
-                    let rule = sealed_rule(kind, &at, PrefClass::default())
-                        .ok_or_else(|| format!("{kind}: no class for payload path {at}"))?;
-                    out.sealed.push((at, rule));
+                    let rule = sealed_rule(kind, at.text(), PrefClass::default())
+                        .ok_or_else(|| format!("{kind}: no class for payload path {}", at.text()))?;
+                    out.seal(at.text.clone(), at.segments.clone(), rule)?;
                 } else {
-                    if !plain_at(kind, &at, PrefClass::default()) {
-                        return Err(format!("{kind}: no class for payload path {at}"));
+                    if !plain_at(kind, at.text(), PrefClass::default()) {
+                        return Err(format!("{kind}: no class for payload path {}", at.text()));
                     }
-                    out.plain.push(at);
+                    out.mark_plain(at.text.clone(), at.segments.clone())?;
                 }
             }
             "args" => {
                 let items = child.as_array().ok_or_else(|| bad("args is not a list"))?;
                 for (index, item) in items.iter().enumerate() {
-                    walk_query_node(kind, &join(&at, &element(item, index)), item, out)?;
+                    let element = at.child(&index.to_string(), Segment::Index(index));
+                    walk_query_node(kind, &element, item, out)?;
                 }
             }
             "arg" => walk_query_node(kind, &at, child, out)?,
@@ -994,19 +1098,19 @@ fn walk_query_node(kind: &str, path: &str, value: &Value, out: &mut Classified) 
                     if !matches!(part.as_str(), "type" | "name") {
                         return Err(bad(&format!("from does not take {part:?}")));
                     }
-                    let at = join(&at, part);
-                    if !plain_at(kind, &at, PrefClass::default())
-                        && sealed_rule(kind, &at, PrefClass::default()).is_none()
+                    let part_at = at.child(part, Segment::Key(part.clone()));
+                    if !plain_at(kind, part_at.text(), PrefClass::default())
+                        && sealed_rule(kind, part_at.text(), PrefClass::default()).is_none()
                     {
-                        return Err(format!("{kind}: no class for payload path {at}"));
+                        return Err(format!("{kind}: no class for payload path {}", part_at.text()));
                     }
                     if (inner.is_object() || inner.is_array()) && !envelope::looks_sealed(inner) {
                         return Err(bad(&format!("from.{part} is not a word")));
                     }
-                    if sealed_rule(kind, &at, PrefClass::default()).is_some() {
-                        out.sealed.push((at, KeyRule::Audience("visibility")));
+                    if sealed_rule(kind, part_at.text(), PrefClass::default()).is_some() {
+                        out.seal(part_at.text.clone(), part_at.segments.clone(), KeyRule::Audience("visibility"))?;
                     } else {
-                        out.plain.push(at);
+                        out.mark_plain(part_at.text.clone(), part_at.segments.clone())?;
                     }
                 }
                 if !reference.get("type").is_some_and(|t| matches!(t.as_str(), Some("name" | "list"))) {
@@ -1019,14 +1123,14 @@ fn walk_query_node(kind: &str, path: &str, value: &Value, out: &mut Classified) 
                     if !matches!(part.as_str(), "type" | "ms" | "date") {
                         return Err(bad(&format!("at does not take {part:?}")));
                     }
-                    let at = join(&at, part);
-                    if !plain_at(kind, &at, PrefClass::default()) {
-                        return Err(format!("{kind}: no class for payload path {at}"));
+                    let part_at = at.child(part, Segment::Key(part.clone()));
+                    if !plain_at(kind, part_at.text(), PrefClass::default()) {
+                        return Err(format!("{kind}: no class for payload path {}", part_at.text()));
                     }
                     if inner.is_object() || inner.is_array() {
                         return Err(bad(&format!("at.{part} is not a word")));
                     }
-                    out.plain.push(at);
+                    out.mark_plain(part_at.text.clone(), part_at.segments.clone())?;
                 }
                 match reference.get("type").and_then(Value::as_str) {
                     Some("ago") if reference.contains_key("ms") => {}

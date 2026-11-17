@@ -17,7 +17,7 @@ use serde_json::Value;
 
 #[cfg(feature = "seal")]
 use super::cipher;
-use super::classes::{self, KeyRule, OpParts, OwnedCoordinates};
+use super::classes::{self, KeyRule, OpParts, OwnedCoordinates, Segment};
 use super::{ad, envelope, pad};
 
 /// One value to seal: where it lives, what its envelope binds, its associated data and its padded
@@ -37,17 +37,28 @@ pub struct Slot {
     pub plain: Vec<u8>,
 }
 
+/// A sealed path of this payload that holds a value, with the typed segments that resolve it.
+struct Present {
+    path: String,
+    rule: KeyRule,
+    segments: Vec<Segment>,
+}
+
 /// The sealed paths of this payload that hold a value, in classify's order (§2.2). A `null` is
-/// absent (§3.6).
-fn present(kind: &str, classified: &classes::Classified, payload: &Value) -> Result<Vec<(String, KeyRule)>, String> {
+/// absent (§3.6). A path `classify` produced that this payload cannot resolve is an error, never a
+/// skip: an unresolvable sealed path is exactly how a value would go out in the clear.
+fn present(kind: &str, classified: &classes::Classified, payload: &Value) -> Result<Vec<Present>, String> {
     let mut out = Vec::with_capacity(classified.sealed.len());
     for (path, rule) in &classified.sealed {
-        let Some(value) = at(payload, path) else {
+        let Some(segments) = classified.segments(path) else {
+            return Err(format!("{kind}: the sealed path {path} has no segments"));
+        };
+        let Some(value) = at(payload, segments) else {
             // a path a consumer cannot find is exactly how a value would stay plain: refuse it
             return Err(format!("{kind}: the sealed path {path} cannot be resolved in the payload"));
         };
         if !value.is_null() {
-            out.push((path.clone(), *rule));
+            out.push(Present { path: path.clone(), rule: *rule, segments: segments.to_vec() });
         }
     }
     Ok(out)
@@ -58,13 +69,15 @@ fn present(kind: &str, classified: &classes::Classified, payload: &Value) -> Res
 pub fn plan(op: OpParts<'_>, created: Option<&Value>) -> Result<Vec<Slot>, String> {
     let classified = classes::classify(op.kind, op.payload)?;
     let mut slots = Vec::with_capacity(classified.sealed.len());
-    for (path, rule) in present(op.kind, &classified, op.payload)? {
-        let value = at(op.payload, &path).ok_or_else(|| format!("{}: {path} is not in the payload", op.kind))?;
+    for slot in present(op.kind, &classified, op.payload)? {
+        let path = slot.path;
+        let value =
+            at(op.payload, &slot.segments).ok_or_else(|| format!("{}: {path} is not in the payload", op.kind))?;
         let coordinates = classes::coordinates(op, &path)?;
         let bound = classes::bound_values_opt(op.kind, op.account_id, op.payload, &path, created)?;
         let ad = ad::ad(&coordinates.borrow(), &bound).map_err(|e| e.code().to_string())?;
         let plain = pad::pad(envelope::canonical(value).as_bytes()).map_err(|e| e.code().to_string())?;
-        slots.push(Slot { path, rule, coordinates, bound, ad, plain });
+        slots.push(Slot { path, rule: slot.rule, coordinates, bound, ad, plain });
     }
     Ok(slots)
 }
@@ -84,7 +97,7 @@ pub fn finish(kind: &str, payload: &Value, sealed: &[(String, Value)]) -> Result
         envelope::Envelope::from_value(envelope).map_err(|e| format!("{kind}: {path}: {}", e.code()))?;
     }
     seen.sort_unstable();
-    let mut expected: Vec<&str> = want.iter().map(|(path, _)| path.as_str()).collect();
+    let mut expected: Vec<&str> = want.iter().map(|p| p.path.as_str()).collect();
     expected.sort_unstable();
     if seen != expected {
         let missing: Vec<&str> = expected.iter().copied().filter(|p| !seen.contains(p)).collect();
@@ -93,7 +106,9 @@ pub fn finish(kind: &str, payload: &Value, sealed: &[(String, Value)]) -> Result
     }
     let mut out = payload.clone();
     for (path, envelope) in sealed {
-        if !set(&mut out, path, envelope.clone()) {
+        let segments =
+            classified.segments(path).ok_or_else(|| format!("{kind}: the sealed path {path} has no segments"))?;
+        if !set(&mut out, segments, envelope.clone()) {
             return Err(format!("{kind}: {path} is not in the payload"));
         }
     }
@@ -117,8 +132,9 @@ pub fn open(
     };
     let mut failures: Vec<(String, &'static str)> = Vec::new();
     let mut opened: Vec<(String, Value)> = Vec::new();
-    for (path, _) in present(op.kind, &classified, op.payload).map_err(|_| vec![(String::new(), "bad_input")])? {
-        let Some(value) = at(op.payload, &path) else { continue };
+    for sealed in present(op.kind, &classified, op.payload).map_err(|_| vec![(String::new(), "bad_input")])? {
+        let path = sealed.path;
+        let Some(value) = at(op.payload, &sealed.segments) else { continue };
         if !envelope::looks_sealed(value) {
             failures.push((path, "must_seal"));
             continue;
@@ -170,7 +186,7 @@ pub fn open(
     }
     // §3.1: a plain value must not look sealed; the server refuses such an op as a new write
     for path in &classified.plain {
-        if at(op.payload, path).is_some_and(envelope::looks_sealed) {
+        if classified.segments(path).and_then(|s| at(op.payload, s)).is_some_and(envelope::looks_sealed) {
             failures.push((path.clone(), "bad_envelope"));
         }
     }
@@ -180,7 +196,12 @@ pub fn open(
     }
     let mut out = op.payload.clone();
     for (path, value) in opened {
-        set(&mut out, &path, value);
+        let Some(segments) = classified.segments(&path) else {
+            return Err(vec![(path, "bad_input")]);
+        };
+        if !set(&mut out, segments, value) {
+            return Err(vec![(path, "bad_input")]);
+        }
     }
     Ok(out)
 }
@@ -203,11 +224,12 @@ pub fn check(kind: &str, payload: &Value) -> Vec<(String, &'static str)> {
         return vec![(String::new(), "bad_input")];
     };
     let mut failures: Vec<(String, &'static str)> = Vec::new();
-    for (path, _) in match present(kind, &classified, payload) {
+    for sealed in match present(kind, &classified, payload) {
         Ok(p) => p,
         Err(_) => return vec![(String::new(), "bad_input")],
     } {
-        let Some(value) = at(payload, &path) else { continue };
+        let path = sealed.path;
+        let Some(value) = at(payload, &sealed.segments) else { continue };
         if !envelope::looks_sealed(value) {
             failures.push((path, "must_seal"));
             continue;
@@ -223,7 +245,7 @@ pub fn check(kind: &str, payload: &Value) -> Vec<(String, &'static str)> {
         }
     }
     for path in &classified.plain {
-        if at(payload, path).is_some_and(envelope::looks_sealed) {
+        if classified.segments(path).and_then(|s| at(payload, s)).is_some_and(envelope::looks_sealed) {
             failures.push((path.clone(), "bad_envelope"));
         }
     }
@@ -231,56 +253,75 @@ pub fn check(kind: &str, payload: &Value) -> Vec<(String, &'static str)> {
     failures
 }
 
-/// The value at a dotted path, where an array element is named by its `id` or its index (§2.1).
-fn at<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+/// The value at a path, resolved by the typed segments [`classes::classify`] produced: an object
+/// key finds a key, an `Id` finds the array element carrying that `id`, and an `Index` finds the
+/// element at that position. An id-addressed array is never searched by index and an
+/// index-addressed one never by id, so `{"id": "0"}` cannot stand in for the first element (§2.1).
+fn at<'a>(root: &'a Value, segments: &[Segment]) -> Option<&'a Value> {
     let mut cur = root;
-    for segment in path.split('.') {
-        cur = match cur {
-            Value::Object(map) => map.get(segment)?,
-            Value::Array(items) => item(items, segment)?,
+    for segment in segments {
+        cur = match (cur, segment) {
+            (Value::Object(map), Segment::Key(key)) => map.get(key)?,
+            (Value::Array(items), Segment::Id(id)) => {
+                items.iter().find(|v| v.get("id").and_then(Value::as_str) == Some(id.as_str()))?
+            }
+            (Value::Array(items), Segment::Index(index)) => items.get(*index)?,
             _ => return None,
         };
     }
     Some(cur)
 }
 
-fn item<'a>(items: &'a [Value], segment: &str) -> Option<&'a Value> {
-    items
-        .iter()
-        .find(|v| v.get("id").and_then(Value::as_str) == Some(segment))
-        .or_else(|| segment.parse::<usize>().ok().and_then(|i| items.get(i)))
-}
-
-/// Put `value` at a dotted path in place; `false` when the path does not resolve.
-fn set(root: &mut Value, path: &str, value: Value) -> bool {
-    let segments: Vec<&str> = path.split('.').collect();
+/// Put `value` at a path in place, resolved exactly as [`at`] does; `false` when the path does not
+/// resolve.
+fn set(root: &mut Value, segments: &[Segment], value: Value) -> bool {
+    let Some((last, rest)) = segments.split_last() else { return false };
     let mut cur = root;
-    for (index, segment) in segments.iter().enumerate() {
-        let last = index + 1 == segments.len();
-        let next: &mut Value = match cur {
-            Value::Object(map) => match map.get_mut(*segment) {
+    for segment in rest {
+        cur = match (cur, segment) {
+            (Value::Object(map), Segment::Key(key)) => match map.get_mut(key) {
                 Some(v) => v,
                 None => return false,
             },
-            Value::Array(items) => {
-                let found = items
-                    .iter()
-                    .position(|v| v.get("id").and_then(Value::as_str) == Some(segment))
-                    .or_else(|| segment.parse::<usize>().ok().filter(|i| *i < items.len()));
-                match found {
-                    Some(i) => &mut items[i],
+            (Value::Array(items), Segment::Id(id)) => {
+                match items.iter_mut().find(|v| v.get("id").and_then(Value::as_str) == Some(id.as_str())) {
+                    Some(v) => v,
                     None => return false,
                 }
             }
+            (Value::Array(items), Segment::Index(index)) => match items.get_mut(*index) {
+                Some(v) => v,
+                None => return false,
+            },
             _ => return false,
         };
-        if last {
-            *next = value;
-            return true;
-        }
-        cur = next;
     }
-    false
+    match (cur, last) {
+        (Value::Object(map), Segment::Key(key)) => match map.get_mut(key) {
+            Some(slot) => {
+                *slot = value;
+                true
+            }
+            None => false,
+        },
+        (Value::Array(items), Segment::Id(id)) => {
+            match items.iter_mut().find(|v| v.get("id").and_then(Value::as_str) == Some(id.as_str())) {
+                Some(slot) => {
+                    *slot = value;
+                    true
+                }
+                None => false,
+            }
+        }
+        (Value::Array(items), Segment::Index(index)) => match items.get_mut(*index) {
+            Some(slot) => {
+                *slot = value;
+                true
+            }
+            None => false,
+        },
+        _ => false,
+    }
 }
 
 #[cfg(all(test, feature = "seal"))]
@@ -479,5 +520,143 @@ mod tests {
         let slots = plan(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap();
         let paths: Vec<&str> = slots.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(paths, vec!["entities", "poll.options.a.text", "poll.options.b.text", "text"]);
+    }
+
+    /// The reviewer's `quote.items` input: at this tip it is refused, not sealed and not left
+    /// plain — `quote.items.<i>.id` is not a path the tables give a class, so the element's id is
+    /// an unknown field (`classify` says so). The flaw the finding points at is live in the
+    /// id-addressed arrays, where an `id` is a legal field: see the tests below.
+    #[test]
+    fn an_unknown_id_on_a_quote_item_is_refused() {
+        let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+        "quote":{"items":[
+            {"message_id":"m0","authors":["m1"],"occurred_at":1,"text":"TOP SECRET","entities":[]},
+            {"message_id":"m1","authors":["m2"],"occurred_at":2,"id":"0","text":"decoy","entities":[]}
+        ]}});
+        assert!(classes::classify("message.send", &payload).is_err());
+        assert!(plan(parts("message.send", "space:s1", Some("msg1"), &payload), None).is_err());
+        assert_eq!(check("message.send", &payload), vec![(String::new(), "bad_input")]);
+        // three elements of an index-addressed array round trip with no id at all
+        let honest = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+        "quote":{"items":[
+            {"message_id":"m0","authors":["m1"],"occurred_at":1,"text":"one","entities":[]},
+            {"message_id":"m1","authors":["m1"],"occurred_at":2,"text":"two","entities":[]},
+            {"message_id":"m2","authors":["m1"],"occurred_at":3,"text":"three","entities":[]}
+        ]}});
+        let slots = plan(parts("message.send", "space:s1", Some("msg1"), &honest), None).unwrap();
+        let paths: Vec<&str> = slots.iter().map(|s| s.path.as_str()).collect();
+        assert!(paths.contains(&"quote.items.2.text"), "{paths:?}");
+        let sealed = finish("message.send", &honest, &seal_all(&slots)).unwrap();
+        assert!(check("message.send", &sealed).is_empty());
+        assert_eq!(open(parts("message.send", "space:s1", Some("msg1"), &sealed), None, resolve_all).unwrap(), honest);
+    }
+
+    /// A path is resolved by the kind of segment it was built with: an `Id` never matches by
+    /// position and an `Index` never matches an element's `id` (§2.1).
+    #[test]
+    fn a_path_resolves_by_its_own_kind_of_segment_only() {
+        let payload = json!([{"id":"0","text":"a"},{"text":"b"}]);
+        let key = |k: &str| Segment::Key(k.to_string());
+        assert_eq!(at(&payload, &[Segment::Index(0), key("text")]), Some(&json!("a")));
+        assert_eq!(at(&payload, &[Segment::Id("0".into()), key("text")]), Some(&json!("a")));
+        assert_eq!(at(&payload, &[Segment::Index(1), key("text")]), Some(&json!("b")));
+        // element 1 has no id "1", so an id-addressed path does not reach it
+        assert_eq!(at(&payload, &[Segment::Id("1".into()), key("text")]), None);
+        // and an index-addressed path does not reach an element by what its `id` says
+        let other = json!([{"id":"1","text":"first"},{"text":"second"}]);
+        assert_eq!(at(&other, &[Segment::Index(0), key("text")]), Some(&json!("first")));
+        assert_eq!(at(&other, &[Segment::Id("1".into()), key("text")]), Some(&json!("first")));
+        let mut root = payload.clone();
+        assert!(set(&mut root, &[Segment::Index(1), key("text")], json!("B")));
+        assert!(set(&mut root, &[Segment::Id("0".into()), key("text")], json!("A")));
+        assert_eq!(root, json!([{"id":"0","text":"A"},{"text":"B"}]));
+    }
+
+    /// An id-addressed array names its elements by `id`: two elements with one id, or an element
+    /// with none, would give two values (or none) one name. The op is refused rather than sealed
+    /// twice, in planning, at ingest and when opening. Before the fix, an element without an id
+    /// took its index as its name, so a sibling whose `"id": "0"` matched it was sealed and checked
+    /// in its place and the attacker's plaintext went out in the clear.
+    #[test]
+    fn a_duplicate_or_missing_element_id_is_refused() {
+        let message = |options: Value| {
+            json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+                "poll":{"question":"q","multiple":false,"options":options}})
+        };
+        let twice = message(json!([{"id":"a","text":"Yes"},{"id":"a","text":"ATTACKER PLAINTEXT"}]));
+        assert!(classes::classify("message.send", &twice).is_err());
+        let err = plan(parts("message.send", "space:s1", Some("m1"), &twice), None).unwrap_err();
+        assert!(err.contains("two elements with the id"), "{err}");
+        assert_eq!(check("message.send", &twice), vec![(String::new(), "bad_input")]);
+        let failures = open(parts("message.send", "space:s1", Some("m1"), &twice), None, resolve_all).unwrap_err();
+        assert_eq!(failures, vec![(String::new(), "bad_input")]);
+
+        let borrowed = message(json!([{"text":"Yes"},{"id":"0","text":"ATTACKER PLAINTEXT"}]));
+        let err = plan(parts("message.send", "space:s1", Some("m1"), &borrowed), None).unwrap_err();
+        assert!(err.contains("need a valid id"), "{err}");
+        assert_eq!(check("message.send", &borrowed), vec![(String::new(), "bad_input")]);
+
+        // the shape an attacker would hand the server: a sealed op whose second option carries the
+        // first's id and plaintext of its own. check must never pass it.
+        let honest = message(json!([{"id":"a","text":"Yes"},{"id":"b","text":"No"}]));
+        let slots = plan(parts("message.send", "space:s1", Some("m1"), &honest), None).unwrap();
+        let mut sealed = finish("message.send", &honest, &seal_all(&slots)).unwrap();
+        assert!(check("message.send", &sealed).is_empty());
+        sealed["poll"]["options"][1]["id"] = json!("a");
+        sealed["poll"]["options"][1]["text"] = json!("ATTACKER PLAINTEXT");
+        assert!(!check("message.send", &sealed).is_empty(), "a duplicate id hid an unsealed value");
+
+        // a checklist and a space's roles name their elements by id too
+        let checklist = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+            "handover":{"deliver":true,"checklist":[{"id":"i1","text":"a"},{"id":"i1","text":"b"}]}});
+        assert!(plan(parts("message.send", "space:s1", Some("m1"), &checklist), None).is_err());
+        let roles = json!({"roles":[{"id":"r1","name":"A"},{"id":"r1","name":"B"}]});
+        assert!(plan(parts("space.set_roles", "space:s1", Some("sp1"), &roles), None).is_err());
+    }
+
+    /// The small exhaustive case the shadow bug lived in: a 2- or 3-element `poll.options` whose
+    /// ids come from a set that includes the other elements' indices. Exactly the arrays with a
+    /// distinct non-empty id on every element are sealed, and those round trip.
+    #[test]
+    fn element_names_are_unambiguous_for_two_and_three_element_arrays() {
+        use std::collections::BTreeSet;
+        const IDS: &[Option<&str>] = &[None, Some("0"), Some("1"), Some("2"), Some("a")];
+        for n in 2..=3usize {
+            let mut combos: Vec<Vec<Option<&str>>> = vec![Vec::new()];
+            for _ in 0..n {
+                combos =
+                    combos.iter().flat_map(|c| IDS.iter().map(move |id| [c.as_slice(), &[*id]].concat())).collect();
+            }
+            for ids in combos {
+                let options: Vec<Value> = (0..n)
+                    .map(|i| {
+                        let mut option = json!({"text": format!("option {i}")});
+                        if let Some(id) = ids[i] {
+                            option["id"] = json!(id);
+                        }
+                        option
+                    })
+                    .collect();
+                let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+                    "poll":{"question":"q","multiple":false,"options":options}});
+                let distinct: BTreeSet<&str> = ids.iter().flatten().copied().collect();
+                let named = ids.iter().all(Option::is_some) && distinct.len() == n;
+                let planned = plan(parts("message.send", "space:s1", Some("m1"), &payload), None);
+                match planned {
+                    Ok(slots) => {
+                        assert!(named, "poll.options with ids {ids:?} was accepted");
+                        let sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+                        assert!(check("message.send", &sealed).is_empty(), "{ids:?}");
+                        let opened =
+                            open(parts("message.send", "space:s1", Some("m1"), &sealed), None, resolve_all).unwrap();
+                        assert_eq!(opened, payload, "{ids:?}");
+                        for i in 0..n {
+                            assert!(envelope::looks_sealed(&sealed["poll"]["options"][i]["text"]), "{ids:?}");
+                        }
+                    }
+                    Err(e) => assert!(!named, "poll.options with ids {ids:?} was refused: {e}"),
+                }
+            }
+        }
     }
 }
