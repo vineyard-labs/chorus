@@ -60,15 +60,24 @@ export interface StoredKey {
 /** The names of its stores; `device` holds one record, `pins` one per account id. */
 export type KeyringStoreName = 'keys' | 'device' | 'pins' | 'sealed_scopes';
 
-/** A half that is what its purpose says: a non-extractable AES-256-GCM key under the tag. */
+/** The usages each stored half must carry: a held key both encrypts and decrypts (§4.9, §4.10). */
+const HALF_USAGES: readonly KeyUsage[] = ['encrypt', 'decrypt'];
+
+/**
+ * A half that is what its purpose says: a non-extractable AES-256-GCM key under the tag, usable for
+ * both encrypt and decrypt — a seal half that cannot decrypt could never open the envelope it
+ * sealed, and a wrap half that cannot encrypt could never write the wrap the keyring holds it for.
+ */
 function isHalf(value: unknown, purpose: 'seal' | 'wrap'): value is StoredHalf<'seal'> | StoredHalf<'wrap'> {
   if (!value || typeof value !== 'object') return false;
   const half = value as { purpose?: unknown; key?: unknown };
   if (half.purpose !== purpose || !(half.key instanceof CryptoKey)) return false;
-  const algorithm = half.key.algorithm as AesKeyAlgorithm | undefined;
+  const key = half.key;
+  const algorithm = key.algorithm as AesKeyAlgorithm | undefined;
   // a stored key is never exportable: a clone keeps extractability, so a record with one was
   // written by something other than `importSecret`
-  return algorithm?.name === 'AES-GCM' && algorithm.length === 256 && half.key.extractable === false;
+  if (algorithm?.name !== 'AES-GCM' || algorithm.length !== 256 || key.extractable !== false) return false;
+  return HALF_USAGES.every((usage) => key.usages.includes(usage));
 }
 
 /**

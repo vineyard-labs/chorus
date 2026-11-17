@@ -197,6 +197,38 @@ describe('the IndexedDB keyring', () => {
     expect((await keyring.getKey(a.kid))?.kid).toBe(a.kid);
   });
 
+  it('skips a record whose half lacks a usage a held key needs', async () => {
+    const a = await importSecret(secretA);
+    const good = {
+      kid: a.kid,
+      seal: { purpose: 'seal' as const, key: keyOf(a.seal)! },
+      wrap: { purpose: 'wrap' as const, key: keyOf(a.wrap)! },
+    };
+    // each half of a held key both encrypts and decrypts: one that cannot is a record nothing can
+    // use, so it is a cache miss rather than a key that fails later
+    const encryptOnly = await crypto.subtle.importKey('raw', new Uint8Array(32).fill(0x33), 'AES-GCM', false, ['encrypt']);
+    const decryptOnly = await crypto.subtle.importKey('raw', new Uint8Array(32).fill(0x44), 'AES-GCM', false, ['decrypt']);
+    await openKeysDb(); // the schema exists before a second connection writes to it
+    const other = await openDB(KEYRING_DB, KEYRING_VERSION);
+    try {
+      await other.put('keys', { kid: a.kid, key: { ...good, seal: { purpose: 'seal', key: encryptOnly } }, role: 'root' });
+      await other.put('keys', {
+        kid: 'ZZZZZZZZZZZZZZZZZZZZZZ',
+        key: { kid: 'ZZZZZZZZZZZZZZZZZZZZZZ', seal: good.seal, wrap: { purpose: 'wrap', key: decryptOnly } },
+        role: 'root',
+      });
+    } finally {
+      other.close();
+    }
+
+    expect(await readKey(a.kid)).toBeUndefined();
+    expect(await readKey('ZZZZZZZZZZZZZZZZZZZZZZ')).toBeUndefined();
+    expect(await readKeys([a.kid, 'ZZZZZZZZZZZZZZZZZZZZZZ'])).toEqual([]);
+    const keyring = await openKeyring();
+    expect(await keyring.getKey(a.kid)).toBeUndefined();
+    expect(await keyring.allKeysForRole('root')).toEqual([]);
+  });
+
   it('keeps the device record and the pins in their own stores', async () => {
     const { generateExchangeKey, generateSigningKey } = await import('./index');
     const keyring = await openKeyring();
