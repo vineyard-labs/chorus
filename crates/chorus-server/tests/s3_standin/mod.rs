@@ -45,6 +45,7 @@ struct Inner {
     uploads: Mutex<BTreeMap<String, Upload>>,
     fail_part_once: Mutex<Option<u32>>,
     fail_complete_once: Mutex<Option<(String, u32)>>,
+    page_size: AtomicUsize,
     echo_next_error: Mutex<Option<String>>,
     requests: AtomicUsize,
     refused: AtomicUsize,
@@ -76,6 +77,7 @@ impl StandIn {
             uploads: Mutex::new(BTreeMap::new()),
             fail_part_once: Mutex::new(None),
             fail_complete_once: Mutex::new(None),
+            page_size: AtomicUsize::new(usize::MAX),
             echo_next_error: Mutex::new(None),
             requests: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
@@ -113,6 +115,11 @@ impl StandIn {
     /// Fail the next upload of this part number once, with a 500 (the retry test).
     pub fn fail_part_once(&self, number: u32) {
         *self.inner.fail_part_once.lock().unwrap() = Some(number);
+    }
+
+    /// Return list answers in pages of this many keys (the default is everything).
+    pub fn page_size(&self, size: usize) {
+        self.inner.page_size.store(size, Ordering::Relaxed);
     }
 
     /// Answer the next completion with HTTP 200 and an `<Error>` body carrying `code` (as S3 does
@@ -372,17 +379,31 @@ async fn handle(
             StatusCode::OK.into_response()
         }
         Method::GET if key.is_empty() => {
-            // list-type=2 under a prefix
+            // list-type=2 under a prefix, in pages when a test asks for them
             let prefix = param("prefix").unwrap_or_default();
+            let after = param("continuation-token").unwrap_or_default();
+            let page = inner.page_size.load(Ordering::Relaxed).max(1);
             let objects = inner.objects.lock().unwrap();
+            let mut names: Vec<&String> = objects
+                .keys()
+                .filter(|name| name.starts_with(&prefix) && (after.is_empty() || name.as_str() > after.as_str()))
+                .collect();
+            let more = names.len() > page;
+            names.truncate(page);
+            let next = names.last().map(|name| (*name).clone());
             let mut xml = String::from(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated>",
             );
-            for (name, meta) in objects.iter().filter(|(name, _)| name.starts_with(&prefix)) {
+            for name in &names {
+                let meta = &objects[*name];
                 xml.push_str(&format!(
                     "<Contents><Key>{name}</Key><LastModified>{}</LastModified><Size>{}</Size></Contents>",
                     meta.last_modified, meta.size
                 ));
+            }
+            if more {
+                xml = xml.replace("<IsTruncated>false</IsTruncated>", "<IsTruncated>true</IsTruncated>");
+                xml.push_str(&format!("<NextContinuationToken>{}</NextContinuationToken>", next.unwrap_or_default()));
             }
             xml.push_str("</ListBucketResult>");
             (StatusCode::OK, xml).into_response()

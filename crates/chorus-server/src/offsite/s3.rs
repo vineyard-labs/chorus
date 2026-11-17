@@ -358,33 +358,71 @@ impl S3 {
         Ok(bytes.to_vec())
     }
 
-    /// Objects whose key starts with `prefix`, sorted by key.
-    pub async fn list(&self, prefix: &str) -> Result<Vec<Object>, S3Error> {
+    /// One page of objects under `prefix`, and the token for the next page when there is one.
+    async fn list_page(&self, prefix: &str, token: Option<&str>) -> Result<(Vec<Object>, Option<String>), S3Error> {
         let (url, path) = self.bucket_url();
         let mut query = vec![("list-type".to_string(), "2".to_string())];
         if !prefix.is_empty() {
             query.push(("prefix".to_string(), prefix.to_string()));
         }
-        let response = self
+        if let Some(token) = token {
+            query.push(("continuation-token".to_string(), token.to_string()));
+        }
+        let body = self
             .with_retry(|| async {
-                self.send(Method::GET, url.clone(), path.clone(), query.clone(), Vec::new(), None).await
+                let response =
+                    self.send(Method::GET, url.clone(), path.clone(), query.clone(), Vec::new(), None).await?;
+                response.text().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))
             })
             .await?;
-        let body = response.text().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))?;
-        Ok(parse_list(&body))
+        let objects = parse_list(&body);
+        let truncated = tag_value(&body, "IsTruncated").as_deref() == Some("true");
+        let next = if truncated { tag_value(&body, "NextContinuationToken") } else { None };
+        Ok((objects, next))
+    }
+
+    /// Objects whose key starts with `prefix`, sorted by key, every page of them.
+    pub async fn list(&self, prefix: &str) -> Result<Vec<Object>, S3Error> {
+        let mut objects = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let (page, next) = self.list_page(prefix, token.as_deref()).await?;
+            objects.extend(page);
+            match next {
+                Some(next) => token = Some(next),
+                None => break,
+            }
+        }
+        objects.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(objects)
     }
 
     /// The newest object under `prefix` that has its manifest beside it: a completed `.age` whose
-    /// `.json` was never written is not a backup anyone can check or restore.
+    /// `.json` was never written is not a backup anyone can check or restore. Follows every page
+    /// while keeping only the newest candidate, never the whole listing.
     pub async fn newest(&self, prefix: &str) -> Result<Option<Object>, S3Error> {
-        let objects = self.list(prefix).await?;
-        let manifests: std::collections::HashSet<String> =
-            objects.iter().filter_map(|object| object.key.strip_suffix(".json").map(str::to_string)).collect();
-        Ok(objects
-            .into_iter()
-            .filter(|object| object.key.ends_with(".age"))
-            .filter(|object| object.key.strip_suffix(".age").is_some_and(|stem| manifests.contains(stem)))
-            .max_by(|a, b| a.key.cmp(&b.key)))
+        let mut best: Option<Object> = None;
+        let mut token: Option<String> = None;
+        let mut pending: Option<(String, Object)> = None;
+        loop {
+            let (page, next) = self.list_page(prefix, token.as_deref()).await?;
+            for object in page {
+                if let Some(stem) = object.key.strip_suffix(".age") {
+                    // keys ascend, so a new `.age` supersedes a pending one whose manifest never came
+                    pending = Some((stem.to_string(), object));
+                } else if let Some(stem) = object.key.strip_suffix(".json")
+                    && pending.as_ref().is_some_and(|(waiting, _)| waiting == stem)
+                {
+                    let (_, object) = pending.take().expect("just checked");
+                    best = Some(object);
+                }
+            }
+            match next {
+                Some(next) => token = Some(next),
+                None => break,
+            }
+        }
+        Ok(best)
     }
 }
 

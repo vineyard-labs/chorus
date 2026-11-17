@@ -833,3 +833,23 @@ async fn the_manifest_is_written_before_the_object_is_completed() {
     .unwrap();
     assert!(client.newest("chorus").await.unwrap().is_none(), "a manifest without an object is not newest");
 }
+
+#[tokio::test]
+async fn listing_follows_every_page_and_newest_stays_newest() {
+    let stand = StandIn::start().await;
+    let s3 = client(&config(&stand.base), SECRET);
+    stand.page_size(2);
+    for day in 1..=5 {
+        let key = format!("chorus/server-1/2026-11-0{day}-aaaaaaaa.age");
+        stand.put_raw(&key, b"object");
+        stand.put_raw(&format!("{}.json", &key[..key.len() - 4]), b"{}");
+    }
+    let listed = s3.list("chorus/").await.unwrap();
+    assert_eq!(listed.len(), 10, "every page is followed");
+    assert!(listed.iter().any(|object| object.key == "chorus/server-1/2026-11-05-aaaaaaaa.age"));
+    assert_eq!(
+        s3.newest("chorus/").await.unwrap().unwrap().key,
+        "chorus/server-1/2026-11-05-aaaaaaaa.age",
+        "the newest comes from the last page"
+    );
+}
