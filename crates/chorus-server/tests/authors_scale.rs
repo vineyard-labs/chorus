@@ -1,0 +1,303 @@
+//! D9: the author-card queries must return exactly the rows the pre-rewrite query returned, in its
+//! order, for every viewer — and one message's card must cost that message, not the history.
+//!
+//! `spaces::authors_reference` is the old SQL, untouched; `spaces::authors` (a space) and
+//! `spaces::message_author_cards` (one message, what the message card asks) are the rewrites.
+//! `search_view::CurrentView::card_reference` is the old card assembly (whole space, then filtered).
+//! Every world below goes through the real ingest path.
+
+mod common;
+
+use std::time::Instant;
+
+use chorus_server::api_data::Principal;
+use chorus_server::search_view::CurrentView;
+use chorus_server::spaces;
+use common::Rng;
+use common::identity::World;
+use serde_json::{Value, json};
+
+const NOW: i64 = 1_790_000_000_000;
+
+/// Accounts `lanterns` (system, members Kai/June/Ash/Seg), `robin` (person, member Rob) and `wren`
+/// (person, member Wren), a follower `fenn` and a stranger `sol`, with the tricky ingredients of an
+/// author card: two spaces, a guest account, a kept private chat, a deleted and a restored message,
+/// a message whose authors come from segments, a private channel and an archived member.
+#[allow(dead_code)]
+struct Scene {
+    w: World,
+    a: String,
+    b: String,
+    z: String,
+    fenn: String,
+    sol: String,
+    kai: String,
+    june: String,
+    ash: String,
+    seg: String,
+    rob: String,
+    wr: String,
+    s1: String,
+    s2: String,
+    g1: String,
+    g2: String,
+    pc: String,
+    msgs: Vec<String>,
+}
+
+fn scene() -> Scene {
+    let mut w = World::new();
+    let a = w.account("system", "lanterns");
+    let b = w.account("person", "robin");
+    let z = w.account("person", "wren");
+    let fenn = w.account("person", "fenn");
+    let sol = w.account("person", "sol");
+    let kai = w.member(&a, "Kai");
+    let june = w.member(&a, "June");
+    let ash = w.member(&a, "Ash");
+    let seg = w.member(&a, "Seg");
+    let rob = w.member(&b, "Rob");
+    let wr = w.member(&z, "Wren");
+    w.follow(&fenn, &a);
+
+    let s1 = w.space(&a, "shared", "Garden");
+    w.join(&a, &s1, &b);
+    w.join(&a, &s1, &z);
+    let g1 = w.channel(&a, &s1, "text", "general", json!({}));
+    let g2 = w.channel(&a, &s1, "text", "side", json!({}));
+    let pc = w.private_channel(&a, &s1, "Kept", &[&june]);
+    let mut msgs = Vec::new();
+    msgs.push(w.say(&a, &s1, &g1, &[&kai], "hello"));
+    let at = w.at();
+    msgs.push(w.say_at(
+        &a,
+        &s1,
+        &g1,
+        &[&june],
+        "seg text",
+        at,
+        json!({"segments": [{"offset": 0, "length": 3, "authors": [&seg]}]}),
+    ));
+    // deleted then restored
+    let restored = w.say(&a, &s1, &g2, &[&ash], "deleted then restored");
+    let scope = format!("space:{s1}");
+    w.op(&a, "message.delete", &scope, &restored, json!({"message_id": restored}));
+    w.op(&a, "message.restore", &scope, &restored, json!({"message_id": restored}));
+    msgs.push(restored);
+    // deleted and left deleted
+    let gone = w.say(&a, &s1, &g2, &[&june], "gone");
+    w.op(&a, "message.delete", &scope, &gone, json!({"message_id": gone}));
+    msgs.push(gone);
+    msgs.push(w.say(&b, &s1, &g1, &[&rob], "from robin"));
+    msgs.push(w.say(&z, &s1, &g1, &[&wr], "from wren"));
+    msgs.push(w.say(&a, &s1, &pc, &[&june], "kept"));
+    // a second space, owned by robin
+    let s2 = w.space(&b, "shared", "Workshop");
+    w.join(&b, &s2, &a);
+    let g3 = w.channel(&b, &s2, "text", "bench", json!({}));
+    msgs.push(w.say(&b, &s2, &g3, &[&rob], "bench"));
+    msgs.push(w.say(&a, &s2, &g3, &[&kai], "here too"));
+    // an archived member still has rows (and keeps any card it had)
+    w.archive(&a, &ash);
+    Scene { w, a, b, z, fenn, sol, kai, june, ash, seg, rob, wr, s1, s2, g1, g2, pc, msgs }
+}
+
+impl Scene {
+    fn viewers(&self) -> Vec<String> {
+        vec![self.a.clone(), self.b.clone(), self.z.clone(), self.fenn.clone(), self.sol.clone()]
+    }
+
+    fn hide_names(&mut self) {
+        let scope = format!("space:{}", self.s1);
+        let (s1, a) = (self.s1.clone(), self.a.clone());
+        self.w.op(&a, "space.set_sharing", &scope, &s1, json!({"member_names": false}));
+    }
+
+    /// Every (viewer, space) and every (viewer, message) must answer as the old code did.
+    fn assert_equivalent(&self) {
+        for viewer in self.viewers() {
+            for space in [&self.s1, &self.s2] {
+                let old = spaces::authors_reference(&self.w.c, &viewer, space);
+                let new = spaces::authors(&self.w.c, &viewer, space);
+                match (&old, &new) {
+                    (Err(_), Err(_)) => {}
+                    (Ok(old), Ok(new)) => assert_eq!(old, new, "authors of {space} for {viewer}"),
+                    _ => panic!("one of the two author queries failed and the other did not: {viewer} {space}"),
+                }
+            }
+            for msg in self.msgs.iter().chain(["no-such-message".to_string()].iter()) {
+                let p = Principal::owner(&viewer);
+                let old = CurrentView::new(&self.w.c, &p).unwrap().card_reference(msg).unwrap();
+                let new = CurrentView::new(&self.w.c, &p).unwrap().card(msg).unwrap();
+                assert_eq!(old, new, "message card {msg} for {viewer}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_rewritten_author_queries_answer_exactly_as_the_old_one() {
+    let mut s = scene();
+    s.assert_equivalent();
+    // and with the account's member names withheld in the first space (D-133)
+    s.hide_names();
+    s.assert_equivalent();
+    // with one account's member archived and a message from it still readable
+}
+
+/// The same comparison over generated worlds: random shapes of the ingredients above. Seeded, so a
+/// failure is reproducible; 100 worlds, each compared for every viewer, space and message.
+#[test]
+fn generated_worlds_answer_exactly_as_the_old_queries() {
+    let mut rng = Rng(0xd9d9_d9d9_u64);
+    for world in 0..100 {
+        let mut w = World::new();
+        let owners: Vec<String> =
+            (0..3).map(|i| w.account(if i == 0 { "system" } else { "person" }, &format!("h{i}"))).collect();
+        let viewers: Vec<String> = (0..2).map(|i| w.account("person", &format!("v{i}"))).collect::<Vec<_>>();
+        let mut members: Vec<Vec<String>> = Vec::new();
+        for (i, o) in owners.iter().enumerate() {
+            let n = 1 + rng.below(3) as usize;
+            members.push((0..n).map(|m| w.member(o, &format!("m{i}{m}"))).collect());
+        }
+        // two spaces; each owned by one account, joined by a random subset of the others and viewers
+        let mut spaces = Vec::new();
+        let mut msgs = Vec::new();
+        for sp in 0..2 {
+            let owner_i = rng.below(3) as usize;
+            let owner = owners[owner_i].clone();
+            let space = w.space(&owner, "shared", &format!("S{sp}"));
+            let mut in_space = vec![owner_i];
+            for (i, o) in owners.iter().enumerate() {
+                if i != owner_i && rng.chance(70) {
+                    w.join(&owner, &space, o);
+                    in_space.push(i);
+                }
+            }
+            for v in viewers.iter() {
+                if rng.chance(60) {
+                    w.join(&owner, &space, v);
+                }
+            }
+            let public = w.channel(&owner, &space, "text", "general", json!({}));
+            let private = w.private_channel(&owner, &space, "kept", &[&members[owner_i][0]]);
+            for _ in 0..(2 + rng.below(4)) {
+                let kept = rng.chance(25);
+                let who_i = if kept { owner_i } else { in_space[rng.below(in_space.len() as u64) as usize] };
+                let author_i = rng.below(members[who_i].len() as u64) as usize;
+                let channel = if kept { &private } else { &public };
+                let text = format!("m{}", rng.next() % 1000);
+                let m = if rng.chance(30) {
+                    let at = w.at();
+                    w.say_at(
+                        &owners[who_i],
+                        &space,
+                        channel,
+                        &[&members[who_i][author_i]],
+                        &text,
+                        at,
+                        json!({"segments": [{"offset": 0, "length": 1, "authors": [&members[who_i][author_i]]}]}),
+                    )
+                } else {
+                    w.say(&owners[who_i], &space, channel, &[&members[who_i][author_i]], &text)
+                };
+                msgs.push(m.clone());
+                let scope = format!("space:{space}");
+                if rng.chance(20) {
+                    w.op(&owners[who_i], "message.delete", &scope, &m, json!({"message_id": m}));
+                    if rng.chance(50) {
+                        w.op(&owners[who_i], "message.restore", &scope, &m, json!({"message_id": m}));
+                    }
+                }
+            }
+            if rng.chance(30) {
+                let scope = format!("space:{space}");
+                w.op(&owner, "space.set_sharing", &scope, &space, json!({"member_names": false}));
+            }
+            spaces.push(space);
+        }
+        // only the system account may archive one of several members (a person's self stays active)
+        if members[0].len() > 1 && rng.chance(40) {
+            let (o, m) = (owners[0].clone(), members[0][0].clone());
+            w.archive(&o, &m);
+        }
+        let all_viewers: Vec<String> = viewers.iter().cloned().chain(owners.iter().cloned()).collect();
+        for v in &all_viewers {
+            for space in &spaces {
+                match (spaces::authors_reference(&w.c, v, space), spaces::authors(&w.c, v, space)) {
+                    (Err(_), Err(_)) => {}
+                    (Ok(o), Ok(n)) => assert_eq!(o, n, "world {world}: authors of {space} for {v}"),
+                    _ => panic!("world {world}: one author query failed, the other did not"),
+                }
+            }
+            for m in &msgs {
+                let p = Principal::owner(v);
+                let old = CurrentView::new(&w.c, &p).unwrap().card_reference(m).unwrap();
+                let new = CurrentView::new(&w.c, &p).unwrap().card(m).unwrap();
+                assert_eq!(old, new, "world {world}: card {m} for {v}");
+            }
+        }
+    }
+}
+
+/// One message card must cost this message, not the history behind it: the same card at no history
+/// and with 200 000 generated messages (and their author rows) in the same space must cost the same.
+#[test]
+fn one_message_card_costs_the_message_not_the_history() {
+    let base = scene();
+    let card = |s: &Scene, runs: usize| -> (f64, Value) {
+        let p = Principal::owner(&s.b);
+        let mut best = f64::MAX;
+        let mut last = Value::Null;
+        for _ in 0..runs {
+            let t = Instant::now();
+            last = CurrentView::new(&s.w.c, &p).unwrap().card(&s.msgs[0]).unwrap().unwrap();
+            best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        (best, last)
+    };
+    let (small_ms, small_card) = card(&base, 7);
+
+    // history: 200 000 more messages in the same space, each by an author of it
+    let big = scene();
+    let before: i64 = big.w.c.query_row("SELECT count(*) FROM message_author", [], |r| r.get(0)).unwrap();
+    let (chan, member, account) = (big.g1.clone(), big.kai.clone(), big.a.clone());
+    {
+        let c = &big.w.c;
+        c.execute_batch("BEGIN").unwrap();
+        let mut m = c.prepare("INSERT INTO message (id, channel_id, account_id, occurred_at, received_at) VALUES (?1, ?2, ?3, ?4, ?4)").unwrap();
+        let mut a =
+            c.prepare("INSERT INTO message_author (message_id, member_id, position) VALUES (?1, ?2, 0)").unwrap();
+        for i in 0..200_000i64 {
+            let id = format!("history-{i:07}");
+            m.execute(rusqlite::params![id, chan, account, NOW + i]).unwrap();
+            a.execute(rusqlite::params![id, member]).unwrap();
+        }
+        c.execute_batch("COMMIT").unwrap();
+    }
+    let (big_ms, big_card) = card(&big, 7);
+    assert_eq!(small_card, big_card, "the card itself is the same");
+    // the old whole-space query, on the same history: what a card used to pay for
+    let scan_ms = {
+        let mut best = f64::MAX;
+        for _ in 0..3 {
+            let t = Instant::now();
+            let all = spaces::authors_reference(&big.w.c, &big.b, &big.s1).unwrap();
+            assert!(!all["members"].as_array().unwrap().is_empty());
+            best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let n: i64 = big.w.c.query_row("SELECT count(*) FROM message_author", [], |r| r.get(0)).unwrap();
+        assert!(n > before, "the history is there");
+        best
+    };
+    let bound = small_ms * 8.0 + 2.0;
+    assert!(
+        big_ms <= bound,
+        "one message card with 200 000 messages of history took {big_ms:.3} ms, against {small_ms:.3} ms without \
+         (bound {bound:.3} ms): the card is paying for the history"
+    );
+    assert!(
+        big_ms * 8.0 <= scan_ms + 8.0,
+        "one card took {big_ms:.3} ms while the old whole-space query takes {scan_ms:.3} ms"
+    );
+}

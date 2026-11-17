@@ -9,7 +9,6 @@ pub struct CurrentView<'a> {
     p: &'a Principal,
     front: HashSet<String>,
     channels: HashMap<String, bool>,
-    authors: HashMap<String, Value>,
     selection: Option<(String, String, String)>,
     neighbors: HashMap<(String, bool), Option<String>>,
     audiences: HashMap<String, (bool, bool)>,
@@ -31,7 +30,6 @@ impl<'a> CurrentView<'a> {
             p,
             front,
             channels: HashMap::new(),
-            authors: HashMap::new(),
             selection: None,
             neighbors: HashMap::new(),
             audiences: HashMap::new(),
@@ -169,6 +167,17 @@ impl<'a> CurrentView<'a> {
         Ok(ok)
     }
     pub fn card(&mut self, id: &str) -> Result<Option<Value>, DataError> {
+        self.card_with(id, false)
+    }
+
+    /// The card built the way it was before D9 (`spaces::authors` for the whole space, filtered to
+    /// this message's authors). Kept as the reference `tests/authors_scale.rs` compares the route's
+    /// card against; no route calls it.
+    pub fn card_reference(&mut self, id: &str) -> Result<Option<Value>, DataError> {
+        self.card_with(id, true)
+    }
+
+    fn card_with(&mut self, id: &str, reference: bool) -> Result<Option<Value>, DataError> {
         if let Some(card) = self.cards.get(id) {
             return Ok(Some(card.clone()));
         }
@@ -176,17 +185,19 @@ impl<'a> CurrentView<'a> {
             return Ok(None);
         }
         let Some(mut m) = crate::messages::one(self.conn, self.p, id)? else { return Ok(None) };
-        let space = m["space_id"].as_str().unwrap_or_default().to_string();
-        if !self.authors.contains_key(&space) {
-            let cards = crate::spaces::authors(self.conn, &self.p.account_id, &space)
+        let cards: Vec<Value> = if reference {
+            let space = m["space_id"].as_str().unwrap_or_default();
+            let whole = crate::spaces::authors_reference(self.conn, &self.p.account_id, space)
                 .map_err(|_| DataError::Bad("author cards unavailable".into()))?;
-            self.authors.insert(space.clone(), cards);
-        }
+            whole["members"].as_array().cloned().unwrap_or_default()
+        } else {
+            // one message's authors, and only that message's rows (D9; spaces::message_author_cards)
+            crate::spaces::message_author_cards(self.conn, &self.p.account_id, id)
+                .map_err(|_| DataError::Bad("author cards unavailable".into()))?
+        };
         m["author_cards"] = json!(
-            self.authors[&space]["members"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            cards
+                .iter()
                 .filter(|a| m["authors"].as_array().is_some_and(|ids| ids.contains(&a["id"])))
                 .cloned()
                 .collect::<Vec<_>>()
