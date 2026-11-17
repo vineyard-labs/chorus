@@ -347,12 +347,18 @@ fn run_page(conn: &Connection, sql: &str, args: &[&dyn rusqlite::ToSql]) -> Resu
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// Do at least `n` messages match `fts`? A bounded probe (at most `n + 1` rowids).
-fn fts_matches_at_least(conn: &Connection, fts: &str, n: i64) -> anyhow::Result<bool> {
-    let count: i64 = conn
-        .prepare_cached("SELECT count(*) FROM (SELECT rowid FROM message_fts WHERE message_fts MATCH ?1 LIMIT ?2)")?
-        .query_row(params![fts, n + 1], |r| r.get(0))?;
-    Ok(count > n)
+/// Do at least `n` messages match `fts`? A bounded probe (at most `n + 1` rowids). A malformed
+/// full-text expression is the caller's bad query (400), the same answer [`run_page`] gives, not a
+/// 500.
+fn fts_matches_at_least(conn: &Connection, fts: &str, n: i64) -> Result<bool, DataError> {
+    let probe = conn
+        .prepare_cached("SELECT count(*) FROM (SELECT rowid FROM message_fts WHERE message_fts MATCH ?1 LIMIT ?2)")
+        .and_then(|mut st| st.query_row(params![fts, n + 1], |r| r.get::<_, i64>(0)));
+    match probe {
+        Ok(count) => Ok(count > n),
+        Err(rusqlite::Error::SqliteFailure(_, _)) => Err(DataError::Bad("invalid search query".into())),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// The page from the walk when the query has many matches, else from the whole-match query. Both
@@ -389,4 +395,18 @@ fn fast_page(
 /// One history message for a jump target that is no longer in the device's local replica.
 pub fn message_by_id(conn: &Connection, principal: &Principal, id: &str) -> Result<Option<Value>, DataError> {
     crate::search_view::CurrentView::new(conn, principal)?.card(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A full-text expression the parser produced but FTS5 rejects is a bad request, not a 500.
+    #[test]
+    fn a_bad_full_text_probe_is_a_bad_request() {
+        let mut c = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut c).unwrap();
+        let error = fts_matches_at_least(&c, "\"", 1).unwrap_err();
+        assert!(matches!(error, DataError::Bad(_)), "expected a bad request, got {error:?}");
+    }
 }
