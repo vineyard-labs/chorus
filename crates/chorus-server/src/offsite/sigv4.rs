@@ -42,6 +42,11 @@ impl Credentials {
         &self.secret_key
     }
 
+    /// The same secret, for scrubbing an error text a service might have echoed. Crate-only.
+    pub(crate) fn secret_text(&self) -> &str {
+        &self.secret_key
+    }
+
     /// Whether this value would expose the secret if it appeared in a string (used by tests that
     /// assert errors do not contain it).
     pub fn leaks(&self, text: &str) -> bool {

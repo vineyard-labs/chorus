@@ -1,0 +1,492 @@
+//! A small S3 client for offsite backups (D-165) over the server's existing HTTP client: multipart
+//! upload (create, part, complete, abort), a plain put, a streamed get and a prefix list.
+//!
+//! Nothing here can leak a credential: [`S3Error`] carries the request's status and the service's
+//! error text (scrubbed of the secret before it is built), never the `Authorization` header, and
+//! [`Credentials`](crate::offsite::sigv4::Credentials)'s `Debug` redacts the secret.
+
+use std::time::Duration;
+
+use reqwest::{Method, Url};
+use sha2::{Digest, Sha256};
+
+use crate::config::Offsite;
+use crate::offsite::sigv4::{self, Credentials, Payload, SignInput, Signed};
+
+/// One listed object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Object {
+    pub key: String,
+    pub size: u64,
+    pub last_modified: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum S3Error {
+    #[error("{0}")]
+    Config(String),
+    #[error("{0}")]
+    Credentials(String),
+    #[error(transparent)]
+    Sign(#[from] sigv4::SigError),
+    #[error("the request to storage failed: {0}")]
+    Http(String),
+    #[error("storage answered HTTP {status}{}", .detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default())]
+    Status { status: u16, detail: Option<String> },
+    #[error("storage answered something that isn't the expected XML: {0}")]
+    Xml(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// The service a bucket lives on, and the credentials to reach it.
+pub struct S3 {
+    http: reqwest::Client,
+    endpoint: Url,
+    bucket: String,
+    region: String,
+    path_style: bool,
+    credentials: Credentials,
+    service: &'static str,
+}
+
+impl S3 {
+    pub fn new(offsite: &Offsite, credentials: Credentials) -> Result<S3, S3Error> {
+        let endpoint = Url::parse(offsite.endpoint.trim())
+            .map_err(|e| S3Error::Config(format!("offsite.endpoint is not a URL: {e}")))?;
+        if !matches!(endpoint.scheme(), "http" | "https") {
+            return Err(S3Error::Config("offsite.endpoint must be http or https".into()));
+        }
+        if offsite.bucket.trim().is_empty() {
+            return Err(S3Error::Config("offsite.bucket is empty".into()));
+        }
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            .user_agent(concat!("Chorus/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| S3Error::Config(format!("can't build the HTTP client: {e}")))?;
+        Ok(S3 {
+            http,
+            endpoint,
+            bucket: offsite.bucket.trim().to_string(),
+            region: offsite.region.trim().to_string(),
+            path_style: offsite.path_style,
+            credentials,
+            service: "s3",
+        })
+    }
+
+    /// The credentials from the environment variables config names, else from the file it names.
+    /// Neither the values nor their length appear in an error.
+    pub fn credentials(offsite: &Offsite) -> Result<Credentials, S3Error> {
+        let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        if let (Some(access), Some(secret)) = (env(&offsite.access_key_env), env(&offsite.secret_key_env)) {
+            return Ok(Credentials::new(access, secret, env(&offsite.session_token_env)));
+        }
+        let path = offsite.credentials_file.trim();
+        if !path.is_empty() {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| S3Error::Credentials(format!("offsite.credentials_file can't be read: {e}")))?;
+            let lines: Vec<&str> =
+                text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).collect();
+            return match lines.as_slice() {
+                [access, secret, token, ..] if !access.is_empty() && !secret.is_empty() => {
+                    Ok(Credentials::new(*access, *secret, (!token.is_empty()).then(|| token.to_string())))
+                }
+                [access, secret] if !access.is_empty() && !secret.is_empty() => {
+                    Ok(Credentials::new(*access, *secret, None))
+                }
+                _ => Err(S3Error::Credentials(
+                    "offsite.credentials_file needs an access key id and a secret key, one per line".into(),
+                )),
+            };
+        }
+        Err(S3Error::Credentials(format!(
+            "no S3 credentials: set {} and {}, or offsite.credentials_file",
+            offsite.access_key_env, offsite.secret_key_env
+        )))
+    }
+
+    /// `host[:port]`, the default port left out: the value of the `Host` header being signed.
+    fn authority(&self) -> String {
+        let host = self.endpoint.host_str().unwrap_or_default();
+        match self.endpoint.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        }
+    }
+
+    /// The host that serves one object: the endpoint itself (path style) or the bucket in front
+    /// of it (virtual-host style).
+    fn object_host(&self) -> String {
+        if self.path_style {
+            return self.authority();
+        }
+        let host = self.endpoint.host_str().unwrap_or_default();
+        match self.endpoint.port() {
+            Some(port) => format!("{}.{host}:{port}", self.bucket),
+            None => format!("{}.{host}", self.bucket),
+        }
+    }
+
+    /// The URL (scheme://host/path?query) for one object, and the path the signature covers.
+    pub fn object_url(&self, key: &str) -> (String, String) {
+        let base = self.endpoint.path().trim_end_matches('/');
+        let key = key.trim_start_matches('/');
+        let path = if self.path_style { format!("{base}/{}/{}", self.bucket, key) } else { format!("{base}/{key}") };
+        (format!("{}://{}{path}", self.endpoint.scheme(), self.object_host()), path)
+    }
+
+    /// The bucket URL for a list request.
+    fn bucket_url(&self) -> (String, String) {
+        let base = self.endpoint.path().trim_end_matches('/');
+        let path = format!("{base}/{}", self.bucket);
+        let host = self.authority();
+        (format!("{}://{host}{path}", self.endpoint.scheme()), path)
+    }
+
+    /// Sign and send one request. `body` is the whole body (hash computed for the signature);
+    /// `content_type` is signed too.
+    async fn send(
+        &self,
+        method: Method,
+        url: String,
+        path: String,
+        query: Vec<(String, String)>,
+        body: Vec<u8>,
+        content_type: Option<&str>,
+    ) -> Result<reqwest::Response, S3Error> {
+        let host = self.object_host();
+        let mut headers: Vec<(String, String)> = Vec::new();
+        if let Some(kind) = content_type {
+            headers.push(("content-type".into(), kind.into()));
+        }
+        let now = crate::now_ms();
+        let signed: Signed = sigv4::sign(
+            &SignInput {
+                method: method.as_str(),
+                host: &host,
+                path: &path,
+                query: &query,
+                headers: &headers,
+                payload: Payload::Bytes(&body),
+                at_ms: now,
+            },
+            &self.credentials,
+            &self.region,
+            self.service,
+        )?;
+        let mut target = url;
+        if !signed.query.is_empty() {
+            target.push('?');
+            target.push_str(&signed.query);
+        }
+        let mut request = self.http.request(method, target).header("authorization", &signed.authorization);
+        for (name, value) in &signed.headers {
+            request = request.header(name, value);
+        }
+        if let Some(kind) = content_type {
+            request = request.header("content-type", kind);
+        }
+        let response = request.body(body).send().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))?;
+        self.expect_success(response).await
+    }
+
+    /// Replace the secret with `<redacted>`, in case a service ever echoes what it was sent.
+    fn scrub(&self, text: String) -> String {
+        let secret = self.credentials.secret_text();
+        if secret.is_empty() || !text.contains(secret) {
+            return text;
+        }
+        text.replace(secret, "<redacted>")
+    }
+
+    async fn expect_success(&self, response: reqwest::Response) -> Result<reqwest::Response, S3Error> {
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        let status = response.status().as_u16();
+        let body = response.text().await.unwrap_or_default();
+        let detail = error_code(&body).or_else(|| {
+            let body = self.scrub(body);
+            let trimmed = body.trim();
+            (!trimmed.is_empty()).then(|| trimmed.chars().take(300).collect::<String>())
+        });
+        Err(S3Error::Status { status, detail })
+    }
+
+    /// Run `attempt` up to three times on a transport error or a 5xx/429, as S3 clients do: a
+    /// dropped connection mid-part is not a failed backup.
+    async fn with_retry<T, F, Fut>(&self, mut attempt: F) -> Result<T, S3Error>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, S3Error>>,
+    {
+        let mut last = None;
+        for round in 0..3u32 {
+            if round > 0 {
+                tokio::time::sleep(Duration::from_millis(50 * u64::from(round))).await;
+            }
+            match attempt().await {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    let retryable = match &error {
+                        S3Error::Http(_) => true,
+                        S3Error::Status { status, .. } => *status >= 500 || *status == 429,
+                        _ => false,
+                    };
+                    last = Some(error);
+                    if !retryable {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last.expect("a loop runs at least once"))
+    }
+
+    pub async fn put_object(&self, key: &str, body: Vec<u8>, content_type: &str) -> Result<(), S3Error> {
+        let (url, path) = self.object_url(key);
+        self.with_retry(|| async {
+            self.send(Method::PUT, url.clone(), path.clone(), vec![], body.clone(), Some(content_type))
+                .await
+                .map(|_| ())
+        })
+        .await
+    }
+
+    pub async fn create_multipart(&self, key: &str, content_type: &str) -> Result<String, S3Error> {
+        let (url, path) = self.object_url(key);
+        let query = vec![("uploads".to_string(), String::new())];
+        let response = self
+            .with_retry(|| async {
+                self.send(Method::POST, url.clone(), path.clone(), query.clone(), Vec::new(), Some(content_type)).await
+            })
+            .await?;
+        let body = response.text().await.map_err(|e| S3Error::Http(e.to_string()))?;
+        tag_value(&body, "UploadId").ok_or_else(|| S3Error::Xml("no UploadId in the multipart response".into()))
+    }
+
+    /// Upload one part; S3 answers the part's `ETag`, which completing needs.
+    pub async fn upload_part(&self, key: &str, upload: &str, number: u32, body: Vec<u8>) -> Result<String, S3Error> {
+        let (url, path) = self.object_url(key);
+        let query = vec![("partNumber".to_string(), number.to_string()), ("uploadId".to_string(), upload.to_string())];
+        let response = self
+            .with_retry(|| async {
+                self.send(
+                    Method::PUT,
+                    url.clone(),
+                    path.clone(),
+                    query.clone(),
+                    body.clone(),
+                    Some("application/octet-stream"),
+                )
+                .await
+            })
+            .await?;
+        let etag = response
+            .headers()
+            .get("etag")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+            .ok_or_else(|| S3Error::Xml("no ETag on a part upload".into()))?;
+        Ok(etag)
+    }
+
+    pub async fn complete_multipart(&self, key: &str, upload: &str, parts: &[(u32, String)]) -> Result<(), S3Error> {
+        let mut xml = String::from("<CompleteMultipartUpload>");
+        for (number, etag) in parts {
+            xml.push_str(&format!("<Part><PartNumber>{number}</PartNumber><ETag>{etag}</ETag></Part>"));
+        }
+        xml.push_str("</CompleteMultipartUpload>");
+        let (url, path) = self.object_url(key);
+        let query = vec![("uploadId".to_string(), upload.to_string())];
+        self.with_retry(|| async {
+            self.send(
+                Method::POST,
+                url.clone(),
+                path.clone(),
+                query.clone(),
+                xml.clone().into_bytes(),
+                Some("application/xml"),
+            )
+            .await
+            .map(|_| ())
+        })
+        .await
+    }
+
+    /// Abort an unfinished upload; S3 forgets its parts (and stops billing for them).
+    pub async fn abort_multipart(&self, key: &str, upload: &str) -> Result<(), S3Error> {
+        let (url, path) = self.object_url(key);
+        let query = vec![("uploadId".to_string(), upload.to_string())];
+        self.with_retry(|| async {
+            self.send(Method::DELETE, url.clone(), path.clone(), query.clone(), Vec::new(), None).await.map(|_| ())
+        })
+        .await
+    }
+
+    /// Start a streamed get; the caller reads chunks (hashing, decrypting or writing them).
+    pub async fn get(&self, key: &str) -> Result<reqwest::Response, S3Error> {
+        let (url, path) = self.object_url(key);
+        let sign = |url: String, path: String| async move {
+            self.send(Method::GET, url, path, vec![], Vec::new(), None).await
+        };
+        self.with_retry(|| sign(url.clone(), path.clone())).await
+    }
+
+    /// The whole object (small objects only: a manifest, a test's round trip).
+    pub async fn get_bytes(&self, key: &str) -> Result<Vec<u8>, S3Error> {
+        let response = self.get(key).await?;
+        let bytes = response.bytes().await.map_err(|e| S3Error::Http(e.to_string()))?;
+        Ok(bytes.to_vec())
+    }
+
+    /// Objects whose key starts with `prefix`, sorted by key.
+    pub async fn list(&self, prefix: &str) -> Result<Vec<Object>, S3Error> {
+        let (url, path) = self.bucket_url();
+        let mut query = vec![("list-type".to_string(), "2".to_string())];
+        if !prefix.is_empty() {
+            query.push(("prefix".to_string(), prefix.to_string()));
+        }
+        let response = self
+            .with_retry(|| async {
+                self.send(Method::GET, url.clone(), path.clone(), query.clone(), Vec::new(), None).await
+            })
+            .await?;
+        let body = response.text().await.map_err(|e| S3Error::Http(e.to_string()))?;
+        Ok(parse_list(&body))
+    }
+
+    /// The newest object under `prefix`: the greatest `(date, backup id)` in the name, which is
+    /// what the uploads' naming makes true without trusting a clock.
+    pub async fn newest(&self, prefix: &str) -> Result<Option<Object>, S3Error> {
+        let mut objects = self.list(prefix).await?;
+        objects.retain(|object| object.key.ends_with(".age"));
+        objects.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(objects.pop())
+    }
+}
+
+/// `<Code>AccessDenied</Code>`, if the service sent one.
+fn error_code(body: &str) -> Option<String> {
+    let code = tag_value(body, "Code")?;
+    let message = tag_value(body, "Message");
+    Some(match message {
+        Some(message) => format!("{code}: {message}"),
+        None => code,
+    })
+}
+
+/// The text between the first `<tag>` and the next `</tag>`.
+pub fn tag_value(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(xml[start..end].to_string())
+}
+
+/// `<Contents>` blocks of a ListObjectsV2 answer.
+fn parse_list(xml: &str) -> Vec<Object> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<Contents>") {
+        rest = &rest[start + "<Contents>".len()..];
+        let Some(end) = rest.find("</Contents>") else { break };
+        let block = &rest[..end];
+        rest = &rest[end + "</Contents>".len()..];
+        let Some(key) = tag_value(block, "Key") else { continue };
+        out.push(Object {
+            key,
+            size: tag_value(block, "Size").and_then(|s| s.parse().ok()).unwrap_or(0),
+            last_modified: tag_value(block, "LastModified").unwrap_or_default(),
+        });
+    }
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    out
+}
+
+/// A lowercase hex SHA-256, for object and part names in the stand-in and for tests.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xml_tags_and_lists_parse_without_an_xml_dependency() {
+        assert_eq!(tag_value("<a><UploadId>u-1</UploadId></a>", "UploadId").as_deref(), Some("u-1"));
+        assert_eq!(tag_value("<a></a>", "UploadId"), None);
+        let xml = "<ListBucketResult><Contents><Key>chorus/a.age</Key><Size>12</Size>\
+                   <LastModified>2026-11-17T00:00:00Z</LastModified></Contents>\
+                   <Contents><Key>chorus/b.age</Key><Size>3</Size></Contents></ListBucketResult>";
+        let objects = parse_list(xml);
+        assert_eq!(objects.len(), 2);
+        assert_eq!(objects[1].key, "chorus/b.age");
+        assert_eq!(objects[0].size, 12);
+        assert_eq!(objects[1].last_modified, "");
+    }
+
+    #[test]
+    fn a_service_error_code_is_readable() {
+        let body = "<Error><Code>AccessDenied</Code><Message>no</Message></Error>";
+        assert_eq!(error_code(body).as_deref(), Some("AccessDenied: no"));
+    }
+
+    #[test]
+    fn credentials_come_from_the_named_environment_or_file() {
+        let dir = std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let dir = dir.join(format!("offsite-cred-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tree = crate::offsite::Tree(dir.clone());
+        let file = dir.join("creds");
+        std::fs::write(&file, "  access-id \n\nsecret-key\n").unwrap();
+        let offsite = Offsite {
+            access_key_env: "CHORUS_TEST_OFFSITE_ABSENT_A".into(),
+            secret_key_env: "CHORUS_TEST_OFFSITE_ABSENT_B".into(),
+            credentials_file: file.to_string_lossy().into_owned(),
+            ..Offsite::default()
+        };
+        let creds = S3::credentials(&offsite).unwrap();
+        assert_eq!(creds.access_key, "access-id");
+        assert!(creds.session_token.is_none());
+        // a file with only one line is refused, without echoing it
+        std::fs::write(&file, "only-an-access-key\n").unwrap();
+        let error = S3::credentials(&offsite).unwrap_err();
+        assert!(error.to_string().contains("access key id and a secret key"), "{error}");
+        // no credentials anywhere: a clear refusal
+        let none = Offsite { credentials_file: String::new(), ..offsite };
+        let error = S3::credentials(&none).unwrap_err();
+        assert!(error.to_string().contains("CHORUS_TEST_OFFSITE_ABSENT_A"), "{error}");
+        drop(tree);
+    }
+
+    #[test]
+    fn url_shapes_for_path_and_virtual_host_styles() {
+        let base = Offsite {
+            endpoint: "https://s3.example:9443".into(),
+            bucket: "bucket".into(),
+            path_style: true,
+            ..Offsite::default()
+        };
+        let s3 = S3::new(&base, Credentials::new("a", "b", None)).unwrap();
+        assert_eq!(
+            s3.object_url("k/ey.age"),
+            ("https://s3.example:9443/bucket/k/ey.age".into(), "/bucket/k/ey.age".into())
+        );
+        assert_eq!(s3.authority(), "s3.example:9443");
+        let virtual_host = Offsite { path_style: false, ..base.clone() };
+        let s3 = S3::new(&virtual_host, Credentials::new("a", "b", None)).unwrap();
+        assert_eq!(s3.object_url("k/ey.age"), ("https://bucket.s3.example:9443/k/ey.age".into(), "/k/ey.age".into()));
+        // an endpoint with a base path (a gateway served under /s3)
+        let gateway = Offsite { endpoint: "https://gateway.example/s3/".into(), ..base };
+        let s3 = S3::new(&gateway, Credentials::new("a", "b", None)).unwrap();
+        assert_eq!(s3.object_url("k"), ("https://gateway.example/s3/bucket/k".into(), "/s3/bucket/k".into()));
+        // a non-http scheme is refused
+        let ftp = Offsite { endpoint: "ftp://gateway.example".into(), ..gateway };
+        assert!(matches!(S3::new(&ftp, Credentials::new("a", "b", None)), Err(S3Error::Config(_))));
+    }
+}

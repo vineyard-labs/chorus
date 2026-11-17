@@ -23,6 +23,7 @@
 //! never logged, never in an error message and never in `/metrics` or the health answer (see
 //! `Credentials`' redacted `Debug` and the tests in `s3`/`tests/offsite.rs`).
 
+pub mod s3;
 pub mod sigv4;
 
 use std::io::Write;
