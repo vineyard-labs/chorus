@@ -110,6 +110,22 @@ impl S3 {
         }
         let path = offsite.credentials_file.trim();
         if !path.is_empty() {
+            // On Unix a credentials file readable by anyone else is refused by name and mode, never
+            // by content; Windows has no mode bits (OPS says to restrict its ACL instead).
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(path)
+                    .map_err(|e| S3Error::Credentials(format!("offsite.credentials_file can't be read: {e}")))?
+                    .permissions()
+                    .mode();
+                if mode & 0o077 != 0 {
+                    return Err(S3Error::Credentials(format!(
+                        "offsite.credentials_file is readable by group or others (mode {:03o}); make it 0600: {path}",
+                        mode & 0o777
+                    )));
+                }
+            }
             let text = std::fs::read_to_string(path)
                 .map_err(|e| S3Error::Credentials(format!("offsite.credentials_file can't be read: {e}")))?;
             let lines: Vec<&str> =
@@ -656,5 +672,33 @@ mod tests {
         // a non-http scheme is refused
         let ftp = Offsite { endpoint: "ftp://gateway.example".into(), ..gateway };
         assert!(matches!(S3::new(&ftp, Credentials::new("a", "b", None)), Err(S3Error::Config(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_group_or_world_readable_credentials_file_is_refused_by_mode_not_contents() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let dir = root.join(format!("offsite-mode-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tree = crate::offsite::Tree(dir.clone());
+        let file = dir.join("creds");
+        std::fs::write(&file, "access-id\nsecret-key\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let offsite = Offsite {
+            access_key_env: "CHORUS_TEST_OFFSITE_ABSENT_A".into(),
+            secret_key_env: "CHORUS_TEST_OFFSITE_ABSENT_B".into(),
+            credentials_file: file.to_string_lossy().into_owned(),
+            ..Offsite::default()
+        };
+        let error = S3::credentials(&offsite).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("readable by group or others"), "{text}");
+        assert!(text.contains("creds"), "the message names the path: {text}");
+        assert!(!text.contains("secret-key"), "never the contents: {text}");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(S3::credentials(&offsite).is_ok(), "0600 is accepted");
+        drop(tree);
     }
 }
