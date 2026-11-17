@@ -15,7 +15,7 @@ The design is signed off in stages, each before its build (`docs/handoff/encrypt
 
 | Stage | Sections | Build | Status |
 | --- | --- | --- | --- |
-| 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Revised (round 9), awaiting a short re-review; see triage |
+| 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Revised (round 10): ready for sign-off by the orchestrator after a check of these edits; see triage |
 | 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Not signed off, see triage |
 | 3. Spaces | §4.4, §4.11's space half, §5.5, §5.6 steps 3 to 5 | E5 | Not signed off, see triage |
 | 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 | E6, E7, E8 | Not signed off, see triage |
@@ -2964,6 +2964,11 @@ exact bytes of every statement it makes and the expected result:
   instruction. An echo of R2 or a successor written by N does not confirm; a later root written
   by another holder or an approval onto R2’s chain does. Only then permit disposal of R1’s paper;
   approval dropping R1 remains the other disposal path. Initial setup/reset never says “both”.
+  R1's receipt is still there after R2 is applied (R2 starts the chain again) and is dropped
+  only on R2's confirmation or an approval settling R1. Starting over twice (R1, R2 both recorded
+  discarded, R3 answered `applied`): both earlier receipts survive restarts, the message says to
+  keep every earlier code shown for starting over (three codes, never “both”), and R3's
+  confirmation voids R1's and R2's codes together.
 - `adopt.json`: N’s own step-5 root includes N in its roster without a new `key.device`;
   step 5 applied plus roster membership erases the recovery secret. Another device’s successor
   includes N in its roster: step 5 can run without another addition; declining erases the
@@ -2980,8 +2985,14 @@ exact bytes of every statement it makes and the expected result:
   that added it ("made on <date> on another of your devices"), never by words or a name.
 - `fixtures/crypto/recovery_code.json`: 16 zero bytes encode as eleven `abandon` and `about`;
   sixteen `ff` bytes encode as eleven `zoo` and `wrong`. Fix checksum bits (0011 and 0101),
-  all twelve indices, joined UTF-8 words and decoded s; mixed case and extra whitespace decode
-  identically. Eleven/thirteen words, unknown words and twelve `abandon` fail before recovery.
+  all twelve indices, the canonical string's exact bytes (lowercase, single U+0020, no trailing
+  newline; the QR payload equals them) and decoded s. Decode identically: upper and mixed ASCII
+  case; leading and trailing spaces, tabs, LF, CR LF and FF; runs of them between words. Fail as
+  a typo, before anything is derived: words separated by U+00A0, U+0085, U+FEFF or U+3000; a
+  leading U+FEFF; a word in full-width letters (`ａｂａｎｄｏｎ`, which NFKD would have turned
+  into `abandon`); a non-ASCII letter that Unicode lowercasing would map onto a word (U+212A
+  KELVIN SIGN then `id`, which `toLowerCase` makes `kid`). Eleven/thirteen words, unknown words
+  and twelve `abandon` fail before recovery.
   Round-trip nonuniform inputs and pin the list hash (§4.9). Existing s→Krec, recovery-secret,
   root, signature, MAC and wrap byte vectors are unchanged; remove old Crockford recovery-text
   and four-byte checksum expectations. Approval-code Crockford vectors remain unchanged.
@@ -2989,11 +3000,43 @@ exact bytes of every statement it makes and the expected result:
   only with account keys, and never appears plain in ops, views, logs or statistics responses.
   UTC interval inputs cross local midnight and a daylight-saving transition: device aggregation
   produces the expected local days without sending the zone or local-day boundaries to server.
-- `fixtures/keys/web_vault.json`: fixed passphrase, salt and nonce produce exact KDF, AD and
-  ciphertext bytes; correct unlock imports non-extractable handles. Wrong passphrase or changed
-  AD/ciphertext fails; no unwrapped secret or usable handle persists. Lock and worker restart
-  produce generic push output, fresh unlock restores decryption; recovery rebuilds the vault
-  after a forgotten passphrase. Passphrase change is atomic across a crash.
+- `fixtures/keys/web_vault.json` (§4.10). *Exact bytes*, computed with WebCrypto (Node 26) and
+  the `KEK` checked with Python's `hashlib.pbkdf2_hmac`: passphrase `correct horse battery
+  staple`, salt bytes 00…0f, `vault_id` 10…1f, `VK` 20…3f, nonce 40…4b for the header's `key`
+  and 50…5b for one `op` record:
+
+  ```
+  KEK            ef177144eec9420cbc1093d2a8b344a92bc506d0d4ec9c028dd19f8324d8c1e6
+  AD(vault.key)  001263686f7275732d7765622d7661756c742f310010101112131415161718191a1b1c1d1e1f
+                 00097661756c742e6b65790000
+  key (61 bytes) 01404142434445464748494a4b45608a5d390c0bcff48d5089708ecae67f1cc46d36df62d1959c
+                 de7afaa34c0201ecb34b0d25f6f05d1a6cdc25d91ca5
+  header         {"v":1,"kdf":"pbkdf2-sha256","iter":600000,"salt":"AAECAwQFBgcICQoLDA0ODw","vault":"EBESExQVFhcYGRobHB0eHw","key":"AUBBQkNERUZHSElKS0Vgil05DAvP9I1QiXCOyuZ_HMRtNt9i0ZWc3nr6o0wCAeyzSw0l9vBdGmzcJdkcpQ"}
+  op "op1", plaintext {"id":"op1","payload":{"text":"hello"}}
+  AD(op, op1)    001263686f7275732d7765622d7661756c742f310010101112131415161718191a1b1c1d1e1f
+                 00026f7000036f7031
+  rec (68 bytes) 01505152535455565758595a5bca82c17613155562443e28364f79e2d6b0832e5b5acc0222d699
+                 a02e9230025184aa2ab7445cc416d35ed76675533355cef301b5d68233
+  ```
+
+  The header is accepted only as given: each of `v` 2, `iter` 599999 or 1, `kdf` another
+  string, a 15- or 17-byte salt, a 60-byte `key`, a first byte 2, a seventh member, or a missing
+  one is refused before PBKDF2 runs. A wrong passphrase fails the `key` tag; the op record under
+  another role or name (`op`, `op2`), or with a byte changed, fails. One row per role of the
+  table opens with its role and name and with no other. *A stolen profile:* an IndexedDB,
+  Cache Storage, localStorage and sessionStorage dump of a vault with a sealed account, a
+  projection snapshot, drafts, an unsent op, a pending upload, a kept Link key, a pin and a
+  sealed-scope marker is searched for every plaintext the test wrote (names, texts, file bytes,
+  the session token, key bytes, the Link key, the passphrase): none is found, and the only plain
+  values are those §4.10 lists. *Lifecycle:* correct unlock imports non-extractable handles and
+  nothing extractable remains; lock reloads every tab and ends the worker's lease; a push after
+  the lease's end, after a worker restart, or with no unlocked page shows the generic line, and
+  one after a fresh unlock opens. A tab started beside an unlocked one opens without the
+  passphrase; a passphrase change rewraps `VK` in one header write and a crash before or after
+  it leaves exactly one passphrase working. Enrolment by Link, by a keyless invite and by a reset
+  asks the passphrase before the device key exists; an older build's device moving to the vault
+  rewrites its copy, enrols a new device key and signs the old device out without a root, and
+  resumes at each step after a crash. "Forgot the passphrase?" erases the copy and enrols anew.
 
 Every other fixture below is stage 2, 3 or 4's and changes with those stages.
 

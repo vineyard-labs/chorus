@@ -637,3 +637,35 @@ Validation: `python scripts/api-check.py` and `python scripts/projection-check.p
 each commit. These are the only required checks for this task, per owner instruction. Review
 next: the reset paper path, split confirmation message, both roster-readiness paths, mnemonic
 encoding and checksum tradeoff, vault lifecycle, timezone routing and all §11.2 additions.
+
+## Stage 1's round 9 re-review
+
+Revised (round 10): ready for sign-off by the orchestrator after a check of these edits. Design
+revision by claude-opus-5.5, 2026-11-17, from Astra's `stage1-r9-astra.md` and Hydrogen's
+`stage1-r9-h.md` in `F:/DunBuild/revisit-scratch/reviews/`, both read in full. Neither found a
+fault in the key protocol itself; what was left is the web vault D-344 asked for and wording.
+
+| Item | Resolution | Sections and decisions |
+| --- | --- | --- |
+| Hydrogen 1, breaks the claim: the vault held only keys; the opened replica, search index, Link keys, pins and sealed-scope markers stayed readable | Everything the web app stores is a vault record: keys, session, keyring, chain, proposals, recovery secret, Link keys `L`, pins, sealed markers, every op (opened payloads, `pending_seal`, outbox, the unsaved-ops journal), the snapshot, metadata, drafts, uploads, the file cache, settings and UI state. The search index is memory only. A closed list stays plain (header, store keys, appearance, id-free flags). Chosen over memory-only: rebuilding at unlock costs 6.7 s of projection plus every sealed field at 100 000 ops, against D-070's 2 s. Measured (Node WebCrypto, owner's PC): PBKDF2 133–143 ms per unlock, 32 MB snapshot 32–41 ms, about 15 µs per op record (100 000 in 1.4 s, background). Open from snapshot about 0.55 s on a PC, estimated 1.2–1.8 s on a phone; ready to sync at 100 000 ops estimated 6–9 s (was 4.4 s); first screen and send unchanged. A random vault key `VK` under the passphrase key makes a passphrase change one header write. | §1.1, §1.3, §3.7, §4.10, §6.1; D-344 |
+| Hydrogen 2, will not build: a forgotten passphrase cannot approve or recover in place; Link, recovery and reset devices and plain-account web devices had no vault path | The passphrase is the first step of every web enrolment, before the device key is drawn (Link, a keyless invite for approval or recovery, a reset's device). An older build's device, whose non-extractable device key cannot enter a vault, makes its vault when sealing starts for it, rewrites its copy, enrols a new device key by an invite it makes itself and signs the old device out (no root: it holds none), resuming after a crash. A forgotten passphrase abandons the device: erase, enrol anew by Link or recovery, sign the old device out from the device list (a new root); unsent writes are lost and the confirmation says so. | §4.1, §4.10 "Enrolment", "A forgotten passphrase"; D-344 |
+| Astra 1 = Hydrogen 3, will not build: a page cannot terminate a service worker | No termination is promised. The worker opens pushes only under a lease (≤ 5 min, renewed every 60 s by unlocked pages), never holds `VK`, the device key or the session, drops handles on `lock`, at the lease's end and on restart, asks windows for a lease (1 s) when it has none, and otherwise shows generic text. Bound after a lock or a closed last tab: until the worker handles `lock`, and never past the lease's end. | §4.10 "Lock", §6.2; D-344 |
+| Hydrogen 4, will not build: `web_vault.json` cannot have exact bytes | Version 1 pinned: PBKDF2-HMAC-SHA-256, 600 000 iterations, 16-byte salt, 32-byte key; header text with fixed member order; `rec = u8(1) ‖ nonce ‖ GCM` with AD `lp("chorus-web-vault/1") ‖ lp(vault_id) ‖ lp(role) ‖ lp(name)`; a role table with name and plaintext encoding per entry; storage form per store. §11.2 carries computed vectors (KEK checked with Python's hashlib). Stolen-profile exposure and offline cost stated (about 1.5 × 10⁴ guesses a second per current GPU, an estimate; four list words about 37 GPU-years to exhaust). | §4.10 "Format", "What a stolen profile gives", §11.2; D-344 |
+| Hydrogen 5, weakens: reset receipt pruning dropped R1 once R2 applied; "keep both codes" after a second start-over | Receipts of resets started over from are kept past the replacement's application until the active replacement is confirmed or an approval settles them; the message says keep every earlier code shown for starting over. | §4.2 "The receipt", §4.10, §5.9 step 3, §11.2 reset.json; D-336 |
+| Astra 2 = Hydrogen 6, wording: recovery-word whitespace and normalization | Canonical string: lowercase list words, single U+0020, no trailing newline; it is the QR payload. Decoding: trim and split on ASCII whitespace (five code points named), A–Z to a–z only, no NFKD, twelve tokens compared as bytes, then the checksum; any other code point makes a token unknown. Fixtures for U+00A0, U+0085, U+FEFF, U+3000, full-width letters and the Kelvin sign. | §4.9, §11.2 recovery_code.json; D-342 |
+| Hydrogen 7, wording: a device cannot name a code made on another device | Referred to by the date of the root that added its key ("made on <date> on another of your devices"). | §4.2 message scope, approval report, §5.7, §11.2 proposal.json; D-336, D-337 |
+
+Left for the owner (defaults in force, not blocking): the passphrase screen offers four random
+words from the recovery list and warns, without refusing, below 12 characters; "Lock" is in the
+account menu (Basic) and there is no idle auto-lock. Both are user-visible and may be changed.
+If E1 measures more than 2 s to decrypt 100 000 op records in Chromium, ops move to paged
+records, which needs its own decision first.
+
+Relative to round 9: no root, MAC, signature, wrap, recovery-secret or recovery-text bytes, no
+server check and no wire field change. What changes is web local storage (every value a vault
+record, a vault key under the passphrase key), the web enrolment order, the worker's lease, the
+retention of reset receipts, the decoding rule for typed words and three message texts.
+
+Validation: `python scripts/api-check.py` and `python scripts/projection-check.py` pass before
+each commit. Check next: §4.10 as a whole (the plain list against CLIENTS §4.1's stores), the
+older-build move and its sign-out without a root, the lease bound in §6.2, the §11.2 vectors.
