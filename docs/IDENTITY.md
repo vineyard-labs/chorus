@@ -95,7 +95,8 @@ Checked against the code; each is fixed in the section named.
     dropping an ended member would open the chat to the whole system. Lineage leaves the list
     alone; the kept set empties and the chat closes for us (§4.5).
 13. **Message-level `members` audiences are never expanded today** (DATA_MODEL §7.1, UI11b note;
-    `CurrentView::audience`, web `hidden.ts`). The resolver keeps them on recorded presence (§1.4).
+    `CurrentView::audience`, web `hidden.ts`). The resolver keeps them on recorded presence (§1.4);
+    the one widening path besides lineage is an explicit `see_messages` effect (D-265, §1.4).
 14. **The `access` pool is hard-coded.** Private chats read Fronting and Co-conscious of Body
     directly. It becomes a D-085 purpose (`access`) whose missing value means those two layers,
     which an unknown purpose wouldn't (`front_system::resolve` gives future purposes nobody) (§1.4).
@@ -253,7 +254,7 @@ pub struct Resolution {
 | 1 Lineage | `lineage::resolve(l: &Lineage, id: &str, written_at: i64, at: i64, reading: Reading) -> Heirs` | remaps | what a recorded id reads as at `at` | server, devices |
 | 2 Presence | `presence::resolve(system: &front_system::System, follow: &LayerFollow, locks: &Locks, limit: u8) -> Settle<Fronts>`, passed `cfg.layer_follow`, `cfg.locks`, `cfg.limit` | fronts, layers, follow links, locks | each front's effective entries, purpose pools incl. `access`, issues | server, devices |
 | 3 Expansion | `expand::counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted>`; for other accounts `expand::one_shown_external(r: &Released, surface: Surface) -> BTreeSet<String>` | stage 2, relations, compositions, stage 1 for every end; a viewer's released revision | edge graph per effect, `here`, `shown`, `present`, own `one_shown` choices per front and for lists; one viewer's suppressed set per surface | server, devices |
-| 4 Access | `access::chat(cfg, c: &Counted, chats: &Chats, channel: &str, reader: Option<&str>) -> ChatAccess`; `access::may_speak(cfg, c, chats, channel, member) -> bool`; `access::side(cfg, c, speakers: &[String]) -> BTreeSet<String>`; `access::profile_posts(cfg, c, member) -> Vec<String>` | stage 3, chat lists, exclusions | visibility, kept set, speakers, side, profile authors | server, devices |
+| 4 Access | `access::chat(cfg, c: &Counted, chats: &Chats, channel: &str, reader: Option<&str>) -> ChatAccess`; `access::may_speak(cfg, c, chats, channel, member) -> bool`; `access::side(cfg, c, speakers: &[String]) -> BTreeSet<String>`; `access::profile_posts(cfg, c, member) -> Vec<String>`; `access::audience(cfg, c, listed: &[String]) -> Vec<String>` (D-265: lineage-read `listed`, then everyone reaching one of them through `see_messages`) | stage 3, chat lists, exclusions | visibility, kept set, speakers, side, profile authors | server, devices |
 | 5 Views | `view::apply(rules: &[view::Rule], target: view::Target, items: &[view::Item], ctx: &view::Ctx) -> Vec<view::Outcome>` | stage 4's allowed items, rules | shown / hidden / folded, with reasons | devices only |
 
 ```rust
@@ -310,7 +311,7 @@ every purpose off. In the table, an edge x → y carries the effect.
 
 | Effect | x → y means | Surfaces it changes | Never changes |
 | --- | --- | --- | --- |
-| `see` | x sees y's chats: while x is here, a chat that lists y shows, and its "while fronting" ping may ring | chat lists, pickers, Home, search on devices and in `CurrentView` (results, context, cards, blob reads), Chat info, D-098 `member_dm` pings | message-level `members` audiences (they stay on recorded presence, §0.13); delivery of ops (an account's devices get all its scopes, D-010) |
+| `see` | x sees y's chats: while x is here, a chat that lists y shows, and its "while fronting" ping may ring | chat lists, pickers, Home, search on devices and in `CurrentView` (results, context, cards, blob reads), Chat info, D-098 `member_dm` pings | message-level `members` audiences (they stay on recorded presence, §0.13; only `see_messages` widens them); delivery of ops (an account's devices get all its scopes, D-010) |
 | `act` | x may speak where y is kept | D-098 speaker check (`perms::private_chat`), send-as and room speakers in that chat, inline-reply `reply_as` | who authored anything; front purposes |
 | `inseparable` | excluding x excludes y | chat exclusions (§5.7) | — |
 | `one_shown` | of the row's ends, at most one is shown at once in each chosen scope: `fronts` (our front card, switcher, widget), `lists` (member list, pickers), `others` (follower views, space front views, directories, profiles of other accounts) | those scopes | recorded presence; who may speak or see |
@@ -318,6 +319,7 @@ every purpose off. In the table, an edge x → y carries the effect.
 | `shown` | while y is in a front, x shows there with y, at y's layer, never primary, marked "with y" | our own front card, member list here badge, chat here strip, profile "fronting with" | follower and space front views, notifications |
 | `present` | while y is in a purpose pool, x is too (after y, never primary); its value is a `{forward, back}` per purpose: `authorship`, `mentions`, `reading`, `chat_alerts`, `access`, each resolved by priority on its own | default speaker, `@front`, per-member reads, "only while fronting" alerts, private-chat visibility | switch notifications and follower views (they keep recorded presence) |
 | `listed` | x is listed beside y under the type's name ("Overseer: Dawn") | y's profile and front card | anything another account sees outside the relationship's audience |
+| `see_messages` (D-265) | x reads messages kept to y: while x is in the recorded front or co-conscious, a message whose `members` audience lists y shows | message-level `members` audiences on our devices and in `CurrentView::audience` (results, context, cards, blob reads) | chats and their visibility (`see`); delivery of ops; other accounts: an audience names only our members and reaches only our devices |
 | `posts` | x's profile lists y's posts beside its own | profile journal (own devices; others only for posts they can read and relations they may see) | post audiences |
 
 The `access` pool is a D-085 purpose on Body: `purpose_layers.access`, missing or null meaning
@@ -437,7 +439,7 @@ pub enum Settle<T> {
   replica. These conservative choices are §15.23.
 
 Order: Φ₂ to its fixed point, then the Φ₃ pass on that result. Stage 1 composes (no fixed point, §4.2).
-The closures of `see`, `act`, `side`, `shown`, `present`, `posts` and `inseparable` are monotone
+The closures of `see`, `act`, `side`, `shown`, `present`, `posts`, `see_messages` and `inseparable` are monotone
 reachability over finite graphs: they always settle, at any depth, so the limit does not apply to
 them (D-012: any depth; today's `with_parts` has no limit). A cycle found there is reported as a
 closed cycle, never as an error.
@@ -549,7 +551,7 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 | server `perms::private_chat` | who may speak in a D-098 chat; only an account changes its own listed members | stage 4 `may_speak` (reached back through `act`, minus exclusions) | the `member_ids` editing rule; refusal text |
 | server `perms::write_denied` | calls `private_chat` in `dm` spaces | unchanged gate; also `may_speak` in any non-internal chat our `chat_exclude:` names members for (D-264, §5.7) | D-155: a shared-space chat still has no speaker list; other accounts unaffected |
 | server `search_view::CurrentView::channel` | current-front search, cards, blob reads | stage 4 `ChatAccess.visible`, using Body's resolved `present[access]`; exclusions hard in D-098 chats and D-264 space chats | never Read as (D-155); malformed membership never unrestricted (UI11b); internal chats' exclusions stay soft |
-| server `search_view::CurrentView::audience`, `selection`, `message_sql`; `search.rs` author filter | message `members` audiences and `from:` | lineage-read audience ids (Current), matched only against lineage-read recorded front/cocon; author ids use Record at message time; identical mapping before SQL LIMIT and in context/card guards | never `see` or `present` expansion; no cross-account asides; callers `search.rs`, `blobs.rs`, `webhooks.rs` keep the same guard |
+| server `search_view::CurrentView::audience`, `selection`, `message_sql`; `search.rs` author filter | message `members` audiences and `from:` | lineage-read audience ids (Current), widened by `see_messages` edges (stage 4 `access::audience`, D-265), matched only against lineage-read recorded front/cocon; author ids use Record at message time; identical mapping before SQL LIMIT and in context/card guards | never `see` or `present` expansion; no cross-account asides; callers `search.rs`, `blobs.rs`, `webhooks.rs` keep the same guard |
 | server `activity.rs` (`kept_to`, `member_rule`, `fronting`) | `member_dm` pings | stage 4 `kept` + stage 3 `present[chat_alerts]` at the message's time, its default the fronting layers (D-260) | D-098 rule defaults; D-147 only what sync would send; D-085 configuration at message time |
 | server `activity.rs` `kept_to(…).first()` | title "· for Kai", `reply_as` | first listed member, through lineage | D-098 wording |
 | server `activity::mentioned`, `fronting_at` (`@front`) | who `@front` reaches | stage 3 `present[mentions]` at message time | mentions rule (R22.3) |
@@ -585,13 +587,13 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 | Android `data/ChatPresentation.kt` `presence`, `recorded`, `aligned` | room presence, recorded speaker candidates, alignment | stage 2 recorded entries; purpose-specific stage 3 speakers; stage 4 side | recorded and shown entries remain distinct |
 | Android `data/ChatPresentation.kt` `layer`, `data/Model.kt` `frontLabel` (D7) | the layer name shown on profiles and chat headers; the front's label | stage 2 entries (v2 `layer_ids`: the first layer by level, as `FrontScene`) | custom layer names never imply roles (D-085); D-102 names exactly as switched |
 | Android `data/FrontScene.kt` `layers`, `build` (D7) | the shared front-card renderer behind `LockFront` and `Front.placeAll` | stage 2 with the v2 adapter; own `one_shown` `fronts` scope at rendering (§1.6) | all layers retained in the model; one renderer for card, lock-screen notification and placement |
-| Android `data/ChatVisibility.kt` `memberVisible` | chosen-member messages | lineage-read lists and recorded front/cocon, as `CurrentView::audience` | no relation expansion; shared-space audience rules unchanged |
-| Android `NotificationIcons.kt` (a private chat's icon from `manager.memberIds`), `MemberDms.kt` (`memberIds` set match), `PrivateReplies.kt` (`member_dm` with exactly two ids), `ChannelCompose.kt` (writes and clears `member_ids`), `MessageSearchApi.kt` and `Model.kt` (a stored `members` audience parsed into `visibleMemberIds`) (D7) | who a chat is for; who is in a message audience | lineage-read lists (Current) for display and matching; stage 4 `ChatAccess.kept` where a chat's members decide visibility; writes keep recorded ids | the stored `member_ids` and `members` are never rewritten by lineage (§0.12); an empty list stays "unrestricted"; no relation expansion of message audiences except D-265's `see_messages` (§5.8) |
+| Android `data/ChatVisibility.kt` `memberVisible` | chosen-member messages | lineage-read lists widened by `see_messages` (`access::audience`) and recorded front/cocon, as `CurrentView::audience` | no other relation expansion; shared-space audience rules unchanged |
+| Android `NotificationIcons.kt` (a private chat's icon from `manager.memberIds`), `MemberDms.kt` (`memberIds` set match), `PrivateReplies.kt` (`member_dm` with exactly two ids), `ChannelCompose.kt` (writes and clears `member_ids`), `MessageSearchApi.kt` and `Model.kt` (a stored `members` audience parsed into `visibleMemberIds`) (D7) | who a chat is for; who is in a message audience | lineage-read lists (Current) for display and matching; stage 4 `ChatAccess.kept` where a chat's members decide visibility; writes keep recorded ids | the stored `member_ids` and `members` are never rewritten by lineage (§0.12); an empty list stays "unrestricted"; no relation expansion of message audiences except D-265's `see_messages` (§1.4, `access::audience`) |
 | Android `data/LockFront.kt` `layers`; `data/Model.kt` `current`, `frontLabel` | ongoing own front notification and canonical Body | stage 2 with v2 adapter; own display suppression only at rendering | all layers retained in model; no follower data from own display |
 | web `lib/subsystems.ts` `chatMembers`, `expandFront` | D-110 membership; side (`ui/Chat.svelte` `alignedIds`) | stage 4 through wasm | as Android |
 | web `lib/chat-list.ts` `privateVisible`, `isPrivate`, `hereIn`; `lib/chat-visible.ts` `chatShown`; `ui/ChatList.svelte`; `ui/HomeDashboard.svelte` | which chats show | stage 4 + built-in view rule | as Android |
 | web `lib/search-view.ts` `searchView` | local search guard | stage 4 | server owns delivery |
-| web `lib/hidden.ts` `activeViewers`, `memberVisible` | message audiences | lineage-read lists and recorded front/cocon, as CurrentView; no see/present expansion | same result without a remap |
+| web `lib/hidden.ts` `activeViewers`, `memberVisible` | message audiences | lineage-read lists widened by `see_messages` (`access::audience`) and recorded front/cocon, as CurrentView; no see/present expansion | same result without a remap or a `see_messages` edge |
 | web `lib/front-view.ts` `bodyPresence`, `bodyAuthors`; `lib/channel-front.ts`; `lib/room-speakers.ts` | Body presence, authorship pool, room speakers | stage 2 and stage 3 `present` | as core |
 | web `lib/member-directory.ts`, `ui/SubsystemSheet.svelte` | subsystem labels, linking; fronting counts | Contains rows with the pref as fallback; counts from `Counted.fronting` (D-260) | as Android |
 
@@ -639,7 +641,7 @@ field the server's stages read is plain. Unless said otherwise, ingest validatio
 
 | Record | Payload | Merge, and why it converges | Validation at ingest | Classes |
 | --- | --- | --- | --- | --- |
-| `reltype.set` v2 (entity: the type) | sparse: `arity` (`pair`/`group`), `directional`, `reciprocal`, `transitive`, `exclusive` (bools), `priority` (int −1000…1000), `ends` (`{from: [kinds], to: [kinds]}` or `{peer: [kinds]}`, kinds ⊆ `member`, `group`, `state`), one key per effect: `see`, `act`, `side`, `shown`, `listed`, `posts` (a direction, §1.4, or null), `inseparable` (bool/null), `one_shown` (null/`off`/`{scopes}`), `present` (null, `off`, or `{<purpose>: direction}` with purposes from §1.4 and each direction as for the other effects), `template` (shipped rows only) | LWW-F per field (SYNC §5.1) on the existing `relationship_type` row: each effect is its own field, so two devices editing different effects both survive | a symmetric type (`is_symmetric`, v1) has `peer` ends, every direction with `forward` equal to `back`, `directional` false; values from §1.4; `present` keys ⊆ the five purposes | all plain; `name`, `inverse_name`, `icon` stay sealed (v1) |
+| `reltype.set` v2 (entity: the type) | sparse: `arity` (`pair`/`group`), `directional`, `reciprocal`, `transitive`, `exclusive` (bools), `priority` (int −1000…1000), `ends` (`{from: [kinds], to: [kinds]}` or `{peer: [kinds]}`, kinds ⊆ `member`, `group`, `state`), one key per effect: `see`, `act`, `side`, `shown`, `listed`, `posts`, `see_messages` (a direction, §1.4, or null), `inseparable` (bool/null), `one_shown` (null/`off`/`{scopes}`), `present` (null, `off`, or `{<purpose>: direction}` with purposes from §1.4 and each direction as for the other effects), `template` (shipped rows only) | LWW-F per field (SYNC §5.1) on the existing `relationship_type` row: each effect is its own field, so two devices editing different effects both survive | a symmetric type (`is_symmetric`, v1) has `peer` ends, every direction with `forward` equal to `back`, `directional` false; values from §1.4; `present` keys ⊆ the five purposes | all plain; `name`, `inverse_name`, `icon` stay sealed (v1) |
 | `relationship.set` v2 (entity: the row) | sparse: `ends` (≤ 32 `{role: from/to/peer, kind, id}`), `since_at`, `until_at`, `certain` (bool), `priority` (int or null = the type's), `condition` (§9.2, the presence subset), effect overrides (same keys as the type), `supersedes` (a row id); and, only for rows with no v1 form and with `form: "v2"` (§3.1), `type_id`, `note`, `to_label`, `visibility` | LWW-F per field; `ends` as a whole | every end id is the author's own (effects are intra-account; a relation to another account's member stays v1 and descriptive); end kinds allowed by the type; directional types need a `from` and a `to`, symmetric ones `peer` only; `since_at` < `until_at`; condition ≤ 64 nodes, depth ≤ 8. Not refused at ingest: exclusivity, reciprocity, settling (the resolver decides them the same everywhere, §1.6, §5.3) | all plain; `note`, `to_label` sealed (Audience `visibility`), as v1 |
 | `member.set` v2 | `composition`: §6.2 (empty `parts` un-blends from its `since_at`; null is refused, having no `since_at`) | **not** plain LWW-F: one version per `since_at`, the greatest (HLC, smaller op id) winning within it; the version in force at t is §6.2's fold, so a later technical edit of an earlier period never replaces a later one | parts are own members; ≤ 64; `share_pm` 1–1000, sum ≤ 1000; no part is the member itself | plain |
 | `state.set` v2 | `composition` (forms `state`, `preset`) | as `member.set` | as `member.set` | plain |
@@ -696,7 +698,7 @@ not the numbers.
 
 | Slice | Migration | Adds |
 | --- | --- | --- |
-| I1 | `identity_relations` | `relationship_type`: `arity`, `is_directional`, `is_reciprocal`, `is_transitive`, `is_exclusive`, `priority`, `ends`, `template`, and one column per effect (`see`, `act`, `inseparable`, `one_shown`, `side`, `shown`, `present`, `listed`, `posts`); `relationship`: `ends`, `since_at`, `until_at`, `is_certain` (default 1), `priority`, `condition`, the effect columns, `supersedes_id`, migration-source provenance; `relation_end (relationship_id, idx, role, kind, end_id)` WITHOUT ROWID, derived from `ends` for SQL readers; `identity_cache (account_id PK, version, last_seq, config)`; minimal `account.needs` if E2 has not added it |
+| I1 | `identity_relations` | `relationship_type`: `arity`, `is_directional`, `is_reciprocal`, `is_transitive`, `is_exclusive`, `priority`, `ends`, `template`, and one column per effect (`see`, `act`, `inseparable`, `one_shown`, `side`, `shown`, `present`, `listed`, `posts`, `see_messages`); `relationship`: `ends`, `since_at`, `until_at`, `is_certain` (default 1), `priority`, `condition`, the effect columns, `supersedes_id`, migration-source provenance; `relation_end (relationship_id, idx, role, kind, end_id)` WITHOUT ROWID, derived from `ends` for SQL readers; `identity_cache (account_id PK, version, last_seq, config)`; minimal `account.needs` if E2 has not added it |
 | I2 | `identity_held` | `front_held (account_id, item_id, op_id, front_id, reason CHECK IN ('late','locked','unsettled','lineage'), detail, resolution, resolved_hlc, PK (account_id, item_id))`; ledger checkpoints, extending I1's minimal gate and E2's account.needs |
 | I3 | `identity_remap` | `remap (id, account_id, effective_at, until_at, scope, root_id, maintainer_id, visibility, companion_ids, reversed_at, created_at, hlc, clocks)`; `remap_entry (remap_id, entry_id, mode, past, counts, handles)`; `remap_member (remap_id, entry_id, side CHECK IN ('from','to'), member_id, position)`; private ingest-ledger checkpoints; `identity_release` journal per (source account, viewer), staged/released snapshots, due floors and selector manifest; card variant keys and view-specific open-poll tally cache (§4.8–§4.9) |
 | I4 | `identity_time_rules` | system offset schedule (plain JSON, field clocks); release-journal support for relation and condition changes |
@@ -830,7 +832,7 @@ rewritten: every reference keeps the id it was written with and is read through 
 | --- | --- | --- | --- |
 | Chat lists `member_ids` (D-097, D-098, D-110) | yes | Current | heirs see the chat, may speak where the list allows; dormant and unknown keep it; ended → §4.5 |
 | Chat exclusions (§5.7) | yes | Current | an ended member's exclusion drops |
-| Message-level `members` audiences | yes, the list only | Current | still matched against recorded presence, never expanded (§0.13) |
+| Message-level `members` audiences | yes, the list only | Current | still matched against recorded presence; widened only by `see_messages` edges toward a listed member (D-265), never by `see` or `present` |
 | Relation ends | yes | Current | an end resolving to nobody makes the row inactive (listed in the preview); never the maintainer |
 | Composition parts | for time and overlap only | Current | attribution and the overlap prompt read heirs (§6.5); a blend's audience and announce operands are its recorded parts, never heirs, as `visibility` and `notify_policy` never move (§6.4); never the maintainer |
 | Group membership (effects: `@group`, Contains parts, chats listing a subsystem) | yes | Current | the preview offers to add heirs to the groups for display and D-126 handle paths (real ops) |
@@ -1142,6 +1144,10 @@ At time `at`:
      `Counted` stores these pools as ordered lists (§1.3), so the order survives to the default
      speaker and read marks.
    - `posts`: a profile M lists posts by everyone M reaches.
+   - `see_messages` (D-265): a message whose `members` audience lists L (lineage-read) is also
+     for everyone who reaches some member of L by these edges, `access::audience`, in L's order
+     then canonical order. It shows while any of them is in the recorded front or co-conscious,
+     the same match as today; exclusions do not apply (an audience is not a chat).
    - `inseparable`: classes of the undirected closure.
    - `listed`: direct edges only.
 6. **`one_shown`**: resolve unordered pairs per scope in step 4, then Φ₃'s suppression pass
@@ -1172,6 +1178,7 @@ for the owner to confirm.
 | `present` | off | both, every purpose (`authorship`, `mentions`, `reading`, `chat_alerts`, `access`): one is the other (D-263) | off | off |
 | `listed` | off | off | forward ("Overseer") | off |
 | `posts` | off | off | off | forward (R05: the profile lists its parts' posts) |
+| `see_messages` | off | off | off | off (D-265: never on in a template; only an explicit row or type edit turns it on) |
 
 With A–B a Duality and B–C an Equivalent (R03's example), Chorus infers only what §5.3's paths
 give: A reaches C through one Duality step and then the transitive Equivalent, so A sees and may
@@ -1268,6 +1275,7 @@ through stages 1–4, natively, from `identity_cache`:
 | `activity.rs` notifications to our account for a D-264 space chat | none while an excluded member is here (recorded `here`, §5.7) |
 | `notifier` and `space_fronts` | `one_shown_external(r, Surface::Reveal)` per viewer, blend policies, `stuck` |
 | `profiles` (`Viewer`, `members`, `relationships`) | blend audiences, lead halves (`one_shown_external(r, Surface::Directory)`), relations only with every end visible |
+| `search_view::CurrentView::audience` (message `members` audiences) | `access::audience`: lineage, then `see_messages` (D-265); recorded front/cocon match unchanged |
 | `polls::recount` | merged groups |
 | `ingest::foreign_reference`, `fronts::write_denied` | ends, parts, remap members, exclusions, layer links are own |
 
@@ -2021,6 +2029,7 @@ through the real ingest and read paths; a passing attack is a hole. Track E took
 | 14 | **Several layers reveal only granted layers** (D-084), one entry per subject; annotations never leave | a60 | I6 |
 | 15 | **Layer following from a private front** exposes no source id, name, configuration or raw history (NOTIFICATIONS §3's grant rule) | a61 | I6 |
 | 16 | **View conditions never grant or remove access** (§9.7) | a62 | I7 |
+| 17 | **Message audiences widen only by an explicit `see_messages`, only inside the account** (D-265): `see` and `present` never widen a `members` audience; `see_messages` is off in every template, so a widening exists only where the account's own devices wrote it on a type or a row (any of its devices may, like every relation edit: D-010, own members only, D-119); the relation editor shows it as its own switch, "Reads messages kept to <y>", with the members it widens to before saving, and Message info names the relation that let a member read a kept message; its edges name only our members, so no other account, follower or space member gains a message, a card or a search hit through it | a63 | I4 |
 
 Every new follower surface or op kind is added to the reveal property test's generator in the slice
 that adds it.
@@ -2114,7 +2123,7 @@ Shared with ENCRYPTION §9.1 (D-178): `hello.caps` gains `identN`, cumulative (a
 | `ident1` | I1 | a Contains row carrying effect overrides (the per-subsystem switches), or any Contains row other than the stable legacy link of §3.6 (an old device reads only the pref); `identity.limit` |
 | `ident2` | I2 | `front.review_resolve` v2 (held items); every later level includes it |
 | `ident3` | I3 | `remap.create`, `remap.reverse`, a `card.set` selector |
-| `ident4` | I4 | any functional relation type or row other than Contains, including unchanged Duality, Equivalent or Overseer rows; a Contains type whose v2 fields differ from §5.4's template; a Contains row using `since_at`, `until_at`, `condition`, `priority` or `supersedes` (`certain` alone sets no level: it changes no effect, D-261); `chat_exclude:*`; `time_rules` |
+| `ident4` | I4 | a `see_messages` value on any type or row, Contains included (D-265); any functional relation type or row other than Contains, including unchanged Duality, Equivalent or Overseer rows; a Contains type whose v2 fields differ from §5.4's template; a Contains row using `since_at`, `until_at`, `condition`, `priority` or `supersedes` (`certain` alone sets no level: it changes no effect, D-261); `chat_exclude:*`; `time_rules` |
 | `ident5` | I5 | `composition` |
 | `ident6` | I6 | `front.change` v2, `front.lock`, `front.define` v2, `identity.hold_late`; a `state` end in `reltype.set` or `relationship.set` |
 
@@ -2184,7 +2193,7 @@ and must get the same answers.
 | Folder | Slice | Covers |
 | --- | --- | --- |
 | `contains/` | I1 | the cases of `fixtures/ui_chat_visible.json` and `fixtures/ui_search_subsystems.json` through stage 4 with the same answers; D-110 recursion, never upward, archived parts out; pref/row fallback by HLC; each switch on alone |
-| `access/` | I1, I3, I4 | I1 containment kept/speaker/side/profile answers; I1 `identity.fronting_layers` (D-260): absent equals today, `[front]` drops a co-conscious member from `fronting`, the `chat_alerts` default and `access`, an explicit `purpose_layers.chat_alerts` still wins, `[front, present]` counts a Present member; I3 lineage and closed_for_us; I4 general effects/exclusions, hard in D-098 chats and D-264 space chats (§12.2's s1), soft in internal chats; member audiences never relation-expanded |
+| `access/` | I1, I3, I4 | I1 containment kept/speaker/side/profile answers; I1 `identity.fronting_layers` (D-260): absent equals today, `[front]` drops a co-conscious member from `fronting`, the `chat_alerts` default and `access`, an explicit `purpose_layers.chat_alerts` still wins, `[front, present]` counts a Present member; I3 lineage and closed_for_us; I4 general effects/exclusions, `see_messages` widening a `members` audience (and `see` never doing so), hard in D-098 chats and D-264 space chats (§12.2's s1), soft in internal chats; member audiences never relation-expanded |
 | `held/` | I2, I3, I6 | I2 generic prefix/resolution/Trash fixtures on v1 inputs; I3 lineage/late-remap cases; I6 real clash, lock, batch and turn-on cases (§8.2); finality under later corrections |
 | `lineage/` | I3 | modes, `past`, swaps, shifts, `until_at`, reversal, `recorded_as`, epochs, concurrent remaps |
 | `remap_preview/` | I3, I4, I6 | I3 gains/losses/dangling/counts/handles and existing Contains/front-level conflicts; I4 adds general effects; I6 adds mixed graph rounds, each only once implemented |
@@ -2281,6 +2290,14 @@ the server always refuses our `message.send` as Lune or Luna in s1 (`forbidden`;
 `inseparable`), and while Lune or Luna is here it sends us no notification for s1 and hides it from our
 search. Sol may still send there; Y's view of s1 and its notifications are unchanged. With only
 Sol here s1 shows and notifies as today.
+
+Message audiences (D-265): a message in p1 kept to [Luna] (`members` audience) shows only while
+Luna is in the front or co-conscious. No template sets `see_messages`, and neither `see` nor
+`present` widens an audience, so Lune and Dawn read p1 but not that message. With
+`see_messages: forward` written on O1,
+it also shows while Dawn is in the front or co-conscious, and Message info says "Dawn reads
+messages kept to Luna (Overseer)"; it would reach Lune only through a `see_messages` path, which
+E1 does not give.
 
 Derivation: D1 contributes one non-transitive edge each way; E1 contributes transitive Luna↔Lune.
 Dawn→Luna (one N) may reach Lune (T) but cannot chain through D1 (a second N), so Dawn sees p1
@@ -2445,7 +2462,7 @@ what the agent chose. D-163 lets the work proceed on these until the owner says 
 
 | ID | Decision | Source |
 | --- | --- | --- |
-| D-180 | **One identity resolver in core (2026-11-15; I0; `docs/IDENTITY.md` §1, §2).** `chorus_core::identity` answers "who counts as whom, where, when" in five pure stages: lineage, presence, expansion, access, views. The server runs stages 1–4 natively from plain structure (cached in `identity_cache`); devices run all five through wasm and UniFFI; stage 5 never runs on the server. Effects are a fixed vocabulary (`see`, `act`, `inseparable`, `one_shown`, `side`, `shown`, `present`, `listed`, `posts`), each defined by the surfaces it changes; message-level member audiences, follower views and switch notifications keep recorded presence. Every result carries reasons, turned into sentences on devices. Private chats read a new D-085 purpose, `access`, defaulting to Fronting and Co-conscious as today. The consumer map in IDENTITY §2 moves every current call site (`perms::kept_to`/`private_chat`, `search_view::CurrentView`, the clients' subsystem expanders, `chat.hide_private`, purpose pools) onto it with byte-identical results for accounts with no new record (I1's only visible additions are D-183's). R08's privacy rules travel with every slice (IDENTITY §10). *The agent's proposal, for the owner to confirm*, implementing plan §4.1 and the owner's "relations hard, views soft" (R03, R06). | Owner (R03, R06, R08); claude-opus-5.5 (I0) |
+| D-180 | **One identity resolver in core (2026-11-15; I0; `docs/IDENTITY.md` §1, §2).** `chorus_core::identity` answers "who counts as whom, where, when" in five pure stages: lineage, presence, expansion, access, views. The server runs stages 1–4 natively from plain structure (cached in `identity_cache`); devices run all five through wasm and UniFFI; stage 5 never runs on the server. Effects are a fixed vocabulary (`see`, `act`, `inseparable`, `one_shown`, `side`, `shown`, `present`, `listed`, `posts`, and D-265's `see_messages`), each defined by the surfaces it changes; message-level member audiences, follower views and switch notifications keep recorded presence. Every result carries reasons, turned into sentences on devices. Private chats read a new D-085 purpose, `access`, defaulting to Fronting and Co-conscious as today. The consumer map in IDENTITY §2 moves every current call site (`perms::kept_to`/`private_chat`, `search_view::CurrentView`, the clients' subsystem expanders, `chat.hide_private`, purpose pools) onto it with byte-identical results for accounts with no new record (I1's only visible additions are D-183's). R08's privacy rules travel with every slice (IDENTITY §10). *The agent's proposal, for the owner to confirm*, implementing plan §4.1 and the owner's "relations hard, views soft" (R03, R06). | Owner (R03, R06, R08); claude-opus-5.5 (I0) |
 | D-181 | **The bounded fixed point (2026-11-15; IDENTITY §1.6).** Only layer following iterates, with simultaneous reads in one mixed front/layer graph (so map order cannot matter) up to an account limit, `identity.limit`, default 8, 1–32 (owner, R01, R02, R05). Stable means a round equals the one before; a settled follow cycle is a "closed cycle". Monotone closures (containment, `see`, `act`…) always settle at any depth and take no limit (D-012). A write that would not settle is refused on the device with each round shown (owner). Two offline writes that together don't settle: the later **by `seq`** is held, using the complete account-prefix ingest ledger (field winners remain LWW), so every replica decides alike and the original verdict is final (amends plan §4.1's "by HLC"). The resolver always returns a usable state: held ops are absent, and anything still unsettled falls back to cutting the latest follow link (as front cycles are cut today) until the remaining dependency graph settles; unavailable/cut recovery entries supply no purpose candidates. `one_shown` is a finite priority-resolved pair suppression pass with no unhide or iteration budget. *Mechanics are the agent's proposal.* | Owner (R01, R02, R05); claude-opus-5.5 (I0) |
 | D-182 | **Containment is a built-in relation; subsystems keep today's behaviour (2026-11-15; IDENTITY §5.6; owner, R05).** A subsystem member is the `from` of a Contains row (template type with a stable id) whose `to` is its subsystem group; who is inside stays group membership. The `member_subsystem:` pref is migrated by a written op, never deleted, and mirrored by new clients; migration rows remain pref-backed materializations with source-op provenance and no new link clock. Explicit ends/delete/restore edits compete with the pref by canonical write key, so an older device's later edit still counts. Per-subsystem switches are effect overrides on the row; their defaults equal today exactly: messages by anyone inside sit on our side (D-102, D-103) and a chat with the subsystem is everyone's inside (D-110) are on; "parts' chats come with it", the subsystem speaking in its parts' chats, parts shown as fronting with it and parts counting for its speakers, mentions, reads and alerts are off. Containment cycles settle and show as "closed cycle" in Advanced; Basic flows keep D-092's refusal. **Supersedes** D-092's note that UI6 slice 3 moves the link into a group field. SYNC §5.3's `parent_id` cycle guard stays (plan §4.4's "replaced by the bounded iteration" is withdrawn). *Representation and switch list are the agent's proposal.* | Owner (R05); claude-opus-5.5 (I0) |
 | D-183 | **A subsystem's profile lists its parts' posts; the status line is the member state note (2026-11-15; IDENTITY §5.9).** A subsystem member's Journal tab lists its own posts and those of everyone inside, recursively (Contains `posts` on, owner R05); another account sees a part's post there only if it may read the post and the Contains row's audience (default only us) reaches it with every end visible. The R05 status line is the existing member state note (D-122, D-138, D-159), one line beside the name on member rows, the front card, the switcher and the profile header; no new record (the agent's reading, kept). *The listing default and the placements are the agent's proposal, for the owner to confirm.* | Owner (R05); claude-opus-5.5 (I0) |
@@ -2543,8 +2560,9 @@ Each with the default this design is built for, until the owner says otherwise.
     account from the deploy of I6.
 12. **Old devices** may still push read marks and their own device prefs.
 13. **A subsystem's profile** lists its parts' posts by default on our devices.
-14. **Message-level member audiences** are never widened by relations (only lineage reads their
-    lists). Alternative: a `see_messages` effect.
+14. **Decided (D-265):** a `see_messages` effect lets a relation widen a message-level member
+    audience, the only widening path besides lineage; off in every template, shown in the editor
+    and Message info, our own members and devices only (§1.4, §5.3, §10.1 invariant 17).
 15. **An overseer** reads but never speaks in an overseen member's private chats; the composer says
     so.
 16. **Front widget cycling** is off by default; the quick-switch widget is unchanged.
