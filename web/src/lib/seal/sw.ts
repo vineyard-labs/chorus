@@ -121,13 +121,15 @@ function boundText(value: unknown): string {
     return String(value);
   }
   if (Array.isArray(value)) {
-    // a bound list is flat strings and nothing else; no recursion, so no depth to bound
-    return `[${value
-      .map((item) => {
-        if (typeof item !== 'string') throw new SwError('bad_input');
-        return JSON.stringify(swText(item));
-      })
-      .join(',')}]`;
+    // a bound list is flat strings and nothing else; no recursion, so no depth to bound. An index
+    // loop, not `map`: `map` skips a hole, and a hole is not a string, so it is refused
+    const parts: string[] = [];
+    for (let i = 0; i < value.length; i++) {
+      const item: unknown = value[i];
+      if (typeof item !== 'string') throw new SwError('bad_input');
+      parts.push(JSON.stringify(swText(item)));
+    }
+    return `[${parts.join(',')}]`;
   }
   throw new SwError('bad_input');
 }
@@ -158,11 +160,20 @@ export function buildAd(input: SwAdInput): Bytes {
   return concat(parts);
 }
 
+/** `⌊log₂ l⌋` for an integer `l ≥ 2`: `Math.clz32` truncates to 32 bits, so it cannot serve here. */
+function ilog2(l: number): number {
+  let e = 0;
+  for (let v = l; v >= 2; v = Math.floor(v / 2)) e++;
+  return e;
+}
+
 /** Padmé of `l` (§3.4): the same arithmetic as core's and `./pad`'s. */
 function padme(l: number): number {
   if (l < 2) return l;
-  const e = 31 - Math.clz32(l);
-  const s = 31 - Math.clz32(e) + 1;
+  // a length that is not a safe integer has no padded size (`./pad` refuses it with bad_size)
+  if (!Number.isSafeInteger(l)) return Number.NaN;
+  const e = ilog2(l);
+  const s = ilog2(e) + 1;
   const unit = 2 ** (e - s);
   return Math.ceil(l / unit) * unit;
 }

@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { b64 } from './bytes';
-import { chunkPlan, MAX_PADDED } from './file';
+import { chunkPlan, filePlan, MAX_PADDED } from './file';
 import { fileOpen, fileSeal } from './raw';
 import { SealError } from './errors';
 import { unb64 } from './bytes';
@@ -38,6 +38,20 @@ describe('chunkPlan refuses a length it cannot plan', () => {
 
   it('refuses a prefix that is not 7 bytes', () => {
     expect(codeOf(() => chunkPlan(32, new Uint8Array(6)))).toBe('bad_length');
+  });
+});
+
+describe('filePlan refuses a length that is not a count of bytes', () => {
+  it('refuses a negative, fractional, NaN or over-4-GiB length', () => {
+    for (const n of [-1, -100, 1.5, 33.5, NaN, Infinity, -Infinity, MAX_PADDED + 1]) {
+      expect(codeOf(() => filePlan(n, prefix))).toBe('bad_size');
+    }
+  });
+
+  it('plans the largest file padding fits under the cap', () => {
+    // the last length whose padded size is at most 4 GiB
+    expect(filePlan(MAX_PADDED - 1, prefix).padded_len).toBe(MAX_PADDED);
+    expect(filePlan(0, prefix).padded_len).toBe(32);
   });
 });
 

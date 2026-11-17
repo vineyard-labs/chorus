@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest';
 import { canonicalJson, MAX_DEPTH } from './json';
 import { SealError } from './errors';
+import { buildAd, SwError } from './sw';
 
 function codeOf(run: () => unknown): string {
   try {
@@ -56,8 +57,34 @@ describe('canonical JSON: strings', () => {
   });
 });
 
-describe('canonical JSON: depth', () => {
-  const nest = (depth: number): unknown => {
+describe('canonical JSON: a sparse array', () => {
+  it('refuses a hole instead of writing malformed JSON', () => {
+    const sparse: unknown[] = [];
+    sparse[1] = 'x';
+    expect(codeOf(() => canonicalJson(sparse))).toBe('bad_input');
+    const trailing: unknown[] = ['a'];
+    trailing.length = 2;
+    expect(codeOf(() => canonicalJson(trailing))).toBe('bad_input');
+    expect(codeOf(() => canonicalJson({ bound: sparse }))).toBe('bad_input');
+    // an explicit `undefined` is refused the same way (`JSON` has no such value)
+    expect(codeOf(() => canonicalJson([undefined]))).toBe('bad_input');
+  });
+
+  it('is refused by the worker’s bound text too', () => {
+    const sparse: unknown[] = [];
+    sparse[1] = 'x';
+    const bound = [['k', sparse]] as [string, unknown][];
+    let code: string | null = null;
+    try {
+      buildAd({ scope: 's', table: 't', row: 'r', path: 'p', bound });
+    } catch (e) {
+      code = (e as SwError).code;
+    }
+    expect(code).toBe('bad_input');
+  });
+});
+
+describe('canonical JSON: depth', () => {  const nest = (depth: number): unknown => {
     let v: unknown = null;
     for (let i = 0; i < depth; i++) v = [v];
     return v;

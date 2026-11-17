@@ -55,7 +55,14 @@ function inner(value: unknown, depth: number): string {
       return JSON.stringify(text(value));
     case 'object': {
       if (depth >= MAX_DEPTH) throw new SealError('bad_input');
-      if (Array.isArray(value)) return `[${value.map((x) => inner(x, depth + 1)).join(',')}]`;
+      if (Array.isArray(value)) {
+        // an index loop, not `map`: `map` skips a hole and would emit `[,…]`, which is not JSON.
+        // A hole reads as `undefined` and is refused, which is also what core sees for a JSON array
+        // that cannot have one.
+        const parts: string[] = [];
+        for (let i = 0; i < value.length; i++) parts.push(inner(value[i], depth + 1));
+        return `[${parts.join(',')}]`;
+      }
       const entries = Object.entries(value as Record<string, unknown>);
       entries.sort(([a], [b]) => compareText(a, b));
       const body = entries.map(([k, v]) => `${JSON.stringify(text(k))}:${inner(v, depth + 1)}`).join(',');

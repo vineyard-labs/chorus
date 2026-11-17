@@ -9,7 +9,7 @@
 import { b64, u32be, unb64, utf8 } from './bytes';
 import type { Bytes } from './bytes';
 import { aesOpen, aesSeal, hkdf, importAesKey, key32, sha256Text } from './crypto';
-import { isPaddedLen, pad, paddedLen, unpad } from './pad';
+import { isPaddedLen, MAX_PADDED, pad, paddedLen, unpad } from './pad';
 import { SealError } from './errors';
 
 export const CHUNK = 65_536;
@@ -18,8 +18,7 @@ const HEADER_LEN = 4 + PREFIX_LEN;
 const TAG_LEN = 16;
 const MAGIC = utf8('CHF1');
 const MAX_CHUNKS = 2 ** 32;
-/** The largest padded file one call handles (§3.6): 4 GiB, so at most 65 536 chunks. */
-export const MAX_PADDED = 2 ** 32;
+export { MAX_PADDED };
 
 export interface FileChunkPlan {
   index: number;
@@ -70,6 +69,9 @@ export function chunkPlan(padded: number, prefix: Bytes): FilePlan {
 
 /** The plan for sealing a plain file of `len` bytes: pad it, then cut it in chunks. */
 export function filePlan(len: number, prefix: Bytes): FilePlan {
+  // a plain-file length is a count of bytes: a negative, fractional or NaN length is `bad_size`,
+  // not a request to plan a 32-byte file (padding a negative length would round it up to 32)
+  if (!Number.isSafeInteger(len) || len < 0) throw new SealError('bad_size');
   return chunkPlan(paddedLen(len), prefix);
 }
 

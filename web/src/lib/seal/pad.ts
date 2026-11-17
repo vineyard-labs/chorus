@@ -10,13 +10,31 @@ import { SealError } from './errors';
 
 const MIN_PADDED = 32;
 
-/** Padmé of `l`: `E = ⌊log₂ L⌋`, `S = ⌊log₂ E⌋ + 1`, `z = E − S`, rounded up to a multiple of 2ᶻ. */
+/** The largest padded length one call handles (§3.6): 4 GiB, so a file is at most 65 536 chunks. */
+export const MAX_PADDED = 2 ** 32;
+
+/**
+ * `⌊log₂ l⌋` for an integer `l ≥ 2`, by counting halvings. `Math.clz32` truncates its argument to
+ * 32 bits, so at and above 2³² it answers 0 and every length there would pad to itself.
+ */
+function ilog2(l: number): number {
+  let e = 0;
+  for (let v = l; v >= 2; v = Math.floor(v / 2)) e++;
+  return e;
+}
+
+/**
+ * Padmé of `l`: `E = ⌊log₂ L⌋`, `S = ⌊log₂ E⌋ + 1`, `z = E − S`, rounded up to a multiple of 2ᶻ.
+ * The arithmetic is core's `pad::padme` for every safe integer; a length that is not one has no
+ * padded size, and the answer is `NaN`, which no caller can take for one (`isPaddedLen` is false
+ * and `pad` refuses `bad_size`).
+ */
 export function padme(l: number): number {
   if (l < 2) return l;
-  const e = 31 - Math.clz32(l);
-  const s = 31 - Math.clz32(e) + 1;
-  const z = e - s;
-  const unit = 2 ** z;
+  if (!Number.isSafeInteger(l)) return Number.NaN;
+  const e = ilog2(l);
+  const s = ilog2(e) + 1;
+  const unit = 2 ** (e - s);
   return Math.ceil(l / unit) * unit;
 }
 
@@ -34,7 +52,8 @@ export function isPaddedLen(n: number): boolean {
 export function pad(plain: Bytes): Bytes {
   const total = paddedLen(plain.length);
   // a size this target cannot allocate is an answer, not a RangeError: core refuses it the same way
-  if (!Number.isSafeInteger(total) || total < MIN_PADDED) throw new SealError('bad_size');
+  // (a file over 4 GiB is `bad_size` in `file::plan`, §3.6, and no sealed value comes near it)
+  if (!Number.isSafeInteger(total) || total < MIN_PADDED || total > MAX_PADDED) throw new SealError('bad_size');
   let out: Bytes;
   try {
     out = new Uint8Array(total);

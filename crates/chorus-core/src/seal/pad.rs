@@ -96,6 +96,22 @@ mod tests {
     }
 
     #[test]
+    fn above_2_pow_32_have_padded_sizes() {
+        // The same numbers as `web/src/lib/seal/seal.test.ts`: a 32-bit truncation of the length
+        // (JS `Math.clz32`) answers 2^32 + 1 for 2^32 + 1 and calls it a padded length.
+        assert_eq!(padded_len(1 << 32), 4_362_076_160); // 2^32 + 2^26
+        assert_eq!(padded_len((1 << 32) - 1), 1 << 32);
+        assert_eq!(padded_len((1 << 32) + 1), 4_362_076_160);
+        assert_eq!(padded_len(1 << 40), 1_116_691_496_960); // padme(2^40 + 1) = 65 × 2^34
+        assert_eq!(padded_len((1 << 40) - 1), 1 << 40);
+        assert_eq!(padme(1 << 32), 1 << 32);
+        assert!(is_padded_len(4_362_076_160));
+        assert!(!is_padded_len((1 << 32) + 1));
+        assert!(is_padded_len(1 << 32));
+        assert!(!is_padded_len((1 << 40) + 1));
+    }
+
+    #[test]
     fn near_u64_max_saturates_instead_of_wrapping() {
         // 0xfe00_0000_0000_0001 is the first length whose rounding to a 2^57 multiple overflows
         for l in [0xfe00_0000_0000_0001u64, u64::MAX - 1, u64::MAX] {
