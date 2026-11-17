@@ -566,6 +566,33 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   `an_abandoned_upload_whose_part_cannot_be_removed_is_retried` (a non-empty directory stands in
   for a held file, then is released). OPS 7 states the cap and the sweep rule.
 
+- The upload's file work holds no lane, and one request per hash (Hydrogen's findings 2 and 3):
+  `put_blob` is three steps now - `claim_chunk` on the writer (auth, suspension, the row, the range
+  claim, the quota and the cap), `write_chunk` on a blocking thread with *no* lane permit and no
+  database guard (create/truncate, write, `fsync`, and the hash when the chunk completes), and
+  `settle_chunk` on the writer (verdict, final quota, rename, mark complete). `db_task` holds its
+  lane permit for the whole closure, and the Write lane has one permit, so the old single closure
+  made every push, send, switch and sign-in wait for a 100 MB write and hash; the same is true of
+  the new upload of a second tab. A per-hash `UploadClaim` on `Shared::open_uploads` is held from
+  phase 1 to the rename and travels into the write and settle closures, so a cancelled request does
+  not release it while its blocking write is still running; a second request gets
+  `409 upload_offset_conflict` (retryable) instead of writing the same part file, and the hash that
+  is checked is the bytes that are renamed. A chunk that starts at zero is always accepted now (the
+  row's offset is reset by its update, and the write truncates), so an upload whose `.part` already
+  holds all its bytes after a crash can be restarted instead of answering 409 until expiry.
+  Tests: `blob_streaming.rs` `a_write_answers_while_a_large_upload_is_being_hashed` (a
+  `POST /tokens` during the hash of an 80 MiB file must take a fraction of the upload's remaining
+  time; on the old code it waits for the whole closure), `two_requests_for_one_upload_do_not_interleave`
+  (same range and from zero both 409 while the first is hashing; the stored bytes still match) and
+  `an_upload_whose_part_is_already_full_can_start_again` (a simulated crash: full part, incomplete
+  row, restart from 0 finishes it). Each fails with its fix reverted. The exact pre-fix interleaving
+  (a second request slipping between the first's hash and its rename) cannot be replayed without
+  hooks inside the old single closure; the second test asserts the invariant that makes it
+  impossible - and it fails if the claim is removed, because a start-from-zero chunk would then be
+  accepted instead of refused. `tests/blobs.rs`'s partition proptest expects a duplicate of the
+  *first* chunk to be accepted now (it is that restart, and the cursor still cannot move past it);
+  every other duplicate is still `409`.'
+
 - G3b 5b.4 (review of `f15d9fda`): **the lane bounds and the off-worker property are tested.**
   `app::work::tests::the_three_lanes_are_bounded_as_designed` asserts all three (Read two, Write one,
   Catch-up one) rather than only the catch-up lane, so deleting a bound fails a test.

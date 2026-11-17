@@ -83,7 +83,10 @@ async fn resume_case(bytes: Vec<u8>, chunks: Vec<usize>) -> Result<(), TestCaseE
             let head = client.head(&url).bearer_auth("alice-token").send().await.unwrap();
             prop_assert_eq!(head.status().as_u16(), 206);
             prop_assert_eq!(head.headers()["upload-offset"].to_str().unwrap(), end.to_string());
-            // A duplicate or stale chunk must not advance the cursor or alter the bytes.
+            // A duplicate or stale chunk must not advance the cursor or alter the bytes. A chunk
+            // that starts at zero is not stale: it is a restart from the beginning, which is always
+            // allowed so an upload whose part file already holds everything can continue after a
+            // crash (D-167 finding 3) - it re-writes the same bytes and claims the same offset.
             let stale = client
                 .put(&url)
                 .bearer_auth("alice-token")
@@ -92,7 +95,7 @@ async fn resume_case(bytes: Vec<u8>, chunks: Vec<usize>) -> Result<(), TestCaseE
                 .send()
                 .await
                 .unwrap();
-            prop_assert_eq!(stale.status().as_u16(), 409);
+            prop_assert_eq!(stale.status().as_u16(), if offset == 0 { 202 } else { 409 });
             let head = client.head(&url).bearer_auth("alice-token").send().await.unwrap();
             prop_assert_eq!(head.headers()["upload-offset"].to_str().unwrap(), end.to_string());
         }

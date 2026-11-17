@@ -172,6 +172,222 @@ async fn a_read_answers_while_a_large_upload_is_being_hashed() {
     s.state.shutdown();
 }
 
+/// D-167 finding 2: the Write lane is not held across the file write, fsync and hash either. Pushes,
+/// sends, switches and sign-ins take that one permit, so a write handler must answer while a large
+/// upload is being hashed; the read test above could not see it, because reads use another lane.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_answers_while_a_large_upload_is_being_hashed() {
+    let s = Server::new().await;
+    let client = reqwest::Client::new();
+    let bytes = content(80 * 1024 * 1024);
+    let digest = hash(&bytes);
+    let url = format!("{}/{digest}", s.base);
+    let chunks: Vec<(usize, usize)> = {
+        let mut v = Vec::new();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let end = (offset + 4 * 1024 * 1024).min(bytes.len());
+            v.push((offset, end));
+            offset = end;
+        }
+        v
+    };
+    for (offset, end) in &chunks[..chunks.len() - 1] {
+        let response = client
+            .put(&url)
+            .bearer_auth(ALICE_TOKEN)
+            .header("content-range", format!("bytes {offset}-{}/{}", end - 1, bytes.len()))
+            .header("content-type", MIME)
+            .body(bytes[*offset..*end].to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 202, "chunk {offset}");
+    }
+    let (last_offset, last_end) = chunks[chunks.len() - 1];
+    let finishing = {
+        let client = client.clone();
+        let url = url.clone();
+        let body = bytes[last_offset..last_end].to_vec();
+        let total = bytes.len();
+        tokio::spawn(async move {
+            client
+                .put(&url)
+                .bearer_auth(ALICE_TOKEN)
+                .header("content-range", format!("bytes {last_offset}-{}/{total}", last_end - 1))
+                .header("content-type", MIME)
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+    };
+    // the bytes are on disk, so the upload is hashing them - and a write still answers
+    let part = s.data.join("blobs").join(&digest[..2]).join(&digest[2..4]).join(format!("{digest}.part"));
+    let started = std::time::Instant::now();
+    while part.metadata().map(|m| m.len()).unwrap_or(0) < bytes.len() as u64 {
+        assert!(started.elapsed() < std::time::Duration::from_secs(60), "the bytes never reached the disk");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let full_at = std::time::Instant::now();
+    assert!(!finishing.is_finished(), "the finishing chunk should still be hashing");
+    let api = s.base.trim_end_matches("/blobs").to_string();
+    let t = std::time::Instant::now();
+    // a Write-lane handler: an API token is a write, and every write waits for that one permit
+    let write = client
+        .post(format!("{api}/tokens"))
+        .bearer_auth(ALICE_TOKEN)
+        .json(&serde_json::json!({"name": "during", "scopes": ["read:front"]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(write.status().is_success(), "{}", write.status());
+    let took = t.elapsed();
+    assert!(took < std::time::Duration::from_secs(5), "a write waited {took:?} for an upload that holds no lane");
+    assert_eq!(finishing.await.unwrap(), 201);
+    let upload_done = std::time::Instant::now();
+    // The discriminator: with the lane held across the file work, this write could not start until
+    // the upload ended, so it would have taken about the rest of the hash. It took a fraction.
+    let remaining = upload_done - full_at;
+    assert!(
+        took < remaining / 2 + std::time::Duration::from_millis(50),
+        "a write took {took:?} of the upload's remaining {remaining:?}: the write lane was held"
+    );
+    s.state.shutdown();
+}
+
+/// D-167 finding 3: at most one request per blob hash is between its first writer phase and its
+/// last. While one request holds the completed part and is hashing it, another request for the same
+/// hash - the same range, or a restart from zero - is refused with the existing retryable conflict
+/// instead of writing into the file the first is about to rename, and the stored bytes are the ones
+/// the hash names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_requests_for_one_upload_do_not_interleave() {
+    let s = Server::new().await;
+    let client = reqwest::Client::new();
+    let bytes = content(80 * 1024 * 1024);
+    let digest = hash(&bytes);
+    let url = format!("{}/{digest}", s.base);
+    let chunks: Vec<(usize, usize)> = {
+        let mut v = Vec::new();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let end = (offset + 4 * 1024 * 1024).min(bytes.len());
+            v.push((offset, end));
+            offset = end;
+        }
+        v
+    };
+    for (offset, end) in &chunks[..chunks.len() - 1] {
+        let response = client
+            .put(&url)
+            .bearer_auth(ALICE_TOKEN)
+            .header("content-range", format!("bytes {offset}-{}/{}", end - 1, bytes.len()))
+            .header("content-type", MIME)
+            .body(bytes[*offset..*end].to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 202, "chunk {offset}");
+    }
+    let (last_offset, last_end) = chunks[chunks.len() - 1];
+    let finishing = {
+        let client = client.clone();
+        let url = url.clone();
+        let body = bytes[last_offset..last_end].to_vec();
+        let total = bytes.len();
+        tokio::spawn(async move {
+            client
+                .put(&url)
+                .bearer_auth(ALICE_TOKEN)
+                .header("content-range", format!("bytes {last_offset}-{}/{total}", last_end - 1))
+                .header("content-type", MIME)
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+    };
+    let part = s.data.join("blobs").join(&digest[..2]).join(&digest[2..4]).join(format!("{digest}.part"));
+    let started = std::time::Instant::now();
+    while part.metadata().map(|m| m.len()).unwrap_or(0) < bytes.len() as u64 {
+        assert!(started.elapsed() < std::time::Duration::from_secs(60), "the bytes never reached the disk");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(!finishing.is_finished(), "the finishing chunk should still be hashing");
+
+    let mut garbage = bytes[last_offset..last_end].to_vec();
+    for b in garbage.iter_mut() {
+        *b ^= 0xff;
+    }
+    let total = bytes.len();
+    for (label, start, end, body) in
+        [("same range", last_offset, last_end, garbage.clone()), ("from zero", 0, 4 * 1024 * 1024, garbage.clone())]
+    {
+        let second = client
+            .put(&url)
+            .bearer_auth(ALICE_TOKEN)
+            .header("content-range", format!("bytes {start}-{}/{total}", end - 1))
+            .header("content-type", MIME)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second.status(), 409, "{label}: one request per hash at a time");
+        assert_eq!(
+            second.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+            "upload_offset_conflict",
+            "{label}: the existing retryable conflict"
+        );
+    }
+    assert_eq!(finishing.await.unwrap(), 201, "the real request still finished");
+    let got = client.get(&url).bearer_auth(ALICE_TOKEN).send().await.unwrap();
+    assert_eq!(got.status(), 200);
+    assert_eq!(got.bytes().await.unwrap().as_ref(), bytes.as_slice(), "never mismatched bytes under this hash");
+    s.state.shutdown();
+}
+
+/// D-167 finding 3: a crash can leave the `.part` holding every byte with the row still incomplete.
+/// A client that begins again from zero must be able to finish it; before, every chunk met
+/// `upload_offset_conflict` until the upload expired a week later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_whose_part_is_already_full_can_start_again() {
+    let s = Server::new().await;
+    let client = reqwest::Client::new();
+    let bytes = content(9 * 1024 * 1024 + 7);
+    let digest = hash(&bytes);
+    // what a crash between the last write and the rename leaves: every byte on disk, no completion
+    let part = s.data.join("blobs").join(&digest[..2]).join(&digest[2..4]).join(format!("{digest}.part"));
+    std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+    std::fs::write(&part, &bytes).unwrap();
+    s.state
+        .db
+        .write(chorus_server::metrics::Class::Notifier)
+        .execute(
+            "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+             VALUES (?1,?2,?3,0,'alice',?2,0)",
+            rusqlite::params![digest, bytes.len() as i64, MIME],
+        )
+        .unwrap();
+    // the client begins again from the start, as it does after a crash
+    upload(&client, &format!("{}/{digest}", s.base), &bytes).await;
+    let complete: i64 = s
+        .state
+        .db
+        .write(chorus_server::metrics::Class::Notifier)
+        .query_row("SELECT is_complete FROM blob WHERE hash = ?1", [&digest], |r| r.get(0))
+        .unwrap();
+    assert_eq!(complete, 1, "it finished");
+    let got = client.get(format!("{}/{digest}", s.base)).bearer_auth(ALICE_TOKEN).send().await.unwrap();
+    assert_eq!(got.status(), 200);
+    assert_eq!(got.bytes().await.unwrap().as_ref(), bytes.as_slice());
+    s.state.shutdown();
+}
+
 /// The headers a whole-file read answered before G3b, in full: the type the uploader gave, the
 /// exact length, a private year-long cache, no sniffing, no scripting, and ranges. A streamed
 /// response keeps every one of them — including that it is still one Content-Length message, not
