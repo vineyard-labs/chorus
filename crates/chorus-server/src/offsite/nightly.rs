@@ -340,7 +340,10 @@ pub async fn restore(cfg: &Config, identity_file: &Path, into: &Path, object: Op
                 .key
         }
     };
-    let manifest = Manifest::from_json(&client.get_bytes(&format!("{}.json", &key[..key.len() - 4])).await?)?;
+    ensure!(key.ends_with(".age"), "not an offsite backup object: {key}");
+    let stem = key.strip_suffix(".age").context("an offsite object name")?;
+    let manifest = Manifest::from_json(&client.get_bytes(&format!("{stem}.json")).await?)?;
+    ensure!(manifest.object == key, "the manifest describes {}, not {key}", manifest.object);
     let mut lines = vec![
         format!("object {key}"),
         format!(

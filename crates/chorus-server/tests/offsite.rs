@@ -703,3 +703,33 @@ async fn restore_refuses_a_parent_component_and_an_existing_destination() {
     assert!(format!("{error:#}").contains("already exists"), "{error:#}");
     assert_eq!(std::fs::read(existing.join("keep.txt")).unwrap(), b"keep");
 }
+
+#[tokio::test]
+async fn restore_validates_the_object_key_and_its_manifest() {
+    let stand = StandIn::start().await;
+    let dir = test_dir("restore-key");
+    let mut cfg = seeded(&dir.0);
+    let identity_file = dir.0.join("offsite.key");
+    let public = offsite::keygen(&identity_file).unwrap();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+
+    // not an .age key: a clean error, no panic, on a short, a non-ASCII and a .json value
+    for key in ["short", "ééa", "backup.json", "backup.age.bak"] {
+        let into = dir.0.join(format!("into-{:08x}", rand::random::<u32>()));
+        let error = offsite::restore(&cfg, &identity_file, &into, Some(key)).await.unwrap_err();
+        assert!(format!("{error:#}").contains("offsite backup object"), "{key}: {error:#}");
+        assert!(!into.exists());
+    }
+
+    // a manifest that names another object is refused before the download is believed
+    let key = "chorus/server/2026-11-17-0badf00d.age";
+    let ciphertext = b"age-encryption.org/v1\nnot really an age file\n";
+    let mut manifest = crafted_manifest("chorus/server/other.age", &public, ciphertext);
+    manifest.object = "chorus/server/other.age".into();
+    stand.put_raw(key, ciphertext);
+    stand.put_raw(&format!("{}.json", &key[..key.len() - 4]), &manifest.to_json().unwrap());
+    let into = dir.0.join("into-mismatch");
+    let error = offsite::restore(&cfg, &identity_file, &into, Some(key)).await.unwrap_err();
+    assert!(format!("{error:#}").contains("the manifest describes"), "{error:#}");
+    assert!(!into.exists());
+}
