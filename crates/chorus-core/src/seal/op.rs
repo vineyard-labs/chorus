@@ -37,17 +37,18 @@ pub struct Slot {
     pub plain: Vec<u8>,
 }
 
-/// A sealed path of this payload that holds a value, with the typed segments that resolve it.
-struct Present {
+/// A sealed path of this payload that holds a value, with the typed segments that resolve it and
+/// the value itself.
+struct Present<'a> {
     path: String,
     rule: KeyRule,
-    segments: Vec<Segment>,
+    value: &'a Value,
 }
 
 /// The sealed paths of this payload that hold a value, in classify's order (§2.2). A `null` is
 /// absent (§3.6). A path `classify` produced that this payload cannot resolve is an error, never a
 /// skip: an unresolvable sealed path is exactly how a value would go out in the clear.
-fn present(kind: &str, classified: &classes::Classified, payload: &Value) -> Result<Vec<Present>, String> {
+fn present<'a>(kind: &str, classified: &classes::Classified, payload: &'a Value) -> Result<Vec<Present<'a>>, String> {
     let mut out = Vec::with_capacity(classified.sealed.len());
     for (path, rule) in &classified.sealed {
         let Some(segments) = classified.segments(path) else {
@@ -58,7 +59,7 @@ fn present(kind: &str, classified: &classes::Classified, payload: &Value) -> Res
             return Err(format!("{kind}: the sealed path {path} cannot be resolved in the payload"));
         };
         if !value.is_null() {
-            out.push(Present { path: path.clone(), rule: *rule, segments: segments.to_vec() });
+            out.push(Present { path: path.clone(), rule: *rule, value });
         }
     }
     Ok(out)
@@ -69,15 +70,13 @@ fn present(kind: &str, classified: &classes::Classified, payload: &Value) -> Res
 pub fn plan(op: OpParts<'_>, created: Option<&Value>) -> Result<Vec<Slot>, String> {
     let classified = classes::classify(op.kind, op.payload)?;
     let mut slots = Vec::with_capacity(classified.sealed.len());
-    for slot in present(op.kind, &classified, op.payload)? {
-        let path = slot.path;
-        let value =
-            at(op.payload, &slot.segments).ok_or_else(|| format!("{}: {path} is not in the payload", op.kind))?;
+    for sealed in present(op.kind, &classified, op.payload)? {
+        let path = sealed.path;
         let coordinates = classes::coordinates(op, &path)?;
         let bound = classes::bound_values_opt(op.kind, op.account_id, op.payload, &path, created)?;
         let ad = ad::ad(&coordinates.borrow(), &bound).map_err(|e| e.code().to_string())?;
-        let plain = pad::pad(envelope::canonical(value).as_bytes()).map_err(|e| e.code().to_string())?;
-        slots.push(Slot { path, rule: slot.rule, coordinates, bound, ad, plain });
+        let plain = pad::pad(envelope::canonical(sealed.value).as_bytes()).map_err(|e| e.code().to_string())?;
+        slots.push(Slot { path, rule: sealed.rule, coordinates, bound, ad, plain });
     }
     Ok(slots)
 }
@@ -130,11 +129,23 @@ pub fn open(
         Ok(c) => c,
         Err(_) => return Err(vec![(String::new(), "bad_input")]),
     };
+    open_classified(op, &classified, created, resolve)
+}
+
+/// [`open`] for a payload that is already classified. `present` refuses a sealed path the payload
+/// cannot resolve, so an op is never opened with one of its sealed values skipped.
+#[cfg(feature = "seal")]
+fn open_classified(
+    op: OpParts<'_>,
+    classified: &classes::Classified,
+    created: Option<&Value>,
+    resolve: impl Fn(KeyRule, Option<&'static str>, &[[u8; envelope::KID_LEN]]) -> Vec<[u8; 32]>,
+) -> Result<Value, Vec<(String, &'static str)>> {
     let mut failures: Vec<(String, &'static str)> = Vec::new();
     let mut opened: Vec<(String, Value)> = Vec::new();
-    for sealed in present(op.kind, &classified, op.payload).map_err(|_| vec![(String::new(), "bad_input")])? {
+    for sealed in present(op.kind, classified, op.payload).map_err(|_| vec![(String::new(), "bad_input")])? {
         let path = sealed.path;
-        let Some(value) = at(op.payload, &sealed.segments) else { continue };
+        let value = sealed.value;
         if !envelope::looks_sealed(value) {
             failures.push((path, "must_seal"));
             continue;
@@ -171,7 +182,7 @@ pub fn open(
             envelope::Sealer::Key(kid) => vec![*kid],
             envelope::Sealer::Wraps(wraps) => wraps.iter().map(|(kid, _)| *kid).collect(),
         };
-        let keys = resolve(rule_of(&classified, &path), field_of(&classified, &path), &kids);
+        let keys = resolve(rule_of(classified, &path), field_of(classified, &path), &kids);
         let plain = match cipher::open(&env, cipher::held_in(&keys), &ad) {
             Ok(plain) => plain,
             Err(e) => {
@@ -223,18 +234,23 @@ pub fn check(kind: &str, payload: &Value) -> Vec<(String, &'static str)> {
     let Ok(classified) = classes::classify(kind, payload) else {
         return vec![(String::new(), "bad_input")];
     };
+    check_classified(kind, &classified, payload)
+}
+
+/// [`check`] for a payload that is already classified. A sealed path the payload cannot resolve is
+/// `bad_input`, never a silent pass.
+fn check_classified(kind: &str, classified: &classes::Classified, payload: &Value) -> Vec<(String, &'static str)> {
     let mut failures: Vec<(String, &'static str)> = Vec::new();
-    for sealed in match present(kind, &classified, payload) {
+    for sealed in match present(kind, classified, payload) {
         Ok(p) => p,
         Err(_) => return vec![(String::new(), "bad_input")],
     } {
         let path = sealed.path;
-        let Some(value) = at(payload, &sealed.segments) else { continue };
-        if !envelope::looks_sealed(value) {
+        if !envelope::looks_sealed(sealed.value) {
             failures.push((path, "must_seal"));
             continue;
         }
-        match envelope::Envelope::from_value(value) {
+        match envelope::Envelope::from_value(sealed.value) {
             Err(e) => failures.push((path, e.code())),
             // §3.4: the server refuses a ciphertext that is not a padded size, so an honest writer
             // who forgot to pad is caught
@@ -511,6 +527,34 @@ mod tests {
             "forward_of_id":"m0","forward_snapshot":[{"message_id":"m0","authors":[],"occurred_at":1,
             "text":"a","entities":[],"text.x":"secret"}]});
         assert!(plan(parts("message.forward", "space:s1", Some("msg2"), &snapshot), None).is_err());
+    }
+
+    /// A classified sealed path the payload cannot resolve is `bad_input` in `open` and `check`,
+    /// never a skip (a skip is how a sealed value would go out in the clear). `plan`, by contrast,
+    /// leaves out only a sealed path whose value is absent: a `null`.
+    #[test]
+    fn a_sealed_path_the_payload_cannot_resolve_is_refused_not_skipped() {
+        let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[]});
+        // no `classify` can produce this today: it is what a future path-encoding mismatch would
+        // look like, and it must fail closed
+        let fabricated = classes::Classified::for_test(
+            vec![("text".to_string(), vec![Segment::Key("missing".to_string())], KeyRule::Space)],
+            Vec::new(),
+        );
+        assert!(present("message.send", &fabricated, &payload).is_err());
+        assert_eq!(check_classified("message.send", &fabricated, &payload), vec![(String::new(), "bad_input")]);
+        let op_parts = parts("message.send", "space:s1", Some("msg1"), &payload);
+        assert_eq!(
+            open_classified(op_parts, &fabricated, None, resolve_all).unwrap_err(),
+            vec![(String::new(), "bad_input")]
+        );
+
+        // plan drops only the absent value: `cw: null` makes no slot, and every other sealed path
+        // still does
+        let nulls = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"cw":null});
+        let slots = plan(parts("message.send", "space:s1", Some("msg1"), &nulls), None).unwrap();
+        let paths: Vec<&str> = slots.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(paths, vec!["entities", "text"]);
     }
 
     #[test]

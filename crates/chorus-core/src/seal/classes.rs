@@ -779,6 +779,23 @@ impl Classified {
         }
         Ok(())
     }
+
+    /// A classification built by hand, for the tests that must show what a consumer does with a
+    /// path its payload cannot resolve. Only [`classify`] does this in production.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        sealed: Vec<(String, Vec<Segment>, KeyRule)>,
+        plain: Vec<(String, Vec<Segment>)>,
+    ) -> Classified {
+        let mut out = Classified::default();
+        for (path, segments, rule) in sealed {
+            out.seal(path, segments, rule).expect("distinct paths");
+        }
+        for (path, segments) in plain {
+            out.mark_plain(path, segments).expect("distinct paths");
+        }
+        out
+    }
 }
 
 /// Whether `pattern` names `path`: dotted segments, `*` for one array element.
