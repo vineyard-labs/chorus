@@ -138,8 +138,9 @@ stolen browser profile gives metadata only unless the passphrase is guessed offl
 what §4.10 says: every plain storage key is a fixed name or an opaque id, so no account, space or
 contact id is in the clear, but the op ids (UUIDv7) give when each op was made, and with the
 number and sizes of records and cached files they show how much the account did and when. After
-a move from an older build, a tab that has not run since keeps its old drafts and UI values plain
-in its own session state, which no other tab can reach, until it runs again (§4.10). An unlocked session or a changed client build can
+a move from an older build, a tab that has not been the active tab since keeps its old drafts
+and UI values plain in its own session state, which no other tab can reach, until it is used or
+closed (§4.10); the move begins only once no older-build page is running. An unlocked session or a changed client build can
 use the keys; the passphrase protects the stored copy, not a running app.
 
 Those steps, without changing an app:
@@ -1560,12 +1561,12 @@ combine. In core, about sixty lines, no dependency.
   **Plain, and nothing else.** Every plain storage key is a fixed name or an opaque random id;
   none is made from an account, space, member, contact, file or text, and the lookup from a role
   and a name to its storage key is inside the vault (the role table below gives each key):
-  - IndexedDB `chorus`: in `kv`, the header under `vault`, the lock generation under `lockgen`
-    (*Lock*), and the fixed `v1.…` names of the role table; in `ops`, the op ids; in
+  - IndexedDB `chorus`: in `kv`, the header under `vault` and the fixed `v1.…` names of the role
+    table; in `ops`, the op ids; in
     `blob_uploads`, opaque file ids.
   - Cache Storage `blobs-v1`: request URLs `/vault/f/<opaque id>`.
   - localStorage: `chorus-v1-drafts`, `chorus-v1-ui`, `chorus-unsaved-ops` (whose list carries
-    op ids beside the records) and `chorus-v1-vault` (the vault id and lock generation, *Lock*), the appearance preferences (theme, accent, text size, so that the
+    op ids beside the records), the appearance preferences (theme, accent, text size, so that the
     unlock screen looks right) and flags that carry no id and no text (the install prompt's, the
     name notice's). sessionStorage: `chorus-v1-drafts` and `chorus-v1-ui`.
   - Only during a move from an older build (*Enrolment*): the entries still to move, and the old
@@ -1662,8 +1663,7 @@ combine. In core, about sixty lines, no dependency.
   by opening the `blob_uploads` records at unlock (there are few). `files` maps only the cached
   downloads in `blobs-v1`, which can always be fetched again; it grows with use (one entry per
   cached file) and is rewritten at most once a second. At start a `blobs-v1` entry whose opaque id
-  `files` doesn't hold (its map write was lost to a stop, or another tab's write of the map
-  replaced it) is deleted, and a `files` entry with no cache entry is dropped; the file is fetched
+  `files` doesn't hold (its map write was lost to a stop) is deleted, and a `files` entry with no cache entry is dropped; the file is fetched
   again when it is next needed. The sweep never looks at `blob_uploads`. A JSON plaintext is read by parsing it, never compared as bytes.
   The unsaved-ops journal (`chorus-unsaved-ops`) is the UTF-8 JSON list `[{"id": <op id>, "r":
   <b64 of rec>}, …]`, merged by `id` as today. `pagehide` cannot wait for encryption, so each op's
@@ -1671,19 +1671,48 @@ combine. In core, about sixty lines, no dependency.
   already made; an op made within a millisecond of the page dying, whose record is not ready, is
   lost as it would be with no journal.
 
-  *Unlock.* A page that starts asks for the passphrase. In this order: (1) it listens on the
-  `chorus-vault` `BroadcastChannel` before anything else, so a lock made meanwhile reaches it;
-  (2) it derives `KEK`, opens `VK` and imports it non-extractable, opens `device.auth` and
-  `device.seal` (under `KEK`) and imports them non-extractable, then drops `KEK` and zeroes every
-  byte it opened, and opens the keyring's secrets as non-extractable handles the same way; (3)
-  only after that succeeds it reads `lockgen` and remembers the pair (`vault_id`, generation) as
-  its own, the **binding** of everything it opens; (4) if a `lock` arrived during (2) or (3), it
-  drops what it opened and shows the unlock screen again.
-  Only then does it show anything opened. A wrong passphrase fails the tag of the header's `key`: "That
-  isn't the passphrase." No attempt count: the guessing that matters is offline. **Every page
-  that starts asks for the passphrase**: a new tab, a reload (the "A new version of Chorus is
-  ready · Reload" one included), a tab the browser discarded and restores. No tab ever gives its
-  handles to another, so nothing but the passphrase undoes a lock.
+  *One active tab (D-345a).* Only one tab of Chorus per browser profile is **active** at a time:
+  the one holding the exclusive Web Lock `chorus-active` (`navigator.locks.request` with mode
+  `exclusive`), which it takes before it asks for the passphrase and holds for as long as it is
+  unlocked or running a move, its callback's promise left unsettled. **A tab without the lock
+  never opens the vault, never writes any store (IndexedDB, Cache Storage, localStorage,
+  sessionStorage) and never renews a worker lease**; it renders only the screen below from code
+  and the plain appearance preferences. So every unlock, write, lock, passphrase change, erase,
+  new vault and move happens in the one holder, and no other tab can change the vault under it.
+  - *A second tab* (a new tab, or any tab while another holds the lock; `ifAvailable` finds it
+    held) shows "Chorus is open in another tab" and a "Use it here" button. The button posts
+    `use-here` on the `chorus-active` `BroadcastChannel` and requests the lock (queued). The holder,
+    on `use-here`, locks (*Lock*: it finishes its writes, drops its keys, tells the worker) and
+    then releases the lock; the queued request is granted and that tab asks for the passphrase.
+    The lock is never stolen (`steal` is not used): a holder that doesn't answer (frozen, busy,
+    hung) keeps it, and the waiting tab says "Chorus is still open in another tab. Switch to it,
+    or close it here." with a way to it where the browser allows; closing that tab releases the
+    lock. Stealing would let a holder that was frozen go on writing after it lost the lock, which
+    is what this rule removes.
+  - *Closing and crashing:* closing the active tab, or the browser, releases the lock, and so does
+    a crash of the tab or the browser (browsers release a gone page's Web Locks). A tab that held
+    no lock leaves nothing to release.
+  - *A notification click* opens or focuses the active tab: the worker knows its client id from
+    the last lease (§6.2), navigates and focuses that client if it is still there, otherwise
+    focuses any Chorus tab (which shows the unlock screen if no tab holds the lock, else the
+    screen above), and otherwise opens a window, which takes the lock and asks for the passphrase.
+  - *Another browser profile, or a private window,* has its own storage and its own Web Locks: it
+    is another device with its own enrolment and vault, its own active tab and its own
+    passphrase, and is unaffected by this one.
+  - Web Locks and WebCrypto both exist only in a secure context, so a plain-http address, where
+    neither does, has no vault at all and cannot seal (the device stays read-only for sealed
+    data, as one without `seal1`, §9.1).
+
+  *Unlock.* The tab takes `chorus-active` first, then asks for the passphrase. It derives `KEK`,
+  opens `VK` and imports it non-extractable, opens `device.auth` and `device.seal` (under `KEK`)
+  and imports them non-extractable, drops `KEK` and zeroes every byte it opened, and opens the
+  keyring's secrets as non-extractable handles the same way; then it shows what it opened. No
+  other tab can lock, erase or replace the vault meanwhile, because only the holder can. A wrong
+  passphrase fails the tag of the header's `key`: "That isn't the passphrase." No attempt count:
+  the guessing that matters is offline. Every page that becomes active asks for the passphrase,
+  including a reload of the active tab (the "A new version of Chorus is ready · Reload" one
+  included) and a tab the browser discarded and restores. No tab ever gives its handles to
+  another.
 
   *Changing the passphrase* (Settings › Advanced, this browser). `VK` in memory is a
   non-extractable handle and is never exported; the change works from the stored bytes. The
@@ -1694,52 +1723,24 @@ combine. In core, about sixty lines, no dependency.
   three; derives the new `KEK`; makes the new header (the same `vault_id`, the new salt, `key` =
   rec(new `KEK`, "vault.key", "", `VK`)) and the two device records under the new `KEK`; and
   writes all three in one IndexedDB `kv` transaction, every record encrypted before the
-  transaction opens. Inside that transaction it first reads the stored `vault` header and
-  compares its text with the header it validated the current passphrase against; if they differ
-  (another tab changed the passphrase meanwhile) it aborts, writes nothing, and says "The
-  passphrase was changed in another tab. Type the current one again." The read and the compare
-  need no `await` outside IndexedDB, so the transaction stays open, and IndexedDB runs two
-  read-write transactions on `kv` one after the other: of two concurrent changes, the second
-  sees the first's header and aborts. Then it zeroes the opened bytes and drops both `KEK`s.
-  Every record under `VK` is untouched, and open tabs keep working. A stop before the transaction
+  transaction opens; only the active tab can do this, so no other change can run beside it.
+  Then it zeroes the opened bytes and drops both `KEK`s. Every record under `VK` is untouched. A stop before the transaction
   commits leaves the old passphrase working; after it, the new one; never both and never
   neither.
 
-  *Lock.* "Lock" is in the account menu (Basic). The **lock generation** is the plain `kv` entry
-  `lockgen`, a JSON integer (absent is 0); only a lock changes it, and only upward. Its mirror
-  is the plain localStorage entry `chorus-v1-vault`, the text `<b64 vault_id>.<lockgen>`, which a
-  page can read synchronously. A lock (1) first sets the mirror to the new generation, then adds
-  one to `lockgen` in one IndexedDB transaction and waits for it to commit (a stop between leaves
-  the mirror ahead, which only locks more: the next unlock that finds the mirror above `lockgen`
-  for the same vault raises `lockgen` to it first); (2) then posts
-  `lock` on the `chorus-vault` `BroadcastChannel` and to the service worker, and closes every
+  *Lock.* "Lock" is in the account menu (Basic), and "Use it here" in another tab asks for it. The
+  active tab (1) finishes its writes in progress and writes its pending state (the snapshot, the
+  journal, drafts) as records; (2) posts `lock` to the service worker and closes every
   notification of this site that shows opened words (`registration.getNotifications()`, those
-  tagged as opened, §6.2); (3) reloads its own tab to the unlock screen. A tab that gets `lock` reloads the same way, which drops its handles
-  and everything opened. A tab can miss the broadcast (frozen, suspended, in the back-forward
-  cache), so every unlocked tab checks its binding: the check passes only when there is a
-  header, its `vault` id is the tab's, and the generation equals the tab's (not merely "not
-  above": an erase deletes `lockgen`, and a new vault starts it at 0 again, so a lower or absent
-  value, another vault id or no header all fail). The tab checks it when it wakes
-  (`visibilitychange` to visible, `pageshow`, `resume`: the handler first marks the tab as
-  checking, so nothing it runs next displays or writes until the check passes), before each lease
-  renewal (§6.2), inside each IndexedDB write transaction (which includes `kv`, reads `vault` and
-  `lockgen`, and aborts on a mismatch), and against the mirror, synchronously, before each
-  localStorage or sessionStorage write, `pagehide`'s journal included. Any mismatch makes it drop
-  its memory and reload to the unlock screen before it does anything else. A record a stale tab
-  managed to write under an older vault's `VK` fails its tag under the current one and is
-  discarded when found, never read as damage. The service
-  worker checks every lease and every push against `lockgen` (§6.2), so after step 1 commits no
-  lease issued before the lock opens anything. Closing the last tab, or the browser, locks by
-  losing the memory without changing `lockgen`; the worker's lease then bounds it (§6.2).
-  Erasing the copy (a sign-out, D-152, or "Forgot the passphrase?") is a lock first: it does
-  steps 1 and 2, then deletes everything, `vault`, `lockgen` and the mirror included. A later
-  vault starts its `lockgen` at 0 again and writes the mirror with its own `vault_id`; a tab still
-  bound to the erased vault fails its check against either (no header, or another vault id), and
-  the worker likewise checks a lease's `vault` id against the header and opens nothing when
-  there is no header (§6.2). The sync socket closes with the lock: the session
-  is in the vault. What the person sees: "Lock"
-  turns every tab of this browser to the unlock screen at once, and a sleeping tab when it
-  wakes; each tab and each reload then asks the passphrase.
+  tagged as opened, §6.2); (3) drops its handles and everything opened by reloading to the unlock
+  screen, which releases `chorus-active` as the page goes. Nothing in another tab has to learn of
+  it: no other tab holds keys or writes. Closing the active tab, or the browser, locks by losing
+  the memory; the worker's lease then bounds it (§6.2). Erasing the copy (a sign-out, D-152, or
+  "Forgot the passphrase?") happens in the active tab, still holding the lock: steps 1 and 2,
+  then it deletes everything, then it releases the lock; a new vault is made only by a tab
+  holding the lock. The sync socket closes with the lock: the session is in the vault. What the
+  person sees: "Lock" turns the active tab to the unlock screen; any other tab already shows "Chorus
+  is open in another tab", and whichever tab takes the lock next asks the passphrase.
 
   *Enrolment.* A web device makes its vault before its first key, so no key of it is ever stored
   outside the vault. The passphrase (typed twice; the screen offers four random words from the
@@ -1758,8 +1759,8 @@ combine. In core, about sixty lines, no dependency.
   (made in step 1, with the seal key) with its invite and credentials, until the new credentials
   work and the old device's sign-out is acknowledged. Its state is the `move` record: `{"phase", "old": {"device_id", "session",
   "expires_at"}, "before": [device ids], "invite", "new": {"device_id", "session", "expires_at"}}`.
-  The app stops syncing and shows "Protecting this browser's copy…" until it ends; one tab runs it
-  (holding the Web Lock `chorus-vault-move`), others show the same screen. A start that finds the
+  The active tab runs it (*One active tab*), and only once no older-build page can be running
+  (below); it stops syncing and shows "Protecting this browser's copy…" until it ends. A start that finds the
   header and `v1.move` asks for the passphrase, unlocks as any start does (which opens both device
   keys under `KEK`, then drops `KEK`), does not sync while `v1.move` exists, and resumes at the
   recorded phase. The old device's
@@ -1816,24 +1817,39 @@ combine. In core, about sixty lines, no dependency.
      `v1.device.auth` and `v1.device.seal` since step 1. A stop before the commit repeats this step; after
      it, the move is over.
 
-  *Each tab's own sessionStorage.* sessionStorage belongs to one tab, and a page can reach only
-  its own, so the move (step 6) finishes the shared stores and the moving tab's sessionStorage,
-  not every tab's. The rule chosen, the smallest: **a tab moves its own sessionStorage before it
-  displays or writes anything.** Whenever a page starts (a new tab, a reload, a tab the browser
-  discarded and restores, a session restored after a restart) and whenever it wakes (`resume`,
-  `pageshow` from the back-forward cache, `visibilitychange` to visible), it first reads its own
-  sessionStorage synchronously; if it holds any old draft or UI key, the page shows only the
-  unlock screen, and after the unlock (or the move's own passphrase step while `move` exists)
-  merges those values into its `drafts.session` and `ui.session` records, a value already there
-  for the same key kept as the newer, then deletes the old keys (record first, then delete, so a
-  stop leaves both and the next start repeats it). Only then does it show or write anything.
-  Each tab's drafts are kept. A legacy value found anywhere else after the move (an older-build
-  tab that woke late and wrote one before it reloaded) is moved the same way by the next start
-  that finds it, not refused as damage. **What stays exposed:** the sessionStorage of a tab that
-  was open before the move and has not run since (a tab kept in session restore, or frozen and
-  never woken) keeps its old drafts and UI values plain, and nothing can reach them until that tab
-  runs again; a stolen profile that holds the browser's saved session state holds them. That is
-  that tab's unsent drafts and UI choices (chat folder, collapsed groups), nothing else.
+  *Old-build pages, and each tab's own sessionStorage.* Pages of the older build don't know
+  `chorus-active`, so the move must not start while one can run. What the current app does on an
+  update (`web/plugins/service-worker.ts`, `web/src/lib/updates.svelte.ts`): the new service
+  worker precaches the new build, calls `skipWaiting()` on install and `clients.claim()` on
+  activate, and deletes the old `chorus-*` caches, so every load from then on gets the new build;
+  but a page already open keeps running its old code until it reloads, and its only hook is its
+  registration's `updatefound`, on which it shows "A new version of Chorus is ready · Reload" and
+  waits for the person. Nothing makes an old page stop or reload. What every old page does hold
+  is a request for the Web Lock `chorus-sync` (the syncing tab holds it for its life, the others
+  wait in its queue; CLIENTS §4.1), and the new build never requests `chorus-sync` (the active
+  tab syncs). So **the move begins only when `navigator.locks.query()` shows no `chorus-sync`
+  request, held or pending**: until then it shows "Close your other Chorus tabs to continue" (an
+  old tab also shows its own "new version" sheet, and reloading it turns it into a new-build page
+  that shows "Chorus is open in another tab"), and it checks again every second and before each
+  step's first write, pausing if an old page appears. A frozen old page keeps its request, so it
+  is seen; a discarded one runs nothing and reloads into the new build. An old page that never
+  started its sync client (on onboarding) writes no replica and holds no request; it can write
+  only its appearance preferences, which are plain anyway.
+
+  sessionStorage belongs to one tab, and a page can reach only its own, so the move finishes the
+  shared stores and the moving tab's sessionStorage, not every tab's. **A tab moves its own
+  sessionStorage when it becomes active, before it shows or writes anything else:** after its
+  unlock (or the move's passphrase step) it reads its own sessionStorage; any old draft or UI key
+  is merged into its `drafts.session` and `ui.session` records, then deleted (record first, then
+  delete, so a stop leaves both and the next activation repeats it). Where a record already holds
+  a different value for the same key, both are kept (the old one as a second draft), never one
+  dropped. A tab that is not active touches nothing, its legacy values included. **What stays
+  exposed:** the sessionStorage of a tab reloaded from the older build that has not been the
+  active tab since (or a tab kept in session restore) keeps its old drafts and UI values plain,
+  and nothing can reach them until that tab is used or closed (closing discards it, except what
+  session restore keeps); a stolen profile that holds the browser's saved session state holds
+  them. That is that tab's unsent drafts and UI choices (chat folder, collapsed groups), nothing
+  else: no old page can be running once the move has begun.
 
   What the old device wrote and never sent goes out under the new one (CLIENTS §4.1). At 100 000
   ops step 2 is about 1.5 s of encryption on a PC, plus the writes. Then the device goes on as the
@@ -1848,14 +1864,14 @@ combine. In core, about sixty lines, no dependency.
   opens the device list, and the person signs it out there like any device (§5.6, a new root).
 
   *What a stolen profile gives without the passphrase.* The header (the salt, the vault id, the
-  wrapped `VK`) and the lock generation; the fixed storage names, so that Chorus is installed and
+  wrapped `VK`); the fixed storage names, so that Chorus is installed and
   which kinds of record exist; the op ids, which are UUIDv7 and so carry the time each op was made
   (the operator has them too), and so how many ops there are and when the account was active; the
   number and sizes of the records and the cached files; the appearance settings. No key, session,
   account, space, member or contact id, name, text, file hash or other content, with one
   exception after a move from an older build: the old drafts and UI values in the saved
-  session state of a tab that has not run since the move (*Enrolment*, "Each tab's own
-  sessionStorage"). Each guess costs 600 000 HMAC-SHA-256 iterations and a GCM tag check: at
+  session state of a tab that has not been the active tab since the move (*Enrolment*,
+  "Old-build pages, and each tab's own sessionStorage"). Each guess costs 600 000 HMAC-SHA-256 iterations and a GCM tag check: at
   published PBKDF2-HMAC-SHA-256 rates for a current high-end GPU (about 9 × 10⁹ iterations a
   second, an estimate) that is about 1.5 × 10⁴ guesses a second per GPU. To try every value: a
   six-digit number takes about a minute, eight random lowercase letters about 160 GPU-days, four
@@ -2568,44 +2584,43 @@ associated data binds.
 - **Android** (FCM, UnifiedPush, the 5-minute check, D-096): the app process opens the envelopes
   with its keyring and the cards in its views. Before the first unlock after a reboot (its files
   are not readable yet) it shows "New message from @stars" or "@stars switched".
-- **Web push** (§4.10, D-344): the service worker never reads the vault. It opens pushes only
-  with handles an unlocked page lends it under a **lease**, and nothing promises more than the
-  lease does: a page cannot terminate a worker.
-  - *The lease.* An unlocked page posts the worker `{type: "vault-lease", keys, ms, gen, vault}`:
+- **Web push** (§4.10, D-344, D-345a): the service worker never reads the vault. It opens pushes
+  only with handles the active tab lends it under a **lease**, and nothing promises more than the
+  lease does: a page cannot terminate a worker. The lease stays, with one active tab, because
+  pushes must still open words while the active tab is in the background or just closed, and
+  because the worker runs on its own and needs a bound when the tab goes without telling it.
+  - *The lease.* The active tab, and only it, posts the worker `{type: "vault-lease", keys, ms}`:
     `keys` the non-extractable handles of the keyring keys that open notification envelopes and
-    cards (never `VK`, the device key or the session), `ms` at most 300 000, `gen` the lock
-    generation the page read at its unlock (§4.10, *Lock*), `vault` the header's `vault` id. The
-    worker reads `vault` and `lockgen` from IndexedDB and refuses a lease when there is no header,
-    when its `vault` is not the header's, or when its `gen` is below `lockgen` (a lease is
-    **current** when it passes these three); otherwise it sets the lease's end to its own clock's
-    now plus `ms` and keeps the handles in memory only. Every unlocked page renews it every 60 s
-    (background-tab timers may stretch that to about a minute; five minutes covers it), after
-    checking `lockgen` itself.
-  - *A push.* The worker first checks the lease: present, not past its end, and current as
-    IndexedDB holds `vault` and `lockgen` now, it opens the envelopes and cards as before. The
-    opening is asynchronous, and a lock can commit meanwhile, so it checks again after opening and
-    before showing: still current, it shows the words (the notification tagged as opened), storing
-    nothing; otherwise it drops the handles and the words and shows the generic line instead. When
-    `showNotification` has resolved it checks a third time, and if the lease is no longer current
-    it closes that notification and shows the generic line. Nothing serialises a push with a lock
-    across the page and the worker, so the bound is stated: words opened before a lock's commit
-    can appear for the moment between the second check and the lock, and then they are closed by
-    the third check or by the locking page (§4.10, *Lock*, step 2), whichever comes first. What
-    the system did with a notification while it was shown (read on a lock screen, mirrored to a
-    watch) cannot be undone. Otherwise it drops any
-    handles it holds, asks the window clients for a lease (`postMessage`) and waits at most 1 s;
-    an unlocked page answers with one. With none, it shows a generic line ("New message",
-    "Switched", "New post") with only plain account details (§2.3).
+    cards (never `VK`, the device key or the session), `ms` at most 300 000. The worker sets the
+    lease's end to its own clock's now plus `ms`, keeps the handles in memory only, and remembers
+    the sending client's id (for a notification click, §4.10). The active tab renews it every
+    60 s (background-tab timers may stretch that to about a minute; five minutes covers it). One
+    tab posts both the leases and the `lock`, and messages from one client to the worker arrive in
+    the order sent, so no lease can arrive after its tab's lock; that is why the lock generation
+    the worker used to check is gone.
+  - *A push.* The worker keeps an in-memory lock count, raised by every `lock` message. It first
+    checks the lease: present and not past its end, it notes the count and opens the envelopes and
+    cards as before. The opening is asynchronous and a `lock` can arrive meanwhile, so it checks
+    again after opening and before showing: the count unchanged and the lease still held, it shows
+    the words (the notification tagged as opened), storing nothing; otherwise it drops the words
+    and shows the generic line instead. When `showNotification` has resolved it checks a third
+    time, and if a `lock` came it closes that notification and shows the generic line. Nothing
+    serialises a push with a lock, so the bound is stated: words opened before a lock can appear
+    for the moment between the second check and the `lock` message's handling, and then they are
+    closed by the third check or by the locking tab (§4.10, *Lock*, step 2), whichever comes first.
+    A worker being replaced by an update while it finishes such a push doesn't get the `lock`
+    (the tab posts to the active worker), so only the locking tab's close covers it. What the
+    system did with a notification while it was shown (read on a lock screen, mirrored to a watch)
+    cannot be undone. With no lease the worker asks the window clients for one (`postMessage`)
+    and waits at most 1 s; the active tab, if unlocked, answers. With none, it shows a generic
+    line ("New message", "Switched", "New post") with only plain account details (§2.3).
   - *Ending it.* The worker drops the handles on a `lock` message (and closes the notifications
     it showed with opened words), at the first event after the lease's end, and when it is
-    restarted (memory only), and refuses a lease or drops one that is not current (no header, an
-    other `vault`, or a `gen` below `lockgen`), so erasing the copy ends it too. It
-    is never asked to stop and never assumed stopped. After a lock it starts opening nothing once
-    the lock's `lockgen` write has committed, whatever order the `lock` message and any tab's
-    renewal reach it in (both carry or meet the new generation), and a push already opening is
-    bounded as above. Without a lock, a page that closed (closing
-    the last tab sends nothing) leaves the lease to its end: 5 minutes after the last renewal. A busy or stuck worker's memory holds the
-    handles until the browser ends it, as any running app's memory holds its keys (§1.3).
+    restarted (memory only). An erase sends `lock` first (§4.10), so it ends the lease too. The
+    worker is never asked to stop and never assumed stopped. A tab that closed or crashed without
+    a lock (closing sends nothing) leaves the lease to its end: 5 minutes after the last renewal.
+    A busy or stuck worker's memory holds the handles until the browser ends it, as any running
+    app's memory holds its keys (§1.3).
   - Worker decryption, the lease's end and the generic fallback share `push.json` vectors.
 - A payload over the push limit (3000 bytes, FCM 2700) drops `text`; the device fetches the item
   (`GET /messages/{id}`, sealed) and opens it.
