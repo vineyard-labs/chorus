@@ -678,9 +678,12 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   reset say only that their code is in use; they have no previous paper to discard.
   For every discarded-code message, first inspect the adopted chain's newest recovery roster:
   if the prior code was revoked by a new code made on another device, say “Throw away the code
-  shown here. Keep the recovery code made on the other device” instead of “keep the one before
-  it”. If that code was replaced again, name the newest retained code. This also governs the
-  approval replacement report and §5.6–§5.7 messages.
+  shown here. Keep the recovery code made on <date> on another of your devices” instead of “keep
+  the one before it”. A device knows a code made elsewhere only by its record, so it refers to it
+  by the date of the root that added that code key (the date of that root's `at`, in the device's
+  time zone), never by a name or words it never saw. If that code was replaced again, the code to
+  keep is the one the newest root's roster holds, dated by the root that added it. This also
+  governs the approval replacement report and §5.6–§5.7 messages.
   - **Applied:** the proposal is the device's root of e + 1 (adopted, its own copy, below): it
     seals under it and takes later roots from it. Then the device ends the sessions the proposal
     lists (`POST /devices/{id}/revoke`, §5.6 step 1; every old device after a reset, §5.9),
@@ -739,7 +742,11 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
     real chain, or drop an applied one (below), and the receipt is what the device compares and
     acts on then. It is kept beside the chain summary for as long as the device keeps that epoch
     in it ("A device's first root": until a reset starts the device's chain again), a few hundred
-    bytes for each change the person confirmed on this device. A device records a new fact in the
+    bytes for each change the person confirmed on this device. One exception: the receipts of
+    resets a device started over from (§5.9) are not dropped when the replacement reset is
+    applied, though that starts the chain again; each is kept until the active replacement (the
+    newest reset the device proposed) is confirmed, or until an approval settles it, because only
+    then may the device call its code void. A device records a new fact in the
     receipt before it acts on it (ends a session, tells the person), so a restart resumes the
     calls and repeats nothing else.
 - **A root that carries a new code key revokes every other code key** that the root before it
@@ -866,8 +873,10 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
     again?" (yes is a new sign-out, §5.6, even when that device's session has already ended). A
     code key a dropped root added that the approved chain's newest root does not hold: "The
     recovery code made on this device on <date> is not in use: throw it away. Keep the code you
-    had before it, or the one made since on another device. If you no longer have that one, make
-    a new one now in Settings." (§5.7, "A new code at any time"). A code key (`recovery:<rid>`) a
+    had before it." or, when the newest root holds a code key added since by another device,
+    "… Keep the recovery code made on <date> on another of your devices.", dated by the root
+    that added it (§4.2), and then "If you no longer have that one, make a new one now in
+    Settings." (§5.7, "A new code at any time"). A code key (`recovery:<rid>`) a
     dropped root revoked and the approved chain did not is the code before it, still in use: it
     is not a sign-out and gets no prompt of its own, only the "keep the code you had before it" of
     the message before. A content token (`token:<id>`) a dropped root revoked is stage 4's to
@@ -1494,13 +1503,26 @@ LF bytes (including the final LF) to SHA-256
 `2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda`. Use only its mnemonic encoding,
 never BIP-39’s mnemonic-to-seed PBKDF2: `Krec` still derives from `s` as above. Append the first
 four bits of SHA-256(s), read the 132 bits most significant first as twelve 11-bit indices, and
-display twelve words. Decode exactly twelve full English words, ASCII case-insensitive and separated
-by whitespace, validate the four checksum bits before recovery, and reject unknown words or an
-invalid checksum as a typo (the four-bit check detects 15/16 random errors, rather than the former
-32-bit check). This replaces the former four-byte labelled checksum and Crockford text encoding, not
-`s`, `Krec`, recovery-secret bytes, MAC/signature statements, or wrap bytes. The list loads only
-with the lazy setup/recovery screen; printable paper and QR carry these words. §5.1 and §5.7 use
-this encoding. Fixtures replace text/checksum vectors, including all-zero s → eleven “abandon” words
+display twelve words.
+
+- *The canonical string* is the twelve words, lowercase as in the list, joined by single spaces
+  (U+0020), with nothing before the first or after the last (no trailing newline); it is ASCII,
+  so its UTF-8 bytes are its characters. The screen and the printable page show it (the page may
+  number the words or break the line between them, as layout; what is copied is the string), and
+  the QR's payload is exactly those bytes (byte mode).
+- *Decoding* an input: (1) remove ASCII whitespace (U+0009, U+000A, U+000C, U+000D, U+0020) at
+  both ends; (2) split on runs of ASCII whitespace; (3) map A–Z to a–z and change nothing else:
+  no Unicode case folding, no NFKD or other normalization; (4) require exactly twelve tokens,
+  each a word of the list, compared as bytes; (5) rebuild the 132 bits and check the four
+  checksum bits; only then is `s` used. Any other code point, a no-break space (U+00A0), U+0085,
+  U+FEFF, an ideographic space or a full-width letter included, is part of a token, so that
+  token is not a word of the list. A wrong token or checksum is a typo ("Check the words") and
+  nothing is derived. The four-bit check detects 15/16 random errors, rather than the former
+  32-bit check.
+
+This replaces the former four-byte labelled checksum and Crockford text encoding, not `s`,
+`Krec`, recovery-secret bytes, MAC/signature statements, or wrap bytes. The list loads only with
+the lazy setup/recovery screen. §5.1 and §5.7 use this encoding. Fixtures replace text/checksum vectors, including all-zero s → eleven “abandon” words
 and “about”, round trips, unknown words and checksum failure; underlying secret/derivation vectors
 stay unchanged.
 
@@ -1676,7 +1698,9 @@ combine. In core, about sixty lines, no dependency.
   and signing key, the revocations, the verified recovery keys, the newest record, and after an
   approval replaced part of its chain the dropped roots' `P`, which no root on its chain opens any
   more), which it keeps beside it; so are its recorded proposals and their receipts (§4.2: the receipt, with the
-  sessions still to end, is kept until a reset starts the device's chain again).
+  sessions still to end, is kept until a reset starts the device's chain again, and the receipt of
+  a reset the device started over from until the replacement is confirmed or an approval settles
+  it, §5.9).
 
 ### 4.11 Authenticated structure
 
@@ -2206,8 +2230,9 @@ one again if you still want one."; applied, the messages of D-336 ("The
 new recovery code is in use. Keep your previous recovery code as well until another of your
 devices has built on this change.", and once confirmed "… You can now throw away the one before it."; on an
 account with one device, keep both). The discarded message also names which paper to keep:
-the code made on the winning device if it replaced the old one, otherwise the code before this
-proposal, using §4.2’s newest-roster check. It is a revoking change (§4.2), so stages 2 and 3 rotate on it
+the code made on the winning device if it replaced the old one ("Keep the recovery code made on
+<date> on another of your devices", dated by the root that added it), otherwise the code before
+this proposal, using §4.2’s newest-roster check. It is a revoking change (§4.2), so stages 2 and 3 rotate on it
 as on a sign-out. A split among friends is not touched (stage 4, §5.8).
 
 ### 5.8 Recovery with friends (default any 2 of 3)
@@ -2300,10 +2325,16 @@ on it.
    it, settles nothing about a proposal recorded discarded, and N never needs its keys (an
    approval onto a chain that carries it gives N that chain from the approved root, and N then
    ends the old devices' sessions from the receipt and says whether its code is in use, §4.2).
-   N says “Keep both recovery codes” on applied alone, including after a restart. Only
-   confirmation of the replacement reset (§4.2, D-336), or an approval dropping the earlier
-   reset, lets N declare its earlier code void. A later reset merely shown or answered applied
-   is insufficient; confirmation still proves only one other holder, not every branch. The account's root, roster and recovery end there. A split
+   Each earlier reset's receipt is kept, even after the replacement is applied and starts the
+   chain again, until the active replacement (the newest reset N proposed) is confirmed or an
+   approval settles that earlier reset (§4.2, "The receipt"). On applied alone, including after
+   a restart, N says "The new recovery code is in use. Keep every earlier recovery code shown on
+   this device for starting over as well, until another of your devices has built on this
+   change." (after one start-over that is two codes, after two it is three). Only confirmation
+   of the active replacement (§4.2, D-336) lets N declare all its earlier codes void, and an
+   approval that drops an earlier reset makes that one's code void; then its receipt goes. A
+   later reset merely shown or answered applied is insufficient; confirmation still proves only
+   one other holder, not every branch. The account's root, roster and recovery end there. A split
    among friends, if wanted, is made again afterwards (stage 4, §5.8); new audience epochs and
    grants (stage 2) and space epochs (stage 3) are due from the root as at setup.
 4. Other accounts see the reset (no `chain`, so "@a started over with new keys", §4.7); once
@@ -2945,7 +2976,8 @@ exact bytes of every statement it makes and the expected result:
   Initial setup/reset omit previous-paper messages; code-only proposals omit all device
   sign-out claims, including dropped-base and found-after-all reports. C2 wins over concurrent
   C3 and revokes C1: discard C3 and keep C2, never tell the person to keep C1. A winner retaining
-  C1 instead keeps C1; a further replacement names that newest code.
+  C1 instead keeps C1; a further replacement refers to that newest code by the date of the root
+  that added it ("made on <date> on another of your devices"), never by words or a name.
 - `fixtures/crypto/recovery_code.json`: 16 zero bytes encode as eleven `abandon` and `about`;
   sixteen `ff` bytes encode as eleven `zoo` and `wrong`. Fix checksum bits (0011 and 0101),
   all twelve indices, joined UTF-8 words and decoded s; mixed case and extra whitespace decode
