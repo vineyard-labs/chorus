@@ -557,7 +557,7 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 | server `activity::mentioned`, `fronting_at` (`@front`) | who `@front` reaches | stage 3 `present[mentions]` at message time | mentions rule (R22.3) |
 | server `fronts::purpose_members` | D-085 pools at a time | stage 3 | legacy accounts read `front_interval` in the fronting layers (front/cocon until `identity.fronting_layers` is set, D-260) |
 | server `messages::default_author` | REST default author | stage 3 `present[authorship]` | explicit empty selects nobody |
-| server `notifier::front_presence`, `queue_front_change`, `policies`, `changes_policy` | follower views and reveals | stage 3 `one_shown_external` per follower (`Reveal`), blend policies, `stuck` on entries; more kinds re-plan (§10.2) | D-016, D-084, D-115, D-159 timing |
+| server `notifier::front_presence`, `queue_front_change`, `policies`, `changes_policy` | follower views and reveals | stage 3 `one_shown_external` per follower (`Reveal`), blend policies, `stuck` on entries; more kinds re-plan (§10.2); I6 stores the layered view (D-267, §7.1) in `follower_front_view.layers` beside the flat `entries`, and the follower API returns both | D-016, D-084, D-115, D-159 timing; pings, `Diff` and `follower_front_log` stay on the flat list; space front views keep the flat shape |
 | server `space_fronts::view_now`, `on_change`, `process_due` (from `notifier::process_due`, run by `app/jobs.rs`), `list` (`GET /spaces/{id}/fronts`, `app/http.rs`) | space front views, one shared row per (space, account) | as the row above, default ceiling; identity content from the per-space revision of §10.2 | NOTIFICATIONS §5 rule 11; D-160 timing |
 | server `profiles::Viewer`, `members`, `profile`, `relationships` | directories, profiles, relationships | blend audience (§6.4); `one_shown` lead half (`one_shown_external(r, Surface::Directory)`); relations shown only with every end visible | D-101 parts narrow; D-107 hidden targets omit the relationship |
 | server `profiles::names_for`, `pronouns_for`, `reaction_name_for`, `visible_card`, `targets`, `blob_visible`; `posts::for_viewer` (its own `AUTHOR` audience query); callers `posts.rs`, `spaces.rs` author cards, `blobs.rs`, `post_alerts.rs` (`profiles::profile`) | names, pronouns, reaction names, cards, mention targets, avatar/banner blobs and post authors for another account | the viewer's released identity revision with §6.4's blend audience and §1.6's lead half, through one helper all of them call, instead of raw `member.visibility` | D-101, D-147 pronouns rule, D-160; a member not yet released reads as today's unknown author, never as a new name, avatar or count |
@@ -703,7 +703,7 @@ not the numbers.
 | I3 | `identity_remap` | `remap (id, account_id, effective_at, until_at, scope, root_id, maintainer_id, visibility, companion_ids, reversed_at, created_at, hlc, clocks)`; `remap_entry (remap_id, entry_id, mode, past, counts, handles)`; `remap_member (remap_id, entry_id, side CHECK IN ('from','to'), member_id, position)`; private ingest-ledger checkpoints; `identity_release` journal per (source account, viewer), staged/released snapshots, due floors and selector manifest; card variant keys and view-specific open-poll tally cache (§4.8–§4.9) |
 | I4 | `identity_time_rules` | system offset schedule (plain JSON, field clocks); release-journal support for relation and condition changes |
 | I5 | `identity_composition` | `composition_version (account_id, owner_kind CHECK IN ('member','state'), owner_id, since_at, op_id, hlc, composition, PK (account_id, owner_kind, owner_id, since_at))`, one row per `since_at` holding its winner (a null `since_at` stored as the minimum integer); readers select the row in force at `at`, never a "current" column |
-| I6 | `identity_layers` | `front_lock (account_id, front_id, subject_type, subject_id, layer_id, strength, hlc)` WITHOUT ROWID; `named_front_presence.layer_ids` (JSON, null = `[layer_id]`); `named_front_layer_follow (account_id, front_id, layer_id, source_front_id, source_layer_id, is_overridden)` |
+| I6 | `identity_layers` | `front_lock (account_id, front_id, subject_type, subject_id, layer_id, strength, hlc)` WITHOUT ROWID; `named_front_presence.layer_ids` (JSON, null = `[layer_id]`); `named_front_layer_follow (account_id, front_id, layer_id, source_front_id, source_layer_id, is_overridden)`; `follower_front_view.layers` (JSON `LayeredView`, null until the first I6 reveal; D-267) |
 | I7 | `identity_views` | `view_rule (id, account_id, target, is_enabled, name, condition, result, mode, on_unknown, sort_key, deleted_at, clocks)` |
 
 `scripts/projection-check.py` reads DATA_MODEL's catalogue; each slice adds its kinds there with
@@ -1484,8 +1484,37 @@ Purpose pools: retain only the entry's layer memberships selected for that purpo
 order; omit an empty result and set `layer_id` to its first retained layer. Authorship and
 notifications use the existing separate `authorship_layers`/`notification_layers` fields; other
 purposes use `purpose_layers`, with their explicit legacy defaults (§1.4). For follower views, intersect the
-notification pool with the viewer's granted layers **before** assembling one `Seen` per subject;
-pick its first remaining layer. Never fall back to an unselected layer. Metadata from following
+notification pool with the viewer's granted layers **before** assembling anything. Never fall back
+to an unselected layer. From that one filtered pool come two shapes:
+
+- **The layered view** (D-267, owner): what the follower *sees*, the layered structure the person
+  sees in their own Fronting view, limited to what this follower is granted. A member in several
+  granted layers appears in each, as on the person's own front card:
+
+  ```rust
+  /// notify.rs. One front as a follower sees it; stored beside today's entries (§10.2).
+  pub struct LayeredView { pub layers: Vec<SeenLayer> }   // granted layers with ≥ 1 entry, in the account's
+                                                          // layer order (`front_layer` order, as Android's `FrontScene.layers`)
+  pub struct SeenLayer { pub layer_id: String,            // a layer id, as `Seen.level`; named as follower views name levels today
+                         pub entries: Vec<SeenEntry> }     // this layer's members in front entry order
+  pub enum SeenEntry {
+      Subject { subject_type: SubjectType, subject_id: String,
+                is_primary: bool,                         // the front's primary flag (per front, R01), on every occurrence
+                stuck: bool },                            // this (subject, layer) is stuck, §7.4
+      Someone,                                            // ceiling `hidden_subjects: someone`, at most once per layer
+  }
+  pub fn view_layered(pool: &[front_system::Presence], layer_order: &[String], a: &Audience) -> LayeredView;
+  ```
+
+  Ungranted layers, unannounced members (`Someone` or nothing, by the ceiling), the person's own
+  display options (`fronting.display` styles, layers hidden on their own card), locks, blend
+  parts, annotations and anything `shown` or `present` adds are never in it (§10.1 invariants 3,
+  11, 13, 14). It is per follower: two followers with different grants see different layers.
+- **The flat list**, today's `Vec<Seen>` (`notify::view_layers`): each subject once, at its first
+  remaining layer in entry order. Switch notifications, `Diff`, `follower_front_log` (history and
+  stats) and every old client keep reading it, so D-267 changes what a follower sees in the view,
+  not when or what they are pinged. A change visible only in the layered view (a member gaining
+  or losing a second granted layer, or a reorder) is delivered like a state-only reveal (§10.2). Metadata from following
 is likewise assembled only from retained contributions (§7.5), so an ungranted contribution
 cannot donate its primary flag or ordering. A stored primary is per front (R01), not a claim that
 any particular hidden layer is primary. Own per-front primaries otherwise retain their meaning.
@@ -1533,8 +1562,8 @@ picks, else the first member of the authorship pool.
 
 ### 7.4 Frontstuck is visible, at reveals only
 
-A shown member's entry in `follower_front_view` carries `stuck: true` when the layer they are shown
-in is stuck and the follower may see that member and layer (owner: visible to whoever the layer
+A shown member's entry in `follower_front_view` carries `stuck: true` (in the layered view, per
+layer occurrence, D-267) when the layer they are shown in is stuck and the follower may see that member and layer (owner: visible to whoever the layer
 and member are visible to); the same in `space_front_view`. Timing follows member states
 (NOTIFICATIONS §5 rule 10, D-159): a stuck change queues a silent reveal due no sooner than settle +
 the ceiling's (or the space's) delay after the server accepted it; a member switched in already
@@ -1726,7 +1755,11 @@ status line if set; A and B tagged as subsystems; nobody listed "with" A or B (`
 and B announced to everyone sees, at the reveal: "A & B are fronting", both primary. Ag is not
 shown (custom layer, D-084). Nothing names a part, a relation, an exclusion or a lock. If Ag's
 `sleeping` entry were stuck and the follower had a `layers` grant for `sleeping`, the entry would
-carry `stuck: true`, timed as §7.4.
+carry `stuck: true`, timed as §7.4. Their layered view (D-267) is
+`[{front: [A ★, B ★]}]`; with a `layers` grant for `sleeping` and Sleeping in the notification
+pool it gains `{sleeping: [Ag]}` after Fronting, in the account's layer order, as the person's own
+card shows it, while the flat list and the ping still name A and B only once each. Member counts
+read 2 fronting (A, B): Sleeping is not among the default fronting layers (D-260).
 
 Re-derived under the revised rules: CA reserves (member A, group GA), CB reserves (member B,
 group GB), so no part loses membership through exclusivity. There are no present effects:
@@ -2101,7 +2134,8 @@ There are two paths, classified by **observable output**, not a kind-prefix matc
   Reduce, cancel, silence or delay as needed. Reuse the original cause's switch time, offset and
   notify constraints; preserve the previous due floor. An identity edit that also creates a
   new fact takes the second path too, and the stricter due time wins. Never use
-  `on_policy_change` alone to publish lineage or recompute a shown half.
+  `on_policy_change` alone to publish lineage or recompute a shown half. A policy or grant change
+  that changes only a follower's layered view (D-267) re-plans it like any restriction.
 - **New fact**: remap apply/reverse/expiry, identity-derived archive/creation, `one_shown` edits
   or condition-output changes (presence or time), composition/audience widening, and stuck transitions. Recompute
   the full candidate identity/front state, not `only_states = true` or an old cached base.
@@ -2113,8 +2147,9 @@ There are two paths, classified by **observable output**, not a kind-prefix matc
   (`none`↔`lock`) is own-account only; entering/leaving `stuck` is a fact. Equality compares
   entries, states, stuck, selector manifest, directory visibility and count partition, not just
   `Vec<Seen>`. A stuck-only change must survive no-op detection on both follower and space paths.
-  A release whose shown subjects and layers equal those already revealed (only states, stuck,
-  cards or other identity metadata change) is delivered like today's state-only reveal
+  A release whose flat list's subjects and layers equal those already revealed (only states,
+  stuck, cards, the layered view's further layers or order, or other identity metadata change)
+  is delivered like today's state-only reveal
   (`notifier` `state_only`): it keeps `displayed_since`, writes no `follower_front_log` row and no
   inbox entry. The test compares subjects and layers alone, so it gives the same answer
   wherever states or stuck are stored.
@@ -2259,7 +2294,7 @@ and must get the same answers.
 | `tally/` | I3 | merged and split counts, closed polls final |
 | `effects/` | I4, I6 | I4 member/group rows, an uncertain row giving the same edges as a certain one (D-261), priority/off, explicit time schedules, one-N paths, reciprocal/exclusive, inseparable/templates; I6 adds blend-state ends |
 | `blend/` | I5 | composition at a time, share splits, audience narrow/widen with viewer inputs, policy tighten/loosen, attribution, overlap |
-| `presence_v2/` | I6 | v2 actions, several primaries, v1 ops on v2 fronts, pools with `layer_ids` |
+| `presence_v2/` | I6 | v2 actions, several primaries, v1 ops on v2 fronts, pools with `layer_ids`; `view_layered` (D-267): a member in two granted layers appears in both, an ungranted layer is absent, `Someone` once per layer, the flat list unchanged |
 | `locks/` | I6 | the fold with locks, break flags, Replace, Undo, dormant locks |
 | `follow_layers/` | I6 | chains, closed cycles, unstable cycles (refused, held, cut), per-layer overrides and Resume |
 | `nonstandard/` | I6 | the notes |
@@ -2462,7 +2497,7 @@ and browser check on an isolated demo, the gate with `--android`; deploying wait
 | **I3** Remap | create/reverse, stage 1, preview and export prompt, companion manifest, maintainer and derived closure notice; dated selectors, release journal (per viewer, and per space for space status and cards) and per-viewer tally partition with `merged_heirs`; old-id and late-remap holds, unretract restore; E4 card extension or current author-card adapters (after E3); identity_remap migration | lineage/, tally/, remap_preview/ and worked/r02.json; a52/a53/a56 for lineage; shuffled prefix/reversal/replacement and offline v1 old-id switches converge; full 500-member preview ≤ 300 ms. Preview conflicts/rounds cover only remaps, Contains and existing front-level following; general relations and layer-round traces are empty until their slices extend them |
 | **I4** Relations with effects | general member/group ends, editors and templates, conditions over explicit member/group presence plus account time_rules, time bounds, priority, uncertainty, semantic changes, Journal announcements, exclusions, terminating one_shown pass; extends I3 release journal to relations; identity_time_rules migration | effects/, general access/, worked/r03.json; a54/a55/a56; same server/core access under random rows; 300-row bench; inactive/hidden-end, hidden-condition and priority-off suppression cases, per viewer and surface; state ends not offered, emitted or evaluated until I6 supplies blend-state presence |
 | **I5** Blends | dated compositions on members/states, members and presets, state definitions only; overlap prompt, audience/policy release, nested attributed time and composer rule; identity_composition migration | blend/, worked/r04.json, a57/a58; pending and no-pending widen/reverse cases; directly present nested composite attributes once. Blend-state switching and relation ends still deferred to I6 |
-| **I6** Several layers, locks, following, late holds and widget | full front.change v2, lock/stuck, per-layer links/Resume and mixed graph, canonical assembly and baseline copies, v2 blend-state switching and state relation ends; real clash test from T, any-layer time, wording, annotations and front widget; identity-aware incremental projection; identity_layers migration | presence_v2/, locks/, follow_layers/, held/, nonstandard/, state-end effects/ and worked/r01.json; extend I3 preview with general effects and mixed rounds; a51/a59–a61 and prior release tests; v1 512-history bridge unchanged; 10,000-switch budgets within 10% of baseline; actual end-to-end ingestion/switch budgets hold; widget redraw ≤ 150 ms on Samsung |
+| **I6** Several layers, locks, following, late holds and widget | full front.change v2, lock/stuck, per-layer links/Resume and mixed graph, canonical assembly and baseline copies, v2 blend-state switching and state relation ends; real clash test from T, any-layer time, wording, annotations and front widget (idle commit, D-266); the layered follower view (D-267); identity-aware incremental projection; identity_layers migration | presence_v2/, locks/, follow_layers/, held/, nonstandard/, state-end effects/ and worked/r01.json; extend I3 preview with general effects and mixed rounds; a51/a59–a61 and prior release tests; v1 512-history bridge unchanged; 10,000-switch budgets within 10% of baseline; actual end-to-end ingestion/switch budgets hold; widget redraw ≤ 150 ms on Samsung |
 | **I7** Views | rule/delete/restore, sealed pref view.active, editor and evaluator for all five targets, builtin hide_private, explanations and local pause; identity_views migration | view/, worked/r06.json; chat-visible fixtures through stage 4 plus builtin; a62; 20 rules over 500 members ≤ 16 ms |
 
 **Encryption prerequisite.** I0/I0b are design only. Every runtime/content-writing part of I1–I7
@@ -2533,7 +2568,7 @@ what the agent chose. D-163 lets the work proceed on these until the owner says 
 | D-188 | **Relations with effects (2026-11-15; IDENTITY §5.1–§5.5, §5.8; owner, R03).** Relation types gain arity, directional, reciprocal, transitive and exclusive flags, a priority, allowed end kinds and one field per effect; relationships gain n-ary ends with roles (members, groups, blend states), time bounds, a presence condition, uncertainty, a priority and per-row effect overrides. Per ordered pair and effect the highest-priority row that sets that direction decides; paths may use any number of transitive edges and at most one other. Uncertain rows keep their effects, with an editor warning (D-261, owner, replacing the agent's "no effects"). Effects apply inside the account only; relations to other accounts stay descriptive. `one_shown` is a per-type setting with scopes fronts, our lists and other accounts (owner, interview); for other accounts it is judged from what each was revealed, else a lead half among eligible visible ends, with no influence from private rows or hidden ends. Exclusivity greedily reserves unexpanded (kind,id) endpoints in creation order before group/state expansion; lower rows never unhide a suppressed member. Semantic changes end a row and start a new one, optionally announced as a Journal post (default only us); technical changes edit in place. Shipped editable templates: Duality, Equivalent, Overseer, Contains, with the values of IDENTITY §5.4. The server enforces them wherever it already decides by member (D-098 speaking, pings, current-front search, follower and space views, profiles, tallies). *Flag semantics and template values are the agent's proposal.* | Owner (R03); claude-opus-5.5 (I0) |
 | D-189 | **Chat exclusions (2026-11-15; IDENTITY §5.7; owner, R01's Chat Xa).** `chat_exclude:<channel>` is an account pref listing our members a chat is closed to; read through lineage and closed under `inseparable`. An exclusion beats any inclusion: the chat is hidden while an excluded member is here (recorded presence), whoever else is, and Read as doesn't bypass it. Hard in D-098 chats (the server leaves excluded members out of the speakers, pings and search); soft elsewhere. The other account never learns it. *Storage and the hard/soft split are the agent's proposal.* | Owner (R01); claude-opus-5.5 (I0) |
 | D-190 | **Blends (2026-11-15; IDENTITY §6; owner, R04).** One `composition` (form, parts with per-mille shares, narrow/widen, tighten/loosen (widen and loosen by default with an editor warning, D-269), on-overlap, `since_at`) defines the three forms: a member that is its own someone, a reusable blend state shared by its parts' entries (`blend_id`, switched from I6, which brings v2 entries), and a preset. Switching a blend in beside a part asks "Take them out?" with "don't ask again" and refuses nothing (owner, interview). The server evaluates, per viewer and at each reveal, the blend's profile audience (narrow: its own and every part's; widen: its own or any part's) and its announce policy (tighten: the meet; loosen: the join; leaving and extra delays likewise), and the follower's ceiling still bounds it. Recorded time stays per subject; attributed time splits a blend's time by share, counting a member present beside it once and stopping nested traversal at any directly present composite. Audience widening waits for the common identity release, even on directories/profiles. A blend never acts beside its parts (the composer keeps it alone). Others see an ordinary member (owner, interview): `composition` never leaves the account. Defaults narrow and tighten. *Shares as integers, the evaluation and the composer rule are the agent's proposal.* | Owner (R04, R08); claude-opus-5.5 (I0) |
-| D-191 | **Several layers in one front (2026-11-15; IDENTITY §7.1–§7.2, §7.5–§7.7; owner, R01).** `front.change` v2: an entry holds `layer_ids` (its first kept as `layer_id` for upgraded shape adapters; old cores skip v2 events), several or no primaries, a sealed annotation and a `blend_id`; v2 Add and Remove add or take away layers, so changing one layer leaves the others alone; Replace resets the whole front except locked layers. Layers can follow layers across fronts (`front.define follow_layers`), with overrides and Resume per layer and front-level following taking precedence; links survive renames and deleting an end warns. Time in a front counts once per member across layers. No screen calls a front state invalid; non-standard states get a note. Follower views keep one entry per subject in the first layer both selected for notifications and granted (D-084), with no metadata from excluded contributions. Mixed following, canonical assembly, per-layer baseline copies and unavailable-purpose exclusions follow §7.5. *Shapes and the follower-view rule are the agent's proposal.* | Owner (R01); claude-opus-5.5 (I0) |
+| D-191 | **Several layers in one front (2026-11-15; IDENTITY §7.1–§7.2, §7.5–§7.7; owner, R01).** `front.change` v2: an entry holds `layer_ids` (its first kept as `layer_id` for upgraded shape adapters; old cores skip v2 events), several or no primaries, a sealed annotation and a `blend_id`; v2 Add and Remove add or take away layers, so changing one layer leaves the others alone; Replace resets the whole front except locked layers. Layers can follow layers across fronts (`front.define follow_layers`), with overrides and Resume per layer and front-level following taking precedence; links survive renames and deleting an end warns. Time in a front counts once per member across layers. No screen calls a front state invalid; non-standard states get a note. Follower views keep one entry per subject in the first layer both selected for notifications and granted (D-084), with no metadata from excluded contributions; D-267 (owner) adds the layered view beside that flat list, every granted layer a member is in, as the person's own Fronting view shows it. Mixed following, canonical assembly, per-layer baseline copies and unavailable-purpose exclusions follow §7.5. *Shapes and the follower-view rule are the agent's proposal.* | Owner (R01); claude-opus-5.5 (I0) |
 | D-192 | **Front locks and frontstuck (2026-11-15; IDENTITY §7.3–§7.4; owner, R01).** `front.lock {subject, layer, strength: none/lock/stuck}`, LWW per key. In every replica's fold, a live change that would take away a locked (subject, layer) without `break_locks`, or a stuck one without `break_stuck`, leaves it in place and lists that part as held. History corrections, Resume, following and Undo are never guarded. Remove asks first and then sends the flag; "Break front locks" and "Break frontstuck" sit in the Switch menu while they apply. A lock stays on our devices; stuck is part of the status, shown on a follower's or space's entry only at a reveal timed like member states (D-159). *Fold rule and timing are the agent's proposal; lock private and stuck visible was the agent's reading, kept.* | Owner (R01); claude-opus-5.5 (I0) |
 | D-193 | **The front widget cycles fronts and layers (2026-11-15; IDENTITY §7.8; owner, R01).** An option of the F3.8 front widget (off by default): ‹ › cycle fronts; tapping a member row moves their layer outward and back; nothing is written until the person has been idle for the widget's idle time (D-266: 3, 5 or 8 s, default 5), then one undoable transaction; locked rows can't be changed from the widget; Switch opens the switch sheet. Timed with `goAsync` plus a WorkManager fallback that records the last tap's time. The quick-switch widget keeps D-013 and D-014. *The agent's proposal, for the owner to confirm.* | Owner (R01); claude-opus-5.5 (I0) |
 | D-194 | **View conditions (2026-11-15; IDENTITY §9; owner, R06).** `view.rule` (sealed except target and enabled, device-only): an ordered list per target (member lists, chat list, Journal, profiles, widgets); the first rule whose condition matches decides show, hide, fold or pin. Conditions are a small expression tree over the reader, recorded presence, relations, field values, manual views (sealed fixed-key pref view.active) and friends' revealed fronts, in three-valued logic with a per-rule loosen or tighten for unknowns; `live` or `locked` (as at the item's time, later lineage applied). Explained in sentences; a rule can be paused on one device. `chat.hide_private` becomes the built-in last rule for internal private chats; D-098 chats stay hard. No rule can grant or remove access: they run after stage 4, on the device, and write nothing anyone else reads. *Grammar and evaluation are the agent's proposal.* | Owner (R06); claude-opus-5.5 (I0) |
@@ -2562,7 +2597,7 @@ against the actual decision text, not inferred just from the review's list:
 | D-037 | Windowed reviews become opt-in clash holds from T, with restorable resolutions | D-184/D-196/D-202, §8 |
 | D-053 | Apps may erase (purge) a held op that was never applied; applied history and the CLI purge unchanged | D-262, §8.7 |
 | D-080 | Single-layer presence and whole-front-only following gain v2 layers, mixed following and per-layer override/Resume; legacy graph behavior retained | D-191/D-202, §7 |
-| D-084 | Multi-layer subjects filter notification selection then grants; no new implicit front/layer grant | D-191/D-202, §7.1 |
+| D-084 | Multi-layer subjects filter notification selection then grants; no new implicit front/layer grant; the layered follower view shows only granted layers | D-191/D-202/D-267, §7.1 |
 | D-085 | Adds access purpose; explicit present effects can extend chosen pools; `chat_alerts` and `access` default to the account's fronting layers | D-180/D-201/D-260, §1.4/§5.7 |
 | D-081, D-086, D-161 | Ordinary votes still update recorded totals immediately; identity grouping gains released viewer-specific partitions without exposing voter identities; account ballot keys remain distinct | D-187/D-199, §4.9 |
 | D-097 | Internal hide_private becomes an overridable built-in soft view rule | D-194, §9.6 |
@@ -2634,8 +2669,12 @@ Each with the default this design is built for, until the owner says otherwise.
     and written as one switch after an idle time, per widget 3, 5 or 8 s, default 5 (§7.8); the
     quick-switch widget is unchanged.
 17. **A lock guards a member's place in a layer**, not their primary star or position.
-18. **Follower views** show a member in several layers once, in the first notification-selected
-    and granted layer. Alternative: reveal all granted memberships, requiring a new view shape.
+18. **Decided (D-267):** follower views show the layered structure of the person's own Fronting
+    view, limited to each follower's grants: `notify::LayeredView { layers: [SeenLayer { layer_id,
+    entries: [Subject { subject_type, subject_id, is_primary, stuck } | Someone] }] }` (§7.1),
+    stored as `follower_front_view.layers` (I6). Pings, history and old clients keep the flat list;
+    a layered-only change is delivered like a state-only reveal (§10.2). Space front views keep
+    the flat shape (D-160's compact status; my reading, as D-267 names follower views).
 19. **Heir cards** extend E4's card keys and paths; if I3 comes first, dated released selector
     manifests ride on today's author-card views, after E3. Alternative: require E4 before I3.
 20. **Contains cycles** are allowed only from Advanced; Basic keeps refusing them.
