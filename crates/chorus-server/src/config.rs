@@ -46,6 +46,9 @@ pub struct Server {
     pub sync_queue_bytes: usize,
     /// Bound on one device's queued outgoing ops (default 512). 0 turns the op bound off.
     pub sync_queue_ops: usize,
+    /// Pages one catch-up segment may stage before the lane is given back (default 64; a test sets
+    /// it small to force many segments). One segment is what a device holds spooled at a time.
+    pub sync_catchup_pages: usize,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -160,6 +163,7 @@ impl Default for Server {
             worker_threads: None,
             sync_queue_bytes: 128 * 1024,
             sync_queue_ops: 512,
+            sync_catchup_pages: 64,
         }
     }
 }

@@ -80,8 +80,56 @@ pub fn digest_in(conn: &Connection, account: &str, scope: &str, window: Option<i
     result
 }
 
-/// Mark one window row as used now. Recency is a per-pair counter (`used_at` = the pair's largest
-/// value plus one), so no clock or global state decides which cutoff goes; a read-only snapshot
+/// The digest at the scope's current end, with that end, for a caller that must not refold under
+/// the writer (the catch-up handoff). A current row is returned as it is; a cold one is refolded in
+/// `oplog`-sized pages. Both read the end and the digest from the same snapshot, so the pair is
+/// consistent; the caller stores it with [`remember`] once it has proven the end is still current.
+pub fn digest_at(conn: &Connection, account: &str, scope: &str, window: Option<i64>) -> anyhow::Result<(i64, Digest)> {
+    let cutoff = if scope.starts_with("space:") { window.unwrap_or(FULL) } else { FULL };
+    let seq = oplog::max_seq(conn, scope)?;
+    match cached_in(conn, account, scope, cutoff)? {
+        Some(digest) => {
+            metrics::get().digests_cached.fetch_add(1, Relaxed);
+            Ok((seq, digest))
+        }
+        None => {
+            metrics::get().digests_recomputed.fetch_add(1, Relaxed);
+            Ok((seq, visibility::visible_digest_in(conn, account, scope, window)?))
+        }
+    }
+}
+
+/// Store a digest the caller computed itself at the scope's current end, when no current row is
+/// there (the catch-up handoff: a cold digest refolded outside the writer). It never overwrites a
+/// current row, so it cannot make a warm cache colder or staler.
+pub fn remember(
+    conn: &Connection,
+    account: &str,
+    scope: &str,
+    window: Option<i64>,
+    digest: Digest,
+) -> anyhow::Result<()> {
+    let cutoff = if scope.starts_with("space:") { window.unwrap_or(FULL) } else { FULL };
+    if cached_in(conn, account, scope, cutoff)?.is_some() {
+        // This device asked for this cutoff: it must outlive the pair's other windows.
+        if cutoff != FULL {
+            touch(conn, account, scope, cutoff)?;
+        }
+        return Ok(());
+    }
+    if conn.is_readonly("main")? || conn.pragma_query_value(None, "query_only", |r| r.get::<_, bool>(0))? {
+        return Ok(());
+    }
+    let seq = oplog::max_seq(conn, scope)?;
+    store(conn, account, scope, cutoff, &digest, seq)?;
+    if cutoff != FULL {
+        touch(conn, account, scope, cutoff)?;
+        evict(conn, account, scope)?;
+    }
+    Ok(())
+}
+
+/// Mark one window row as used now. Recency is a per-pair counter (`used_at` = the pair's largest/// value plus one), so no clock or global state decides which cutoff goes; a read-only snapshot
 /// cannot record the use and simply leaves the order alone. The full row never needs one.
 fn touch(conn: &Connection, account: &str, scope: &str, window: i64) -> anyhow::Result<()> {
     if conn.is_readonly("main")? || conn.pragma_query_value(None, "query_only", |r| r.get::<_, bool>(0))? {
@@ -140,34 +188,74 @@ fn change_visibility_version(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether `o` may change what earlier ops someone can see: exactly the kinds [`before_project`]
-/// acts on, so fan-out can ask the same question (one list of such kinds, not two).
+/// Whether `o` may change which earlier ops someone can see (and so whether the witness moves and
+/// rows are dropped). Three questions used to share one answer, with three different safe
+/// defaults; they are separate now:
+///
+/// - [`scope_changing`]: may the op change which *scopes* an account holds (the fan-out index)?
+/// - this one: may it change which earlier ops are *visible* (the witness and the drop)?
+///
+/// It is narrowed to the kinds that can actually move a predicate input — including through the
+/// generic entity fold, which is why `space.set` stays (it refolds the space row, `roles` and all;
+/// see NOTES "Order-independent projectors"). The no-effect kinds listed below were proven unable
+/// to move any input, and each of them has a rule-table row saying why. Anything unrecognised in a
+/// space or channel stays risky until someone proves otherwise.
 pub(crate) fn visibility_changing(conn: &Connection, o: &Op) -> anyhow::Result<bool> {
     if !o.scope.starts_with("space:") {
+        // Account and server scopes are not read by a space predicate at all (follows, buckets,
+        // blocks, prefs, profiles, read marks and posts change views and notifications).
         return Ok(false);
     }
-    if o.kind.starts_with("space.") || o.kind.starts_with("channel.") {
-        return Ok(true);
+    match o.kind.as_str() {
+        // Predicate inputs, or rows a predicate reads, directly.
+        "space.create"
+        | "space.join"
+        | "space.leave"
+        | "space.set_role"
+        | "space.set_roles"
+        | "space.set_permission"
+        | "channel.create"
+        | "channel.set_permission"
+        | "space.delete"
+        | "space.restore" => Ok(true),
+        // The full space fold: names/settings, but also `roles` (NOTES, projectors).
+        "space.set" => Ok(true),
+        // Proven unable to move a predicate input, even through its own projector or the fold.
+        "space.set_sharing" | "channel.set" | "channel.archive" | "channel.unarchive" | "channel.delete"
+        | "channel.restore" | "message.delete" | "message.restore" | "message.poll_close" | "message.pin"
+        | "message.unpin" | "message.poll_tally" => Ok(false),
+        "message.send" | "message.forward" => {
+            // A completely new message without files cannot alter any old lookup. The indexed
+            // checks include all scopes, out-of-order reactions/edits, and threads before parents.
+            let id = o.entity().unwrap_or("");
+            let seq = o.seq.unwrap_or(i64::MAX);
+            Ok(!o.payload.get("attachments").and_then(|v| v.as_array()).is_none_or(|v| v.is_empty())
+                || conn
+                    .prepare_cached(
+                        "SELECT
+                    EXISTS(SELECT 1 FROM op WHERE entity_id=?1 AND seq<?2)
+                    OR EXISTS(SELECT 1 FROM op WHERE json_extract(payload,'$.message_id')=?1 AND seq<?2)
+                    OR EXISTS(SELECT 1 FROM op WHERE json_extract(payload,'$.target_id')=?1 AND seq<?2)
+                    OR EXISTS(SELECT 1 FROM op WHERE json_extract(payload,'$.parent_message_id')=?1 AND seq<?2)
+                    OR EXISTS(SELECT 1 FROM channel WHERE parent_message_id=?1)",
+                    )?
+                    .query_row(params![id, seq], |r| r.get::<_, bool>(0))?)
+        }
+        // An edit that changes the link set reaches an `attachment.create` in another space; a
+        // plain text edit moves no input.
+        "message.edit" => Ok(o.payload.get("attachments").is_some()),
+        // Any kind added later in a space: risky until proven.
+        _ => Ok(true),
     }
-    if matches!(o.kind.as_str(), "message.send" | "message.forward") {
-        // A completely new message without files cannot alter any old lookup. The indexed
-        // checks include all scopes, out-of-order reactions/edits, and threads before parents.
-        let id = o.entity().unwrap_or("");
-        let seq = o.seq.unwrap_or(i64::MAX);
-        return Ok(!o.payload.get("attachments").and_then(|v| v.as_array()).is_none_or(|v| v.is_empty())
-            || conn
-                .prepare_cached(
-                    "SELECT
-                EXISTS(SELECT 1 FROM op WHERE entity_id=?1 AND seq<?2)
-                OR EXISTS(SELECT 1 FROM op WHERE json_extract(payload,'$.message_id')=?1 AND seq<?2)
-                OR EXISTS(SELECT 1 FROM op WHERE json_extract(payload,'$.target_id')=?1 AND seq<?2)
-                OR EXISTS(SELECT 1 FROM op WHERE json_extract(payload,'$.parent_message_id')=?1 AND seq<?2)
-                OR EXISTS(SELECT 1 FROM channel WHERE parent_message_id=?1)",
-                )?
-                .query_row(params![id, seq], |r| r.get::<_, bool>(0))?);
-    }
-    Ok(o.kind.starts_with("message.")
-        && !matches!(o.kind.as_str(), "message.pin" | "message.unpin" | "message.poll_tally"))
+}
+
+/// Whether `o` may change which scopes an account holds, so the fan-out index must recompute it.
+/// Narrower than [`visibility_changing`] on purpose: only membership and a guest's channel
+/// override add or remove a `scope_access` row (`space.create` adds the owner's), and a permission
+/// or edit op is not worth a `scopes_of` query per connected account.
+pub(crate) fn scope_changing(o: &Op) -> bool {
+    o.scope.starts_with("space:")
+        && (o.kind.starts_with("space.") || matches!(o.kind.as_str(), "channel.set_permission"))
 }
 
 /// Called after insertion but BEFORE changing projections, in the same accept savepoint.
@@ -241,9 +329,17 @@ fn invalidate(conn: &Connection, o: &Op) -> anyhow::Result<usize> {
                 (Some("account"), Some(account)) => for_account(account)?,
                 _ => for_members()?,
             },
-            // Visibility reads no field of these (`kind` is create-only and the rest are names,
-            // settings, colours and the sharing policy, which is a view/notification rule).
-            "space.set" | "space.set_sharing" => 0,
+            // A rename (and icon, colour, description, settings) runs the full entity fold of the
+            // space, which recomputes every space column - including `roles`, a visibility input.
+            // The role projectors now agree with that fold in any arrival order, so nothing should
+            // move; but a refold is exactly where a future space column that visibility reads
+            // would appear, so the members' rows go. A rename is rare, so this costs nothing
+            // measurable. (Astra's finding: before the narrowing, this conservative drop is what
+            // hid the arrival-order role bug.)
+            "space.set" => for_members()?,
+            // The sharing policy is a view/notification rule, never a predicate, and its own
+            // projector keeps per-field clocks.
+            "space.set_sharing" => 0,
             // `space.create` (and anything a later kind adds): the space row itself decides whether
             // this space's items are visible at all, to members, the owner and guests alike.
             _ => everywhere()?,
@@ -258,19 +354,33 @@ fn invalidate(conn: &Connection, o: &Op) -> anyhow::Result<usize> {
                 (Some("account"), Some(account)) => for_account(account)?,
                 _ => for_members()?,
             },
+            // Proved to change no visibility input (NOTES' rule table); listed one by one so a
+            // kind added later falls through to `everywhere` until someone proves it safe.
             // `channel.set` cannot change `space_id`/`kind`/`parent_message_id`/`special`
             // (create-only, refused by `op::validate`), and no predicate reads `archived_at` or
             // `deleted_at`, so renames, settings, archive, unarchive and delete/restore change
             // nothing.
-            _ => 0,
+            "channel.set" | "channel.archive" | "channel.unarchive" | "channel.delete" | "channel.restore" => 0,
+            _ => everywhere()?,
         }
-    } else if kind == "message.edit" && o.payload.get("attachments").is_some() {
-        // The link set changes, and the `attachment.create` op it reaches can be in another space.
-        everywhere()?
+    } else if kind.starts_with("message.") {
+        match kind {
+            // A message links files whose `attachment.create` op can live in another space, and an
+            // op accepted earlier while its target was unknown can name this message from another
+            // space (`backfill_for_public_send`, `foreign_space`).
+            "message.send" | "message.forward" => everywhere()?,
+            "message.edit" if o.payload.get("attachments").is_some() => everywhere()?,
+            // Proved to change no visibility input: the structural fields `visibility.rs` reads —
+            // `visibility`, `channel_id`, `received_at`, `account_id`, a thread's parent — are
+            // create-only, the text is not read, and no predicate reads `deleted_at` or a poll's
+            // state. Listed one by one; anything new drops everywhere.
+            "message.edit" | "message.delete" | "message.restore" | "message.poll_close" | "message.pin"
+            | "message.unpin" | "message.poll_tally" => 0,
+            _ => everywhere()?,
+        }
     } else {
-        // The rest of `message.*` (edit without `attachments`, delete, restore, poll_close): the
-        // structural fields `visibility.rs` reads — `visibility`, `channel_id`, `received_at`,
-        // `account_id`, a thread's parent — are create-only, and no predicate reads `deleted_at`.
+        // Not a space- or message-scoped op: no space predicate reads it (follows, buckets,
+        // blocks, prefs and account/profile ops change views and notifications, not predicates).
         0
     })
 }

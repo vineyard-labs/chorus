@@ -27,7 +27,7 @@ use crate::{blobs, db, ingest, now_ms, oplog};
 
 mod http;
 mod jobs;
-mod paged;
+pub(crate) mod paged;
 mod queue;
 mod reads;
 mod sync;
@@ -292,7 +292,6 @@ impl Shared {
     fn sockets(&self) -> std::sync::MutexGuard<'_, Sockets> {
         self.sockets.lock().unwrap_or_else(|e| e.into_inner())
     }
-
     fn session_ttl(&self) -> i64 {
         self.cfg.limits.session_days as i64 * 86_400_000
     }
@@ -300,5 +299,40 @@ impl Shared {
     fn epoch(&self, conn: &Connection) -> String {
         let e = db::meta(conn, "epoch").ok().flatten().unwrap_or_else(|| "1".into());
         format!("{}:{e}", self.instance_id)
+    }
+}
+
+/// A test's own data directory, deleted when it is dropped — pass or fail. Declare it before
+/// whatever opens the database inside it, so it is dropped last; `Drop` retries briefly because
+/// Windows will not delete a file a connection still holds.
+#[cfg(test)]
+pub(crate) struct TestDir(std::path::PathBuf);
+
+#[cfg(test)]
+impl TestDir {
+    pub(crate) fn new(prefix: &str) -> Self {
+        let root =
+            std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let path = root.join(format!("{prefix}-{}-{:016x}", std::process::id(), rand::random::<u64>()));
+        std::fs::create_dir_all(&path).expect("test data directory");
+        Self(path)
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        for _ in 0..250 {
+            match std::fs::remove_dir_all(&self.0) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Ok(()) => return,
+            }
+        }
+        eprintln!("test left {} behind: a file in it is still open", self.0.display());
     }
 }

@@ -487,6 +487,36 @@ pub fn visible_digest_in(conn: &Connection, account: &str, scope: &str, window: 
     digest
 }
 
+/// The digest of the ops in `(after, to]`: the bounded delta the catch-up handoff adds to a base
+/// computed outside the writer. Reads in [`filtered_digest`]'s pages, so memory stays one page.
+pub fn digest_between(
+    conn: &Connection,
+    account: &str,
+    scope: &str,
+    window: Option<i64>,
+    after: i64,
+    to: i64,
+) -> anyhow::Result<Digest> {
+    let mut digest = Digest::default();
+    let space = scope.strip_prefix("space:").unwrap_or_default();
+    let mut cursor = after;
+    while cursor < to {
+        let page: Vec<Op> =
+            oplog::scope_after(conn, scope, cursor, 1000)?.into_iter().filter(|o| o.seq.unwrap_or(0) <= to).collect();
+        let Some(last) = page.last().and_then(|o| o.seq) else { break };
+        let part = visible_page(conn, account, space, &page, window)?;
+        for (total, part) in digest.xor.iter_mut().zip(part.xor) {
+            *total ^= part;
+        }
+        digest.count += part.count;
+        cursor = last;
+        if page.len() < 1000 || cursor >= to {
+            break;
+        }
+    }
+    Ok(digest)
+}
+
 fn filtered_digest(conn: &Connection, account: &str, scope: &str, window: Option<i64>) -> anyhow::Result<Digest> {
     let mut digest = Digest::default();
     let mut cursor = 0;
