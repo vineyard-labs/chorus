@@ -123,6 +123,12 @@ member and refuses it, never as the copy's prototype. `$s` is an integer of any 
 `bad_envelope` (`envelope_check_version_fraction`). An integer-valued float is that integer, since
 a JS reader keeps no trace of it once parsed and core's writers never write one.
 
+The number rule is about every leaf, not the root: a fraction, an integer above 2⁵³ − 1 or negative
+zero inside a list or an object is `bad_input` too (`envelope_seal_nested_float_refused`,
+`_nested_big_int_refused`, `_nested_negative_zero_refused`). A nested `1000.0` or `1e3` is refused
+by core, which reads the token, and cannot be by a browser, which sees only `1000` after
+`JSON.parse`; that case is a Rust unit test rather than a vector.
+
 A key that is not 32 bytes is `bad_length` everywhere a key is an argument, before any crypto and
 never as `no_key` or `open_failed`: a held key (`envelope_open_key16`), a wrap key
 (`wrap_unwrap_key16`), `Kmac` (`mac_key16`) and the secret a kid is taken of (`kid_secret_short`).

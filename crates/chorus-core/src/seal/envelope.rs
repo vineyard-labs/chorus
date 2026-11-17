@@ -216,7 +216,21 @@ fn check_value(v: &Value, depth: usize) -> Result<()> {
         Value::Null | Value::Bool(_) | Value::String(_) => Ok(()),
         Value::Number(n) if is_canonical_number(n) => Ok(()),
         Value::Number(n) => Err(Error::BadInput(format!("{n} is not an integer in ±(2^53 - 1)"))),
-        _ => containers(v, depth),
+        // every member is a value of its own, checked by this same rule: delegating to the
+        // depth-only walk left a number nested in an array or an object unchecked, so a float or a
+        // 2^53 could be sealed here and refused by every other reader (F1 of the second review)
+        Value::Array(xs) => {
+            if depth >= MAX_DEPTH {
+                return Err(too_deep());
+            }
+            xs.iter().try_for_each(|x| check_value(x, depth + 1))
+        }
+        Value::Object(o) => {
+            if depth >= MAX_DEPTH {
+                return Err(too_deep());
+            }
+            o.values().try_for_each(|x| check_value(x, depth + 1))
+        }
     }
 }
 
@@ -391,5 +405,24 @@ mod tests {
         assert!(canonical_value(&json!(9_007_199_254_740_991u64)).is_ok());
         assert!(canonical_value(&json!(-9_007_199_254_740_991i64)).is_ok());
         assert_eq!(canonical_value(&json!(9_007_199_254_740_991u64)).unwrap(), "9007199254740991");
+    }
+
+    #[test]
+    fn canonical_value_refuses_a_bad_number_nested_anywhere() {
+        // the rule is about every leaf, not the root: a number inside an array or an object is
+        // refused by the same check (a regression once delegated to the depth-only walk)
+        for bad in [
+            json!([1.5]),
+            json!({"a": 9_007_199_254_740_992u64}),
+            json!({"a": -0.0}),
+            json!({"a": [1000.0]}),
+            json!({"a": {"b": [1e3]}}),
+            json!([[[-1.5]]]),
+        ] {
+            assert_eq!(canonical_value(&bad).unwrap_err().code(), "bad_input", "{bad}");
+        }
+        // and the nested integers every platform reproduces still pass
+        assert_eq!(canonical_value(&json!({"a": [1, -2, null]})).unwrap(), r#"{"a":[1,-2,null]}"#);
+        assert!(canonical_value(&json!({"a": [9_007_199_254_740_991u64]})).is_ok());
     }
 }
