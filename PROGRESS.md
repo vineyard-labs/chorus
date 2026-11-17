@@ -95,6 +95,7 @@ Deployed 2026-11-06; the live-DB audit found nothing. Left: the
 - [~] G3 Incremental digests per (scope, account), fan-out indexed by scope, bounded socket queue with paged catch-up, streamed blob downloads, concurrent pushes with a timeout; G1's numbers recorded again.
 - [ ] G4 Offsite encrypted backups with a monthly restore check (D-165); per-account file quotas, disk alarm, `LimitNOFILE`, account suspension (D-167).
 - [ ] G5 Cold archive for superseded read marks and prefs (D-166): `scope.compact`, `archive/ops-<year>.db`, rebuild equality.
+- [ ] G6 Cold blob tier in S3-compatible storage (R2) for large and old files, server-side encryption before E, signed redirects for sealed files (D-168).
 
 ### REVISIT — track E encryption (R10)
 
