@@ -734,7 +734,8 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   down: each root record on the way checks out (above) with the root its `prev` opened, its `mac`
   covering the `mac` of the record it walks to next, and the walk ends at exactly the root it
   holds: the same epoch, kid and `mac` as the device's own copy. Then it adopts c, and with it every root
-  between; it needs no wrap of those.
+  between; it needs no wrap of those. A recovering device, while it keeps the recovery secret it
+  opened (§5.7 steps 4 and 5), takes a newer root the same way by a wrap to the recovery key.
 - **Only an adopted root pins its epoch.** A device knows each root it has adopted since the last
   reset by its epoch, kid and `mac` (what it keeps: "A device's first root", below), reads a root's
   roster and `revoked` only from its own copy, and never adopts another record of an epoch it has
@@ -746,24 +747,39 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   counts under that root only. A proposal the device recorded is its root of that epoch only once
   it knows it was applied (above).
 - **A root the device cannot place stops its writes.** Let a be the newest root a device has
-  adopted. A root record of its account that the server shows it is **placed** when it is the
-  device's own copy of that epoch (same kid and `mac`), or is its own unsettled proposal (same
-  epoch, kid and `mac`: then applied, above), or is newer than a and the device takes it as above.
-  Every other root record stops the device:
-  - at an epoch it has adopted (c < a, or c = a), any record with another kid or another `mac`,
-    whether or not the device can open it or check it out;
+  adopted, and r the epoch its chain starts at: the root whose `prev` is null that it reached
+  when it got its first root, or the reset it made (1 when its chain starts at setup; "A
+  device's first root", below). A root record of its account that the server shows it is
+  **placed** when it is below r (c < r: history from before the reset its chain starts at, which
+  it never adopts or reads and which stops nothing), or is the device's own copy of that epoch
+  (same kid and `mac`), or is its own unsettled proposal (same epoch, kid and `mac`: then applied,
+  above), or is newer than a and the device takes it as above. A record's epoch is in its
+  statement, which `self`, `chain` and `mac` cover, so no genuine root of the device's chain can
+  be shown as one below r; and every root since a reset has an epoch above it, because a reset is
+  written at the newest applied epoch plus one (§5.9 step 3). Every other root record stops the
+  device:
+  - at an epoch it has adopted (r ≤ c ≤ a), any record with another kid or another `mac`, whether
+    or not the device can open it or check it out;
   - at a newer epoch (c > a), a record it cannot take: no wrap to it and no `key.wrap` to it (it
-    was left out), a wrap that does not open, a record that does not check out, or a `prev` walk
-    that reaches a root other than its own copy of that epoch;
-  - a `reset` root (below).
+    was left out), a wrap that does not open, a record that does not check out, a `prev` walk
+    that reaches a root other than its own copy of that epoch, or a `reset` root (it has no
+    `prev`, below).
 
   An honest server applies one root per epoch and shows a device every root, so there the only
-  device ever stopped is one left out of a rotation, whose writes it would refuse `stale_key`
-  anyway; every other case is the server showing a fork, and the device cannot tell which side is
-  genuine without the person. A stopped device reads as before but seals nothing, writes no key
+  devices ever stopped are one left out of a rotation, whose writes it would refuse `stale_key`
+  anyway, and an old device a reset signs out (§5.9 step 4); the records from before the reset a
+  device's chain starts at are history, not a stop. Every other case is the server showing a fork,
+  and the device cannot tell which side is genuine without the person. The operator can stop any
+  device this way by showing it a record it cannot place; that costs the device its writes until
+  the person approves it, which the operator could cost it anyway by refusing its pushes. A stopped device reads as before but seals nothing, writes no key
   record and no root, and pushes nothing it has not already pushed (it keeps it, to seal again
   under the root it is given), nor its proposal again; it never adopts the record that stopped it and reads nothing from
-  it. It publishes an approval tag (drawing a new code, §4.9) and shows "Approve this device on
+  it. It still takes newer roots by `prev` as above, and one write is allowed: a device whose first
+  root e came from a Link writes, once, its Link's bootstrap records, its own `key.device` under
+  e with `link` and a `key.wrap` of `RKₑ` to itself (§5.2 step 5), whatever stopped it, and
+  nothing else. They disclose nothing (its public seal key, and a wrap to itself of the root the
+  person's Link vouched for, which it already holds), and they are the only way the Link's maker
+  can tell it from a device the operator made and add it under the newer root. It publishes an approval tag (drawing a new code, §4.9) and shows "Approve this device on
   your other device" (§5.1 step 7). It is released once every record that stopped it is placed or
   settled. A device that was only left out is released when it takes, by `prev`, a root at least
   as new as the one it lacked, from its adder adding it again (below) or from an approval,
@@ -809,7 +825,8 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
 - **No device ever wraps a root to a name revoked** by a root on its chain since the last reset,
   whatever the server says is active.
 - **A device never adopts a `reset` root by itself.** One that holds a root and sees a `reset`
-  root (which it cannot link to its own by `prev`) lists "This account may have been started over
+  root newer than it (which it cannot link to its own by `prev`; one below the start of its own
+  chain is history, above) lists "This account may have been started over
   on another device" under Sync issues and stops writing as for any root it cannot place (above).
   A real reset signs it out on the server (§5.9) soon after; a false one, which only the operator
   can make, costs it writes until the person approves it, which the operator could cost it anyway
@@ -1112,7 +1129,9 @@ and that no root on its chain revokes, a new record and wrap under that root (§
 counting as its own every device whose `key.device`, under any root it has adopted since the last
 reset, carries a `link` that verifies under a link key it keeps; never a wrap
 to a revoked name, and no record written again after a rotation. A device stopped by a root it
-cannot place (§4.2) writes nothing that is due until it is released. Stages 2 and 3 add, not signed
+cannot place (§4.2) writes nothing that is due until it is released; a linked device's own
+bootstrap records (its `key.device` with `link` and its wrap to itself, §5.2 step 5) are not
+`keys::due`'s and are the one write a stopped device makes. Stages 2 and 3 add, not signed
 off: new epochs; grants to authenticated members that have none; card rewrites; after a root
 change, whatever is not yet stated under the new root (§4.11); values whose authenticated
 audience changed and that the device which changed it didn't finish resealing. It never adds a member,
@@ -1711,7 +1730,9 @@ once per sign-out.
    (§4.2); meanwhile, and in case D1 was the device signed out, D2 publishes an
    approval tag (`PUT /devices/seal-key` again) and asks to be approved (§5.1 step 7). Whichever
    comes first gives it the newest root, which it adopts by `prev` down to `RKₑ`. D2 writes its
-   `key.device` under e even when it already sees a newer root: that record, read with the link
+   `key.device` under e and its wrap to itself even when it already sees a newer root that stops
+   its writes (it was left out of it): these two records, once, are the one write a stopped device
+   makes (§4.2, "A root the device cannot place"), and nothing else. That record, read with the link
    key, is the only way D1 can tell D2 from a device the operator made, and once e + 1 is applied
    no rotation counts a record under e (§4.2). A link with a `k` part tells D2 the account is
    sealed, so even when the server's answer has no `link` D2 writes nothing plain (step 6, §9.2).
@@ -1891,14 +1912,20 @@ once per sign-out.
    by a newer one" and adopts nothing. A `reset` root newer than the root so reached means the
    same: a reset revokes every earlier recovery key (§5.9).
 4. It adds itself under that root: `key.device` for itself and a `key.wrap` to itself (§4.2). It
-   is then the device that added itself; if a rotation it had not seen leaves it out, it is
-   approved with a code or recovers again.
+   is then the device that added itself. Until that `key.device` is applied it keeps the recovery
+   secret it opened, and takes a newer root by a wrap to the recovery key as by a wrap to itself
+   (§4.2): a rotation made meanwhile by a device that had not seen it is wrapped to the code key,
+   which is in every roster until a root revokes it, so the device moves to that root and writes
+   its `key.device` and wrap under it instead, never stopped as left out. A rotation that revokes
+   the code (a new one made at a sign-out) leaves it out: the code it used was replaced, and it is
+   approved with a code or recovers with the new one. Once its `key.device` is applied, if a
+   rotation it had not seen leaves it out, it is approved with a code or recovers again.
 5. It asks "Sign out your other devices?" (on by default after an admin invite, when they are
    presumably lost); yes, once step 4's `key.device` is applied (so the device is an addition
    under its root and in the new roster, §4.2), runs §5.6 steps 1, 2 and 6 with `reason: recovery`, so recovery ends
    with a new root whose roster is this device, the recovery keys and the devices not signed
    out (stages 2 and 3 add their steps). It is one proposal (§4.2), with the opened recovery
-   secret kept beside it while the proposal is unsettled. The device ends no session before its
+   secret kept beside it, beyond step 4, while the proposal is unsettled. The device ends no session before its
    own root is applied, so it never signs out a device that holds a root newer than its own. A
    `conflict` leaves the proposal unsettled (§4.2): the device signs nobody out, takes the root of
    that epoch by a wrap to itself or to the recovery key, or else asks to be approved, and the
