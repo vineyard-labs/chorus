@@ -48,7 +48,7 @@ struct Inner {
     objects: Mutex<BTreeMap<String, ObjectMeta>>,
     uploads: Mutex<BTreeMap<String, Upload>>,
     fail_part_once: Mutex<Option<u32>>,
-    fail_complete_once: Mutex<Option<(String, u32)>>,
+    fail_complete_once: Mutex<Option<(String, String, u32)>>,
     page_size: AtomicUsize,
     echo_next_error: Mutex<Option<String>>,
     requests: AtomicUsize,
@@ -149,7 +149,14 @@ impl StandIn {
 
     /// Answer the next `times` completions that way (a retry consumes one each).
     pub fn fail_complete_times(&self, times: u32, code: &str) {
-        *self.inner.fail_complete_once.lock().unwrap() = Some((code.to_string(), times));
+        *self.inner.fail_complete_once.lock().unwrap() =
+            Some((code.to_string(), "completion failed while assembling".into(), times));
+    }
+
+    /// Answer the next completion with a 200 and an `<Error>` whose message is `message` (a service
+    /// echoing what it was sent).
+    pub fn fail_complete_message_once(&self, code: &str, message: &str) {
+        *self.inner.fail_complete_once.lock().unwrap() = Some((code.to_string(), message.to_string(), 1));
     }
 
     pub fn empty_complete_once(&self) {
@@ -329,8 +336,8 @@ async fn handle(
                 let mut slot = inner.fail_complete_once.lock().unwrap();
                 let mut fail = None;
                 let mut clear = false;
-                if let Some((code, remaining)) = slot.as_mut() {
-                    fail = Some(code.clone());
+                if let Some((code, message, remaining)) = slot.as_mut() {
+                    fail = Some((code.clone(), message.clone()));
                     *remaining -= 1;
                     clear = *remaining == 0;
                 }
@@ -339,11 +346,11 @@ async fn handle(
                 }
                 fail
             };
-            if let Some(code) = fail {
+            if let Some((code, message)) = fail {
                 if code.is_empty() {
                     return (StatusCode::OK, String::new()).into_response();
                 }
-                return (StatusCode::OK, xml_error(&code, "completion failed while assembling")).into_response();
+                return (StatusCode::OK, xml_error(&code, &message)).into_response();
             }
             let Some(upload) = inner.uploads.lock().unwrap().remove(&upload_id) else {
                 return (StatusCode::NOT_FOUND, xml_error("NoSuchUpload", "no such upload")).into_response();

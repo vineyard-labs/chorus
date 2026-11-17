@@ -1106,3 +1106,22 @@ async fn no_check_before_an_upload_and_a_failed_check_is_retried_next_night() {
     assert!(state.last_check_at.is_none(), "a failed check does not silence the next night");
     assert!(offsite::check_due(&cfg, chorus_server::now_ms()).await);
 }
+
+#[tokio::test]
+async fn a_completion_error_that_echoes_credentials_is_scrubbed() {
+    let stand = StandIn::start().await;
+    let token = "completion-token-11bb";
+    let s3 = S3::new(&config(&stand.base), Credentials::new(ACCESS_KEY, SECRET, Some(token.into()))).unwrap();
+    let key = "chorus/server-1/echo-complete.age";
+    let upload = s3.create_multipart(key, "application/octet-stream").await.unwrap();
+    let etag = s3.upload_part(key, &upload, 1, payload(100, 1)).await.unwrap();
+    // S3 sends 200 then an <Error> body, and this one echoes what it was sent.
+    stand.fail_complete_message_once("AccessDenied", &format!("the secret {SECRET} and the token {token} are wrong"));
+    let error = s3.complete_multipart(key, &upload, &[(1, etag)]).await.unwrap_err();
+    let text = format!("{error}|{error:?}");
+    assert!(!text.contains(SECRET), "the secret leaked: {text}");
+    assert!(!text.contains(token), "the session token leaked: {text}");
+    assert!(text.contains("<redacted>"), "{text}");
+    assert!(text.contains("AccessDenied"), "the code still explains the failure: {text}");
+    assert_eq!(stand.open_uploads(), 0, "a failed completion aborts the upload");
+}

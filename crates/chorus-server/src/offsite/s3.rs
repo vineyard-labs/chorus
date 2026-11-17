@@ -259,6 +259,18 @@ impl S3 {
     }
 
     /// Replace the secret with `<redacted>`, in case a service ever echoes what it was sent.
+    /// Scrub a final error, so a message a service echoed cannot carry a credential even after it
+    /// was formatted into the detail (200+`<Error>`, a refused body, an XML text).
+    fn scrub_error(&self, error: S3Error) -> S3Error {
+        match error {
+            S3Error::Status { status, detail } => S3Error::Status { status, detail: detail.map(|d| self.scrub(d)) },
+            S3Error::Refused(text) => S3Error::Refused(self.scrub(text)),
+            S3Error::Xml(text) => S3Error::Xml(self.scrub(text)),
+            S3Error::Http(text) => S3Error::Http(self.scrub(text)),
+            other => other,
+        }
+    }
+
     fn scrub(&self, text: String) -> String {
         let mut text = text;
         for secret in [self.credentials.secret_text(), self.credentials.session_token_text().unwrap_or_default()] {
@@ -275,10 +287,13 @@ impl S3 {
         }
         let status = response.status().as_u16();
         let body = self.scrub(response.text().await.unwrap_or_default());
-        let detail = error_code(&body).or_else(|| {
-            let trimmed = body.trim();
-            (!trimmed.is_empty()).then(|| trimmed.chars().take(300).collect::<String>())
-        });
+        let detail = error_code(&body)
+            .or_else(|| {
+                let trimmed = body.trim();
+                (!trimmed.is_empty()).then(|| trimmed.chars().take(300).collect::<String>())
+            })
+            // scrub the final message too: a service may echo what it was sent in a code or message
+            .map(|detail| self.scrub(detail));
         Err(S3Error::Status { status, detail })
     }
 
@@ -414,8 +429,8 @@ impl S3 {
                     .await?;
                 // S3 documents a 200 whose body is an error: the headers go out before the object
                 // is assembled, so the answer is the body, not the status.
-                let body = response.text().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))?;
-                completion_result(&body)
+                let body = self.scrub(response.text().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))?);
+                completion_result(&body).map_err(|error| self.scrub_error(error))
             })
             .await;
         if let Err(error) = &result {
