@@ -599,6 +599,41 @@ time", §5.9 step 3, §11.2's stage 1 list. In particular: whether anything the 
 still makes a device tell the person to throw away a code that the account's other devices need,
 and whether a recovering device can still end up neither in a roster nor able to add itself.
 
-## Stage 1’s round 8 re-review
+## Stage 1's round 8 re-review
 
-Round 9 draft, incomplete and uncommitted. A1: reset paper waits for confirmation (§5.9). A2: confirmation proves one other existing or newly joined holder (§4.2). Hydrogen: roster OR applied addition for recovery readiness (§5.7); message scope and winner code clarified (§4.2). D-342 word list (§4.9), D-343 sealed time zone (§2.3), D-344 web passphrase (§4.10), D-347 README (§1.4) drafted. Needs consistency pass, exact decision-row amendments, fixtures moved into §11.2, section-boundary review, and separate group commits. API/projection checks passed; verify --changed selected inherited branch code and failed because Windows SDK headers are absent in this shell. Do not treat as reviewed or complete.
+Revised (round 9), awaiting a short re-review. Design revision by GPT-6.1 Sol, 2026-11-17,
+from Astra’s `stage1-r8-astra.md` and Hydrogen’s `stage1-r8-h.md` in
+`F:/DunBuild/revisit-scratch/reviews/`. Both reports were read in full. This closes their
+reported cases in the design; it does not claim implementation or independent sign-off.
+
+| Item | Resolution | Sections and decisions |
+| --- | --- | --- |
+| A1, breaks the claim: starting a reset over destroys the earlier paper on a fabricated applied answer | Keep the earlier paper through applied and restart; only replacement confirmation or approval dropping the earlier reset permits disposal. Stored R1 / falsely applied R2 case specified. | §4.2 message scope, §5.9 step 3, §11.2 reset.json; D-320, D-336 |
+| A2, weakens: confirmation is described as all other devices catching up | Message says “Another of your devices has built on this change”. Any subset of existing or newly joined devices may confirm while others stay split. Rule unchanged. | §4.2 Confirmed, §5.7, §11.2 proposal.json; D-322, D-336 |
+| Hydrogen 1, will not build: newest root has roster membership but no own key.device | Readiness is roster membership OR own applied key.device under newest root; erase only when readiness AND step 5 applied or declined. Own step-5 root and another device’s successor both count; recovery-key-only adoption still adds itself first. | §4.2 rotation, §5.7 steps 4–5, §11.1, §11.2 adopt.json; D-321, D-323 |
+| Hydrogen 2, wording: setup/reset have no previous code; code-only changes claim sign-outs | Scope previous/both-paper instructions to actual replacements (including reset started over); parameterize all status/approval messages by proposal kind. | §4.2, §5.7, §11.2 proposal.json; D-320, D-336, D-337 |
+| Hydrogen 3, wording: losing code proposal tells person to keep revoked old code | Inspect adopted newest recovery roster: keep winner’s code or its newest replacement, not revoked C1; discard own losing C3. | §4.2 message scope, §5.7, §11.2 proposal.json; D-320, D-337 |
+| Owner D-342 | Twelve BIP-39 English words, pinned list hash, 128-bit secret unchanged; mnemonic encoding only, not BIP-39 seed derivation. Four-bit checksum replaces former labelled 32-bit typo check; lazy setup/recovery screen. | §4.9, §5.1, §5.7, §11.2 recovery_code.json, §13.7 |
+| Owner D-343 | system.set.timezone sealed account-private under P. Devices compute local days/statistics; server stores and serves UTC intervals only. | §1.2, §2.2–§2.5, §7, §11.2 private.json, §13.11 |
+| Owner D-344 | Versioned encrypted web vault, PBKDF2-HMAC-SHA-256/600,000 with 16-byte salt, AES-256-GCM wrapping raw key bytes before non-extractable import; prompt on setup/fresh session. Forgotten passphrase uses approval or recovery. Reusable wherever the app cannot otherwise secure keys. Locked/restarted worker gets generic pushes. | §1.1, §1.3, §4.1, §4.10, §6.2, §11.2 web_vault.json, §13.12 |
+| Owner D-347 | README excerpt names only first contact; full threat list remains in §1.3. | §1.4, §13.22 |
+
+Departures: no protocol redesign. BIP-39 English and PBKDF2 vault parameters are concrete choices
+requested by the brief. The shorter checksum preserves secret entropy but has weaker typo detection,
+explicitly stated. Generic locked web notifications follow from the owner’s at-rest passphrase:
+keeping usable persistent worker keys would bypass it. §6.2 changes only that storage/unlock
+consequence; stage 2’s audience logic is unchanged. Original owner rows D-342/343/344/347 are
+copied verbatim from `t3/decisions-revisit-rearchitecture`.
+
+Relative to round 8: no root/MAC/signature/wrap/recovery-secret statement bytes or key-record
+server checks change. Recovery text/checksum vectors change; s and Krec do not. The timezone
+value moves from plain to a P envelope, and server statistics cease local-day aggregation.
+Device behavior changes paper-disposal messages, roster readiness and secret erasure; existing
+receipts retain their facts/confirmed flag, with no new wire field. Web local state becomes an
+encrypted vault with session-only handles. §11.2 specifies the new cases; no fixture code is
+implemented by this document-only task.
+
+Validation: `python scripts/api-check.py` and `python scripts/projection-check.py` pass before
+each commit. These are the only required checks for this task, per owner instruction. Review
+next: the reset paper path, split confirmation message, both roster-readiness paths, mnemonic
+encoding and checksum tradeoff, vault lifecycle, timezone routing and all §11.2 additions.

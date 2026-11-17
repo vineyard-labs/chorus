@@ -132,6 +132,10 @@ cannot read it in the database, the backups, the logs, push payloads or exports.
 operator could still come to read it is an active step against particular devices, not a quiet
 look at stored data."
 
+On the web, a stolen browser profile holds passphrase-encrypted keys (§4.10, D-344).
+An unlocked session or a changed client build can use those keys; the passphrase protects
+the stored copy, not a running app.
+
 Those steps, without changing an app:
 
 1. **The lists at first sealing.** When an account or a chat is first sealed, its followers,
