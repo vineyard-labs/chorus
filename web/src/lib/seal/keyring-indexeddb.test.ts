@@ -238,13 +238,24 @@ describe('the IndexedDB keyring', () => {
     expect(stored?.exchange.spki).toEqual(device.exchange.spki);
     expect(stored?.exchange.privateKey.extractable).toBe(false);
 
+    // a device record another writer left with all-zero SPKI bytes is a cache miss, not a device
+    const other = await openDB(KEYRING_DB, KEYRING_VERSION);
+    try {
+      await other.put('device', { exchange: { ...device.exchange, spki: new Uint8Array(91) }, signing: device.signing }, 'device');
+    } finally {
+      other.close();
+    }
+    expect(await keyring.getDevice()).toBeUndefined();
+
     await keyring.putPin('a2', { account: 'a2', kid: 'abc' });
     expect(await keyring.getPin('a2')).toEqual({ account: 'a2', kid: 'abc' });
 
     await keyring.markSealed('space:s1');
     expect(await keyring.isSealed('space:s1')).toBe(true);
 
-    // eraseAll takes every store with it
+    // eraseAll takes every store with it; the device record was overwritten with a corrupt one, so
+    // put the good one back first (the store keeps what it is given) and then erase everything
+    await keyring.putDevice(device);
     await keyring.erase();
     expect(await keyring.getDevice()).toBeUndefined();
     expect(await keyring.getPin('a2')).toBeUndefined();

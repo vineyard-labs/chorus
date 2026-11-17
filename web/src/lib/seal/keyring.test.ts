@@ -113,10 +113,12 @@ it('sends the original records and ids to the database after its connection open
     kids[0] = 'other';
     connect(db);
     await Promise.all(pending);
-    const stored = await Promise.all(put.mock.results.map(({ value }) => value));
-    expect(stored[0]).toMatchObject({ role: 'root', key: { kid: key.kid } });
-    expect(stored[1]).toMatchObject({ exchange: { publicPoint: point } });
-    expect(stored[2]).toEqual({ chain: ['first'] });
+    // by store, not by call order: the device record's pair check awaits before its put
+    const values = await Promise.all(put.mock.results.map(({ value }) => value));
+    const stored = Object.fromEntries(put.mock.calls.map(([store], i) => [store, values[i]]));
+    expect(stored.keys).toMatchObject({ role: 'root', key: { kid: key.kid } });
+    expect(stored.device).toMatchObject({ exchange: { publicPoint: point } });
+    expect(stored.pins).toEqual({ chain: ['first'] });
     expect(get).toHaveBeenCalledExactlyOnceWith(key.kid);
   } finally {
     await closeKeysDb();
@@ -301,7 +303,7 @@ describe('a record that is not a held key is never stored or returned', () => {
     const backend = memoryBackend();
     const keyring = await openKeyring(backend);
     const real = { exchange: await generateExchangeKey(), signing: await generateSigningKey() };
-    expect(deviceRecords(real)).toBeDefined();
+    expect(await deviceRecords(real)).toBeDefined();
     // the same shapes with the private halves replaced by plain objects
     const plain = {
       exchange: { ...real.exchange, privateKey: {} },
@@ -335,5 +337,37 @@ describe('a record that is not a held key is never stored or returned', () => {
     // and a corrupt record already in the store is a miss
     backend.rawDevice(plain);
     expect(await keyring.getDevice()).toBeUndefined();
+  });
+
+  it('refuses public bytes that are not the keys beside them (§4.10, F1-3)', async () => {
+    const backend = memoryBackend();
+    const keyring = await openKeyring(backend);
+    const real = { exchange: await generateExchangeKey(), signing: await generateSigningKey() };
+    const other = { exchange: await generateExchangeKey(), signing: await generateSigningKey() };
+    // all-zero SPKI bytes: the encoding is 91 bytes, the point is not on P-256
+    const zeros = new Uint8Array(91);
+    for (const record of [
+      { exchange: { ...real.exchange, spki: zeros }, signing: real.signing },
+      { exchange: real.exchange, signing: { ...real.signing, spki: zeros } },
+      // an SPKI of another key beside this private half
+      { exchange: { ...real.exchange, spki: other.exchange.spki }, signing: real.signing },
+      { exchange: real.exchange, signing: { ...real.signing, spki: other.signing.spki } },
+      // the point of another key
+      { exchange: { ...real.exchange, publicPoint: other.exchange.publicPoint }, signing: real.signing },
+    ]) {
+      expect(await codeOf(() => keyring.putDevice(record as DeviceRecords))).toBe('bad_input');
+    }
+    // and a record put there by something else is a cache miss, never a device whose keys are wrong
+    for (const record of [
+      { exchange: { ...real.exchange, spki: zeros }, signing: real.signing },
+      { exchange: { ...real.exchange, spki: other.exchange.spki }, signing: real.signing },
+      { exchange: real.exchange, signing: { ...real.signing, spki: other.signing.spki } },
+    ]) {
+      backend.rawDevice(record);
+      expect(await keyring.getDevice()).toBeUndefined();
+    }
+    // the honest pair still passes
+    backend.rawDevice(real);
+    expect((await keyring.getDevice())?.exchange.spki).toEqual(real.exchange.spki);
   });
 });

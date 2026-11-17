@@ -23,6 +23,16 @@
 // and a test can pass an in-memory one (and `keyring-indexeddb.test.ts` runs the real one over
 // `fake-indexeddb`).
 
+import {
+  canonicalSpki,
+  ecdhX,
+  importExchangePublic,
+  importSigningPublic,
+  pointOfPublic,
+  signWith,
+  verifyWith,
+} from './crypto';
+import { bytesEqual } from './bytes';
 import { KEYRING_DB, closeKeysDb, openKeysDb, readKey, readKeys, storedKey, wantedKids } from './keyring-read';
 import type { KeyringStoreName, StoredKey } from './keyring-read';
 import type { Bytes } from './bytes';
@@ -160,10 +170,17 @@ function isBytes(value: unknown, length: number, first?: number): value is Bytes
 
 /**
  * The whitelisted device record, or `undefined` when `value` is not one: the two non-extractable
- * private handles with the algorithm and usage their half needs, and the public bytes beside them —
- * an uncompressed point for the exchange key and a canonical 91-byte SPKI for both.
+ * private handles with the algorithm and usage their half needs, and public bytes that are really
+ * the matching keys.
+ *
+ * The public halves are not just 91-byte arrays: each SPKI must be the one canonical P-256 encoding
+ * (the import refuses an off-curve point), the exchange point must be the point of the exchange
+ * SPKI, the exchange private key must belong to it (agreement by deriving with a fresh pair on both
+ * sides), and the signing private key must verify under the signing SPKI. None of that exports a
+ * private key. A record that fails any of it is not usable, so it is a cache miss (§4.10) rather
+ * than a device whose seals and signatures fail later.
  */
-export function deviceRecords(value: unknown): DeviceRecords | undefined {
+export async function deviceRecords(value: unknown): Promise<DeviceRecords | undefined> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const record = value as Record<string, unknown>;
   const exchange = record.exchange as Record<string, unknown> | undefined;
@@ -174,6 +191,7 @@ export function deviceRecords(value: unknown): DeviceRecords | undefined {
   if (!isBytes(exchange.spki, 91)) return undefined;
   if (!isPrivateKey(signing.privateKey, 'ECDSA', 'sign')) return undefined;
   if (!isBytes(signing.spki, 91)) return undefined;
+  if (!(await halvesBelong(exchange, signing))) return undefined;
   return {
     exchange: {
       privateKey: exchange.privateKey,
@@ -184,9 +202,41 @@ export function deviceRecords(value: unknown): DeviceRecords | undefined {
   };
 }
 
+/** The statement a device record's signing key is proved with: any fixed bytes will do. */
+const DEVICE_PROOF = new TextEncoder().encode('chorus-device-key/1');
+
+/**
+ * Whether each public half is a canonical SPKI on P-256 and belongs to the private half beside it.
+ * Nothing here reads a private key: the exchange halves are matched by ECDH (both sides of a fresh
+ * pair must agree) and the signing halves by a signature that must verify.
+ */
+async function halvesBelong(exchange: Record<string, unknown>, signing: Record<string, unknown>): Promise<boolean> {
+  try {
+    // the one canonical encoding, then the point: WebCrypto refuses an off-curve or malformed one
+    const exchangePublic = await importExchangePublic(canonicalSpki(exchange.spki as Bytes));
+    if (!bytesEqual(await pointOfPublic(exchangePublic), exchange.publicPoint as Bytes)) return false;
+    // d·E must equal e·Q: true only when Q is d·G, so the private half belongs to the public one
+    const ephemeral = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, [
+      'deriveBits',
+    ])) as CryptoKeyPair;
+    const [left, right] = await Promise.all([
+      ecdhX(exchange.privateKey as CryptoKey, ephemeral.publicKey),
+      ecdhX(ephemeral.privateKey, exchangePublic),
+    ]);
+    if (!bytesEqual(left, right)) return false;
+    // the signing half: a statement signed with the private key must verify under the SPKI
+    const signingPublic = await importSigningPublic(canonicalSpki(signing.spki as Bytes));
+    const signature = await signWith(signing.privateKey as CryptoKey, DEVICE_PROOF);
+    return verifyWith(signingPublic, DEVICE_PROOF, signature);
+  } catch {
+    // not a canonical point, not a key of that curve, not the pair it says: a corrupt cache record
+    return false;
+  }
+}
+
 /** The record to store, or `bad_input`. */
-function checkedDevice(records: unknown): DeviceRecords {
-  const stored = deviceRecords(records);
+async function checkedDevice(records: unknown): Promise<DeviceRecords> {
+  const stored = await deviceRecords(records);
   if (!stored) throw new SealError('bad_input');
   return stored;
 }
@@ -214,12 +264,18 @@ export function indexedDbBackend(): KeyringBackend {
       });
     },
     async putDevice(records) {
-      // checked, then copied (bytes included) before the first await
-      const snapshot = structuredClone(checkedDevice(records));
-      await (await openKeysDb()).put('device', snapshot, 'device');
+      // copied (bytes included) before the first await, then checked on that copy
+      let snapshot: unknown;
+      try {
+        snapshot = structuredClone(records);
+      } catch {
+        throw new SealError('bad_input');
+      }
+      const checked = await checkedDevice(snapshot);
+      await (await openKeysDb()).put('device', checked, 'device');
     },
     async getDevice() {
-      return deviceRecords(await (await openKeysDb()).get('device', 'device'));
+      return await deviceRecords(await (await openKeysDb()).get('device', 'device'));
     },
     async putPin(account, pin) {
       const snapshot = structuredClone(pin);
@@ -279,10 +335,10 @@ export async function openKeyring(backend: KeyringBackend = indexedDbBackend()):
       });
     },
     async putDevice(records) {
-      await backend.putDevice(checkedDevice(records));
+      await backend.putDevice(await checkedDevice(records));
     },
     async getDevice() {
-      return deviceRecords(await backend.getDevice());
+      return await deviceRecords(await backend.getDevice());
     },
     async putPin(account, pin) {
       if (typeof account !== 'string' || account.length === 0) throw new SealError('bad_input');
