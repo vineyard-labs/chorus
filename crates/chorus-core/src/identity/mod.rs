@@ -241,6 +241,11 @@ pub struct Prefs {
     /// `chat.hide_private`, on unless false (§9.6, D-155). It covers internal chats only.
     #[serde(default = "default_true")]
     pub hide_private: bool,
+    /// `identity.fronting_layers` (D-260): the layers whose members count as fronting. Absent (an
+    /// empty list) means today's Fronting and Co-conscious; an explicit `[]` is refused when
+    /// written (§3.2), so an empty list here is always "unset".
+    #[serde(default)]
+    pub fronting_layers: Vec<String>,
     /// `member_subsystem:<member>` → (group id or null, winning clock, winning op id). The fallback
     /// of §5.6/§3.6; an equal clock is broken by the smaller op id.
     #[serde(default, with = "pref_links")]
@@ -300,7 +305,23 @@ fn default_true() -> bool {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { hide_private: true, member_subsystem: BTreeMap::new(), chat_exclude: BTreeMap::new() }
+        Prefs {
+            hide_private: true,
+            fronting_layers: Vec::new(),
+            member_subsystem: BTreeMap::new(),
+            chat_exclude: BTreeMap::new(),
+        }
+    }
+}
+
+impl Prefs {
+    /// D-260: the layers whose members count as fronting; absent means Fronting and Co-conscious.
+    pub fn fronting_layers(&self) -> Vec<String> {
+        if self.fronting_layers.is_empty() {
+            vec!["front".to_string(), "cocon".to_string()]
+        } else {
+            self.fronting_layers.clone()
+        }
     }
 }
 
@@ -804,7 +825,8 @@ pub enum Reason {
 
 /// Resolve stages 1–3 for `cfg` at `m` (§1.3). Stage 4 is lazy (§1.7).
 pub fn resolve(cfg: &Config, m: &Moment<'_>) -> Resolution {
-    let presence = presence::resolve(&m.presence.system, &cfg.layer_follow, &cfg.locks, cfg.limit);
+    let fronting = cfg.prefs.fronting_layers();
+    let presence = presence::resolve(&m.presence.system, &cfg.layer_follow, &cfg.locks, cfg.limit, &fronting);
     let counted = expand::counted(cfg, presence.value(), m.at);
     Resolution { presence, counted }
 }

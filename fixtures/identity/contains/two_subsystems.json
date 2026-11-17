@@ -68,6 +68,24 @@
       },
       "expect": {
         "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "moss",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "here": [{ "member": "moss", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
           "edges": {
             "act": [

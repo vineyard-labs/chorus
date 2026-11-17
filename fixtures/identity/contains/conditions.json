@@ -51,6 +51,24 @@
       },
       "expect": {
         "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "garden",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "here": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
           "shown": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
           "present": {
@@ -135,6 +153,40 @@
       },
       "expect": {
         "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "garden",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "wren",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "here": [
             { "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] },
             { "member": "wren", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }

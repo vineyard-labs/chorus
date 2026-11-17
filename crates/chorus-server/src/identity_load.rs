@@ -23,6 +23,7 @@
 //! | `Config.types`, `.relations` | none: today's relation rows are v1 with no effects, and no Contains row exists, so containment comes from the `member_subsystem:` pref alone (§3.6) |
 //! | `Config.prefs.member_subsystem` | `pref` keys `member_subsystem:<member>`, device `''`: the value and `pref.hlc` (the winning clock) |
 //! | `Config.prefs.hide_private` | `pref` key `chat.hide_private`: `false` turns it off, anything else leaves it on (§9.6) |
+//! | `Config.prefs.fronting_layers` | `pref` key `identity.fronting_layers`, device `''`: the layer ids (D-260); absent means Fronting and Co-conscious |
 //! | `Config.prefs.chat_exclude` | `pref` keys `chat_exclude:<channel>` (§5.7; I1 never applies them) |
 //! | `Config.lineage`, `.layer_follow`, `.locks`, `.held` | none today: empty (I2/I3/I6) |
 //! | `Moment.presence` | a configured account: `front_system_cache` through `fronts::current`, refolded up to `at` from the account's front ops when any came later; a legacy account: `front_interval` rows live at `at`, as `System::legacy` |
@@ -79,6 +80,9 @@ pub fn load(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Loaded>
             let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
             if key == "chat.hide_private" {
                 prefs.hide_private = value.as_bool() != Some(false);
+            } else if key == "identity.fronting_layers" {
+                prefs.fronting_layers =
+                    value.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
             } else if key == "identity.limit" {
                 limit = value.as_u64().map(|n| n.clamp(1, 32) as u8).unwrap_or(DEFAULT_LIMIT);
             } else if let Some(member) = key.strip_prefix("member_subsystem:") {

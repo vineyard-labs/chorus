@@ -51,6 +51,24 @@
       },
       "expect": {
         "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "garden",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "here": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
           "edges": {
             "act": [
@@ -174,6 +192,24 @@
       "chats": { "iw": { "id": "iw", "kind": "member_dm", "space": "internal", "listed": ["wren"] } },
       "expect": {
         "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "garden",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "here": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
           "edges": {
             "act": [
@@ -273,6 +309,24 @@
       "chats": { "cw": { "id": "cw", "kind": "member_dm", "space": "dm", "listed": ["wren"] } },
       "expect": {
         "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "garden",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "here": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
           "edges": {
             "act": [
@@ -360,6 +414,24 @@
       "chats": {},
       "expect": {
         "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "garden",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "here": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
           "edges": {
             "act": [
@@ -437,6 +509,24 @@
       "chats": {},
       "expect": {
         "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "garden",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "here": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
           "edges": {
             "act": [
@@ -514,6 +604,24 @@
       "chats": {},
       "expect": {
         "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "garden",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "here": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
           "edges": {
             "act": [
@@ -615,6 +723,24 @@
       "chats": { "iw": { "id": "iw", "kind": "member_dm", "space": "internal", "listed": ["wren"] } },
       "expect": {
         "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "garden",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "here": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
           "edges": {
             "act": [

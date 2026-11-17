@@ -50,6 +50,24 @@
       },
       "expect": {
         "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "garden",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "here": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
           "edges": {
             "act": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
@@ -145,6 +163,24 @@
       },
       "expect": {
         "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "cocon"
+              ],
+              "member": "moss",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "cocon"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "here": [{ "member": "moss", "layers": ["cocon"], "why": [{ "here": { "front": "acct", "layers": ["cocon"] } }] }],
           "edges": {
             "act": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
@@ -302,6 +338,24 @@
       },
       "expect": {
         "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "garden",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "here": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
           "edges": {
             "act": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
@@ -478,6 +532,24 @@
       },
       "expect": {
         "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "garden",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "here": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
           "edges": {
             "act": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],

@@ -38,36 +38,51 @@ impl Fronts {
 }
 
 /// §1.3 stage 2. `follow`, `locks` and `limit` are I6's; I1 resolves the system as it stands,
-/// including D-080's whole-front following and its cycle cut.
-pub fn resolve(system: &System, _follow: &LayerFollow, _locks: &Locks, _limit: u8) -> Settle<Fronts> {
-    let fronts = system.resolve();
+/// including D-080's whole-front following and its cycle cut. `fronting` is the account's
+/// `identity.fronting_layers` (D-260), the default of `chat_alerts` and `access`.
+pub fn resolve(
+    system: &System,
+    _follow: &LayerFollow,
+    _locks: &Locks,
+    _limit: u8,
+    fronting: &[String],
+) -> Settle<Fronts> {
+    let mut fronts = system.resolve();
     let mut access = BTreeMap::new();
     let mut authorship_layers_unset = BTreeSet::new();
-    for (id, resolved) in &fronts {
-        access.insert(id.clone(), access_entries(system.fronts.get(id), resolved));
-        if system.fronts.get(id).is_none_or(|front| front.authorship_layers.is_none()) {
+    for (id, resolved) in fronts.iter_mut() {
+        let front = system.fronts.get(id);
+        // D-260: a front with no explicit `purpose_layers.chat_alerts` selects the fronting layers
+        // instead of the hard-coded Fronting and Co-conscious, so "only while fronting" alerts
+        // follow the same setting as the fronting list.
+        if matches!(front.and_then(|f| f.purpose_layers.get("chat_alerts")), None | Some(None)) {
+            let entries = selected_entries(resolved, fronting);
+            resolved.purpose_candidates.insert("chat_alerts".into(), entries);
+        }
+        access.insert(id.clone(), access_entries(front, resolved, fronting));
+        if front.is_none_or(|front| front.authorship_layers.is_none()) {
             authorship_layers_unset.insert(id.clone());
         }
     }
     Settle::settled(Fronts { fronts, access, authorship_layers_unset })
 }
 
-/// §1.4: `purpose_layers.access`, missing or null meaning Fronting and Co-conscious, `[]` nobody.
-/// An unavailable or deleted front supplies no candidates, as it supplies none today.
-fn access_entries(front: Option<&Front>, resolved: &ResolvedFront) -> Vec<Presence> {
+/// An unavailable or deleted front supplies no candidates, as it supplies none today; otherwise the
+/// effective entries in `layers`, in the front's own order.
+fn selected_entries(resolved: &ResolvedFront, layers: &[String]) -> Vec<Presence> {
     if resolved.deleted || resolved.state == FollowState::Unavailable {
         return Vec::new();
     }
-    let selected = front.and_then(|f| f.purpose_layers.get("access"));
-    resolved
-        .effective
-        .iter()
-        .filter(|e| match selected {
-            Some(Some(ids)) => ids.contains(&e.layer_id),
-            _ => matches!(e.layer_id.as_str(), "front" | "cocon"),
-        })
-        .cloned()
-        .collect()
+    resolved.effective.iter().filter(|e| layers.iter().any(|l| l == &e.layer_id)).cloned().collect()
+}
+
+/// §1.4: `purpose_layers.access`, missing or null meaning the account's fronting layers (D-260),
+/// `[]` nobody.
+fn access_entries(front: Option<&Front>, resolved: &ResolvedFront, fronting: &[String]) -> Vec<Presence> {
+    match front.and_then(|f| f.purpose_layers.get("access")) {
+        Some(Some(ids)) => selected_entries(resolved, &ids.iter().cloned().collect::<Vec<_>>()),
+        _ => selected_entries(resolved, fronting),
+    }
 }
 
 #[cfg(test)]
@@ -86,7 +101,13 @@ mod tests {
     #[test]
     fn the_access_pool_defaults_to_fronting_and_co_conscious() {
         let system = System::legacy("body", vec![p("kai", "front"), p("rin", "cocon"), p("june", "present")]);
-        let fronts = resolve(&system, &LayerFollow::default(), &Locks::default(), 8);
+        let fronts = resolve(
+            &system,
+            &LayerFollow::default(),
+            &Locks::default(),
+            8,
+            &["front".to_string(), "cocon".to_string()],
+        );
         let Settle::Settled { value, rounds, closed } = &fronts else { panic!("I1 never iterates") };
         assert_eq!(*rounds, 0);
         assert!(closed.is_empty());
@@ -100,27 +121,80 @@ mod tests {
         let mut system = System::legacy("body", vec![p("kai", "front"), p("rin", "cocon"), p("june", "present")]);
         let body = system.fronts.get_mut("body").unwrap();
         body.purpose_layers.insert("access".into(), Some(crate::sort::set(["present".to_string()])));
-        let fronts = resolve(&system, &LayerFollow::default(), &Locks::default(), 8);
+        let fronts = resolve(
+            &system,
+            &LayerFollow::default(),
+            &Locks::default(),
+            8,
+            &["front".to_string(), "cocon".to_string()],
+        );
         assert_eq!(ids(&fronts.value().access["body"]), ["june"]);
         let body = system.fronts.get_mut("body").unwrap();
         body.purpose_layers.insert("access".into(), None);
-        let fronts = resolve(&system, &LayerFollow::default(), &Locks::default(), 8);
+        let fronts = resolve(
+            &system,
+            &LayerFollow::default(),
+            &Locks::default(),
+            8,
+            &["front".to_string(), "cocon".to_string()],
+        );
         assert_eq!(ids(&fronts.value().access["body"]), ["kai", "rin"], "null keeps the default");
         let body = system.fronts.get_mut("body").unwrap();
         body.purpose_layers.insert("access".into(), Some(std::collections::BTreeSet::new()));
-        let fronts = resolve(&system, &LayerFollow::default(), &Locks::default(), 8);
+        let fronts = resolve(
+            &system,
+            &LayerFollow::default(),
+            &Locks::default(),
+            8,
+            &["front".to_string(), "cocon".to_string()],
+        );
         assert!(fronts.value().access["body"].is_empty(), "an explicit empty selection selects nobody");
+    }
+
+    #[test]
+    fn the_chat_alerts_default_follows_the_fronting_layers() {
+        // D-260: the account's fronting layers are the default of `chat_alerts`, not the
+        // hard-coded Fronting and Co-conscious.
+        let system = System::legacy("body", vec![p("kai", "front"), p("rin", "cocon"), p("june", "present")]);
+        let fronting = ["front".to_string(), "present".to_string()];
+        let fronts = resolve(&system, &LayerFollow::default(), &Locks::default(), 8, &fronting);
+        assert_eq!(ids(&fronts.value().fronts["body"].purpose_candidates["chat_alerts"]), ["kai", "june"]);
+        assert_eq!(ids(&fronts.value().access["body"]), ["kai", "june"], "the same layers decide `access`");
+        // `mentions` is not touched: it keeps today's Fronting and Co-conscious default.
+        assert_eq!(ids(&fronts.value().fronts["body"].purpose_candidates["mentions"]), ["kai", "rin"]);
+        // An explicit purpose selection still wins; null keeps the default.
+        let mut system = system;
+        let body = system.fronts.get_mut("body").unwrap();
+        body.purpose_layers.insert("chat_alerts".into(), Some(crate::sort::set(["cocon".to_string()])));
+        let fronts = resolve(&system, &LayerFollow::default(), &Locks::default(), 8, &fronting);
+        assert_eq!(ids(&fronts.value().fronts["body"].purpose_candidates["chat_alerts"]), ["rin"]);
+        let body = system.fronts.get_mut("body").unwrap();
+        body.purpose_layers.insert("chat_alerts".into(), None);
+        let fronts = resolve(&system, &LayerFollow::default(), &Locks::default(), 8, &fronting);
+        assert_eq!(ids(&fronts.value().fronts["body"].purpose_candidates["chat_alerts"]), ["kai", "june"]);
     }
 
     #[test]
     fn a_deleted_or_unavailable_front_reaches_nobody() {
         let mut system = System::legacy("body", vec![p("kai", "front")]);
         system.fronts.get_mut("body").unwrap().deleted = true;
-        let fronts = resolve(&system, &LayerFollow::default(), &Locks::default(), 8);
+        let fronts = resolve(
+            &system,
+            &LayerFollow::default(),
+            &Locks::default(),
+            8,
+            &["front".to_string(), "cocon".to_string()],
+        );
         assert!(fronts.value().access["body"].is_empty());
         let mut system = System::legacy("body", vec![p("kai", "front")]);
         system.fronts.get_mut("body").unwrap().set_follow(Some("missing".into()), crate::hlc::Hlc::new(1, 0, 1));
-        let fronts = resolve(&system, &LayerFollow::default(), &Locks::default(), 8);
+        let fronts = resolve(
+            &system,
+            &LayerFollow::default(),
+            &Locks::default(),
+            8,
+            &["front".to_string(), "cocon".to_string()],
+        );
         assert_eq!(fronts.value().fronts["body"].state, FollowState::Unavailable);
         assert!(fronts.value().access["body"].is_empty());
     }

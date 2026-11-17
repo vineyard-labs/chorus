@@ -81,6 +81,10 @@ pub struct Edge {
 pub struct Counted {
     /// Body's `access` pool, recorded (§1.4).
     pub here: Pool,
+    /// Body's recorded member entries in the fronting layers (D-260), in Body's entry order: the
+    /// one pool member counts and the fronting list read.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fronting: Pool,
     /// After priority resolution (§5.3 step 4): one edge per (effect, from, to), sorted by
     /// (`to`, `from`, `relation`). Closures are computed per query from these.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -122,6 +126,20 @@ pub fn counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
     let _ = front;
     let access_entries = fronts.access.get(body).map(Vec::as_slice).unwrap_or(&[]);
     let here = seeds(access_entries, body);
+    let fronting_layers = cfg.prefs.fronting_layers();
+    let fronting_entries: Vec<Presence> = fronts
+        .fronts
+        .get(body)
+        .filter(|f| !f.deleted)
+        .map(|f| {
+            f.effective
+                .iter()
+                .filter(|e| e.subject_type == SubjectType::Member && fronting_layers.iter().any(|l| l == &e.layer_id))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let fronting = seeds(&fronting_entries, body);
     let mut present: BTreeMap<String, BTreeMap<String, Pool>> = BTreeMap::new();
     for (front_id, resolved) in &fronts.fronts {
         let mut pools = BTreeMap::new();
@@ -147,6 +165,7 @@ pub fn counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
     Settle::Settled {
         value: Counted {
             here,
+            fronting,
             edges,
             present_edges,
             shown,
