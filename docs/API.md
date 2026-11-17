@@ -403,6 +403,10 @@ since schema-15 servers reject the unknown field even if its value is null.
   the original; anyone else gets `reply_to: null` (SPEC §5.3). A send into a channel in slow
   mode (`settings.slow_mode_s`) too soon after the account's last one there, counted on arrival,
   is acked `slow_mode` with the wait (OPEN_QUESTIONS Q17; those who may `manage` it are exempt).
+  An op in the same pushed batch that names an entity a previous op of that batch was acked
+  `slow_mode` (or another retryable "later") for — its entity id or member id, or any string in its
+  payload equal to that entity id — is acked the same way, with the same code and wait, and nothing
+  is stored for either; the device sends both again with their own ids (SYNC §6.5).
   A pushed op the permissions refuse is acked `forbidden` with the reason
   (e.g. "you don't have the send permission in this channel"). API tokens with `read:messages`
   get only their own account's messages (§2.3).
@@ -546,7 +550,11 @@ The upgrade request counts against the rate limit (§1) like any other request. 
 its own limits (OPS.md §9): per client address, sockets that haven't signed in yet (default 30;
 more are refused with `429 too_many_connections`); per account, open sockets (default 20; the
 oldest is closed with an error frame `too_many_connections`); per socket, frames (200 burst,
-50/s; over it an error frame `rate_limited`, then the socket closes).
+50/s; over it an error frame `rate_limited`, then the socket closes); per socket, kept frames while
+its work waits for a lane (8 frames, 4 MiB, then `rate_limited` and a close); per push batch,
+4 × `BATCH_OPS` = 2 000 ops (every op answered `rate_limited` with a retry beyond it, nothing
+stored); per device, the outgoing queue (`sync_queue_bytes` / `sync_queue_ops`, a closed
+`slow_consumer` socket).
 
 ## 7. Webhooks
 

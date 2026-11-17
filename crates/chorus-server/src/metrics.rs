@@ -408,6 +408,14 @@ pub fn render(live: &Live) -> String {
         "Size of the fan-out index: (scope, device) pairs across connected devices.",
         m.fanout_index.load(Relaxed),
     );
+    let (spool_files, spool_bytes) = crate::app::paged::spooled();
+    gauge(
+        &mut o,
+        "chorus_catchup_spooled_files",
+        "Catch-up prefixes currently spooled to an unlinked file (one segment per socket at most).",
+        spool_files,
+    );
+    gauge(&mut o, "chorus_catchup_spooled_bytes", "Bytes of catch-up pages currently spooled to disk.", spool_bytes);
 
     header(
         &mut o,

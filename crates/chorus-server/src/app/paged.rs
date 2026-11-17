@@ -1,29 +1,65 @@
-//! Unpublished snapshot pages, validated against the writer before joining live delivery.
+//! Catch-up segments: pages filtered on a read snapshot, published only while the writer holds the
+//! state they were filtered against, and a bounded handoff into live delivery.
+//!
+//! A catch-up is a series of segments rather than one draft. Each segment stages at most
+//! [`PAGES_PER_SEGMENT`] pages (and [`SEGMENT_BYTES`]) from its own read snapshot, recording the
+//! visibility witness read from that same snapshot; it is then published under a short writer hold
+//! only if the witness and the account's scopes still say what the snapshot said, so nothing that
+//! the account may no longer see is ever queued (SYNC.md §6.4). A changed witness costs that one
+//! segment, not the whole catch-up: the client's published cursors are what a restart resumes from,
+//! so a reconnect loses at most one segment.
+//!
+//! The last segment's handoff folds a bounded tail (ops accepted while the page was read), the
+//! `caught` digests and any scope change into one writer hold. A digest that is not cached is
+//! refolded **outside** the writer ([`prepare`]), so the work done under the writer at a handoff is
+//! bounded in ops ([`HANDOFF_OPS`]) whatever the history's size.
 use super::*;
 #[cfg(test)]
 use std::io::Read;
 use std::io::{Seek, Write};
 use std::sync::atomic::AtomicU64;
 
-const MEMORY_PREFIX: usize = 64 * 1024;
-/// Ops one handoff may fold in as a tail before asking for another segment.
-const TAIL_OPS: usize = 4096;
+/// The resident part of one spooled prefix: past this the rest goes to an unlinked file, so a
+/// socket's queue never holds more than this much of a segment.
+pub(super) const MEMORY_PREFIX: usize = 64 * 1024;
+/// Ops one page may hold, and the page's byte budget (`oplog::scope_page`).
 const PAGE_BYTES: usize = 256 * 1024;
+/// Pages one segment may stage before the catch-up lane is given back, and the byte cap on what it
+/// holds: one prefix of at most this much (plus the one page that crossed the cap). `[server]
+/// sync_catchup_pages` overrides the page count (a test sets it small to force many segments).
+const SEGMENT_BYTES: usize = 2 * 1024 * 1024;
+/// The most work one handoff may do under the writer, in ops: the tail folded into the segment and
+/// the digest delta from the base [`prepare`] computed outside. A longer tail is another segment; a
+/// longer delta asks for a fresh base.
+const HANDOFF_OPS: usize = 2048;
+/// Segments a catch-up may throw away (a changed witness or scope list) before the device is told
+/// to reconnect. Published segments are kept, so the reconnect resumes from the cursors it has.
+pub(super) const MAX_DISCARDS: usize = 8;
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+/// Catch-up bytes currently spooled to disk, and the open spool files, for `/metrics` (H-2).
+static SPOOLED_FILES: AtomicU64 = AtomicU64::new(0);
+static SPOOLED_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Already serialized pages. Large prefixes spill into an unlinked file rather than retaining
-/// the entire replica as typed ops. The socket drains this single FIFO item before live frames.
+/// What every staged or published catch-up prefix holds right now: (files, bytes).
+pub(crate) fn spooled() -> (u64, u64) {
+    (SPOOLED_FILES.load(Relaxed), SPOOLED_BYTES.load(Relaxed))
+}
+
+/// Already serialized pages. Large prefixes spill into an unlinked file rather than retaining the
+/// entire replica as typed ops. The socket drains this single FIFO item before live frames.
 pub(super) struct Prefix {
     memory: Vec<String>,
     file: Option<std::fs::File>,
     bytes: usize,
+    /// The part of `bytes` written to the spool file (what the global gauge counts).
+    spooled: u64,
     records: usize,
     pub(super) ops: usize,
 }
 
 impl Prefix {
     fn new() -> Self {
-        Self { memory: Vec::new(), file: None, bytes: 0, records: 0, ops: 0 }
+        Self { memory: Vec::new(), file: None, bytes: 0, spooled: 0, records: 0, ops: 0 }
     }
 
     fn push(&mut self, dir: &std::path::Path, frame: Frame) -> anyhow::Result<()> {
@@ -45,12 +81,16 @@ impl Prefix {
                 return Err(error.into());
             }
             self.file = Some(file);
+            SPOOLED_FILES.fetch_add(1, Relaxed);
             for old in self.memory.drain(..) {
                 write_record(self.file.as_mut().unwrap(), &old)?;
+                self.spooled += old.len() as u64;
             }
         }
         if let Some(file) = &mut self.file {
             write_record(file, &text)?;
+            self.spooled += text.len() as u64;
+            SPOOLED_BYTES.fetch_add(text.len() as u64, Relaxed);
         } else {
             self.memory.push(text.clone());
         }
@@ -65,6 +105,11 @@ impl Prefix {
             file.rewind()?;
         }
         Ok(())
+    }
+
+    /// Whether this prefix holds anything to send.
+    fn is_empty(&self) -> bool {
+        self.records == 0
     }
 
     /// What this prefix keeps in RAM: once it spills, only the file handle and this (empty) list.
@@ -88,7 +133,7 @@ impl Prefix {
                 sink.send(Message::Text(text.into())).await.map_err(|_| ())?;
             }
         } else {
-            for text in self.memory {
+            for text in std::mem::take(&mut self.memory) {
                 sink.send(Message::Text(text.into())).await.map_err(|_| ())?;
             }
         }
@@ -98,7 +143,7 @@ impl Prefix {
     #[cfg(test)]
     fn frames(mut self) -> Vec<Frame> {
         self.rewind().unwrap();
-        let texts = if let Some(mut file) = self.file {
+        let texts = if let Some(mut file) = self.file.take() {
             (0..self.records)
                 .map(|_| {
                     let mut length = [0; 8];
@@ -109,9 +154,18 @@ impl Prefix {
                 })
                 .collect()
         } else {
-            self.memory
+            std::mem::take(&mut self.memory)
         };
         texts.into_iter().map(|text| serde_json::from_str(&text).unwrap()).collect()
+    }
+}
+
+impl Drop for Prefix {
+    fn drop(&mut self) {
+        if self.file.is_some() {
+            SPOOLED_FILES.fetch_sub(1, Relaxed);
+            SPOOLED_BYTES.fetch_sub(self.spooled, Relaxed);
+        }
     }
 }
 
@@ -119,17 +173,6 @@ fn write_record(file: &mut std::fs::File, text: &str) -> std::io::Result<()> {
     file.write_all(&(text.len() as u64).to_le_bytes())?;
     file.write_all(text.as_bytes())
 }
-
-/// Pages one segment may stage before the catch-up lane is given back: each segment opens its own
-/// snapshot and drops it, which bounds how long one WAL read transaction stays open, and lets the
-/// lane serve other devices between segments (the semaphore is fair: a waiter is admitted before
-/// this socket's next segment).
-pub(super) const PAGES_PER_SEGMENT: usize = 64;
-/// A catch-up may start again this many times (a changed scope list; the witness, for a pull from
-/// zero, which must be exact) before the device is told to reconnect.
-pub(super) const MAX_RESTARTS: usize = 4;
-/// Handoffs that found more tail than their allowance before the writer-held final pass.
-pub(super) const MAX_TAIL_ATTEMPTS: usize = 8;
 
 fn visible(conn: &Connection, account: &str, window: Option<i64>, ops: Vec<Op>) -> anyhow::Result<Vec<Op>> {
     ops.into_iter()
@@ -141,52 +184,71 @@ fn visible(conn: &Connection, account: &str, window: Option<i64>, ops: Vec<Op>) 
         })
         .collect()
 }
+
 /// One catch-up, kept across the segments that build it and the work-lane acquisitions between
-/// them. It owns the pages built so far (the prefix, spilled past 64 KiB).
+/// them. It owns at most one segment's pages at a time (spilled past [`MEMORY_PREFIX`]) and the
+/// cursors the device has actually been sent.
 pub(super) struct Catchup {
     pub(super) account: String,
     pub(super) window: Option<i64>,
     /// The one scope a pull asked for; `None` for a hello (every scope the account holds).
     pub(super) only: Option<String>,
-    /// Where a restart begins again: the client's cursors, or the one scope's `after`.
+    /// The server epoch `Welcome` announced: a change means these pages belong to another epoch.
+    epoch: String,
+    /// The client's cursors (where a reconnect would resume from), and the one scope's `after`.
     origin: BTreeMap<String, i64>,
-    /// Where the next page of each scope starts.
+    /// Where the next page of each scope starts, and what the device has been sent.
     next: BTreeMap<String, i64>,
-    /// The scope list this catch-up was staged against (`None` before its first segment).
-    access: Option<Vec<String>>,
-    /// The visibility witness when the first page was read: a pull from zero must be exact, and
-    /// the handoff checks it. A hello does not need it (its digest check repairs a divergence).
+    published: BTreeMap<String, i64>,
+    /// The scopes `Welcome` carried and the latest list a snapshot saw.
+    welcome: Vec<String>,
+    access: Vec<String>,
+    /// The visibility witness read from the current segment's snapshot.
     witness: Option<String>,
-    /// Each scope's end and the digest frames, filled by the handoff (`Welcome`'s maxima).
-    pub(super) ends: BTreeMap<String, i64>,
-    prefix: Prefix,
-    restarts: usize,
-    tail_attempts: usize,
+    /// The pages staged for the segment being published.
+    segment: Prefix,
+    /// Whether the staged segment reached the end of the log (it then goes to the handoff).
+    drained: bool,
+    /// Each scope's digest as of a sequence, with the witness it was computed under: refolded
+    /// outside the writer by [`prepare`], extended under it by a bounded delta.
+    bases: BTreeMap<String, (String, i64, chorus_core::sync::Digest)>,
+    discards: usize,
 }
 
 impl Catchup {
-    pub(super) fn new(account: &str, window: Option<i64>, only: Option<&str>, origin: BTreeMap<String, i64>) -> Self {
+    pub(super) fn new(
+        account: &str,
+        window: Option<i64>,
+        only: Option<&str>,
+        origin: BTreeMap<String, i64>,
+        welcome: Vec<String>,
+        epoch: &str,
+    ) -> Self {
+        let access = match only {
+            Some(scope) => vec![scope.to_string()],
+            None => welcome.clone(),
+        };
         Self {
             account: account.into(),
             window,
             only: only.map(str::to_string),
+            epoch: epoch.into(),
             next: origin.clone(),
+            published: origin.clone(),
             origin,
-            access: None,
+            welcome,
+            access,
             witness: None,
-            ends: BTreeMap::new(),
-            prefix: Prefix::new(),
-            restarts: 0,
-            tail_attempts: 0,
+            segment: Prefix::new(),
+            drained: false,
+            bases: BTreeMap::new(),
+            discards: 0,
         }
     }
 
+    /// The scopes the catch-up is responsible for right now.
     pub(super) fn scopes(&self) -> Vec<String> {
-        self.access.clone().unwrap_or_default()
-    }
-
-    pub(super) fn take_prefix(&mut self) -> Prefix {
-        std::mem::replace(&mut self.prefix, Prefix::new())
+        self.access.clone()
     }
 
     /// Whether the client's cursor for scope is past a sequence the log no longer has (it was
@@ -195,25 +257,17 @@ impl Catchup {
         self.origin.get(scope).is_some_and(|cursor| *cursor > max)
     }
 
-    /// The client's cursor for the one scope of a pull.
-    pub(super) fn after(&self) -> Option<i64> {
-        let only = self.only.as_ref()?;
-        self.origin.get(only).copied()
-    }
-
-    /// Whether `restart` would still be within the attempt bound.
-    fn can_restart(&self) -> bool {
-        self.restarts < MAX_RESTARTS
-    }
-
-    /// Restart from the client's cursors, keeping no page of the discarded attempt.
-    fn restart(&mut self) {
-        self.restarts += 1;
-        self.prefix = Prefix::new();
-        self.next = self.origin.clone();
-        self.access = None;
+    /// Discard what was staged (never what was published) and take on a new scope list.
+    fn reshape(&mut self, access: Vec<String>) {
+        self.next = self.published.clone();
+        self.next.retain(|scope, _| access.contains(scope));
+        for scope in &access {
+            self.next.entry(scope.clone()).or_insert(0);
+        }
+        self.access = access;
+        self.segment = Prefix::new();
+        self.drained = false;
         self.witness = None;
-        self.ends.clear();
     }
 }
 
@@ -221,9 +275,9 @@ impl Catchup {
 pub(super) enum Staged {
     /// Every scope has no op after its staged cursor in this snapshot: the handoff may publish.
     Drained,
-    /// The page budget ran out; another segment continues where this one stopped.
+    /// The page or byte budget ran out; another segment continues where this one stopped.
     More,
-    /// The draft was discarded; another segment starts again from the client's cursors.
+    /// The draft was discarded for a changed scope list; another segment starts again.
     Restarted,
     /// The account no longer holds the one scope this pull asked for.
     Gone,
@@ -231,32 +285,33 @@ pub(super) enum Staged {
     GiveUp,
 }
 
-/// Stage at most [`PAGES_PER_SEGMENT`] pages on a new read snapshot, starting where the previous
-/// segment stopped. `cancel` is checked between pages, so a client that has gone costs no more.
-pub(super) fn stage(s: &AppState, c: &mut Catchup, budget: usize, cancel: impl Fn() -> bool) -> anyhow::Result<Staged> {
+/// Stage one segment on a fresh read snapshot, starting where the last published segment stopped.
+/// `cancel` is checked between pages, so a client that has gone costs no more.
+pub(super) fn stage(s: &AppState, c: &mut Catchup, pages: usize, cancel: impl Fn() -> bool) -> anyhow::Result<Staged> {
     let conn = s.db.snapshot(Class::Catchup)?;
-    let access = ingest::scopes_of(&conn, &c.account)?;
-    match (&c.only, &c.access) {
-        (None, None) => c.access = Some(access),
-        // A hello reports the account's whole scope list, and a change invalidates every page
-        // built against the old one (a new scope has no pages yet; a lost one must not be sent).
-        (None, Some(staged)) if *staged != access => {
-            if !c.can_restart() {
-                return Ok(Staged::GiveUp);
+    match &c.only {
+        Some(only) if !ingest::can_access(&conn, &c.account, only)? => return Ok(Staged::Gone),
+        Some(_) => {}
+        None => {
+            let access = ingest::scopes_of(&conn, &c.account)?;
+            if access != c.access {
+                // A scope gained or lost: pages staged against the old list may belong to a scope
+                // the account no longer holds. Published cursors are kept; this segment is not.
+                if c.discards >= MAX_DISCARDS {
+                    return Ok(Staged::GiveUp);
+                }
+                c.discards += 1;
+                c.reshape(access);
+                return Ok(Staged::Restarted);
             }
-            c.restart();
-            return Ok(Staged::Restarted);
         }
-        // A pull depends only on its own scope, not on the rest of the list (SYNC §6.3).
-        (Some(only), _) if !ingest::can_access(&conn, &c.account, only)? => return Ok(Staged::Gone),
-        _ => {}
     }
-    if c.witness.is_none() {
-        c.witness = Some(crate::digests::visibility_version(&conn)?);
-    }
+    // The witness of this snapshot. No visibility input can move between this read and the
+    // writer's check below without the witness moving with it (`digests::before_project`).
+    c.witness = Some(crate::digests::visibility_version(&conn)?);
     let scopes: Vec<String> = match &c.only {
         Some(only) => vec![only.clone()],
-        None => c.access.clone().unwrap_or_default(),
+        None => c.access.clone(),
     };
     let mut staged = 0usize;
     for scope in scopes {
@@ -266,142 +321,187 @@ pub(super) fn stage(s: &AppState, c: &mut Catchup, budget: usize, cancel: impl F
             let Some(last) = ops.last().and_then(|op| op.seq) else { break };
             let visible = visible(&conn, &c.account, c.window, ops)?;
             if !visible.is_empty() {
-                c.prefix.push(&s.cfg.server.data_dir, Frame::Ops { scope: scope.clone(), ops: visible, to: last })?;
+                c.segment.push(&s.cfg.server.data_dir, Frame::Ops { scope: scope.clone(), ops: visible, to: last })?;
             }
             cursor = last;
             c.next.insert(scope.clone(), last);
             staged += 1;
-            if staged >= budget {
+            anyhow::ensure!(!cancel(), "socket closed during catch-up");
+            if staged >= pages || c.segment.bytes >= SEGMENT_BYTES {
+                c.drained = false;
                 return Ok(Staged::More);
             }
-            anyhow::ensure!(!cancel(), "socket closed during catch-up");
         }
     }
+    c.drained = true;
     Ok(Staged::Drained)
 }
 
-/// What the writer-held handoff decided.
+/// What the writer-held step decided.
 pub(super) enum Fate {
-    /// The staged pages are complete: their `Caught` frames are appended and the prefix rewound.
-    Done,
-    /// Ops arrived after the staged cursors: another segment pages them, and after
-    /// [`MAX_TAIL_ATTEMPTS`] the writer-held final pass reads the rest here.
+    /// The staged segment is queued and the device has not reached the end of the log yet.
+    Published,
+    /// The staged segment (if any) is queued, but more ops follow: another segment.
     More,
-    /// Discarded (a changed scope list, or the witness for a pull that must be exact).
+    /// The catch-up is complete: the tail, the digests and any scope change are queued.
+    Done,
+    /// A digest base must be computed outside the writer before the handoff can finish.
+    NeedDigest,
+    /// The staged segment was discarded (a changed witness or scope list).
     Restarted,
     /// The account no longer holds the pulled scope.
     Gone,
-    /// It kept restarting: the device is told to reconnect.
+    /// It kept restarting, or the epoch moved: the device is told to reconnect.
     GiveUp,
 }
 
-/// The handoff. Call it with the writer held: from the scope and witness checks to the digest
-/// frames it appends, no accepted op can interleave, so what it approves is exactly the log as it
-/// stood, and the digests are the truth at each `to` (a cache hit is the row for exactly that
-/// sequence; a miss refolds, bounded in `visibility::filtered_digest`).
-pub(super) fn finish(
-    s: &AppState,
-    conn: &Connection,
-    c: &mut Catchup,
-    exact: bool,
-    cancel: impl Fn() -> bool,
-) -> anyhow::Result<Fate> {
-    let access = ingest::scopes_of(conn, &c.account)?;
-    match (&c.only, &c.access) {
-        (None, Some(staged)) if *staged != access => {
-            if !c.can_restart() {
-                return Ok(Fate::GiveUp);
-            }
-            c.restart();
-            return Ok(Fate::Restarted);
-        }
-        (Some(only), _) if !ingest::can_access(conn, &c.account, only)? => return Ok(Fate::Gone),
-        _ => {}
+/// Publish the staged segment, and finish the catch-up when it drained the log. Call it with the
+/// writer held: from the scope and witness checks to the enqueue, no accepted op can interleave, so
+/// what it publishes is exactly what the account may see under the state that writer holds.
+pub(super) fn publish(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &queue::Queue) -> anyhow::Result<Fate> {
+    // The epoch: a restore during the catch-up makes every page part of another log.
+    if s.epoch(conn) != c.epoch {
+        return Ok(Fate::GiveUp);
     }
+    match &c.only {
+        Some(only) if !ingest::can_access(conn, &c.account, only)? => return Ok(Fate::Gone),
+        Some(_) => {}
+        None => {
+            let access = ingest::scopes_of(conn, &c.account)?;
+            if access != c.access {
+                if c.discards >= MAX_DISCARDS {
+                    return Ok(Fate::GiveUp);
+                }
+                c.discards += 1;
+                c.reshape(access);
+                return Ok(Fate::Restarted);
+            }
+        }
+    }
+    // Anything that could change what these pages show has bumped the witness since the snapshot
+    // (`digests::before_project`). An unchanged witness proves the pages are what the account may
+    // see now; a changed one costs this segment only.
+    let witness = crate::digests::visibility_version(conn)?;
+    if c.witness.as_deref() != Some(witness.as_str()) {
+        if c.discards >= MAX_DISCARDS {
+            return Ok(Fate::GiveUp);
+        }
+        c.discards += 1;
+        c.next = c.published.clone();
+        c.segment = Prefix::new();
+        c.drained = false;
+        return Ok(Fate::Restarted);
+    }
+    // The segment itself: validated, so it goes out now whatever the handoff decides.
+    if !c.segment.is_empty() {
+        let prefix = std::mem::replace(&mut c.segment, Prefix::new());
+        enqueue(queue, prefix);
+        c.published = c.next.clone();
+    }
+    if !c.drained {
+        return Ok(Fate::Published);
+    }
+    handoff(s, conn, c, queue)
+}
+
+/// The end of a catch-up: a bounded tail, the `caught` digests and any scope change, in the writer
+/// hold the caller already has. Nothing in here grows with the history's size.
+fn handoff(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &queue::Queue) -> anyhow::Result<Fate> {
     let scopes: Vec<String> = match &c.only {
         Some(only) => vec![only.clone()],
-        None => access,
+        None => c.access.clone(),
     };
-    // A pull from zero is the repair path: the client sweeps whatever the re-pull did not deliver
-    // and does not compare digests again (`chorus_core::sync`, `Frame::Caught`), so its pages must
-    // be the visible set exactly. A hello, and a pull from a cursor, publish what they staged and
-    // the digest below; if anything became hidden or visible meanwhile, that digest makes the
-    // client re-pull the scope, which is the same repair that ends a normal catch-up.
-    if exact {
-        let witness = crate::digests::visibility_version(conn)?;
-        if c.witness.as_deref() != Some(witness.as_str()) {
-            if !c.can_restart() {
-                return Ok(Fate::GiveUp);
-            }
-            c.restart();
-            return Ok(Fate::Restarted);
-        }
-    }
-    // The tail: ops accepted after the staged cursors. It is folded in here when it fits the
-    // bounded allowance (one `TAIL_OPS` budget across the scopes, one `PAGE_BYTES` page each); a
-    // longer one is paged by another segment, and after [`MAX_TAIL_ATTEMPTS`] the writer-held final
-    // pass below reads whatever is left while the log is frozen.
-    let mut allowance = TAIL_OPS;
+    // The tail: ops accepted after the staged cursors. More than the allowance is another segment
+    // (the staged pages are already queued), so a long tail never becomes a writer-held drain.
+    let mut allowance = HANDOFF_OPS;
     let mut tails: Vec<(String, Vec<Op>, i64)> = Vec::new();
-    let mut behind = false;
     for scope in &scopes {
         let cursor = *c.next.get(scope).unwrap_or(&0);
         let tail = oplog::scope_page(conn, scope, cursor, allowance + 1, PAGE_BYTES)?;
         if tail.len() > allowance {
-            behind = true;
-            break;
+            return Ok(Fate::More);
         }
         let last = tail.last().and_then(|op| op.seq).unwrap_or(cursor);
         if !oplog::scope_after(conn, scope, last, 1)?.is_empty() {
-            behind = true;
-            break;
+            return Ok(Fate::More);
         }
         allowance -= tail.len();
         tails.push((scope.clone(), tail, last));
     }
-    if behind {
-        c.tail_attempts += 1;
-        if c.tail_attempts <= MAX_TAIL_ATTEMPTS {
-            return Ok(Fate::More);
+    // Each scope's digest at its new end: the base computed outside the writer, plus the bounded
+    // delta since. A base that is missing, stale or too far back is refolded outside.
+    let witness = crate::digests::visibility_version(conn)?;
+    let mut ends = Vec::with_capacity(tails.len());
+    for (scope, _, last) in &tails {
+        let Some((base_witness, base_at, base)) = c.bases.get(scope) else { return Ok(Fate::NeedDigest) };
+        if *base_witness != witness || *base_at > *last || *last - *base_at > HANDOFF_OPS as i64 {
+            return Ok(Fate::NeedDigest);
         }
-        // The tail keeps outrunning its allowance: read it here, under the writer, in the same
-        // bounded pages. The log cannot grow while this guard is held, so this pass terminates.
-        for scope in &scopes {
-            let mut cursor = *c.next.get(scope).unwrap_or(&0);
-            loop {
-                let ops = oplog::scope_page(conn, scope, cursor, PAGE_OPS, PAGE_BYTES)?;
-                let Some(last) = ops.last().and_then(|op| op.seq) else { break };
-                let visible = visible(conn, &c.account, c.window, ops)?;
-                if !visible.is_empty() {
-                    c.prefix
-                        .push(&s.cfg.server.data_dir, Frame::Ops { scope: scope.clone(), ops: visible, to: last })?;
-                }
-                cursor = last;
-                c.next.insert(scope.clone(), last);
-                anyhow::ensure!(!cancel(), "socket closed during catch-up");
+        let mut digest = *base;
+        if *last > *base_at {
+            let delta = crate::visibility::digest_between(conn, &c.account, scope, c.window, *base_at, *last)?;
+            for (total, part) in digest.xor.iter_mut().zip(delta.xor) {
+                *total ^= part;
             }
+            digest.count += delta.count;
         }
-    } else {
-        for (scope, tail, last) in tails {
-            c.next.insert(scope.clone(), last);
-            let visible = visible(conn, &c.account, c.window, tail)?;
-            if !visible.is_empty() {
-                c.prefix.push(&s.cfg.server.data_dir, Frame::Ops { scope: scope.clone(), ops: visible, to: last })?;
-            }
+        ends.push((scope.clone(), *last, digest));
+    }
+    // A cursor past what the log has means a restore this device has not reconciled yet.
+    if ends.iter().any(|(scope, to, _)| c.origin_gt(scope, *to)) {
+        return Ok(Fate::GiveUp);
+    }
+    for (scope, tail, last) in tails {
+        c.next.insert(scope.clone(), last);
+        let visible = visible(conn, &c.account, c.window, tail)?;
+        if !visible.is_empty() {
+            c.segment.push(&s.cfg.server.data_dir, Frame::Ops { scope: scope.clone(), ops: visible, to: last })?;
         }
     }
-    for scope in scopes {
-        let to = oplog::max_seq(conn, &scope)?;
-        let digest = crate::digests::digest_in(conn, &c.account, &scope, c.window)?;
-        c.ends.insert(scope.clone(), to);
-        c.prefix.push(&s.cfg.server.data_dir, Frame::Caught { scope, to, digest })?;
+    for (scope, to, digest) in &ends {
+        crate::digests::remember(conn, &c.account, scope, c.window, *digest)?;
+        c.segment.push(&s.cfg.server.data_dir, Frame::Caught { scope: scope.clone(), to: *to, digest: *digest })?;
     }
-    c.prefix.rewind()?;
+    // A scope gained or lost since `Welcome`: the client pulls the one it gained and forgets the
+    // one it lost (SYNC §6.5, `Frame::Scope`). Pages for a lost scope were never published.
+    if c.only.is_none() && c.access != c.welcome {
+        let add: Vec<String> = c.access.iter().filter(|scope| !c.welcome.contains(scope)).cloned().collect();
+        let remove: Vec<String> = c.welcome.iter().filter(|scope| !c.access.contains(scope)).cloned().collect();
+        if !add.is_empty() || !remove.is_empty() {
+            c.segment.push(&s.cfg.server.data_dir, Frame::Scope { add, remove })?;
+        }
+        c.welcome = c.access.clone();
+    }
+    c.segment.rewind()?;
+    let prefix = std::mem::replace(&mut c.segment, Prefix::new());
+    enqueue(queue, prefix);
+    c.published = c.next.clone();
     Ok(Fate::Done)
 }
 
-pub(super) fn enqueue(queue: &queue::Queue, prefix: Prefix) {
+/// Compute each scope's digest at the log's end, outside the writer, so the handoff only adds a
+/// bounded delta. A current cached row is read as it is (no refold); a cold one is refolded in
+/// `oplog`-sized pages, which is bounded in memory and does not hold the writer.
+pub(super) fn prepare(s: &AppState, c: &mut Catchup) -> anyhow::Result<()> {
+    let conn = s.db.snapshot(Class::Catchup)?;
+    let witness = crate::digests::visibility_version(&conn)?;
+    let scopes: Vec<String> = match &c.only {
+        Some(only) => vec![only.clone()],
+        None => c.access.clone(),
+    };
+    for scope in scopes {
+        let (seq, digest) = crate::digests::digest_at(&conn, &c.account, &scope, c.window)?;
+        c.bases.insert(scope, (witness.clone(), seq, digest));
+    }
+    Ok(())
+}
+
+pub(super) fn enqueue(queue: &queue::Queue, mut prefix: Prefix) {
     let ops = prefix.ops;
+    if prefix.rewind().is_err() {
+        // The spool file went away: nothing can be delivered from it.
+        return;
+    }
     if queue.paged(prefix) {
         crate::metrics::get().catchup_ops_sent.fetch_add(ops as u64, Relaxed);
     }
@@ -488,7 +588,7 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             self.s.shutdown();
-            // Connections are dropped with the fixture; tests remove the DB separately below.
+            // `dir` is dropped after this, once the connections are closed.
         }
     }
 
@@ -514,51 +614,56 @@ mod tests {
         frames
     }
 
-    /// Stage until a snapshot is drained, as the segments do, running `page` between segments.
-    fn staged(
+    /// A catch-up the way the socket starts one: the scopes of a hello, or the one scope of a pull.
+    fn new_catchup(
         s: &AppState,
         account: &str,
-        cursors: &BTreeMap<String, i64>,
         window: Option<i64>,
         only: Option<&str>,
-        mut page: impl FnMut() -> anyhow::Result<()>,
-    ) -> anyhow::Result<Catchup> {
-        let mut c = Catchup::new(account, window, only, cursors.clone());
-        let mut restarts = 0;
-        loop {
-            match stage(s, &mut c, 1, || false)? {
-                Staged::Drained => return Ok(c),
-                Staged::More => page()?,
-                // A scope-list change is what the hello restarts for; the test re-stages it.
-                Staged::Restarted => {
-                    restarts += 1;
-                    assert!(restarts <= MAX_RESTARTS, "the test's catch-up kept restarting");
-                    page()?;
-                }
-                // The pulled scope is gone, or the attempt bound was reached: the handoff
-                // reports it (nothing to send), as the socket's dvance does.
-                Staged::Gone | Staged::GiveUp => return Ok(c),
-            }
-        }
+        cursors: BTreeMap<String, i64>,
+    ) -> Catchup {
+        let conn = s.db.read(Class::Other);
+        let welcome = match only {
+            Some(scope) => vec![scope.to_string()],
+            None => ingest::scopes_of(&conn, account).unwrap(),
+        };
+        let epoch = s.epoch(&conn);
+        Catchup::new(account, window, only, cursors, welcome, &epoch)
     }
 
-    /// The writer-held handoff, retried the way the socket does: `More` stages another segment,
-    /// `Restarted` discards. `None` therefore means "start again", not "nothing to send".
-    fn publish(s: &AppState, c: &mut Catchup, exact: bool) -> anyhow::Result<Option<Prefix>> {
+    /// Run a catch-up the way `SocketSession::advance` does: stage a segment, call `between` (where
+    /// a change lands, after the snapshot and before the publish), publish it, and repeat until the
+    /// handoff finishes. One page per segment, so a long history is many segments.
+    fn drive(
+        s: &AppState,
+        queue: &super::queue::Queue,
+        c: &mut Catchup,
+        pages: usize,
+        mut between: impl FnMut(bool) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut skip_stage = false;
         loop {
-            let conn = s.db.write(Class::Catchup);
-            match finish(s, &conn, c, exact, || false)? {
-                Fate::Done => return Ok(Some(c.take_prefix())),
-                Fate::More => {
-                    drop(conn);
-                    match stage(s, c, PAGES_PER_SEGMENT, || false)? {
-                        // The writer released, another segment could not be staged cleanly: the
-                        // caller starts the catch-up again, as the socket does.
-                        Staged::Restarted | Staged::Gone | Staged::GiveUp => return Ok(None),
-                        _ => {}
-                    }
+            if !skip_stage {
+                match stage(s, c, pages, || false)? {
+                    Staged::Gone | Staged::GiveUp => return Ok(()),
+                    Staged::Restarted => continue,
+                    Staged::More => {}
+                    Staged::Drained => {}
                 }
-                Fate::Restarted | Fate::Gone | Fate::GiveUp => return Ok(None),
+                let drained = c.drained;
+                between(drained)?;
+            }
+            skip_stage = false;
+            let conn = s.db.write(Class::Catchup);
+            match publish(s, &conn, c, queue)? {
+                Fate::Published | Fate::More => {}
+                Fate::NeedDigest => {
+                    drop(conn);
+                    prepare(s, c)?;
+                    skip_stage = true;
+                }
+                Fate::Restarted => {}
+                Fate::Done | Fate::Gone | Fate::GiveUp => return Ok(()),
             }
         }
     }
@@ -638,7 +743,7 @@ mod tests {
         repaired
     }
 
-    /// The op each case accepts *between two pages*, after the first page's snapshot was taken.
+    /// The op each case accepts *between two segments*, after a snapshot was taken.
     fn between_pages_change(s: &AppState, case: &str) -> anyhow::Result<()> {
         // A separate WAL reader stays available with db_readers=1, and the writer can commit.
         drop(s.db.read(Class::RestRead));
@@ -679,8 +784,6 @@ mod tests {
             }
             // A send with attachments is witness-changing (the `attachment.create` it links can
             // live in another space, and an earlier reference to its id can become visible).
-            // `message.edit` with a `visibility` payload is not: the core ignores that field on a
-            // revision (it is create-only), which is what this case used to rely on by mistake.
             "private" => {
                 apply(
                     &conn,
@@ -695,8 +798,11 @@ mod tests {
         Ok(())
     }
 
+    /// A change that lands between a segment's snapshot and its publish bumps the witness, so that
+    /// segment is thrown away and staged again — the device is never sent an op it may no longer
+    /// see, and it ends exactly complete with the server's digest (the N1-1 property, at unit level).
     #[test]
-    fn visibility_changes_between_pages_publish_with_a_handoff_digest_and_an_exact_pull_discards() {
+    fn a_change_between_a_snapshot_and_its_publish_is_not_published_and_the_next_segment_sees_it() {
         for case in ["deny", "allow", "leave", "join", "history", "rejoin", "public", "private"] {
             for window in [None, Some(500)] {
                 let fixture = Fixture::new();
@@ -736,11 +842,10 @@ mod tests {
                     }
                     crate::digests::digest_in(&conn, &id(2), &scope(10), window).unwrap();
                 }
-                // A hello publishes what it staged. If the change hid an op it delivered or
-                // revealed one it did not, the digest computed at the handoff disagrees with the
-                // client's set and it re-pulls that scope: the repair a catch-up ends with.
+                let (queue, mut rx) = super::queue::Queue::new(0, 0);
+                let mut c = new_catchup(s, &id(2), window, None, BTreeMap::new());
                 let mut changed = false;
-                let mut hello = staged(s, &id(2), &BTreeMap::new(), window, None, || {
+                drive(s, &queue, &mut c, 1, |_| {
                     if changed {
                         return Ok(());
                     }
@@ -749,178 +854,84 @@ mod tests {
                 })
                 .unwrap();
                 assert!(changed);
-                let scopes = hello.scopes();
-                let prefix = publish(s, &mut hello, false).unwrap().expect("a hello publishes");
-                check(s, scopes, prefix.frames(), window);
-                // A pull from zero is the repair path, whose end the client does not re-check:
-                // a witness change must discard the draft instead of publishing it. A change to
-                // another scope's membership is not one: the pull depends on its own scope only.
-                // (The leave above already took the scope from the account, so a pull for it has
-                // nothing to send; every other case can still be pulled.)
-                if case != "leave" {
-                    let mut changed = false;
-                    let mut pull =
-                        staged(s, &id(2), &BTreeMap::from([(scope(10), 0)]), window, Some(&scope(10)), || {
-                            if changed {
-                                return Ok(());
-                            }
-                            changed = true;
-                            between_pages_change(s, case)
-                        })
-                        .unwrap();
-                    assert!(changed, "{case}: the change must land between the pull's pages");
-                    assert!(
-                        publish(s, &mut pull, true).unwrap().is_none(),
-                        "{case}: an exact pull must discard a draft it cannot prove"
-                    );
-                    if case == "join" {
-                        // The witness is global (an op elsewhere can reveal or hide an earlier
-                        // one here), but the scope *list* is not part of a pull's validation: a
-                        // pull that is not the repair path still publishes after another scope
-                        // changes.
-                        let mut patch =
-                            staged(s, &id(2), &BTreeMap::from([(scope(10), 1)]), window, Some(&scope(10)), || Ok(()))
-                                .unwrap();
-                        assert!(
-                            publish(s, &mut patch, false).unwrap().is_some(),
-                            "another scope's membership does not invalidate a pull for this one"
-                        );
-                    }
+                let scopes = c.scopes();
+                check(s, scopes.clone(), drain(&queue, &mut rx), window);
+                if case == "leave" {
+                    assert!(!scopes.contains(&scope(10)), "a scope the account left is not in the catch-up");
                 }
                 assert!(
                     !std::fs::read_dir(fixture.dir.path()).unwrap().any(|entry| entry
                         .unwrap()
                         .path()
                         .extension()
-                        .is_some_and(|extension| extension == "tmp"))
+                        .is_some_and(|extension| extension == "tmp")),
+                    "no spool file is left behind"
                 );
             }
         }
     }
 
+    /// A pull from zero (the repair path) keeps its segments exact: a change that lands while one
+    /// is being read discards it, and the pages the device finally gets are what it may see now.
     #[test]
-    fn ordinary_pushes_between_pages_and_at_registration_keep_the_prefix_before_live_ops() {
-        let fixture = Fixture::new();
-        let s = &fixture.s;
-        let mut pushed = false;
-        let mut draft = staged(s, &id(2), &BTreeMap::new(), None, None, || {
-            if !pushed {
-                pushed = true;
-                apply(
-                    &s.db.write(Class::Ingest),
-                    10,
-                    "message.send",
-                    id(80),
-                    json!({"channel_id":id(20),"text":"tail"}),
-                );
-            }
-            Ok(())
-        })
-        .unwrap();
-        let scopes = draft.scopes();
-        let (queue, mut rx) = super::queue::Queue::new(0, 0);
-        // The handoff, the enqueue and the registration share one writer guard, as sync.rs does.
-        let conn = s.db.write(Class::Catchup);
-        assert!(matches!(finish(s, &conn, &mut draft, false, || false).unwrap(), Fate::Done));
-        let prefix = draft.take_prefix();
-        let worker = s.clone();
-        let (started_tx, started) = std::sync::mpsc::channel();
-        let pushing = std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            let conn = worker.db.write(Class::Ingest);
-            let op = apply(&conn, 10, "message.send", id(81), json!({"channel_id":id(20),"text":"live"}));
-            super::super::sync::fan_out(&worker, &conn, &[ingest::Accepted { op, derived: vec![] }], None).unwrap();
-        });
-        started.recv().unwrap();
-        enqueue(&queue, prefix);
-        super::super::sync::register(s, &conn, &queue, &id(2), &id(200), scopes.clone(), None);
-        drop(conn);
-        pushing.join().unwrap();
-        let (paged, first) = take(&queue, &mut rx);
-        assert!(paged, "the prefix must come before any live frame");
-        let mut frames = first;
-        frames.extend(drain(&queue, &mut rx));
-        check(s, scopes, frames, None);
-    }
-
-    #[test]
-    fn cold_snapshot_changes_are_witnessed_and_rolled_back_changes_do_not_move_the_version() {
-        let fixture = Fixture::new();
-        let s = &fixture.s;
-        assert_eq!(crate::digests::verify(&s.db.read(Class::Other)).unwrap(), 0);
-        let mut changed = false;
-        let mut draft = staged(s, &id(2), &BTreeMap::new(), None, None, || {
-            if !changed {
-                changed = true;
-                apply(
-                    &s.db.write(Class::Ingest),
-                    10,
-                    "channel.set_permission",
-                    id(20),
-                    json!({"target_type":"account","target_id":id(2),"allow":[],"deny":["view"]}),
-                );
-            }
-            Ok(())
-        })
-        .unwrap();
-        // The witness moved during staging: a pull from zero cannot prove its pages, so it is
-        // discarded rather than published, and nothing is seeded from the snapshot.
-        assert!(publish(s, &mut draft, true).unwrap().is_none());
-        let conn = s.db.write(Class::Catchup);
-        assert_eq!(crate::digests::verify(&conn).unwrap(), 0, "nothing was seeded from a stale draft");
-        let version = crate::digests::visibility_version(&conn).unwrap();
-        conn.execute_batch("SAVEPOINT trial").unwrap();
-        apply(&conn, 10, "space.leave", id(10), json!({"account_id":id(2)}));
-        assert_ne!(crate::digests::visibility_version(&conn).unwrap(), version);
-        conn.execute_batch("ROLLBACK TO trial; RELEASE trial").unwrap();
-        assert_eq!(crate::digests::visibility_version(&conn).unwrap(), version);
-        apply(&conn, 10, "message.send", id(91), json!({"channel_id":id(20),"text":"plain append"}));
-        assert_eq!(crate::digests::visibility_version(&conn).unwrap(), version);
-        drop(conn);
-    }
-
-    #[test]
-    fn snapshot_hellos_refresh_the_window_lru_at_the_writer_handoff() {
+    fn an_exact_pull_never_publishes_a_segment_a_change_landed_in() {
         let fixture = Fixture::new();
         let s = &fixture.s;
         {
             let conn = s.db.write(Class::Other);
             crate::digests::digest_in(&conn, &id(2), &scope(10), None).unwrap();
-            for window in [100, 200, 300, 400] {
-                crate::digests::digest_in(&conn, &id(2), &scope(10), Some(window)).unwrap();
+        }
+        let (queue, mut rx) = super::queue::Queue::new(0, 0);
+        let mut c = new_catchup(s, &id(2), None, Some(&scope(10)), BTreeMap::from([(scope(10), 0)]));
+        let mut changed = false;
+        drive(s, &queue, &mut c, 1, |_| {
+            if changed {
+                return Ok(());
             }
-        }
-        for window in [100, 500] {
-            let used = |conn: &Connection| -> i64 {
-                conn.query_row(
-                    "SELECT coalesce(max(used_at),0) FROM scope_digest WHERE account_id=?1 AND scope=?2",
-                    rusqlite::params![id(2), scope(10)],
-                    |r| r.get(0),
-                )
-                .unwrap()
-            };
-            let before = used(&s.db.read(Class::Other));
-            // Staging reads the window row without touching its recency; the handoff is what
-            // records that this device asked for the cutoff.
-            let mut draft = staged(s, &id(2), &BTreeMap::new(), Some(window), None, || Ok(())).unwrap();
-            assert_eq!(used(&s.db.read(Class::Other)), before, "staging must not write");
-            let prefix = publish(s, &mut draft, false).unwrap().unwrap();
-            assert!(used(&s.db.read(Class::Other)) > before);
-            let scopes = ingest::scopes_of(&s.db.read(Class::Other), &id(2)).unwrap();
-            check(s, scopes, prefix.frames(), Some(window));
-        }
-        let conn = s.db.read(Class::Other);
-        let windows: Vec<i64> = conn
-            .prepare("SELECT window_at FROM scope_digest WHERE account_id=?1 AND scope=?2 ORDER BY window_at")
-            .unwrap()
-            .query_map(rusqlite::params![id(2), scope(10)], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(windows, [i64::MIN, 100, 300, 400, 500]);
-        drop(conn);
+            changed = true;
+            between_pages_change(s, "deny")
+        })
+        .unwrap();
+        assert!(changed);
+        let frames = drain(&queue, &mut rx);
+        let repaired = check(s, vec![scope(10)], frames, None);
+        assert!(repaired.is_empty(), "a repair pull that kept its pages needs no second repair");
     }
 
+    /// A push accepted while the pages are read reaches the device too: as the tail of the handoff
+    /// when it lands after the last staged page, and always before that scope's `caught`.
+    #[test]
+    fn a_push_between_segments_arrives_before_the_digest() {
+        let fixture = Fixture::new();
+        let s = &fixture.s;
+        let (queue, mut rx) = super::queue::Queue::new(0, 0);
+        // Account 2's catch-up is one long scope: the push lands after the last staged page, so it
+        // is the handoff's tail rather than another page of the segment.
+        let mut c = new_catchup(s, &id(2), None, None, BTreeMap::new());
+        let mut pushed = false;
+        drive(s, &queue, &mut c, 64, |drained| {
+            if drained && !pushed {
+                pushed = true;
+                let conn = s.db.write(Class::Ingest);
+                apply(&conn, 10, "message.send", id(70), json!({"channel_id":id(20),"text":"live"}));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(pushed, "the last segment drained the log");
+        let scopes = c.scopes();
+        let frames = drain(&queue, &mut rx);
+        let caught =
+            frames.iter().position(|f| matches!(f, Frame::Caught { .. })).expect("the handoff ends with caught");
+        let tail = frames[..caught]
+            .iter()
+            .any(|f| matches!(f, Frame::Ops { ops, .. } if ops.iter().any(|o| o.entity_id.as_deref() == Some(id(70).as_str()))));
+        assert!(tail, "the push accepted during the handoff is in the pages, before the digest");
+        check(s, scopes, frames, None);
+    }
+
+    /// The handoff is the only place a pull's scope is un-paused, and a pull for one scope does not
+    /// pause another (SYNC §6.3).
     #[test]
     fn a_pull_pause_suppresses_only_that_scope_and_only_that_device() {
         let fixture = Fixture::new();
@@ -930,8 +941,8 @@ mod tests {
         let scopes = ingest::scopes_of(&conn, &id(2)).unwrap();
         let (paused, mut paused_rx) = super::queue::Queue::new(0, 0);
         let (live, mut live_rx) = super::queue::Queue::new(0, 0);
-        super::super::sync::register(s, &conn, &paused, &id(2), &id(200), scopes.clone(), None);
-        super::super::sync::register(s, &conn, &live, &id(2), &id(201), scopes, None);
+        super::super::sync::register(s, &conn, &paused, &id(2), &id(200), scopes.clone(), None, &false.into());
+        super::super::sync::register(s, &conn, &live, &id(2), &id(201), scopes, None, &false.into());
         s.peers.lock().unwrap().get_mut(&id(200)).unwrap().paused.insert(scope(10));
         let accepted: Vec<_> = [10, 11]
             .into_iter()
@@ -959,5 +970,141 @@ mod tests {
         assert_eq!(received(&paused, &mut paused_rx), [scope(11)]);
         assert_eq!(received(&live, &mut live_rx), [scope(10), scope(11)]);
         drop(conn);
+    }
+
+    /// Staging reads the digest without writing; the handoff is what records the window's use, so
+    /// a device's cutoff keeps its place in the LRU across a read-snapshot catch-up.
+    #[test]
+    fn snapshot_hellos_refresh_the_window_lru_at_the_writer_handoff() {
+        let fixture = Fixture::new();
+        let s = &fixture.s;
+        {
+            let conn = s.db.write(Class::Other);
+            crate::digests::digest_in(&conn, &id(2), &scope(10), None).unwrap();
+            for window in [100, 200, 300, 400] {
+                crate::digests::digest_in(&conn, &id(2), &scope(10), Some(window)).unwrap();
+            }
+        }
+        for window in [100, 500] {
+            let used = |conn: &Connection| -> i64 {
+                conn.query_row(
+                    "SELECT coalesce(max(used_at),0) FROM scope_digest WHERE account_id=?1 AND scope=?2",
+                    rusqlite::params![id(2), scope(10)],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            };
+            let before = used(&s.db.read(Class::Other));
+            let (queue, mut rx) = super::queue::Queue::new(0, 0);
+            let mut c = new_catchup(s, &id(2), Some(window), None, BTreeMap::new());
+            drive(s, &queue, &mut c, 64, |_| Ok(())).unwrap();
+            assert!(used(&s.db.read(Class::Other)) > before, "the handoff records the cutoff's use");
+            let scopes = c.scopes();
+            check(s, scopes, drain(&queue, &mut rx), Some(window));
+        }
+        let conn = s.db.read(Class::Other);
+        let windows: Vec<i64> = conn
+            .prepare("SELECT window_at FROM scope_digest WHERE account_id=?1 AND scope=?2 ORDER BY window_at")
+            .unwrap()
+            .query_map(rusqlite::params![id(2), scope(10)], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        drop(conn);
+        assert_eq!(windows, [i64::MIN, 100, 300, 400, 500]);
+    }
+
+    /// Item 4 of the earlier catch-up brief (the test gaps): every kind that bumps the visibility
+    /// witness makes a staged segment be discarded rather than published. The eight client shapes
+    /// above cover some of them; these are the rest, plus `digests::clear` (what a reconcile
+    /// starts with). Each change lands between the segment's snapshot and its publish.
+    ///
+    /// `message.delete`/`restore` were on that list before C1, which proved they move no predicate
+    /// input: they no longer bump the witness, so a staged segment is published and the handoff
+    /// digest is still the truth. Both halves are checked here.
+    #[test]
+    fn witness_kinds_discard_a_staged_segment_and_narrowed_ones_keep_it() {
+        let changes = [
+            ("thread", true),
+            ("handover.ack", true),
+            ("checklist.set", true),
+            ("delete", false),
+            ("restore", false),
+            ("set_role", true),
+            ("set_roles", true),
+            ("clear", true),
+        ];
+        for (change, witness) in changes {
+            let fixture = Fixture::new();
+            let s = &fixture.s;
+            let (queue, _rx) = super::queue::Queue::new(0, 0);
+            let mut c = new_catchup(s, &id(2), None, None, BTreeMap::new());
+            match stage(s, &mut c, 1, || false).unwrap() {
+                Staged::More | Staged::Drained => {}
+                _ => panic!("{change}: a first segment stages"),
+            }
+            {
+                let conn = s.db.write(Class::Ingest);
+                match change {
+                    "thread" => {
+                        apply(
+                            &conn,
+                            10,
+                            "channel.create",
+                            id(30),
+                            json!({"space_id":id(10),"kind":"thread","parent_message_id":id(90)}),
+                        );
+                    }
+                    "handover.ack" | "checklist.set" => {
+                        let payload = if change == "handover.ack" {
+                            json!({"message_id":id(90),"member_id":id(80)})
+                        } else {
+                            json!({"message_id":id(90),"member_id":id(80),"item_id":"a","done":true})
+                        };
+                        apply(&conn, 10, change, id(90), payload);
+                    }
+                    "delete" | "restore" => {
+                        let kind = if change == "delete" { "message.delete" } else { "message.restore" };
+                        apply(&conn, 10, kind, id(90), json!({}));
+                    }
+                    "set_role" | "set_roles" => {
+                        let payload = if change == "set_role" {
+                            json!({"account_id":id(2),"role":"custom"})
+                        } else {
+                            json!({"roles":[{"id":"custom","name":"Custom","perms":["view"]}]})
+                        };
+                        let kind = if change == "set_role" { "space.set_role" } else { "space.set_roles" };
+                        apply(&conn, 10, kind, id(10), payload);
+                    }
+                    _ => crate::digests::clear(&conn).unwrap(),
+                }
+            }
+            let conn = s.db.write(Class::Catchup);
+            match publish(s, &conn, &mut c, &queue).unwrap() {
+                Fate::Restarted if witness => {}
+                Fate::Restarted => panic!("{change}: it moves no predicate input, so nothing to discard"),
+                Fate::Published | Fate::Done if !witness => {}
+                _ if witness => panic!("{change}: the witness moved, so the segment must not be published"),
+                _ => panic!("{change}: unexpectedly {change}"),
+            }
+            drop(conn);
+        }
+    }
+
+    /// A rollback moves no witness (so a discarded segment was not a false alarm), and an ordinary
+    /// append moves none either: only a change to a visibility input does.
+    #[test]
+    fn rollbacks_and_ordinary_appends_do_not_move_the_witness() {
+        let fixture = Fixture::new();
+        let s = &fixture.s;
+        let conn = s.db.write(Class::Catchup);
+        let version = crate::digests::visibility_version(&conn).unwrap();
+        conn.execute_batch("SAVEPOINT trial").unwrap();
+        apply(&conn, 10, "space.leave", id(10), json!({"account_id":id(2)}));
+        assert_ne!(crate::digests::visibility_version(&conn).unwrap(), version);
+        conn.execute_batch("ROLLBACK TO trial; RELEASE trial").unwrap();
+        assert_eq!(crate::digests::visibility_version(&conn).unwrap(), version);
+        apply(&conn, 10, "message.send", id(91), json!({"channel_id":id(20),"text":"plain append"}));
+        assert_eq!(crate::digests::visibility_version(&conn).unwrap(), version);
     }
 }

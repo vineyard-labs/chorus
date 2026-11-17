@@ -1688,8 +1688,145 @@ the history rule. After the acks, a restore copy of an op the account may no lon
 like any confirmed op (8 of 9 stayed in this run because those channels were still visible); it is
 never dropped before the server has acknowledged it.
 
-## G3b step 1b: the catch-up finishes under load (2026-11-16)
+## G3b: the catch-up redesigned in segments (2026-11-17)
 
+Two independent reviews of `e5a59794` found the same three high defects (Astra's text:
+`reviews/g3b-1b-astra.md`; the addendum: `d2d-catchup-astra.txt`): a hello's staged pages were
+published at the handoff even if a permission change in between had removed `view` or `history`
+(N1-1); the spool grew with the whole history and a device that quit at 95 % had received nothing
+(N1-2); and the handoff refolded digests and could drain an unbounded suffix while holding the only
+writer (N1-3). All three hold on that commit. This is the design the reviews asked for, and it
+replaces the old draft/handoff (`paged::finish`) and item 2 of the earlier catch-up brief.
+
+**Welcome first, and the device is not a peer yet.** `hello_start` still authenticates, reads the
+scopes and decides `reconcile` under the writer, and now sends `welcome` there. Nothing is
+registered until the final handoff, so no live frame can interleave with a device's pages, and the
+tail at the handoff covers everything accepted meanwhile (including the device's own ops, if it
+pushed while catching up).
+
+**A segment is validated, not predicted.** `paged::stage` opens its own read snapshot, reads the
+account's scope list, records the **visibility witness** from that same snapshot, and pages at most
+`[server] sync_catchup_pages` pages (default 64) and 2 MiB into a prefix. `paged::publish`, under a
+short writer hold, re-reads the scope list and the witness: unchanged → the segment is queued and
+the device's published cursors advance; changed → the segment is thrown away and staged again from
+the published cursors. That is N1-1: nothing is queued unless the account may see it under the
+state the writer holds at that moment, and it is why an op "staged before, published after" a
+change cannot happen. The cost of a change is one segment, not the catch-up: the client's cursor
+is what the restart resumes from. Nothing is ever reset to zero.
+
+**The spool is one segment.** `SEGMENT_BYTES` (2 MiB) plus one page that crossed it is the cap; the
+resident part is `MEMORY_PREFIX` (64 KiB) before it spills to an unlinked file. After publishing,
+`advance` returns `SocketStep::Drain` and `run_socket` waits on the queue's own progress watch
+until the next segment fits within `sync_queue_bytes`, so a slow device costs its own time and one
+segment; a reconnect resumes from the cursor it really has (a dropped socket loses at most the pages
+in flight). Metrics: `chorus_catchup_spooled_files` and `chorus_catchup_spooled_bytes` are the live
+spool (H-2). The bound on *staged* segments is structural: they exist only inside the single
+catch-up lane.
+
+**The handoff is bounded (N1-3).** Under the writer: a tail of at most `HANDOFF_OPS` (2 048 ops,
+one 256 KiB page per scope); a `caught` digest per scope built from a **base computed outside the
+writer** (`paged::prepare` → `digests::digest_at`, a cached row or a refold in 1 000-op pages) plus
+a delta of at most `HANDOFF_OPS` (`visibility::digest_between`); a `scope` frame for a scope gained
+or lost since `welcome`; then the enqueue and `register`/unpause in the same hold. A tail that does
+not fit is **another segment** — the writer-held drain is gone (H-1). `digests::remember` stores the
+computed digest at the current end when the row is cold (and touches the window LRU, as the old
+`digest_in` did), so one device's refold warms the row for the next. A pull from zero is no longer
+special-cased: every segment is validated, so its pages are exact without an `exact` flag.
+
+**Bounds and what happens at them.** 8 discarded segments (a witness that keeps moving, or a scope
+list that keeps changing) → `catchup_restarting` and a close; the device reconnects with its
+cursors. A restore mid-catch-up (epoch change) closes the same way and the reconnect reconciles.
+Fairness is unchanged: the lane is one fair semaphore released between segments, and a discard
+releases it too (`Again`).
+
+**H-3.** A pull's scope is removed from `peer.paused` on every exit — including `Gone` (the account
+lost the scope mid-pull), not just after a handoff. **B2** is met by construction: `register` now
+takes the scope list the final handoff validated under its writer, so a scope gained while the
+pages were built is indexed before any live op (a `scope` frame tells the client to pull it).
+
+**Client engine, checked as the design requires.** (1) `Frame::Ops` is stored and the cursor
+advanced in any state (`chorus-core/src/sync.rs:515`), so pages arriving after `welcome` and before
+a scope's `caught` are handled exactly as the old single-prefix pages were. (2) A client pushing
+its outbox right after `welcome` is accepted while its catch-up runs (the socket buffers incoming
+frames while a segment works, and `resume` runs the next segment before them); ops accepted in that
+window are either in the pages or in the handoff's tail, and the device is registered in the same
+hold as the tail, so nothing is lost or sent twice in a way the engine mishandles (ops are
+idempotent by id). (3) A socket that closes between segments: the client reconnects with the
+cursors its pages advanced and the digests check at the next end. No wire change; `chorus-core` was
+not touched.
+
+**Tests.** `app::paged` now drives segments the way the socket does and covers: a change between a
+segment's snapshot and its publish, for the same eight cases as before and at two window cutoffs,
+ending exact with the server's digest (the N1-1 property at unit level); a repair pull that keeps
+its segments exact; a push accepted during the handoff arriving before the digest; the window LRU
+touched only at the handoff; rollbacks and ordinary appends moving no witness. `tests/sync_e2e.rs`:
+`a_permission_change_between_segments_never_sends_what_it_hides` (a guest member loses `view` on a
+channel mid-catch-up: the repair that follows re-delivers no op of it, and the device ends with
+exactly the visible set and the server's digest);
+`a_catch_up_holds_one_segment_and_resumes_from_its_published_cursor` (one page per segment, writes
+continuing, the socket dropped after three pages: the spool stays one prefix, the reconnect resumes
+after the cursor it had, and it ends complete); `a_cold_digest_handoff_holds_the_writer_within_a_bound_at_two_sizes`
+(every catch-up writer hold is in the 250 ms histogram bucket at 10 000 and at 40 000 ops, and the
+handoff count grows). `catch_up_within` now proves what it says (H-4): it fails on a repair from the
+engine and on `engine.repairs != 0`, instead of matching a `Pull` frame the server never sends. The
+existing paging, repair and restart tests pass unchanged.
+
+**Weaker than asked, and why.** (a) The e2e N1-1 test cannot assert "no frame *received* after the
+change carries a hidden op" exactly: frames queued before the change can arrive after it. It asserts
+the property where it is observable — the digest repair that the change forces re-delivers nothing
+of the channel — and the unit test covers the publish-time rule for every op kind. (b) The
+`history` variant of N1-1 is at unit level only: an account whose messages the history rule hides
+needs a leave/rejoin before the history exists, which the HTTP fixture does not build. (c) H-2's
+"a stated bound on catch-ups holding a staged segment" is met by the single catch-up lane rather
+than a second semaphore, and the metric is the spool, not a count of staged segments. (d) H-4's
+"the restart bound reached and `catchup_restarting` sent" and "two slow catch-ups interleaving
+fairly" are not new tests; the restart bound is unchanged in shape and the fairness is the same
+fair semaphore as before.
+
+## G3b: where the review lists stand (2026-11-17)
+
+Done and committed on this branch tonight, each with the gate green before its commit:
+
+- **C2** (the digest property test's generator): the guest account in the warm and check sets and as
+  a permission target, a rejoin of one account, role/account permission targets and permissions
+  other than view/history, the settable view fields of `channel.set`/`space.set`, edits naming
+  structural fields, a DM, an internal space and a special channel, `space.delete`/`restore`, pins,
+  `poll_close`/`poll_tally`, `reaction.remove`, read marks, `attachment.set`, and `account:` and
+  `server` scope ops. Five spaces × four accounts are warmed and compared after every op.
+- **Temp files**: a drop guard for every file-backed test (`tests/common::TestDir`,
+  `app::TestDir`); the `paged-*` and `signed-out-pages-*` folders inside the target dir cannot come
+  back, and `tests/sync_e2e.rs`'s file-backed servers own their directory and delete it on drop.
+- **The catch-up redesign** (N1-1, N1-2, N1-3, H-1, H-2, H-3, B2): see the section above.
+- **A1 with 4d and B2**: registration checks the socket's liveness under the peers lock; B2 by the
+  handoff's validated scope list.
+- **A2**: the pending loop notices a clean Close, an overflow and a closed account; typing work
+  stops with the socket.
+- **A6 with 4b**: frames kept while work waits are bounded (8 frames, 4 MiB) and charged on arrival.
+- **A4**: what is charged is what is held (2× JSON + 256), one fan-out frame is split at the byte
+  bound and 512 ops, and a push batch over 2 000 ops is refused retryably. NOTES' arithmetic redone.
+- **B1**: `/metrics` takes the peers lock on the blocking lane, not the async worker.
+- **D1**: `/admin/health`'s disk scan runs on the Read lane.
+- **A7**: the high-water gauges count only queued frames; the stalled-device test stalls a replica
+  whose cursor had advanced and reconnects that same store.
+- **The parent/dependent batch rule** (step 5 above): a dependent of an op the same batch held is
+  held with it, not refused.
+- **d2b item 3**: reconcile is decided from the epoch and the scopes the account still holds.
+- **d2b item 4**: the remaining witness kinds are pinned by a unit test (`message.delete`/`restore`,
+  narrowed out by C1, are pinned the other way: they must *not* discard).
+
+Not done, with the reason:
+
+- **A5** (a device closed for its bound is held off before its next catch-up). Not started.
+- **D2** (`Guard::promote` parks an OS thread on the writer; the read should re-enter through the
+  Write lane as a queued future). Not started: it is a redesign of the read/write boundary that the
+  lazy routes already use, and it needs its own tests with `worker_threads = 1`.
+- **B3** (the fan-out reference test's coverage: a windowed device, a paused scope, a revoked guest
+  override, `account:`/`server` ops, a two-space batch). Not started.
+- **Step 6** (the measurements): not run. `t3/seed-large-load-db` is not merged, no migrated seed
+  copy was made, and neither shape ran tonight. The step-3 tests establish the bounds; the numbers
+  are still owed.
+
+## G3b step 1b: the catch-up finishes under load (2026-11-16)
 Two independent reviews of `08a1ef3a` found, from the code, why scenario b never finished: `hello`
 and `pull` ran `build` + `finish` in an unbounded loop while holding the **single** catch-up lane,
 and every `None` reset every cursor to zero. A `None` came from a changed scope list *and* from a
@@ -1772,18 +1909,28 @@ frame, and cannot slow another device, the writer or fan-out.
 
 **Bounds and arithmetic.** `[server] sync_queue_bytes` defaults to 131 072 (128 KiB) and
 `sync_queue_ops` to 512; 0 turns either off. 1 500 devices × 128 KiB = **196.6 MB, 20.6% of the
-955 MB budget**, and 1 500 × 512 = **768 000 queued ops** (at the 250–400 B an op serializes to,
-the byte bound is reached first for real messages; the op bound catches many tiny frames). One
-frame is always admitted into an empty queue, so a single op larger than the bound still makes
-progress — the same rule as `oplog::scope_page` — and the peak can exceed a bound by that one frame.
+955 MB budget**, and 1 500 × 512 = **768 000 queued ops**. What is charged is what is held: an op
+costs `2 × its JSON length + 256` (a parsed `Op` — its Strings and its `serde_json::Value` payload
+tree — is two to three times its text; the earlier text-only count understated a stalled queue by
+that factor), a fan-out frame is **split** so it never exceeds the socket's byte bound and never
+carries more than 512 ops, and a frame with no ops costs its own serialization plus 64 bytes. A
+paged catch-up prefix is charged at its *resident* size only (at most 64 KiB; the rest is already
+spilled to an unlinked file). One frame is always admitted into an empty queue, so a single op
+larger than the bound still makes progress — the same rule as `oplog::scope_page` — and the peak
+can exceed a bound by that one frame. A push batch is capped at 4 × `BATCH_OPS` (2 000 ops, four
+times what an honest client sends): beyond it every op is answered the retryable `rate_limited` and
+nothing is stored, so one 8 MiB frame of tiny ops cannot become unbounded work under the writer.
 
-**What is counted** is what the queue keeps in memory: an op frame's ops' serialized sizes (each
-computed once per fan-out, not once per device), a 64-byte allowance per frame, and a paged
-catch-up prefix at its *resident* size only (at most 64 KiB; the rest is already spilled to an
-unlinked file). That is why a cold replica of 3.6 M ops does not trip the bound: it is one spooled
-item, not queued payload. A prefix and the closing `slow_consumer` frame are admitted past the
-bound — the first because it is the catch-up the device needs and its memory is capped elsewhere,
-the second so the device learns why it is being closed.
+**What is counted** is what the queue keeps in memory: an op at `2 × its JSON length + 256` (a
+parsed `Op` is two to three times its text; the text-only count was A4's undercount), computed once
+per fan-out, not once per device; a 64-byte allowance per frame; and a paged catch-up prefix at its
+*resident* size only (at most 64 KiB; the rest is already spilled to an unlinked file). One fan-out
+frame is **split** at the socket's byte bound and at 512 ops, so one 8 MiB push cannot land whole in
+every empty device queue. That is why a cold replica of 3.6 M ops does not trip the bound: it is one
+spooled item, not queued payload. A prefix and the closing `slow_consumer` frame are admitted past
+the bound - the first because it is the catch-up the device needs and its memory is capped elsewhere,
+the second so the device learns why it is being closed. The high-water gauges are raised only for a
+frame that was really queued, so a refused one no longer overstates the peak (A7).
 
 **Closing, not pausing.** Pausing a device's live stream and resuming from its cursor was rejected:
 resuming needs either the queued ops kept (exactly the memory the bound exists to cap) or a

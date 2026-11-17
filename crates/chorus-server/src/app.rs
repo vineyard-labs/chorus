@@ -27,7 +27,7 @@ use crate::{blobs, db, ingest, now_ms, oplog};
 
 mod http;
 mod jobs;
-mod paged;
+pub(crate) mod paged;
 mod queue;
 mod reads;
 mod sync;
