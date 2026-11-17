@@ -223,10 +223,13 @@ fn named_rows(conn: &Connection, account: &str, name: &str, now: i64) -> anyhow:
     };
     // Ask whether the account has named fronts at all, not `fronts::current`: that repairs a
     // stale cache by writing, and this runs on the export's read-only snapshot (G3b).
-    if !crate::fronts::configured(conn, account)? {
+    // One load of the account's `front.*` ops: the "is it configured at all" test and the fold both
+    // read them, and parsing the whole history twice is pointless work on every export (F4).
+    let ops = crate::fronts::account_ops(conn, account)?;
+    if !crate::fronts::any_named(account, &ops) {
         return Ok(Some((columns, Vec::new())));
     }
-    let folded = chorus_core::front_history::fold(account, &crate::fronts::account_ops(conn, account)?);
+    let folded = chorus_core::front_history::fold(account, &ops);
     let flag = |b: bool| if b { "1" } else { "0" }.to_string();
     let mut rows = Vec::new();
     for (front, history) in &folded.histories {

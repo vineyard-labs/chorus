@@ -199,7 +199,7 @@ pub fn configured(conn: &Connection, account: &str) -> anyhow::Result<bool> {
 }
 
 /// A configured account has at least one named-front event its own log parses.
-fn any_named(account: &str, ops: &[Op]) -> bool {
+pub(crate) fn any_named(account: &str, ops: &[Op]) -> bool {
     ops.iter().any(|o| {
         chorus_core::front_history::is_named_kind(&o.kind) && Event::from_op(account, o).ok().flatten().is_some()
     })
