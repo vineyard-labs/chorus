@@ -11,7 +11,10 @@ const VALUES = new Map<string, number>([...ALPHABET].map((c, i) => [c, i]));
 export type Bytes = Uint8Array<ArrayBuffer>;
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder('utf-8', { fatal: true });
+// `ignoreBOM: true` is "do not treat the leading bytes as a byte-order mark": they are decoded to
+// U+FEFF like any other text, which is what Rust's `from_utf8` keeps. Stripping them would make two
+// accounts — and two recovery secrets — one text.
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 export function utf8(text: string): Bytes {
   return encoder.encode(text);

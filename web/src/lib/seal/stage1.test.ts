@@ -6,7 +6,7 @@
 import { describe, expect, it } from 'vitest';
 import { b64, concat, lpText, u16be, u32be, u8, utf8 } from './bytes';
 import { SealError } from './errors';
-import { recoveryMacStatement, recoverySecret, recoverySecretDecode, rootMacStatement } from './stage1';
+import { codeBytes, codeText, recoveryMacStatement, recoverySecret, recoverySecretDecode, rootMacStatement } from './stage1';
 import type { RootInput } from './stage1';
 
 /** The code the call refused with; fails the test if it did not refuse. */
@@ -122,10 +122,11 @@ describe('lists that do not fit their count', () => {
 });
 
 /**
- * `stage1.ts`'s own recovery-secret codec: the barrel exports the wasm one (`layout.ts`), so no
- * vector reaches these two, and the anchor epoch's sign is exactly what the vectors could not catch.
+ * `stage1.ts`'s own codecs: the barrel exports `layout.ts`'s wasm ones for codes and the recovery
+ * secret (`index.ts`), so no vector reaches these, and exact text decoding is exactly what a
+ * decoder can quietly get wrong.
  */
-describe('the recovery secret, through stage1 itself', () => {
+describe('the code text and the recovery secret, through stage1 itself', () => {
   it('round-trips every anchor epoch, including those with the high bit set', () => {
     for (const epoch of [0, 1, 0x7fff_ffff, 0x8000_0000, 0x8000_0001, 0xffff_ffff]) {
       const secret = recoverySecret({
@@ -142,5 +143,24 @@ describe('the recovery secret, through stage1 itself', () => {
     ).toBe(
       'Y2hvcnVzLXJlY292ZXJ5LWtleS8xAAAJYWNjX3ZheW5lgAAAAQBbMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVQ9HEAPz35fD31Bqx5f2ch-xoft7j2-D0iRJimXIjiQTYJPXAS5QmnNxXL0LAKPMD_S1wBs_-hlqsfsycDa45gCKMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgKhRANCAARVD0cQA_Pfl8PfUGrHl_ZyH7Gh-3uPb4PSJEmKZciOJBNgk9cBLlCac3FcvQsAo8wP9LXAGz_6GWqx-zJwNrjm',
     );
+  });
+
+  it('decodes what a person types, and only ASCII Crockford', () => {
+    const a = codeBytes('0000-0000-0000-0000');
+    expect([...a]).toEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // case, spaces, and I/L for 1 and O for 0 are what the document allows
+    expect([...codeBytes('oooo-oooo-oooo-ooOo'.replace(/[oO]/g, '0'))]).toEqual([...a]);
+    expect([...codeBytes('1111-1111-1111-11lL'.replace(/[lL]/g, '1'))]).toEqual([...codeBytes('1111-1111-1111-1111')]);
+    expect(codeText(a)).toBe('0000-0000-0000-0000');
+    // a character outside the alphabet is refused, whatever it upper-cases to (§4.9 is ASCII)
+    for (const typed of ['0000-0000-0000-00\u00df', '0000-0000-0000-00\u0131', '0000-0000-0000-00\u017f']) {
+      expect(codeOf(() => codeBytes(typed))).toBe('bad_code');
+    }
+  });
+
+  it('keeps a leading U+FEFF in the account, as `from_utf8` does in Rust', () => {
+    const account = '\uFEFFacc_vayne';
+    const secret = recoverySecret({ account, anchor_epoch: 5, sign_spki: G5_SPKI, private_pkcs8: G5_PKCS8 });
+    expect(recoverySecretDecode(secret).account).toBe(account);
   });
 });

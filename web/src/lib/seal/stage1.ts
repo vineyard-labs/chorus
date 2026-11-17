@@ -10,7 +10,7 @@
 // Nothing here keeps a key: the caller passes the key it holds (32 raw bytes for a MAC's key, the
 // PKCS#8 of a signing key for a signature), and the module derives what it needs per call.
 
-import { b64, concat, concatAll, lp, lpText, ls, u16be, u32be, u8, unb64, utf8 } from './bytes';
+import { b64, concat, concatAll, fromUtf8, lp, lpText, ls, u16be, u32be, u8, unb64, utf8 } from './bytes';
 import type { Bytes } from './bytes';
 import {
   canonicalSpki,
@@ -112,9 +112,12 @@ function crockford(x: Bytes): string {
 /** Decode what a person types: case, spaces and hyphens ignored, `I`/`L` as 1 and `O` as 0. */
 function uncrockford(typed: string, n: number): Bytes {
   const symbols: number[] = [];
-  for (const ch of typed.toUpperCase()) {
-    if (ch === ' ' || ch === '-') continue;
-    const c = ch === 'I' || ch === 'L' ? '1' : ch === 'O' ? '0' : ch;
+  // ASCII only, as Rust's `to_ascii_uppercase`: `'ß'.toUpperCase()` is 'SS', `'ı'.toUpperCase()` is
+  // 'I' and `'ſ'.toUpperCase()` is 'S', which would turn a character outside the alphabet into one
+  for (const ch of typed) {
+    const upper = ch.length === 1 && ch >= 'a' && ch <= 'z' ? ch.toUpperCase() : ch;
+    if (upper === ' ' || upper === '-') continue;
+    const c = upper === 'I' || upper === 'L' ? '1' : upper === 'O' ? '0' : upper;
     const v = CROCKFORD.indexOf(c);
     if (v < 0) throw new SealError('bad_code');
     symbols.push(v);
@@ -190,12 +193,9 @@ export function recoverySecretDecode(secretB64: string): {
   for (const want of label) if (take(1)[0] !== want) throw new SealError('bad_input');
   if (take(1)[0] !== 0) throw new SealError('bad_input');
   const accountBytes = take(len16());
-  let account: string;
-  try {
-    account = new TextDecoder('utf-8', { fatal: true }).decode(accountBytes);
-  } catch {
-    throw new SealError('bad_input');
-  }
+  // `fromUtf8` is Rust's `from_utf8`: exact, so a leading U+FEFF stays a character (it does not
+  // strip it as a byte-order mark) and invalid UTF-8 is `bad_input`
+  const account = fromUtf8(accountBytes);
   const e = take(4);
   const sign = take(len16());
   const pkcs8 = take(len16());

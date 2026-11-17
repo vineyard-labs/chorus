@@ -107,7 +107,9 @@ def uncrockford(typed, n):
     """Decode what a person types: case, spaces and hyphens ignored, I/L as 1, O as 0."""
     symbols = []
     for ch in typed:
-        c = ch.upper()
+        # ASCII only, as Rust's `to_ascii_uppercase`: `'ß'.upper()` is 'SS', `'ı'.upper()` is 'I'
+        # and `'ſ'.upper()` is 'S', which would make a character outside the alphabet into one
+        c = ch.upper() if ch.isascii() else ch
         if c in " -":
             continue
         if c in "IL":
@@ -426,6 +428,12 @@ def build():
     put("recovery_secret_negative_epoch.json", "seal_recovery_secret",
         [js(dict(SECRET, anchor_epoch=-1))],
         "a negative anchor epoch is refused, not wrapped to 0xffffffff (ENCRYPTION 4.9)", error("bad_input"))
+    # U+FEFF is a character, not a byte-order mark to strip: Rust's `from_utf8` keeps it, so a web
+    # decoder that strips it returns another account than the one the record was made for
+    bom = dict(SECRET, account="\ufeffacc_vayne")
+    put("recovery_secret_decode_bom.json", "seal_recovery_secret_decode", [b64(recovery_secret(bom))],
+        "a leading U+FEFF in the account survives decoding: the text is decoded exactly (ENCRYPTION 4.9)",
+        bom)
 
     put("approve_code.json", "seal_approve_code", [obj(a=b64(CODE))],
         "the 10 secret bytes as a person reads them: 16 Crockford characters in four groups (ENCRYPTION 4.9)",
@@ -434,6 +442,14 @@ def build():
         "a typed code back to its bytes, ignoring case, spaces and hyphens (ENCRYPTION 4.9)", b64(CODE))
     put("approve_code_decode_bad.json", "seal_approve_code_decode", ["0000-0000-0000-000"],
         "a code of the wrong length is refused (ENCRYPTION 4.9)", error("bad_code"))
+    # Crockford is ASCII (§4.9): three characters outside it whose Unicode upper-case is a symbol
+    for name, typed in [
+            ("sharp_s", "0000-0000-0000-00\u00df"),      # 'ß'.upper() is 'SS'
+            ("dotless_i", "0000-0000-0000-00\u0131"),    # 'ı'.upper() is 'I', which reads as 1
+            ("long_s", "0000-0000-0000-00\u017f")]:      # 'ſ'.upper() is 'S'
+        put(f"approve_code_decode_{name}.json", "seal_approve_code_decode", [typed],
+            "a typed code is ASCII: a character outside Crockford is bad_code, whatever it upper-cases to "
+            "(ENCRYPTION 4.9)", error("bad_code"))
     ka = hkdf(CODE, "chorus/v1/approve")
     approve = tag(ka, approve_statement(DEVICE))
     put("approve_tag.json", "seal_approve", [js(dict(DEVICE, a=b64(CODE)))],

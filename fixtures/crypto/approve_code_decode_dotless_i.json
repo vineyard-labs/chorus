@@ -1,0 +1,11 @@
+{
+  "args": [
+    "0000-0000-0000-00ı"
+  ],
+  "description": "a typed code is ASCII: a character outside Crockford is bad_code, whatever it upper-cases to (ENCRYPTION 4.9)",
+  "expect": {
+    "error": true,
+    "message": "bad_code"
+  },
+  "fn": "seal_approve_code_decode"
+}
