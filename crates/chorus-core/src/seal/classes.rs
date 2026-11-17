@@ -1928,6 +1928,103 @@ mod tests {
         }
     }
 
+    /// The nested schemas §2.2 names, field by field (Hb5): a top-level prefix test would pass with
+    /// a nested field missing. Every path under the containers a message carries is checked by
+    /// name, sealed and plain, so adding or dropping one moves this test.
+    #[test]
+    fn a_container_classifies_every_nested_field() {
+        // everything classified under `pre`, as two sets, must be exactly the paths named
+        let check = |kind: &str, payload: &Value, pre: &str, sealed: &[&str], plain: &[&str]| {
+            let c = classify(kind, payload).unwrap_or_else(|e| panic!("{e}\n{payload}"));
+            let under = |p: &str| p.starts_with(pre);
+            let got_sealed: BTreeSet<&str> = c.sealed.iter().map(|(p, _)| p.as_str()).filter(|p| under(p)).collect();
+            let got_plain: BTreeSet<&str> = c.plain.iter().map(String::as_str).filter(|p| under(p)).collect();
+            let want_sealed: BTreeSet<&str> = sealed.iter().copied().collect();
+            let want_plain: BTreeSet<&str> = plain.iter().copied().collect();
+            assert_eq!(got_sealed, want_sealed, "{kind}: sealed under {pre}");
+            assert_eq!(got_plain, want_plain, "{kind}: plain under {pre}");
+        };
+        // a poll: the question and every option's text are sealed; ids, flags and the close are not
+        let poll = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+            "poll":{"question":"q","multiple":false,"closes_at":null,
+                "options":[{"id":"a","text":"Yes"},{"id":"b","text":"No"}]}});
+        check(
+            "message.send",
+            &poll,
+            "poll.",
+            &["poll.question", "poll.options.a.text", "poll.options.b.text"],
+            &["poll.multiple", "poll.closes_at", "poll.options.a.id", "poll.options.b.id"],
+        );
+        // a handover's checklist, element by element
+        let handover = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+            "handover":{"deliver":true,"checklist":[{"id":"i1","text":"keys"},{"id":"i2","text":"lamp"}]}});
+        check(
+            "message.send",
+            &handover,
+            "handover.",
+            &["handover.checklist.i1.text", "handover.checklist.i2.text"],
+            &["handover.deliver", "handover.checklist.i1.id", "handover.checklist.i2.id"],
+        );
+        // a forward snapshot: the words of the source message and of the files it carried
+        let snapshot = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+            "forward_of_id":"m0",
+            "forward_snapshot":[{"message_id":"m0","authors":["m1"],"occurred_at":1,"channel_name":"art",
+                "text":"old","entities":[],
+                "attachments":[{"id":"a1","blob_hash":"h","filename":"p.png","mime":"image/png","size":1,
+                    "alt_text":"","is_spoiler":false}]}]});
+        check(
+            "message.forward",
+            &snapshot,
+            "forward_snapshot.",
+            &[
+                "forward_snapshot.0.channel_name",
+                "forward_snapshot.0.text",
+                "forward_snapshot.0.entities",
+                "forward_snapshot.0.attachments.a1.filename",
+                "forward_snapshot.0.attachments.a1.mime",
+                "forward_snapshot.0.attachments.a1.alt_text",
+            ],
+            &[
+                "forward_snapshot.0.message_id",
+                "forward_snapshot.0.authors",
+                "forward_snapshot.0.occurred_at",
+                "forward_snapshot.0.attachments.a1.id",
+                "forward_snapshot.0.attachments.a1.blob_hash",
+                "forward_snapshot.0.attachments.a1.size",
+                "forward_snapshot.0.attachments.a1.is_spoiler",
+            ],
+        );
+        // a quote: its words, and the element index that names them (§3.3)
+        let quote = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+            "quote":{"message_id":"m0","offset":0,"length":1,"text":"old","entities":[],
+                "items":[{"message_id":"m1","authors":["m1"],"occurred_at":1,"text":"a","entities":[]},
+                         {"message_id":"m2","authors":["m1"],"occurred_at":2,"text":"b","entities":[]}]}});
+        check(
+            "message.send",
+            &quote,
+            "quote.",
+            &[
+                "quote.text",
+                "quote.entities",
+                "quote.items.0.text",
+                "quote.items.0.entities",
+                "quote.items.1.text",
+                "quote.items.1.entities",
+            ],
+            &[
+                "quote.message_id",
+                "quote.offset",
+                "quote.length",
+                "quote.items.0.message_id",
+                "quote.items.0.authors",
+                "quote.items.0.occurred_at",
+                "quote.items.1.message_id",
+                "quote.items.1.authors",
+                "quote.items.1.occurred_at",
+            ],
+        );
+    }
+
     #[test]
     fn a_message_quote_classifies_its_parts_apart() {
         let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"look","entities":[],

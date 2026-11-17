@@ -15,7 +15,7 @@
 use std::collections::BTreeSet;
 
 use chorus_core::op::{self, CATALOGUE};
-use chorus_core::seal::classes::{KeyRule, OpParts, SERVER_READ_PREF_KEYS, SERVER_READ_PREF_PREFIXES};
+use chorus_core::seal::classes::{Created, KeyRule, OpParts, SERVER_READ_PREF_KEYS, SERVER_READ_PREF_PREFIXES};
 use chorus_core::seal::op::{check, finish, open, plan};
 use chorus_core::seal::{cipher, pad};
 use proptest::prelude::*;
@@ -117,12 +117,12 @@ fn canonical(v: &Value) -> Value {
 
 // ---- a payload built from the class tables ----
 
-/// One segment of a concrete path: an object key, or the one array element (named by its id, else
-/// by its index in the table pattern).
+/// One segment of a concrete path: an object key, or an array element — its index, and whether the
+/// array names elements by `id` (then the element carries `e<index>`).
 #[derive(Clone, Debug)]
 enum Seg {
     Key(String),
-    Elem(Option<String>),
+    Elem { index: usize, size: usize, by_id: bool },
 }
 
 /// The dotted patterns a kind lists, sealed and plain, without the duplicates a conditional path
@@ -158,18 +158,39 @@ fn id_arrays(patterns: &[String]) -> BTreeSet<String> {
     out
 }
 
-/// A pattern's concrete segments: an id-named element becomes `e0` (and the element gets that id),
-/// any other array element index 0.
-fn concrete(pattern: &str, ids: &BTreeSet<String>) -> Vec<Seg> {
+/// How many elements an array of this parent carries: 2 or 3, decided by the parent and the picks so
+/// that every pattern of the same array agrees (a quote's `items` must have one length).
+fn array_size(parent: &str, picks: &[bool]) -> usize {
+    let mix = parent.bytes().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
+    let seeded = mix.wrapping_add(picks.iter().filter(|p| **p).count());
+    2 + seeded % 2
+}
+
+/// A pattern's concrete paths: one for each element of each array it names, so every element of a
+/// 2- or 3-element array carries every field the tables give it (an id-addressed element carries
+/// its own id, `e0`, `e1`, …).
+fn concretes(pattern: &str, ids: &BTreeSet<String>, picks: &[bool]) -> Vec<Vec<Seg>> {
     let segments: Vec<&str> = pattern.split('.').collect();
-    let mut out = Vec::new();
+    let mut out: Vec<Vec<Seg>> = vec![Vec::new()];
     for (i, segment) in segments.iter().enumerate() {
         if *segment != "*" {
-            out.push(Seg::Key((*segment).to_string()));
+            for path in &mut out {
+                path.push(Seg::Key((*segment).to_string()));
+            }
             continue;
         }
         let parent = segments[..i].join(".");
-        out.push(Seg::Elem(ids.contains(&parent).then(|| "e0".to_string())));
+        let size = array_size(&parent, picks);
+        let by_id = ids.contains(&parent);
+        let mut next = Vec::with_capacity(out.len() * size);
+        for path in out {
+            for index in 0..size {
+                let mut path = path.clone();
+                path.push(Seg::Elem { index, size, by_id });
+                next.push(path);
+            }
+        }
+        out = next;
     }
     out
 }
@@ -186,23 +207,33 @@ fn insert(root: &mut Value, segments: &[Seg], value: Value) {
             }
             let map = root.as_object_mut().expect("an object");
             let child = map.entry(key.clone()).or_insert_with(|| match rest.first() {
-                Some(Seg::Elem(_)) => Value::Array(Vec::new()),
+                Some(Seg::Elem { .. }) => Value::Array(Vec::new()),
                 _ => Value::Object(Map::new()),
             });
             insert(child, rest, value);
         }
-        Seg::Elem(id) => {
+        Seg::Elem { index, size, by_id } => {
             if !root.is_array() {
                 *root = Value::Array(Vec::new());
             }
             let items = root.as_array_mut().expect("a list");
-            if items.is_empty() {
-                items.push(Value::Object(Map::new()));
+            while items.len() < *size {
+                let mut element = Map::new();
+                if *by_id {
+                    element.insert("id".into(), json!(format!("e{}", items.len())));
+                }
+                items.push(Value::Object(element));
             }
-            if let Some(id) = id {
-                items[0]["id"] = json!(id);
+            if *by_id {
+                // every element of an id-addressed array carries its own id (2.1): the array's
+                // elements must not answer to one name
+                for (k, item) in items.iter_mut().enumerate() {
+                    if item.get("id").and_then(Value::as_str).is_none_or(str::is_empty) {
+                        item["id"] = json!(format!("e{k}"));
+                    }
+                }
             }
-            insert(&mut items[0], rest, value);
+            insert(&mut items[*index], rest, value);
         }
     }
 }
@@ -234,18 +265,20 @@ fn generic(kind: &str, picks: &[bool], vals: &[Value]) -> Value {
     let ids = id_arrays(&patterns);
     let mut payload = Value::Object(Map::new());
     for (path, value) in always_present(kind) {
-        insert(&mut payload, &concrete(path, &ids), json!(value));
+        for concrete in concretes(path, &ids, picks) {
+            insert(&mut payload, &concrete, json!(value));
+        }
     }
     for (i, pattern) in patterns.iter().enumerate() {
-        if pattern.starts_with("query_ast") || !picks[i % picks.len()] {
+        // `…*.id` needs no value of its own: `insert` gives every element of an id-addressed array
+        // its own id, which is what the path then classifies
+        if pattern.starts_with("query_ast") || pattern.ends_with(".*.id") || !picks[i % picks.len()] {
             continue;
         }
-        let value = if must_be_id(kind, pattern) || pattern.ends_with(".*.id") {
-            json!("e0")
-        } else {
-            canonical(&vals[i % vals.len()])
-        };
-        insert(&mut payload, &concrete(pattern, &ids), value);
+        let value = if must_be_id(kind, pattern) { json!("e0") } else { canonical(&vals[i % vals.len()]) };
+        for concrete in concretes(pattern, &ids, picks) {
+            insert(&mut payload, &concrete, value.clone());
+        }
     }
     payload
 }
@@ -286,26 +319,34 @@ fn pref(picks: &[bool], vals: &[Value]) -> Value {
     json!({"device": "", "key": key, "value": value})
 }
 
-/// A feed's query tree, one node of every operator kind (§6.7). Word operands are what sealing
-/// cares about; the words come from the fuzz values, coerced to text.
-fn feed_node(i: usize, words: &[String]) -> Value {
+/// A feed's query tree (§6.7): every operator kind, and `and`/`or`/`not` genuinely nested — a
+/// sealed `text`, `tag`, `mood`, `in` or `from` word two or three levels down, which is the shape
+/// that `check`/`open` used to reject (the tree's leaves are envelopes once sealed). `depth` caps
+/// the nesting; the words come from the fuzz values, coerced to text.
+fn feed_node(i: usize, words: &[String], depth: usize) -> Value {
     let word = |j: usize| Value::String(words[j % words.len()].clone());
+    let child = |k: usize| feed_node(i.wrapping_mul(7).wrapping_add(k), words, depth + 1);
+    let nested = depth < 3;
     match i % 15 {
-        0 => json!({"op":"and","args":[]}),
-        1 => json!({"op":"or","args":[feed_node(7, words)]}),
-        2 => json!({"op":"not","arg":feed_node(8, words)}),
-        3 => json!({"op":"from","from":{"type":"name","name":word(1)}}),
-        4 => json!({"op":"from","from":{"type":"list","name":word(2)}}),
-        5 => json!({"op":"kind","value":"entry"}),
-        6 => json!({"op":"has","value":"image"}),
-        7 => json!({"op":"tag","value":word(3)}),
-        8 => json!({"op":"mood","value":word(4)}),
-        9 => json!({"op":"text","value":word(5)}),
-        10 => json!({"op":"in","value":word(6)}),
-        11 => json!({"op":"reply","value":true}),
-        12 => json!({"op":"since","at":{"type":"ago","ms":86_400_000}}),
-        13 => json!({"op":"until","at":{"type":"date","date":"2026-11-01"}}),
-        _ => json!({"op":"fronting","value":false}),
+        0 if nested => json!({"op":"and","args":[child(1)]}),
+        1 if nested => json!({"op":"and","args":[child(2), child(3)]}),
+        2 if nested => json!({"op":"or","args":[child(4)]}),
+        3 if nested => json!({"op":"or","args":[child(5), child(6), child(7)]}),
+        4 if nested => json!({"op":"not","arg":child(8)}),
+        5 => json!({"op":"from","from":{"type":"name","name":word(1)}}),
+        6 => json!({"op":"from","from":{"type":"list","name":word(2)}}),
+        7 => json!({"op":"kind","value":"entry"}),
+        8 => json!({"op":"has","value":"image"}),
+        9 => json!({"op":"tag","value":word(3)}),
+        10 => json!({"op":"mood","value":word(4)}),
+        11 => json!({"op":"text","value":word(5)}),
+        12 => json!({"op":"in","value":word(6)}),
+        13 => json!({"op":"reply","value":true}),
+        _ => match i % 3 {
+            0 => json!({"op":"since","at":{"type":"ago","ms":86_400_000}}),
+            1 => json!({"op":"until","at":{"type":"date","date":"2026-11-01"}}),
+            _ => json!({"op":"fronting","value":false}),
+        },
     }
 }
 
@@ -325,7 +366,7 @@ fn feed(picks: &[bool], vals: &[Value]) -> Value {
     }
     payload.insert("visibility".into(), json!({"mode": "private"}));
     let node = (picks[3] as usize) + words[0].len();
-    payload.insert("query_ast".into(), feed_node(node, &words));
+    payload.insert("query_ast".into(), feed_node(node, &words, 0));
     Value::Object(payload)
 }
 
@@ -363,16 +404,32 @@ fn seal_all(slots: &[chorus_core::seal::op::Slot]) -> Vec<(String, Value)> {
         .collect()
 }
 
+/// The op that created the item an edit changes (§3.3), for the kinds that revise one.
+fn created_for(kind: &str) -> Option<Value> {
+    match kind {
+        "message.edit" => Some(json!({"channel_id":"ch1","authors":["m1"],"attachments":["a1"],
+            "text":"the words before the edit","entities":[{"type":"bold","offset":0,"length":1}]})),
+        "post.edit" => Some(json!({"authors":["m1"],"attachments":[],"title":"t","text":"before",
+            "entities":[],"visibility":"public"})),
+        "attachment.set" => Some(json!({"blob_hash":"h1","thumb_blob_hash":null,"size":12,
+            "alt_text":"before","is_spoiler":false})),
+        _ => None,
+    }
+}
+
 fn round_trip(kind: &str, payload: &Value) {
     let parts = OpParts { kind, scope: Some("space:s1"), entity_id: Some("ent1"), account_id: Some("acc"), payload };
-    let slots = plan(parts, None).unwrap_or_else(|e| panic!("{kind}: plan: {e}\n{payload}"));
+    // an edit binds the creating op's values and account, not its own (§3.3)
+    let created = created_for(kind);
+    let creator = created.as_ref().map(|c| Created { account_id: Some("acc_creator"), payload: c });
+    let slots = plan(parts, creator).unwrap_or_else(|e| panic!("{kind}: plan: {e}\n{payload}"));
     let sealed = finish(kind, payload, &seal_all(&slots)).unwrap_or_else(|e| panic!("{kind}: finish: {e}"));
     let failures = check(kind, &sealed);
     assert!(failures.is_empty(), "{kind}: check: {failures:?}\n{sealed}");
     // the sealed op classifies to the same paths (nothing dropped, nothing new)
     let again = plan(
         OpParts { kind, scope: Some("space:s1"), entity_id: Some("ent1"), account_id: Some("acc"), payload: &sealed },
-        None,
+        creator,
     )
     .unwrap_or_else(|e| panic!("{kind}: plan of the sealed op: {e}"));
     let paths: Vec<&str> = slots.iter().map(|s| s.path.as_str()).collect();
@@ -382,7 +439,7 @@ fn round_trip(kind: &str, payload: &Value) {
     let resolve = |rule: KeyRule, _field: Option<&'static str>, _kids: &[[u8; 16]]| vec![key(rule)];
     let opened = open(
         OpParts { kind, scope: Some("space:s1"), entity_id: Some("ent1"), account_id: Some("acc"), payload: &sealed },
-        None,
+        creator,
         resolve,
     )
     .unwrap_or_else(|failures| panic!("{kind}: open: {failures:?}\n{sealed}"));
@@ -392,7 +449,9 @@ fn round_trip(kind: &str, payload: &Value) {
 proptest! {
     #![proptest_config(ProptestConfig { cases: 24, failure_persistence: None, ..ProptestConfig::default() })]
 
-    /// Every kind, many payloads: the op comes back unchanged and the server's check passes.
+    /// Every kind, many payloads: the op comes back unchanged and the server's check passes. The
+    /// payloads carry several elements per array, recursive feed trees, unicode, and the creating
+    /// op for an edit.
     #[test]
     fn sealing_and_opening_never_changes_an_op(
         picks in prop::collection::vec(any::<bool>(), 40..41),
@@ -403,6 +462,88 @@ proptest! {
             round_trip(spec.kind, &payload);
         }
     }
+}
+
+/// A sealed feed's tree is a tree of envelopes, and `check` and `open` read it back (§6.7):
+/// `text`, `in` and `from` leaves under `and`/`or`/`not`, three levels down. Before `af28d035`'s
+/// follow-up the walk refused an envelope where a word belongs, so every sealed feed failed both.
+#[test]
+fn a_sealed_feed_tree_opens_at_any_depth() {
+    let payload = json!({"name":"Therapy","description":null,"query":"in:\"therapy notes\" from:@kai",
+    "visibility":{"mode":"private"},
+    "query_ast":{"op":"and","args":[
+        {"op":"in","value":"therapy notes"},
+        {"op":"or","args":[
+            {"op":"not","arg":{"op":"tag","value":"vent"}},
+            {"op":"and","args":[{"op":"text","value":"coping"},{"op":"from","from":{"type":"name","name":"kai"}}]}
+        ]}
+    ]}});
+    let slots = plan(parts_of("feed.set", &payload), None).unwrap();
+    assert!(slots.iter().any(|s| s.path == "query_ast.args.1.args.1.args.0.value"), "{slots:?}");
+    let sealed = finish("feed.set", &payload, &seal_all(&slots)).unwrap();
+    assert!(check("feed.set", &sealed).is_empty(), "{:?}", check("feed.set", &sealed));
+    let opened = open(parts_of("feed.set", &sealed), None, |rule, _, _| vec![key(rule)]).unwrap();
+    assert_eq!(opened, payload);
+}
+
+/// The op that plans or opens an op needs only the identity parts; the property test uses the same
+/// helper for one-off payloads.
+fn parts_of<'a>(kind: &'a str, payload: &'a Value) -> OpParts<'a> {
+    OpParts { kind, scope: Some("space:s1"), entity_id: Some("ent1"), account_id: Some("acc"), payload }
+}
+
+/// An op the operator modified: an envelope moved to another field, to another element of an array,
+/// or from another op; a plain value where a sealed one belongs; an envelope on a plain path. `open`
+/// must refuse every one, and `check` the ones it can see without keys — the AD binds the path, the
+/// element and the row, so a moved envelope opens nowhere (§3.3, §8.2).
+#[test]
+fn an_attacker_modified_op_is_refused() {
+    let original = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+        "poll":{"question":"q","multiple":false,"options":[{"id":"a","text":"Yes"},{"id":"b","text":"No"}]}});
+    let slots = plan(parts_of("message.send", &original), None).unwrap();
+    let sealed = finish("message.send", &original, &seal_all(&slots)).unwrap();
+    assert!(check("message.send", &sealed).is_empty());
+    assert!(open(parts_of("message.send", &sealed), None, |r, _, _| vec![key(r)]).is_ok());
+
+    // between fields: both are envelopes under the same rule, so check (which has no keys) passes,
+    // and open refuses both (each AD names its own path and plaintext)
+    let mut swapped = sealed.clone();
+    swapped["text"] = sealed["entities"].clone();
+    swapped["entities"] = sealed["text"].clone();
+    assert!(check("message.send", &swapped).is_empty(), "{:?}", check("message.send", &swapped));
+    let failures = open(parts_of("message.send", &swapped), None, |r, _, _| vec![key(r)]).unwrap_err();
+    assert_eq!(failures, vec![("entities".into(), "open_failed"), ("text".into(), "open_failed")]);
+
+    // between elements of an id-addressed array: the AD binds the element's id
+    let mut swapped = sealed.clone();
+    swapped["poll"]["options"][0]["text"] = sealed["poll"]["options"][1]["text"].clone();
+    swapped["poll"]["options"][1]["text"] = sealed["poll"]["options"][0]["text"].clone();
+    let failures = open(parts_of("message.send", &swapped), None, |r, _, _| vec![key(r)]).unwrap_err();
+    assert_eq!(
+        failures,
+        vec![("poll.options.a.text".into(), "open_failed"), ("poll.options.b.text".into(), "open_failed")]
+    );
+
+    // from another op: the same kind, another row and another channel
+    let other = json!({"channel_id":"ch2","authors":["m1"],"text":"hi","entities":[]});
+    let other_slots = plan(parts_of("message.send", &other), None).unwrap();
+    let other_sealed = finish("message.send", &other, &seal_all(&other_slots)).unwrap();
+    let mut borrowed = sealed.clone();
+    borrowed["text"] = other_sealed["text"].clone();
+    let failures = open(parts_of("message.send", &borrowed), None, |r, _, _| vec![key(r)]).unwrap_err();
+    assert_eq!(failures, vec![("text".into(), "open_failed")]);
+
+    // a plain value where a sealed one belongs, and an envelope on a plain path: check sees both
+    let mut plain_at_sealed = sealed.clone();
+    plain_at_sealed["text"] = json!("forged");
+    assert_eq!(check("message.send", &plain_at_sealed), vec![("text".into(), "must_seal")]);
+    let mut envelope_at_plain = sealed.clone();
+    envelope_at_plain["channel_id"] = sealed["text"].clone();
+    assert_eq!(check("message.send", &envelope_at_plain), vec![("channel_id".into(), "bad_envelope")]);
+    let failures = open(parts_of("message.send", &envelope_at_plain), None, |r, _, _| vec![key(r)]).unwrap_err();
+    assert!(failures.contains(&("channel_id".into(), "bad_envelope")), "{failures:?}");
+    // (a sealed field left out of the payload altogether is not the seal layer's to catch: the op
+    // simply has no value at that path, and `op::validate` owns which fields an op must carry)
 }
 
 /// A sanity check that the generator is not trivial: a message really gets its words sealed.
@@ -421,8 +562,18 @@ fn the_generator_produces_sealed_paths() {
     let slots = plan(parts, None).unwrap();
     let paths: Vec<&str> = slots.iter().map(|s| s.path.as_str()).collect();
     assert!(paths.contains(&"text"), "{paths:?}");
-    assert!(paths.contains(&"poll.options.e0.text"), "{paths:?}");
+    assert!(paths.iter().any(|p| p.starts_with("poll.options.") && p.ends_with(".text")), "{paths:?}");
     assert!(!slots.is_empty());
+    // several elements per array, each with its own id and its own sealed text: the generator is
+    // not the one-element-shadows-nothing case the reviews found
+    let options = payload["poll"]["options"].as_array().expect("a poll");
+    assert!(options.len() >= 2, "{options:?}");
+    let sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+    for (i, option) in sealed["poll"]["options"].as_array().unwrap().iter().enumerate() {
+        let id = option["id"].as_str().unwrap_or_else(|| panic!("option {i} has no id: {option}"));
+        assert!(option["text"].get("$s").is_some(), "option {id} is not sealed: {option}");
+        assert!(paths.contains(&format!("poll.options.{id}.text").as_str()), "no slot for option {id}");
+    }
     // and the plan's AD and canonical plaintext are usable as they stand
     assert!(slots[0].ad.starts_with(b"chorus-seal/1\0"));
     assert!(!pad::is_padded_len(slots[0].canonical.len() as u64), "the slot must not be padded");
