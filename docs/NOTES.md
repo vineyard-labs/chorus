@@ -1783,6 +1783,49 @@ than a second semaphore, and the metric is the spool, not a count of staged segm
 fairly" are not new tests; the restart bound is unchanged in shape and the fairness is the same
 fair semaphore as before.
 
+## G3b: where the review lists stand (2026-11-17)
+
+Done and committed on this branch tonight, each with the gate green before its commit:
+
+- **C2** (the digest property test's generator): the guest account in the warm and check sets and as
+  a permission target, a rejoin of one account, role/account permission targets and permissions
+  other than view/history, the settable view fields of `channel.set`/`space.set`, edits naming
+  structural fields, a DM, an internal space and a special channel, `space.delete`/`restore`, pins,
+  `poll_close`/`poll_tally`, `reaction.remove`, read marks, `attachment.set`, and `account:` and
+  `server` scope ops. Five spaces × four accounts are warmed and compared after every op.
+- **Temp files**: a drop guard for every file-backed test (`tests/common::TestDir`,
+  `app::TestDir`); the `paged-*` and `signed-out-pages-*` folders inside the target dir cannot come
+  back, and `tests/sync_e2e.rs`'s file-backed servers own their directory and delete it on drop.
+- **The catch-up redesign** (N1-1, N1-2, N1-3, H-1, H-2, H-3, B2): see the section above.
+- **A1 with 4d and B2**: registration checks the socket's liveness under the peers lock; B2 by the
+  handoff's validated scope list.
+- **A2**: the pending loop notices a clean Close, an overflow and a closed account; typing work
+  stops with the socket.
+- **A6 with 4b**: frames kept while work waits are bounded (8 frames, 4 MiB) and charged on arrival.
+- **A4**: what is charged is what is held (2× JSON + 256), one fan-out frame is split at the byte
+  bound and 512 ops, and a push batch over 2 000 ops is refused retryably. NOTES' arithmetic redone.
+- **B1**: `/metrics` takes the peers lock on the blocking lane, not the async worker.
+- **D1**: `/admin/health`'s disk scan runs on the Read lane.
+- **A7**: the high-water gauges count only queued frames; the stalled-device test stalls a replica
+  whose cursor had advanced and reconnects that same store.
+- **The parent/dependent batch rule** (step 5 above): a dependent of an op the same batch held is
+  held with it, not refused.
+- **d2b item 3**: reconcile is decided from the epoch and the scopes the account still holds.
+- **d2b item 4**: the remaining witness kinds are pinned by a unit test (`message.delete`/`restore`,
+  narrowed out by C1, are pinned the other way: they must *not* discard).
+
+Not done, with the reason:
+
+- **A5** (a device closed for its bound is held off before its next catch-up). Not started.
+- **D2** (`Guard::promote` parks an OS thread on the writer; the read should re-enter through the
+  Write lane as a queued future). Not started: it is a redesign of the read/write boundary that the
+  lazy routes already use, and it needs its own tests with `worker_threads = 1`.
+- **B3** (the fan-out reference test's coverage: a windowed device, a paused scope, a revoked guest
+  override, `account:`/`server` ops, a two-space batch). Not started.
+- **Step 6** (the measurements): not run. `t3/seed-large-load-db` is not merged, no migrated seed
+  copy was made, and neither shape ran tonight. The step-3 tests establish the bounds; the numbers
+  are still owed.
+
 ## G3b step 1b: the catch-up finishes under load (2026-11-16)
 Two independent reviews of `08a1ef3a` found, from the code, why scenario b never finished: `hello`
 and `pull` ran `build` + `finish` in an unbounded loop while holding the **single** catch-up lane,
