@@ -286,6 +286,189 @@ add `welcome.read_only` (`"suspended"`, sharing the field with `"upgrade_require
 `app/sync.rs`, record `age` and `hmac` in §Versions, tick G3 and G4, tell lane B (migration
 0029 is `0029_operator_powers.sql`; its own start at 0030).
 
+### State at 19:00 on 2026-11-16
+
+- **D2**, first pass done on the integration branch (`eda71ab8` to `0d26f636`): the hidden-op
+  case closed with no wire change, the bounded queue, the fan-out index, narrowed digest
+  invalidation, the read-lane fixes. **G3's measurements did not complete**: on the VPS-shaped
+  run a new device never finished its catch-up under traffic and the WAL grew to 1 GB. The two
+  reviews of Codex's paged catch-up (Hydrogen, Astra: `g3b-step2-astra.md`; Hydrogen's text is
+  in `briefs/d2b-g3b-catchup-fixes.txt`) had found the cause: the retry loop resets every
+  cursor to zero and has no bound, the read snapshot stays open across all pages, spill files
+  are unbounded. Second pass running from that brief; it ends with both load shapes and one
+  run on the 2 M-op seed. Its first-pass commits are under review by Hydrogen (three tasks) and
+  Astra (`briefs/rv-g3b2.txt`; notes `g3b2-*.md`).
+- **D1** (`t3/stream-blobs-parallel-pushes`, tip `cd92bc92` when it reported): merged the
+  integration branch once, fixed the push timeout, typing while suspended and the cross-account
+  follow bug. Queue, in order: merge the integration branch again; Astra's finding that a
+  resume between batches can lose dependent offline writes (`g4-operator-astra.md`); uploads
+  without the writer held; push delivery out of the reveal tick; partial uploads in the quota
+  and their expiry; the clients' handling of a final upload refusal; sign-in for an enrolled
+  device of a suspended account (allowed, decided 2026-11-16) and no new devices; then the
+  offsite backups. Twice it produced a commit that does not build alone (`35fca85f` needs
+  `cd92bc92`); it has been told to keep the tree clean between items.
+- **D3** (`t3/identity-core-resolver`, `c1f28020`): the identity resolver's first slice in
+  core, 30 fixtures, agreement tests, the bench inside its targets (cold resolve about 1.2 ms
+  against 10). Seven SPEC QUESTIONS marked in the code for the orchestrator to settle. Under
+  Hydrogen review (`i1-core-hydrogen.md`). Not merged.
+- **D4** (`t3/identity-server-consumer-tests`, `b3ea98b7`): 55 tests pinning today's answers at
+  IDENTITY §2's server rows; D2 merges it first thing in its second pass. It found one place
+  where two routes answer differently (a kept chat readable through the messages route and
+  hidden from search and blob reads) and eight server call sites missing from §2's table.
+- **D5/D6** (env `-f`): the 2 M-op seed is at `F:\DunBuild\revisit-scratch\seed-2m` (3.73 GB,
+  schema 27, sessions valid to 2026-12-15; six hours to make, 84 % of it in the notifier,
+  whose drain per window grows with the history). The same thread is now finding and fixing
+  why the notifier's cost grows with history size; it may add migration 0031.
+- Decided by the orchestrator today, for the owner to overturn: no wire change for a device
+  holding an op that has become hidden (the existing digest repair, per D-164); `age` and
+  hand-rolled SigV4 with `hmac` for the offsite backups; an enrolled device of a suspended
+  account still signs in, a new device is not enrolled; `welcome.read_only` is one string and
+  `"upgrade_required"` wins over `"suspended"`.
+
+### Overnight queue, 00:30 on 2026-11-17
+
+Left running for the orchestrator's absence. Briefs are in
+`F:\DunBuild\revisit-scratch\reviews\briefs\`; nothing below is merged or accepted yet.
+
+| Lane | Where | Doing | Brief |
+| --- | --- | --- | --- |
+| D2 | integration checkout | Second pass: the catch-up fixes (`e5a59794` done), Astra's four findings, Hydrogen's fifteen, then merge `t3/seed-large-load-db`, then measure on migrated copies of the seeds (`seed-2m-m31`, `seed-500k-m31`). If a target is still missed it reports the evidence and stops | `d2b-…`, `d2c-hydrogen-findings.txt`, steer of 00:20 |
+| D1 | `t3/stream-blobs-parallel-pushes` (`617b3b02` at 23:50) | Finding 6 fixed in the client engine (`c02ea715`). Queue: G5, uploads without the writer, G4, G6, G7, push sends out of the reveal tick, the `held` metric, `welcome.read_only` (server and engines, no UI), OPS §8, merge integration again, offsite backups | in its thread |
+| D3 | `t3/identity-core-resolver` (`df3ab123`, R1 to R5 done) | Finish R6 to R8 and the bench; then a read-only loader of the resolver's inputs on the server and agreement tests against today's server functions. No call site switched, nothing stored | `d3b-…`, `d3c-identity-shadow.txt` |
+| D7 | D4's checkout, new branch `t3/identity-client-consumer-tests` (env `-e`) | Tests only: pin today's answers at the Android rows of IDENTITY §2 | `d7-android-identity-tests.txt` |
+| D8 | D6's checkout, `t3/seed-large-load-db` (env `-f`) | Scale audit on a copy of the 2 M seed: every statement whose cost grows with history, routes and jobs timed, what the cold archive (D-166) would remove; additive indexes only, in `0033_scale_indexes.sql`. Inventory lands in `F:\DunBuild\revisit-scratch\d8-plans.md` | `d8-scale-audit.txt` |
+
+Done and waiting for the orchestrator: **D6**, `9c9a3d49` on `t3/seed-large-load-db`: the
+notifier scanned `notification` once per delivered switch (250 ms at 2 M ops, 99 % of the
+seeding time); `0031_notifier_scale.sql` adds one index, one reveal now costs the same with
+300 000 notifications of history as with none. D2 merges it before measuring.
+
+Reviews running (two per change, brief `rv-night.txt`): `e5a59794` by Astra
+(`g3b-1b-astra.md`) and Hydrogen; `c02ea715` with the hand-resolved merge `35535d68` by Sol
+(`d1-pump-merge-sol.md`) and Hydrogen. Hydrogen cannot write notes files: its findings are
+in its task results.
+
+Still to review before anything merges: D2's second pass after `e5a59794`, D3's R1 to R8,
+D1's items after `617b3b02`, D8's indexes. Each by Hydrogen and a Codex model.
+
+Migration numbers are provisional until merge (§3). Held by lane A so far: 0026 and 0027
+(merged), 0029 (D1), 0031 (D6), 0033 (D8). Lane B: start at 0034.
+
+Drive C: was at 2.5 GB free at 23:50 (lane B reported 1.96 GB at 17:30). Worktrees are 18 MB
+each without `node_modules`, so removing them frees nothing; no lane may run `npm ci` in a
+new checkout until the owner has freed space.
+
+### State at 06:30 on 2026-11-17
+
+Overnight results. Nothing below is merged into the integration branch unless it says so;
+D2 is the integration checkout's one writer, so merges wait for a D2 item boundary.
+
+- **D2** (integration branch): `76f5518a` (order-independent projectors, the witness narrowed
+  and split from `scope_changing`; committed while builds were dying for lack of memory, gated
+  since), `5333a3ee` (C2, the property test's generator widened), `606d7032` (file-backed tests
+  clean up). Now on the catch-up redesign (`briefs/d2d-catchup-astra.txt`, both reviews of
+  `e5a59794` found the same three high defects: revoked content published, never finishing
+  with an unbounded spool, whole-scope refolds under the writer). Then the rest of the review
+  lists, the server half of the same-batch rule, the `count(*)` in `/metrics`, then measure.
+  Plan: `briefs/d2e-remaining.txt`; its running notes: `d2e-running-notes.txt`.
+- **D1** (`t3/stream-blobs-parallel-pushes`): `d913992f` G5, `6b4e1be3` the dependent-op rule
+  fixed after two reviews (starvation, not transitive, parent and dependent in one batch, every
+  op blocking, restart order), `73fded2d` repair checked by digest, `5016ebe7` test cleanup,
+  `1504c92a` uploads without the writer, `19469cfc` upload reservations and expiry, `6d89afa6`
+  operator change and audit line in one transaction, `8f3d8d07` the web uploader's 507. Queue:
+  `held` metric, push sends out of the reveal tick, `welcome.read_only`, OPS §8, merge. The
+  offsite backups moved to D7.
+- **D3** (`t3/identity-core-resolver`): R1 to R8 and Q5 fixed in eleven commits (`f43fb847` to
+  `4bc03ef9`), 50 fixture cases, bench inside its targets (cold 1.1 ms, warm 1.0 ms, may_speak
+  40 µs). Its list of what it built beyond §1.2/§1.3 is for the orchestrator to amend
+  IDENTITY.md from (in its report). Now on the third pass (`briefs/d3c-identity-shadow.txt`:
+  a read-only loader on the server and agreement tests), integration already merged in
+  (`07a58619`).
+- **D7** (was D4's checkout): Android tests at IDENTITY §2's rows done on
+  `t3/identity-client-consumer-tests` (`85c1a15b`, `b24609b7`, `4ea98776`; 43 tests; tests
+  only; to merge). Found seven places where Android disagrees with itself or the document and
+  a dozen Android call sites missing from §2 (in its report). Now on the offsite backups (D-165)
+  on `t3/offsite-backups` (`briefs/d7b-offsite-backups.txt`). It is told to report one conflict
+  in D-165: the server holds only the public key, so it cannot itself restore and check a
+  backup; the brief builds a server-side integrity check and an owner-run restore command.
+- **D8** (`t3/seed-large-load-db`): scale audit of all 665 statements on a copy of the 2 M seed
+  (`F:\DunBuild\revisit-scratch\d8-plans.md`). No index added: none turned a scan into a
+  seek. Worst: message search 87 s for a common word; the author card 12 s per message;
+  `count(*)` over `op` in `/metrics` 14.7 s cold; `oplog::digest` 3.1 s per 19 000-op scope.
+  Cold archive (D-166): 98.8 % of `read.mark` ops are superseded (9.8 % of op rows) but none
+  is older than 90 days in a 30-day seed. Backup of 3.73 GB takes 278 s, 228 s of it the
+  throttle. Now **D9**: rewriting search and the author card with equivalence tests
+  (`briefs/d9-scale-rewrites.txt`); the metrics count and the digest went to D2.
+
+Reviews running (brief `rv-morning.txt`): M1 D3's second pass (Hydrogen; a Codex review to
+follow when Codex has room), M2 D1's engine fixes (Hydrogen, Sol: `d1-pump2-sol.md`), M3 D1's
+operator fixes (Hydrogen; Codex to follow), M4 `76f5518a` (Hydrogen, Astra:
+`g3b-76f5-astra.md`).
+
+Machine: memory ran out overnight (74 of 80 GB committed, most of it outside the builds);
+every env script now caps parallel compiles (6 for the integration checkout, 3 elsewhere) and
+sends temp files to `F:\DunBuild\tmp`. Tests had left 341 directories in the temp folder on
+C:; cleared, and the tests now remove what they create.
+
+### Morning reviews, 2026-11-17 (all eight done)
+
+Every finding below was routed to the lane that owns the code; none is fixed yet.
+
+- **M1, D3's second pass** (Hydrogen; Astra `i1-core2-astra.md`): two ways access is wider
+  than the document allows (a deleted Contains type still applies through pref-only links; an
+  empty expanded end does not make a row inactive), a legacy row without a group end not
+  stopping the bridge, an exponential cycle search (display only), stage 3 missing the legacy
+  authorship flag. D3 does them before continuing its third pass.
+- **M2, D1's engine fixes** (Sol `d1-pump2-sol.md`; Hydrogen): the scan bound brings the
+  starvation back past 2 000 blocked ops; the outbox order can still put a dependent before its
+  parent (another tab taking over, same-millisecond clocks, a restart without `hlc_last`). D1
+  is making the rule independent of outbox order and fixing the clock.
+- **M3, D1's operator fixes** (Hydrogen, condensed in `briefs/d1c-operator-hydrogen.txt`; Sol
+  `d1-operator2-sol.md`): quota bypass at completion and on `prove`, the upload holding the
+  single Write lane, a same-hash interleave once it is released, the invite peek revealing
+  suspension, expiry and partial-upload bounds, the CLI storing a handle, expiry forgetting a
+  file it failed to delete.
+- **M4, `76f5518a`** (Astra `g3b-76f5-astra.md`; Hydrogen): equal-HLC ties decided by arrival,
+  winner queries growing with history and counting unapplied ops, reactions/read marks/
+  attachments bumping the witness on every op (would keep catch-ups restaging), the
+  invalidation default dropping nothing for unknown kinds, a role set before the join lost, a
+  guest override before the channel's creation never applied.
+
+### Lane A runs lane B too, from 2026-11-17 midday
+
+Lane B's orchestrator account is out of usage until 2026-11-22; the owner told lane A to take
+its work over. Lane B's handoff (`F:\DunBuild\revisit-scratch\laneB-handoff.md`, also on
+`t3/revisit-lane-e` as `docs/handoff/revisit-lane-b-handoff.md`) stays the reference for
+track E. Where lane B's work stood:
+
+- `t3/revisit-lane-e` (`98f725b6`): E1 core, web, Android, the sixteen review fixes, the web
+  key handles, the field classes, and stage 1's statements in code (E1a-3, 41 vectors anchored
+  by Python). Side branches not yet in it: `t3/e1-seal-fixes` (web keyring, derive only the
+  needed key, cost on handles) and `t3/seal-payload-classes` (whole-op sealing, the seven
+  class fixes, Android Keystore seal key and keyring table). A DeepSeek task is cherry-picking
+  them in and merging the integration branch in (`briefs/lb-integ2.txt`); no history rewrite,
+  because the reviews below read commits by hash.
+- None of that DeepSeek work had a review. Running now, two families each
+  (`briefs/rv-laneb.txt`): L1 the fixes, handles and keyring (Hydrogen in four parts, Astra);
+  L2 whole-op sealing and the class fixes (Hydrogen in two parts, Sol); L3 Android key
+  storage (Hydrogen, Sol); L4 stage 1's statements (Astra now, Hydrogen after).
+- Stage 1, round 5 (`t3/stage1-concurrency-crash-fixes`): group 1 committed (`1f2dd222`,
+  D-306) before the account ran out; continued on Claude Opus (`briefs/e0b-r5.txt`).
+- Stage 2 (E0c, `t3/rewrite-encryption-audiences`, Sol, `293ba081`..`583af76f`, D-310 to
+  D-317): rewritten, awaiting its two reviews.
+- Lane A's own: D2's catch-up redesign (`acfcdf6a`) and socket liveness (`11b45cd2`) are under
+  review (`briefs/rv-midday.txt`, Hydrogen in two parts, Sol).
+
+Merging `t3/revisit-lane-e` into the integration branch waits for those reviews and their
+fixes, and for a D2 item boundary.
+
+### Orchestrator handoff (from 2026-11-17 evening)
+
+The current state of both lanes, every running task with its thread id, the owner's decisions of
+2026-11-17 and the merge plan are kept in one living file outside the repo, appended as work moves:
+`F:\DunBuild\revisit-scratch\ORCHESTRATOR-HANDOFF.md`. It is newer than every state block above.
+A new orchestrator reads it right after this file.
+
 ## 9. Starting lane B
 
 A new top-level T3 thread: provider **Claude Foxglove**, model **Fable 5.2**, the existing worktree

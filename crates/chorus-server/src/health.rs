@@ -58,7 +58,7 @@ pub fn restore_window(conn: &Connection, now: i64) -> anyhow::Result<Value> {
 /// The database part of `/admin/health`: the counts and the restore-window state, no file IO. A
 /// caller that must not hold a guard during the disk scan can take exactly this much.
 pub fn snapshot_db(conn: &Connection, connected_devices: usize) -> anyhow::Result<Value> {
-    let op_count: i64 = conn.query_row("SELECT count(*) FROM op WHERE status='applied'", [], |r| r.get(0))?;
+    let op_count: i64 = crate::oplog::applied_count(conn)?;
     let pending_notifications: i64 = conn.query_row(
         // handovers waiting for the next switch (D-132) aren't a backlog
         "SELECT count(*) FROM notification WHERE delivered_at IS NULL AND cancelled_at IS NULL AND due_at < 9223372036854775807",

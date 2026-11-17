@@ -831,8 +831,14 @@ async fn admin_health(
             }
         })
         .await?;
-    // The disk part (sizes, last backup, free space) runs with no database guard held.
-    for (key, value) in crate::health::snapshot_disk(&s.cfg)?.as_object().cloned().unwrap_or_default() {
+    // The disk part (sizes, last backup, free space) scans the backup directory and reads every
+    // manifest: run it on a blocking thread like the database part (D1), never on the async worker.
+    let disk = s
+        .clone()
+        .db_task(Class::Other, WorkLane::Read, move |s| crate::health::snapshot_disk(&s.cfg))
+        .await
+        .map_err(ApiError::from)?;
+    for (key, value) in disk?.as_object().cloned().unwrap_or_default() {
         health[key] = value;
     }
     if let Some(url) = &s.cfg.push.ntfy_url {
@@ -855,12 +861,15 @@ async fn metrics_text(State(s): State<AppState>, headers: axum::http::HeaderMap)
     if !s.cfg.server.metrics {
         return Err(ApiError(StatusCode::NOT_FOUND, "not_found", "no such route".into()));
     }
-    let peers = s.peers.lock().unwrap_or_else(|e| e.into_inner()).len();
+    // Neither lock is taken on the async worker: the count and the rest of /metrics run on the
+    // blocking lane (B1). A `/metrics` scrape during a cold digest refold must not stall the only
+    // async worker, and `fan_out` holds the peers lock across SQL for a while.
     let sockets: Vec<queue::Queue> = s.queues.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
     // Counting a large op log belongs on the blocking pool, like the existing export reads.
     let live = s
         .clone()
         .db_task(Class::Other, WorkLane::Read, move |_| -> Result<crate::metrics::Live, ApiError> {
+            let peers = s.peers.lock().unwrap_or_else(|e| e.into_inner()).len();
             let mut conn = s.db.read(Class::Other);
             require_admin(&s, &mut conn, &headers)?;
             let size = |p: std::path::PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
@@ -870,12 +879,12 @@ async fn metrics_text(State(s): State<AppState>, headers: axum::http::HeaderMap)
                 queue_max: sockets.iter().map(|q| q.queued_ops()).max().unwrap_or(0),
                 queue_bytes: sockets.iter().map(|q| q.queued_bytes()).sum(),
                 queue_ops: sockets.iter().map(|q| q.queued_ops()).sum(),
+                snapshot_oldest_ms: s.db.oldest_snapshot_ms(),
                 db_bytes: size(db_path.clone()),
                 wal_bytes: size(db_path.with_extension("db-wal")),
-                op_count: conn
-                    .query_row("SELECT count(*) FROM op WHERE status='applied'", [], |r| r.get(0))
-                    .map_err(anyhow::Error::from)?,
+                op_count: crate::oplog::applied_count(&conn).map_err(ApiError::from)?,
                 disk: crate::disk::report(&s.cfg),
+                disk_free: crate::export_job::free_space(&s.cfg.server.data_dir),
             })
         })
         .await??;

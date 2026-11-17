@@ -417,6 +417,10 @@ since schema-15 servers reject the unknown field even if its value is null.
   the original; anyone else gets `reply_to: null` (SPEC §5.3). A send into a channel in slow
   mode (`settings.slow_mode_s`) too soon after the account's last one there, counted on arrival,
   is acked `slow_mode` with the wait (OPEN_QUESTIONS Q17; those who may `manage` it are exempt).
+  An op in the same pushed batch that names an entity a previous op of that batch was acked
+  `slow_mode` (or another retryable "later") for — its entity id or member id, or any string in its
+  payload equal to that entity id — is acked the same way, with the same code and wait, and nothing
+  is stored for either; the device sends both again with their own ids (SYNC §6.5).
   A pushed op the permissions refuse is acked `forbidden` with the reason
   (e.g. "you don't have the send permission in this channel"). An op naming a channel, message or
   member the server has not seen is refused the same way — the client keeps such an op behind the
@@ -569,7 +573,11 @@ The upgrade request counts against the rate limit (§1) like any other request. 
 its own limits (OPS.md §9): per client address, sockets that haven't signed in yet (default 30;
 more are refused with `429 too_many_connections`); per account, open sockets (default 20; the
 oldest is closed with an error frame `too_many_connections`); per socket, frames (200 burst,
-50/s; over it an error frame `rate_limited`, then the socket closes).
+50/s; over it an error frame `rate_limited`, then the socket closes); per socket, kept frames while
+its work waits for a lane (8 frames, 4 MiB, then `rate_limited` and a close); per push batch,
+4 × `BATCH_OPS` = 2 000 ops (every op answered `rate_limited` with a retry beyond it, nothing
+stored); per device, the outgoing queue (`sync_queue_bytes` / `sync_queue_ops`, a closed
+`slow_consumer` socket).
 
 The `Welcome` frame carries `read_only` when the account may not write over this connection:
 `"suspended"` (D-167: a suspended account's devices read and export, and write nothing) or
@@ -624,8 +632,9 @@ Implemented (M10.2, `webhooks.rs`):
 ```
 GET  /admin/accounts   /admin/devices   /admin/jobs
 POST /admin/backup                      run a backup now
-GET  /admin/health                      admin device session only; DB/WAL bytes, applied op count,
-                                        connected devices, pending notifications, latest backup
+GET  /admin/health                      admin device session only; DB/WAL bytes, applied op count
+                                        (maintained, not scanned per request), connected devices,
+                                        pending notifications, latest backup
                                         {at,size_bytes}, last recorded error, ntfy reachability,
                                         restore_window (below), process memory and free disk where
                                         the platform says (null otherwise)
@@ -660,6 +669,7 @@ Each socket's outgoing queue is bounded (SYNC.md §6.6), and its series say how 
 | `chorus_socket_queue_bytes_high_water` | gauge | Most bytes one socket's queue held, taken when a frame was admitted (not sampled at dequeue). |
 | `chorus_socket_queue_ops_high_water` | gauge | Most ops one socket's queue held, same moment. |
 | `chorus_socket_queue_closed_total` | counter | Sockets closed because a device went past its bound; it was told `slow_consumer` and catches up by the paged path. |
+| `chorus_snapshot_oldest_seconds` | gauge | Age of the oldest open catch-up read snapshot (present only while one is open). It pins the WAL until it closes; a segmented catch-up keeps it to one segment. |
 | `chorus_socket_queue_depth` | histogram | Frames waiting behind the one a socket's writer took, sampled at dequeue (the older, coarser view). |
 | `chorus_socket_queue_depth_max` / `_high_water` | gauge | Deepest queue across sockets now / since start, in frames. |
 

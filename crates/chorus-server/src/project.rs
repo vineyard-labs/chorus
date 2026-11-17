@@ -294,6 +294,13 @@ fn prepare(cols: &[String], table: &str, id: &str, ops: Vec<Op>) -> anyhow::Resu
         }
         if table == "space" {
             vals.insert("owner_account_id".into(), Value::from(f.account_id.clone()));
+            // `space.roles` can only be written by `space.set_roles`; carry its winner's clock and
+            // op id beside the value the fold chose, so the live projector can compare without
+            // reading the log (see `special`, and migration 0028 for the columns).
+            if let Some(w) = winner_of(&ops, "space.set_roles") {
+                vals.insert("roles_hlc".into(), Value::String(w.hlc.to_string()));
+                vals.insert("roles_op".into(), Value::String(w.id.clone()));
+            }
         }
         if matches!(table, "message" | "post") {
             vals.insert("device_id".into(), Value::from(f.device_id.clone()));
@@ -1239,6 +1246,34 @@ pub(crate) fn repair_review_resolutions(conn: &Connection) -> anyhow::Result<()>
 
 // ─── special kinds ───────────────────────────────────────────────────────────
 
+/// Whether `o` is the write a fold keeps for one special field, judged against the winner already
+/// stored on the projected row (`sql` selects that row's `(<field>_hlc, <field>_op)`). The core's
+/// rule: `model::dedupe` applies the ops ascending by (hlc, id) and `lww::Clocks::wins` is a strict
+/// `>`, so the greatest HLC wins and an equal HLC goes to the smallest op id. The stored clock is
+/// parsed and compared as a clock, not as text, so the decision is in the core's terms; a row with
+/// no recorded winner (a default value, or one written before 0028's backfill) loses to any write.
+fn lww_beats(conn: &Connection, sql: &str, key: impl rusqlite::Params, o: &Op) -> anyhow::Result<bool> {
+    let stored: Option<(Option<String>, Option<String>)> =
+        conn.prepare_cached(sql)?.query_row(key, |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let Some((Some(hlc), Some(id))) = stored else { return Ok(true) };
+    let cur: chorus_core::hlc::Hlc =
+        hlc.parse().map_err(|e| anyhow::anyhow!("stored winner clock {hlc:?} is not an HLC: {e}"))?;
+    Ok(o.hlc > cur || (o.hlc == cur && o.id.as_str() < id.as_str()))
+}
+
+/// The op a fold keeps for one kind's field: the greatest HLC, and the smallest id on an equal
+/// HLC. Used where a row is re-projected from the log ([`prepare`]) so the pair it stores is the
+/// one the live projector would have reached.
+fn winner_of<'a>(ops: &'a [Op], kind: &str) -> Option<&'a Op> {
+    let mut best: Option<&Op> = None;
+    for o in ops.iter().filter(|o| o.kind == kind) {
+        if best.is_none_or(|b| o.hlc > b.hlc || (o.hlc == b.hlc && o.id < b.id)) {
+            best = Some(o);
+        }
+    }
+    best
+}
+
 fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     let p = |k: &str| o.payload.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     match o.kind.as_str() {
@@ -1442,20 +1477,47 @@ fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             )?;
             Ok(())
         }
+        // A role assignment, a role definition and a highlight's sort key are per-field LWW in the
+        // core model, decided by (HLC, op id) and not by arrival: `model::dedupe` applies the ops
+        // ascending by (hlc, id) and `lww::Clocks::wins` is a strict `>`, so the greatest HLC wins
+        // and an equal HLC goes to the SMALLEST op id (Astra's finding: an equal-clock role denial
+        // with the smaller id lost to a grant that happened to arrive first, so a rename's refold
+        // widened access). The winner's clock and id are on the projected row (migration 0028),
+        // so this reads one row and never scans the log.
         "space.set_role" => {
-            exec(
+            if lww_beats(
                 conn,
-                "UPDATE space_member SET role = ?3 WHERE space_id = ?1 AND account_id = ?2",
-                params![o.entity(), p("account_id"), p("role")],
-            )?;
+                "SELECT role_hlc, role_op FROM space_member WHERE space_id = ?1 AND account_id = ?2",
+                params![o.entity().unwrap_or(""), p("account_id")],
+                o,
+            )? {
+                exec(
+                    conn,
+                    "UPDATE space_member SET role = ?3, role_hlc = ?4, role_op = ?5
+                     WHERE space_id = ?1 AND account_id = ?2",
+                    params![o.entity(), p("account_id"), p("role"), o.hlc.to_string(), o.id],
+                )?;
+            }
             Ok(())
         }
         "space.set_roles" => {
-            exec(
+            if lww_beats(
                 conn,
-                "UPDATE space SET roles = ?2 WHERE id = ?1",
-                params![o.entity(), o.payload.get("roles").cloned().unwrap_or_default().to_string()],
-            )?;
+                "SELECT roles_hlc, roles_op FROM space WHERE id = ?1",
+                params![o.entity().unwrap_or("")],
+                o,
+            )? {
+                exec(
+                    conn,
+                    "UPDATE space SET roles = ?2, roles_hlc = ?3, roles_op = ?4 WHERE id = ?1",
+                    params![
+                        o.entity(),
+                        o.payload.get("roles").cloned().unwrap_or_default().to_string(),
+                        o.hlc.to_string(),
+                        o.id
+                    ],
+                )?;
+            }
             Ok(())
         }
         "front.review_resolve" => {
@@ -1465,12 +1527,22 @@ fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             Ok(())
         }
         "read.mark" | "read.set" => read_state(conn, o),
+        // LWW per (profile, post) in the core model; only a reorder, never a visibility input, but
+        // the same rule and the same stored winner as the two above.
         "highlight.reorder" => {
-            exec(
+            if lww_beats(
                 conn,
-                "UPDATE highlight SET sort_key = ?3 WHERE profile_member_id = ?1 AND post_id = ?2",
-                params![p("profile_member_id"), p("post_id"), p("sort_key")],
-            )?;
+                "SELECT sort_hlc, sort_op FROM highlight WHERE profile_member_id = ?1 AND post_id = ?2",
+                params![p("profile_member_id"), p("post_id")],
+                o,
+            )? {
+                exec(
+                    conn,
+                    "UPDATE highlight SET sort_key = ?3, sort_hlc = ?4, sort_op = ?5
+                     WHERE profile_member_id = ?1 AND post_id = ?2",
+                    params![p("profile_member_id"), p("post_id"), p("sort_key"), o.hlc.to_string(), o.id],
+                )?;
+            }
             Ok(())
         }
         _ => Ok(()),

@@ -18,12 +18,28 @@ use serde_json::{Value, json};
 const ACCOUNTS: [u8; 3] = [1, 2, 3];
 /// An account in no space, for the guest paths (account overrides are a guest's only door).
 const GUEST: u8 = 4;
-/// Several spaces, and all three accounts present in every one: a drop that is too narrow has to
-/// be caught in a scope, or for an account, other than the op's own.
+/// Several shared spaces, and all three accounts present in every one: a drop that is too narrow
+/// has to be caught in a scope, or for an account, other than the op's own.
 const SPACES: [u8; 3] = [10, 11, 12];
+/// A DM (C2: `can_sql`'s `kind = 'dm'` branch, where every participant may do everything) and an
+/// internal space (the owner's own, with a special channel only its owner may read). Account 2 is a
+/// participant of the DM; the internal space has no other member.
+const DM: u8 = 13;
+const INTERNAL: u8 = 14;
 /// Fixed, repeated window cutoffs: because the same cutoff comes back on the next step, its row
 /// is warm when the test compares it instead of being refolded on the spot.
 const CUTOFFS: [i64; 3] = [2, 9, 40];
+
+/// Every space the tests keep warm: the shared ones first, then the DM and the internal one.
+fn spaces() -> impl Iterator<Item = u8> {
+    SPACES.into_iter().chain([DM, INTERNAL])
+}
+
+/// Every account whose rows are warmed and compared: the three members and the guest. A guest's
+/// rows are where an account-targeted drop that is too wide (or too narrow) shows up.
+fn warmed() -> impl Iterator<Item = u8> {
+    ACCOUNTS.into_iter().chain([GUEST])
+}
 
 fn id(n: u8) -> String {
     new_id(1, [n; 10])
@@ -71,7 +87,7 @@ fn apply(conn: &Connection, author: u8, space: u8, kind: &str, entity: &str, pay
 }
 
 fn setup(conn: &Connection) {
-    for a in ACCOUNTS.into_iter().chain([GUEST]) {
+    for a in warmed() {
         conn.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'system',0)", [id(a)]).unwrap();
     }
     for s in SPACES {
@@ -80,12 +96,46 @@ fn setup(conn: &Connection) {
         apply(conn, 1, s, "space.join", &id(s), json!({"account_id":id(3)}), 3);
         apply(conn, 1, s, "channel.create", &id(s + 10), json!({"space_id":id(s),"name":"chat","kind":"text"}), 4);
     }
+    // A DM with account 2 in it, and the owner's internal space with a special channel (D-132)
+    // and one message in it: `can_sql` answers the two kinds differently from a shared space, and
+    // only the owner may read a special channel.
+    apply(conn, 1, DM, "space.create", &id(DM), json!({"name":"dm","kind":"dm"}), 1);
+    apply(conn, 1, DM, "channel.create", &id(DM + 10), json!({"space_id":id(DM),"name":"chat","kind":"text"}), 2);
+    apply(conn, 1, DM, "space.join", &id(DM), json!({"account_id":id(2)}), 3);
+    apply(conn, 1, INTERNAL, "space.create", &id(INTERNAL), json!({"name":"mine","kind":"internal"}), 1);
+    apply(
+        conn,
+        1,
+        INTERNAL,
+        "channel.create",
+        &id(INTERNAL + 10),
+        json!({"space_id":id(INTERNAL),"name":"general","kind":"text"}),
+        2,
+    );
+    apply(
+        conn,
+        1,
+        INTERNAL,
+        "channel.create",
+        &id(INTERNAL + 11),
+        json!({"space_id":id(INTERNAL),"kind":"text","special":"notes","name":"notes"}),
+        3,
+    );
+    apply(
+        conn,
+        1,
+        INTERNAL,
+        "message.send",
+        &id(26),
+        json!({"channel_id":id(INTERNAL + 11),"text":"only the owner reads this"}),
+        4,
+    );
 }
 
 /// Ask for every pair's digests, like a connecting device would; returns the rows this leaves.
 fn warm(conn: &Connection, windows: &[Option<i64>]) -> usize {
-    for a in ACCOUNTS {
-        for s in SPACES {
+    for a in warmed() {
+        for s in spaces() {
             for w in windows {
                 digests::digest_in(conn, &id(a), &scope(s), *w).unwrap();
             }
@@ -109,8 +159,8 @@ fn stored(conn: &Connection, account: &str, scope: &str, window: Option<i64>) ->
 /// so this can only ever compare a cached digest with an independent refold.
 fn check(conn: &Connection, windows: &[Option<i64>]) {
     digests::verify(conn).unwrap();
-    for a in ACCOUNTS {
-        for s in SPACES {
+    for a in warmed() {
+        for s in spaces() {
             for w in windows {
                 assert!(
                     stored(conn, &id(a), &scope(s), *w),
@@ -144,19 +194,70 @@ proptest! {
         let mut conn = db::open_memory().unwrap();
         db::migrate(&mut conn).unwrap();
         setup(&conn);
-        prop_assert_eq!(warm(&conn, &[None, Some(CUTOFFS[0])]), 18);
+        prop_assert_eq!(warm(&conn, &[None, Some(CUTOFFS[0])]), 40);
         check(&conn, &[None, Some(CUTOFFS[0])]);
+        let places: Vec<u8> = spaces().collect();
         for (i, (kind, value, flag)) in steps.into_iter().enumerate() {
-            let s = if flag {10} else {11};
+            // Astra's two generator fixes: the space, the account and the clock are chosen
+            // independently of `flag` (so two opposing role definitions can land in one space),
+            // and the HLC is scrambled against the arrival order (an offline device syncing old
+            // clocks after new ones), with occasional ties.
+            let s = places[value as usize % places.len()];
             let m = 40+value%4;
-            let a = if value%3 == 0 {2} else {1};
-            let clock = 10+(value as u64); // HLC order differs from arrival order.
+            let a = ACCOUNTS[value as usize % ACCOUNTS.len()];
+            let clock = 10 + ((value as u64) * 37) % 53;
             let cutoff = CUTOFFS[(i / 2) % CUTOFFS.len()];
             // The device asks for this cutoff before the op arrives, so the window row the op has
             // to update is warm — and the cutoff repeats on the next step, so it was asked for
             // again rather than filled at comparison time.
             prop_assert!(warm(&conn, &[None, Some(cutoff)]) > 0);
-            let (k, e, p): (&str, String, Value) = match kind%23 {
+            // The three shapes no single (kind, entity, payload) step can make (C2): a rejoin of
+            // one account, and an op in an `account:` or `server` scope.
+            match kind % 40 {
+                37 => {
+                    apply_in(
+                        &conn,
+                        a,
+                        &format!("account:{}", id(a)),
+                        "post.create",
+                        &fresh(400 + i as u64),
+                        json!({"text":"a post in my own account"}),
+                        clock,
+                    );
+                    digests::verify(&conn).unwrap();
+                    prop_assert!(warm(&conn, &[None, Some(cutoff)]) > 0);
+                    check(&conn, &[None, Some(cutoff)]);
+                    continue;
+                }
+                38 => {
+                    apply_in(
+                        &conn,
+                        a,
+                        "server",
+                        "emoji.create",
+                        &fresh(500 + i as u64),
+                        json!({"name":format!("e{i}"),"blob_hash":"a".repeat(64)}),
+                        clock,
+                    );
+                    digests::verify(&conn).unwrap();
+                    prop_assert!(warm(&conn, &[None, Some(cutoff)]) > 0);
+                    check(&conn, &[None, Some(cutoff)]);
+                    continue;
+                }
+                39 => {
+                    // A leave followed by a join of the same account: the rejoin is what the
+                    // history rule hides earlier messages behind, and one step could never make it.
+                    let member = ACCOUNTS[(value as usize / 5) % ACCOUNTS.len()];
+                    apply(&conn, a, s, "space.leave", &id(s), json!({"account_id": id(member)}), clock);
+                    apply(&conn, a, s, "space.join", &id(s), json!({"account_id": id(member)}), clock + 1);
+                    digests::verify(&conn).unwrap();
+                    prop_assert!(warm(&conn, &[None, Some(cutoff)]) > 0);
+                    check(&conn, &[None, Some(cutoff)]);
+                    continue;
+                }
+                _ => {}
+            }
+            let (k, e, p): (&str, String, Value) = match kind%37 {
                 0 => ("message.edit",id(m),json!({"message_id":id(m),"text":"edit before send"})),
                 1 | 2 => ("message.send",id(m),json!({"channel_id":id(s+10),"text":"hi","visibility":{"mode":if flag {"all"} else {"system_only"}}})),
                 3 => ("message.forward",id(m),json!({"channel_id":id(s+10),"text":"forward","attachments":[id(60+value%2)]})),
@@ -166,7 +267,7 @@ proptest! {
                 7 => ("channel.set_permission",id(s+10),json!({"target_type":"account","target_id":if value%2==0 {id(2)} else {id(3)},"allow":if flag {json!(["view"])} else {json!([])},"deny":if flag {json!([])} else {json!(["view"])}})),
                 8 => ("space.set_permission",id(s),json!({"target_type":"role","target_id":"everyone","allow":if flag {json!(["history"])} else {json!([])},"deny":if flag {json!([])} else {json!(["history"])}})),
                 9 => (if flag {"space.join"} else {"space.leave"},id(s),json!({"account_id":if flag {id(2)} else {id(3)}})),
-                10 => ("space.set_role",id(s),json!({"account_id":id(2),"role":"custom"})),
+                10 => ("space.set_role",id(s),json!({"account_id":id(2),"role":if flag {"custom"} else {"member"}})),
                 11 => ("space.set_roles",id(s),json!({"roles":[{"id":"custom","name":"Custom","perms":if flag {json!(["view","history"])} else {json!([])}}]})),
                 12 => ("attachment.create",id(60+value%2),json!({"blob_hash":"a".repeat(64),"name":"file"})),
                 13 => ("reaction.add",id(m),json!({"target_type":"message","target_id":id(m),"member_id":id(80),"emoji":"x"})),
@@ -181,7 +282,30 @@ proptest! {
                 // D-132: an ack or tick names its handover message in the entity and the payload
                 21 => (if flag {"handover.ack"} else {"checklist.set"},id(m),if flag {json!({"message_id":id(m),"member_id":id(80)})} else {json!({"message_id":id(m),"member_id":id(80),"item_id":"a","done":true})}),
                 // archive changes a view, not a visibility predicate: it must drop nothing
-                _ => (if flag {"channel.archive"} else {"channel.unarchive"},id(s+10),json!({})),
+                22 => (if flag {"channel.archive"} else {"channel.unarchive"},id(s+10),json!({})),
+                // A permission aimed at a role (or at the guest account), and one other than
+                // history: the rule table reads the target level, not just `view`.
+                23 => ("channel.set_permission",id(s+10),json!({"target_type":"role","target_id":if flag {"everyone"} else {"custom"},"allow":if flag {json!(["view"])} else {json!(["send"])},"deny":if flag {json!([])} else {json!(["view"])}})),
+                24 => ("space.set_permission",id(s),json!({"target_type":"account","target_id":if flag {id(2)} else {id(GUEST)},"allow":if flag {json!(["history"])} else {json!([])},"deny":if flag {json!([])} else {json!(["history"])}})),
+                25 => ("space.set_permission",id(s),json!({"target_type":"role","target_id":"everyone","allow":if flag {json!(["invite"])} else {json!([])},"deny":if flag {json!([])} else {json!(["invite"])}})),
+                // the settings/member_ids/category/topic a channel or space can carry: none is a
+                // visibility input, so each must keep the warm rows
+                26 => ("channel.set",id(s+10),json!({"settings":{"slow_mode_s":if flag {0} else {5}},"member_ids":[id(80)],"category":"a category","topic":"a topic","name":"renamed chat"})),
+                27 => ("space.set",id(s),json!({"settings":{"color":"x"},"description":"a description","name":"renamed room"})),
+                // an edit naming a structural field: `visibility` and `channel_id` are create-only
+                // (the model drops them on a revise), so these must change no visibility input
+                28 => ("message.edit",id(m),json!({"message_id":id(m),"visibility":{"mode":"all"},"text":"an edit naming a structural field"})),
+                29 => ("message.edit",id(m),json!({"message_id":id(m),"channel_id":id(s+11),"text":"an edit naming another channel"})),
+                // an empty file list is still the field that reaches an earlier `attachment.create`
+                30 => ("message.edit",id(m),json!({"message_id":id(m),"attachments":[],"text":"an edit with an empty file list"})),
+                31 => (if flag {"space.delete"} else {"space.restore"},id(s),json!({})),
+                32 => (if flag {"message.pin"} else {"message.unpin"},id(m),json!({})),
+                33 => (if flag {"message.poll_close"} else {"message.poll_tally"},id(m),if flag {json!({"channel_id":id(s+10)})} else {json!({"counts":{},"voters":0})}),
+                34 => ("reaction.remove",id(m),json!({"target_type":"message","target_id":id(m),"member_id":id(80),"emoji":"x"})),
+                35 => ("read.mark",id(m),json!({"channel_id":id(s+10),"message_id":id(m)})),
+                // SET with fields: `alt_text` and `is_spoiler` are not visibility inputs
+                36 => ("attachment.set",id(60+value%2),json!({"alt_text":"a label","is_spoiler":flag})),
+                _ => unreachable!("every arm of the generator's kind space is covered"),
             };
             apply(&conn,a,s,k,&e,p,clock);
             // Every row that survived the op, in every scope and for every account and cutoff,
@@ -200,7 +324,7 @@ fn new_message_storm_preserves_warmed_rows_and_rollback_preserves_digests() {
     db::migrate(&mut conn).unwrap();
     setup(&conn);
     apply(&conn, 1, 10, "message.send", &id(100), json!({"channel_id":id(20),"text":"a message to react to"}), 20);
-    assert_eq!(warm(&conn, &[None]), 9);
+    assert_eq!(warm(&conn, &[None]), 20);
     check(&conn, &[None]);
     let count = digests::verify(&conn).unwrap();
     for n in 101..120 {
@@ -237,8 +361,8 @@ fn new_message_storm_preserves_warmed_rows_and_rollback_preserves_digests() {
     apply(&conn, 1, 10, "space.leave", &id(10), json!({"account_id":id(2)}), 999);
     // Only the account that left: every space row of it can be stale (another scope's op may name
     // this space's items), and no other account's can.
-    for account in ACCOUNTS {
-        for space in SPACES {
+    for account in warmed() {
+        for space in spaces() {
             assert_eq!(
                 stored(&conn, &id(account), &scope(space), None),
                 account != 2,
@@ -252,7 +376,7 @@ fn new_message_storm_preserves_warmed_rows_and_rollback_preserves_digests() {
     check(&conn, &[None]);
     project::rebuild(&mut conn).unwrap();
     assert_eq!(digests::verify(&conn).unwrap(), 0);
-    assert_eq!(warm(&conn, &[None]), 9);
+    assert_eq!(warm(&conn, &[None]), 20);
     apply(&conn, 1, 10, "message.send", &fresh(7), json!({"channel_id":id(20),"text":"after the rebuild"}), 1000);
     check(&conn, &[None]);
 }
@@ -279,19 +403,19 @@ fn upgrade_restore_and_purge_start_correct_or_empty() {
     apply(&conn, 1, 10, "message.send", &id(40), json!({"channel_id":id(20),"text":"purge me"}), 99);
     // A migrated database's first rows are filled, not carried; comparing after an append is what
     // proves the incremental path there.
-    assert_eq!(warm(&conn, &[None]), 9);
+    assert_eq!(warm(&conn, &[None]), 20);
     apply(&conn, 1, 10, "message.send", &fresh(1), json!({"channel_id":id(20),"text":"after the upgrade"}), 101);
     check(&conn, &[None]);
     let snapshot = chorus_server::backup::create(&cfg, Some(&root.join("snapshot"))).unwrap();
     chorus_server::backup::restore(&snapshot, &root.join("restored")).unwrap();
     let restored = db::open(&root.join("restored/chorus.db")).unwrap();
     assert_eq!(digests::verify(&restored).unwrap(), 0, "restore keeps the disposable cache empty");
-    assert_eq!(warm(&restored, &[None]), 9);
+    assert_eq!(warm(&restored, &[None]), 20);
     apply(&restored, 1, 10, "message.send", &fresh(2), json!({"channel_id":id(20),"text":"after the restore"}), 201);
     check(&restored, &[None]);
     chorus_server::purge::run(&cfg, &mut conn, &chorus_server::purge::Target::Message(id(40)), "test").unwrap();
     assert_eq!(digests::verify(&conn).unwrap(), 0, "purge clears every row");
-    assert_eq!(warm(&conn, &[None]), 9);
+    assert_eq!(warm(&conn, &[None]), 20);
     apply(&conn, 1, 10, "message.send", &fresh(3), json!({"channel_id":id(20),"text":"after the purge"}), 301);
     check(&conn, &[None]);
     drop(restored);
@@ -299,7 +423,7 @@ fn upgrade_restore_and_purge_start_correct_or_empty() {
     project::rebuild_swap(&cfg.db_path()).unwrap();
     let rebuilt = db::open(&cfg.db_path()).unwrap();
     assert_eq!(digests::verify(&rebuilt).unwrap(), 0, "a swapped rebuild ends with no rows");
-    assert_eq!(warm(&rebuilt, &[None]), 9);
+    assert_eq!(warm(&rebuilt, &[None]), 20);
     apply(&rebuilt, 1, 10, "message.send", &fresh(4), json!({"channel_id":id(20),"text":"after the rebuild"}), 401);
     check(&rebuilt, &[None]);
     drop(rebuilt);
@@ -338,7 +462,7 @@ fn two_window_cutoffs_stay_warm_across_alternating_reads() {
     setup(&conn);
     // A phone at cutoff 0 and a browser at cutoff 30 of the same account: both rows and every
     // full row exist before the first append.
-    assert_eq!(warm(&conn, &[None, Some(0), Some(30)]), 27);
+    assert_eq!(warm(&conn, &[None, Some(0), Some(30)]), 60);
     check(&conn, &[None, Some(0), Some(30)]);
     for n in 0..3u64 {
         // Alternating reads of the two cutoffs must not evict either one...
@@ -354,11 +478,11 @@ fn two_window_cutoffs_stay_warm_across_alternating_reads() {
             400 + n,
         );
         // ...and the append updated both rows, each by its own cutoff.
-        assert_eq!(digests::verify(&conn).unwrap(), 27, "both cutoffs and every full row survived");
+        assert_eq!(digests::verify(&conn).unwrap(), 60, "both cutoffs and every full row survived");
         check(&conn, &[None, Some(0), Some(30)]);
     }
-    for account in ACCOUNTS {
-        for space in SPACES {
+    for account in warmed() {
+        for space in spaces() {
             assert!(digests::cached(&conn, &id(account), &scope(space)).unwrap().is_some());
         }
     }
@@ -369,10 +493,10 @@ fn a_fifth_cutoff_evicts_the_least_recently_used_one() {
     let mut conn = db::open_memory().unwrap();
     db::migrate(&mut conn).unwrap();
     setup(&conn);
-    assert_eq!(warm(&conn, &[None]), 9);
+    assert_eq!(warm(&conn, &[None]), 20);
     let fill = |conn: &Connection, cutoff: i64| {
-        for account in ACCOUNTS {
-            for space in SPACES {
+        for account in warmed() {
+            for space in spaces() {
                 digests::digest_in(conn, &id(account), &scope(space), Some(cutoff)).unwrap();
             }
         }
@@ -380,16 +504,16 @@ fn a_fifth_cutoff_evicts_the_least_recently_used_one() {
     for cutoff in [11, 12, 13, 14] {
         fill(&conn, cutoff);
     }
-    assert_eq!(digests::verify(&conn).unwrap(), 45, "every full row plus four cutoffs for it");
+    assert_eq!(digests::verify(&conn).unwrap(), 100, "every full row plus four cutoffs for it");
     check(&conn, &[None, Some(11), Some(12), Some(13), Some(14)]);
     // 11 and 12 are used again, so 13 is now each pair's least recently used cutoff.
     check(&conn, &[Some(11)]);
     check(&conn, &[Some(12)]);
     fill(&conn, 15);
-    assert_eq!(digests::verify(&conn).unwrap(), 45, "the fifth cutoff evicted exactly one row");
+    assert_eq!(digests::verify(&conn).unwrap(), 100, "the fifth cutoff evicted exactly one row");
     check(&conn, &[None, Some(11), Some(12), Some(14), Some(15)]);
-    for account in ACCOUNTS {
-        for space in SPACES {
+    for account in warmed() {
+        for space in spaces() {
             assert!(!stored(&conn, &id(account), &scope(space), Some(13)), "the least recently used cutoff gave way");
             assert!(stored(&conn, &id(account), &scope(space), Some(15)), "the newest cutoff stayed");
         }
@@ -401,17 +525,17 @@ fn window_churn_never_evicts_the_full_row() {
     let mut conn = db::open_memory().unwrap();
     db::migrate(&mut conn).unwrap();
     setup(&conn);
-    assert_eq!(warm(&conn, &[None]), 9);
+    assert_eq!(warm(&conn, &[None]), 20);
     for cutoff in 0..12 {
-        for account in ACCOUNTS {
-            for space in SPACES {
+        for account in warmed() {
+            for space in spaces() {
                 digests::digest_in(&conn, &id(account), &scope(space), Some(cutoff)).unwrap();
             }
         }
     }
-    assert_eq!(digests::verify(&conn).unwrap(), 45, "a pair never holds more than four cutoffs");
-    for account in ACCOUNTS {
-        for space in SPACES {
+    assert_eq!(digests::verify(&conn).unwrap(), 100, "a pair never holds more than four cutoffs");
+    for account in warmed() {
+        for space in spaces() {
             assert!(
                 digests::cached(&conn, &id(account), &scope(space)).unwrap().is_some(),
                 "window churn never evicts the full row"
@@ -448,7 +572,7 @@ fn late_parent_of_a_superseded_thread_create_changes_old_visibility() {
         json!({"space_id":id(11),"kind":"thread","parent_message_id":id(42)}),
         48,
     );
-    assert_eq!(warm(&conn, &[None]), 9);
+    assert_eq!(warm(&conn, &[None]), 20);
     check(&conn, &[None]);
     // The channel row now points at 42, but the old create still tests visibility of 41: only the
     // log's own `$.parent_message_id` reference can find it.
@@ -462,7 +586,7 @@ fn space_role_definition_and_assignment_hide_earlier_messages() {
     db::migrate(&mut conn).unwrap();
     setup(&conn);
     apply(&conn, 1, 10, "message.send", &id(50), json!({"channel_id":id(20),"text":"for the members"}), 20);
-    assert_eq!(warm(&conn, &[None]), 9);
+    assert_eq!(warm(&conn, &[None]), 20);
     check(&conn, &[None]);
     // A role defined by this op and then actually given to account 2: `roles` alone changes
     // nothing, the assignment is what changes what account 2 may view.
@@ -492,7 +616,7 @@ fn a_space_history_denial_hides_messages_from_before_a_rejoin() {
     // Account 2 leaves and rejoins, so its current stretch in the space starts after that message.
     apply(&conn, 1, 10, "space.leave", &id(10), json!({"account_id":id(2)}), 21);
     apply(&conn, 1, 10, "space.join", &id(10), json!({"account_id":id(2)}), 22);
-    assert_eq!(warm(&conn, &[None]), 9);
+    assert_eq!(warm(&conn, &[None]), 20);
     check(&conn, &[None]);
     let message = |conn: &Connection| {
         chorus_server::oplog::scope_after(conn, &scope(10), 0, 100)
@@ -526,19 +650,18 @@ fn a_space_history_denial_hides_messages_from_before_a_rejoin() {
 }
 
 #[test]
-fn renames_settings_sharing_archive_and_edits_keep_every_warm_row() {
+fn settings_sharing_archive_and_edits_keep_every_warm_row_and_a_rename_drops_them() {
     let mut conn = db::open_memory().unwrap();
     db::migrate(&mut conn).unwrap();
     setup(&conn);
-    assert_eq!(warm(&conn, &[None]), 9);
+    assert_eq!(warm(&conn, &[None]), 20);
     check(&conn, &[None]);
     // None of these are read by a visibility predicate (`visibility.rs`, `perms.rs`): a space's
-    // name/icon/settings, its sharing policy, a channel's name/settings/archived_at/deleted_at and
-    // a message's text are views, not rules. They must keep every row, and every row must still be
-    // right (a stale survivor would be checked by `verify` as well).
+    // sharing policy, a channel's name/settings/archived_at/deleted_at and a message's text are
+    // views, not rules. They must keep every row, and every row must still be right (a stale
+    // survivor would be checked by `verify` as well).
     let count = digests::verify(&conn).unwrap();
     for (kind, entity, payload) in [
-        ("space.set", id(10), json!({"name":"renamed"})),
         ("space.set_sharing", id(10), json!({"member_names":false})),
         ("channel.set", id(20), json!({"name":"renamed"})),
         ("channel.archive", id(20), json!({})),
@@ -550,6 +673,27 @@ fn renames_settings_sharing_archive_and_edits_keep_every_warm_row() {
         assert_eq!(digests::verify(&conn).unwrap(), count, "{kind} drops no warmed row");
         check(&conn, &[None]);
     }
+    // A rename runs the full space fold, which recomputes `roles` too: the members' rows of that
+    // space go (the other accounts' and the other spaces' rows cannot be stale). This is the
+    // conservative drop that hid the arrival-order role projector until Astra found it.
+    apply(&conn, 1, 10, "space.set", &id(10), json!({"name":"renamed"}), 20);
+    // Every space row of every account that can answer for this space's items goes: another
+    // scope's op can name them, so its rows are not safe either.
+    for account in ACCOUNTS {
+        for space in SPACES {
+            assert!(
+                !stored(&conn, &id(account), &scope(space), None),
+                "account {account}, space {space} after a rename"
+            );
+        }
+    }
+    assert_eq!(
+        digests::verify(&conn).unwrap(),
+        5,
+        "the members' and owner's space rows went; the guest's five survive (a rename tells it nothing)"
+    );
+    assert!(warm(&conn, &[None]) > 0);
+    check(&conn, &[None]);
     // The pin the cache does need to hear about: a view permission change still drops (it reaches
     // earlier ops of every scope through early references).
     apply(
@@ -561,7 +705,11 @@ fn renames_settings_sharing_archive_and_edits_keep_every_warm_row() {
         json!({"target_type":"role","target_id":"everyone","allow":[],"deny":["view"]}),
         21,
     );
-    assert_eq!(digests::verify(&conn).unwrap(), 0, "a view permission change drops every space row");
+    assert_eq!(
+        digests::verify(&conn).unwrap(),
+        5,
+        "a view permission change drops every member's and the owner's row; the guest's five stay"
+    );
     after_change(&conn, None, 5);
 }
 
@@ -572,7 +720,7 @@ fn a_late_channel_create_reveals_messages_that_named_it() {
     setup(&conn);
     // A public message in a channel nobody has seen yet: it stays hidden until the channel is.
     apply(&conn, 1, 10, "message.send", &id(51), json!({"channel_id":id(40),"text":"early bird"}), 20);
-    assert_eq!(warm(&conn, &[None]), 9);
+    assert_eq!(warm(&conn, &[None]), 20);
     check(&conn, &[None]);
     apply(&conn, 1, 10, "channel.create", &id(40), json!({"space_id":id(10),"kind":"text","name":"late"}), 21);
     after_change(&conn, None, 6);
@@ -589,7 +737,7 @@ fn an_attachment_link_reveals_an_earlier_attach_op() {
     db::migrate(&mut conn).unwrap();
     setup(&conn);
     apply(&conn, 1, 10, "attachment.create", &id(60), json!({"blob_hash":"a".repeat(64),"name":"file"}), 20);
-    assert_eq!(warm(&conn, &[None]), 9);
+    assert_eq!(warm(&conn, &[None]), 20);
     check(&conn, &[None]);
     // The send has no earlier reference to its own id: only the file makes it risky, because the
     // attachment op becomes reachable through this message.
@@ -605,7 +753,7 @@ fn a_pin_before_its_message_is_found_when_the_message_arrives() {
     // The pin names the message only as its entity — no payload reference at all — and it cannot
     // be seen until the message is.
     apply(&conn, 1, 10, "message.pin", &id(53), json!({}), 20);
-    assert_eq!(warm(&conn, &[None]), 9);
+    assert_eq!(warm(&conn, &[None]), 20);
     check(&conn, &[None]);
     apply(&conn, 1, 10, "message.send", &id(53), json!({"channel_id":id(20),"text":"pinned later"}), 21);
     after_change(&conn, None, 8);
@@ -618,7 +766,7 @@ fn a_payload_only_message_reference_is_found_when_the_message_arrives() {
     setup(&conn);
     // An edit whose entity is not the message: only `payload.message_id` names it.
     apply(&conn, 1, 10, "message.edit", &fresh(60), json!({"message_id":id(54),"text":"payload-keyed"}), 20);
-    assert_eq!(warm(&conn, &[None]), 9);
+    assert_eq!(warm(&conn, &[None]), 20);
     check(&conn, &[None]);
     apply(&conn, 1, 10, "message.send", &id(54), json!({"channel_id":id(20),"text":"now it exists"}), 21);
     after_change(&conn, None, 9);
@@ -639,7 +787,7 @@ fn a_payload_only_reaction_target_is_found_when_the_message_arrives() {
         json!({"target_type":"message","target_id":id(55),"member_id":id(80),"emoji":"x"}),
         20,
     );
-    assert_eq!(warm(&conn, &[None]), 9);
+    assert_eq!(warm(&conn, &[None]), 20);
     check(&conn, &[None]);
     apply(&conn, 1, 10, "message.send", &id(55), json!({"channel_id":id(20),"text":"reacted to later"}), 21);
     after_change(&conn, None, 10);
@@ -651,7 +799,7 @@ fn a_guest_override_reveals_earlier_channel_messages() {
     db::migrate(&mut conn).unwrap();
     setup(&conn);
     apply(&conn, 1, 10, "message.send", &id(56), json!({"channel_id":id(20),"text":"shared out later"}), 20);
-    assert_eq!(warm(&conn, &[None]), 9);
+    assert_eq!(warm(&conn, &[None]), 20);
     check(&conn, &[None]);
     // Account 4 is not in the space: an account override granting it `view` is its only door.
     let before = digests::digest_in(&conn, &id(GUEST), &scope(10), None).unwrap();
@@ -666,9 +814,10 @@ fn a_guest_override_reveals_earlier_channel_messages() {
         21,
     );
     // Only the named account's rows can be stale: the members' and the owner's do not read an
-    // account-level override on this channel.
+    // account-level override on this channel. The drop is "every space scope, for that account"
+    // (another scope's op can name this space's items), so all five of the guest's rows go.
     assert!(!stored(&conn, &id(GUEST), &scope(10), None), "the guest's row went");
-    assert_eq!(digests::verify(&conn).unwrap(), rows - 1, "every other row is still a full refold");
+    assert_eq!(digests::verify(&conn).unwrap(), rows - 5, "every other row is still a full refold");
     assert!(warm(&conn, &[None]) > 0);
     apply(&conn, 1, 10, "message.send", &fresh(11), json!({"channel_id":id(20),"text":"ordinary"}), 22);
     check(&conn, &[None]);
@@ -683,7 +832,7 @@ fn a_message_edit_that_links_a_file_reveals_the_earlier_attach_op() {
     setup(&conn);
     apply(&conn, 1, 10, "message.send", &id(57), json!({"channel_id":id(20),"text":"no files yet"}), 20);
     apply(&conn, 1, 10, "attachment.create", &id(61), json!({"blob_hash":"b".repeat(64),"name":"file"}), 21);
-    assert_eq!(warm(&conn, &[None]), 9);
+    assert_eq!(warm(&conn, &[None]), 20);
     check(&conn, &[None]);
     let before = digests::digest_in(&conn, &id(2), &scope(10), None).unwrap();
     {
@@ -736,17 +885,158 @@ fn account_scopes_keep_their_rows_across_follows_and_buckets() {
     let rows = digests::verify(&conn).unwrap();
     assert_eq!(rows, 1);
     // Nothing here may touch a space row: account-scope ops are outside the risky sets.
-    assert_eq!(warm(&conn, &[None]), 10, "one account row plus the nine space rows");
+    assert_eq!(warm(&conn, &[None]), 21, "one account row plus the twenty space rows");
     apply_in(&conn, 2, &account, "follow.accept", &id(90), json!({}), 20);
     apply_in(&conn, 2, &account, "bucket.assign", &id(91), json!({"follower_account_id":id(3)}), 21);
-    assert_eq!(digests::verify(&conn).unwrap(), rows + 9, "no row was dropped by either op");
+    assert_eq!(digests::verify(&conn).unwrap(), rows + 20, "no row was dropped by either op");
     digest = digests::digest_in(&conn, &id(2), &account, None).unwrap();
     assert!(digest.count >= 2, "both appends landed in the account digest");
     assert_eq!(digest, visibility::visible_digest_in(&conn, &id(2), &account, None).unwrap());
     // A window cutoff is only a space-scope idea; the account row stays the full one.
     assert_eq!(digests::digest_in(&conn, &id(2), &account, Some(5)).unwrap(), digest);
-    assert_eq!(digests::verify(&conn).unwrap(), rows + 9);
+    assert_eq!(digests::verify(&conn).unwrap(), rows + 20);
     for s in SPACES {
         assert!(stored(&conn, &id(2), &scope(s), None));
     }
+}
+
+/// D8's scale audit: a permission override that names no visibility permission (`send`, `pin`,
+/// `invite`, `react`) moves no predicate input, so it drops no digest row and moves no witness.
+/// The load traffic's "deny pin to everyone" every 5 s used to drop every member's rows and refold
+/// their digests; it now costs nothing.
+#[test]
+fn a_permission_change_that_names_no_view_or_history_keeps_every_warm_row() {
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    setup(&conn);
+    assert_eq!(warm(&conn, &[None]), 20);
+    check(&conn, &[None]);
+    let count = digests::verify(&conn).unwrap();
+    for (kind, entity, payload) in [
+        (
+            "channel.set_permission",
+            id(20),
+            json!({"target_type":"role","target_id":"everyone","allow":[],"deny":["pin","send"]}),
+        ),
+        (
+            "channel.set_permission",
+            id(20),
+            json!({"target_type":"account","target_id":id(2),"allow":["react"],"deny":[]}),
+        ),
+        (
+            "space.set_permission",
+            id(10),
+            json!({"target_type":"role","target_id":"everyone","allow":["invite"],"deny":[]}),
+        ),
+        (
+            "space.set_permission",
+            id(10),
+            json!({"target_type":"account","target_id":id(GUEST),"allow":[],"deny":["invite"]}),
+        ),
+    ] {
+        apply(&conn, 1, 10, kind, &entity, payload.clone(), 30);
+        assert_eq!(digests::verify(&conn).unwrap(), count, "{kind} {payload} drops no warmed row");
+        check(&conn, &[None]);
+    }
+    // A `view` override in the same position still drops, so the rule is about the permission,
+    // not about the kind.
+    apply(
+        &conn,
+        1,
+        10,
+        "channel.set_permission",
+        &id(20),
+        json!({"target_type":"role","target_id":"everyone","allow":[],"deny":["view"]}),
+        31,
+    );
+    assert_eq!(
+        digests::verify(&conn).unwrap(),
+        5,
+        "a view denial still drops every member's and the owner's row (the guest's five stay)"
+    );
+    after_change(&conn, None, 32);
+}
+
+/// Astra's sequence (HIGH): a role definition arriving *after* a newer one must not win. The role
+/// projector used to overwrite `space.roles` on arrival, so an offline older definition hid what
+/// the newer one had revealed; a later `space.set` then refolded the space by the core's HLC rule
+/// and made it visible again, while the narrowed invalidation kept the digest that excluded it. A
+/// device could end incomplete while matching. Fails on 49ebfc64.
+#[test]
+fn an_older_role_definition_arriving_last_cannot_undo_a_newer_one() {
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    setup(&conn);
+    // Account 2 is a member with the custom role; account 1 sends it a message.
+    apply(&conn, 1, 10, "space.set_role", &id(10), json!({"account_id": id(2), "role": "custom"}), 5);
+    apply(&conn, 1, 10, "message.send", &id(50), json!({"channel_id": id(20), "text": "for the custom role"}), 6);
+    let visible = |conn: &Connection| {
+        visibility::op_visible_to(
+            conn,
+            &id(2),
+            &oplog::scope_after(conn, &scope(10), 0, 100)
+                .unwrap()
+                .into_iter()
+                .find(|o| o.entity_id.as_deref() == Some(id(50).as_str()))
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    // HLC 200 grants the role `view`; HLC 100 (an offline device, syncing later) would deny it.
+    apply(
+        &conn,
+        1,
+        10,
+        "space.set_roles",
+        &id(10),
+        json!({"roles": [{"id": "custom", "name": "Custom", "perms": ["view", "history"]}]}),
+        200,
+    );
+    assert!(visible(&conn), "the newer definition grants view");
+    apply(
+        &conn,
+        1,
+        10,
+        "space.set_roles",
+        &id(10),
+        json!({"roles": [{"id": "custom", "name": "Custom", "perms": []}]}),
+        100,
+    );
+    assert!(visible(&conn), "the older definition arrived last and must not win");
+    // Warm the digest, then rename the space: the refold must not surface a different role set.
+    assert!(warm(&conn, &[None]) > 0);
+    apply(&conn, 1, 10, "space.set", &id(10), json!({"name": "Renamed"}), 300);
+    digests::verify(&conn).expect("every surviving row is still a full refold");
+    assert!(warm(&conn, &[None]) > 0);
+    check(&conn, &[None]);
+    // And the incremental projection is what a rebuild from the log produces.
+    let roles = |conn: &Connection| -> String {
+        conn.query_row("SELECT roles FROM space WHERE id=?1", [id(10)], |r| r.get(0)).unwrap()
+    };
+    let before = roles(&conn);
+    project::rebuild(&mut conn).unwrap();
+    assert_eq!(roles(&conn), before, "the incremental role projection equals a rebuild");
+    drop(conn);
+}
+
+/// The same for a role *assignment*: two `space.set_role` ops for one account arriving newest
+/// first must leave the account with the HLC winner's role, as a rebuild does.
+#[test]
+fn an_older_role_assignment_arriving_last_cannot_undo_a_newer_one() {
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    setup(&conn);
+    let role = |conn: &Connection| -> Option<String> {
+        conn.query_row("SELECT role FROM space_member WHERE space_id=?1 AND account_id=?2", [id(10), id(2)], |r| {
+            r.get(0)
+        })
+        .ok()
+    };
+    apply(&conn, 1, 10, "space.set_role", &id(10), json!({"account_id": id(2), "role": "admin"}), 200);
+    apply(&conn, 1, 10, "space.set_role", &id(10), json!({"account_id": id(2), "role": "everyone"}), 100);
+    assert_eq!(role(&conn).as_deref(), Some("admin"), "the HLC winner, not the last arrival");
+    let before = role(&conn);
+    project::rebuild(&mut conn).unwrap();
+    assert_eq!(role(&conn), before, "the incremental role assignment equals a rebuild");
+    drop(conn);
 }

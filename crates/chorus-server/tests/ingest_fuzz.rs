@@ -266,6 +266,16 @@ fn malformed_ops_never_fail_a_batch() {
         .run(&strategy, |ops| {
             let mut w = world();
             let mut accepted = 0;
+            // Arrival order must not be HLC order: this is an offline device syncing its old
+            // clocks after newer ones, which is exactly what an arrival-ordered projector gets
+            // wrong. Reassign the batch's clocks in reverse rank, keeping every value.
+            let mut ops = ops;
+            let mut clocks: Vec<Hlc> = ops.iter().map(|(o, _)| o.hlc).collect();
+            clocks.sort();
+            for ((o, _), hlc) in ops.iter_mut().zip(clocks.into_iter().rev()) {
+                o.hlc = hlc;
+                o.device_at = hlc.pt as i64;
+            }
             for (o, as_other) in ops {
                 let who = if as_other { w.other.clone() } else { w.account.clone() };
                 let t = w.conn.transaction().unwrap();

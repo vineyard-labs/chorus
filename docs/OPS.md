@@ -179,8 +179,9 @@ chorus-server migrate                   # run pending schema migrations (also au
 ## 7. Observability
 
 - Structured logs (JSON lines) in `logs/`, rolled daily, 14 days.
-- `GET /admin/health`: DB/WAL size, op count, connected devices, pending notifications,
-  suspended accounts, ntfy reachability, last backup, last error, and the disk alarm (§7 below).
+- `GET /admin/health`: DB/WAL size, op count (maintained on every insert, not counted per request),
+  connected devices, pending notifications, suspended accounts, ntfy reachability, last backup,
+  last error, and the disk alarm (§7 below).
 - Optional Prometheus `GET /api/v1/metrics` (Advanced; `[server] metrics = true`, off by default and
   then a 404). Same guard as `/admin/health`: an admin device's session token as the bearer, so
   Caddy can stay public and no ordinary account or anonymous caller reads it. Aggregates only (API.md §8
@@ -212,6 +213,14 @@ chorus-server migrate                   # run pending schema migrations (also au
   be counted as `result="rejected"`, which made a suspended or slow-mode device look like it was
   being refused; look for a held count that stays high with the same reason (a device retrying
   forever). A refused op is still `result="rejected"`.
+
+- A catch-up opens one read snapshot per segment (at most 64 pages and 2 MiB) and drops it before
+  the lane is given back, so no snapshot outlives a segment; `chorus_snapshot_oldest_seconds` is its
+  age while one is open (it pins the WAL, so a value that keeps growing is the thing to look at when
+  the WAL grows). `chorus_wal_bytes` is the WAL's size. `chorus_catchup_spooled_files` and
+  `chorus_catchup_spooled_bytes` are the catch-up pages currently spilled to unlinked files: one
+  segment per device at most (2 MiB, plus a page), so the file count follows the devices catching
+  up, not the history's size.
 
 - **Uploads in progress** (D-167, finding 5). An unfinished upload holds the bytes it declared
   against its account's quota, so it is visible in `reserved` rather than `usage`. One account may

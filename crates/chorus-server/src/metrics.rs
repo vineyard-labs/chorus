@@ -284,8 +284,14 @@ pub struct Live {
     pub db_bytes: u64,
     pub wal_bytes: u64,
     pub op_count: i64,
-    /// The data and backups volumes (D-167). `None` where the platform can't say.
+    /// The data and backups volumes (D-167): free space and the alarm for each. `None` where the
+    /// platform can't say.
     pub disk: crate::disk::Report,
+    /// Free space on the data volume alone.
+    pub disk_free: Option<u64>,
+    /// Age of the oldest open bulk snapshot (a catch-up segment): while one is open the WAL
+    /// cannot be checkpointed past it.
+    pub snapshot_oldest_ms: Option<i64>,
 }
 
 fn gauge(out: &mut String, name: &str, help: &str, value: impl std::fmt::Display) {
@@ -427,6 +433,14 @@ pub fn render(live: &Live) -> String {
         "Size of the fan-out index: (scope, device) pairs across connected devices.",
         m.fanout_index.load(Relaxed),
     );
+    let (spool_files, spool_bytes) = crate::app::paged::spooled();
+    gauge(
+        &mut o,
+        "chorus_catchup_spooled_files",
+        "Catch-up prefixes currently spooled to an unlinked file (one segment per socket at most).",
+        spool_files,
+    );
+    gauge(&mut o, "chorus_catchup_spooled_bytes", "Bytes of catch-up pages currently spooled to disk.", spool_bytes);
 
     header(
         &mut o,
@@ -496,6 +510,14 @@ pub fn render(live: &Live) -> String {
     }
     gauge(&mut o, "chorus_db_bytes", "Size of the database file.", live.db_bytes);
     gauge(&mut o, "chorus_wal_bytes", "Size of the write-ahead log.", live.wal_bytes);
+    if let Some(age) = live.snapshot_oldest_ms {
+        gauge(
+            &mut o,
+            "chorus_snapshot_oldest_seconds",
+            "Age of the oldest open catch-up snapshot; it pins the WAL until it closes.",
+            age as f64 / 1000.0,
+        );
+    }
     gauge(&mut o, "chorus_ops", "Applied ops in the log.", live.op_count);
     // D-167. A series is absent where the platform can't say, so a scrape shows "unknown" rather
     // than a false 0. `chorus_disk_alarm` is 1 below the threshold, 0 at or above it.

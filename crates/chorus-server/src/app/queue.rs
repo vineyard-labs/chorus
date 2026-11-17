@@ -20,6 +20,10 @@ use super::*;
 /// Header, framing and enum allowance for one queued item.
 const FRAME_OVERHEAD: usize = 64;
 
+/// The most ops one fan-out frame may carry, however small they are (A4). The client's own batch
+/// limit is [`chorus_core::sync::BATCH_OPS`] (500), and this is above it.
+pub(crate) const MAX_FRAME_OPS: usize = 512;
+
 /// One queued item and what it costs while it waits.
 pub(super) struct Queued {
     pub(super) item: Outgoing,
@@ -45,6 +49,9 @@ pub(super) struct Counters {
     /// Wakes the socket so it can close itself; level-triggered, so a dropped waiter cannot lose
     /// the wake-up (a `Notify` permit can disappear that way).
     overflow: tokio::sync::watch::Sender<bool>,
+    /// (bytes, ops) after every release, so a catch-up can wait for the queue to drain before
+    /// staging its next segment without polling.
+    progress: tokio::sync::watch::Sender<(usize, usize)>,
     max_bytes: usize,
     max_ops: usize,
 }
@@ -59,6 +66,7 @@ impl Queue {
                 ops: AtomicUsize::new(0),
                 overflowed: AtomicBool::new(false),
                 overflow: tokio::sync::watch::Sender::new(false),
+                progress: tokio::sync::watch::Sender::new((0, 0)),
                 max_bytes,
                 max_ops,
             }),
@@ -91,6 +99,18 @@ impl Queue {
     /// What the socket writer needs to charge back and to watch for overflow.
     pub(super) fn counters(&self) -> Arc<Counters> {
         self.counters.clone()
+    }
+
+    /// The byte bound this queue was made with (0 = none): a catch-up waits until its next segment
+    /// fits before staging it (SYNC §6.3b).
+    pub(super) fn max_bytes(&self) -> usize {
+        self.counters.max_bytes
+    }
+
+    /// A receiver that changes whenever an item is released: the catch-up's drain wait
+    /// (`SocketStep::Drain`) uses it instead of polling.
+    pub(super) fn progress(&self) -> tokio::sync::watch::Receiver<(usize, usize)> {
+        self.counters.progress.subscribe()
     }
 
     /// Resolves once the queue has overflowed (immediately if it already has).
@@ -148,9 +168,6 @@ impl Queue {
         }
         let waiting = c.bytes.fetch_add(bytes, Relaxed) + bytes;
         let queued = c.ops.fetch_add(ops, Relaxed) + ops;
-        let m = crate::metrics::get();
-        m.queue_bytes_high.fetch_max(waiting as u64, Relaxed);
-        m.queue_ops_high.fetch_max(queued as u64, Relaxed);
         let over = (c.max_bytes > 0 && waiting > c.max_bytes) || (c.max_ops > 0 && queued > c.max_ops);
         let alone = waiting == bytes && queued == ops;
         if over && !alone {
@@ -164,6 +181,11 @@ impl Queue {
             self.release(bytes, ops);
             return false;
         }
+        // Only what is really queued counts towards the peak: a refused frame (above) or one the
+        // writer has gone (below) must not raise the high-water mark (A7).
+        let m = crate::metrics::get();
+        m.queue_bytes_high.fetch_max(waiting as u64, Relaxed);
+        m.queue_ops_high.fetch_max(queued as u64, Relaxed);
         true
     }
 
@@ -172,13 +194,13 @@ impl Queue {
         let c = &*self.counters;
         let waiting = c.bytes.fetch_add(bytes, Relaxed) + bytes;
         let queued = c.ops.fetch_add(ops, Relaxed) + ops;
-        let m = crate::metrics::get();
-        m.queue_bytes_high.fetch_max(waiting as u64, Relaxed);
-        m.queue_ops_high.fetch_max(queued as u64, Relaxed);
         if self.tx.send(Queued { item, bytes, ops }).is_err() {
             self.release(bytes, ops);
             return false;
         }
+        let m = crate::metrics::get();
+        m.queue_bytes_high.fetch_max(waiting as u64, Relaxed);
+        m.queue_ops_high.fetch_max(queued as u64, Relaxed);
         true
     }
 
@@ -187,6 +209,7 @@ impl Queue {
         let c = &*self.counters;
         let _ = c.bytes.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(bytes)));
         let _ = c.ops.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(ops)));
+        c.progress.send_replace((c.bytes.load(Relaxed), c.ops.load(Relaxed)));
     }
 
     fn mark_overflowed(&self) {
@@ -211,6 +234,7 @@ impl Counters {
     fn release(c: &Arc<Counters>, bytes: usize, ops: usize) {
         let _ = c.bytes.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(bytes)));
         let _ = c.ops.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(ops)));
+        c.progress.send_replace((c.bytes.load(Relaxed), c.ops.load(Relaxed)));
     }
 }
 
