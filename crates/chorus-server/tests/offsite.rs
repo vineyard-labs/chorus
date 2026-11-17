@@ -484,3 +484,95 @@ async fn ten_eight_mib_parts_read_back_byte_for_byte() {
     s3.complete_multipart(key, &upload, &etags).await.unwrap();
     assert_eq!(stand.object(key), Some(expected));
 }
+
+// ─── step 4: the owner's restore ─────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_owners_restore_round_trips_and_verifies() {
+    let stand = StandIn::start().await;
+    let dir = test_dir("restore");
+    let mut cfg = seeded(&dir.0);
+    // the key the owner keeps, made by `chorus-server offsite keygen`
+    let identity_file = dir.0.join("offsite.key");
+    let public = offsite::keygen(&identity_file).unwrap();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let snapshot = backup::create(&cfg, None).unwrap();
+    let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
+
+    let into = dir.0.join("restored");
+    let verdict = offsite::restore(&cfg, &identity_file, &into, None).await.unwrap();
+    assert!(verdict.ok, "{}", verdict.paragraph());
+    assert_eq!(verdict.object, uploaded.object);
+    assert!(into.join("snapshot/chorus.db").is_file());
+    assert!(into.join("snapshot/manifest.json").is_file());
+    assert_eq!(
+        std::fs::read(into.join("snapshot/chorus.db")).unwrap(),
+        std::fs::read(snapshot.join("chorus.db")).unwrap()
+    );
+    let conn = rusqlite::Connection::open(into.join("snapshot/chorus.db")).unwrap();
+    let ops: i64 = conn.query_row("SELECT count(*) FROM op", [], |r| r.get(0)).unwrap();
+    assert_eq!(ops, 3);
+    // the temporary ciphertext is gone
+    let leftovers = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("chorus-offsite-"))
+        .count();
+    assert_eq!(leftovers, 0, "the downloaded ciphertext is deleted");
+
+    // The same restore an explicit object key.
+    let by_key = dir.0.join("restored-by-key");
+    let verdict = offsite::restore(&cfg, &identity_file, &by_key, Some(&uploaded.object)).await.unwrap();
+    assert!(verdict.ok, "{}", verdict.paragraph());
+}
+
+#[tokio::test]
+async fn a_wrong_identity_and_a_changed_manifest_leave_nothing_behind() {
+    let stand = StandIn::start().await;
+    let dir = test_dir("restore-bad");
+    let mut cfg = seeded(&dir.0);
+    let identity_file = dir.0.join("offsite.key");
+    let public = offsite::keygen(&identity_file).unwrap();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let snapshot = backup::create(&cfg, None).unwrap();
+    let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
+
+    // Another identity cannot open it; the destination is removed, not left half-written.
+    let other = dir.0.join("other.key");
+    offsite::keygen(&other).unwrap();
+    let into = dir.0.join("into-other");
+    let verdict = offsite::restore(&cfg, &other, &into, None).await.unwrap();
+    assert!(!verdict.ok, "{}", verdict.paragraph());
+    assert!(!into.exists(), "a failed restore leaves no directory");
+
+    // A manifest that names a different ciphertext hash is refused before decryption.
+    let mut manifest = uploaded.manifest.clone();
+    manifest.ciphertext_sha256 = "11".repeat(32);
+    stand.put_raw(&uploaded.manifest_object, &manifest.to_json().unwrap());
+    let into = dir.0.join("into-hash");
+    let verdict = offsite::restore(&cfg, &identity_file, &into, None).await.unwrap();
+    assert!(!verdict.ok, "{}", verdict.paragraph());
+    assert!(!into.exists());
+    assert!(verdict.lines.iter().any(|l| l.contains("does not match")), "{:?}", verdict.lines);
+
+    // An existing destination is refused, and the server's own data directory is never a target.
+    let existing = dir.0.join("existing");
+    std::fs::create_dir_all(&existing).unwrap();
+    let error = offsite::restore(&cfg, &identity_file, &existing, None).await.unwrap_err();
+    assert!(format!("{error:#}").contains("already exists"), "{error:#}");
+    let inside = cfg.server.data_dir.join("sneaky");
+    let error = offsite::restore(&cfg, &identity_file, &inside, None).await.unwrap_err();
+    assert!(format!("{error:#}").contains("data directory"), "{error:#}");
+}
+
+#[tokio::test]
+async fn keygen_never_overwrites_a_key() {
+    let dir = test_dir("keygen");
+    let first = dir.0.join("a.key");
+    let public = offsite::keygen(&first).unwrap();
+    assert!(public.starts_with("age1"));
+    let text = std::fs::read_to_string(&first).unwrap();
+    assert!(text.trim_start().starts_with("AGE-SECRET-KEY-1"));
+    let error = offsite::keygen(&first).unwrap_err();
+    assert!(format!("{error:#}").contains("refusing to overwrite"), "{error:#}");
+}

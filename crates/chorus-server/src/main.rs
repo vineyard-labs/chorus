@@ -57,6 +57,11 @@ enum Cmd {
         #[arg(long)]
         into: PathBuf,
     },
+    /// Offsite encrypted backups (D-165): make the owner's key, or restore from storage.
+    Offsite {
+        #[command(subcommand)]
+        cmd: OffsiteCmd,
+    },
     /// Export one account's op log, CSV tables or filtered SQLite copy.
     Export {
         #[arg(long)]
@@ -153,6 +158,32 @@ enum ExportKind {
     Full,
     Csv,
     Sqlite,
+}
+
+/// The owner's side of offsite backups (D-165). Both run where the owner is, never on the server:
+/// the private key must never reach the machine that holds the database.
+#[derive(Subcommand)]
+enum OffsiteCmd {
+    /// Make an age identity and print its public half. Run once, on your own PC.
+    Keygen {
+        /// Where to write the private key (never overwritten; keep it somewhere backed up).
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Download, decrypt, unpack and verify an offsite backup.
+    Restore {
+        /// The private key file `offsite keygen` made.
+        #[arg(long)]
+        identity: PathBuf,
+        /// A directory to unpack into; it must not exist, and never under the server's data.
+        #[arg(long)]
+        into: PathBuf,
+        /// One object key (as `offsite list` shows); defaults to the newest.
+        #[arg(long)]
+        object: Option<String>,
+    },
+    /// List the offsite backups storage holds.
+    List,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -282,6 +313,41 @@ fn main() -> anyhow::Result<()> {
             backup::restore(&from, &into)?;
             println!("restored to {}", into.display());
         }
+        Cmd::Offsite { cmd } => match cmd {
+            OffsiteCmd::Keygen { out } => {
+                let recipient = chorus_server::offsite::keygen(&out)?;
+                println!("private key written to {}", out.display());
+                println!("keep it somewhere safe and backed up: without it, no offsite backup can be read");
+                println!("offsite.recipient = \"{recipient}\"");
+            }
+            OffsiteCmd::List => {
+                anyhow::ensure!(cfg.offsite.configured(), "offsite backups are not configured");
+                let objects = cfg.server.runtime()?.block_on(async {
+                    let client = chorus_server::offsite::s3::S3::new(
+                        &cfg.offsite,
+                        chorus_server::offsite::s3::S3::credentials(&cfg.offsite)?,
+                    )?;
+                    client.list(cfg.offsite.prefix.trim_matches('/')).await
+                })?;
+                for object in objects.iter().filter(|o| o.key.ends_with(".age")) {
+                    println!("{}\t{} bytes", object.key, object.size);
+                }
+            }
+            OffsiteCmd::Restore { identity, into, object } => {
+                let verdict = cfg.server.runtime()?.block_on(chorus_server::offsite::restore(
+                    &cfg,
+                    &identity,
+                    &into,
+                    object.as_deref(),
+                ))?;
+                println!("{}", verdict.paragraph());
+                for line in &verdict.lines {
+                    println!("  {line}");
+                }
+                anyhow::ensure!(verdict.ok, "the restore did not verify; nothing was left behind");
+                println!("the verified snapshot is at {}", into.join("snapshot").display());
+            }
+        },
         Cmd::Export { account, kind, to } => {
             let conn = db::open(&cfg.db_path())?;
             let exists: bool =
