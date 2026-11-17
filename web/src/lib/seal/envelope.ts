@@ -56,15 +56,16 @@ function encodeKid(kid: Bytes): string {
 
 /**
  * A plain JSON object's own data members, or `bad_envelope`: an array, another kind of value, an
- * object with a prototype of its own, a symbol member, a member that is not an enumerable data
- * property, or a member named `__proto__` is refused. Everything later reads this copy, so nothing
- * inherited or computed is ever taken for a member.
+ * object with a prototype of its own, a symbol member, or one that hides a member behind an
+ * accessor is refused. Everything later reads this copy, so nothing inherited or computed is ever
+ * taken for a member.
  *
  * The copy is made with `Object.create(null)`: assigning `out["__proto__"] = …` on an ordinary
  * object runs `Object.prototype`'s setter and sets the copy's *prototype* instead of making a
  * member, which would hide that member from the key checks and supply inherited members in its
- * place. JSON can carry such a member (`JSON.parse` makes it an own data property), and core sees
- * it as an unknown key, so it is refused here rather than copied.
+ * place. On a null-prototype copy it is an ordinary own member, so `__proto__` reaches the key
+ * check as the unknown key it is for core — after the version, which core reads first and which
+ * decides a newer `$s` even when the object holds keys this reader does not know.
  */
 function plainObject(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new SealError('bad_envelope');
@@ -72,10 +73,11 @@ function plainObject(value: unknown): Record<string, unknown> {
   if (proto !== Object.prototype && proto !== null) throw new SealError('bad_envelope');
   if (Object.getOwnPropertySymbols(value).length > 0) throw new SealError('bad_envelope');
   const out = Object.create(null) as Record<string, unknown>;
+  // not `Object.keys`: a non-enumerable member is still a member, and one hidden from the key check
+  // would be a member core cannot see. A JSON object has only enumerable data members.
   for (const key of Object.getOwnPropertyNames(value)) {
     const d = Object.getOwnPropertyDescriptor(value, key);
     if (!d || !('value' in d) || !d.enumerable) throw new SealError('bad_envelope');
-    if (key === '__proto__') throw new SealError('bad_envelope');
     out[key] = d.value;
   }
   return out;

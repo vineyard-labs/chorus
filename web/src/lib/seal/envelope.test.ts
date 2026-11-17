@@ -34,7 +34,6 @@ function refusal(run: () => unknown): string {
 describe('the $s rule, in the module and in the worker', () => {
   const newer = [2, 3, 2 ** 53, 2 ** 64, 1e21];
   const malformed = [0, -1, -(2 ** 53), 1.5, 2.5, '1', null, true, undefined];
-
   it('accepts the integer 1', () => {
     expect(parseEnvelope(envelopeWith(1)).form).toBe('k');
     expect(swParseEnvelope(envelopeWith(1)).form).toBe('k');
@@ -53,4 +52,33 @@ describe('the $s rule, in the module and in the worker', () => {
       expect(refusal(() => swParseEnvelope(envelopeWith(version)))).toBe('bad_envelope');
     });
   }
+});
+
+describe('the version is classified before the keys, as core reads it', () => {
+  // `JSON.parse` makes `__proto__` an own data property; a reader that refuses it while copying
+  // would answer bad_envelope where core answers newer_version.
+  const parsed = (text: string): Record<string, unknown> => JSON.parse(text) as Record<string, unknown>;
+  const kEnvelope = JSON.stringify({ $s: 1, c: CT, k: KID, n: NONCE });
+
+  it('calls a newer $s with an unknown key newer_version', () => {
+    for (const envelope of [
+      parsed('{"$s":2,"__proto__":{}}'),
+      parsed(`{"$s":2,"__proto__":{},"c":"${CT}","k":"${KID}","n":"${NONCE}"}`),
+      parsed('{"__proto__":{"$s":2},"c":"' + CT + '"}'),
+    ]) {
+      // the last one has no own `$s` at all: the version sits in the member, so it is bad_envelope
+      const want = Object.hasOwn(envelope, '$s') ? 'newer_version' : 'bad_envelope';
+      expect(refusal(() => parseEnvelope(envelope))).toBe(want);
+      expect(refusal(() => swParseEnvelope(envelope))).toBe(want);
+    }
+  });
+
+  it('calls a valid version with an unknown key bad_envelope', () => {
+    const withExtra = parsed(kEnvelope.replace('}', ',"__proto__":{}}'));
+    expect(refusal(() => parseEnvelope(withExtra))).toBe('bad_envelope');
+    expect(refusal(() => swParseEnvelope(withExtra))).toBe('bad_envelope');
+    // ... and the same envelope without it is still read
+    expect(parseEnvelope(parsed(kEnvelope)).form).toBe('k');
+    expect(swParseEnvelope(parsed(kEnvelope)).form).toBe('k');
+  });
 });
