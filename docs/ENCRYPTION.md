@@ -1562,8 +1562,8 @@ combine. In core, about sixty lines, no dependency.
     (*Lock*), and the fixed `v1.…` names of the role table; in `ops`, the op ids; in
     `blob_uploads`, opaque file ids.
   - Cache Storage `blobs-v1`: request URLs `/vault/f/<opaque id>`.
-  - localStorage: `chorus-v1-drafts`, `chorus-v1-ui` and `chorus-unsaved-ops` (whose list carries
-    op ids beside the records), the appearance preferences (theme, accent, text size, so that the
+  - localStorage: `chorus-v1-drafts`, `chorus-v1-ui`, `chorus-unsaved-ops` (whose list carries
+    op ids beside the records) and `chorus-v1-vault` (the vault id and lock generation, *Lock*), the appearance preferences (theme, accent, text size, so that the
     unlock screen looks right) and flags that carry no id and no text (the install prompt's, the
     name notice's). sessionStorage: `chorus-v1-drafts` and `chorus-v1-ui`.
   - Only during a move from an older build (*Enrolment*): the entries still to move, and the old
@@ -1674,8 +1674,9 @@ combine. In core, about sixty lines, no dependency.
   (2) it derives `KEK`, opens `VK` and imports it non-extractable, opens `device.auth` and
   `device.seal` (under `KEK`) and imports them non-extractable, then drops `KEK` and zeroes every
   byte it opened, and opens the keyring's secrets as non-extractable handles the same way; (3)
-  only after that succeeds it reads `lockgen` and remembers it as its own generation; (4) if a
-  `lock` arrived during (2) or (3), it drops what it opened and shows the unlock screen again.
+  only after that succeeds it reads `lockgen` and remembers the pair (`vault_id`, generation) as
+  its own, the **binding** of everything it opens; (4) if a `lock` arrived during (2) or (3), it
+  drops what it opened and shows the unlock screen again.
   Only then does it show anything opened. A wrong passphrase fails the tag of the header's `key`: "That
   isn't the passphrase." No attempt count: the guessing that matters is offline. **Every page
   that starts asks for the passphrase**: a new tab, a reload (the "A new version of Chorus is
@@ -1703,23 +1704,37 @@ combine. In core, about sixty lines, no dependency.
   neither.
 
   *Lock.* "Lock" is in the account menu (Basic). The **lock generation** is the plain `kv` entry
-  `lockgen`, a JSON integer (absent is 0); only a lock changes it, and only upward. A lock (1)
-  adds one to `lockgen` in one IndexedDB transaction and waits for it to commit; (2) then posts
+  `lockgen`, a JSON integer (absent is 0); only a lock changes it, and only upward. Its mirror
+  is the plain localStorage entry `chorus-v1-vault`, the text `<b64 vault_id>.<lockgen>`, which a
+  page can read synchronously. A lock (1) first sets the mirror to the new generation, then adds
+  one to `lockgen` in one IndexedDB transaction and waits for it to commit (a stop between leaves
+  the mirror ahead, which only locks more: the next unlock that finds the mirror above `lockgen`
+  for the same vault raises `lockgen` to it first); (2) then posts
   `lock` on the `chorus-vault` `BroadcastChannel` and to the service worker, and closes every
   notification of this site that shows opened words (`registration.getNotifications()`, those
   tagged as opened, §6.2); (3) reloads its own tab to the unlock screen. A tab that gets `lock` reloads the same way, which drops its handles
   and everything opened. A tab can miss the broadcast (frozen, suspended, in the back-forward
-  cache), so every unlocked tab also reads `lockgen` when it wakes (`visibilitychange` to
-  visible, `pageshow`, `resume`), before each lease renewal (§6.2), and inside each IndexedDB
-  write transaction (which includes `kv` and aborts if the value is above the tab's); a value
-  above its own makes it reload to the unlock screen before it does anything else. The service
+  cache), so every unlocked tab checks its binding: the check passes only when there is a
+  header, its `vault` id is the tab's, and the generation equals the tab's (not merely "not
+  above": an erase deletes `lockgen`, and a new vault starts it at 0 again, so a lower or absent
+  value, another vault id or no header all fail). The tab checks it when it wakes
+  (`visibilitychange` to visible, `pageshow`, `resume`: the handler first marks the tab as
+  checking, so nothing it runs next displays or writes until the check passes), before each lease
+  renewal (§6.2), inside each IndexedDB write transaction (which includes `kv`, reads `vault` and
+  `lockgen`, and aborts on a mismatch), and against the mirror, synchronously, before each
+  localStorage or sessionStorage write, `pagehide`'s journal included. Any mismatch makes it drop
+  its memory and reload to the unlock screen before it does anything else. A record a stale tab
+  managed to write under an older vault's `VK` fails its tag under the current one and is
+  discarded when found, never read as damage. The service
   worker checks every lease and every push against `lockgen` (§6.2), so after step 1 commits no
   lease issued before the lock opens anything. Closing the last tab, or the browser, locks by
   losing the memory without changing `lockgen`; the worker's lease then bounds it (§6.2).
   Erasing the copy (a sign-out, D-152, or "Forgot the passphrase?") is a lock first: it does
-  steps 1 and 2, then deletes everything, `vault` and `lockgen` included. A later vault starts its
-  `lockgen` at 0 again, so the worker also checks a lease's `vault` id against the header and
-  opens nothing when there is no header (§6.2). The sync socket closes with the lock: the session
+  steps 1 and 2, then deletes everything, `vault`, `lockgen` and the mirror included. A later
+  vault starts its `lockgen` at 0 again and writes the mirror with its own `vault_id`; a tab still
+  bound to the erased vault fails its check against either (no header, or another vault id), and
+  the worker likewise checks a lease's `vault` id against the header and opens nothing when
+  there is no header (§6.2). The sync socket closes with the lock: the session
   is in the vault. What the person sees: "Lock"
   turns every tab of this browser to the unlock screen at once, and a sleeping tab when it
   wakes; each tab and each reload then asks the passphrase.
