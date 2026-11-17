@@ -123,13 +123,30 @@ describe('a handle is opaque: only this module makes one', () => {
   });
 });
 
-describe('HMAC keys are Kmac: 32 bytes', () => {
-  it('refuses a 16-byte, empty or non-HMAC key as bad_length', async () => {
+describe('HMAC keys are Kmac: a real 32-byte signing key', () => {
+  it('refuses a 16-byte, empty or non-HMAC key as bad_length, and anything else as bad_key', async () => {
     for (const length of [0, 16, 31, 33]) {
       expect(await refusalOf(() => importHmacKey(new Uint8Array(length)))).toBe('bad_length');
     }
     const aes = await rawKey(32);
     expect(await refusalOf(() => hmacSha256(aes, plain))).toBe('bad_length');
+    // an object that only looks like a key
+    const lookalike = {
+      algorithm: { name: 'HMAC', hash: { name: 'SHA-256' }, length: 256 },
+      extractable: false,
+      usages: ['sign'],
+    } as unknown as CryptoKey;
+    expect(await refusalOf(() => hmacSha256(lookalike, plain))).toBe('bad_key');
+    // a real HMAC key that cannot sign: it could check a tag but never make one
+    const verifyOnly = await crypto.subtle.importKey('raw', new Uint8Array(32).fill(0x22), { name: 'HMAC', hash: 'SHA-256' }, false, [
+      'verify',
+    ]);
+    expect(await refusalOf(() => hmacSha256(verifyOnly, plain))).toBe('bad_key');
+    // and an exportable one
+    const exportable = await crypto.subtle.importKey('raw', new Uint8Array(32).fill(0x22), { name: 'HMAC', hash: 'SHA-256' }, true, [
+      'sign',
+    ]);
+    expect(await refusalOf(() => hmacSha256(exportable, plain))).toBe('bad_key');
   });
 
   it('signs with a 32-byte key', async () => {

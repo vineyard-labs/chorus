@@ -281,15 +281,18 @@ export async function importHmacKey(raw: Bytes): Promise<CryptoKey> {
 }
 
 /**
- * The key an HMAC may use: `Kmac`'s 32 bytes, non-extractable. A key of another size is
- * `bad_length`, as core's api refuses one; an extractable key is `bad_key`.
+ * The key an HMAC may use: a real `CryptoKey` (§4.9's `Kmac`), 32 bytes of HMAC-SHA256,
+ * non-extractable and able to sign. A wrong size is `bad_length`; anything else is `bad_key` —
+ * including an object that merely looks like a key, and a key imported with `verify` only, which
+ * could check a tag but never make one.
  */
-function hmacKey(key: CryptoKey): CryptoKey {
-  const algorithm = key.algorithm as HmacKeyAlgorithm;
+function hmacKey(key: CryptoKey | unknown): CryptoKey {
+  if (!(key instanceof CryptoKey)) throw new SealError('bad_key');
+  const algorithm = key.algorithm as HmacKeyAlgorithm | undefined;
   if (algorithm?.name !== 'HMAC' || algorithm.hash?.name !== 'SHA-256' || algorithm.length !== 256) {
     throw new SealError('bad_length');
   }
-  if (key.extractable) throw new SealError('bad_key');
+  if (key.extractable || !key.usages.includes('sign')) throw new SealError('bad_key');
   return key;
 }
 
