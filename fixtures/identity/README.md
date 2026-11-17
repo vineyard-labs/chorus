@@ -52,7 +52,8 @@ default speaker prefers the `front` layer for those and the listed order otherwi
 needs that flag beside the pool.
 
 `expect.queries[].call` is one of `chat` (fields: `channel`, optional `reader`), `may_speak`
-(`channel`, `member`), `side` (`speakers`), `profile_posts` (`member`).
+(`channel`, `member`), `side` (`speakers`), `profile_posts` (`member`), `audience` (optional `listed`;
+the value is `"any"` or `{"only": [...]}`).
 
 ## Reading an answer
 

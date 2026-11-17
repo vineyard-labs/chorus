@@ -80,6 +80,8 @@ struct Query {
     speakers: Vec<String>,
     #[serde(default)]
     reader: Option<String>,
+    #[serde(default)]
+    listed: Option<Vec<String>>,
     expect: Value,
 }
 
@@ -142,6 +144,7 @@ fn run(case: &Case) -> Result<(), String> {
             "may_speak" => json!(access::may_speak(&case.config, counted, &case.chats, channel, member)),
             "side" => json!(access::side(&case.config, counted, &query.speakers)),
             "profile_posts" => json!(access::profile_posts(&case.config, counted, member)),
+            "audience" => json!(access::audience(&case.config, counted, query.listed.as_deref())),
             other => return Err(format!("unknown query call {other:?}")),
         };
         if got != query.expect {

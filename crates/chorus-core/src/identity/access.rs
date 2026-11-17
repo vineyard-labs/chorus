@@ -20,6 +20,16 @@ use super::{Config, Effect, Reason};
 /// §1.2: channels live in `space:` scopes, so they are passed beside `Config` (§1.7).
 pub type Chats = BTreeMap<String, Chat>;
 
+/// §1.3 (D-265): who a message's `members` audience is for. `Any` only when the message has no
+/// `members` audience; a `members` list always gives `Only`, even when it reads as nobody (an empty
+/// `Only` is "restricted to nobody", never "unrestricted").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Readers {
+    Any,
+    Only(Vec<String>),
+}
+
 /// §1.2. A malformed `member_ids` is a distinct state, never an empty (unrestricted) list.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Malformed;
@@ -407,6 +417,22 @@ pub fn side(cfg: &Config, c: &Counted, speakers: &[String]) -> BTreeSet<String> 
         out.insert(entry.member);
     }
     out
+}
+
+/// §1.3 stage 4 / D-265: who a message's `members` audience reaches. No `members` audience is
+/// `Any`; a list is read through lineage (ids as stored for now: their Current reading needs the
+/// moment stage 4 does not carry, as for exclusions) and then everyone reaching a listed member
+/// through `see_messages` edges, the listed members first in their own order. `see` and `present`
+/// never widen an audience (`see_messages` is the one widening path, §1.4).
+pub fn audience(cfg: &Config, c: &Counted, listed: Option<&[String]>) -> Readers {
+    let Some(listed) = listed else { return Readers::Any };
+    let seeds: Pool = listed
+        .iter()
+        .filter(|id| cfg.members.contains_key(id.as_str()))
+        .map(|m| Entry { member: m.clone(), layers: Vec::new(), primary: false, why: Vec::new() })
+        .collect();
+    let edges = c.edges.get(&Effect::SeeMessages).map(Vec::as_slice).unwrap_or(&[]);
+    Readers::Only(reach(&seeds, Effect::SeeMessages, edges, Walk::Against).into_iter().map(|e| e.member).collect())
 }
 
 /// §1.3 stage 4 / §5.9: the authors `member`'s profile lists, `member` first, then everyone it

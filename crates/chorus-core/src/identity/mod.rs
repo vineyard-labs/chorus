@@ -338,6 +338,7 @@ pub enum Effect {
     OneShown,
     Posts,
     See,
+    SeeMessages,
     Shown,
     Side,
     Present,
@@ -500,6 +501,9 @@ pub struct Effects {
     pub present: Option<PresentValue>,
     pub listed: Option<Directed>,
     pub posts: Option<Directed>,
+    /// D-265: reads messages kept to the other end (message `members` audiences only). Off in every
+    /// template; only an explicit type or row edit turns it on.
+    pub see_messages: Option<Directed>,
 }
 
 impl Effects {
@@ -513,6 +517,7 @@ impl Effects {
             Effect::Shown => self.shown.as_ref(),
             Effect::Listed => self.listed.as_ref(),
             Effect::Posts => self.posts.as_ref(),
+            Effect::SeeMessages => self.see_messages.as_ref(),
             Effect::Inseparable | Effect::OneShown | Effect::Present => None,
         }
     }
@@ -529,6 +534,7 @@ impl Effects {
             present: self.present.clone().or_else(|| ty.present.clone()),
             listed: self.listed.or(ty.listed),
             posts: self.posts.or(ty.posts),
+            see_messages: self.see_messages.or(ty.see_messages),
         }
     }
 }
@@ -586,6 +592,7 @@ impl RelType {
                 present: None,
                 listed: None,
                 posts: Some(Directed::FORWARD),
+                see_messages: None,
             },
         }
     }

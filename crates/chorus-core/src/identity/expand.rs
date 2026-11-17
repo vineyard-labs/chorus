@@ -577,8 +577,8 @@ fn outranks(a: &Claim, b: &Claim) -> bool {
     a.relation < b.relation
 }
 
-const DIRECT_EFFECTS: [Effect; 6] =
-    [Effect::See, Effect::Act, Effect::Side, Effect::Shown, Effect::Listed, Effect::Posts];
+const DIRECT_EFFECTS: [Effect; 7] =
+    [Effect::See, Effect::SeeMessages, Effect::Act, Effect::Side, Effect::Shown, Effect::Listed, Effect::Posts];
 
 struct Claim {
     x: String,
