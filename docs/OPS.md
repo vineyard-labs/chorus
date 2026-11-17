@@ -206,6 +206,12 @@ chorus-server migrate                   # run pending schema migrations (also au
   describe attempted work, not durable-log cardinality. The existing filtered/plain digest timers
   now measure reference computations only. Look for hits and near-zero refolds during a warm
   full-replica storm; cold fills and changed window cutoffs still refold.
+- Held ops: `chorus_ops_held_total{reason="suspended"|"slow_mode"|"blob_pending"|"unknown_parent"|
+  "rate_limited"|"other"}` counts the ops the server answered `later` (a retry the device will make)
+  rather than storing or refusing, and `chorus_ops_total{result="held"}` is their sum. They used to
+  be counted as `result="rejected"`, which made a suspended or slow-mode device look like it was
+  being refused; look for a held count that stays high with the same reason (a device retrying
+  forever). A refused op is still `result="rejected"`.
 
 - **Disk alarm** (D-167). `[server] disk_alarm_gb` (default 5; gibibytes; 0 turns it off) is the  free-space floor for two volumes: the one holding `data_dir` (database, blobs, export work) and
   the one holding the backups directory. `/metrics` carries `chorus_disk_free_bytes{volume="data"|

@@ -155,6 +155,8 @@ pub enum Transport {
 
 const TRANSPORTS: [&str; 3] = ["fcm", "webpush", "ntfy"];
 const OUTCOMES: [&str; 3] = ["ok", "gone", "failed"];
+/// Why an op was held for a later retry (the `code` of its `later` ack, D-076/D-167).
+const HELD_REASONS: [&str; 6] = ["suspended", "slow_mode", "blob_pending", "unknown_parent", "rate_limited", "other"];
 
 pub struct Metrics {
     pub lock_wait: [Hist; 7],
@@ -190,6 +192,7 @@ pub struct Metrics {
     pub ops_accepted: AtomicU64,
     pub ops_duplicate: AtomicU64,
     pub ops_rejected: AtomicU64,
+    pub ops_held: [AtomicU64; 6],
     pub ingest_batch_seconds: Hist,
     pub blob_bytes: AtomicU64,
     pub blob_seconds: Hist,
@@ -228,6 +231,7 @@ static METRICS: Metrics = Metrics {
     ops_accepted: AtomicU64::new(0),
     ops_duplicate: AtomicU64::new(0),
     ops_rejected: AtomicU64::new(0),
+    ops_held: [const { AtomicU64::new(0) }; 6],
     ingest_batch_seconds: Hist::time(),
     blob_bytes: AtomicU64::new(0),
     blob_seconds: Hist::time(),
@@ -254,6 +258,14 @@ impl Metrics {
     }
 
     /// A socket's writer saw `depth` frames waiting behind the one it just took.
+    /// An op held for a later retry rather than stored or refused (a suspended account, slow mode,
+    /// an unproven file, an unseen poll, a rate limit): counted by why, and summed as
+    /// `chorus_ops_total{result="held"}`.
+    pub fn hold(&self, reason: &str) {
+        let i = HELD_REASONS.iter().position(|r| *r == reason).unwrap_or(HELD_REASONS.len() - 1);
+        self.ops_held[i].fetch_add(1, Relaxed);
+    }
+
     pub fn queue_seen(&self, depth: usize) {
         self.queue_depth.observe(depth as u64);
         self.queue_depth_high.fetch_max(depth as u64, Relaxed);
@@ -451,6 +463,17 @@ pub fn render(live: &Live) -> String {
     let _ = writeln!(o, "chorus_ops_total{{result=\"accepted\"}} {}", m.ops_accepted.load(Relaxed));
     let _ = writeln!(o, "chorus_ops_total{{result=\"duplicate\"}} {}", m.ops_duplicate.load(Relaxed));
     let _ = writeln!(o, "chorus_ops_total{{result=\"rejected\"}} {}", m.ops_rejected.load(Relaxed));
+    let _ =
+        writeln!(o, "chorus_ops_total{{result=\"held\"}} {}", m.ops_held.iter().map(|a| a.load(Relaxed)).sum::<u64>());
+    header(
+        &mut o,
+        "chorus_ops_held_total",
+        "Ops held for a later retry rather than stored or refused, by why (also chorus_ops_total{result=\"held\"}).",
+        "counter",
+    );
+    for (i, reason) in HELD_REASONS.iter().enumerate() {
+        let _ = writeln!(o, "chorus_ops_held_total{{reason=\"{reason}\"}} {}", m.ops_held[i].load(Relaxed));
+    }
     header(
         &mut o,
         "chorus_ingest_batch_seconds",

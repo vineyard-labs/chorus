@@ -82,12 +82,15 @@ pub fn accept(
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
     let (result, new) = accept_op(conn, s, o, now, restore)?;
     let m = crate::metrics::get();
-    let counter = match (&new, &result.error) {
-        (Some(_), _) => &m.ops_accepted,
-        (None, Some(_)) => &m.ops_rejected,
-        (None, None) => &m.ops_duplicate,
-    };
-    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // a `later` ack is a hold, not a refusal: counted separately and by why (D-076, D-167)
+    let held = result.error.as_ref().filter(|e| e.retry && e.retry_after_ms.is_some());
+    if new.is_some() {
+        m.ops_accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else if let Some(e) = held {
+        m.hold(&e.code);
+    } else {
+        m.ops_duplicate.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     Ok((result, new))
 }
 

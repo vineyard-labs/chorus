@@ -400,6 +400,74 @@ async fn counters_move_with_traffic_and_name_nobody() {
     s.state.shutdown();
 }
 
+/// D-167: an op the server holds for a later retry is counted as held, with its reason, not lumped
+/// in with refusals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_held_op_is_counted_by_reason() {
+    let s = start(true).await;
+    let admin = enrol(&s, 3, "heldaccount").await;
+    let token = admin["session"].as_str().unwrap().to_string();
+    let account = admin["account_id"].as_str().unwrap().to_string();
+    let before = metrics::parse(&scrape(&s, &token).await.text().await.unwrap());
+    {
+        let conn = s.state.db.write(metrics::Class::Other);
+        chorus_server::accounts::suspend(&conn, &account, "test", chorus_server::now_ms()).unwrap();
+    }
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/api/v1/sync", s.base)).await.unwrap();
+    let mut store = MemStore::default();
+    let mut engine = ClientEngine::new(admin["device_id"].as_str().unwrap());
+    let mut clock = HlcClock::new(8);
+    let hello = engine.on_connect(
+        &mut store,
+        ClockReading { wall: chorus_server::now_ms(), mono: None, boot_id: None },
+        &token,
+    );
+    ws.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await.unwrap();
+    let now = chorus_server::now_ms();
+    let id = new_id(now as u64, rand::random());
+    store.add_local(Op {
+        id: id.clone(),
+        kind: "member.create".into(),
+        v: 1,
+        scope: format!("account:{account}"),
+        entity_id: Some(id.clone()),
+        hlc: clock.tick(now as u64),
+        device_at: now,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload: json!({"name": "Kai"}),
+        seq: None,
+        account_id: None,
+        device_id: None,
+        occurred_at: None,
+        received_at: None,
+    });
+    let mut acked = false;
+    while !acked {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.expect("a frame").unwrap().unwrap();
+        let Message::Text(t) = msg else { continue };
+        let f: Frame = serde_json::from_str(&t).unwrap();
+        acked = matches!(f, Frame::Ack { .. });
+        for out in engine.on_frame(&mut store, f) {
+            ws.send(Message::Text(serde_json::to_string(&out).unwrap().into())).await.unwrap();
+        }
+    }
+    assert!(store.rejected.is_empty(), "{:?}", store.rejected);
+    assert!(store.ops[&id].seq.is_none(), "the op is held, not stored");
+
+    let after = metrics::parse(&scrape(&s, &token).await.text().await.unwrap());
+    let grew = |key: &str| after.get(key).copied().unwrap_or(0.0) - before.get(key).copied().unwrap_or(0.0);
+    assert!(grew("chorus_ops_held_total{reason=\"suspended\"}") >= 1.0, "counted by reason");
+    assert!(grew("chorus_ops_total{result=\"held\"}") >= 1.0, "and as a held result");
+    assert_eq!(grew("chorus_ops_total{result=\"rejected\"}"), 0.0, "a hold is not a refusal");
+    drop(ws);
+    s.state.shutdown();
+}
+
 /// The read-lane finding: a read that turns out to need the writer (a session due for its refresh)
 /// gives its Read-lane permit back before it waits for the writer, so two such requests cannot
 /// starve every other read. One async worker, a file-backed database, and the writer held by a

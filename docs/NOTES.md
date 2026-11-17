@@ -491,6 +491,16 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   is sent again only after `retryBlob`; a 409 is a race, not a refusal). The web suite, `npm run
   check` and the bundle build pass with it.
 
+- Held outcome metric: **a hold is not a refusal.** `ingest::accept` now counts a `later` ack
+  (`retry` with `retry_after_ms`: suspended, slow mode, a blob that has not arrived, an unseen poll,
+  a rate limit) as `chorus_ops_total{result="held"}` and, by its code, as
+  `chorus_ops_held_total{reason=...}` (`HELD_REASONS` in `metrics.rs`, with `other` for a new
+  reason). Before, they were lumped into `result="rejected"`, so a suspended or slow-mode device
+  looked like it was being refused; a genuine refusal is still `rejected`. OPS §7 says what to look
+  for (a held count high on one reason = a device retrying). Test: `tests/metrics.rs`
+  `a_held_op_is_counted_by_reason` (a suspended account pushes one op over the socket: held by
+  `suspended`, `result="held"` grew, `rejected` did not).
+
 - G3b 5b.4 (review of `f15d9fda`): **the lane bounds and the off-worker property are tested.**
   `app::work::tests::the_three_lanes_are_bounded_as_designed` asserts all three (Read two, Write one,
   Catch-up one) rather than only the catch-up lane, so deleting a bound fails a test.
