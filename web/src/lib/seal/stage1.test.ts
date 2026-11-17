@@ -21,8 +21,7 @@ function codeOf(run: () => unknown): string {
 }
 
 /** §4.9's integers are fixed width: a value that does not fit is refused, never masked. */
-describe('fixed-width integers', () => {
-  it('writes every value a byte holds, and refuses the rest', () => {
+describe('fixed-width integers', () => {  it('writes every value a byte holds, and refuses the rest', () => {
     expect([...u8(0)]).toEqual([0]);
     expect([...u8(255)]).toEqual([255]);
     for (const bad of [256, -1, 2.5, Number.NaN, Number.POSITIVE_INFINITY]) {
@@ -164,5 +163,29 @@ describe('the code text and the recovery secret, through stage1 itself', () => {
     const account = '\uFEFFacc_vayne';
     const secret = recoverySecret({ account, anchor_epoch: 5, sign_spki: G5_SPKI, private_pkcs8: G5_PKCS8 });
     expect(recoverySecretDecode(secret).account).toBe(account);
+  });
+});
+
+/**
+ * An unpaired UTF-16 surrogate has no UTF-8: `TextEncoder` would write U+FFFD for it, so
+ * `"acc_\ud800"` and `"acc_\ufffd"` would make the same bytes and one statement (an independent
+ * review's F2-1). Rust's `str` cannot hold one and serde refuses the JSON, so the web refuses the
+ * string itself.
+ */
+describe('text that has no UTF-8', () => {
+  it('refuses a lone surrogate rather than writing U+FFFD for it', () => {
+    expect(codeOf(() => utf8('acc_\ud800'))).toBe('bad_input');
+    expect(codeOf(() => utf8('\udc00'))).toBe('bad_input');
+    expect(codeOf(() => utf8('a\ud800b'))).toBe('bad_input');
+    // a well-formed pair is one character, not two units that look like surrogates
+    expect([...utf8('\u{1F600}')]).toEqual([0xf0, 0x9f, 0x98, 0x80]);
+    expect([...utf8('plain')]).toEqual([0x70, 0x6c, 0x61, 0x69, 0x6e]);
+  });
+
+  it('refuses a holders list whose entries would otherwise encode alike', () => {
+    // `\ud800` is what makes this the same MAC as two "acc_\ufffd" holders; the statement refuses
+    expect(codeOf(() => recoveryMacStatement({ ...shares, threshold: 2, holders: ['acc_\ud800', 'acc_\ufffd'] }))).toBe(
+      'bad_input',
+    );
   });
 });

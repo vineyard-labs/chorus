@@ -482,6 +482,13 @@ def build():
         [js(dict(RECOVERY_SHARES, threshold=2, holders=["acc_a", "acc_b", "acc_a"], kmac=b64(KMAC)))],
         "a split's holders are distinct: a repeated account would be two of the two needed "
         "(ENCRYPTION 4.8, 1.1)", error("bad_input"))
+    # An unpaired UTF-16 surrogate has no UTF-8. The web's encoder would write U+FFFD for it and
+    # make this the MAC of two "acc_\ufffd" holders; Rust's JSON parser refuses the escape outright
+    # (serde: a lone leading surrogate), so both answer bad_input, for two different reasons.
+    put("recovery_mac_surrogate_holder.json", "seal_recovery_mac",
+        [js(dict(RECOVERY_SHARES, threshold=2, holders=["acc_\ud800", "acc_\ufffd"], kmac=b64(KMAC)))],
+        "a lone UTF-16 surrogate has no UTF-8, so it is no statement text at all (ENCRYPTION 4.9)",
+        error("bad_input"))
 
     secret = b64(recovery_secret(SECRET))
     put("recovery_secret.json", "seal_recovery_secret", [js(SECRET)],

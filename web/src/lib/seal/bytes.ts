@@ -17,6 +17,20 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 export function utf8(text: string): Bytes {
+  // `TextEncoder` writes U+FFFD for an unpaired UTF-16 surrogate, so two different strings —
+  // "acc_\ud800" and "acc_\ufffd" — would become the same bytes and one statement. Rust's `str`
+  // cannot hold one (its JSON parser refuses the escape), so the web refuses the string instead
+  // of encoding something else.
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const low = text.charCodeAt(i + 1);
+      if (!(low >= 0xdc00 && low <= 0xdfff)) throw new SealError('bad_input');
+      i++; // a well-formed pair: one code point, four UTF-8 bytes
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      throw new SealError('bad_input'); // a low surrogate with no high one before it
+    }
+  }
   return encoder.encode(text);
 }
 
