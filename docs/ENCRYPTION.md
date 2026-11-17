@@ -15,7 +15,7 @@ The design is signed off in stages, each before its build (`docs/handoff/encrypt
 
 | Stage | Sections | Build | Status |
 | --- | --- | --- | --- |
-| 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Revised (round 7), awaiting a short re-review; see triage |
+| 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Revised (round 8), awaiting a short re-review; see triage |
 | 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Not signed off, see triage |
 | 3. Spaces | §4.4, §4.11's space half, §5.5, §5.6 steps 3 to 5 | E5 | Not signed off, see triage |
 | 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 | E6, E7, E8 | Not signed off, see triage |
@@ -2043,7 +2043,7 @@ recovery keys get no more wraps and new ones are made, anchored at the reset.
 
 **A new code at any time** (D-337). The person can make a new recovery code whenever they like,
 not only at a sign-out: Settings → Devices → "Recovery code" → "Make a new recovery code". It is
-in Basic (DESIGN.md §6, row 7 Devices, gains it with E2), against the rule that an unsure option is
+in Basic (DESIGN.md "Basic vs Advanced settings", whose row 7, Devices, gains it with E2), against the rule that an unsure option is
 Advanced, because the device itself sends the person there when a code is lost or void (§4.2), a
 person whose paper is lost or was seen has no other way to a working code, and it is one button
 with nothing to set. A device that holds the newest root as a roster name or an applied addition
@@ -2596,7 +2596,7 @@ Record the measurements in NOTES.md; if a budget fails, E1 says what to change b
 | Phase | Work | Done when |
 | --- | --- | --- |
 | **E1** Core | `chorus_core::seal` (classes, coordinates, bound values, AD, Padmé, envelope plan/finish/open/check) and `chorus_core::keys` (keyring, `due` with §4.11's rules, the space chain, recovery code, comparison codes, fingerprints, Shamir, wraps, MAC and signature statements, file layout); `authors` and `attachments` added to `REVISE_IMMUTABLE_FIELDS`; the `seal` feature with the ciphers (aes-gcm 0.10, hkdf 0.12, hmac 0.12, sha2 0.10, p256 0.14 `ecdh`+`ecdsa`+`pkcs8`; all already in the lockfile); wasm exports of the layouts and statements; UniFFI exports of the whole; `web/src/lib/seal/` on WebCrypto; the SW's AD builder and one-level unwrap | Every vector in `fixtures/crypto/` and `fixtures/keys/` passes on Rust, wasm in Node, UniFFI in the Android JVM tests and WebCrypto in vitest (the SW's JS on `ad.json`, `envelope.json`, `wrap.json`, `multi_envelope.json`); the fuzzers generate envelopes and never fail a projection; §10's measurements are in NOTES |
-| **E2** Root and devices (stage 1) | Seal keys registered after redeem, the call repeatable to add or replace the approval tag; `key.root` with signing keys, `p`, `at`, `self`, `chain`, `mac`, `wraps` and `roster` (with their own server checks), `revoked` and `recovery`; who holds a root (roster and additions) and the rotation's roster (§4.2); adoption by the `prev` chain; `key.wrap`, `key.device` with `link`, `key.recovery {code}`; `keys::due`'s root part (wraps to additions; each device adding again what it added, the Link's maker included); reset roots listed under Sync issues and never adopted; Link with the fragment secret (the QR encoder moved into core); approving a device by the typed secret code with its tag and proof; recovery anchored in the code's secret; the new recovery code offered at sign-out and carried in the rotation's root; setup with the code; restore with the code; sign-out rotation of the root; root changes as proposals, unsettled until the device's own chain shows them applied or discarded (the person told), each with its base and a receipt kept beside the chain summary, the sessions part resumed; a device's first root checked down to the chain's start, and what it keeps of its chain; roots a device cannot place stopping its writes (roots below the start of its chain being history, a linked device's bootstrap records the one write allowed), and an approval replacing its chain with the report of what was dropped and the settling of its proposals; a recovering device taking newer roots by the recovery key's wrap until its `key.device` is applied; `caps`, the gate and `welcome.read_only` | On the emulator and the web against an isolated demo server: a second device links by QR and reads; a third links while the second signs a fourth out without having seen the third, and gets the newest root from the Link's maker; with all signed out, a new one restores with the code; a build without `seal1` gets no envelope, its pushes are refused `upgrade_required` (into a plain space too, and before `must_seal` in a sealed shared space of a plain account) and its welcome says `upgrade_required`; every stage 1 fixture of §11.2 passes; privacy_audit a32, a37, a57, and a47's root and device cases |
+| **E2** Root and devices (stage 1) | Seal keys registered after redeem, the call repeatable to add or replace the approval tag; `key.root` with signing keys, `p`, `at`, `self`, `chain`, `mac`, `wraps` and `roster` (with their own server checks), `revoked` and `recovery`; who holds a root (roster and additions) and the rotation's roster (§4.2); adoption by the `prev` chain; `key.wrap`, `key.device` with `link`, `key.recovery {code}`; `keys::due`'s root part (wraps to additions; each device adding again what it added, the Link's maker included); reset roots listed under Sync issues and never adopted; Link with the fragment secret (the QR encoder moved into core); approving a device by the typed secret code with its tag and proof; recovery anchored in the code's secret; the new recovery code offered at sign-out and carried in the rotation's root; setup with the code; restore with the code; sign-out rotation of the root; root changes as proposals, unsettled until the device's own chain shows them applied or discarded (the person told), each with its base and a receipt kept beside the chain summary, the sessions part resumed; a device's first root checked down to the chain's start, and what it keeps of its chain; roots a device cannot place stopping its writes (roots below the start of its chain being history, a linked device's bootstrap records the one write allowed), and an approval replacing its chain with the report of what was dropped and the settling of its proposals; a recovering device keeping its recovery secret until its `key.device` under the newest root is applied and step 5 is applied or declined, taking newer roots by the recovery key's wrap meanwhile and adding itself under each first; applied proposals kept apart from confirmed ones, the previous code let go only on confirmation (D-336); cancelling a proposal never pushed; a new recovery code made on its own (`reason: code`, Settings, D-337); `caps`, the gate and `welcome.read_only` | On the emulator and the web against an isolated demo server: a second device links by QR and reads; a third links while the second signs a fourth out without having seen the third, and gets the newest root from the Link's maker; with all signed out, a new one restores with the code; a build without `seal1` gets no envelope, its pushes are refused `upgrade_required` (into a plain space too, and before `must_seal` in a sealed shared space of a plain account) and its welcome says `upgrade_required`; every stage 1 fixture of §11.2 passes; privacy_audit a32, a37, a57, and a47's root and device cases |
 | **E3** Private data (stage 1) | `P`, changing with the root (older values read through `prev`); the internal space's channels and messages under `P` while it has never had a guest (no space epochs); asides and members-only messages there, `mentions`, prefs, drafts, stages, front notes, the private names (§2.2), profile parts whose audience is private, sort keys, sigils, proxy tags; **files** of everything sealed here; `must_seal` and `stale_key` for `P` by the root's `p`; device-side exports; the server's exports refused for sealed data | A scan of the demo database after writing a private entry, aside, pref, note and photo on a sealed account finds no canary text and no plain file bytes; after a sign-out, older private values still open on the remaining devices and new ones are sealed under the new `P`; a device's export equals the server's export of the same data on a plain copy of the account (fixture); privacy_audit a38, a44 |
 | **E4** Views and audiences (stage 2) | `op.auth` stored and forwarded; only current-root ops counting; private posts (item keys under `P`) with the other posts; Views (§6.3), with `key.audience` filtered for other accounts; audience snapshots with `as_of`; "Only us" for an audience with no authenticated op; new item keys on an edit after a revocation; audience families with `members`, card keys, grants, `keys::due`; `auth` on the ops of §4.11 and on `POST /follows`; restated audiences; cards; posts' item keys; default handles from owning devices; feeds' three values; notifications rendered on devices (Android, web push, inbox) | privacy_audit a33–a35, a42, a46, a47's account cases and the extended reveal property test pass; a friend's profile and posts open offline; a follower's switch notification from a sealed account shows names on Android and in web push |
 | **E5** Spaces (stage 3) | `key.sealed`; an internal space's own epochs from its first guest; Signed space epochs (start, leave, join without history, revoke) with their `after` and `grants`, grants delivered to every member, the checkpoints (with `gen`) and chain of §4.11, floors, the server's `conflict` and `stale_key` on epochs and grants, invitations opened by the person, lazy successors after another member's revoking change, space card keys, the owner's Seal now with its list, sealed-scope memory, guests, files in spaces | Two accounts chat on an isolated demo with the server holding only ciphertext (scan); a removed member's keys don't open a message written after; a joiner without `history` can't open earlier ciphertext of that epoch; privacy_audit a36, a47's space cases, a49; the chaos test (SYNC §9.3) runs with key ops and envelopes |
@@ -2622,7 +2622,11 @@ exact bytes of every statement it makes and the expected result:
   `mac` below, a `recovery` entry whose rid is not in `wraps`; refused by a device though the
   server took it: a `revoked` out of order or naming a name twice, a roster naming
   `recovery:<rid>` whose entry was stripped from `recovery` (no verified `key.recovery`), a
-  `recovery` entry whose kid(`public`) differs from the roster's kid.
+  `recovery` entry whose kid(`public`) differs from the roster's kid. A `code` root (round 8,
+  D-337): its root fields with `lp("code")` (the only bytes that differ from a sign-out's), its
+  roster the previous one plus the new code key less the old one, `revoked` naming the old code
+  key only, `recovery` holding the new `key.recovery`; refused by the server: a reason outside the
+  six.
 - `roster.json`: who holds root e (its roster and its verified additions); the roster of e + 1
   computed from them less what is revoked; a sign-out whose addition written after the person
   chose it is left out; a roster or `revoked` read from a record not on the adopted chain
@@ -2671,7 +2675,12 @@ exact bytes of every statement it makes and the expected result:
   adopts by `prev`, released; a recovering device that adopted t and sees t + 1 (wrapped to the
   code key, not to it) before its `key.device` is applied: taking t + 1 by the recovery key's wrap,
   writing its `key.device` under t + 1, never stopped; the same with t + 1 revoking the code:
-  stopped and asking to be approved.
+  stopped and asking to be approved. **Recovery secret** (round 8): a recovering device whose
+  step 5 sign-out loses to a rotation wrapped to the code key and not to it: adopting the winner
+  by the recovery key, keeping the secret, writing its `key.device` and wrap under the winner,
+  making no proposal until that is applied, then asked step 5 again; the secret erased only once
+  its `key.device` under the newest root is applied and step 5 is applied or declined, never
+  before.
 - `proposal.json`: a sign-out recorded as a proposal before it is pushed, its bytes pushed
   unchanged after a stop; answered `applied`: adopted, then the device's sessions ended, and a stop
   between the two ending them after the restart; a stop before the answer, then the server
@@ -2694,7 +2703,26 @@ exact bytes of every statement it makes and the expected result:
   one is unsettled; a proposal built on a false e that an approval drops (approved chain ending at
   e, or at e + 1): discarded, never pushed after the release, the person told; a proposal never
   answered whose base the approval keeps and whose epoch the approved chain does not reach:
-  pushed again once released; the receipt's fields and its being kept after the fact.
+  pushed again once released; the receipt's fields and its being kept after the fact. **Old
+  codes** (round 8, D-336): a sign-out with a new code answered `applied` by a server that never
+  kept it (a fabricated applied): the root adopted, the sessions ended, "keep your previous
+  recovery code as well" said and never "throw away the one before it"; the same with no answer
+  and the device's own record shown back (an echo): the same result; then confirmed by a later
+  root e + 2 another device wrote whose walk reaches the proposal ("you can now throw away the one
+  before it"), and not by e + 2 the device wrote itself; confirmed by an approval onto a chain that
+  carries it; a roster with no other device ("keep both recovery codes safe"); confirmed after a
+  later root replaced the new code: nothing said about either. **Cancelling** (round 8): a
+  proposal never pushed (the device offline) cancelled when the person confirms an urgent
+  sign-out: recorded discarded, its code void and said to be, the new proposal made; one whose
+  receipt says it was being pushed (a crash between the mark and the send) not cancellable: the
+  urgent sign-out waits, "use another of your devices" shown. **A new code alone** (round 8,
+  D-337): a `code` proposal drawn and typed back before anything is written, with no sessions;
+  applied, unsettled and discarded with their messages; refused as a second change while a
+  sign-out is unsettled. **Receipt wording** (round 8): the date and the device labels kept for
+  every proposal and used after a device is renamed; a discarded proposal found on the approved
+  chain with a new code: "in use after all: keep it" when the approved chain's newest root holds
+  its rid, "replaced since by a newer one" when a later root revoked it; a proposal on a dropped
+  base with a new code: the void-code sentence in its message.
 - `link.json`: the `chorus-linked/1` statement's bytes and its tag; the maker recognising its
   linked device in a `key.device` under e that root e + 1 left out, and writing `key.device` and
   `key.wrap` under e + 1; a `key.device` under e with no `link`, or a `link` over another seal
@@ -2715,7 +2743,13 @@ exact bytes of every statement it makes and the expected result:
   another record at its epoch: unsettled, nobody signed out, settled discarded by an approval
   (code void, nothing drawn again), or started over by the person (a new reset proposal, the
   earlier code void once the new one is applied); the old devices signed out only after the
-  reset is applied, and a stop between finishing it.
+  reset is applied, and a stop between finishing it. Round 8: a reset at 3, unsettled, discarded
+  by the person's approval onto a lower chain of roots 1 and 2 found on an old device: never
+  pushed after the release, nobody signed out, the code void; a setup discarded by an approved
+  chain that starts at a reset; a reset started over: the earlier one recorded discarded first,
+  then the server showing the earlier reset's record (or answering it `applied`): nothing
+  settled, no keys needed; an approval onto a chain that carries the earlier reset: applied after
+  all, the old devices signed out from its receipt and its code reported by its rid.
 - `recovery.json`: a recovery secret (layout of §4.9) under `Krec`; the code key carried in the
   first root's `recovery`; a recovering device given the genuine wrapped private half and a root
   chain from the anchor accepts it; the genuine private half with a substituted root (its own
@@ -2959,9 +2993,9 @@ files, exports, tokens), NOTIFICATIONS §1, §5, §7 (payloads with `attachments
 avatar hash, the `recovery_request` kind; §5 notes that a follower sees an audience epoch change), CLIENTS (keyring storage, pins, sealed scopes, setup, typed codes,
 recovery screens with one code per friend, "Only us", the new recovery code at sign-out and its
 warning when declined, a key change that was not done because another device changed the keys
-first, a key change not confirmed yet (keep both recovery codes), a device stopped by a root it cannot place and what an approval found missing or found done after all, "Saved with
+first, a key change not confirmed yet (keep both recovery codes), the previous recovery code kept until another device has caught up and the one-device "keep both safe", a waiting key change and "use another of your devices", cancelling a key change never sent, "Make a new recovery code" in Settings (Basic, D-337), a device stopped by a root it cannot place and what an approval found missing or found done after all, "Saved with
 keys your other devices don't have", chat invitations as the first acceptance, "Use this device's copy of this
-chat", "This account may have been started over on another device"), OPS (seal-status `--scan` with
+chat", "This account may have been started over on another device"), DESIGN (Basic row 7, Devices, gains "Recovery code", D-337), OPS (seal-status `--scan` with
 the exports directory, `secure_delete`, the vacuum, backups), SPEC (§1
 exclusions: E2E no longer excluded), README (§1.4).
 

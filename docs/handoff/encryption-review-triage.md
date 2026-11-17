@@ -546,3 +546,55 @@ root", §4.8 Who writes what and "Epochs go alone", §4.10's keyring bullet, §5
 §5.6 steps 1 and 6, §5.7 steps 4 and 5, §5.9 step 3, §11.2's stage 1 list. In particular: whether
 any order of events still lets a server answer alone void a code or skip a sign-out's sessions, and
 whether any honest flow still stops a device that is neither left out nor signed out by a reset.
+
+## Stage 1's round 7 re-review
+
+Two independent re-reviews of round 7 (2026-11-17): Sol (`stage1-r7-sol`, S1 and S2) and Hydrogen
+(`stage1-r7-h`, H1 to H4), in `F:\DunBuild\revisit-scratch\reviews\`. Both confirm every round 6
+finding closed, except H4's case for reset proposals (H1 here). Overlap: S2 = H3. The owner made two
+decisions the same day (D-336, D-337). Round 8 (lane B design agent, 2026-11-17) makes the last
+targeted fixes without a redesign: D-320 and D-321 and D-323 are amended in place ("amended in
+round 8"), and the owner's decisions are D-336 and D-337.
+
+| Finding | Verdict | Closed by | Where |
+| --- | --- | --- | --- |
+| S1. A fabricated `applied` answer, or the device's own record echoed back, settles a proposal, and the device tells the person to throw away the old code | Breaks the claim; fixed | D-336 (owner), D-320 (amended) | §4.2: applied is now said to be learnable from the server's word alone, so it lets the device do only what is safe on a false word (adopt its own root, seal under it, end the listed sessions, say the sign-out was done); the old code is let go only once the proposal is **confirmed**: a later root on its chain whose walk reaches the proposal and which the device did not write, or an approval onto a chain carrying it. Until then "Keep your previous recovery code as well until another of your devices has caught up."; one device: "keep both recovery codes safe". The round 7 sentence "no fact … from the server's word alone" is withdrawn. Cost and residual stated (§4.2 "Confirmed", §1.1, §1.3 step 5, §5.6 step 6) |
+| S2 = H3. One unsettled proposal blocks an urgent sign-out, unstated | Weakens; fixed | D-320 (amended) | §4.2: a proposal never pushed (the receipt marks the push before it is sent) can be cancelled when the person confirms another change: recorded discarded, its code void. A pushed one cannot (the server may have applied it): the urgent change waits until the first is settled, which a lying server can delay at will, and the device says "To do this now, use another of your devices." Stated in §1.1 (operator row), §1.3 step 5, §4.2 |
+| H1. A reset proposal (no base) is not discarded by an approval onto a lower chain; starting over leaves the earlier reset's receipt unsettled | Will not build; fixed | D-321 (amended) | §4.2 "An approval replaces the chain": a proposal with no base (setup, reset) is applied only if the approved chain carries that exact root and discarded otherwise, never pushed after the release; §5.9 step 3: starting over first records the earlier reset discarded, keeps its whole non-secret receipt and forgets its keys, so only an approval can ever find it applied (and that approval gives the chain); §5.1 step 4 aligned (a chain starting at a reset discards a setup) |
+| H2. The recovery secret's lifetime across §5.7 steps 4 and 5; a step 5 that loses to a recovery-key-wrapped winner strands the device | Will not build; fixed | D-321 (amended) | §5.7 step 4, one rule: kept until the device's own `key.device` under the newest root it holds is applied and step 5 is applied or declined; a root taken only through the recovery key's wrap gets the device's `key.device` and wrap under it first, and no proposal before that is applied. Step 5's loss then re-asks the question once that is applied. §4.2 ("A root change … is one proposal", "A device takes a newer root", the receipt) no longer lists the secret as part of the proposal |
+| H4. Wording: "in use after all" without checking the newest root; date and label only for codes; the dropped-base message without the void-code sentence | Wording; fixed | D-320 (amended) | §4.2: "in use after all: keep it" only when the approved chain's newest root holds the rid, else "replaced since by a newer one: keep that one"; the receipt keeps the date and the labels of this device and of the devices it names for every proposal; the dropped-base message carries the void-code sentence when the proposal had a new code (and a cancelled one too) |
+| Owner: a new recovery code made on its own | Decision | D-337 (owner) | `reason: code`, a revoking change (the retired code held every root up to it); no layout change (`reason` is already `lp(reason)` in the root statement), the server's one new check is that `reason` is one of the six; §4.2, §4.8, §5.7 "A new code at any time" (Settings → Devices → Recovery code, in Basic, with why), §5.6 step 6 and the replacement report now point to it instead of "your next sign-out" |
+
+Changed from the orchestrator's brief, with the reason:
+
+- **H2 takes the preferred option** (keep the secret, bootstrap under a recovery-key-only root
+  first), not the other (drop recovery-key adoption from step 5 and stop for an approval): the
+  other would stop on an honest server a device whose winner is an ordinary rotation that had
+  not seen it, which is the case round 7 removed.
+- **H1's starting-over receipt is kept whole, not cut to the code's date and label**: it is all
+  non-secret, and an approval that finds the earlier reset applied after all needs its list of
+  old devices to end their sessions, as for any discarded proposal found on the approved chain.
+- **S2's cancel is for a proposal never pushed only.** "Never answered and provably not applied"
+  has no proof a device can hold (the operator may have kept it silently), so it is not offered.
+- **Confirmation does not rule out a split kept for good** (stated in §4.2 "Confirmed"): a device
+  that joined through this one after the proposal got its root from it, so a server that keeps
+  the account split in two can have the proposal confirmed on this side. The person sees their
+  devices never show each other's changes. The owner's rule is applied as given; tightening it
+  would need to know which device wrote a root, which no record states.
+- **A `code` root is revoking.** The owner's decision did not say; it is, because the code it
+  retires held the old roots (the definition of a revoking change), and a person often makes a
+  new code because the old paper is lost or was seen. The cost is that stages 2 and 3 rotate on it
+  as on a sign-out.
+- **The Settings entry is Basic**, against "when unsure, Advanced": the device sends the person to
+  it when a code is lost or void, and without it a person whose paper is lost has no working
+  code. DESIGN.md is outside this round's files; §12 lists it for E2.
+
+Byte layouts: none change in round 8 (the root statement's `reason` gains the value `code`); the
+server's one new check is the reason list. Device state adds, per receipt, the date and labels for
+every proposal, whether it was pushed, and an applied new code's confirmed flag; the recovery
+secret's lifetime changes. Open for the short re-review: §1.1's operator row, §1.3 step 5, §4.2
+from "A root change the person asks for" to the end of "An approval replaces the chain", §4.8's
+`key.root` reasons and check, §5.1 step 4, §5.6 step 6, §5.7 steps 4 and 5 and "A new code at any
+time", §5.9 step 3, §11.2's stage 1 list. In particular: whether anything the server alone can do
+still makes a device tell the person to throw away a code that the account's other devices need,
+and whether a recovering device can still end up neither in a roster nor able to add itself.
