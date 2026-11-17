@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use bytes::Bytes;
 use reqwest::{Method, Url};
 use sha2::{Digest, Sha256};
 
@@ -181,7 +182,7 @@ impl S3 {
         method: Method,
         path: String,
         query: Vec<(String, String)>,
-        body: Vec<u8>,
+        body: Bytes,
         content_type: Option<&str>,
         prehashed: Option<&str>,
     ) -> Result<reqwest::Response, S3Error> {
@@ -277,7 +278,8 @@ impl S3 {
         Err(last.expect("a loop runs at least once"))
     }
 
-    pub async fn put_object(&self, key: &str, body: Vec<u8>, content_type: &str) -> Result<(), S3Error> {
+    pub async fn put_object(&self, key: &str, body: impl Into<Bytes>, content_type: &str) -> Result<(), S3Error> {
+        let body = body.into();
         let path = self.object_path(key);
         self.with_retry(|| async {
             self.send(Method::PUT, path.clone(), vec![], body.clone(), Some(content_type), None).await.map(|_| ())
@@ -290,7 +292,7 @@ impl S3 {
         let query = vec![("uploads".to_string(), String::new())];
         let response = self
             .with_retry(|| async {
-                self.send(Method::POST, path.clone(), query.clone(), Vec::new(), Some(content_type), None).await
+                self.send(Method::POST, path.clone(), query.clone(), Bytes::new(), Some(content_type), None).await
             })
             .await?;
         let body = response.text().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))?;
@@ -304,15 +306,21 @@ impl S3 {
         key: &str,
         upload: &str,
         number: u32,
-        body: Vec<u8>,
+        body: impl Into<Bytes>,
         hash: &str,
     ) -> Result<String, S3Error> {
-        self.upload_part_body(key, upload, number, body, Some(hash)).await
+        self.upload_part_body(key, upload, number, body.into(), Some(hash)).await
     }
 
     /// Upload one part, hashing it here for the signature.
-    pub async fn upload_part(&self, key: &str, upload: &str, number: u32, body: Vec<u8>) -> Result<String, S3Error> {
-        self.upload_part_body(key, upload, number, body, None).await
+    pub async fn upload_part(
+        &self,
+        key: &str,
+        upload: &str,
+        number: u32,
+        body: impl Into<Bytes>,
+    ) -> Result<String, S3Error> {
+        self.upload_part_body(key, upload, number, body.into(), None).await
     }
 
     async fn upload_part_body(
@@ -320,7 +328,7 @@ impl S3 {
         key: &str,
         upload: &str,
         number: u32,
-        body: Vec<u8>,
+        body: Bytes,
         prehashed: Option<&str>,
     ) -> Result<String, S3Error> {
         let path = self.object_path(key);
@@ -362,7 +370,7 @@ impl S3 {
                         Method::POST,
                         path.clone(),
                         query.clone(),
-                        xml.clone().into_bytes(),
+                        Bytes::from(xml.clone()),
                         Some("application/xml"),
                         None,
                     )
@@ -387,7 +395,7 @@ impl S3 {
         let path = self.object_path(key);
         let query = vec![("uploadId".to_string(), upload.to_string())];
         self.with_retry(|| async {
-            self.send(Method::DELETE, path.clone(), query.clone(), Vec::new(), None, None).await.map(|_| ())
+            self.send(Method::DELETE, path.clone(), query.clone(), Bytes::new(), None, None).await.map(|_| ())
         })
         .await
     }
@@ -395,7 +403,7 @@ impl S3 {
     /// Start a streamed get; the caller reads chunks (hashing, decrypting or writing them).
     pub async fn get(&self, key: &str) -> Result<reqwest::Response, S3Error> {
         let path = self.object_path(key);
-        let sign = |path: String| async move { self.send(Method::GET, path, vec![], Vec::new(), None, None).await };
+        let sign = |path: String| async move { self.send(Method::GET, path, vec![], Bytes::new(), None, None).await };
         self.with_retry(|| sign(path.clone())).await
     }
 
@@ -418,7 +426,7 @@ impl S3 {
         }
         let body = self
             .with_retry(|| async {
-                let response = self.send(Method::GET, path.clone(), query.clone(), Vec::new(), None, None).await?;
+                let response = self.send(Method::GET, path.clone(), query.clone(), Bytes::new(), None, None).await?;
                 response.text().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))
             })
             .await?;

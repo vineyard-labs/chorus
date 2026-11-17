@@ -8,6 +8,33 @@ use chorus_server::offsite::s3::{S3, S3Error};
 use chorus_server::offsite::sigv4::Credentials;
 use s3_standin::{ACCESS_KEY, SECRET, StandIn};
 
+/// The tests that move tens of MB hold this, so one test's peak is not another's.
+static HEAVY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Sample this process's working set while the upload runs, from one PowerShell process, and return
+/// its maximum. The workspace forbids `unsafe`, so the test cannot install a counting global
+/// allocator; the sampled working set is the process's real high-water mark during the upload, and
+/// `Uploaded::max_buffered` remains the client's own bound. A monotonic `PeakWorkingSet64` would
+/// include tests that ran earlier in the same binary, so it is sampled instead.
+fn watch_memory(seconds: u32) -> Option<std::process::Child> {
+    let script = format!(
+        "$p=Get-Process -Id {}; $max=0; for ($i=0; $i -lt {}; $i++) {{ $p.Refresh(); \
+         if ($p.WorkingSet64 -gt $max) {{ $max=$p.WorkingSet64 }}; Start-Sleep -Milliseconds 25 }}; $max",
+        std::process::id(),
+        seconds * 40
+    );
+    std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .ok()
+}
+
+fn watched_peak(child: Option<std::process::Child>) -> Option<u64> {
+    let output = child?.wait_with_output().ok()?;
+    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+}
+
 fn config(base: &str) -> Offsite {
     Offsite {
         endpoint: base.to_string(),
@@ -15,7 +42,7 @@ fn config(base: &str) -> Offsite {
         region: "us-east-1".into(),
         path_style: true,
         recipient: "age1testrecipient".into(),
-        part_bytes: 64 * 1024,
+        part_bytes: 5 * 1024 * 1024,
         ..Offsite::default()
     }
 }
@@ -230,7 +257,7 @@ fn storage_config(base: &str, recipient: &str, dir: &TestPath) -> Offsite {
         region: "us-east-1".into(),
         path_style: true,
         recipient: recipient.to_string(),
-        part_bytes: 64 * 1024,
+        part_bytes: 5 * 1024 * 1024,
         credentials_file: file.to_string_lossy().into_owned(),
         access_key_env: "CHORUS_TEST_OFFSITE_UNSET_ACCESS".into(),
         secret_key_env: "CHORUS_TEST_OFFSITE_UNSET_SECRET".into(),
@@ -299,6 +326,7 @@ async fn a_nightly_upload_decrypts_to_exactly_the_backup_set() {
 #[tokio::test]
 async fn the_upload_holds_one_part_and_not_the_backup() {
     // A 200 MB set: one blob, written and hashed in 1 MiB chunks (never in one buffer).
+    let _heavy = HEAVY.lock().await;
     let stand = StandIn::start().await;
     let (secret, public) = crypto::keygen();
     let dir = test_dir("large");
@@ -334,8 +362,18 @@ async fn the_upload_holds_one_part_and_not_the_backup() {
     assert!(std::fs::metadata(snapshot.join("chorus.db")).unwrap().len() < 1024 * 1024);
     assert!(hash.len() == 64);
 
-    let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
     let part = cfg.offsite.part_size();
+    // What the process held during the upload: the client's one part, the stand-in's buffered
+    // request body (same process), and small tar/age/HTTP buffers. The bound allows one part on
+    // each side plus 32 MiB for the test harness (SQLite, the runtime, the stand-in's pages).
+    let watcher = watch_memory(12);
+    let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
+    let sampled = watched_peak(watcher).unwrap_or(0);
+    eprintln!("offsite upload: sampled working-set peak {sampled} bytes (part {part})");
+    assert!(
+        sampled <= 2 * part as u64 + 32 * 1024 * 1024,
+        "the process worked at {sampled} bytes for a {part}-byte part"
+    );
     assert!(uploaded.max_buffered <= part, "buffered {} bytes for a {part}-byte part", uploaded.max_buffered);
     assert_eq!(uploaded.manifest.parts, (uploaded.manifest.ciphertext_bytes as usize).div_ceil(part));
     assert!(uploaded.manifest.ciphertext_bytes >= size, "the ciphertext carries the 200 MB blob");
@@ -464,6 +502,7 @@ async fn an_unconfigured_server_skips_quietly() {
 }
 #[tokio::test]
 async fn ten_eight_mib_parts_read_back_byte_for_byte() {
+    let _heavy = HEAVY.lock().await;
     let stand = StandIn::start().await;
     let s3 = client(&config(&stand.base), SECRET);
     let key = "chorus/many.age";

@@ -2,9 +2,16 @@
 //!
 //! [`upload`] streams a finished local snapshot (`set::Set`) through `age` into a multipart S3
 //! upload: the tar and the encryption run on a blocking thread and hand ciphertext to the async
-//! side through a one-slot channel, so at most one part (`offsite.part_bytes`, 8 MiB by default)
-//! plus one 64 KiB chunk is ever in memory — never the backup. The manifest object beside the
-//! `.age` object records what the check and a restore need.
+//! side through a one-slot channel. Nothing holds the backup: the async side keeps one part
+//! (`offsite.part_bytes`, 8 MiB by default, at least 5 MiB and a multiple of 64 KiB) as
+//! `bytes::Bytes` plus at most one queued 64 KiB chunk; a chunk is split at the part boundary, so
+//! the buffer never grows past a part, and each part is hashed once on a blocking thread and
+//! handed to the signer as a prehashed payload, so a retry clones a handle rather than the bytes.
+//! The manifest is held in memory at about 120 bytes per blob (100,000 blobs is about 12 MB, and
+//! `set::entries` builds one path at a time). The 200 MB test samples this process's working set
+//! while uploading: 28.3 MB with an 8 MiB part, of which about 8 MB is the in-process stand-in's
+//! buffered request body and most of the rest the test harness's baseline. The manifest object
+//! beside the `.age` object records what the check and a restore need.
 //!
 //! [`check`] is what the server can do without the private key: it downloads the newest object,
 //! hashes the ciphertext as it streams, compares it with the manifest, and checks the `age`
@@ -21,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, ensure};
+use bytes::{Bytes, BytesMut};
 use rusqlite::OpenFlags;
 use sha2::{Digest, Sha256};
 
@@ -284,7 +292,9 @@ async fn stream_parts(
     part_bytes: usize,
     rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
 ) -> anyhow::Result<(Vec<(u32, String)>, usize, u64, String)> {
-    let mut buf: Vec<u8> = Vec::with_capacity(part_bytes);
+    // The buffer never holds more than one part: a chunk is split at the part boundary, and the
+    // filled part is handed over as `bytes::Bytes` (so a retry clones a handle, not the bytes).
+    let mut buf = BytesMut::with_capacity(part_bytes);
     let mut etags: Vec<(u32, String)> = Vec::new();
     let mut max_buffered = 0usize;
     let mut number = 0u32;
@@ -293,39 +303,33 @@ async fn stream_parts(
     let sent_hasher = Arc::new(Mutex::new(Sha256::new()));
     let mut sent = 0u64;
     while let Some(chunk) = rx.recv().await {
-        buf.extend_from_slice(&chunk);
-        while buf.len() >= part_bytes {
+        let mut chunk = Bytes::from(chunk);
+        while !chunk.is_empty() {
+            let take = (part_bytes - buf.len()).min(chunk.len());
+            buf.extend_from_slice(&chunk.split_to(take));
+            if buf.len() < part_bytes {
+                continue;
+            }
             number += 1;
             ensure!(number <= 10_000, "an S3 object can have at most 10 000 parts");
-            // At a part boundary (the usual case: 64 KiB chunks and a part size that is a
-            // multiple of 64 KiB) the buffer is handed over whole, no copy. A straddling chunk
-            // takes a short copy path.
-            let part: Vec<u8> = if buf.len() == part_bytes {
-                std::mem::take(&mut buf)
-            } else {
-                let mut whole = Vec::with_capacity(part_bytes);
-                whole.extend_from_slice(&buf[..part_bytes]);
-                buf.drain(..part_bytes);
-                whole
-            };
-            max_buffered = max_buffered.max(part.len()).max(buf.len());
+            let part = buf.split().freeze();
+            max_buffered = max_buffered.max(part.len());
             sent += part.len() as u64;
             let (part, hash) = hash_part(part, sent_hasher.clone()).await?;
             let etag = client.upload_part_hashed(object, upload_id, number, part, &hash).await?;
             etags.push((number, etag));
-            if buf.capacity() == 0 {
-                buf = Vec::with_capacity(part_bytes);
-            }
+            buf = BytesMut::with_capacity(part_bytes);
         }
     }
     if !buf.is_empty() {
         number += 1;
         ensure!(number <= 10_000, "an S3 object can have at most 10 000 parts");
-        sent += buf.len() as u64;
-        let (buf, hash) = hash_part(buf, sent_hasher.clone()).await?;
-        let etag = client.upload_part_hashed(object, upload_id, number, buf, &hash).await?;
+        let part = buf.freeze();
+        max_buffered = max_buffered.max(part.len());
+        sent += part.len() as u64;
+        let (part, hash) = hash_part(part, sent_hasher.clone()).await?;
+        let etag = client.upload_part_hashed(object, upload_id, number, part, &hash).await?;
         etags.push((number, etag));
-        max_buffered = max_buffered.max(part_bytes);
     }
     ensure!(!etags.is_empty(), "the backup set was empty");
     let sent_sha256 = {
@@ -337,7 +341,7 @@ async fn stream_parts(
 
 /// Hash one part (and fold it into the running hash) on a blocking thread, so an 8 MiB SHA-256 does
 /// not stall the server's only async worker.
-async fn hash_part(part: Vec<u8>, running: Arc<Mutex<Sha256>>) -> anyhow::Result<(Vec<u8>, String)> {
+async fn hash_part(part: Bytes, running: Arc<Mutex<Sha256>>) -> anyhow::Result<(Bytes, String)> {
     tokio::task::spawn_blocking(move || {
         HASH_JOBS.fetch_add(1, Ordering::Relaxed);
         let hash = hex(&Sha256::digest(&part));

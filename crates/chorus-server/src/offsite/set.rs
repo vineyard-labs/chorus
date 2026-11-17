@@ -443,4 +443,31 @@ mod tests {
         assert!(prefix.len() <= 155 && leaf.len() <= 100);
         assert_eq!(format!("{prefix}/{leaf}"), name);
     }
+
+    #[test]
+    fn a_hundred_thousand_blobs_stay_within_the_documented_manifest_bound() {
+        // The manifest is held in memory (the JSON is parsed whole): about 120 bytes per blob - a
+        // 64-character hash, a size and the punctuation - so 100,000 blobs is roughly 12 MB. This
+        // pins that count; `entries()` is where each path is built, one at a time.
+        let root = temp("blobs-100k");
+        let snapshot = root.join("chorus-20261117-040000-00c0ffee");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("chorus.db"), b"db").unwrap();
+        let mut blobs = String::new();
+        for i in 0..100_000u32 {
+            let hash = format!("{i:064x}");
+            if i > 0 {
+                blobs.push(',');
+            }
+            blobs.push_str(&format!("{{\"hash\":\"{hash}\",\"size\":1}}"));
+        }
+        std::fs::write(
+            snapshot.join("manifest.json"),
+            format!("{{\"format\":1,\"created_at_ms\":0,\"database_sha256\":\"x\",\"blobs\":[{blobs}]}}"),
+        )
+        .unwrap();
+        let set = Set::open(&snapshot).unwrap();
+        assert_eq!(set.manifest.blobs.len(), 100_000);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

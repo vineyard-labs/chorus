@@ -128,6 +128,22 @@ impl Offsite {
     pub fn part_size(&self) -> usize {
         self.part_bytes.clamp(64 * 1024, 512 * 1024 * 1024) as usize
     }
+
+    /// A real S3 provider needs every part but the last to be at least 5 MiB, and the uploader's
+    /// memory bound is one part plus one 64 KiB chunk, so a part is a whole number of chunks.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.part_bytes >= 5 * 1024 * 1024,
+            "offsite.part_bytes must be at least 5 MiB (it is {})",
+            self.part_bytes
+        );
+        anyhow::ensure!(
+            self.part_bytes.is_multiple_of(64 * 1024),
+            "offsite.part_bytes must be a multiple of 64 KiB (it is {})",
+            self.part_bytes
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -254,6 +270,7 @@ impl Config {
         }
         let text = std::fs::read_to_string(path)?;
         let mut cfg: Config = toml::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        cfg.offsite.validate()?;
         cfg.source = Some(path.to_path_buf());
         Ok(cfg)
     }
@@ -331,5 +348,21 @@ mod runtime_tests {
         assert!(server.runtime().is_err());
         server.worker_threads = Some(1);
         assert_eq!(server.runtime().unwrap().metrics().num_workers(), 1);
+    }
+
+    #[test]
+    fn offsite_part_size_is_at_least_five_mib_and_a_whole_number_of_chunks() {
+        let mut offsite = Offsite::default();
+        assert!(offsite.validate().is_ok(), "the default 8 MiB is valid");
+        for (bytes, ok) in [
+            (5 * 1024 * 1024, true),
+            (8 * 1024 * 1024, true),
+            (9 * 1024 * 1024 + 64 * 1024, true),
+            (5 * 1024 * 1024 + 1, false),
+            (1024 * 1024, false),
+        ] {
+            offsite.part_bytes = bytes;
+            assert_eq!(offsite.validate().is_ok(), ok, "{bytes}");
+        }
     }
 }
