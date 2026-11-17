@@ -1871,3 +1871,68 @@ the reference (the differential test compares its frames too).
 
 Next numbered step: narrowing the digest invalidation, then the reviews left over from step 2 and
 the measurements of both kept-seed shapes under the machine-wide lock.
+
+
+## D7: offsite backups and the S3 stand-in (2026-11-17)
+
+**What an S3-compatible provider may differ in** (the stand-in accepts all of these, so none of it
+is exercised by a test; the first real upload is the first external check):
+
+- **URL style.** MinIO, Ceph/RADOS and most self-hosted gateways want path style
+  (`endpoint/bucket/key`, `offsite.path_style = true`); AWS and most cloud providers want
+  virtual-host style (`bucket.endpoint/key`). A virtual-host endpoint needs a DNS name that
+  resolves `bucket.host`, not a bare IP.
+- **Payload hash.** Some S3-compatible gateways and proxies insist on `UNSIGNED-PAYLOAD` (or a
+  special trailer) for a streamed body, and some reject it. This client hashes each part body and
+  signs that hash, which AWS documents and every gateway seen accepts; a gateway that rejects a
+  signed payload hash needs `UNSIGNED-PAYLOAD` in `sigv4`'s `Payload` (already implemented, not
+  wired to the client).
+- **Part size.** A real provider requires every part but the last to be at least 5 MiB; the
+  stand-in does not care. `offsite.part_bytes` defaults to 8 MiB and is clamped to at least 64 KiB,
+  so the default is safe but a small value is not.
+- **`ETag` quotes.** A part's ETag comes back quoted (`"…"`) and may not be a plain MD5 for
+  multipart or SSE-KMS objects; the client passes it back verbatim in the completion body, which is
+  what the protocol wants.
+- **Clock.** SigV4 refuses a request whose `x-amz-date` is more than 15 minutes off; the server's
+  clock must be NTP-synced.
+- **Consistency.** A list right after an upload may not show it on some providers; the monthly
+  check reads the object the *state file* last wrote, and only falls back to the newest listing.
+
+**The age header does not name the recipient.** An `age` X25519 stanza carries an ephemeral share,
+not the recipient's public key, so the server cannot prove from the ciphertext alone that it was
+encrypted *to* the configured recipient. The monthly check therefore verifies the age magic, the
+`X25519` stanza tag, the manifest's recorded recipient, and the size and SHA-256 of the whole
+object; only the owner's identity proves decryption. D-165's "a monthly job restores the newest
+one into a scratch directory and checks it" is impossible with only the public half; the check
+plus `chorus-server offsite restore` are the two halves that are possible (reported to the owner).
+
+**Why a tar.** The set is `manifest.json`, `chorus.db` and the blobs the manifest lists, already
+on disk. A ustar tar of exactly those files (blobs at their sharded `blobs/<aa>/<bb>/<hash>` path,
+so `backup::restore` finds them under `<into>/blobs`) means a restore needs no Chorus build: `age
+-d` and `tar -xf` on any machine. The tar is written and read by hand in `offsite/set.rs` (only
+regular files, names under 100 bytes or split into the prefix field, no absolute or `..` names on
+unpack), because the workspace has no tar crate and adding one for this was unnecessary.
+
+**Memory.** Upload: producer thread tar → age → a one-slot `tokio::mpsc` of 64 KiB chunks; the
+async side keeps one `part_bytes` buffer. Peak is one part plus one chunk (`Uploaded::max_buffered`
+reports the observed maximum; the 200 MB test asserts it stays at or under the part size). On a
+part boundary the buffer is handed over whole, so a chunk that straddles a boundary is the only
+case that copies, and with 64 KiB chunks and a part size that is a multiple of 64 KiB that case
+does not arise. Restore streams the download into a temporary file beside the destination (the
+owner's PC has the space; the server never restores), hashing as it goes, then decrypts and unpacks;
+the temporary file is always removed.
+
+**`db::backup_to` and the nightly job.** The offsite step runs after `backup::create` returns, not
+inside it: the set must be finished and closed, and the upload must not hold the database writer or
+the async worker. `backup::start_nightly` returns the snapshot path from its blocking task and only
+then awaits `offsite::run_nightly`.
+
+**The trap the 200 MB test found: `sha256_hex(&hasher.finalize())` hashes the digest again.**
+`sha256_hex` takes bytes and returns hex(SHA-256(bytes)); passing it a finished digest computes the
+hash of the hash, which is self-consistent between the producer and the manifest but never equal to
+the object's SHA-256. `s3::hex` now formats a digest and `sha256_hex` is defined in terms of it, so
+`hex(&hasher.finalize())` is the one correct form, and the invariant in `upload` (the bytes sent
+must have the producer's length and hash) catches a dropped or duplicated chunk before completion.
+The small tests hid this because they compared two double hashes; the large one compared against
+the stand-in's own single hash of the stored object. Python's `hashlib` and `Get-FileHash` are what
+settled which side was wrong.

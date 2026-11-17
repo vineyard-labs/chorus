@@ -84,6 +84,19 @@ keep_daily = 14
 keep_weekly = 8
 keep_monthly = 12
 
+# Offsite encrypted backups (D-165; §5 has the setup): off unless endpoint, bucket and recipient
+# are all set. The secret never lives here: see credentials_file or the environment variables.
+# [offsite]
+# endpoint = "https://s3.example.net"
+# bucket = "chorus-backups"
+# region = "us-east-1"
+# prefix = "chorus"
+# path_style = true
+# recipient = "age1…"
+# credentials_file = "/etc/chorus/s3-credentials"
+# part_bytes = 8388608
+# check_days = 30
+
 [limits]
 max_blob_mb = 100
 snapshot_threshold = 20000
@@ -108,6 +121,12 @@ chorus-server serve                     # what the service runs
 chorus-server invite --kind system|person [--expires 7d]   # prints URL + QR in terminal
 chorus-server backup [--to path]        # online backup (SQLite backup API) + blob manifest
 chorus-server restore --from <snapshot> --into <new dir>   # verifies, bumps epoch (SYNC.md §7.3)
+chorus-server offsite keygen --out <file>                 # ON YOUR PC, never the server: make the age
+                                                          # identity; prints only the public half
+chorus-server offsite restore --identity <file> --into <new dir> [--object <key>]
+                                                          # ON YOUR PC: newest (or named) object, download,
+                                                          # verify, decrypt, unpack, integrity-check
+chorus-server offsite list                                # what storage holds, newest last
 chorus-server rebuild [--in-place]      # rebuild all projections from the op log, server stopped: built in a
                                         # fresh file (no journal), checked, swapped in (R19); --in-place: the old way
                                         # Both keep legacy post history the log can't rebuild, and refuse (changing
@@ -145,6 +164,102 @@ chorus-server migrate                   # run pending schema migrations (also au
   (`GET /admin/health` → `restore_window`, `POST /admin/reconcile/close`); close it once every
   device that matters is back.
 - Export on demand from any client (DATA_MODEL.md §7).
+
+### Offsite encrypted backups (D-165)
+
+The local snapshots above stay. In addition, once offsite is configured, the nightly job hands the
+finished snapshot set to an `age`-encrypted upload and a monthly job re-reads the newest object.
+
+**What the server can and cannot do.** It holds only the public half (`offsite.recipient`, `age1…`):
+it cannot decrypt a backup, so it cannot itself "restore and check" one. The monthly check proves
+the bucket holds an intact copy (manifest recipient, byte count, SHA-256, `age` header); only the
+owner's identity proves that it decrypts, and that half is the `offsite restore` command, run where
+the key is. The server also **never deletes** anything offsite: retention is the bucket's lifecycle
+rule, set by the owner.
+
+**Owner setup, once.**
+
+1. On your own PC (never on the server): `chorus-server offsite keygen --out offsite.key`. It
+   writes the private key (0600, refuses to overwrite) and prints the public half. Keep the file
+   safe and backed up in two places; without it no offsite backup can be read, and nobody can
+   recover it. `offsite.recipient` goes in `chorus.toml`.
+2. Make a bucket, and credentials with only object read/write/list on that bucket where the
+   provider allows (no bucket deletion, no policy changes).
+3. Set the bucket's lifecycle rule for retention (e.g. expire objects after 90 or 365 days). The
+   server never deletes, so the rule is the only retention there is; keep the newest object longer
+   than `offsite.check_days` so the monthly check always has something to read.
+4. Put the credentials where the service can read them, not in `chorus.toml`: the environment
+   variables `CHORUS_S3_ACCESS_KEY_ID` and `CHORUS_S3_SECRET_ACCESS_KEY` (and
+   `CHORUS_S3_SESSION_TOKEN` for temporary credentials), or a file named by
+   `offsite.credentials_file`: the access key id on the first line, the secret on the second, an
+   optional session token on the third (`root:chorus 0640` on Linux). An environment variable that
+   is set wins over the file.
+
+```toml
+[offsite]
+endpoint = "https://s3.example.net"        # no bucket in it; MinIO: http://127.0.0.1:9000
+bucket = "chorus-backups"
+region = "us-east-1"                       # what the bucket was made in (SigV4 signs it)
+prefix = "chorus"                          # objects: <prefix>/<server id>/<UTC date>-<backup id>.age
+path_style = true                          # true for MinIO and most self-hosted gateways;
+                                           # false for provider virtual-host style (bucket.endpoint)
+recipient = "age1…"                        # from `offsite keygen`, on your PC
+credentials_file = ""                      # or use the environment variables above
+part_bytes = 8388608                       # 8 MiB parts; a real provider needs ≥ 5 MiB except the last
+check_days = 30                            # how often the monthly check re-reads the newest object
+```
+
+All three of `endpoint`, `bucket` and `recipient` must be set; otherwise offsite is off and the
+nightly job skips it quietly. `region` defaults to `us-east-1`, `path_style` to true, `part_bytes`
+to 8 MiB, `check_days` to 30.
+
+**What runs, and when.** After the nightly local snapshot has finished and closed (once a day; a
+late start catches up), the set — `manifest.json`, `chorus.db` and the blobs that manifest lists —
+is written as a `ustar` tar, encrypted with `age` to the recipient, and uploaded in parts as one
+stream. Nothing holds the whole backup: the peak in memory is one part (8 MiB by default) plus one
+64 KiB chunk, and no second full copy of the backup is written to disk. A failure never touches
+the local snapshot: the error is logged without secrets, the last failure is recorded, and the next
+night tries again. When `check_days` has passed, the same run downloads the newest object, compares
+its size and SHA-256 with the manifest beside it, checks the manifest's recipient and the age
+header's `X25519` stanza, and records pass or fail.
+
+Beside each object is a small JSON manifest (`<same name>.json`): backup id, server id and version,
+when the snapshot was made and uploaded, the recipient, the database and blob byte counts, the tar
+and ciphertext byte counts and the ciphertext's SHA-256, the schema version, epoch, `max(seq)` and
+op count of the backed-up database, and the part count. The monthly check and a restore judge the
+object by it.
+
+**Reading the result.** `/metrics` (admin, `[server] metrics = true`) has
+`chorus_offsite_last_success_timestamp`, `chorus_offsite_last_failure_timestamp` (seconds since the
+epoch; 0 = never), `chorus_offsite_check_timestamp` and `chorus_offsite_check_ok` (1 passed, 0
+failed, −1 not run yet). `GET /admin/health` has an `offsite` object with whether it is configured,
+the endpoint, bucket, prefix and recipient, and the last success, failure and check with their
+reasons. The same record lives in `<data_dir>/offsite-state.json`, so a restart does not forget it.
+Nothing in either carries a credential; test `the_last_run_reaches_metrics_and_health_without_the_secret`
+holds that.
+
+**Restoring.** On the owner's PC, with the private key:
+`chorus-server offsite list` prints every `.age` object and its size;
+`chorus-server offsite restore --identity offsite.key --into D:\chorus-restore-<date>` (or
+`--object <key>`) downloads the newest (or named) object, verifies its hash against the manifest,
+decrypts, unpacks, opens the database read-only, runs `PRAGMA integrity_check`, compares `max(seq)`
+and the op count with the manifest, and prints a one-paragraph verdict. It refuses an existing
+directory and the server's data directory, and removes everything it wrote if any check fails.
+The unpacked `snapshot/` is then a normal snapshot: `chorus-server restore --from
+<that>/snapshot --into <new data dir>` applies it with the usual checks and epoch bump (§5). With
+the `age` tool alone, the same recovery is `age -d -i offsite.key -o set.tar <object>.age` then
+`tar -xf set.tar`; the tar holds `snapshot/` and `blobs/` so no Chorus build is needed to get the
+files back.
+
+**First real run, what to check.** The tests use a stand-in in the test process, never a real
+bucket. On the first real upload, check: the provider's URL style (`path_style`) and `region`; that
+the credentials may `ListObjectsV2` under the prefix as well as read/write; that the part size the
+provider allows is at least what `part_bytes` says (5 MiB minimum except the last part); that the
+server's clock is within 15 minutes of real time (SigV4 refuses a skewed request); and that the
+lifecycle rule keeps the newest object longer than `check_days`. Some gateways want
+`UNSIGNED-PAYLOAD` for streamed bodies; this client hashes each part instead, which needs no
+special permission.
+
 
 ## 6. Deploy / update
 
