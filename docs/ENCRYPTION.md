@@ -102,7 +102,7 @@ Checked against the code; each is fixed in the section named.
 | **A network observer** | Timing and sizes. Push services (Google, Mozilla, Apple, ntfy) see timing and size of RFC 8291 records (D-061). | Read anything: TLS to the server, RFC 8291 to push services, and the inner payload is sealed again. |
 | **Whoever controls a client build** (the operator for the web app, served on every load; whoever signs the in-app Android update, installed silently on Android 12+, D-060) | Once a device runs the changed build: take its keys, and so read everything its account can open, history included. | Read accounts none of whose devices ran it. Change a phone that installed the release-signed APK from GitHub (D-072): it refuses an update signed with another key. |
 | **Other accounts** (followers, co-members) | Read what they are given, as today, and keep it. A removed member keeps what it already had. A later member of an audience, given old ciphertext by the operator, can open what was sealed for that audience before it joined, items since narrowed or deleted included (§4.3). A guest of one internal channel holds the key of the whole internal space (§4.4, open point 5). With the operator's help, a member of a space can make a sealed message read as another member's to the rest (they share its key). | Read content written after their removal (new epochs), or before they joined a space without `history` (join epochs). |
-| **A signed-out or stolen device** | Read its local copy (as today: SQLCipher on Android; the browser profile on the web). Until another device rotates, decrypt new ciphertext if someone gives it some; with the operator hiding the rotation from other accounts, act as its account toward them until they learn of it (§4.7). With the operator, against a device that hasn't been shown the rotation: write ops under the root it held, which such a device still counts (§4.11); on a chat's epoch that was current at its sign-out, sign a fork or a grant, which misleads only a device that hasn't accepted the true successor (§4.7, §4.11); show a device that holds the old root and hasn't adopted the new one (one offline at the sign-out, or the device signing out, whose push the operator answers as lost) a false next root, under which it seals the account's private data until the server shows it any genuine root it can't place on that chain; it then stops and asks to be approved, so this lasts exactly as long as the operator withholds every genuine root of the account from that device, which nothing bounds (§5.6 step 6); in the same way make the device that signed it out record that sign-out, and a new recovery code made with it, as not done though the real chain carries them, so the person is told to throw that code away: the approval that ends it says the code is in use after all, but a paper already thrown away is gone (§4.2); and give a device recovering the account a forged continuation, unless a new recovery code was made at the sign-out (§5.6 step 6, §5.7). A removed member, with the operator, can do the same in a chat for a device new to its account. | Fetch anything: its session is gone at once (D-152). Write anything that counts on a device that has adopted the rotation, whatever date it carries. |
+| **A signed-out or stolen device** | Read its local copy (as today: SQLCipher on Android; the passphrase-protected vault on the web (§4.10); an unlocked session can read it). Until another device rotates, decrypt new ciphertext if someone gives it some; with the operator hiding the rotation from other accounts, act as its account toward them until they learn of it (§4.7). With the operator, against a device that hasn't been shown the rotation: write ops under the root it held, which such a device still counts (§4.11); on a chat's epoch that was current at its sign-out, sign a fork or a grant, which misleads only a device that hasn't accepted the true successor (§4.7, §4.11); show a device that holds the old root and hasn't adopted the new one (one offline at the sign-out, or the device signing out, whose push the operator answers as lost) a false next root, under which it seals the account's private data until the server shows it any genuine root it can't place on that chain; it then stops and asks to be approved, so this lasts exactly as long as the operator withholds every genuine root of the account from that device, which nothing bounds (§5.6 step 6); in the same way make the device that signed it out record that sign-out, and a new recovery code made with it, as not done though the real chain carries them, so the person is told to throw that code away: the approval that ends it says the code is in use after all, but a paper already thrown away is gone (§4.2); and give a device recovering the account a forged continuation, unless a new recovery code was made at the sign-out (§5.6 step 6, §5.7). A removed member, with the operator, can do the same in a chat for a device new to its account. | Fetch anything: its session is gone at once (D-152). Write anything that counts on a device that has adopted the rotation, whatever date it carries. |
 | **Recovery friends** | Any 2 of them (the threshold) together can recover the account's keys, by design. | Fewer than the threshold learn nothing (Shamir). One dishonest friend, even with the operator, knows only the code read to it, which no other friend's device accepts (§4.9). |
 
 ### 1.2 What stays visible
@@ -120,7 +120,7 @@ name of any member that appears in something for everyone here (a post's `author
 profile part for everyone), which ties that member's id to a name in every switch and message;
 which member is the account's own (`is_self`), group kinds and the subsystem tree (`kind`,
 `parent_id`), spoiler flags, and which messages were written offline; custom emoji; the
-system's time zone; device names and platforms; push endpoints; IP addresses in the proxy logs;
+device names and platforms; push endpoints; IP addresses in the proxy logs;
 when key records change (who joined, left or signed a device out) and when a device asks to be
 approved or someone asks for a recovery. Anything with the audience "everyone on this server" is
 readable by the operator, who can make an account.
@@ -185,42 +185,9 @@ back (§4.2). That costs the device access; it discloses nothing.
 
 Replaces "It runs on a server you control. Nobody else has your data." in README.md (add with E3,
 when it first becomes true for new writes; say "being rolled out" until E6). The whole text is
-the agent's proposal, for the owner to confirm (D-232, D-253, D-259, open point 22); it says in
-ordinary words every step §1.3 lists and everything §1.3 doesn't claim:
+approved by D-347. README names only first contact; the full limitations remain in §1.3.
 
-> **Who can read what.** Your devices encrypt what you write (messages, posts, names, bios,
-> profile fields, notes and files) for the people they share it with, using keys the server never
-> has. So whoever runs your Chorus server can't read it in the database or the backups. They can
-> still see who talks to whom and when, how big things are, how people voted, and when switches
-> happen, against member ids (and against the names and handles you made public). Anything you
-> share with everyone on the server stays readable to them. Anything more would take a deliberate
-> step against your devices, not a quiet look at stored data. These are the steps they could take:
->
-> - They deliver the web app and the Android updates. A changed app could read what you write
->   from the moment you use it.
-> - The first time your device meets another account, they could give it a false key for that
->   account. Comparing key fingerprints (Settings › Advanced) shows that.
-> - When you first turn encryption on, or first encrypt a chat, your device shares keys with the
->   followers and members the server lists then. Check those lists.
-> - A brand-new device can be told a chat isn't encrypted yet. A device added with an admin
->   invite can be told your whole account isn't.
-> - Any of your devices can be shown a chat as a new invitation from an account they made. You
->   would see an inviter you don't know. Nothing in the chat opens until you open it.
-> - Any device can be shown an older state of your account or of a chat's keys. Then someone
->   removed from a chat could keep reading what that device writes there. A post or field you
->   made more private could stay readable to the wider group from that device until your keys
->   next change, which happens when you sign a device out.
-> - With a device you signed out, they could act as your account toward a device that hasn't
->   heard of the sign-out. They could also fool a device you later recover your account on. Make
->   a new recovery code when you sign out a device you don't trust.
->
-> Two more things to know. People who join an audience later can open your earlier posts for that
-> audience, even ones you deleted or made more private, if the server hands them over. And a guest
-> in one channel of your internal space holds the key to the whole internal space. If you lose
-> every device, your recovery code, or enough of the friends you chose, is the only way back:
-> nobody, the operator included, can recover your content without it.
-
----
+> Your devices encrypt your content for the people you share it with. The server cannot read sealed content from its database or backups. On first contact it can supply a false key for another account; comparing fingerprints in Settings › Advanced detects this.
 
 ## 2. Field classes
 
@@ -313,7 +280,7 @@ replaces it. Kinds with no payload fields (`*.archive`, `*.unarchive`, `*.delete
   so the operator too (open point 2).
 - **Device names**: the server lists devices and reconcile status by name; the default is the
   platform or model (open point 3).
-- **The system's time zone**: the server cuts `front_daily` at local midnight.
+- **The system's time zone (D-343)** is sealed account-private under `P`. Devices compute local days and local-day statistics (`front_daily`, D8); the server stores and serves UTC only, including §2.5 and §7 statistics inputs.
 - **Preference keys**: some embed ids (`bookmark:<post id>`, `chat_hidden:<channel>`); the values
   are sealed (open point 10).
 
@@ -710,17 +677,16 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
     Writing such a root takes `RKₑ₊₁` and `Gₑ₊₁` (for its `prev` and `chain`), and approving onto
     such a chain takes holding it, so a server that never gave the proposal to another device
     cannot fake either. Confirmation is recorded in the receipt and changes only what the device
-    says about the previous code: if the newest root still holds the new code key, "Your other
-    devices have caught up: the recovery code made on <date> is in use. You can now throw away
+    says about the previous code: if the newest root still holds the new code key, "Another of your devices has built on this change: the recovery code made on <date> is in use. You can now throw away
     the one before it."; if a later root replaced it since, nothing more about either. The cost
     the owner accepted: until then the previous paper is kept, and that paper, if stolen, still
     opens the roots up to e and so what was sealed before the change (and what a device still on
     e seals, if the server kept it there); on an account with one device both papers are kept until a
-    second device builds on a later root. What confirmation does not rule out: a device that
-    joined through this one after the proposal (linked or approved from it) got its root from it,
+    second device builds on a later root. What confirmation does not rule out: any subset of existing or newly joined devices may build on this root,
     so a server that keeps the account split in two for good, this device and those on one side,
     the other devices on the other, can have it confirmed on this side; the person then sees
     their devices never show each other's changes.
+    Message scope: previous/both-code and disposal messages apply only when a code is replaced, including an earlier reset paper when starting over; initial setup has no previous paper. A reset replacement alone never permits disposal before confirmation. Confirmation proves one other holder, never that all branches have caught up. For code-only proposals, replace sign-out message templates with “Making the recovery code” and omit device/session claims. On a discarded race, inspect the adopted winner: if it replaced the code, say “Keep the recovery code made on the other device”; otherwise retain the previous-code instruction. These rules also govern §5.7 and approval replacement reports.
   - **Discarded:** another device of the account changed its keys at the same moment, and the
     server applied that change first (or an approval dropped the root it was built on). The
     device forgets the proposal's keys (a new code key in
@@ -1496,13 +1462,7 @@ fp = SHA-512("chorus-fingerprint/1" 0x00 lp(account id) lp(SPKI(G)))[0..60]
 for the pinned signing key `G`; shown as 12 groups of 5 digits, group i = u40be(fp[5i..5i+5]) mod
 100 000, zero-padded.
 
-**The recovery code.** 16 random bytes `s`, check = SHA-256(`"chorus-recovery/1"` ‖ s)[0..4]
-(the label followed directly by `s`, with no `0x00`: intended, since `s` is always 16 bytes and the
-check only catches typos; E1's code and vectors use exactly this),
-Crockford base32 of the 20 bytes: 32 characters shown as `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`
-(and a QR on the printable page). Decoding ignores case, spaces and hyphens and reads I/L as 1
-and O as 0; a wrong check says "That code has a typo" before anything is tried. (Crockford's
-alphabet is `0123456789ABCDEFGHJKMNPQRSTVWXYZ`; bits are taken most significant first.)
+**The recovery code (D-342).** Draw the same 16 random bytes `s` (128 bits of entropy). Encode using the BIP-39 English 2048-word list, pinned to the list in https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt and its BIP-39 specification. Append the first four bits of SHA-256(s), read the 132 bits most significant first as twelve 11-bit indices, and display twelve words. Decode lowercase English words separated by whitespace, validate the four checksum bits before recovery, and reject unknown words or an invalid checksum as a typo. This replaces the former four-byte labelled checksum and Crockford text encoding, not `s`, `Krec`, recovery-secret bytes, MAC/signature statements, or wrap bytes. The list loads only with the lazy setup/recovery screen; printable paper and QR carry these words. §5.1 and §5.7 use this encoding. Fixtures replace text/checksum vectors, including all-zero s → eleven “abandon” words and “about”, round trips, unknown words and checksum failure; underlying secret/derivation vectors stay unchanged.
 
 **Shamir.** GF(2⁸) with the polynomial 0x11b, byte by byte over the 32 bytes of `Kf`, x = 1…n.
 The passed-in randomness is 32·(t − 1) bytes for threshold t: coefficient k (1 ≤ k < t) of byte j
@@ -1511,14 +1471,7 @@ combine. In core, about sixty lines, no dependency.
 
 ### 4.10 Where devices keep keys
 
-- **Web**: the seal key as a non-extractable ECDH CryptoKey beside the device key. For every key
-  id the keyring learns, two non-extractable AES-GCM CryptoKeys (seal, wrap) derived from the
-  secret, in an IndexedDB store `keys` that the service worker can read (§6.2). Raw secrets are
-  not stored; the device gets them back when it needs one by opening the record that carries it
-  (a `ring` copy, a grant). Non-extractable means a script can't export a key, not that it can't
-  use one: the stored seal key can derive the key of the stored root wrap, so a script running in
-  the page, or a copy of the browser profile, gets every key. Protection at rest is the browser
-  profile's, as for the device key today (open point 12).
+- **Web (D-344)**: ask for an unlock passphrase on setup and each fresh page session before opening keys. Derive a 256-bit wrapping key with WebCrypto PBKDF2-HMAC-SHA-256, 600,000 iterations and a random 16-byte salt stored with a versioned vault. Encrypt the device ECDH PKCS#8, authentication device secret and keyring secret bytes with AES-256-GCM, fresh random 12-byte nonce for each write and AD binding account, device, vault version and key role. Persist only salt, parameters, nonce and ciphertext in IndexedDB; never persist unwrapped CryptoKeys. At unlock decrypt and import ECDH and derived AES seal/wrap keys as non-extractable in-memory handles. Non-extractable handles cannot themselves be wrapped; encryption happens before import. The service worker receives handles only for the unlocked session (§6.2), keeps no persistent usable handles, and cannot decrypt push text while locked. Lock/restart drops handles and plaintext; show a generic notification while locked. Forgotten passphrases require another device’s approval or recovery with the code; replace the local encrypted vault after recovery. This protection is reusable wherever the app cannot otherwise secure keys. A running malicious app can still use unlocked keys; a stolen browser profile alone requires the passphrase.
 - **Android**: the seal key's PKCS#8 wrapped by the Keystore AES key (§4.1); the keyring (key id,
   role, secret) as a table in the SQLCipher database, protected like the replica.
 - Both erase every key with the copy when signed out (D-152): the IndexedDB stores, the Keystore
@@ -2004,8 +1957,7 @@ once per sign-out.
    same: a reset revokes every earlier recovery key (§5.9).
 4. It adds itself under that root: `key.device` for itself and a `key.wrap` to itself (§4.2). It
    is then the device that added itself. The recovery secret it opened in step 3 follows one
-   rule: the device keeps it until both its own `key.device` under the newest root it holds is
-   applied and step 5 is applied or declined, and then erases it; it is kept no longer, because
+   rule: the device keeps it until both it holds its newest root as a device (in its roster, or by its own applied `key.device` under it) and step 5 is applied or declined, and then erases it; it is kept no longer, because
    it opens every root wrapped to the code key until a root revokes that key. While the device
    keeps it, it takes a newer root by a wrap to the recovery key as by a wrap to itself (§4.2): a
    rotation made by a device that had not seen it is wrapped to the code key, which is in every
@@ -2019,8 +1971,7 @@ once per sign-out.
    it is approved with a code or recovers with the new one. Once it has erased the secret, if a
    rotation it had not seen leaves it out, it is approved with a code or recovers again.
 5. It asks "Sign out your other devices?" (on by default after an admin invite, when they are
-   presumably lost); yes, once it holds its newest root as an applied addition (step 4, so it is
-   in the new roster, §4.2), runs §5.6 steps 1, 2 and 6 with `reason: recovery`, so recovery ends
+   presumably lost); yes, once it holds its newest root as a device (in its roster or by its own applied addition, §4.2), runs §5.6 steps 1, 2 and 6 with `reason: recovery`, so recovery ends
    with a new root whose roster is this device, the recovery keys and the devices not signed
    out (stages 2 and 3 add their steps). It is one proposal (§4.2); the recovery secret stays
    beside it by step 4's rule, not as part of it. The device ends no session before its own root
@@ -2031,7 +1982,7 @@ once per sign-out.
    the proposal. If it is discarded, §4.2's rule for a discarded proposal is the whole of what
    happens to it: the device signs nobody out and tells the person that signing out the other
    devices was not done. Then it asks this step's question again, and runs a yes once its
-   `key.device` under the root it now holds is applied; a no declines step 5. If the winner was
+   membership under the root it now holds is established (roster or applied `key.device`); a no declines step 5. If the winner was
    wrapped only to the recovery key, the device has its secret still (step 4), so it can write
    that `key.device`; it is never left outside the new roster with nothing to add itself by.
 
@@ -2153,7 +2104,7 @@ on it.
    it, settles nothing about a proposal recorded discarded, and N never needs its keys (an
    approval onto a chain that carries it gives N that chain from the approved root, and N then
    ends the old devices' sessions from the receipt and says whether its code is in use, §4.2).
-   N says the earlier code is void once the new reset is applied (a newer reset leaves it no root
+   N says the earlier code is void only once the new reset is confirmed (a newer reset leaves it no root
    to reach, §5.7 step 3) or an approval drops it. The account's root, roster and recovery end there. A split
    among friends, if wanted, is made again afterwards (stage 4, §5.8); new audience epochs and
    grants (stage 2) and space epochs (stage 3) are due from the root as at setup.
@@ -2596,7 +2547,7 @@ Record the measurements in NOTES.md; if a budget fails, E1 says what to change b
 | Phase | Work | Done when |
 | --- | --- | --- |
 | **E1** Core | `chorus_core::seal` (classes, coordinates, bound values, AD, Padmé, envelope plan/finish/open/check) and `chorus_core::keys` (keyring, `due` with §4.11's rules, the space chain, recovery code, comparison codes, fingerprints, Shamir, wraps, MAC and signature statements, file layout); `authors` and `attachments` added to `REVISE_IMMUTABLE_FIELDS`; the `seal` feature with the ciphers (aes-gcm 0.10, hkdf 0.12, hmac 0.12, sha2 0.10, p256 0.14 `ecdh`+`ecdsa`+`pkcs8`; all already in the lockfile); wasm exports of the layouts and statements; UniFFI exports of the whole; `web/src/lib/seal/` on WebCrypto; the SW's AD builder and one-level unwrap | Every vector in `fixtures/crypto/` and `fixtures/keys/` passes on Rust, wasm in Node, UniFFI in the Android JVM tests and WebCrypto in vitest (the SW's JS on `ad.json`, `envelope.json`, `wrap.json`, `multi_envelope.json`); the fuzzers generate envelopes and never fail a projection; §10's measurements are in NOTES |
-| **E2** Root and devices (stage 1) | Seal keys registered after redeem, the call repeatable to add or replace the approval tag; `key.root` with signing keys, `p`, `at`, `self`, `chain`, `mac`, `wraps` and `roster` (with their own server checks), `revoked` and `recovery`; who holds a root (roster and additions) and the rotation's roster (§4.2); adoption by the `prev` chain; `key.wrap`, `key.device` with `link`, `key.recovery {code}`; `keys::due`'s root part (wraps to additions; each device adding again what it added, the Link's maker included); reset roots listed under Sync issues and never adopted; Link with the fragment secret (the QR encoder moved into core); approving a device by the typed secret code with its tag and proof; recovery anchored in the code's secret; the new recovery code offered at sign-out and carried in the rotation's root; setup with the code; restore with the code; sign-out rotation of the root; root changes as proposals, unsettled until the device's own chain shows them applied or discarded (the person told), each with its base and a receipt kept beside the chain summary, the sessions part resumed; a device's first root checked down to the chain's start, and what it keeps of its chain; roots a device cannot place stopping its writes (roots below the start of its chain being history, a linked device's bootstrap records the one write allowed), and an approval replacing its chain with the report of what was dropped and the settling of its proposals; a recovering device keeping its recovery secret until its `key.device` under the newest root is applied and step 5 is applied or declined, taking newer roots by the recovery key's wrap meanwhile and adding itself under each first; applied proposals kept apart from confirmed ones, the previous code let go only on confirmation (D-336); cancelling a proposal never pushed; a new recovery code made on its own (`reason: code`, Settings, D-337); `caps`, the gate and `welcome.read_only` | On the emulator and the web against an isolated demo server: a second device links by QR and reads; a third links while the second signs a fourth out without having seen the third, and gets the newest root from the Link's maker; with all signed out, a new one restores with the code; a build without `seal1` gets no envelope, its pushes are refused `upgrade_required` (into a plain space too, and before `must_seal` in a sealed shared space of a plain account) and its welcome says `upgrade_required`; every stage 1 fixture of §11.2 passes; privacy_audit a32, a37, a57, and a47's root and device cases |
+| **E2** Root and devices (stage 1) | Seal keys registered after redeem, the call repeatable to add or replace the approval tag; `key.root` with signing keys, `p`, `at`, `self`, `chain`, `mac`, `wraps` and `roster` (with their own server checks), `revoked` and `recovery`; who holds a root (roster and additions) and the rotation's roster (§4.2); adoption by the `prev` chain; `key.wrap`, `key.device` with `link`, `key.recovery {code}`; `keys::due`'s root part (wraps to additions; each device adding again what it added, the Link's maker included); reset roots listed under Sync issues and never adopted; Link with the fragment secret (the QR encoder moved into core); approving a device by the typed secret code with its tag and proof; recovery anchored in the code's secret; the new recovery code offered at sign-out and carried in the rotation's root; setup with the code; restore with the code; sign-out rotation of the root; root changes as proposals, unsettled until the device's own chain shows them applied or discarded (the person told), each with its base and a receipt kept beside the chain summary, the sessions part resumed; a device's first root checked down to the chain's start, and what it keeps of its chain; roots a device cannot place stopping its writes (roots below the start of its chain being history, a linked device's bootstrap records the one write allowed), and an approval replacing its chain with the report of what was dropped and the settling of its proposals; a recovering device keeping its recovery secret until it is in the newest root’s roster or its own `key.device` under that root is applied and step 5 is applied or declined, taking newer roots by the recovery key's wrap meanwhile and adding itself under each first; applied proposals kept apart from confirmed ones, the previous code let go only on confirmation (D-336); cancelling a proposal never pushed; a new recovery code made on its own (`reason: code`, Settings, D-337); `caps`, the gate and `welcome.read_only` | On the emulator and the web against an isolated demo server: a second device links by QR and reads; a third links while the second signs a fourth out without having seen the third, and gets the newest root from the Link's maker; with all signed out, a new one restores with the code; a build without `seal1` gets no envelope, its pushes are refused `upgrade_required` (into a plain space too, and before `must_seal` in a sealed shared space of a plain account) and its welcome says `upgrade_required`; every stage 1 fixture of §11.2 passes; privacy_audit a32, a37, a57, and a47's root and device cases |
 | **E3** Private data (stage 1) | `P`, changing with the root (older values read through `prev`); the internal space's channels and messages under `P` while it has never had a guest (no space epochs); asides and members-only messages there, `mentions`, prefs, drafts, stages, front notes, the private names (§2.2), profile parts whose audience is private, sort keys, sigils, proxy tags; **files** of everything sealed here; `must_seal` and `stale_key` for `P` by the root's `p`; device-side exports; the server's exports refused for sealed data | A scan of the demo database after writing a private entry, aside, pref, note and photo on a sealed account finds no canary text and no plain file bytes; after a sign-out, older private values still open on the remaining devices and new ones are sealed under the new `P`; a device's export equals the server's export of the same data on a plain copy of the account (fixture); privacy_audit a38, a44 |
 | **E4** Views and audiences (stage 2) | `op.auth` stored and forwarded; only current-root ops counting; private posts (item keys under `P`) with the other posts; Views (§6.3), with `key.audience` filtered for other accounts; audience snapshots with `as_of`; "Only us" for an audience with no authenticated op; new item keys on an edit after a revocation; audience families with `members`, card keys, grants, `keys::due`; `auth` on the ops of §4.11 and on `POST /follows`; restated audiences; cards; posts' item keys; default handles from owning devices; feeds' three values; notifications rendered on devices (Android, web push, inbox) | privacy_audit a33–a35, a42, a46, a47's account cases and the extended reveal property test pass; a friend's profile and posts open offline; a follower's switch notification from a sealed account shows names on Android and in web push |
 | **E5** Spaces (stage 3) | `key.sealed`; an internal space's own epochs from its first guest; Signed space epochs (start, leave, join without history, revoke) with their `after` and `grants`, grants delivered to every member, the checkpoints (with `gen`) and chain of §4.11, floors, the server's `conflict` and `stale_key` on epochs and grants, invitations opened by the person, lazy successors after another member's revoking change, space card keys, the owner's Seal now with its list, sealed-scope memory, guests, files in spaces | Two accounts chat on an isolated demo with the server holding only ciphertext (scan); a removed member's keys don't open a message written after; a joiner without `history` can't open earlier ciphertext of that epoch; privacy_audit a36, a47's space cases, a49; the chaos test (SYNC §9.3) runs with key ops and envelopes |
@@ -2679,7 +2630,7 @@ exact bytes of every statement it makes and the expected result:
   step 5 sign-out loses to a rotation wrapped to the code key and not to it: adopting the winner
   by the recovery key, keeping the secret, writing its `key.device` and wrap under the winner,
   making no proposal until that is applied, then asked step 5 again; the secret erased only once
-  its `key.device` under the newest root is applied and step 5 is applied or declined, never
+  it is in the newest root’s roster or its own `key.device` under that root is applied and step 5 is applied or declined, never
   before.
 - `proposal.json`: a sign-out recorded as a proposal before it is pushed, its bytes pushed
   unchanged after a stop; answered `applied`: adopted, then the device's sessions ended, and a stop
@@ -2742,7 +2693,7 @@ exact bytes of every statement it makes and the expected result:
   own: applied); a reset at the newest applied epoch plus one; one answered `conflict` with
   another record at its epoch: unsettled, nobody signed out, settled discarded by an approval
   (code void, nothing drawn again), or started over by the person (a new reset proposal, the
-  earlier code void once the new one is applied); the old devices signed out only after the
+  earlier code retained until the new one is confirmed); the old devices signed out only after the
   reset is applied, and a stop between finishing it. Round 8: a reset at 3, unsettled, discarded
   by the person's approval onto a lower chain of roots 1 and 2 found on an old device: never
   pushed after the release, nobody signed out, the code void; a setup discarded by an approved
@@ -3017,8 +2968,7 @@ Each with the default this design uses until the owner says otherwise.
    not cheap (a key family per shared channel, with its own rotations), so the default stays.
 6. **Content tokens hold the root** (§6.9). Alternative: narrower keys per scope, at the cost of
    separate rotation.
-7. **The recovery key** is 32 base32 characters. Alternative: a word list (about 6 KB gz more in
-   the lazy setup screen).
+7. **The recovery key** uses twelve BIP-39 English words (§4.9, D-342).
 8. **Another account's sign-out rotates our keys** that account holds (§4.3, §4.4). Alternative:
    rotate only on removals; cheaper, but a stolen, signed-out phone plus a leaked backup could
    read what we write afterwards.
@@ -3026,10 +2976,8 @@ Each with the default this design uses until the owner says otherwise.
    taken quietly, a notice on a reset or a broken chain, and a fingerprint in Advanced (§4.7).
    Alternative: a QR comparison in person for every friend.
 10. **Preference keys** that embed ids stay visible. Alternative: keyed tags.
-11. **The time zone** stays plain. Alternative: devices compute local days and the server stores
-    UTC only.
-12. **Web keys at rest** have the browser profile's protection, as the device key has today. No
-    passphrase. Alternative: an unlock passphrase on the web.
+11. **The time zone** is sealed under P; devices compute local days (D-343).
+12. **Web keys at rest** use an unlock passphrase (§4.10, D-344).
 13. **Message text in pushes** is shown, as today, now sealed end to end. Alternative: never put
     text in a push.
 14. **"Start over" after total loss** keeps the account, its follows and its spaces (§5.9).
@@ -3053,13 +3001,7 @@ Each with the default this design uses until the owner says otherwise.
 21. **Sealing an existing shared space is the owner's**, after seeing who will hold its keys;
     admins can't (D-222, §9.2). Alternative: let admins seal too, with the owner's devices
     accepting an admin's epoch 1 only after the owner confirms it.
-22. **The claim and the README name every active step left** (D-232, D-253, D-259, §1.3, §1.4):
-    the lists at first sealing, a device that knows nothing yet (an admin-invited one told the
-    whole account isn't sealed), a chat shown as a new invitation from an account the operator
-    made, an older state (a removed member reading what a misled device writes, a narrowed audience
-    still in force there), first contact, a signed-out device against other devices and recovery,
-    later audience members opening earlier posts, and internal-channel guests. Alternative: name
-    only first contact in the README and leave the rest in this document.
+22. **README names only first contact**; §1.3 retains the full list (D-347).
 23. **"Only us" until an audience is authenticated** (D-242, §4.11): in a sealed account, a field
     or entity whose audience comes only from before sealing is sealed for the account alone and
     shows "Only us" until it is set again on a device; the setup restatement sets every one, so
@@ -3077,3 +3019,6 @@ Each with the default this design uses until the owner says otherwise.
     keys, the chat is in Sync issues until the person picks "Use this device's copy of this chat"
     on a device that already reads it. Alternative: accept the first keys from the inviter
     without asking, which lets the operator invent a join for a new device (round 2's rule).
+
+
+Round 9 stage 1 fixtures (§11.2): `reset.json` stores R1, loses its answer, replaces it with R2 falsely answered applied, then crashes/restarts: retain R1 paper until R2 confirmation. Recovery fixtures cover roster inclusion by own step-5 root and another device’s root, both yes and decline, and erase the recovery secret after readiness plus settled step 5. Confirmation fixtures partition existing A/B/C and newly joined holders: B confirms, C can remain behind. Word-list fixtures follow §4.9; time-zone fixtures assert ciphertext under P and UTC-only server statistics, with local midnight computed on devices. Web vault fixtures reject wrong passphrase and tampering, reopen on unlock, and verify no usable persistent key handles or locked push plaintext.

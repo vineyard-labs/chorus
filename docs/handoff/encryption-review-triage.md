@@ -598,3 +598,7 @@ from "A root change the person asks for" to the end of "An approval replaces the
 time", §5.9 step 3, §11.2's stage 1 list. In particular: whether anything the server alone can do
 still makes a device tell the person to throw away a code that the account's other devices need,
 and whether a recovering device can still end up neither in a roster nor able to add itself.
+
+## Stage 1’s round 8 re-review
+
+Round 9 draft, incomplete and uncommitted. A1: reset paper waits for confirmation (§5.9). A2: confirmation proves one other existing or newly joined holder (§4.2). Hydrogen: roster OR applied addition for recovery readiness (§5.7); message scope and winner code clarified (§4.2). D-342 word list (§4.9), D-343 sealed time zone (§2.3), D-344 web passphrase (§4.10), D-347 README (§1.4) drafted. Needs consistency pass, exact decision-row amendments, fixtures moved into §11.2, section-boundary review, and separate group commits. API/projection checks passed; verify --changed selected inherited branch code and failed because Windows SDK headers are absent in this shell. Do not treat as reviewed or complete.
