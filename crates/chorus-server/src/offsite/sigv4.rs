@@ -16,7 +16,6 @@
 //! does not match. The owner's first real upload is the first check against a real provider.
 
 use hmac::{Hmac, Mac};
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 pub const ALGORITHM: &str = "AWS4-HMAC-SHA256";
@@ -29,7 +28,7 @@ pub const UNSIGNED: &str = "UNSIGNED-PAYLOAD";
 pub struct Credentials {
     pub access_key: String,
     secret_key: String,
-    pub session_token: Option<String>,
+    session_token: Option<String>,
 }
 
 impl Credentials {
@@ -47,10 +46,16 @@ impl Credentials {
         &self.secret_key
     }
 
+    /// The session token (temporary credentials), for the signer and the error scrubber only.
+    pub(crate) fn session_token_text(&self) -> Option<&str> {
+        self.session_token.as_deref()
+    }
+
     /// Whether this value would expose the secret if it appeared in a string (used by tests that
     /// assert errors do not contain it).
     pub fn leaks(&self, text: &str) -> bool {
-        !self.secret_key.is_empty() && text.contains(&self.secret_key)
+        (!self.secret_key.is_empty() && text.contains(&self.secret_key))
+            || self.session_token.as_deref().is_some_and(|token| !token.is_empty() && text.contains(token))
     }
 }
 
@@ -94,7 +99,7 @@ pub struct SignInput<'a> {
 
 /// The headers to add to the request, and the parts of the signature for a caller that wants to
 /// see them (tests, logs that carry no secret — the signature itself is not a secret).
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone)]
 pub struct Signed {
     pub authorization: String,
     /// The encoded path and query exactly as signed.
@@ -106,6 +111,21 @@ pub struct Signed {
     pub canonical_request: String,
     pub string_to_sign: String,
     pub signature: String,
+}
+
+impl std::fmt::Debug for Signed {
+    // The canonical request and headers name the `x-amz-security-token`, so neither may be logged.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Signed")
+            .field("authorization", &format!("{ALGORITHM} <redacted>"))
+            .field("path", &self.path)
+            .field("query", &self.query)
+            .field("headers", &self.headers.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>())
+            .field("canonical_request", &"<redacted>")
+            .field("string_to_sign", &self.string_to_sign)
+            .field("signature", &self.signature)
+            .finish()
+    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -241,14 +261,17 @@ pub fn sign(input: &SignInput<'_>, creds: &Credentials, region: &str, service: &
         ("x-amz-content-sha256".to_string(), content_hash.clone()),
         ("x-amz-date".to_string(), amz_date.clone()),
     ];
-    if let Some(token) = &creds.session_token {
-        headers.push(("x-amz-security-token".to_string(), token.clone()));
+    if let Some(token) = creds.session_token_text() {
+        if !token.is_ascii() || token.contains('\r') || token.contains('\n') {
+            return Err(SigError::BadHeaderValue);
+        }
+        headers.push(("x-amz-security-token".to_string(), token.to_string()));
     }
     for (name, value) in input.headers {
         if !name.is_ascii() {
             return Err(SigError::BadHeaderName);
         }
-        if !value.is_ascii() {
+        if !value.is_ascii() || value.contains('\r') || value.contains('\n') {
             return Err(SigError::BadHeaderValue);
         }
         let lower = name.trim().to_ascii_lowercase();
@@ -489,5 +512,30 @@ mod tests {
         assert_eq!(amz_dates(1_440_938_160_000).unwrap(), ("20150830T123600Z".into(), "20150830".into()));
         assert_eq!(amz_dates(1_440_938_160_999).unwrap().0, "20150830T123600Z");
         assert!(amz_dates(-1000).is_err());
+    }
+
+    #[test]
+    fn a_session_token_leaks_through_neither_an_error_nor_debug() {
+        let token = "session-token-4f2c";
+        let creds = Credentials::new(AKID, SECRET, Some(token.into()));
+        assert!(creds.leaks(token), "leaks() must see the session token");
+        assert!(creds.leaks(SECRET));
+        let signed = sign(&simple(&[], &[], "/k", Payload::Bytes(b"")), &creds, "us-east-1", "s3").unwrap();
+        assert!(signed.headers.iter().any(|(name, value)| name == "x-amz-security-token" && value == token));
+        let debug = format!("{signed:?}");
+        assert!(!debug.contains(token), "the token leaked through Signed's Debug: {debug}");
+        assert!(!debug.contains(SECRET), "the secret leaked through Signed's Debug: {debug}");
+        assert!(!creds.leaks(&debug));
+        // a header value or a token with a line break is refused, never signed
+        let bad = Credentials::new(AKID, SECRET, Some("a\r\nb".into()));
+        assert_eq!(
+            sign(&simple(&[], &[], "/k", Payload::Bytes(b"")), &bad, "us-east-1", "s3").unwrap_err(),
+            SigError::BadHeaderValue
+        );
+        let headers = [("x-test".to_string(), "a\nb".to_string())];
+        assert_eq!(
+            sign(&simple(&[], &headers, "/k", Payload::Bytes(b"")), &creds, "us-east-1", "s3").unwrap_err(),
+            SigError::BadHeaderValue
+        );
     }
 }

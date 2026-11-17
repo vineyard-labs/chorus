@@ -733,3 +733,33 @@ async fn restore_validates_the_object_key_and_its_manifest() {
     assert!(format!("{error:#}").contains("the manifest describes"), "{error:#}");
     assert!(!into.exists());
 }
+
+#[tokio::test]
+async fn an_echoed_secret_and_session_token_reach_no_error_state_or_health() {
+    let stand = StandIn::start().await;
+    let dir = test_dir("echo");
+    let mut cfg = seeded(&dir.0);
+    let (_, public) = crypto::keygen();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    // temporary credentials whose secret and token the service will echo back
+    let secret = "echoed-secret-91b3";
+    let token = "echoed-token-4f2c";
+    let file = dir.0.join("bad-credentials");
+    std::fs::write(&file, format!("{ACCESS_KEY}\n{secret}\n{token}\n")).unwrap();
+    cfg.offsite.credentials_file = file.to_string_lossy().into_owned();
+    cfg.offsite.access_key_env = "CHORUS_TEST_OFFSITE_NONE_A".into();
+    cfg.offsite.secret_key_env = "CHORUS_TEST_OFFSITE_NONE_B".into();
+    let snapshot = backup::create(&cfg, None).unwrap();
+
+    stand.echo_next_error(&format!("the secret {secret} and the token {token} are wrong"));
+    offsite::run_nightly(&cfg, &snapshot).await;
+
+    let state_text = std::fs::read_to_string(offsite::State::path(&cfg)).unwrap();
+    let health_text = health::snapshot_disk(&cfg).unwrap().to_string();
+    let failure = offsite::State::read(&cfg).last_failure.expect("a failure is recorded");
+    let reason = failure.reason.clone().unwrap_or_default();
+    let all = format!("{reason}\n{state_text}\n{health_text}");
+    assert!(!all.contains(secret), "the secret leaked: {all}");
+    assert!(!all.contains(token), "the session token leaked: {all}");
+    assert!(reason.contains("<redacted>"), "{reason}");
+}

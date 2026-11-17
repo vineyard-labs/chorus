@@ -44,6 +44,7 @@ struct Inner {
     objects: Mutex<BTreeMap<String, ObjectMeta>>,
     uploads: Mutex<BTreeMap<String, Upload>>,
     fail_part_once: Mutex<Option<u32>>,
+    echo_next_error: Mutex<Option<String>>,
     requests: AtomicUsize,
     refused: AtomicUsize,
     next_id: AtomicUsize,
@@ -73,6 +74,7 @@ impl StandIn {
             objects: Mutex::new(BTreeMap::new()),
             uploads: Mutex::new(BTreeMap::new()),
             fail_part_once: Mutex::new(None),
+            echo_next_error: Mutex::new(None),
             requests: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
             next_id: AtomicUsize::new(1),
@@ -98,6 +100,12 @@ impl StandIn {
 
     pub fn refused(&self) -> usize {
         self.inner.refused.load(Ordering::Relaxed)
+    }
+
+    /// Make the next refused request answer 403 with `text` in its message (a service echoing what
+    /// it was sent, for the secret tests).
+    pub fn echo_next_error(&self, text: &str) {
+        *self.inner.echo_next_error.lock().unwrap() = Some(text.to_string());
     }
 
     /// Fail the next upload of this part number once, with a 500 (the retry test).
@@ -201,6 +209,11 @@ async fn handle(
     };
     if let Err(why) = verify(&seen, &inner.access_key, &inner.secret, &inner.region) {
         inner.refused.fetch_add(1, Ordering::Relaxed);
+        let echo = inner.echo_next_error.lock().unwrap().take();
+        let why = match echo {
+            Some(text) => format!("{why}: {text}"),
+            None => why,
+        };
         return (StatusCode::FORBIDDEN, xml_error("SignatureDoesNotMatch", &why)).into_response();
     }
     let (bucket, key) = match split_path(uri.path()) {

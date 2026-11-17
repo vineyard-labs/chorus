@@ -194,11 +194,13 @@ impl S3 {
 
     /// Replace the secret with `<redacted>`, in case a service ever echoes what it was sent.
     fn scrub(&self, text: String) -> String {
-        let secret = self.credentials.secret_text();
-        if secret.is_empty() || !text.contains(secret) {
-            return text;
+        let mut text = text;
+        for secret in [self.credentials.secret_text(), self.credentials.session_token_text().unwrap_or_default()] {
+            if !secret.is_empty() {
+                text = text.replace(secret, "<redacted>");
+            }
         }
-        text.replace(secret, "<redacted>")
+        text
     }
 
     async fn expect_success(&self, response: reqwest::Response) -> Result<reqwest::Response, S3Error> {
@@ -206,9 +208,8 @@ impl S3 {
             return Ok(response);
         }
         let status = response.status().as_u16();
-        let body = response.text().await.unwrap_or_default();
+        let body = self.scrub(response.text().await.unwrap_or_default());
         let detail = error_code(&body).or_else(|| {
-            let body = self.scrub(body);
             let trimmed = body.trim();
             (!trimmed.is_empty()).then(|| trimmed.chars().take(300).collect::<String>())
         });
@@ -263,7 +264,7 @@ impl S3 {
                 self.send(Method::POST, url.clone(), path.clone(), query.clone(), Vec::new(), Some(content_type)).await
             })
             .await?;
-        let body = response.text().await.map_err(|e| S3Error::Http(e.to_string()))?;
+        let body = response.text().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))?;
         tag_value(&body, "UploadId").ok_or_else(|| S3Error::Xml("no UploadId in the multipart response".into()))
     }
 
@@ -338,7 +339,7 @@ impl S3 {
     /// The whole object (small objects only: a manifest, a test's round trip).
     pub async fn get_bytes(&self, key: &str) -> Result<Vec<u8>, S3Error> {
         let response = self.get(key).await?;
-        let bytes = response.bytes().await.map_err(|e| S3Error::Http(e.to_string()))?;
+        let bytes = response.bytes().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))?;
         Ok(bytes.to_vec())
     }
 
@@ -354,7 +355,7 @@ impl S3 {
                 self.send(Method::GET, url.clone(), path.clone(), query.clone(), Vec::new(), None).await
             })
             .await?;
-        let body = response.text().await.map_err(|e| S3Error::Http(e.to_string()))?;
+        let body = response.text().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))?;
         Ok(parse_list(&body))
     }
 
@@ -457,7 +458,7 @@ mod tests {
         };
         let creds = S3::credentials(&offsite).unwrap();
         assert_eq!(creds.access_key, "access-id");
-        assert!(creds.session_token.is_none());
+        assert!(creds.session_token_text().is_none());
         // a file with only one line is refused, without echoing it
         std::fs::write(&file, "only-an-access-key\n").unwrap();
         let error = S3::credentials(&offsite).unwrap_err();
