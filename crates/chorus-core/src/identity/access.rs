@@ -144,13 +144,48 @@ impl ChatAccess {
 struct Answer {
     access: ChatAccess,
     determined: bool,
+    /// Our members this chat is closed to (§5.7), the chain's exclusions included: a hard refusal
+    /// in a non-internal chat, a soft preference in an internal one.
+    excluded: Vec<String>,
+    /// The chat's space, kept so the thread branch can decide "hard exactly as the parent is".
+    internal: bool,
 }
 
 impl Answer {
     /// A chat whose access cannot be read: hidden, nobody kept, nobody may speak.
     fn unknown(why: Vec<Reason>) -> Answer {
-        Answer { access: ChatAccess::hidden(why), determined: false }
+        Answer { access: ChatAccess::hidden(why), determined: false, excluded: Vec::new(), internal: true }
     }
+}
+
+/// §5.7: `chat_exclude:<channel>` for this channel and, for a thread, its parent channel's, the
+/// outermost first ("the parent channel's together with its own"). Ids are used as stored; their
+/// lineage reading (§5.7, Current) needs the moment stage 4's signature does not carry yet and
+/// lands with I3. Entries naming members that are not ours are ignored, as today.
+fn exclusions(cfg: &Config, chats: &Chats, channel: &str) -> Vec<String> {
+    let mut chain = vec![channel.to_string()];
+    let mut seen = BTreeSet::new();
+    seen.insert(channel.to_string());
+    let mut next = channel;
+    while let Some(chat) = chats.get(next) {
+        let Some(parent) = chat.thread_parent_channel.as_ref().filter(|_| chat.kind == ChannelKind::Thread) else {
+            break;
+        };
+        if !seen.insert(parent.clone()) {
+            break;
+        }
+        chain.push(parent.clone());
+        next = parent;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for ch in chain.iter().rev() {
+        for id in cfg.prefs.chat_exclude.get(ch).into_iter().flatten() {
+            if cfg.members.contains_key(id.as_str()) && !out.contains(id) {
+                out.push(id.clone());
+            }
+        }
+    }
+    out
 }
 
 /// §1.3 stage 4: what one account sees in one channel. `reader` is "Read as" (devices only).
@@ -188,6 +223,18 @@ fn chat_at(
         };
         let mut answer = chat_at(cfg, c, chats, parent, reader, seen);
         answer.access.why.insert(0, Reason::Default { rule: "thread_parent" });
+        // §5.7: a thread's exclusions are its parent's together with its own, hard exactly where
+        // the parent's are. The parent's answer already carries the parent's part.
+        let chain = exclusions(cfg, chats, channel);
+        for member in &chain {
+            if !answer.excluded.contains(member) {
+                answer.excluded.push(member.clone());
+            }
+        }
+        let internal = chat.space == SpaceKind::Internal;
+        answer.internal = internal;
+        let here = here_pool(cfg, c);
+        apply_exclusions(&mut answer, channel, &here, internal);
         return answer;
     }
 
@@ -223,6 +270,8 @@ fn chat_at(
         .and_then(|purposes| purposes.get("access"))
         .map(|pool| pool.iter().map(|e| e.member.as_str()).collect())
         .unwrap_or_default();
+    let excluded = exclusions(cfg, chats, channel);
+    let internal = chat.space == SpaceKind::Internal;
     // The reasons of the answer: each listed member (only where the list limits), then every edge
     // that put an inferred member there, once, then the rule that decided visibility (§1.5).
     let mut why: Vec<Reason> =
@@ -233,7 +282,16 @@ fn chat_at(
         }
     }
     let mut decision: Vec<Reason> = Vec::new();
-    let visible = if malformed {
+    // §5.7: an exclusion beats any inclusion — the chat is hidden while any excluded member is
+    // here, whoever else is — and it is hard only outside our own space (D-264).
+    let excluded_here: Vec<&String> = excluded.iter().filter(|m| here.contains(m.as_str())).collect();
+    let hard = !internal && !excluded.is_empty();
+    let visible = if hard && !excluded_here.is_empty() {
+        for member in &excluded_here {
+            decision.push(Reason::Excluded { chat: channel.to_string(), member: (*member).clone(), via: None });
+        }
+        false
+    } else if malformed {
         // UI11b: malformed membership is never an unrestricted list.
         decision.push(Reason::Default { rule: "malformed" });
         false
@@ -274,7 +332,48 @@ fn chat_at(
         }
     };
     why.extend(decision);
-    Answer { access: ChatAccess { visible, kept, speakers, closed_for_us: false, why }, determined: !malformed }
+    Answer {
+        access: ChatAccess { visible, kept, speakers, closed_for_us: false, why },
+        determined: !malformed,
+        excluded,
+        internal,
+    }
+}
+
+/// The recorded `here` set: recorded presence in the `access` pool (§5.7, §1.4).
+fn here_pool<'a>(cfg: &Config, c: &'a Counted) -> BTreeSet<&'a str> {
+    c.present
+        .get(&cfg.account_id)
+        .and_then(|purposes| purposes.get("access"))
+        .map(|pool| pool.iter().map(|e| e.member.as_str()).collect())
+        .unwrap_or_default()
+}
+
+/// §5.7/D-264: an excluded member who is here hides the chat, and in a hard chat the excluded
+/// members are never speakers. `hard` for a thread is its parent's answer's rule.
+fn apply_exclusions(answer: &mut Answer, channel: &str, here: &BTreeSet<&str>, internal: bool) {
+    if answer.excluded.is_empty() || internal {
+        return;
+    }
+    let excluded_here: Vec<String> = answer.excluded.iter().filter(|m| here.contains(m.as_str())).cloned().collect();
+    answer.access.speakers.retain(|m| !answer.excluded.contains(m));
+    if excluded_here.is_empty() {
+        return;
+    }
+    answer.access.visible = false;
+    let mut reasons: Vec<Reason> = excluded_here
+        .into_iter()
+        .map(|member| Reason::Excluded { chat: channel.to_string(), member, via: None })
+        .collect();
+    // The decision reasons replace any rule reason already there; kept and speakers stay computed.
+    answer.access.why.retain(|r| !matches!(r, Reason::Default { rule } if *rule != "thread_parent"));
+    let at = answer
+        .access
+        .why
+        .iter()
+        .position(|r| matches!(r, Reason::Default { rule: "thread_parent" }))
+        .map_or(answer.access.why.len(), |i| i + 1);
+    answer.access.why.splice(at..at, reasons.drain(..));
 }
 
 /// §1.3 stage 4: may `member` speak in `channel`? Empty speakers = not limited (today's
@@ -284,7 +383,15 @@ fn chat_at(
 pub fn may_speak(cfg: &Config, c: &Counted, chats: &Chats, channel: &str, member: &str) -> bool {
     let mut seen = BTreeSet::new();
     let answer = chat_at(cfg, c, chats, channel, None, &mut seen);
-    answer.determined && (answer.access.speakers.is_empty() || answer.access.speakers.iter().any(|m| m == member))
+    if !answer.determined {
+        return false;
+    }
+    // §5.7: an excluded member is refused in a hard chat (D-264), and the speaker list is short of
+    // them in every chat whose list is a real limit.
+    if !answer.internal && answer.excluded.iter().any(|m| m == member) {
+        return false;
+    }
+    answer.access.speakers.is_empty() || answer.access.speakers.iter().any(|m| m == member)
 }
 
 /// §1.3 stage 4 / D-102, D-103: the members whose messages sit on our side when `speakers` speak.
