@@ -15,7 +15,7 @@ The design is signed off in stages, each before its build (`docs/handoff/encrypt
 
 | Stage | Sections | Build | Status |
 | --- | --- | --- | --- |
-| 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Signed off 2026-11-17 (round 12; the orchestrator checked the round 12 edits) |
+| 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Revised (round 13): ready for sign-off by the orchestrator after a check of these edits; see triage |
 | 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Not signed off, see triage |
 | 3. Spaces | §4.4, §4.11's space half, §5.5, §5.6 steps 3 to 5 | E5 | Not signed off, see triage |
 | 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 | E6, E7, E8 | Not signed off, see triage |
@@ -3269,6 +3269,15 @@ exact bytes of every statement it makes and the expected result:
   Erasing (sign-out, "Forgot the passphrase?") with a live lease: the worker gets `lock`, and a
   push after the erase finds no header and shows the generic line; after a new vault is made,
   `lockgen` 0, a lease from the old vault is refused for its `vault` id.
+  *Erase with a frozen tab:* tab B is unlocked at generation 0 and frozen; tab A erases. (a) No
+  new vault: B wakes, finds no header (and no mirror), shows nothing opened, drops its memory and
+  reloads to onboarding; a write B had queued aborts in IndexedDB, and a web-storage write or a
+  `pagehide` journal is refused by the mirror check. (b) A new vault is made in A afterwards,
+  `lockgen` 0 again: B wakes, finds the new `vault_id` (generation equal, vault id not), and
+  reloads the same way; nothing of B's reaches the new stores, and a record planted there under
+  the old `VK` fails its tag and is discarded. (c) A lock interrupted after the mirror is set and
+  before `lockgen` commits: unlocked tabs reload, and the next unlock raises `lockgen` to the
+  mirror's value before it binds.
 
   *Enrolment and the move:* enrolment by Link, by a keyless invite and by a reset asks the
   passphrase before the device key exists. An older build's device moves to the vault with a stop
@@ -3284,6 +3293,15 @@ exact bytes of every statement it makes and the expected result:
   the finish commit. In every case both identities exist until the revoke is acknowledged, and at
   the end exactly one device of this browser is enrolled, under the new key, with the old one
   signed out. "Forgot the passphrase?" erases the copy and enrols anew.
+  *Each tab's sessionStorage:* two older-build tabs hold different plain session drafts and UI
+  values; A runs the move while B is frozen throughout. After step 6, B's values are still plain
+  in B's sessionStorage (the stated exposure). B wakes: it shows only the unlock screen, and after
+  the unlock its drafts are in its `drafts.session` and `ui.session` records and the old keys are
+  gone, before it shows or writes anything; A's drafts are untouched. The same for B restored
+  from session restore after a browser restart, from the back-forward cache, and as a discarded
+  tab reloaded; a stop between B's record write and its deletes leaves both, and the next start
+  finishes it with no draft lost or doubled. A legacy localStorage value written by an
+  older-build tab after the move is moved by the next start, not refused.
 
 Every other fixture below is stage 2, 3 or 4's and changes with those stages.
 

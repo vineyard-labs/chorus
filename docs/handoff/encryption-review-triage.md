@@ -742,3 +742,27 @@ vault id; the unlock order; the passphrase-change compare) and found each as ask
 built in E2 and E3. Owner choices still open but defaulted: retyping the passphrase on every
 reload (kept: tabs never share keys), the passphrase screen's suggestion and warning, Lock
 without an idle timer.
+
+
+## Stage 1's final vault review
+
+Revised (round 13): ready for sign-off by the orchestrator after a check of these edits. The
+sign-off above is suspended for the web vault (§4.10, §6.2's web push) until this check; the rest
+of stage 1 is unchanged. Design revision by claude-opus-5.5, 2026-11-17, from Astra's
+`stage1-vault-final-astra.md` (A1, A2) in `F:/DunBuild/revisit-scratch/reviews/`, read in full.
+Astra found every earlier round's findings fixed and two remaining cross-tab cases; each is fixed
+with the smallest change, without redesign.
+
+| Item | Resolution | Sections and decisions |
+| --- | --- | --- |
+| A1, breaks the claim: an erase resets `lockgen`, so a frozen tab at generation 0 passes "not above" and keeps showing, and writing into, the cleared or new stores | An unlocked page is bound to (`vault_id`, generation), remembered at unlock. Its check on waking, before each lease renewal, inside each IndexedDB write and before each web-storage write passes only on a present header with the same vault id and an equal generation; anything else (no header, another vault id, a lower or absent generation) drops its memory and reloads. Web-storage writes, `pagehide`'s journal included, check synchronously against a localStorage mirror `chorus-v1-vault`, which a lock sets before committing `lockgen` (a stop between only locks more; the next unlock raises `lockgen` to it) and an erase deletes. A waking tab marks itself checking before anything else runs. A record a stale tab wrote under an older `VK` fails its tag and is discarded. | §4.10 "Unlock", "Lock", plain list; §11.2; D-344 |
+| A2, breaks the claim: the moving tab cannot reach other tabs' sessionStorage | **Chosen: each tab moves its own sessionStorage before it displays or writes anything.** The move finishes the shared stores and the moving tab's own sessionStorage. Every page, at any start (new tab, reload, discarded or session-restored tab) and on every wake, reads its own sessionStorage first; old draft or UI keys put it on the unlock screen, and after the unlock they are merged into its `drafts.session` and `ui.session` records (record first, then delete) before it shows or writes; each tab's drafts are kept. A late legacy value elsewhere is moved by the next start that finds it. Stated exposure (§1.3, §4.10): until a tab that has not run since the move runs again, its old drafts and UI values stay plain in that tab's saved session state, which no other tab can reach. | §1.3, §4.10 "Enrolment" step 2 and "Each tab's own sessionStorage", stolen profile; §11.2; D-344 |
+
+Relative to round 12: the vault format, records, AD and vectors are unchanged; a plain
+localStorage mirror `chorus-v1-vault` is added (vault id and generation, both already plain in
+the header and `lockgen`). No root, MAC, signature, wrap or recovery byte, no server check and no
+wire field changes. Nothing new is left for the owner.
+
+Validation: `python scripts/api-check.py` and `python scripts/projection-check.py` pass before
+each commit. Check next: the binding check's four places against A1's runs (erase with a frozen
+tab, with and without a new vault), and the per-tab gate against A2's.
