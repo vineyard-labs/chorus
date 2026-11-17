@@ -669,3 +669,36 @@ retention of reset receipts, the decoding rule for typed words and three message
 Validation: `python scripts/api-check.py` and `python scripts/projection-check.py` pass before
 each commit. Check next: §4.10 as a whole (the plain list against CLIENTS §4.1's stores), the
 older-build move and its sign-out without a root, the lease bound in §6.2, the §11.2 vectors.
+
+
+## Stage 1's round 10 re-review
+
+Revised (round 11): ready for sign-off by the orchestrator after a check of these edits. Design
+revision by claude-opus-5.5, 2026-11-17, from Astra's `stage1-r10-astra.md` (A1 to A3) and
+Hydrogen's `stage1-r10-h.md` (1 to 7) in `F:/DunBuild/revisit-scratch/reviews/`, both read in
+full. Only the web vault reopened, with two wording points of §4.2 that Hydrogen raised.
+
+| Item | Resolution | Sections and decisions |
+| --- | --- | --- |
+| A1, breaks the claim, and Hydrogen 4, weakens: plain storage keys (`pin:<id>`, `sealed:<scope>`, draft and UI keys) expose the contact graph; the plain list was not closed | Every plain storage key is a fixed name (`vault`, `lockgen`, `v1.…`, `chorus-v1-drafts`, `chorus-v1-ui`, `chorus-unsaved-ops`) or an opaque id (op ids; 16 random bytes per file, mapped from the hash inside `files`). Pins, sealed markers, Link keys, keyring keys, proposals, settings, drafts and UI state are one record per role holding a JSON object. The role table gives each role's storage key. Remaining disclosure stated in §1.3 and §4.10: UUIDv7 op ids give each op's time, and with counts and sizes, how much and when. | §1.3, §4.10 plain list, role table, stolen profile; §11.2; D-344 |
+| A2 and Hydrogen 2, will not build: the older-build move had no crash-safe handoff | One `move` record holds both identities from the vault's first transaction until the old device's sign-out is acknowledged; the new key waits in `device.next`. IndexedDB batches encrypted before a transaction with no wait inside; web storage and Cache Storage write the record before deleting the legacy entry; legacy values are "still to move", never "damaged", while `move` exists. A lost redeem answer is retried with the same code and key and, if refused, reconciled with `GET /me` and a challenge signed with the new key for each new device id (only the right one answers). Revoke acknowledged by `204`, `404` or absence from `GET /me`. A finish transaction swaps the device record and deletes the old key pair. Stops inside every step specified. No server change. | §4.10 "Enrolment", §11.2; D-344 |
+| A3, breaks the claim, and Hydrogen 5, weakens: a lock can undo itself through another tab's handles, and a late lease re-arms the worker | **Chosen: no cross-tab handle sharing**, so every tab and reload asks for the passphrase, plus a durable lock generation: `lockgen` (plain `kv` integer, only rises) committed before the `lock` broadcast. Tabs check it on waking (`visibilitychange`, `pageshow`, `resume`), before each renewal and inside each IndexedDB write; leases carry the generation read at unlock, and the worker checks it on each lease and each push, so nothing issued before the lock opens a push after its commit, in any message order. What the person sees: "Lock" turns every tab to the unlock screen, a sleeping tab when it wakes; every new tab and reload asks the passphrase. | §4.10 "Unlock", "Lock", §6.2, §11.2; D-344 |
+| Hydrogen 1, will not build: a passphrase change cannot rewrap a non-extractable `VK` | The change never touches the handle: the current passphrase re-derives the old `KEK`, which opens `VK`'s bytes from the header and the two device keys; new salt and nonces, same `vault_id`; header and device records written in one `kv` transaction. Vector computed (new `KEK` checked with hashlib); `wrapKey` on the handle confirmed to throw `InvalidAccessError`. | §4.10 "Changing the passphrase", §11.2; D-344 |
+| Hydrogen 3, weakens: an unlocked-page script could read the device keys' bytes through `VK` | `device.auth` and `device.seal` (and `device.next`) are under `KEK`, which is dropped after unlock. The rest under `VK` stays readable by a script in an unlocked page, stated as the running-app limit. | §4.10 "Format"; D-344 |
+| Hydrogen 6, wording: "keep both" and "the one before it" after k ≥ 2 start-overs | A reset started over uses §5.9's wording, never the one-device "keep both"; its confirmation says to throw away every earlier code shown for starting over. | §4.2 Applied and Confirmed, §11.2 reset.json; D-336 |
+| Hydrogen 7, wording: the chain summary lacked `at` for dating codes | Each root's `at` is kept in the chain summary. | §4.2 "A device's first root", §4.10, §11.2; D-336 |
+
+Left for the owner (defaults in force): the passphrase on every reload is the cost of the A3
+choice; "Change the unlock passphrase" is in Settings › Advanced; the round 10 defaults (four
+suggested words, a warning below 12 characters, no idle auto-lock) stand.
+
+Relative to round 10: the vault's header, record layout and AD are unchanged, so round 10's
+vectors still hold; storage keys, the role table (collections, `device.next`, `move`, `files`,
+`drafts.local`/`.session`, `ui.local`/`.session`), the key under which the device keys are
+encrypted, and the lock and move behaviour change. No root, MAC, signature, wrap or recovery
+byte, no server check and no wire field changes.
+
+Validation: `python scripts/api-check.py` and `python scripts/projection-check.py` pass before
+each commit. Check next: the move's reconciliation against API §2's challenge and session, the
+`lockgen` races in §11.2, and that every stored value of today's web client
+(`web/src/lib/sync/persist.ts`, the drafts and UI keys) has a row in the role table.

@@ -15,7 +15,7 @@ The design is signed off in stages, each before its build (`docs/handoff/encrypt
 
 | Stage | Sections | Build | Status |
 | --- | --- | --- | --- |
-| 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Revised (round 10): ready for sign-off by the orchestrator after a check of these edits; see triage |
+| 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Revised (round 11): ready for sign-off by the orchestrator after a check of these edits; see triage |
 | 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Not signed off, see triage |
 | 3. Spaces | §4.4, §4.11's space half, §5.5, §5.6 steps 3 to 5 | E5 | Not signed off, see triage |
 | 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 | E6, E7, E8 | Not signed off, see triage |
@@ -3081,8 +3081,9 @@ exact bytes of every statement it makes and the expected result:
   R1's receipt is still there after R2 is applied (R2 starts the chain again) and is dropped
   only on R2's confirmation or an approval settling R1. Starting over twice (R1, R2 both recorded
   discarded, R3 answered `applied`): both earlier receipts survive restarts, the message says to
-  keep every earlier code shown for starting over (three codes, never “both”), and R3's
-  confirmation voids R1's and R2's codes together.
+  keep every earlier code shown for starting over (three codes, never “both”, though R3's roster
+  names no other device), and R3's confirmation voids R1's and R2's codes together and says to
+  throw away every earlier code, not “the one before it”; each code is dated by its root's `at`.
 - `adopt.json`: N’s own step-5 root includes N in its roster without a new `key.device`;
   step 5 applied plus roster membership erases the recovery secret. Another device’s successor
   includes N in its roster: step 5 can run without another addition; declining erases the
@@ -3137,20 +3138,55 @@ exact bytes of every statement it makes and the expected result:
   string, a 15- or 17-byte salt, a 60-byte `key`, a first byte 2, a seventh member, or a missing
   one is refused before PBKDF2 runs. A wrong passphrase fails the `key` tag; the op record under
   another role or name (`op`, `op2`), or with a byte changed, fails. One row per role of the
-  table opens with its role and name and with no other. *A stolen profile:* an IndexedDB,
-  Cache Storage, localStorage and sessionStorage dump of a vault with a sealed account, a
-  projection snapshot, drafts, an unsent op, a pending upload, a kept Link key, a pin and a
-  sealed-scope marker is searched for every plaintext the test wrote (names, texts, file bytes,
-  the session token, key bytes, the Link key, the passphrase): none is found, and the only plain
-  values are those §4.10 lists. *Lifecycle:* correct unlock imports non-extractable handles and
-  nothing extractable remains; lock reloads every tab and ends the worker's lease; a push after
-  the lease's end, after a worker restart, or with no unlocked page shows the generic line, and
-  one after a fresh unlock opens. A tab started beside an unlocked one opens without the
-  passphrase; a passphrase change rewraps `VK` in one header write and a crash before or after
-  it leaves exactly one passphrase working. Enrolment by Link, by a keyless invite and by a reset
-  asks the passphrase before the device key exists; an older build's device moving to the vault
-  rewrites its copy, enrols a new device key and signs the old device out without a root, and
-  resumes at each step after a crash. "Forgot the passphrase?" erases the copy and enrols anew.
+  table opens with its role and name and with no other, under the key it names (`device.auth` and
+  `device.seal` under `KEK`, never `VK`); `drafts.local` does not open as `drafts.session`.
+
+  *Changing the passphrase*, from the header above to new passphrase `a new unlock passphrase`,
+  salt 60…6f, nonce 70…7b, `vault_id` and `VK` unchanged (the new `KEK` checked with hashlib; the
+  `VK` handle, being non-extractable, is never wrapped: WebCrypto's `wrapKey` on it throws
+  `InvalidAccessError`, and the case asserts that the flow never calls it):
+
+  ```
+  KEK            75e6d9974ebfe4da652447ba28cec16d1497a347f6e7aab99a0b78b00158b8b4
+  key (61 bytes) 01707172737475767778797a7b374dbea787bbe02ab7980ec52cf705b9f3395dc25df6887f13ba
+                 0b228ca090fc2df157e5a3f64c52211044cfbf10aabe
+  header         {"v":1,"kdf":"pbkdf2-sha256","iter":600000,"salt":"YGFiY2RlZmdoaWprbG1ubw","vault":"EBESExQVFhcYGRobHB0eHw","key":"AXBxcnN0dXZ3eHl6ezdNvqeHu-Aqt5gOxSz3BbnzOV3CXfaIfxO6CyKMoJD8LfFX5aP2TFIhEETPvxCqvg"}
+  ```
+
+  The op record above still opens after the change. A wrong current passphrase changes nothing.
+  The header and both device records are written in one transaction: a stop before its commit
+  leaves only the old passphrase working, after it only the new one.
+
+  *A stolen profile:* an IndexedDB, Cache Storage, localStorage and sessionStorage dump of a
+  vault with a sealed account, a projection snapshot, drafts, an unsent op, a pending upload, a
+  cached file, a kept Link key, a pin and a sealed-scope marker is searched for every plaintext
+  and every identity the test wrote (names, texts, file bytes, file hashes, account, space,
+  member and pinned-account ids, the session token, key bytes, the Link key, the passphrase), in
+  values and in storage keys: none is found, every storage key is one §4.10 lists, and the only
+  plain values are those it lists.
+
+  *Lock:* correct unlock imports non-extractable handles and nothing extractable remains. A new
+  tab and a reload beside an unlocked tab ask the passphrase; no message gives a tab handles. Lock
+  commits `lockgen` + 1 before it broadcasts. Races, each opening nothing after the commit: a
+  tab's lease renewal reaching the worker after `lock`; one reaching it before `lock` and a push
+  after the commit; a tab frozen through the lock that wakes (`resume`, `pageshow` from the
+  back-forward cache, `visibilitychange`) and reloads to the unlock screen before showing or
+  renewing anything; a write by such a tab aborting on `lockgen`. A push after the lease's end,
+  after a worker restart, or with no unlocked page shows the generic line, and one after a fresh
+  unlock opens.
+
+  *Enrolment and the move:* enrolment by Link, by a keyless invite and by a reset asks the
+  passphrase before the device key exists. An older build's device moves to the vault with a stop
+  injected inside every step: before and after step 1's commit; inside an IndexedDB batch (no
+  partial batch is ever visible) and between a web-storage or Cache Storage record and its legacy
+  delete (resumed, no value lost or doubled); after the invite call and before its write (a new
+  invite, the old one never redeemed); after the redeem reached the server and before its answer
+  was written (the retry is refused, the reconciliation finds the one device that accepts the new
+  key's signature, and no second device is made); after a redeem by someone else (back to a new
+  invite); after the revoke and before its answer (repeated, `404` acknowledges); before and after
+  the finish commit. In every case both identities exist until the revoke is acknowledged, and at
+  the end exactly one device of this browser is enrolled, under the new key, with the old one
+  signed out. "Forgot the passphrase?" erases the copy and enrols anew.
 
 Every other fixture below is stage 2, 3 or 4's and changes with those stages.
 
