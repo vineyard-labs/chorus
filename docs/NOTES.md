@@ -1551,6 +1551,37 @@ and consider seeding a smaller fleet so the full sequence can run to the end.
 - Google's code scanner (`play-services-code-scanner`, F1.1 Link device) needs Play services' `barcode_ui` module; the manifest asks for it at install. Its first Gradle resolve needs dl.google.com (cached in `F:\DunBuild\gradle` since 2026-11-09), then `--offline` works (UI21).
 - A fresh worktree's Android build needs `android/local.properties` and the generated core bindings (`android/core-bridge/src/main/{kotlin,jniLibs}`, ignored); copy them from the main checkout when the core hasn't changed, else run `scripts/build-android-core.ps1` (UI20).
 
+## 2026-11-18: sealing paths, the created op, and the seal key's losses (lane B, E1d)
+
+`seal::classes::classify` now records a typed segment list beside each path's text (`Key`, `Id`,
+`Index`) and `seal::op` resolves paths by those, never by re-splitting the text. The reason is worth
+keeping: an array's element name is decided by the tables, not by the payload — an array is
+id-addressed when the tables list a `…*.id` entry for it (`poll.options`, `handover.checklist`,
+`roles`, quoted attachments) and index-addressed otherwise (`quote.items`, `forward_snapshot`, a
+feed's `args`). `id_addressed` derives that from `SEALED`/`PLAIN_PATHS`, so a new array needs its
+`.id` entry to be addressable by id, and `classify` refuses an id-addressed array whose elements
+lack an id or repeat one. The reviewer's `quote.items` example with `"id": "0"` cannot occur: an
+`id` there has no class, so the op is refused before the shadow ever mattered. Duplicate ids in an
+id-addressed array were the live shape, and are now refused.
+
+The JSON entry points (`seal_op_plan`, `seal_op_open`, `seal_bound`) take the creating op for an
+edit as `{"account_id": …, "payload": {…}}`; a bare payload is refused, because it would silently
+bind the editing account (3.3 says the creating op's). `plan` also refuses a sealed value outside
+3.4's domain (fractions, integers over 2^53 − 1, nesting past 128) by calling
+`envelope::canonical_value`, and `Slot::canonical` is the unpadded canonical text: `seal_k`/`seal_w`
+pad once.
+
+Android, the seal key (ENCRYPTION 4.1, 4.10): `SealKeyProvider` holds the file, one process-wide
+lock and the typed failure. `SealKeyLostException` is thrown for exactly one meaning — a key that
+exists and cannot be unwrapped (missing or invalidated Keystore key, a file this key did not wrap, a
+damaged file) — and never comes with a new key: a fresh pair would strand every wrap addressed to
+the old SPKI. Callers should send the person through approving a new seal key (5.2). The JVM tests
+cover the file, the lock and the loss with a plain JCA AES-GCM `WrappingKey`; `AndroidKeyStore`
+itself (invalidation after a reset or a new enrolment) still needs a device.
+
+Then next: `crates/chorus-server` reads sealed ops (`seal::op::check` at ingest) and the keyring
+wire-up (E3), in lane E.
+
 ## Deploy and ops
 
 - Production is `ns2-up-net-nz` (Linux, Caddy, public; SSH tailnet-only as root).
