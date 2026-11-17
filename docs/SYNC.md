@@ -461,6 +461,16 @@ skips it until then, `tick(now)` sends it once the time has come, `held()` lists
 and `cancel_held(id)` drops one before it is sent (it leaves through `Changes.removed`). Other
 retryable errors stay pending and go again with the next pump, as before.
 
+**A dependent of a held op (same batch).** The server judges a batch's ops in order. When it
+answers an op `later` without storing it (`slow_mode`, `blob_pending`, `unknown_parent`), a later
+op in the **same** batch that names that op's entity — its own entity id or member id, or any string
+in its payload, equal to that entity id — is answered `later` too, with the same code and wait, and
+nothing is stored for either. So a message and a reaction (or pin, thread, vote as that member) sent
+together into a slow-mode channel are both held, not the parent held and the child refused for good
+("no such message" is not retryable, so a client would have dropped it). Both go again with their
+own ids, which ingest accepts idempotently. New clients will not batch a dependent with its parent;
+installed ones still do.
+
 Local tables mirror the server's (`op` with `seq` nullable for pending ops, plus projections).
 
 ```

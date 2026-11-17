@@ -2659,6 +2659,141 @@ async fn poll_tallies_reach_live_devices_including_the_voter() {
     }
 }
 
+/// The next `ack` frame, feeding everything before it to the engine (which is what records a
+/// held op, so a second pump can send it again once its time has come).
+async fn next_ack(device: &mut Device) -> Frame {
+    loop {
+        let next = {
+            let ws = device.ws.as_mut().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), ws.next()).await
+        };
+        let Ok(Some(Ok(Message::Text(text)))) = next else { panic!("no ack arrived") };
+        let frame: Frame = serde_json::from_str(&text).unwrap();
+        let ack = matches!(frame, Frame::Ack { .. }).then(|| frame.clone());
+        let out = device.engine.on_frame(&mut device.store, frame);
+        device.send(out).await;
+        if let Some(ack) = ack {
+            return ack;
+        }
+    }
+}
+
+/// A dependent of an op the same batch answers `later` is answered `later` too: the parent is not
+/// stored yet, so judging the child now would refuse it for good and the client would drop it
+/// while the parent is accepted after the hold (installed clients still batch them this way).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dependent_of_a_held_op_is_held_in_the_same_batch() {
+    let s = start().await;
+    let owner = enrol(&s, auth::InviteKind::System, None, 211, "blobby").await;
+    let account = owner["account_id"].as_str().unwrap().to_string();
+    let device_e = enrol(&s, auth::InviteKind::Device, Some(&account), 212, "").await;
+    let mut phone = Device::new(&owner, 211);
+    let mut device = Device::new(&device_e, 212);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    device.connect(&s).await;
+    device.drain(Q).await;
+    let space = phone.scope("space:");
+    let channel = phone.store.confirmed().find(|o| o.kind == "channel.create").unwrap().entity_id.clone().unwrap();
+
+    // A file another account stored: naming it is held (`blob_pending`) until this account has
+    // uploaded the same bytes itself. Deterministic, needs no permission, and no real wait.
+    let stranger = enrol(&s, auth::InviteKind::Person, None, 214, "stranger").await;
+    let blob = b"a file another account uploaded";
+    let hash = format!("{:x}", Sha256::digest(blob));
+    let upload = |token: String, hash: String| {
+        let url = format!("http://{}/api/v1/blobs/{hash}", s.base);
+        let bytes = blob.to_vec();
+        async move {
+            reqwest::Client::new()
+                .put(url)
+                .bearer_auth(token)
+                .header("content-range", format!("bytes 0-{}/{}", bytes.len() - 1, bytes.len()))
+                .body(bytes)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    assert!(
+        upload(stranger["session"].as_str().unwrap().to_string(), hash.clone()).await.is_success(),
+        "the stranger uploads it"
+    );
+    let held_attachment = new_id(3, [213; 10]);
+    let held_file = device.queue(
+        "attachment.create",
+        &space,
+        &held_attachment,
+        json!({"blob_hash": hash, "name": "from the stranger"}),
+    );
+    let held_message = device.queue(
+        "message.send",
+        &space,
+        &new_id(4, [213; 10]),
+        json!({"channel_id":channel,"text":"with a file","attachments":[held_attachment]}),
+    );
+    let unrelated = device.queue(
+        "member.create",
+        &format!("account:{account}"),
+        &new_id(5, [213; 10]),
+        json!({"name": "Unrelated"}),
+    );
+    let batch = device.engine.pump(&device.store);
+    assert_eq!(batch.len(), 1, "the three ops travel in one batch");
+    device.send(batch).await;
+    let ack = next_ack(&mut device).await;
+    let results = match &ack {
+        Frame::Ack { results, .. } => results.clone(),
+        _ => unreachable!(),
+    };
+    let result = |id: &str| results.iter().find(|r| r.id == id).expect("one result per op").clone();
+    for id in [&held_file, &held_message] {
+        let error = result(id).error.expect("a dependent of a held op is held, not refused");
+        assert!(error.retry, "it is retryable: {error:?}");
+        assert_eq!(error.code, "blob_pending", "the same code as the op it depends on: {error:?}");
+        assert!(error.retry_after_ms.is_some_and(|ms| ms > 0), "with the same wait: {error:?}");
+    }
+    assert!(result(&unrelated).seq.is_some(), "an unrelated op in the batch is accepted at once");
+    assert!(result(&unrelated).error.is_none());
+    // Nothing was stored for the held pair.
+    {
+        let conn = s.state.db.read(chorus_server::metrics::Class::Other);
+        for id in [&held_file, &held_message] {
+            let stored: bool =
+                conn.query_row("SELECT EXISTS(SELECT 1 FROM op WHERE id=?1)", [id], |r| r.get(0)).unwrap();
+            assert!(!stored, "a held op is not stored");
+        }
+        let stored: bool =
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM op WHERE id=?1)", [&unrelated], |r| r.get(0)).unwrap();
+        assert!(stored, "the unrelated op was accepted");
+    }
+    // Upload the same bytes as this device, let the hold pass, send the two ops again: accepted.
+    assert!(upload(device.token.clone(), hash.clone()).await.is_success(), "the device proves it holds the file");
+    device.engine.now = chorus_server::now_ms() + 31_000;
+    let again = device.engine.pump(&device.store);
+    if !again.is_empty() {
+        device.send(again).await;
+    }
+    let ack = next_ack(&mut device).await;
+    let results = match &ack {
+        Frame::Ack { results, .. } => results.clone(),
+        _ => unreachable!(),
+    };
+    for id in [&held_file, &held_message] {
+        let result = results.iter().find(|r| &r.id == id).expect("sent again");
+        assert!(result.seq.is_some(), "{id} is stored after the hold: {result:?}");
+    }
+    {
+        let conn = s.state.db.read(chorus_server::metrics::Class::Other);
+        for id in [&held_file, &held_message] {
+            let stored: bool =
+                conn.query_row("SELECT EXISTS(SELECT 1 FROM op WHERE id=?1)", [id], |r| r.get(0)).unwrap();
+            assert!(stored, "the op is stored after the hold");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn typing_uses_only_the_socket_and_disconnect_cleans_it_up() {
     let s = start().await;

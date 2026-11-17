@@ -892,8 +892,27 @@ fn push(
     let t = conn.transaction()?;
     let mut results = Vec::with_capacity(ops.len());
     let mut fresh: Vec<ingest::Accepted> = Vec::new();
+    // Ops this batch has just answered `later` (they are not stored): (entity id, code, retry ms).
+    // A later op in the same batch that names one of them would be judged against a log the parent
+    // is not in yet and refused for good ("no such message"), which the client then drops — while
+    // the parent is accepted after the hold. It is answered the same way instead (SYNC §6.5).
+    let mut held: Vec<(String, String, i64)> = Vec::new();
     for o in ops {
+        if let Some((code, wait)) =
+            held.iter().find(|(entity, _, _)| names_entity(&o, entity)).map(|(_, code, wait)| (code.clone(), *wait))
+        {
+            let message = format!("{} names an entity this batch is still waiting for", o.kind);
+            results.push(chorus_core::sync::AckResult::later(o.id, &code, message, wait));
+            continue;
+        }
+        let entity = o.entity_id.clone();
         let (r, new) = ingest::accept(&t, sess, o, now, restore)?;
+        if let Some(error) = &r.error
+            && error.retry
+            && let Some(entity) = entity
+        {
+            held.push((entity, error.code.clone(), error.retry_after_ms.unwrap_or(30_000)));
+        }
         results.push(r);
         fresh.extend(new);
     }
@@ -904,6 +923,21 @@ fn push(
         return Ok(());
     }
     fan_out(s, &conn, &fresh, Some(&sess.device_id))
+}
+
+/// Whether `o` names the entity `id`: its own entity id, the member it speaks as, or any string in
+/// its payload (the client's own rule for a dependent op, SYNC §6.5).
+fn names_entity(o: &Op, id: &str) -> bool {
+    o.entity_id.as_deref() == Some(id) || o.member_id.as_deref() == Some(id) || payload_names(&o.payload, id)
+}
+
+fn payload_names(value: &serde_json::Value, id: &str) -> bool {
+    match value {
+        serde_json::Value::String(text) => text == id,
+        serde_json::Value::Array(items) => items.iter().any(|item| payload_names(item, id)),
+        serde_json::Value::Object(map) => map.values().any(|item| payload_names(item, id)),
+        _ => false,
+    }
 }
 
 fn emit_live_events(s: &AppState, conn: &Connection, fresh: &[Op]) {

@@ -403,6 +403,10 @@ since schema-15 servers reject the unknown field even if its value is null.
   the original; anyone else gets `reply_to: null` (SPEC §5.3). A send into a channel in slow
   mode (`settings.slow_mode_s`) too soon after the account's last one there, counted on arrival,
   is acked `slow_mode` with the wait (OPEN_QUESTIONS Q17; those who may `manage` it are exempt).
+  An op in the same pushed batch that names an entity a previous op of that batch was acked
+  `slow_mode` (or another retryable "later") for — its entity id or member id, or any string in its
+  payload equal to that entity id — is acked the same way, with the same code and wait, and nothing
+  is stored for either; the device sends both again with their own ids (SYNC §6.5).
   A pushed op the permissions refuse is acked `forbidden` with the reason
   (e.g. "you don't have the send permission in this channel"). API tokens with `read:messages`
   get only their own account's messages (§2.3).
