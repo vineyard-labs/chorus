@@ -10,6 +10,7 @@
 // `eraseAll` (§4.10, D-152) deletes this database and nothing else.
 
 import { openDB, type IDBPDatabase } from 'idb';
+import type { SealHandle, WrapHandle } from './handles';
 
 /** The database's name. One per origin: the page and the service worker share it. */
 export const KEYRING_DB = 'chorus-keys';
@@ -17,11 +18,11 @@ export const KEYRING_DB = 'chorus-keys';
 /** Its schema version. A change to a store's shape bumps this and adds an `upgrade` step. */
 export const KEYRING_VERSION = 1;
 
-/** A key id and the two handles kept for it — structurally the module's `SealKey` (§4.10). */
+/** A key id and the two purpose handles kept for it — structurally the module's `SealKey` (§4.10). */
 export interface StoredKeyHandle {
   readonly kid: string;
-  readonly seal: CryptoKey;
-  readonly wrap: CryptoKey;
+  readonly seal: SealHandle;
+  readonly wrap: WrapHandle;
 }
 
 /** One `keys` record: the handles, and what the caller said about them (§4.10, §9.2). */

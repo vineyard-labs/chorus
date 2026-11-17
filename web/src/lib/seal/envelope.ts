@@ -14,7 +14,7 @@ import type { Bytes } from './bytes';
 import { checkDepth, canonicalBytes } from './json';
 import { aesOpen, aesSeal, key32, nonce12, owned, unwrapWith, wrapWith } from './crypto';
 import type { SealKey } from './keys';
-import { importSecret, sealKeyOf } from './keys';
+import { contentKey, sealKeyOf } from './keys';
 import { pad, unpad } from './pad';
 import { SealError } from './errors';
 
@@ -176,9 +176,9 @@ export interface Audience {
 
 export interface SealMultiInput {
   /**
-   * The fresh 32-byte content key. `w` wraps these bytes under each audience's `wrap` key, so the
-   * sealer must hold them while it seals; draw them from the CSPRNG and drop them afterwards. The
-   * value's ciphertext is sealed with the handle derived from them (`importSecret`).
+   * The fresh 32-byte content key. `w` wraps these bytes under each audience's `wrap` handle, so
+   * the sealer must hold them while it seals; draw them from the CSPRNG and drop them afterwards.
+   * The value's ciphertext is sealed with a one-use `content` handle derived from them.
    */
   content: Bytes;
   nonce: Bytes;
@@ -215,7 +215,8 @@ export async function sealMultiCanonical(
   audiences: { key: Pick<SealKey, 'kid' | 'wrap'>; wrapNonce: Bytes }[],
 ): Promise<EnvelopeW> {
   if (audiences.length === 0) throw new SealError('bad_input');
-  const content = await importSecret(secret);
+  // the content key is one use, encrypt: it is not an audience key and can wrap nothing
+  const content = await contentKey(secret, 'encrypt');
   const seen = new Set<string>();
   const wraps: [string, string][] = [];
   for (const { key, wrapNonce } of audiences) {
@@ -225,7 +226,7 @@ export async function sealMultiCanonical(
     const wrap = await wrapWith(key.wrap, wrapNonce, secret, 'env', `key:${key.kid}`, ad);
     wraps.push([key.kid, b64(wrap)]);
   }
-  const ct = await aesSeal(content.seal, nonce, pad(plain), ad);
+  const ct = await aesSeal(content, nonce, pad(plain), ad);
   wraps.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   return { $s: 1, c: b64(ct), n: b64(nonce), w: wraps };
 }

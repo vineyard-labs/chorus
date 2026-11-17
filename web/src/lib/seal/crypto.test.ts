@@ -1,21 +1,41 @@
-// The length and key rules of ENCRYPTION.md §4.9 at the WebCrypto boundary. What a vector can
-// carry is the api's answer for a base64url key of the wrong length (`envelope_open_key16`,
-// `wrap_unwrap_key16`, `mac_key16`, `kid_secret_short`); these are the same rules one layer down,
-// where the browser hands the module a `CryptoKey` or an `iv` of its own making:
+// The length, purpose and key rules of ENCRYPTION.md §4.9 and §4.10 at the WebCrypto boundary.
+//
+// What a vector can carry is the api's answer for a base64url key of the wrong length
+// (`envelope_open_key16`, `wrap_unwrap_key16`, `mac_key16`, `kid_secret_short`); these are the
+// rules one layer down, where the browser hands the module a `CryptoKey` or an `iv` of its own
+// making — and where a handle could have lost its purpose:
 //
 // - a wrong-length nonce or key is `bad_length` before any crypto, and never `open_failed`;
 // - a key that is not AES-256-GCM is `bad_length` (core's api refuses 16 bytes the same way);
 // - `Kmac` is 32 bytes: an empty key is `bad_length`, not a WebCrypto `DOMException`;
-// - a key that could be exported is `bad_key` (§4.10: nothing here may leave the device as bytes).
+// - a key that could be exported, or whose usages do not cover the operation, is `bad_key`;
+// - a handle of the wrong purpose is `bad_key`: a `wrap` handle where a `seal` one belongs would
+//   write an envelope under the wrong HKDF label, and nothing else tells the two apart.
 
 import { describe, expect, it } from 'vitest';
-import { aesOpen, aesSeal, hkdf, hmacSha256, importAesKey, importHmacKey, macMatches, unwrapWith, wrapWith } from './crypto';
+import {
+  aesOpen,
+  aesOpenRaw,
+  aesSeal,
+  aesSealRaw,
+  hkdf,
+  hmacSha256,
+  importAesKey,
+  importHmacKey,
+  macMatches,
+  unwrapWith,
+  wrapWith,
+} from './crypto';
+import { aesHandle } from './handles';
+import type { SealHandle, WrapHandle } from './handles';
 import { SealError } from './errors';
+import { open, seal } from './envelope';
 import { importSecret } from './keys';
 
 const nonce = new Uint8Array(12).fill(0xa1);
 const ad = new TextEncoder().encode('chorus-seal/1 crypto test');
 const plain = new Uint8Array(32).fill(7);
+const raw = (fill = 0x11) => new Uint8Array(32).fill(fill);
 
 function codeOf(e: unknown): string {
   if (e instanceof SealError) return e.code;
@@ -31,33 +51,72 @@ async function refusalOf(run: () => Promise<unknown>): Promise<string> {
   throw new Error('expected a refusal');
 }
 
-const rawKey = (length: number, usage: KeyUsage[] = ['encrypt', 'decrypt'], extractable = false) =>
-  crypto.subtle.importKey('raw', new Uint8Array(length).fill(0x11), 'AES-GCM', extractable, usage);
+/** A forged or imported key with the given size, usages and extractability, tagged as a purpose. */
+const forged = (key: CryptoKey, purpose: unknown) => ({ purpose, key }) as unknown as SealHandle;
 
 describe('AES-GCM key and nonce lengths', () => {
   it('refuses a wrong-length nonce as bad_length, never open_failed', async () => {
-    const key = await importAesKey(new Uint8Array(32).fill(0x11), ['encrypt', 'decrypt']);
-    const sealed = await aesSeal(key, nonce, plain, ad);
-    expect(await aesOpen(key, nonce, sealed, ad)).toEqual(plain);
-    expect(await refusalOf(() => aesSeal(key, new Uint8Array(8), plain, ad))).toBe('bad_length');
-    expect(await refusalOf(() => aesOpen(key, new Uint8Array(8), sealed, ad))).toBe('bad_length');
-    expect(await refusalOf(() => aesOpen(key, nonce, sealed.subarray(0, 15), ad))).toBe('open_failed');
+    const sealKey = await aesHandle('seal', raw(), ['encrypt', 'decrypt']);
+    const sealed = await aesSeal(sealKey, nonce, plain, ad);
+    expect(await aesOpen(sealKey, nonce, sealed, ad)).toEqual(plain);
+    expect(await refusalOf(() => aesSeal(sealKey, new Uint8Array(8), plain, ad))).toBe('bad_length');
+    expect(await refusalOf(() => aesOpen(sealKey, new Uint8Array(8), sealed, ad))).toBe('bad_length');
+    expect(await refusalOf(() => aesOpen(sealKey, nonce, sealed.subarray(0, 15), ad))).toBe('open_failed');
   });
 
   it('refuses an AES-128 key as bad_length and an extractable one as bad_key', async () => {
-    const short = await rawKey(16);
-    const sealed = await aesSeal(await rawKey(32), nonce, plain, ad);
-    expect(await refusalOf(() => aesOpen(short, nonce, sealed, ad))).toBe('bad_length');
-    expect(await refusalOf(() => aesSeal(short, nonce, plain, ad))).toBe('bad_length');
-    const exportable = await rawKey(32, ['encrypt', 'decrypt'], true);
-    expect(await refusalOf(() => aesSeal(exportable, nonce, plain, ad))).toBe('bad_key');
-    expect(await refusalOf(() => aesOpen(exportable, nonce, sealed, ad))).toBe('bad_key');
+    const short = await crypto.subtle.importKey('raw', new Uint8Array(16).fill(0x11), 'AES-GCM', false, [
+      'encrypt',
+      'decrypt',
+    ]);
+    const long = await aesHandle('content', raw(), ['encrypt', 'decrypt']);
+    const sealed = await aesSeal(long, nonce, plain, ad);
+    expect(await refusalOf(() => aesOpen(forged(short, 'seal'), nonce, sealed, ad))).toBe('bad_length');
+    expect(await refusalOf(() => aesSeal(forged(short, 'seal'), nonce, plain, ad))).toBe('bad_length');
+    const exportable = await crypto.subtle.importKey('raw', raw(), 'AES-GCM', true, ['encrypt', 'decrypt']);
+    expect(await refusalOf(() => aesSeal(forged(exportable, 'seal'), nonce, plain, ad))).toBe('bad_key');
+    expect(await refusalOf(() => aesOpen(forged(exportable, 'seal'), nonce, sealed, ad))).toBe('bad_key');
   });
 
   it('refuses a key whose usages do not cover the operation', async () => {
-    const encryptOnly = await rawKey(32, ['encrypt']);
+    const encryptOnly = await aesHandle('content', raw(), ['encrypt']);
     const sealed = await aesSeal(encryptOnly, nonce, plain, ad);
     expect(await refusalOf(() => aesOpen(encryptOnly, nonce, sealed, ad))).toBe('bad_key');
+  });
+
+  it('refuses a bare key that lost its purpose', async () => {
+    const key = await importAesKey(raw(), ['encrypt', 'decrypt']);
+    expect(await refusalOf(() => aesSeal(forged(key, undefined), nonce, plain, ad))).toBe('bad_key');
+    expect(await refusalOf(() => aesSeal(key as unknown as SealHandle, nonce, plain, ad))).toBe('bad_key');
+  });
+});
+
+describe('purpose handles are not interchangeable', () => {
+  it('refuses a wrap handle where a seal handle belongs, and the other way round', async () => {
+    const key = await importSecret(raw());
+    // the shape a caller could build by swapping the two halves of a stored key
+    const swapped = { ...key, seal: key.wrap as unknown as SealHandle, wrap: key.seal as unknown as WrapHandle };
+    expect(await refusalOf(() => seal({ key: swapped, nonce, ad, value: 'x' }))).toBe('bad_key');
+    const envelope = await seal({ key, nonce, ad, value: 'x' });
+    expect(await refusalOf(() => open({ envelope, keys: [swapped], ad }))).toBe('bad_key');
+    // the right way round still works, and the wrap half alone cannot open a k envelope
+    expect(await open({ envelope, keys: [key], ad })).toBe('x');
+    expect(await refusalOf(() => open({ envelope, keys: [{ ...key, seal: key.wrap as unknown as SealHandle }], ad }))).toBe(
+      'bad_key',
+    );
+  });
+});
+
+describe('the raw AES path (file and ECIES keys)', () => {
+  it('checks size, extractability and usage like the handle path', async () => {
+    const key = await importAesKey(raw(), ['encrypt', 'decrypt']);
+    const sealed = await aesSealRaw(key, nonce, plain, ad);
+    expect(await aesOpenRaw(key, nonce, sealed, ad)).toEqual(plain);
+    const short = await crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-GCM', false, ['encrypt']);
+    expect(await refusalOf(() => aesSealRaw(short, nonce, plain, ad))).toBe('bad_length');
+    const exportable = await crypto.subtle.importKey('raw', raw(), 'AES-GCM', true, ['encrypt', 'decrypt']);
+    expect(await refusalOf(() => aesSealRaw(exportable, nonce, plain, ad))).toBe('bad_key');
+    expect(await refusalOf(() => aesOpenRaw(key, new Uint8Array(8), sealed, ad))).toBe('bad_length');
   });
 });
 
@@ -66,12 +125,12 @@ describe('HMAC keys are Kmac: 32 bytes', () => {
     for (const length of [0, 16, 31, 33]) {
       expect(await refusalOf(() => importHmacKey(new Uint8Array(length)))).toBe('bad_length');
     }
-    const aes = await rawKey(32);
+    const aes = await importAesKey(raw(), ['encrypt', 'decrypt']);
     expect(await refusalOf(() => hmacSha256(aes, plain))).toBe('bad_length');
   });
 
   it('signs with a 32-byte key', async () => {
-    const key = await importHmacKey(new Uint8Array(32).fill(0x22));
+    const key = await importHmacKey(raw(0x22));
     expect((await hmacSha256(key, plain)).length).toBe(32);
   });
 });

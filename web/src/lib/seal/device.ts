@@ -10,8 +10,8 @@
 import { concat } from './bytes';
 import type { Bytes } from './bytes';
 import {
-  aesOpen,
-  aesSeal,
+  aesOpenRaw,
+  aesSealRaw,
   canonicalSpki,
   ecdhX,
   hkdf,
@@ -28,6 +28,8 @@ import {
   verifyWith,
   wrapAd,
 } from './crypto';
+import { importSecret } from './keys';
+import type { SealKey } from './keys';
 import { SealError } from './errors';
 
 const P256 = 'P-256' as const;
@@ -162,7 +164,7 @@ export async function eciesWrapWithKey(
   nonce12(input.nonce);
   const x = await ecdhX(ephemeralPrivate, q);
   const k = await importAesKey(await hkdf(x, 'chorus/v1/ecies', concat(point, qPoint)), ['encrypt']);
-  const ct = await aesSeal(k, input.nonce, input.secret, wrapAd(input.what, input.to, input.context));
+  const ct = await aesSealRaw(k, input.nonce, input.secret, wrapAd(input.what, input.to, input.context));
   return concat(point, input.nonce, ct);
 }
 
@@ -176,7 +178,12 @@ export interface EciesUnwrapInput {
   context?: Bytes;
 }
 
-/** Open an ECIES wrap with the device's exchange key; `bad_point` for an `E` off the curve. */
+/**
+ * Open an ECIES wrap with the device's exchange key: the secret as bytes. A 32-byte secret is a
+ * symmetric key and should come back as a handle ([`eciesUnwrapKey`]); this form is for the non-key
+ * secrets §4.9 wraps with ECIES — the 33-byte Shamir share of a `key.recovery`, which is not a key
+ * the device holds — and for the vector adapter. `bad_point` for an `E` off the curve.
+ */
 export async function eciesUnwrap(input: EciesUnwrapInput): Promise<Bytes> {
   const { key, wrapped, what, to, context } = input;
   if (wrapped.length < 65 + 12 + 16) throw new SealError('bad_length');
@@ -190,7 +197,17 @@ export async function eciesUnwrap(input: EciesUnwrapInput): Promise<Bytes> {
   const qPoint = point65(publicPoint);
   const x = await ecdhX(privateKey, e);
   const k = await importAesKey(await hkdf(x, 'chorus/v1/ecies', concat(point, qPoint)), ['decrypt']);
-  return aesOpen(k, nonce, ct, wrapAd(what, to, contextBytes));
+  return aesOpenRaw(k, nonce, ct, wrapAd(what, to, contextBytes));
+}
+
+/**
+ * Open an ECIES wrap that carries a 32-byte symmetric key — a root, a space key, an audience or
+ * item key — as the handle a device keeps (§4.10): the bytes never leave this call.
+ */
+export async function eciesUnwrapKey(input: EciesUnwrapInput): Promise<SealKey> {
+  const secret = await eciesUnwrap(input);
+  if (secret.length !== 32) throw new SealError('bad_length');
+  return importSecret(secret);
 }
 
 /** The empty context of a wrap that has none. */

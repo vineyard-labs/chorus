@@ -1,15 +1,18 @@
 // A held symmetric key as the document says a browser keeps one (ENCRYPTION.md §4.10, §4.9): the
-// key id beside two non-extractable AES-256-GCM handles derived from the secret, `seal` and `wrap`.
+// key id beside two non-extractable AES-256-GCM handles derived from the secret, `seal` and `wrap`,
+// each carrying its purpose (`handles.ts`).
 //
 // `importSecret` is the only place in this module that sees a raw symmetric secret, and it does not
-// keep it: the secret goes to HKDF, the two derived keys are imported non-extractable, and the bytes
-// are dropped. Everything else works on the handle, so an app can keep a key across reloads by
+// keep it: the secret goes to HKDF, the derived keys are imported non-extractable, and the bytes
+// are dropped. Everything else works on the handles, so an app can keep a key across reloads by
 // structured-cloning the handle into IndexedDB (`CryptoKey` is cloneable) without ever storing a
 // secret it could export.
 
 import { b64 } from './bytes';
 import type { Bytes } from './bytes';
-import { hkdf, importAesKey, key32 } from './crypto';
+import { hkdf, key32 } from './crypto';
+import { aesHandle } from './handles';
+import type { ContentHandle, SealHandle, WrapHandle } from './handles';
 
 /**
  * A held symmetric key (§4.10): what a device keeps for one key id.
@@ -20,13 +23,13 @@ import { hkdf, importAesKey, key32 } from './crypto';
  *
  * Both are non-extractable and usable for encrypt and decrypt, so a handle seals as well as opens.
  * The shape is a plain object, so a structured clone (IndexedDB, a service worker message) carries
- * the two `CryptoKey`s and the id, not their bytes.
+ * the two handles and the id, not their bytes — and the handles carry their purpose with them.
  */
 export interface SealKey {
   /** `kid(S)`: 22 base64url characters (§4.9). The only identity an envelope names. */
   readonly kid: string;
-  readonly seal: CryptoKey;
-  readonly wrap: CryptoKey;
+  readonly seal: SealHandle;
+  readonly wrap: WrapHandle;
 }
 
 /**
@@ -41,19 +44,28 @@ export async function importSecret(secret: Bytes): Promise<SealKey> {
     hkdf(secret, 'chorus/v1/kid'),
   ]);
   const [seal, wrap] = await Promise.all([
-    importAesKey(sealBits, ['encrypt', 'decrypt']),
-    importAesKey(wrapBits, ['encrypt', 'decrypt']),
+    aesHandle('seal', sealBits, ['encrypt', 'decrypt']),
+    aesHandle('wrap', wrapBits, ['encrypt', 'decrypt']),
   ]);
   return { kid: b64(kidBits.slice(0, 16)), seal, wrap };
 }
 
 /**
- * The `seal` key of a 32-byte secret, without the `wrap` handle or the key id: what opening a `w`
- * envelope needs of the content key it just unwrapped. A writer's handle carries all three; an
+ * The `seal` handle of a 32-byte secret, without the `wrap` handle or the key id: what opening a
+ * `w` envelope needs of the content key it just unwrapped. A writer's handle carries all three; an
  * opener that used `importSecret` would derive a kid and a wrap key it never reads.
  */
-export async function sealKeyOf(secret: Bytes): Promise<CryptoKey> {
-  return importAesKey(await hkdf(key32(secret), 'chorus/v1/seal'), ['decrypt']);
+export async function sealKeyOf(secret: Bytes, usage: 'encrypt' | 'decrypt' = 'decrypt'): Promise<SealHandle> {
+  return aesHandle('seal', await hkdf(key32(secret), 'chorus/v1/seal'), [usage]);
+}
+
+/**
+ * A `w` envelope's content key as a one-use handle: `HKDF(D, "chorus/v1/seal")` with `encrypt` when
+ * sealing and `decrypt` when opening. It is not an audience key: it has no kid and no wrap half, so
+ * it can neither be listed as one nor wrap anything.
+ */
+export async function contentKey(secret: Bytes, usage: 'encrypt' | 'decrypt'): Promise<ContentHandle> {
+  return aesHandle('content', await hkdf(key32(secret), 'chorus/v1/seal'), [usage]);
 }
 
 /**

@@ -1,28 +1,33 @@
 // Content sealing for the web (ENCRYPTION.md §3, §4.9): the module's main interface, on key handles.
 //
 // A key here is a handle, not bytes. A device holds keys as non-extractable `CryptoKey`s in IndexedDB
-// (§4.10), so `SealKey` is `{ kid, seal, wrap }` and an `ExchangeKey` keeps its private half beside
-// the public point and SPKI. `importSecret` is the one function that takes a raw symmetric secret;
-// everything else takes a handle, and no function exports a private key. The raw-bytes form the
-// conformance vectors use is `./raw`, for tests only.
+// (§4.10), so `SealKey` is `{ kid, seal, wrap }` — each half carrying its purpose — and an
+// `ExchangeKey` keeps its private half beside the public point and SPKI. `importSecret` is the one
+// function that takes a raw symmetric secret; everything else takes a handle, and no function
+// exports a private key or hands out a key's bytes: a wrapped secret comes back as a handle through
+// `unwrap` or `eciesUnwrapKey`, and the raw-bytes forms exist only for the non-key secrets the
+// document names (a 33-byte Shamir share) and in the vector adapter `./raw`.
 //
 // A refusal is a `SealError` whose `code` is the stable text the vectors use (`bad_envelope`,
 // `open_failed`, `no_key`, `bad_length`, …), the same codes core reports for the same input.
 //
 // To keep a key across a reload: `structuredClone` the handle into IndexedDB — a `CryptoKey` clones
-// and stays non-extractable — and read it back on start (§4.10's `keys` store).
+// and stays non-extractable, and the purpose travels with it — and read it back on start (§4.10's
+// `keys` store).
 
 import { unwrapWith, wrapWith } from './crypto';
 import { importSecret } from './keys';
 import type { SealKey } from './keys';
 import type { Bytes } from './bytes';
+import { SealError } from './errors';
 
 export { SealError, isSealCode, SEAL_CODES } from './errors';
 export type { SealCode } from './errors';
 export type { Envelope, EnvelopeCheck, EnvelopeK, EnvelopeW, ParsedEnvelope } from './envelope';
 export type { Audience, OpenInput, SealInput, SealMultiInput } from './envelope';
-export { importSecret, kidOf } from './keys';
+export { contentKey, importSecret, kidOf } from './keys';
 export type { SealKey } from './keys';
+export type { ContentHandle, KeyPurpose, PurposeHandle, SealHandle, WrapHandle } from './handles';
 export { generateExchangeKey, generateSigningKey } from './device';
 export type {
   EciesUnwrapInput,
@@ -39,7 +44,7 @@ export type { HkdfLabel } from './crypto';
 
 // The handle operations: seal, open, wrap, unwrap, ECIES and signatures.
 export { open, seal, sealMulti } from './envelope';
-export { eciesUnwrap, eciesWrap, importPublicKey, sign, verify } from './device';
+export { eciesUnwrap, eciesUnwrapKey, eciesWrap, importPublicKey, sign, verify } from './device';
 
 // The layouts: associated data, padding, envelope parsing, statements, ids, codes, Shamir, the
 // classes and bound values of a sealed path (§2.1, §2.2, §3.3), the file plan, and stage 1's
@@ -138,15 +143,20 @@ export interface UnwrapInput {
  * `to` or `context` differs, `bad_length` when the secret is not a 32-byte key.
  */
 export async function unwrap(input: UnwrapInput): Promise<SealKey> {
-  return importSecret(await unwrapBytes(input));
+  const secret = await unwrapWith(input.key.wrap, input.wrapped, input.what, input.to, input.context ?? EMPTY);
+  return importSecret(secret);
 }
 
 /**
- * The bytes of a symmetric wrap, for a caller with a stated reason to keep them (a secret that is
- * not a key the device holds, a test). A held key comes back as a handle through `unwrap`.
+ * The bytes of a symmetric wrap that does not carry a key: the 33-byte Shamir share of
+ * `key.recovery` is the one §4.9 names. A 32-byte secret is a key and comes back as a handle
+ * through [`unwrap`], so this refuses it (`bad_length`): no caller of this module can obtain a
+ * held key's bytes.
  */
-export async function unwrapBytes(input: UnwrapInput): Promise<Bytes> {
-  return unwrapWith(input.key.wrap, input.wrapped, input.what, input.to, input.context ?? EMPTY);
+export async function unwrapSecret(input: UnwrapInput): Promise<Bytes> {
+  const secret = await unwrapWith(input.key.wrap, input.wrapped, input.what, input.to, input.context ?? EMPTY);
+  if (secret.length === 32) throw new SealError('bad_length');
+  return secret;
 }
 
 /** The empty context of a wrap that has none. */

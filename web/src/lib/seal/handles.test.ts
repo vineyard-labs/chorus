@@ -10,6 +10,7 @@ import type { Bytes } from './bytes';
 import { SealError } from './errors';
 import {
   eciesUnwrap,
+  eciesUnwrapKey,
   eciesWrap,
   generateExchangeKey,
   generateSigningKey,
@@ -20,7 +21,7 @@ import {
   sealMulti,
   sign,
   unwrap,
-  unwrapBytes,
+  unwrapSecret,
   verify,
   wrap,
 } from './index';
@@ -48,18 +49,20 @@ describe('a held key is a handle, not bytes', () => {
     const key = await importSecret(secretA);
     expect(key.kid).toBe(await kidOf(secretA));
     expect(key.kid).toHaveLength(22);
-    for (const handle of [key.seal, key.wrap]) {
-      expect(handle.extractable).toBe(false);
-      expect(handle.algorithm).toMatchObject({ name: 'AES-GCM', length: 256 });
-      expect([...handle.usages].sort()).toEqual(['decrypt', 'encrypt']);
+    for (const [purpose, handle] of [['seal', key.seal], ['wrap', key.wrap]] as const) {
+      // the purpose travels with the handle, which is what keeps the two apart at run time
+      expect(handle.purpose).toBe(purpose);
+      expect(handle.key.extractable).toBe(false);
+      expect(handle.key.algorithm).toMatchObject({ name: 'AES-GCM', length: 256 });
+      expect([...handle.key.usages].sort()).toEqual(['decrypt', 'encrypt']);
     }
   });
 
   it('refuses to export either key, raw or as JWK', async () => {
     const key = await importSecret(secretA);
     for (const handle of [key.seal, key.wrap]) {
-      await expect(crypto.subtle.exportKey('raw', handle)).rejects.toThrow();
-      await expect(crypto.subtle.exportKey('jwk', handle)).rejects.toThrow();
+      await expect(crypto.subtle.exportKey('raw', handle.key)).rejects.toThrow();
+      await expect(crypto.subtle.exportKey('jwk', handle.key)).rejects.toThrow();
     }
   });
 
@@ -72,7 +75,10 @@ describe('a held key is a handle, not bytes', () => {
     const key = await importSecret(secretA);
     const cloned = structuredClone(key) as SealKey;
     expect(cloned.kid).toBe(key.kid);
-    expect(cloned.seal.extractable).toBe(false);
+    // the purpose is a field of the clone, so a handle read back is still the handle it was
+    expect(cloned.seal.purpose).toBe('seal');
+    expect(cloned.wrap.purpose).toBe('wrap');
+    expect(cloned.seal.key.extractable).toBe(false);
     const envelope = await seal({ key, nonce, ad, value: { text: 'hello', n: 3 } });
     expect(await open({ envelope, keys: [cloned], ad })).toEqual({ text: 'hello', n: 3 });
     // and the clone seals bytes the original opens
@@ -192,7 +198,7 @@ describe('seal and open with handles', () => {
 });
 
 describe('wrapping a secret under a handle', () => {
-  it('unwraps to a handle, or to bytes for a caller that says why', async () => {
+  it('unwraps a key to a handle, and refuses to hand out a key\'s bytes', async () => {
     const holder = await importSecret(secretA);
     const held = await importSecret(secretB);
     const wrapped = await wrap({ key: holder, nonce, secret: secretB, what: 'ring', to: `key:${held.kid}`, context: ad });
@@ -202,7 +208,10 @@ describe('wrapping a secret under a handle', () => {
     // the handle opens what the original key opens
     const envelope = await seal({ key: held, nonce, ad, value: 'mine' });
     expect(await open({ envelope, keys: [back], ad })).toBe('mine');
-    expect(await unwrapBytes({ key: holder, wrapped, what: 'ring', to: `key:${held.kid}`, context: ad })).toEqual(secretB);
+    // and the raw form refuses a secret that is a key: a caller cannot obtain a held key's bytes
+    expect(await codeOf(() => unwrapSecret({ key: holder, wrapped, what: 'ring', to: `key:${held.kid}`, context: ad }))).toBe(
+      'bad_length',
+    );
 
     // the wrap is bound to what it is and whom it is for
     expect(await codeOf(() => unwrap({ key: holder, wrapped, what: 'link', to: `key:${held.kid}`, context: ad }))).toBe(
@@ -211,10 +220,11 @@ describe('wrapping a secret under a handle', () => {
     expect(await codeOf(() => unwrap({ key: holder, wrapped, what: 'ring', to: 'key:other', context: ad }))).toBe(
       'open_failed',
     );
-    // a secret that is not a key is still wrap-able, and unwrapBytes is how it comes back
+    // a secret that is not a key — the 33-byte Shamir share of §4.9 — comes back as bytes, and is
+    // not a handle at all
     const share = new Uint8Array(33).fill(0x77);
     const w2 = await wrap({ key: holder, nonce, secret: share, what: 'share:r1:1', to: 'account:a1', context: ad });
-    expect(await unwrapBytes({ key: holder, wrapped: w2, what: 'share:r1:1', to: 'account:a1', context: ad })).toEqual(share);
+    expect(await unwrapSecret({ key: holder, wrapped: w2, what: 'share:r1:1', to: 'account:a1', context: ad })).toEqual(share);
     expect(
       await codeOf(() => unwrap({ key: holder, wrapped: w2, what: 'share:r1:1', to: 'account:a1', context: ad })),
     ).toBe('bad_length');
@@ -235,6 +245,10 @@ describe('device keys', () => {
     // E (65) ++ nonce (12) ++ ciphertext with its tag (16)
     expect(wrapped).toHaveLength(65 + 12 + 32 + 16);
     expect(await eciesUnwrap({ key: recipient, wrapped, what: 'device:d1', to: 'key:abc', context: ad })).toEqual(secret);
+    // the same wrap as the handle a device keeps: a 32-byte secret is a key, not bytes (§4.10)
+    const asKey = await eciesUnwrapKey({ key: recipient, wrapped, what: 'device:d1', to: 'key:abc', context: ad });
+    const envelope = await seal({ key: asKey, nonce, ad, value: 'a share' });
+    expect(await open({ envelope, keys: [asKey], ad })).toBe('a share');
 
     // another device cannot open it, and the wrap is bound to what it is for
     const other = await generateExchangeKey();

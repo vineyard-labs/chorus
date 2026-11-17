@@ -302,30 +302,47 @@ async function hkdfLabel(input: Bytes, label: string): Promise<Bytes> {
   return new Uint8Array(bits);
 }
 
-/** An AES-GCM key handle from its 32 derived bytes; the worker only ever decrypts. */
-async function importAes(raw: Bytes): Promise<CryptoKey> {
-  if (raw.length !== 32) throw new SwError('bad_length');
-  return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']);
+/** A purpose handle the worker knows: the page's `SealKey` has this shape (§4.10). */
+interface SwHandle<P extends 'seal' | 'wrap' | 'content'> {
+  readonly purpose: P;
+  readonly key: CryptoKey;
 }
 
 /**
- * A key handle the worker may use: AES-256-GCM and non-extractable. A handle that is not one (a
- * 16-byte key the page somehow stored, an AES-128 import) is `bad_length`, which is what core's
- * api gives a key that is not 32 bytes; it is refused before anything is decrypted with it.
+ * A key handle the worker may use: the purpose this call needs, AES-256-GCM, non-extractable and
+ * `decrypt`. A handle that is not one — a 16-byte key the page somehow stored, an AES-128 import, a
+ * `wrap` handle where a `seal` one belongs — is `bad_length` (the size) or `bad_key` (the rest),
+ * refused before anything is decrypted with it.
  */
-function aesKey(key: CryptoKey): CryptoKey {
+function aesKey(handle: { purpose?: unknown; key?: unknown } | null | undefined, purposes: readonly string[]): CryptoKey {
+  if (!handle || typeof handle !== 'object') throw new SwError('bad_key');
+  if (typeof handle.purpose !== 'string' || !purposes.includes(handle.purpose)) throw new SwError('bad_key');
+  const key = handle.key as CryptoKey | undefined;
   const algorithm = key?.algorithm as AesKeyAlgorithm | undefined;
   if (algorithm?.name !== 'AES-GCM' || algorithm.length !== 256) throw new SwError('bad_length');
-  if (key.extractable) throw new SwError('bad_key');
-  return key;
+  if (key!.extractable) throw new SwError('bad_key');
+  if (!key!.usages.includes('decrypt')) throw new SwError('bad_key');
+  return key!;
 }
 
-async function aesOpen(key: CryptoKey, nonce: Bytes, sealed: Bytes, ad: Bytes): Promise<Bytes> {
+/** An AES-GCM handle from its 32 derived bytes; the worker only ever decrypts. */
+async function importAes<P extends 'seal' | 'wrap' | 'content'>(raw: Bytes, purpose: P): Promise<SwHandle<P>> {
+  if (raw.length !== 32) throw new SwError('bad_length');
+  const key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']);
+  return { purpose, key };
+}
+
+async function aesOpen(
+  handle: { purpose?: unknown; key?: unknown } | null | undefined,
+  purposes: readonly string[],
+  nonce: Bytes,
+  sealed: Bytes,
+  ad: Bytes,
+): Promise<Bytes> {
   // the length checks come first, outside the `try`: a wrong-sized key or nonce is an argument
   // error, never `open_failed`
   if (nonce.length !== NONCE_LEN) throw new SwError('bad_length');
-  aesKey(key);
-  if (!key.usages.includes('decrypt')) throw new SwError('bad_key');
+  const key = aesKey(handle, purposes);
   try {
     return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce, additionalData: ad, tagLength: 128 }, key, sealed));
   } catch {
@@ -334,20 +351,27 @@ async function aesOpen(key: CryptoKey, nonce: Bytes, sealed: Bytes, ad: Bytes): 
 }
 
 /**
- * A held key as the worker receives it (§4.10): the id and the two non-extractable handles the page
- * put in IndexedDB — the same shape as the module's `SealKey`, which is assignable to it.
+ * A held key as the worker receives it (§4.10): the id and the two non-extractable purpose handles
+ * the page put in IndexedDB — the same shape as the module's `SealKey`, which is assignable to it.
  */
 export interface SwHeldKey {
   readonly kid: string;
-  readonly seal: CryptoKey;
-  readonly wrap: CryptoKey;
+  readonly seal: SwHandle<'seal'>;
+  readonly wrap: SwHandle<'wrap'>;
 }
 
 /** The symmetric unwrap of §4.9, one level: the secret a wrap carries under a held key. */
 export async function unwrap(key: Pick<SwHeldKey, 'wrap'>, wrapped: Bytes, what: string, to: string, context: Bytes): Promise<Bytes> {
   if (wrapped.length < NONCE_LEN + TAG_LEN) throw new SwError('bad_length');
   const ad = concat([utf8('chorus-wrap/1'), new Uint8Array([0]), lpText(what), lpText(to), lp(context)]);
-  return aesOpen(key.wrap, wrapped.slice(0, NONCE_LEN), wrapped.slice(NONCE_LEN), ad);
+  return aesOpen(heldWrap(key), ['wrap'], wrapped.slice(0, NONCE_LEN), wrapped.slice(NONCE_LEN), ad);
+}
+
+/** The `wrap` half of a held key, with the purpose check `aesKey` makes. */
+function heldWrap(key: Pick<SwHeldKey, 'wrap'>): SwHandle<'wrap'> {
+  const wrap = key?.wrap;
+  if (!wrap || typeof wrap !== 'object' || wrap.purpose !== 'wrap') throw new SwError('bad_key');
+  return wrap;
 }
 
 /** How deeply an opened value may nest: the same number as the module's and core's (126, §3.4). */
@@ -380,7 +404,7 @@ async function openValue(padded: Bytes): Promise<unknown> {
 export async function openK(envelope: unknown, key: SwHeldKey, ad: Bytes): Promise<unknown> {
   const e = parseEnvelope(envelope);
   if (e.form !== 'k') throw new SwError('bad_envelope');
-  return openValue(await aesOpen(key.seal, e.nonce, e.ct, ad));
+  return openValue(await aesOpen(key.seal, ['seal'], e.nonce, e.ct, ad));
 }
 
 /** Open a `w` envelope: the content key under the first held audience key that unwraps (§3.5). */
@@ -408,8 +432,8 @@ async function openWraps(e: Extract<SwEnvelope, { form: 'w' }>, keys: SwHeldKey[
       }
       // a wrap that opens but carries no 32-byte content key is skipped, as core does
       if (content.length !== 32) continue;
-      const k = await importAes(await hkdfLabel(content, 'chorus/v1/seal'));
-      return openValue(await aesOpen(k, e.nonce, e.ct, context));
+      const k = await importAes(await hkdfLabel(content, 'chorus/v1/seal'), 'content');
+      return openValue(await aesOpen(k, ['content'], e.nonce, e.ct, context));
     }
   }
   throw new SwError(named ? 'open_failed' : 'no_key');
@@ -427,7 +451,7 @@ async function openParsed(e: SwEnvelope, keys: SwHeldKey[], ad: Bytes): Promise<
   if (e.form === 'k') {
     const key = keys.find((k) => k.kid === e.kid);
     if (!key) throw new SwError('no_key');
-    return openValue(await aesOpen(key.seal, e.nonce, e.ct, ad));
+    return openValue(await aesOpen(key.seal, ['seal'], e.nonce, e.ct, ad));
   }
   return openWraps(e, keys, ad);
 }
@@ -451,8 +475,8 @@ async function handleFromSecret(secret: Bytes): Promise<SwHeldKey> {
   ]);
   return {
     kid: b64url(kidBits.slice(0, 16)),
-    seal: await importAes(sealBits),
-    wrap: await importAes(wrapBits),
+    seal: await importAes(sealBits, 'seal'),
+    wrap: await importAes(wrapBits, 'wrap'),
   };
 }
 

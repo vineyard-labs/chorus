@@ -22,7 +22,6 @@ import {
   macMatches,
   nonce12,
   parseLabel,
-  pointOfPrivate,
   unwrapWith,
   verifyWith,
   wrapWith,
@@ -39,6 +38,34 @@ import { SealError } from './errors';
 export { SealError, isSealCode, SEAL_CODES } from './errors';
 export type { SealCode } from './errors';
 export type { FileSealed, FileOpenInput, FilePlan, FileChunkPlan, FileSealInput } from './file';
+
+/**
+ * An extractable PKCS#8 import, for this adapter only. A vector carries a private key as PKCS#8 and
+ * as a JWK; when it does not carry the public point, the point has to come out of the private key,
+ * and WebCrypto only offers it as an exported JWK. Nothing in the app does this: an `ExchangeKey`
+ * keeps its point beside a non-extractable handle (`device.ts`), and `./raw` is imported only by
+ * tests.
+ */
+async function importExchangePrivateExtractable(pkcs8: Bytes): Promise<CryptoKey> {
+  try {
+    return await crypto.subtle.importKey('pkcs8', pkcs8, { name: 'ECDH', namedCurve: 'P-256' }, true, [
+      'deriveBits',
+    ]);
+  } catch {
+    throw new SealError('bad_key');
+  }
+}
+
+/** The 65-byte public point of a key pair, read out of its private key's JWK (adapter only). */
+async function pointOfPrivate(key: CryptoKey): Promise<Bytes> {
+  const jwk = (await crypto.subtle.exportKey('jwk', key)) as { x?: string; y?: string };
+  if (typeof jwk.x !== 'string' || typeof jwk.y !== 'string') throw new SealError('bad_key');
+  const point = new Uint8Array(65);
+  point[0] = 0x04;
+  point.set(unb64(jwk.x), 1);
+  point.set(unb64(jwk.y), 33);
+  return point;
+}
 
 /** `HKDF-SHA256(ikm = input, salt = empty, info = label)`, 32 bytes, base64url (§4.9). */
 export async function hkdfLabel(inputB64: string, label: string): Promise<string> {
@@ -201,7 +228,10 @@ export async function eciesWrap(input: EciesWrapInput): Promise<string> {
 /** Open an ECIES wrap with the vector's PKCS#8; `bad_point` for an `E` off the curve (§4.9). */
 export async function eciesUnwrap(input: EciesUnwrapInput): Promise<string> {
   const { private_pkcs8, public_point, wrapped, what, to, context } = input;
-  const privateKey = await importExchangePrivate(unb64(private_pkcs8), public_point === undefined);
+  const privateKey =
+    public_point === undefined
+      ? await importExchangePrivateExtractable(unb64(private_pkcs8))
+      : await importExchangePrivate(unb64(private_pkcs8));
   const publicPoint = public_point === undefined ? await pointOfPrivate(privateKey) : unb64(public_point);
   const secret = await eciesUnwrapHandle({
     key: { privateKey, publicPoint },

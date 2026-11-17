@@ -122,8 +122,8 @@ describe('the keyring store', () => {
     expect(stored?.epoch).toBe(1);
     expect(stored?.key.kid).toBe(key.kid);
     // the handles survived the clone, non-extractable and usable
-    expect(stored?.key.seal.extractable).toBe(false);
-    await expect(crypto.subtle.exportKey('raw', stored!.key.seal)).rejects.toThrow();
+    expect(stored?.key.seal.key.extractable).toBe(false);
+    await expect(crypto.subtle.exportKey('raw', stored!.key.seal.key)).rejects.toThrow();
 
     const envelope = await seal({ key: stored!.key, nonce, ad, value: 'kept across a read' });
     expect(await open({ envelope, keys: [stored!.key], ad })).toBe('kept across a read');

@@ -10,9 +10,10 @@
 // Key material never leaves this module as text except where the API returns it on purpose (a key
 // id, a wrap, a MAC, a signature). Nothing logs a key, a nonce or a plaintext.
 
-import { b64, bytesEqual, concat, lp, lpText, sha256, u32be, unb64, utf8 } from './bytes';
+import { b64, bytesEqual, concat, lp, lpText, sha256, u32be, utf8 } from './bytes';
 import type { Bytes } from './bytes';
 import { SealError } from './errors';
+import type { ContentHandle, SealHandle, WrapHandle } from './handles';
 
 /** The labels of §4.9: no others exist, and none is a prefix of another. */
 export const HKDF_LABELS = [
@@ -83,39 +84,82 @@ export async function importAesKey(raw: Bytes, usages: KeyUsage[]): Promise<Cryp
 /**
  * The key an AES-256-GCM operation may use, checked before any crypto: an AES-GCM key of 256 bits,
  * never another size and never an AES-128 key WebCrypto would happily use. A wrong size is
- * `bad_length`, the code core's `crypto::key32` gives a key that is not 32 bytes; an extractable
- * key is `bad_key`, since nothing here may be able to leave the device as bytes (§4.10).
+ * `bad_length`, the code core's `crypto::key32` gives a key that is not 32 bytes; a key that cannot
+ * be used here — an extractable one (§4.10: nothing here may leave the device as bytes), or one
+ * whose usages do not cover the operation — is `bad_key`.
  */
-function aesKey(key: CryptoKey): CryptoKey {
-  const algorithm = key.algorithm as AesKeyAlgorithm;
+function gcmKey(key: CryptoKey, usage: KeyUsage): CryptoKey {
+  const algorithm = key?.algorithm as AesKeyAlgorithm | undefined;
   if (algorithm?.name !== 'AES-GCM' || algorithm.length !== 256) throw new SealError('bad_length');
   if (key.extractable) throw new SealError('bad_key');
+  if (!key.usages.includes(usage)) throw new SealError('bad_key');
   return key;
 }
 
-/** AES-256-GCM under a key handle: ciphertext with the 16-byte tag WebCrypto appends (§4.9). */
-export async function aesSeal(key: CryptoKey, nonce: Bytes, plain: Bytes, ad: Bytes): Promise<Bytes> {
-  // WebCrypto would hash a wrong-length IV rather than refuse it
-  nonce12(nonce);
-  aesKey(key);
-  if (!key.usages.includes('encrypt')) throw new SealError('bad_key');
+/**
+ * The key of a purpose handle, checked at run time: the object must say the purpose this operation
+ * takes, and its key must be usable for the usage. A handle that lost its purpose (or never had
+ * one) is refused like a handle of the wrong purpose, because a seal key used as a wrap key would
+ * write an envelope under the wrong HKDF label.
+ */
+function handleKey(handle: { purpose?: unknown; key?: unknown } | null | undefined, purposes: readonly string[], usage: KeyUsage): CryptoKey {
+  if (!handle || typeof handle !== 'object') throw new SealError('bad_key');
+  if (typeof handle.purpose !== 'string' || !purposes.includes(handle.purpose)) throw new SealError('bad_key');
+  if (!(handle.key instanceof CryptoKey)) throw new SealError('bad_key');
+  return gcmKey(handle.key, usage);
+}
+
+/** AES-256-GCM encrypt with a key already checked for its purpose and usage. */
+async function gcmSeal(key: CryptoKey, nonce: Bytes, plain: Bytes, ad: Bytes): Promise<Bytes> {
   return new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: ad, tagLength: 128 }, key, plain));
 }
 
-/** AES-256-GCM open under a key handle; any mismatch is one answer, `open_failed` (§4.9). */
-export async function aesOpen(key: CryptoKey, nonce: Bytes, sealed: Bytes, ad: Bytes): Promise<Bytes> {
-  // a wrong-length nonce or key is an argument error, never a failed open: checked outside the
-  // `try`, so `bad_length` cannot be reported as `open_failed` (core's `aes_open` takes a typed
-  // nonce and key, and the api refuses a wrong length with `bad_length` first)
-  nonce12(nonce);
-  aesKey(key);
-  if (!key.usages.includes('decrypt')) throw new SealError('bad_key');
+/** AES-GCM open with a key already checked; any mismatch is one answer, `open_failed` (§4.9). */
+async function gcmOpen(key: CryptoKey, nonce: Bytes, sealed: Bytes, ad: Bytes): Promise<Bytes> {
   try {
     return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce, additionalData: ad, tagLength: 128 }, key, sealed));
   } catch {
     // wrong key, wrong associated data or a changed byte: one answer, no oracle (§4.9)
     throw new SealError('open_failed');
   }
+}
+
+/**
+ * AES-256-GCM under a `seal` or `content` handle: ciphertext with the 16-byte tag WebCrypto appends
+ * (§4.9). A `wrap` handle is refused here.
+ */
+export async function aesSeal(handle: SealHandle | ContentHandle, nonce: Bytes, plain: Bytes, ad: Bytes): Promise<Bytes> {
+  // WebCrypto would hash a wrong-length IV rather than refuse it
+  nonce12(nonce);
+  return gcmSeal(handleKey(handle, ['seal', 'content'], 'encrypt'), nonce, plain, ad);
+}
+
+/**
+ * AES-256-GCM open under a `seal` or `content` handle; any mismatch is one answer, `open_failed`
+ * (§4.9).
+ */
+export async function aesOpen(handle: SealHandle | ContentHandle, nonce: Bytes, sealed: Bytes, ad: Bytes): Promise<Bytes> {
+  // a wrong-length nonce or key is an argument error, never a failed open: checked outside the
+  // `try`, so `bad_length` cannot be reported as `open_failed` (core's `aes_open` takes a typed
+  // nonce and key, and the api refuses a wrong length with `bad_length` first)
+  nonce12(nonce);
+  return gcmOpen(handleKey(handle, ['seal', 'content'], 'decrypt'), nonce, sealed, ad);
+}
+
+/**
+ * AES-256-GCM under a bare key that is not one of §4.10's held purposes: a file body key or an
+ * ECIES key, whose HKDF label and associated data already keep it to its one use. A held seal,
+ * wrap or content key goes through `aesSeal`/`wrapWith` instead, which check the purpose.
+ */
+export async function aesSealRaw(key: CryptoKey, nonce: Bytes, plain: Bytes, ad: Bytes): Promise<Bytes> {
+  nonce12(nonce);
+  return gcmSeal(gcmKey(key, 'encrypt'), nonce, plain, ad);
+}
+
+/** The open half of [`aesSealRaw`]; any mismatch is `open_failed`, and its lengths are checked too. */
+export async function aesOpenRaw(key: CryptoKey, nonce: Bytes, sealed: Bytes, ad: Bytes): Promise<Bytes> {
+  nonce12(nonce);
+  return gcmOpen(gcmKey(key, 'decrypt'), nonce, sealed, ad);
 }
 
 /** `wrap AD = "chorus-wrap/1" 0x00 lp(what) lp(to) lp(context)` (§4.9). */
@@ -128,9 +172,9 @@ export function owned(bytes: Bytes): Bytes {
   return new Uint8Array(bytes) as Bytes;
 }
 
-/** A symmetric wrap under a `wrap` key handle: `nonce ‖ AES-256-GCM(key, nonce, secret, wrap AD)`. */
+/** A symmetric wrap under a `wrap` handle: `nonce ‖ AES-256-GCM(key, nonce, secret, wrap AD)`. */
 export async function wrapWith(
-  key: CryptoKey,
+  handle: WrapHandle,
   nonce: Bytes,
   secret: Bytes,
   what: string,
@@ -138,23 +182,25 @@ export async function wrapWith(
   context: Bytes,
 ): Promise<Bytes> {
   nonce12(nonce);
+  const key = handleKey(handle, ['wrap'], 'encrypt');
   // the frame repeats the nonce after the ciphertext completes, so it must be this call's own copy:
   // a caller reusing its buffer in between would get a wrap that cannot be opened (F4 A2)
   const iv = owned(nonce);
   const ad = wrapAd(what, to, context);
-  return concat(iv, await aesSeal(key, iv, secret, ad));
+  return concat(iv, await gcmSeal(key, iv, secret, ad));
 }
 
 /** The secret of a symmetric wrap, as bytes: the caller decides what to do with it (§4.9). */
 export async function unwrapWith(
-  key: CryptoKey,
+  handle: WrapHandle,
   wrapped: Bytes,
   what: string,
   to: string,
   context: Bytes,
 ): Promise<Bytes> {
   if (wrapped.length < 12 + 16) throw new SealError('bad_length');
-  return aesOpen(key, wrapped.slice(0, 12), wrapped.slice(12), wrapAd(what, to, context));
+  const key = handleKey(handle, ['wrap'], 'decrypt');
+  return gcmOpen(key, wrapped.slice(0, 12), wrapped.slice(12), wrapAd(what, to, context));
 }
 
 // ---- P-256 keys ----
@@ -197,10 +243,11 @@ export async function importExchangePublic(spki: Bytes): Promise<CryptoKey> {
   }
 }
 
-/** A P-256 private key for ECDH from its PKCS#8; `bad_key` when it is not one. */
-export async function importExchangePrivate(pkcs8: Bytes, extractable = false): Promise<CryptoKey> {
+/** A P-256 private key for ECDH from its PKCS#8; `bad_key` when it is not one. Never extractable:
+ *  a private key leaves this module only as the handle that holds it (§4.10). */
+export async function importExchangePrivate(pkcs8: Bytes): Promise<CryptoKey> {
   try {
-    return await crypto.subtle.importKey('pkcs8', pkcs8, { name: 'ECDH', namedCurve: 'P-256' }, extractable, [
+    return await crypto.subtle.importKey('pkcs8', pkcs8, { name: 'ECDH', namedCurve: 'P-256' }, false, [
       'deriveBits',
     ]);
   } catch {
@@ -218,10 +265,11 @@ export async function importPointEcdh(point: Bytes): Promise<CryptoKey> {
   }
 }
 
-/** A P-256 private key for signing from its PKCS#8; `bad_key` when it is not one. */
-export async function importSigningPrivate(pkcs8: Bytes, extractable = false): Promise<CryptoKey> {
+/** A P-256 private key for signing from its PKCS#8; `bad_key` when it is not one. Never extractable,
+ *  for the same reason as [`importExchangePrivate`]. */
+export async function importSigningPrivate(pkcs8: Bytes): Promise<CryptoKey> {
   try {
-    return await crypto.subtle.importKey('pkcs8', pkcs8, { name: 'ECDSA', namedCurve: 'P-256' }, extractable, [
+    return await crypto.subtle.importKey('pkcs8', pkcs8, { name: 'ECDSA', namedCurve: 'P-256' }, false, [
       'sign',
     ]);
   } catch {
@@ -248,17 +296,6 @@ export async function pointOfPublic(key: CryptoKey): Promise<Bytes> {
 /** The canonical 91-byte SPKI of a public key. */
 export async function spkiOfPublic(key: CryptoKey): Promise<Bytes> {
   return new Uint8Array(await crypto.subtle.exportKey('spki', key));
-}
-
-/** The public point of a key pair whose private key the caller imported extractable on purpose. */
-export async function pointOfPrivate(key: CryptoKey): Promise<Bytes> {
-  const jwk = (await crypto.subtle.exportKey('jwk', key)) as { x?: string; y?: string };
-  if (typeof jwk.x !== 'string' || typeof jwk.y !== 'string') throw new SealError('bad_key');
-  const point = new Uint8Array(65);
-  point[0] = 0x04;
-  point.set(unb64(jwk.x), 1);
-  point.set(unb64(jwk.y), 33);
-  return point;
 }
 
 /** ECDH on P-256: the x coordinate of `d·Q`, 32 bytes, zero-padded on the left (§4.9). */

@@ -8,7 +8,7 @@
 
 import { b64, u32be, unb64, utf8 } from './bytes';
 import type { Bytes } from './bytes';
-import { aesOpen, aesSeal, hkdf, importAesKey, key32, sha256Text } from './crypto';
+import { aesOpenRaw, aesSealRaw, hkdf, importAesKey, key32, sha256Text } from './crypto';
 import { isPaddedLen, MAX_PADDED, pad, paddedLen, unpad } from './pad';
 import { SealError } from './errors';
 
@@ -106,7 +106,7 @@ export async function fileSeal(input: FileSealInput): Promise<FileSealed> {
   blob.set(MAGIC, 0);
   blob.set(prefix, MAGIC.length);
   for (const chunk of plan.chunks) {
-    const ct = await aesSeal(k, chunk.nonce, padded.slice(chunk.plain[0], chunk.plain[1]), MAGIC);
+    const ct = await aesSealRaw(k, chunk.nonce, padded.slice(chunk.plain[0], chunk.plain[1]), MAGIC);
     blob.set(ct, chunk.blob[0]);
   }
   return { blob: b64(blob), size: blob.length, hash: await sha256Text(blob) };
@@ -148,7 +148,7 @@ export async function fileOpen(input: FileOpenInput): Promise<string> {
   // one buffer of the padded length: a chunk count is never spread into a call
   const padded = new Uint8Array(plan.padded_len);
   for (const chunk of plan.chunks) {
-    const plain = await aesOpen(k, chunk.nonce, blob.slice(chunk.blob[0], chunk.blob[1]), MAGIC);
+    const plain = await aesOpenRaw(k, chunk.nonce, blob.slice(chunk.blob[0], chunk.blob[1]), MAGIC);
     padded.set(plain, chunk.plain[0]);
   }
   return b64(unpad(padded));
