@@ -33,7 +33,7 @@
       },
       "field": null,
       "path": "alt_text",
-      "plain": "IkEgbm90ZSKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "canonical": "IkEgbm90ZSI",
       "rule": "attached"
     },
     {
@@ -64,7 +64,7 @@
       },
       "field": null,
       "path": "file_key",
-      "plain": "IkZoM2sigAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "canonical": "IkZoM2si",
       "rule": "attached"
     },
     {
@@ -95,7 +95,7 @@
       },
       "field": null,
       "path": "filename",
-      "plain": "ImEudHh0IoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "canonical": "ImEudHh0Ig",
       "rule": "attached"
     },
     {
@@ -126,7 +126,7 @@
       },
       "field": null,
       "path": "mime",
-      "plain": "InRleHQvcGxhaW4igAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "canonical": "InRleHQvcGxhaW4i",
       "rule": "attached"
     }
   ],

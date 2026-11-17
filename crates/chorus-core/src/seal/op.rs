@@ -20,7 +20,7 @@ use super::cipher;
 use super::classes::{self, KeyRule, OpParts, OwnedCoordinates, Segment};
 use super::{ad, envelope, pad};
 
-/// One value to seal: where it lives, what its envelope binds, its associated data and its padded
+/// One value to seal: where it lives, what its envelope binds, its associated data and its
 /// plaintext (the value's canonical JSON text, §3.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Slot {
@@ -31,10 +31,10 @@ pub struct Slot {
     pub bound: Vec<(String, String)>,
     /// `seal::ad::ad` over the coordinates and the bound values (§3.3).
     pub ad: Vec<u8>,
-    /// The padded plaintext to encrypt (§3.4). `cipher::seal_k`/`seal_w` pad their own input, so a
-    /// caller that seals *these bytes* must not use them; pass the value's canonical JSON text
-    /// (or unpad this first, as the property test does).
-    pub plain: Vec<u8>,
+    /// The value's canonical JSON text, unpadded (§3.4). `cipher::seal_k` and `cipher::seal_w` pad
+    /// their input, so this is what a caller seals as it stands: `seal_k(key, nonce, &slot.ad,
+    /// &slot.canonical)`. Padding it first would pad twice, and the value would not open.
+    pub canonical: Vec<u8>,
 }
 
 /// A sealed path of this payload that holds a value, with the typed segments that resolve it and
@@ -75,8 +75,8 @@ pub fn plan(op: OpParts<'_>, created: Option<&Value>) -> Result<Vec<Slot>, Strin
         let coordinates = classes::coordinates(op, &path)?;
         let bound = classes::bound_values_opt(op.kind, op.account_id, op.payload, &path, created)?;
         let ad = ad::ad(&coordinates.borrow(), &bound).map_err(|e| e.code().to_string())?;
-        let plain = pad::pad(envelope::canonical(sealed.value).as_bytes()).map_err(|e| e.code().to_string())?;
-        slots.push(Slot { path, rule: sealed.rule, coordinates, bound, ad, plain });
+        let canonical = envelope::canonical(sealed.value).into_bytes();
+        slots.push(Slot { path, rule: sealed.rule, coordinates, bound, ad, canonical });
     }
     Ok(slots)
 }
@@ -352,16 +352,15 @@ mod tests {
     }
 
     /// Seal every slot under one key, with nonces derived from the slot's position (§3.2: the
-    /// caller supplies them). `cipher::seal_k` pads its input, so the slot's already-padded
-    /// plaintext is unpadded first (§3.4); the ciphertext then covers exactly `slot.plain`.
+    /// caller supplies them). The slot carries the value's canonical JSON text unpadded and
+    /// `cipher::seal_k` pads it once (§3.4), so the ciphertext covers exactly `slot.canonical`.
     fn seal_all(slots: &[Slot]) -> Vec<(String, Value)> {
         slots
             .iter()
             .enumerate()
             .map(|(i, slot)| {
                 let nonce = [i as u8 + 1; 12];
-                let plain = pad::unpad(&slot.plain).expect("a slot's plaintext is padded");
-                let env = cipher::seal_k(&KEY, &nonce, &slot.ad, plain).expect("a test key seals");
+                let env = cipher::seal_k(&KEY, &nonce, &slot.ad, &slot.canonical).expect("a test key seals");
                 (slot.path.clone(), env.to_value())
             })
             .collect()
@@ -379,13 +378,33 @@ mod tests {
         let paths: Vec<&str> = slots.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(paths, vec!["entities", "quote.entities", "quote.text", "text"]);
         assert!(slots[0].ad.starts_with(b"chorus-seal/1\0"));
-        assert_eq!(slots[0].plain, pad::pad(b"[]").unwrap());
+        // the slot's plaintext is the canonical text itself, not a padded copy of it: `seal_k`
+        // pads once, and the round trip below proves these bytes are the ones a caller seals
+        assert_eq!(slots[0].canonical, b"[]");
+        assert!(!pad::is_padded_len(slots[0].canonical.len() as u64));
         let sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
         assert!(envelope::looks_sealed(&sealed["text"]));
         assert_eq!(sealed["channel_id"], json!("ch1"));
         assert!(check("message.send", &sealed).is_empty(), "{:?}", check("message.send", &sealed));
         let opened = open(parts("message.send", "space:s1", Some("msg1"), &sealed), None, resolve_all).unwrap();
         assert_eq!(opened, payload);
+    }
+
+    /// The value a slot carries is exactly what a caller hands the cipher: seal `slot.canonical`
+    /// with `cipher::seal_k`, put it back with `finish` and `open` reads the value again. A padded
+    /// slot would be padded a second time here and `open` would fail on every field.
+    #[test]
+    fn a_slot_seals_as_it_stands() {
+        let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[]});
+        let slots = plan(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap();
+        let text = slots.iter().find(|s| s.path == "text").unwrap();
+        assert_eq!(text.canonical, br#""hi""#);
+        let env = cipher::seal_k(&KEY, &[7; 12], &text.ad, &text.canonical).unwrap();
+        // the ciphertext is one padded length over the canonical text (§3.4)
+        assert!(pad::is_padded_len((env.ct.len() - envelope::TAG_LEN) as u64));
+        assert_eq!(cipher::open(&env, cipher::held_in(&[KEY]), &text.ad).unwrap(), text.canonical);
+        let sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+        assert_eq!(open(parts("message.send", "space:s1", Some("msg1"), &sealed), None, resolve_all).unwrap(), payload);
     }
 
     #[test]
@@ -477,8 +496,7 @@ mod tests {
         let b = [0x44u8; 32];
         let audiences =
             [cipher::Audience { key: &a, wrap_nonce: &[7; 12] }, cipher::Audience { key: &b, wrap_nonce: &[8; 12] }];
-        let env = cipher::seal_w(&[0x55; 32], &[9; 12], &audiences, &slots[0].ad, pad::unpad(&slots[0].plain).unwrap())
-            .unwrap();
+        let env = cipher::seal_w(&[0x55; 32], &[9; 12], &audiences, &slots[0].ad, &slots[0].canonical).unwrap();
         let sealed = finish("pref.set", &payload, &[(slots[0].path.clone(), env.to_value())]).unwrap();
         assert!(check("pref.set", &sealed).is_empty());
         for key in [a, b] {

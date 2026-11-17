@@ -31,7 +31,7 @@
       },
       "field": null,
       "path": "entities",
-      "plain": "W12AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "canonical": "W10",
       "rule": "item"
     },
     {
@@ -60,7 +60,7 @@
       },
       "field": null,
       "path": "tags",
-      "plain": "WyJqb3VybmFsIl2AAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "canonical": "WyJqb3VybmFsIl0",
       "rule": "item"
     },
     {
@@ -89,7 +89,7 @@
       },
       "field": null,
       "path": "text",
-      "plain": "IlN1biB0aHJvdWdoIHRoZSBibGluZHMuIoAAAAAAAAA",
+      "canonical": "IlN1biB0aHJvdWdoIHRoZSBibGluZHMuIg",
       "rule": "item"
     },
     {
@@ -118,7 +118,7 @@
       },
       "field": null,
       "path": "title",
-      "plain": "IlN1biKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "canonical": "IlN1biI",
       "rule": "item"
     }
   ],

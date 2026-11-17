@@ -37,7 +37,7 @@
       },
       "field": null,
       "path": "entities",
-      "plain": "W3sibGVuZ3RoIjo3LCJvZmZzZXQiOjAsInR5cGUiOiJib2xkIn1dgA",
+      "canonical": "W3sibGVuZ3RoIjo3LCJvZmZzZXQiOjAsInR5cGUiOiJib2xkIn1d",
       "rule": "space"
     },
     {
@@ -76,7 +76,7 @@
       },
       "field": null,
       "path": "quote.entities",
-      "plain": "W12AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "canonical": "W10",
       "rule": "space"
     },
     {
@@ -115,7 +115,7 @@
       },
       "field": null,
       "path": "quote.text",
-      "plain": "Ik1vcm5pbmcigAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "canonical": "Ik1vcm5pbmci",
       "rule": "space"
     },
     {
@@ -150,7 +150,7 @@
       },
       "field": null,
       "path": "text",
-      "plain": "Ik1vcm5pbmcsIGFsbC4igAAAAAAAAAAAAAAAAAAAAAA",
+      "canonical": "Ik1vcm5pbmcsIGFsbC4i",
       "rule": "space"
     }
   ],

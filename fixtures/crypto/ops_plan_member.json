@@ -21,7 +21,7 @@
       },
       "field": null,
       "path": "description",
-      "plain": "IlF1aWV0IG1vcm5pbmdzLiKAAAAAAAAAAAAAAAAAAAA",
+      "canonical": "IlF1aWV0IG1vcm5pbmdzLiI",
       "rule": "private"
     },
     {
@@ -40,7 +40,7 @@
       },
       "field": null,
       "path": "description_entities",
-      "plain": "W12AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "canonical": "W10",
       "rule": "private"
     },
     {
@@ -59,7 +59,7 @@
       },
       "field": "visibility",
       "path": "display_name",
-      "plain": "IkthaSKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "canonical": "IkthaSI",
       "rule": "audience"
     },
     {
@@ -78,7 +78,7 @@
       },
       "field": "field_visibility.name",
       "path": "name",
-      "plain": "IkthaSKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "canonical": "IkthaSI",
       "rule": "audience"
     }
   ],

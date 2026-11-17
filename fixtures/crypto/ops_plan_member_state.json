@@ -16,7 +16,7 @@
       },
       "field": "audience",
       "path": "value.sealed",
-      "plain": "ImVudjkigAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "canonical": "ImVudjki",
       "rule": "audience"
     }
   ],

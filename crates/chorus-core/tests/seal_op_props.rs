@@ -343,9 +343,8 @@ fn seal_all(slots: &[chorus_core::seal::op::Slot]) -> Vec<(String, Value)> {
         .enumerate()
         .map(|(i, slot)| {
             let nonce = [i as u8 + 1; 12];
-            // `cipher::seal_k` pads its input, so the slot's padded plaintext is unpadded first
-            let plain = pad::unpad(&slot.plain).expect("a slot's plaintext is padded");
-            let env = cipher::seal_k(&key(slot.rule), &nonce, &slot.ad, plain).expect("a test key seals");
+            // the slot carries the canonical text unpadded; `cipher::seal_k` pads it once
+            let env = cipher::seal_k(&key(slot.rule), &nonce, &slot.ad, &slot.canonical).expect("a test key seals");
             (slot.path.clone(), env.to_value())
         })
         .collect()
@@ -411,7 +410,7 @@ fn the_generator_produces_sealed_paths() {
     assert!(paths.contains(&"text"), "{paths:?}");
     assert!(paths.contains(&"poll.options.e0.text"), "{paths:?}");
     assert!(!slots.is_empty());
-    // and the plan's AD and padded plaintext are usable as they stand
+    // and the plan's AD and canonical plaintext are usable as they stand
     assert!(slots[0].ad.starts_with(b"chorus-seal/1\0"));
-    assert!(pad::is_padded_len(slots[0].plain.len() as u64));
+    assert!(!pad::is_padded_len(slots[0].canonical.len() as u64), "the slot must not be padded");
 }

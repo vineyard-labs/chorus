@@ -37,7 +37,7 @@
       },
       "field": null,
       "path": "entities",
-      "plain": "W12AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "canonical": "W10",
       "rule": "space"
     },
     {
@@ -72,7 +72,7 @@
       },
       "field": null,
       "path": "text",
-      "plain": "Ik1vcm5pbmcsIGFsbCEigAAAAAAAAAAAAAAAAAAAAAA",
+      "canonical": "Ik1vcm5pbmcsIGFsbCEi",
       "rule": "space"
     }
   ],
