@@ -566,7 +566,8 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   `"chorus/v1/account-private"`), `Ringₑ` (seals the account's own key material,
   `"chorus/v1/keyring"`), `Kmacₑ` (the account's MAC key, `"chorus/v1/account-mac"`, §4.11).
 - A new root epoch starts at: setup (1), signing a device out, revoking a content token,
-  recovery when the old devices are signed out, and a reset (§5.9). Its record carries `prev`:
+  recovery when the old devices are signed out, making a new recovery code on its own (§5.7, "A
+  new code at any time"), and a reset (§5.9). Its record carries `prev`:
   `RKₑ₋₁` wrapped under `RKₑ`, so the newest root opens every older one, and its **statement**
   (§4.9): the account, epoch, `kid(RKₑ)`, `p = kid(Pₑ)`, both public keys, the reason and `at`, the
   HLC the writing device gives the record (stated in the payload, so it is covered). Three
@@ -575,9 +576,12 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   only at epoch 1 or a reset); and `mac` under `Kmacₑ`, which the account's own devices check with
   the root they hold (§4.7). `mac` also covers, after the statement, the root's roster and its
   `revoked` (below, §4.9); other accounts never see those, so `self` and `chain` don't.
-- **Revoking changes.** A root change with reason `signout`, `token` or `recovery`, or a `reset`
-  that the person has accepted (§4.7), is a **revoking** change: something that held the old root
-  (a device, a token) no longer may. Every rule below that rotates another key because a member
+- **Revoking changes.** A root change with reason `signout`, `token`, `recovery` or `code`, or a
+  `reset` that the person has accepted (§4.7), is a **revoking** change: something that held the
+  old root (a device, a token, a recovery code key) no longer may. A new code made on its own
+  (`code`) is one because the code it retires held every root up to it and the person may be
+  making it because that paper is lost or seen; so other accounts treat it as they treat a
+  sign-out. Every rule below that rotates another key because a member
   account's root changed (§4.3, §4.4, §4.5) rotates on a revoking change and on no other.
 - **The roster.** The names a root is wrapped to in its `wraps`, each with the id of the key its
   wrap is addressed to, are that root's **roster** (`key.root.roster`, §4.8): `device:<id>` with
@@ -622,12 +626,14 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   holding its newest root, except by losing the device that holds it; then recovery (§5.7).
 - **A root change the person asks for is one proposal, refused if another wins.** Signing a
   device out (§5.6, with a new recovery code if chosen, step 6), signing the other devices out
-  after a recovery (§5.7 step 5), a reset (§5.9) and, in stage 4, revoking a content token are
+  after a recovery (§5.7 step 5), making a new recovery code on its own (§5.7, "A new code at any
+  time"), a reset (§5.9) and, in stage 4, revoking a content token are
   each one `key.root` op, the **proposal**, made when the person confirms the change and recorded
   on the device before anything is pushed: the op as it will be pushed (its epoch e + 1, kid and
-  `mac` fixed), its **base** (the root e it is built on: that root's epoch, kid and `mac`), the
-  new root's keys, and the sessions to end. A recovering device also keeps the recovery secret it
-  opened (§5.7 step 3). The code's secret is not kept: the new code key is inside the proposal,
+  `mac` fixed), its **base** (the root e it is built on: that root's epoch, kid and `mac`; none
+  for setup and a reset, which have no `prev`), the new root's keys, and the sessions to end. A
+  recovering device keeps the recovery secret it opened by §5.7 step 4's rule, beside its
+  proposal but not part of it. The code's secret is not kept: the new code key is inside the proposal,
   wrapped under `Krec` (§4.9), and the paper is the person's. A device has at most one proposal
   that is not yet settled (below); while it has one it shows that one as waiting and offers no
   other root change, with two exceptions. One that was never pushed can be cancelled: when the
@@ -654,14 +660,16 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   - **discarded**: the root of e + 1 on a chain the device adopts (by `prev` from a wrap to
     itself, by a recovering device's wrap to the recovery key, or by an approval) is another
     record, one that checks out (below); or an approval drops the proposal's base (below), so it
-    can never be on the device's chain (its `mac` covers its base's).
+    can never be on the device's chain (its `mac` covers its base's); or, for a proposal with no
+    base (setup, a reset), an approval onto a chain that does not carry that exact root (below);
+    or the person cancels it (one never pushed, above) or starts a reset over (§5.9 step 3).
 
   An answer of `conflict`, or another record shown at e + 1 that the device has not adopted,
   settles nothing. On an honest server it means another device's change was applied first; but a
   push repeated after a restart or a timeout meets `conflict` when its own record is already
   applied, and a lying server can answer `conflict` to a proposal it applied. So after `conflict`
   the device stops pushing the proposal and keeps all of it (the new root's keys, the sessions to
-  end, a recovering device's secret), ends no session, and tells the person: "Another of your
+  end), ends no session, and tells the person: "Another of your
   devices may have changed this account's keys at the same moment. Signing out <device> is not
   confirmed yet." (with a new code: "… Keep both recovery codes, the new one and the one before
   it."). Then it takes the record at e + 1 as any device takes a newer root (below),
@@ -735,7 +743,7 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
     even after a device is renamed or gone); for a new code, the code key's rid and kid; whether
     it was pushed (recorded before the first push); its fact (unsettled, applied or discarded);
     and, for an applied one with a new code, whether it is confirmed. The secret part (the new root's
-    keys, a recovering device's secret) is kept only while the proposal is unsettled: applied,
+    keys) is kept only while the proposal is unsettled: applied,
     the keys are the device's root like any adopted root's; discarded, they are forgotten. The
     receipt outlives the fact, because an approval can still find a discarded proposal on the
     real chain, or drop an applied one (below), and the receipt is what the device compares and
@@ -790,7 +798,9 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   covering the `mac` of the record it walks to next, and the walk ends at exactly the root it
   holds: the same epoch, kid and `mac` as the device's own copy. Then it adopts c, and with it every root
   between; it needs no wrap of those. A recovering device, while it keeps the recovery secret it
-  opened (§5.7 steps 4 and 5), takes a newer root the same way by a wrap to the recovery key.
+  opened (§5.7 step 4), takes a newer root the same way by a wrap to the recovery key; a root it
+  holds only that way it is not a holder of as a device, so before anything else it writes its own
+  `key.device` and wrap under it (§5.7 step 4).
 - **Only an adopted root pins its epoch.** A device knows each root it has adopted since the last
   reset by its epoch, kid and `mac` (what it keeps: "A device's first root", below), reads a root's
   roster and `revoked` only from its own copy, and never adopts another record of an epoch it has
@@ -866,8 +876,8 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
     again?" (yes is a new sign-out, §5.6, even when that device's session has already ended). A
     code key a dropped root added that the approved chain's newest root does not hold: "The
     recovery code made on this device on <date> is not in use: throw it away. Keep the code you
-    had before it, or the one made since on another device. A new one is offered at your next
-    sign-out." (§5.6 step 6, where it is then on by default). A code key (`recovery:<rid>`) a
+    had before it, or the one made since on another device. If you no longer have that one, make
+    a new one now in Settings." (§5.7, "A new code at any time"). A code key (`recovery:<rid>`) a
     dropped root revoked and the approved chain did not is the code before it, still in use: it
     is not a sign-out and gets no prompt of its own, only the "keep the code you had before it" of
     the message before. A content token (`token:<id>`) a dropped root revoked is stage 4's to
@@ -876,15 +886,20 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
     unsettled one is applied if the approved chain's root of its epoch is the proposal; it is
     discarded, never pushed again, and the person told, if the replacement dropped its base (a
     proposal built on a dropped root can never be on the approved chain) or the approved chain
-    has another root at its epoch; it stays unsettled only if its base is on the approved chain
+    has another root at its epoch. One with no base (setup's, a reset) is applied only if the
+    approved chain carries that exact root (same epoch, kid and `mac`) and is discarded by the
+    approval otherwise, whatever epochs the approved chain reaches: a reset at epoch 3 left
+    unsettled when the person approves the device onto a chain of roots 1 and 2 found on an old
+    device is never pushed after the release, so it can never start over the chain the device
+    has just joined, and its code is void (§5.9 step 3). Any other stays unsettled only if its base is on the approved chain
     and that chain ends below its epoch (pushed again once released if it was never answered,
     else waiting for the root of its epoch). One recorded as discarded that is on the approved
     chain (same epoch, kid and `mac`) was applied after all: the device records that, ends the
     sessions its receipt lists, and tells the person ("Signing out <device> on <date> was done
     after all."). With a new code, what it says depends on the approved chain's newest root: if
     that root still holds the code's rid, "The recovery code made on this device on <date> is in
-    use after all: keep it. If you no longer have it, a new one is offered at your next
-    sign-out." (§5.6 step 6, where it is then on by default); if a later root revoked it, "The
+    use after all: keep it. If you no longer have it, make a new one now in Settings." (§5.7, "A
+    new code at any time"); if a later root revoked it, "The
     recovery code made on this device on <date> was replaced since by a newer one: keep that
     one." Every proposal with a new code that the approved chain carries, whatever it was
     recorded as, is confirmed by the approval (above: the approver holds that chain), and the
@@ -958,7 +973,8 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   code's. Devices keep only the public halves. A recovery key holds roots as a device does: by
   being in a roster or an addition, so every later root is wrapped to it until a root revokes it.
   Neither rotates when devices change. A recovery key made together with a root (at setup, at a
-  reset, a new code chosen at a sign-out) travels inside that root's record, in its `recovery`
+  reset, a new code chosen at a sign-out, a new code made on its own with reason `code`) travels
+  inside that root's record, in its `recovery`
   list (§4.8), so no stop leaves a root whose recovery record is missing. In stage 1 a code key is
   only ever made with a root, so it is in every later roster until a root revokes it; one made at
   any other time (a split among friends, stage 4) is its own `key.recovery`, an addition under the
@@ -1170,7 +1186,7 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 
 | Kind (scope) | Payload | Row key | Server checks |
 | --- | --- | --- | --- |
-| `key.root` (account) | `{epoch, kid, p, exchange_public, exchange_private, sign_public, sign_private, reason, at, prev, chain, self, mac, wraps, roster, revoked, recovery}`; `wraps` = a wrap list (§4.9) of `[to, c]`, the new root wrapped to each name of its roster (§4.2: the previous root's roster and the additions under it the writing device verified, less what is revoked; at setup the writing device and the code key; at a reset N and its new code key); later recipients get a `key.wrap`; `roster` = a JSON array of pairs `[to, kid]`, one per `wraps` entry, with the same `to` in the same order, `kid` the 22-character id of the key that entry's wrap is addressed to: kid(seal key) for `device:<id>`, kid(public) for `recovery:<rid>`, kid(`TK`) for `token:<id>`; `revoked` = the names this change retires (`device:<id>`, `token:<id>`, `recovery:<rid>`), sorted by ASCII text with none twice, empty at setup; `recovery` = the `key.recovery` payloads made with this root (§4.2), each whole with its own `mac` and with `epoch` equal to this record's, sorted by `rid`'s ASCII text, empty when none; `p` = kid(`Pₑ`), so the server can tell the account's current private key (§8.2); the public halves are SPKI; the private halves PKCS#8 wrapped under `Ringₑ`; `reason` ∈ `setup`, `signout`, `token`, `recovery`, `reset`; `at` = the writing device's HLC for the record (26 characters, equal to the op's own HLC when written); `prev` = `RKₑ₋₁` wrapped under `RKₑ`; `self` = signature by `Gₑ` (§4.9, `root-self`); `chain` = signature by `Gₑ₋₁` (`root`); `mac` under `Kmacₑ` (`root`: the root fields, then `roster`, then `revoked`, then the `mac` of the root below, empty at epoch 1 or a `reset`); `prev` and `chain` null only at epoch 1 or `reset`; devices check the record as §4.2 says ("A root record checks out") and refuse it otherwise | epoch | `epoch` = latest + 1, else `conflict` (first wins); `p` 22 characters, projected as (account, epoch) → private kid; both SPKIs parse as P-256; `at` a valid HLC; `self` present with `self.e` = `epoch`; `prev` and `chain` both null if and only if `epoch` = 1 or `reason` = `reset`, otherwise both set with `chain.e` = `epoch` − 1; `mac` 43 characters; `wraps` has its own checks, not `key.wrap`'s: sorted by `to` with no `to` twice; each `c` 167 characters for `device:` and `recovery:`, 80 for `token:`; each `device:<id>` an active device of the account with a registered seal key; each `token:<id>` a live content token of the account; each `recovery:<rid>` the rid of an existing `key.recovery` of the account or of an entry of this record's `recovery`; no `to` that `revoked` names; nothing requires the root's own kid to be applied already; `roster` has exactly the `to` of `wraps`, in the same order, each `kid` 22 characters, a device's equal to kid of its registered seal key and a recovery key's to kid of its record's `public`; `revoked` sorted with none twice, each name a device, content token or recovery rid of the account; each `recovery` entry passes `key.recovery`'s checks except that its `epoch` must equal this record's (not an applied root), has a rid no record has used, is named in `wraps`, and is projected as that account's `key.recovery`; sizes; marks the account's unredeemed link invites `expired` (§5.2 step 6). |
+| `key.root` (account) | `{epoch, kid, p, exchange_public, exchange_private, sign_public, sign_private, reason, at, prev, chain, self, mac, wraps, roster, revoked, recovery}`; `wraps` = a wrap list (§4.9) of `[to, c]`, the new root wrapped to each name of its roster (§4.2: the previous root's roster and the additions under it the writing device verified, less what is revoked; at setup the writing device and the code key; at a reset N and its new code key); later recipients get a `key.wrap`; `roster` = a JSON array of pairs `[to, kid]`, one per `wraps` entry, with the same `to` in the same order, `kid` the 22-character id of the key that entry's wrap is addressed to: kid(seal key) for `device:<id>`, kid(public) for `recovery:<rid>`, kid(`TK`) for `token:<id>`; `revoked` = the names this change retires (`device:<id>`, `token:<id>`, `recovery:<rid>`), sorted by ASCII text with none twice, empty at setup; `recovery` = the `key.recovery` payloads made with this root (§4.2), each whole with its own `mac` and with `epoch` equal to this record's, sorted by `rid`'s ASCII text, empty when none; `p` = kid(`Pₑ`), so the server can tell the account's current private key (§8.2); the public halves are SPKI; the private halves PKCS#8 wrapped under `Ringₑ`; `reason` ∈ `setup`, `signout`, `token`, `recovery`, `code` (a new recovery code made on its own, §5.7), `reset`; `at` = the writing device's HLC for the record (26 characters, equal to the op's own HLC when written); `prev` = `RKₑ₋₁` wrapped under `RKₑ`; `self` = signature by `Gₑ` (§4.9, `root-self`); `chain` = signature by `Gₑ₋₁` (`root`); `mac` under `Kmacₑ` (`root`: the root fields, then `roster`, then `revoked`, then the `mac` of the root below, empty at epoch 1 or a `reset`); `prev` and `chain` null only at epoch 1 or `reset`; devices check the record as §4.2 says ("A root record checks out") and refuse it otherwise | epoch | `epoch` = latest + 1, else `conflict` (first wins); `reason` one of the six above; `p` 22 characters, projected as (account, epoch) → private kid; both SPKIs parse as P-256; `at` a valid HLC; `self` present with `self.e` = `epoch`; `prev` and `chain` both null if and only if `epoch` = 1 or `reason` = `reset`, otherwise both set with `chain.e` = `epoch` − 1; `mac` 43 characters; `wraps` has its own checks, not `key.wrap`'s: sorted by `to` with no `to` twice; each `c` 167 characters for `device:` and `recovery:`, 80 for `token:`; each `device:<id>` an active device of the account with a registered seal key; each `token:<id>` a live content token of the account; each `recovery:<rid>` the rid of an existing `key.recovery` of the account or of an entry of this record's `recovery`; no `to` that `revoked` names; nothing requires the root's own kid to be applied already; `roster` has exactly the `to` of `wraps`, in the same order, each `kid` 22 characters, a device's equal to kid of its registered seal key and a recovery key's to kid of its record's `public`; `revoked` sorted with none twice, each name a device, content token or recovery rid of the account; each `recovery` entry passes `key.recovery`'s checks except that its `epoch` must equal this record's (not an applied root), has a rid no record has used, is named in `wraps`, and is projected as that account's `key.recovery`; sizes; marks the account's unredeemed link invites `expired` (§5.2 step 6). |
 | `key.wrap` (account) | `{kid, to, c}`; `to` = `device:<id>`, `recovery:<rid>` or `token:<id>`. A device approved by its code gets its first wrap inside its `key.device` (`approval`), never as a `key.wrap` | `kid\|to` | `kid` is one of the account's applied roots; the device is the account's, active, and has a `key.device` record or is named in the roster of an applied root (the setup device and a reset's device have no `key.device`, §4.2; the server can't check a MAC; devices do); the recovery or token exists; `c` is 167 (ECIES) or 80 (symmetric) characters. |
 | `key.device` (account) | `{device_id, epoch, seal_public, link?, approval?, mac}`; `mac` under `Kmac` of `epoch` (§4.9, `device`); `link` (§4.9, `chorus-linked/1`) only on the record a device that redeemed a Link writes for itself; `approval` = `{c, proof}` only on the record a device writes for a device it approved by its code (§5.1 step 7): `c` the root of `epoch` wrapped to `seal_public` (the device row of §4.9's wraps), `proof` (§4.9); neither covered by `mac` | device | Active device of the account; `seal_public` equals its registered `seal_key`; `epoch` is an applied root; `mac` 43 characters; `link`, if present, 43 characters and the author is the device itself; `approval`, if present, `c` 167 characters, `proof` 43, the author another device of the account, and it is projected as that device's `key.wrap` of the root of `epoch` (with its `proof`), which devices read it as too. |
 | `key.recovery` (account) | `{rid, kind: code \| shares, public, private, threshold?, holders?, epoch, mac}`; `private` = the recovery secret of §4.9 (the framed private half and anchor, `"chorus-recovery-key/1"`), wrapped under `Krec` or `Kf`, never a bare PKCS#8; `mac` under `Kmac` of `epoch` (`recovery`); its own record only when made apart from a root, else carried in that `key.root`'s `recovery` (§4.2) | `rid` (records never overwrite each other; a root's `revoked` retires one, §4.2) | P-256 public; `private` well formed; shares: 2 ≤ threshold ≤ holders ≤ 10, each holder an account (§5.8); `epoch` an applied root; `mac` 43 characters. |
@@ -1746,8 +1762,9 @@ once per sign-out.
    its setup (the root's keys and the receipt), seals nothing, tells the person "Encryption may
    already have been turned on from another device. Approve this device from it. Keep the recovery
    code shown here until then.", and asks to be approved (step 7). The approved chain settles it:
-   its root of epoch 1 is D's setup (applied: D adopts the chain and says the code is in use) or
-   another (discarded: D forgets the setup and says "Encryption was turned on from another
+   it carries D's setup root (applied: D adopts the chain and says the code is in use) or it does
+   not, having another root at epoch 1 or starting at a reset above it (discarded, as any proposal
+   with no base, §4.2: D forgets the setup and says "Encryption was turned on from another
    device. The recovery code shown here is not in use: throw it away."). A lying server can keep
    D waiting; it cannot make D drop a setup that was applied.
 5. The server, applying it, sets `account.sealed_at` and `needs = [seal1]` (§9.1). From then on
@@ -1946,8 +1963,8 @@ once per sign-out.
    records its own proposal discarded though the real chain may carry it, and tells the person a
    new code made with it is not in use. The approval that later puts D1 on the real chain finds
    the proposal there, ends its sessions and says the code is in use after all (§4.2); a paper the
-   person already threw away is not brought back, and until the next sign-out makes a new code
-   the account has no code that works. The device checks the
+   person already threw away is not brought back, and until the person makes a new code (in
+   Settings, §5.7, "A new code at any time", or at a sign-out) the account has no code that works. The device checks the
    false root out, adopts it and seals the account's private data under its `P`, which D3 knows.
    It does so until the server shows it any root record of the account it cannot place on that
    chain (§4.2, "A root the device cannot place"): a genuine root at an epoch it has adopted,
@@ -1986,32 +2003,65 @@ once per sign-out.
    by a newer one" and adopts nothing. A `reset` root newer than the root so reached means the
    same: a reset revokes every earlier recovery key (§5.9).
 4. It adds itself under that root: `key.device` for itself and a `key.wrap` to itself (§4.2). It
-   is then the device that added itself. Until that `key.device` is applied it keeps the recovery
-   secret it opened, and takes a newer root by a wrap to the recovery key as by a wrap to itself
-   (§4.2): a rotation made meanwhile by a device that had not seen it is wrapped to the code key,
-   which is in every roster until a root revokes it, so the device moves to that root and writes
-   its `key.device` and wrap under it instead, never stopped as left out. A rotation that revokes
-   the code (a new one made at a sign-out) leaves it out: the code it used was replaced, and it is
-   approved with a code or recovers with the new one. Once its `key.device` is applied, if a
+   is then the device that added itself. The recovery secret it opened in step 3 follows one
+   rule: the device keeps it until both its own `key.device` under the newest root it holds is
+   applied and step 5 is applied or declined, and then erases it; it is kept no longer, because
+   it opens every root wrapped to the code key until a root revokes that key. While the device
+   keeps it, it takes a newer root by a wrap to the recovery key as by a wrap to itself (§4.2): a
+   rotation made by a device that had not seen it is wrapped to the code key, which is in every
+   roster until a root revokes it. A root it takes only that way (no wrap to the device, and no
+   addition of it under that root) it does not hold as a device yet: before anything else it
+   writes its `key.device` and its wrap under that root, as above, and it makes no proposal until
+   that `key.device` is applied; then it holds the root as an applied addition (§4.2, "A
+   rotation"). So while it has the secret it is never stopped as left out, and never ends up
+   neither in a roster nor an addition with no way to add itself. A rotation that revokes the code
+   (a new one made at a sign-out or on its own) leaves it out: the code it used was replaced, and
+   it is approved with a code or recovers with the new one. Once it has erased the secret, if a
    rotation it had not seen leaves it out, it is approved with a code or recovers again.
 5. It asks "Sign out your other devices?" (on by default after an admin invite, when they are
-   presumably lost); yes, once step 4's `key.device` is applied (so the device is an addition
-   under its root and in the new roster, §4.2), runs §5.6 steps 1, 2 and 6 with `reason: recovery`, so recovery ends
+   presumably lost); yes, once it holds its newest root as an applied addition (step 4, so it is
+   in the new roster, §4.2), runs §5.6 steps 1, 2 and 6 with `reason: recovery`, so recovery ends
    with a new root whose roster is this device, the recovery keys and the devices not signed
-   out (stages 2 and 3 add their steps). It is one proposal (§4.2), with the opened recovery
-   secret kept beside it, beyond step 4, while the proposal is unsettled. The device ends no session before its
-   own root is applied, so it never signs out a device that holds a root newer than its own. A
-   `conflict` leaves the proposal unsettled (§4.2): the device signs nobody out, takes the root of
-   that epoch by a wrap to itself or to the recovery key, or else asks to be approved, and the
-   chain it so adopts settles the proposal. If it is discarded, §4.2's rule for a discarded
-   proposal is the whole of what happens: it signs nobody out and tells the person that signing
-   out the other devices was not done.
+   out (stages 2 and 3 add their steps). It is one proposal (§4.2); the recovery secret stays
+   beside it by step 4's rule, not as part of it. The device ends no session before its own root
+   is applied, so it never signs out a device that holds a root newer than its own. A `conflict`
+   leaves the proposal unsettled (§4.2): the device signs nobody out, takes the root of that epoch
+   by a wrap to itself or to the recovery key (by the recovery key alone: its `key.device` and
+   wrap under it first, step 4), or else asks to be approved, and the chain it so adopts settles
+   the proposal. If it is discarded, §4.2's rule for a discarded proposal is the whole of what
+   happens to it: the device signs nobody out and tells the person that signing out the other
+   devices was not done. Then it asks this step's question again, and runs a yes once its
+   `key.device` under the root it now holds is applied; a no declines step 5. If the winner was
+   wrapped only to the recovery key, the device has its secret still (step 4), so it can write
+   that `key.device`; it is never left outside the new roster with nothing to add itself by.
 
 What the anchor doesn't stop: a device signed out after the code was made still holds a signing
 key of the chain, so with the operator (which withholds the real later roots) it could give a
 recovering device a forged continuation. Hence §5.6 step 6. A replaced code or split is retired
 by the root it is made with, or by the next root (§4.2). After an approved reset (§5.9) the old
 recovery keys get no more wraps and new ones are made, anchored at the reset.
+
+**A new code at any time** (D-337). The person can make a new recovery code whenever they like,
+not only at a sign-out: Settings → Devices → "Recovery code" → "Make a new recovery code". It is
+in Basic (DESIGN.md §6, row 7 Devices, gains it with E2), against the rule that an unsure option is
+Advanced, because the device itself sends the person there when a code is lost or void (§4.2), a
+person whose paper is lost or was seen has no other way to a working code, and it is one button
+with nothing to set. A device that holds the newest root as a roster name or an applied addition
+(§4.2, "A rotation") and has no unsettled proposal (else it shows that one as waiting) draws the
+next root e + 1 and the new code anchored at it (§4.9), shows the code and a printable page, and
+has the person type back two groups, as at setup (§5.1 step 3); nothing is written before. Then it
+records the proposal (§4.2) and pushes it alone: `key.root {reason: code, prev, chain, self, mac,
+wraps, roster, revoked, recovery}`, its roster the previous root's plus the additions under it the
+device has verified, less what it revokes, plus the new code key; `revoked` naming every other
+code key (§4.2); `recovery` holding the new `key.recovery {kind: code}`; no device revoked and no
+session to end. It is settled like every proposal (§4.2): unsettled, "Your new recovery code is not
+confirmed yet. Keep both recovery codes."; discarded, "Another of your devices changed this
+account's keys at the same moment. The new recovery code was not made: throw it away and keep the
+one before it. Make a new one again if you still want one."; applied, the messages of D-336 ("The
+new recovery code is in use. Keep your previous recovery code as well until another of your
+devices has caught up.", and once confirmed "… You can now throw away the one before it."; on an
+account with one device, keep both). It is a revoking change (§4.2), so stages 2 and 3 rotate on it
+as on a sign-out. A split among friends is not touched (stage 4, §5.8).
 
 ### 5.8 Recovery with friends (default any 2 of 3)
 
@@ -2089,13 +2139,22 @@ on it.
    nobody out and says "Another of your devices may have changed this account's keys at the same
    moment, so starting over is not confirmed. Keep the recovery code shown here for now. If you
    still have that device, approve this one from it; otherwise start over again." An approval
-   settles it as any proposal (§4.2): discarded if the approved chain has another root at that
-   epoch (the code is void: "The recovery code shown here is not in use: throw it away."),
-   applied if it has this one. Starting over again is the exception to one unsettled proposal at a
-   time: it draws everything afresh, at the newest applied epoch plus one, with a new code, as a
-   new proposal; the earlier reset's keys are forgotten and its receipt kept. Once the new reset
-   is applied the earlier one's code is void either way (a newer reset leaves it no root to reach,
-   §5.7 step 3) and N says so. The account's root, roster and recovery end there. A split
+   settles it as a proposal with no base (§4.2): applied only if the approved chain carries this
+   exact reset root (same epoch, kid and `mac`); discarded otherwise, whatever the approved chain
+   reaches, including a lower chain (an old device's roots 1 and 2 when the reset was at 3): the
+   code is void ("The recovery code shown here is not in use: throw it away."), nobody is signed
+   out, and the reset is never pushed after the release, so it can never start over the chain N
+   has just been approved onto. Starting over again is the exception to one unsettled proposal at
+   a time: N first records the earlier reset discarded (§4.2), then draws everything afresh, at
+   the newest applied epoch plus one, with a new code, as a new proposal. The earlier reset's keys
+   are forgotten; its receipt, none of it secret (its epoch, kid and `mac`, the old devices it
+   would sign out, its code's rid and the date and device label), is kept, so that only an
+   approval can ever find it applied: a record of it the server shows later, or an answer about
+   it, settles nothing about a proposal recorded discarded, and N never needs its keys (an
+   approval onto a chain that carries it gives N that chain from the approved root, and N then
+   ends the old devices' sessions from the receipt and says whether its code is in use, §4.2).
+   N says the earlier code is void once the new reset is applied (a newer reset leaves it no root
+   to reach, §5.7 step 3) or an approval drops it. The account's root, roster and recovery end there. A split
    among friends, if wanted, is made again afterwards (stage 4, §5.8); new audience epochs and
    grants (stage 2) and space epochs (stage 3) are due from the root as at setup.
 4. Other accounts see the reset (no `chain`, so "@a started over with new keys", §4.7); once
