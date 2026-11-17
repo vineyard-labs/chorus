@@ -253,22 +253,34 @@ describe('device keys', () => {
     const wrapped = await eciesWrap({ recipient: recipient.spki, nonce, secret, what: 'device:d1', to: 'key:abc', context: ad });
     // E (65) ++ nonce (12) ++ ciphertext with its tag (16)
     expect(wrapped).toHaveLength(65 + 12 + 32 + 16);
-    expect(await eciesUnwrap({ key: recipient, wrapped, what: 'device:d1', to: 'key:abc', context: ad })).toEqual(secret);
-    // the same wrap as the handle a device keeps: a 32-byte secret is a key, not bytes (§4.10)
+    // a 32-byte secret is a key: the public form refuses to hand out its bytes (§4.10)
+    expect(await codeOf(() => eciesUnwrap({ key: recipient, wrapped, what: 'device:d1', to: 'key:abc', context: ad }))).toBe(
+      'bad_length',
+    );
+    // the same wrap as the handle a device keeps
     const asKey = await eciesUnwrapKey({ key: recipient, wrapped, what: 'device:d1', to: 'key:abc', context: ad });
     const envelope = await seal({ key: asKey, nonce, ad, value: 'a share' });
     expect(await open({ envelope, keys: [asKey], ad })).toBe('a share');
+    // a secret that is not a key — the 33-byte Shamir share — does come back as bytes
+    const share = new Uint8Array(33).fill(0x44);
+    const shareWrap = await eciesWrap({ recipient: recipient.spki, nonce, secret: share, what: 'share:r1:1', to: 'account:a1', context: ad });
+    expect(await eciesUnwrap({ key: recipient, wrapped: shareWrap, what: 'share:r1:1', to: 'account:a1', context: ad })).toEqual(
+      share,
+    );
+    expect(await codeOf(() => eciesUnwrapKey({ key: recipient, wrapped: shareWrap, what: 'share:r1:1', to: 'account:a1', context: ad }))).toBe(
+      'bad_length',
+    );
 
     // another device cannot open it, and the wrap is bound to what it is for
     const other = await generateExchangeKey();
-    expect(await codeOf(() => eciesUnwrap({ key: other, wrapped, what: 'device:d1', to: 'key:abc', context: ad }))).toBe(
+    expect(await codeOf(() => eciesUnwrapKey({ key: other, wrapped, what: 'device:d1', to: 'key:abc', context: ad }))).toBe(
       'open_failed',
     );
-    expect(await codeOf(() => eciesUnwrap({ key: recipient, wrapped, what: 'device:d2', to: 'key:abc', context: ad }))).toBe(
+    expect(await codeOf(() => eciesUnwrapKey({ key: recipient, wrapped, what: 'device:d2', to: 'key:abc', context: ad }))).toBe(
       'open_failed',
     );
     // a wrap too short to hold E, a nonce and a tag is a length error
-    expect(await codeOf(() => eciesUnwrap({ key: recipient, wrapped: wrapped.slice(0, 92), what: 'x', to: 'y', context: ad }))).toBe(
+    expect(await codeOf(() => eciesUnwrapKey({ key: recipient, wrapped: wrapped.slice(0, 92), what: 'x', to: 'y', context: ad }))).toBe(
       'bad_length',
     );
     // two wraps of the same secret differ: the ephemeral key is fresh each time
@@ -280,7 +292,8 @@ describe('device keys', () => {
     const key = await generateExchangeKey();
     const cloned = structuredClone(key);
     const wrapped = await eciesWrap({ recipient: key.spki, nonce, secret: secretA, what: 'w', to: 't', context: ad });
-    expect(await eciesUnwrap({ key: cloned, wrapped, what: 'w', to: 't', context: ad })).toEqual(secretA);
+    const opened = await eciesUnwrapKey({ key: cloned, wrapped, what: 'w', to: 't', context: ad });
+    expect(opened.kid).toBe(await kidOf(secretA));
   });
 
   it('signs and verifies with a generated signing key', async () => {

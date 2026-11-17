@@ -179,12 +179,11 @@ export interface EciesUnwrapInput {
 }
 
 /**
- * Open an ECIES wrap with the device's exchange key: the secret as bytes. A 32-byte secret is a
- * symmetric key and should come back as a handle ([`eciesUnwrapKey`]); this form is for the non-key
- * secrets §4.9 wraps with ECIES — the 33-byte Shamir share of a `key.recovery`, which is not a key
- * the device holds — and for the vector adapter. `bad_point` for an `E` off the curve.
+ * Open an ECIES wrap and hand back the secret as bytes — internal: a 32-byte secret is a symmetric
+ * key, and the public [`eciesUnwrap`] refuses to hand one out. This form is what
+ * [`eciesUnwrapKey`] and the vector adapter (`raw.ts`) use.
  */
-export async function eciesUnwrap(input: EciesUnwrapInput): Promise<Bytes> {
+export async function eciesUnwrapRaw(input: EciesUnwrapInput): Promise<Bytes> {
   const { key, wrapped, what, to, context } = input;
   if (wrapped.length < 65 + 12 + 16) throw new SealError('bad_length');
   const point = wrapped.slice(0, 65);
@@ -201,11 +200,23 @@ export async function eciesUnwrap(input: EciesUnwrapInput): Promise<Bytes> {
 }
 
 /**
+ * Open an ECIES wrap that carries a secret which is not a key: the 33-byte Shamir share of a
+ * `key.recovery` is the one §4.9 wraps with ECIES. A 32-byte secret is a symmetric key and comes
+ * back as a handle through [`eciesUnwrapKey`], so this refuses it (`bad_length`) — no caller of this
+ * module can obtain a held key's bytes. `bad_point` for an `E` off the curve.
+ */
+export async function eciesUnwrap(input: EciesUnwrapInput): Promise<Bytes> {
+  const secret = await eciesUnwrapRaw(input);
+  if (secret.length === 32) throw new SealError('bad_length');
+  return secret;
+}
+
+/**
  * Open an ECIES wrap that carries a 32-byte symmetric key — a root, a space key, an audience or
  * item key — as the handle a device keeps (§4.10): the bytes never leave this call.
  */
 export async function eciesUnwrapKey(input: EciesUnwrapInput): Promise<SealKey> {
-  const secret = await eciesUnwrap(input);
+  const secret = await eciesUnwrapRaw(input);
   if (secret.length !== 32) throw new SealError('bad_length');
   return importSecret(secret);
 }

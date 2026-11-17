@@ -50,7 +50,7 @@ describe('the handle internals stay inside the module', () => {
   // keyring imports; `./index` — what the app sees — must not hand any of them out.
   const index = () => readFileSync(dir + 'index.ts', 'utf8');
 
-  for (const internal of ['keyOf', 'adoptHandle', 'aesHandle', 'isAesKey', 'isHandleOf']) {
+  for (const internal of ['keyOf', 'adoptHandle', 'aesHandle', 'isAesKey', 'isHandleOf', 'eciesUnwrapRaw']) {
     it(`does not export ${internal} from the module interface`, () => {
       expect(index()).not.toMatch(new RegExp(`\\b${internal}\\b`));
     });

@@ -26,7 +26,7 @@ import {
   verifyWith,
   wrapWith,
 } from './crypto';
-import { eciesUnwrap as eciesUnwrapHandle, eciesWrapWithKey, sign as signHandle } from './device';
+import { eciesUnwrapRaw, eciesWrapWithKey, sign as signHandle } from './device';
 import { openParsed, parseEnvelope, sealCanonical, sealMultiCanonical } from './envelope';
 import type { EnvelopeK, EnvelopeW } from './envelope';
 import { canonicalBytes } from './json';
@@ -233,7 +233,8 @@ export async function eciesUnwrap(input: EciesUnwrapInput): Promise<string> {
       ? await importExchangePrivateExtractable(unb64(private_pkcs8))
       : await importExchangePrivate(unb64(private_pkcs8));
   const publicPoint = public_point === undefined ? await pointOfPrivate(privateKey) : unb64(public_point);
-  const secret = await eciesUnwrapHandle({
+  // the raw form: a vector may carry a 32-byte key, which the app's public `eciesUnwrap` refuses
+  const secret = await eciesUnwrapRaw({
     key: { privateKey, publicPoint },
     wrapped: unb64(wrapped),
     what: checkText(what),
