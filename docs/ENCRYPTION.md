@@ -137,7 +137,9 @@ keys, the session, the opened copy and its snapshot, drafts and cached files (§
 stolen browser profile gives metadata only unless the passphrase is guessed offline, which costs
 what §4.10 says: every plain storage key is a fixed name or an opaque id, so no account, space or
 contact id is in the clear, but the op ids (UUIDv7) give when each op was made, and with the
-number and sizes of records and cached files they show how much the account did and when. An unlocked session or a changed client build can
+number and sizes of records and cached files they show how much the account did and when. After
+a move from an older build, a tab that has not run since keeps its old drafts and UI values plain
+in its own session state, which no other tab can reach, until it runs again (§4.10). An unlocked session or a changed client build can
 use the keys; the passphrase protects the stored copy, not a running app.
 
 Those steps, without changing an app:
@@ -1773,8 +1775,9 @@ combine. In core, about sixty lines, no dependency.
      `VK` and the handles an unlock gives.
   2. *Encrypt.* A legacy entry is any stored value not under a name the plain list allows: the
      old `kv` entries, `ops` values without `r`, `blob_uploads` entries keyed by hash, `blobs-v1`
-     URLs outside `/vault/f/`, the old localStorage and sessionStorage keys, and plain ops in the
-     journal. The legacy `kv` `device` (the old key pair and session) stays until step 6. While
+     URLs outside `/vault/f/`, the old localStorage keys, the old sessionStorage keys of the tab
+     running the move (no tab can reach another's sessionStorage; each tab moves its own, below),
+     and plain ops in the journal. The legacy `kv` `device` (the old key pair and session) stays until step 6. While
      `move` exists a legacy value is "still to move", never "damaged". IndexedDB moves in batches
      of up to 2 000 values: read them, encrypt all in memory, then one transaction writes the
      records and deletes the plain values, with no `await` inside it (an IndexedDB transaction
@@ -1813,6 +1816,25 @@ combine. In core, about sixty lines, no dependency.
      `v1.device.auth` and `v1.device.seal` since step 1. A stop before the commit repeats this step; after
      it, the move is over.
 
+  *Each tab's own sessionStorage.* sessionStorage belongs to one tab, and a page can reach only
+  its own, so the move (step 6) finishes the shared stores and the moving tab's sessionStorage,
+  not every tab's. The rule chosen, the smallest: **a tab moves its own sessionStorage before it
+  displays or writes anything.** Whenever a page starts (a new tab, a reload, a tab the browser
+  discarded and restores, a session restored after a restart) and whenever it wakes (`resume`,
+  `pageshow` from the back-forward cache, `visibilitychange` to visible), it first reads its own
+  sessionStorage synchronously; if it holds any old draft or UI key, the page shows only the
+  unlock screen, and after the unlock (or the move's own passphrase step while `move` exists)
+  merges those values into its `drafts.session` and `ui.session` records, a value already there
+  for the same key kept as the newer, then deletes the old keys (record first, then delete, so a
+  stop leaves both and the next start repeats it). Only then does it show or write anything.
+  Each tab's drafts are kept. A legacy value found anywhere else after the move (an older-build
+  tab that woke late and wrote one before it reloaded) is moved the same way by the next start
+  that finds it, not refused as damage. **What stays exposed:** the sessionStorage of a tab that
+  was open before the move and has not run since (a tab kept in session restore, or frozen and
+  never woken) keeps its old drafts and UI values plain, and nothing can reach them until that tab
+  runs again; a stolen profile that holds the browser's saved session state holds them. That is
+  that tab's unsent drafts and UI choices (chat folder, collapsed groups), nothing else.
+
   What the old device wrote and never sent goes out under the new one (CLIENTS §4.1). At 100 000
   ops step 2 is about 1.5 s of encryption on a PC, plus the writes. Then the device goes on as the
   step it started from says.
@@ -1830,7 +1852,10 @@ combine. In core, about sixty lines, no dependency.
   which kinds of record exist; the op ids, which are UUIDv7 and so carry the time each op was made
   (the operator has them too), and so how many ops there are and when the account was active; the
   number and sizes of the records and the cached files; the appearance settings. No key, session,
-  account, space, member or contact id, name, text, file hash or other content. Each guess costs 600 000 HMAC-SHA-256 iterations and a GCM tag check: at
+  account, space, member or contact id, name, text, file hash or other content, with one
+  exception after a move from an older build: the old drafts and UI values in the saved
+  session state of a tab that has not run since the move (*Enrolment*, "Each tab's own
+  sessionStorage"). Each guess costs 600 000 HMAC-SHA-256 iterations and a GCM tag check: at
   published PBKDF2-HMAC-SHA-256 rates for a current high-end GPU (about 9 × 10⁹ iterations a
   second, an estimate) that is about 1.5 × 10⁴ guesses a second per GPU. To try every value: a
   six-digit number takes about a minute, eight random lowercase letters about 160 GPU-days, four
