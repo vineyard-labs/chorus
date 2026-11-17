@@ -1014,6 +1014,83 @@ mod tests {
         assert_eq!(windows, [i64::MIN, 100, 300, 400, 500]);
     }
 
+    /// Item 4 of the earlier catch-up brief (the test gaps): every kind that bumps the visibility
+    /// witness makes a staged segment be discarded rather than published. The eight client shapes
+    /// above cover some of them; these are the rest, plus `digests::clear` (what a reconcile
+    /// starts with). Each change lands between the segment's snapshot and its publish.
+    ///
+    /// `message.delete`/`restore` were on that list before C1, which proved they move no predicate
+    /// input: they no longer bump the witness, so a staged segment is published and the handoff
+    /// digest is still the truth. Both halves are checked here.
+    #[test]
+    fn witness_kinds_discard_a_staged_segment_and_narrowed_ones_keep_it() {
+        let changes = [
+            ("thread", true),
+            ("handover.ack", true),
+            ("checklist.set", true),
+            ("delete", false),
+            ("restore", false),
+            ("set_role", true),
+            ("set_roles", true),
+            ("clear", true),
+        ];
+        for (change, witness) in changes {
+            let fixture = Fixture::new();
+            let s = &fixture.s;
+            let (queue, _rx) = super::queue::Queue::new(0, 0);
+            let mut c = new_catchup(s, &id(2), None, None, BTreeMap::new());
+            match stage(s, &mut c, 1, || false).unwrap() {
+                Staged::More | Staged::Drained => {}
+                _ => panic!("{change}: a first segment stages"),
+            }
+            {
+                let conn = s.db.write(Class::Ingest);
+                match change {
+                    "thread" => {
+                        apply(
+                            &conn,
+                            10,
+                            "channel.create",
+                            id(30),
+                            json!({"space_id":id(10),"kind":"thread","parent_message_id":id(90)}),
+                        );
+                    }
+                    "handover.ack" | "checklist.set" => {
+                        let payload = if change == "handover.ack" {
+                            json!({"message_id":id(90),"member_id":id(80)})
+                        } else {
+                            json!({"message_id":id(90),"member_id":id(80),"item_id":"a","done":true})
+                        };
+                        apply(&conn, 10, change, id(90), payload);
+                    }
+                    "delete" | "restore" => {
+                        let kind = if change == "delete" { "message.delete" } else { "message.restore" };
+                        apply(&conn, 10, kind, id(90), json!({}));
+                    }
+                    "set_role" | "set_roles" => {
+                        let payload = if change == "set_role" {
+                            json!({"account_id":id(2),"role":"custom"})
+                        } else {
+                            json!({"roles":[{"id":"custom","name":"Custom","perms":["view"]}]})
+                        };
+                        let kind = if change == "set_role" { "space.set_role" } else { "space.set_roles" };
+                        apply(&conn, 10, kind, id(10), payload);
+                    }
+                    _ => crate::digests::clear(&conn).unwrap(),
+                }
+            }
+            let conn = s.db.write(Class::Catchup);
+            match publish(s, &conn, &mut c, &queue).unwrap() {
+                Fate::Restarted if witness => {}
+                Fate::Restarted => panic!("{change}: it moves no predicate input, so nothing to discard"),
+                Fate::Published | Fate::Done if !witness => {}
+                _ if witness => panic!("{change}: the witness moved, so the segment must not be published"),
+                _ => panic!("{change}: unexpectedly {change}"),
+            }
+            drop(conn);
+        }
+    }
+
     /// A rollback moves no witness (so a discarded segment was not a false alarm), and an ordinary
     /// append moves none either: only a change to a visibility input does.
     #[test]

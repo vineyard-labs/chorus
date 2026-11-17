@@ -747,9 +747,10 @@ fn hello_start(
         },
     };
     // A restore hello (the epoch moved), or cursors past what the log has, only asks for
-    // reconciliation: its subsequent Pulls carry the history.
+    // reconciliation: its subsequent Pulls carry the history. Only scopes the account still holds
+    // count: a cursor left over from a scope it lost is not a cursor past the log (d2b item 3).
     if h.epoch.as_ref().is_some_and(|e| *e != server_epoch)
-        || h.cursors.iter().any(|(sc, c)| *c > *max_seq.get(sc).unwrap_or(&0))
+        || h.cursors.iter().filter(|(sc, _)| scopes.contains(sc)).any(|(sc, c)| *c > *max_seq.get(sc).unwrap_or(&0))
     {
         send(
             queue,
