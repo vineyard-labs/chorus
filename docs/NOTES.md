@@ -596,7 +596,15 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   (a second request slipping between the first's hash and its rename) cannot be replayed without
   hooks inside the old single closure; the second test asserts the invariant that makes it
   impossible - and it fails if the claim is removed, because a start-from-zero chunk would then be
-  accepted instead of refused. `tests/blobs.rs`'s partition proptest expects a duplicate of the
+  accepted instead of refused.
+- The cycle escape only fires after the whole outbox was read (D1's second review, finding 2): with
+  3 000 dependents ahead of the pending creator they name, the walk stopped at `PUMP_SCAN` and the
+  escape treated the truncated view as a cycle, sending a dependent before its parent (refused for
+  good). It now requires the walk to have exhausted the outbox, and its own re-check against the
+  current in-flight set must reach the end too (a truncated re-check proves nothing and leaves the
+  outbox as it is). Test: `sync::tests::a_scan_cut_short_by_the_bound_is_not_a_cycle` (nothing on
+  the first pump, the creator on the second).
+ `tests/blobs.rs`'s partition proptest expects a duplicate of the
   every other duplicate is still `409`.
 - `welcome.read_only` (the queue's item 4; ENCRYPTION 9.1). One optional string on the welcome,
   absent when the account may write: `"suspended"` today (D-167: a suspended account reads and

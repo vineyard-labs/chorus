@@ -598,12 +598,16 @@ impl ClientEngine {
         let mut chosen: Vec<Op> = Vec::new();
         let mut scanned = 0usize;
         let mut hard_seen = false;
+        // Whether the walk reached the end of the outbox: a scan cut short by PUMP_SCAN has not met
+        // the creator a dependent may name, so it cannot tell a chain from a cycle below.
+        let mut exhausted_all = false;
         while chosen.len() < BATCH_OPS && scanned < PUMP_SCAN {
             let want = BATCH_OPS - chosen.len();
             let page = store.pending(&skip, want, false);
             let n = page.len();
             scanned += n;
             if n == 0 {
+                exhausted_all = true;
                 break;
             }
             let exhausted = n < want;
@@ -628,28 +632,35 @@ impl ClientEngine {
                 }
             }
             if exhausted {
+                exhausted_all = true;
                 break;
             }
         }
         // A cycle among pending ops (each names what another creates) cannot resolve by waiting:
         // send the earliest in creation order and let the server decide (a well-formed client never
-        // makes one). The walk skips what an earlier call remembered, so it can end with nothing
-        // chosen and nothing examined; this pass reads the outbox itself (still bounded, and only
-        // when nothing could go). A candidate that names an in-flight op is not a cycle, it is
-        // waiting for the answer, so one of those holds the whole outbox back.
-        if chosen.is_empty() && !hard_seen {
+        // makes one). Only once the walk has seen the whole outbox, though: a scan cut short by
+        // PUMP_SCAN may have stopped before the creator of what it saw, and sending a dependent
+        // ahead of its parent is refused for good (D1 review, finding 2).
+        //
+        // The second pass re-reads the outbox against the current `hard` set: the walk's snapshot
+        // grows as this pump chooses batches, so an op it recorded as soft-blocked may also name an
+        // op that has gone in flight since (one of those is waiting, not cycling). The pass must
+        // reach the end too; one cut short proves nothing and leaves the outbox as it is.
+        if chosen.is_empty() && !hard_seen && exhausted_all {
             let mut earliest: Option<Op> = None;
             let mut hard_waiting = false;
             let mut seen = 0usize;
             let mut skip = taken.clone();
+            let mut all = false;
             while !hard_waiting && seen < PUMP_SCAN {
                 let page = store.pending(&skip, BATCH_OPS, false);
                 let n = page.len();
                 seen += n;
                 if n == 0 {
+                    all = true;
                     break;
                 }
-                let exhausted = n < BATCH_OPS;
+                let short = n < BATCH_OPS;
                 for op in page {
                     let own = created_entity(&op);
                     let hard_hit = blocking_entity(&op, hard, own.as_deref());
@@ -662,11 +673,15 @@ impl ClientEngine {
                         earliest = Some(op);
                     }
                 }
-                if exhausted {
+                if short {
+                    all = true;
                     break;
                 }
             }
-            if !hard_waiting && let Some(op) = earliest {
+            if all
+                && !hard_waiting
+                && let Some(op) = earliest
+            {
                 self.blocked_pending.remove(&op.id);
                 chosen.push(op);
             }
@@ -1695,6 +1710,34 @@ mod tests {
         let dependents: Vec<String> = order.into_iter().filter(|id| id != &parent.id).collect();
         assert_eq!(dependents, awaited, "and then every dependent, in order");
         assert_eq!(engine.waiting(), 0);
+    }
+
+    /// A scan cut short by [`PUMP_SCAN`] has not seen the whole outbox, so what it skipped cannot be
+    /// called a cycle: 3 000 dependents ahead of the creator they name are a chain, and the first
+    /// pump must send nothing rather than push a dependent ahead of its parent (a refusal for good).
+    /// The second pump skips the remembered ones and reaches the creator.
+    #[test]
+    fn a_scan_cut_short_by_the_bound_is_not_a_cycle() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        for n in 0..3_000u32 {
+            store.add_local(local(
+                10 + n as i64,
+                scope,
+                "message.send",
+                "m1",
+                serde_json::json!({"channel_id": "c1", "text": "hi"}),
+            ));
+        }
+        // the creator is last, beyond the first pump's scan
+        let parent = local(90_000, scope, "channel.create", "c1", serde_json::json!({"space_id": "s", "name": "c"}));
+        store.add_local(parent.clone());
+
+        assert!(engine.pump(&store).is_empty(), "the scan stopped before the creator: nothing may go");
+        assert_eq!(engine.waiting(), 2_000, "what it examined is remembered");
+        let out = engine.pump(&store);
+        assert_eq!(pushed(&out), vec![parent.id.clone()], "the creator goes; no dependent ahead of it");
     }
 
     /// A true cycle (two pending ops each naming what the other creates) cannot resolve by waiting:

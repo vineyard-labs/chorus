@@ -487,9 +487,11 @@ outbox costs one pass per pump, and `pending` walks past the remembered blocked 
 and `waiting()` reports how many ops the last pump found waiting, for the UI's "N waiting to
 sync". A true cycle — two pending ops each naming what the other creates — cannot resolve by
 waiting: the earliest in creation order goes and the server decides (a well-formed client does not
-make one). That check reads the outbox itself rather than only the ops the call examined, because
-a pump skips what an earlier one remembered, and it holds back while any pending op names an
-in-flight one (that is waiting, not a cycle).
+make one). That check runs only after the walk has read the *whole* outbox - a scan cut short by
+the bound may stop before the creator a dependent names, which is a chain, not a cycle - and it
+re-reads the outbox against the in-flight set rather than only the ops the call examined (a pump
+skips what an earlier one remembered, and one of those may name an op that has since gone in
+flight: that is waiting, not cycling). A scan cut short at either point leaves the outbox alone.
 
 The server refuses such an op for good (`forbidden`, `retry: false`: it cannot tell "not there
 yet" from "never there"), and a refused op is never sent again, so this is what keeps a dependent
