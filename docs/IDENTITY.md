@@ -342,7 +342,9 @@ presence:
   fronting" alerts follow the same choice. The server's unconfigured fallback
   (`activity.rs::fronting`, §2) reads the same layers.
 - The default of `access`, because "here" is D-098's "fronts or is co-conscious" (the rule this
-  setting generalizes): a member counted as fronting has their private chats shown.
+  setting generalizes): a member counted as fronting has their private chats shown. A value
+  narrower than the default therefore hides chats an old device would show, so it sets `ident1`
+  (§11.1).
 
 An explicit per-front `purpose_layers.<purpose>` still wins over the setting, as D-085's
 per-front selection (an Advanced choice). `mentions`, `reading` and `authorship` keep their own
@@ -656,7 +658,7 @@ field the server's stages read is plain. Unless said otherwise, ingest validatio
 | `view.rule` (new; entity: the rule; an upsert like `feed.set`) and `view.delete`, `view.restore` | `target`, `enabled`, `name`, `condition`, `result`, `mode`, `on_unknown`, `sort_key` | LWW-F per field; delete is a tombstone (SYNC §5.4a) | shape only on the server (the rest is sealed): `target` in the set, `enabled` a bool; devices check the grammar (§9.2) | `target`, `enabled` plain; the rest sealed (Private): the server never reads them |
 | `pref.set` `chat_exclude:<channel>` (new key) | `[member ids]` or null | LWW (pref) | own members (D-119, like `member_status:`) | plain (the server reads it; add it to ENCRYPTION §2.2's list of server-read keys) |
 | `pref.set` `identity.limit` (new key) | integer 1–32 | LWW (pref) | range | plain |
-| `pref.set` `identity.fronting_layers` (new key, D-260) | `[layer ids]` (1–16, unique, in the order shown in Settings) or null (= `["front", "cocon"]`) | LWW (pref) | shape only: an empty list is refused (a setting naming no layer would silently empty counts, alerts and `access`); unknown layer ids pass (offline) and select nobody. Any of the account's devices may set it, like every account pref (D-010): Settings › Fronting › "What counts as fronting", Advanced; an account that never sets it reads the default | plain (the server's `chat_alerts` and `access` defaults read it; add it to ENCRYPTION §2.2's server-read keys) |
+| `pref.set` `identity.fronting_layers` (new key, D-260) | `[layer ids]` (1–16, unique, in the order shown in Settings) or null (= `["front", "cocon"]`) | LWW (pref) | shape only: an empty list is refused (a setting naming no layer would silently empty counts, alerts and `access`); unknown layer ids pass (offline) and select nobody. Any of the account's devices may set it, like every account pref (D-010): Settings › Fronting › "What counts as fronting", Advanced; an account that never sets it reads the default; a value omitting `front` or `cocon` sets `ident1` (§11.1) | plain (the server's `chat_alerts` and `access` defaults read it; add it to ENCRYPTION §2.2's server-read keys) |
 | `pref.set` `identity.hold_late` (new key) | bool: hold late offline switches (§8.2) | LWW (pref) | a bool | plain (the server's clash test reads it) |
 | `pref.set` `member_subsystem:<member>` (existing) | group id or null | LWW (pref) | unchanged | plain (already in E §2.2) |
 | `pref.set` `view.active` (I7) | list of manual-view names | LWW (pref) | envelope on server; devices check list of strings | sealed (Private); fixed key, never names in keys |
@@ -2232,7 +2234,7 @@ Shared with ENCRYPTION §9.1 (D-178): `hello.caps` gains `identN`, cumulative (a
 
 | Level | Slice | Set by the account's first accepted |
 | --- | --- | --- |
-| `ident1` | I1 | a Contains row carrying effect overrides (the per-subsystem switches), or any Contains row other than the stable legacy link of §3.6 (an old device reads only the pref); `identity.limit` |
+| `ident1` | I1 | a Contains row carrying effect overrides (the per-subsystem switches), or any Contains row other than the stable legacy link of §3.6 (an old device reads only the pref); `identity.limit`; an `identity.fronting_layers` value narrower than the default, one that omits `front` or `cocon` (D-260: it narrows the `access` pool, which an old device does not read) |
 | `ident2` | I2 | `front.review_resolve` v2 (held items); every later level includes it |
 | `ident3` | I3 | `remap.create`, `remap.reverse`, a `card.set` selector |
 | `ident4` | I4 | a `see_messages` value on any type or row, Contains included (D-265); any functional relation type or row other than Contains, including unchanged Duality, Equivalent or Overseer rows; a Contains type whose v2 fields differ from §5.4's template; a Contains row using `since_at`, `until_at`, `condition`, `priority` or `supersedes` (`certain` alone sets no level: it changes no effect, D-261); `chat_exclude:*`; `time_rules` |
@@ -2243,8 +2245,18 @@ The migration of §3.6 sets no level (old devices keep reading the pref), nor do
 Contains template written unchanged, nor the stable legacy link row (`contains:<m>`) written with
 only `form`, `type_id`, `ends`, `note`, `to_label`, `visibility` or `migration_source` beside its
 pref (§3.6's dual write). `view.rule` sets none (it is soft and device-only; an old device ignores
-it harmlessly), nor does `identity.fronting_layers` (D-260): an old device keeps counting by its
-own rule and writes nothing that conflicts; the server's pools already follow the setting.
+it harmlessly). `identity.fronting_layers` (D-260) sets a level only when it is narrower than the
+default: then it narrows the `access` pool, so members' private chats hide on our updated
+devices and in the server's search and pings, while an old device keeps its hard-coded
+Fronting-and-Co-conscious rule and still holds the chats' ops. That is a reader change, gated
+like `chat_exclude:*` (the other setting that hides chats): the first such value sets `ident1`,
+so every device below it becomes read-only and shows "Update Chorus" (§11.2), and the settings
+screen, before saving, names the account's devices whose last `hello` lacked `ident1` ("Phone
+will keep showing these chats until it updates"). As §0.20 says, the gate withholds nothing an
+old device already holds: until it updates it can still show what its own core shows, as for
+`chat_exclude:*` and every soft in-account rule (D-010, D-098). A value that keeps both layers
+(a wider one, or null) sets no level: an old device then shows no more than the setting allows,
+and only counts and alerts differ, which it does not write.
 
 ### 11.2 Read-only, not cut off
 
@@ -2305,7 +2317,7 @@ and must get the same answers.
 | Folder | Slice | Covers |
 | --- | --- | --- |
 | `contains/` | I1 | the cases of `fixtures/ui_chat_visible.json` and `fixtures/ui_search_subsystems.json` through stage 4 with the same answers; D-110 recursion, never upward, archived parts out; pref/row fallback by HLC; each switch on alone |
-| `access/` | I1, I3, I4 | I1 containment kept/speaker/side/profile answers; I1 `identity.fronting_layers` (D-260): absent equals today, `[front]` drops a co-conscious member from `fronting`, the `chat_alerts` default and `access`, an explicit `purpose_layers.chat_alerts` still wins, `[front, present]` counts a Present member; I3 lineage and closed_for_us; I4 general effects/exclusions, `see_messages` widening a `members` audience (and `see` never doing so), hard in D-098 chats and D-264 space chats (§12.2's s1), soft in internal chats; member audiences never relation-expanded |
+| `access/` | I1, I3, I4 | I1 containment kept/speaker/side/profile answers; I1 `identity.fronting_layers` (D-260): absent equals today, a value omitting `front` or `cocon` sets `ident1` while `[front, cocon, present]` and null set no level (§11.1), `[front]` drops a co-conscious member from `fronting`, the `chat_alerts` default and `access`, an explicit `purpose_layers.chat_alerts` still wins, `[front, present]` counts a Present member; I3 lineage and closed_for_us; I4 general effects/exclusions, `see_messages` widening a `members` audience (and `see` never doing so), hard in D-098 chats and D-264 space chats (§12.2's s1), soft in internal chats; member audiences never relation-expanded |
 | `held/` | I2, I3, I6 | I2 generic prefix/resolution/Trash fixtures on v1 inputs; `erase` (D-262): a held-then-discarded switch is purged, a once-applied one, a retracted "up to" switch and a lineage-held previously folded switch are refused; I3 lineage/late-remap cases; I6 real clash, lock, batch and turn-on cases (§8.2); finality under later corrections |
 | `lineage/` | I3 | modes, `past`, swaps, shifts, `until_at` (D-270: Record keeps epoch records after it, Current expires, §4.2's example), reversal, `recorded_as`, epochs, concurrent remaps |
 | `remap_preview/` | I3, I4, I6 | I3 gains/losses/dangling/counts/handles and existing Contains/front-level conflicts; I4 adds general effects; I6 adds mixed graph rounds, each only once implemented |
@@ -2773,4 +2785,5 @@ every other point keeps its stated default as the settled rule.
     (§3.2), default Fronting and Co-conscious. Member counts and the fronting list read
     `Counted.fronting`; the `chat_alerts` and `access` pools default to it, an explicit per-front
     selection still winning (§1.4); `mentions`, `reading` and `authorship` keep their own
-    defaults. It sets no identity level (§11.1).
+    defaults. A value narrower than the default (omitting `front` or `cocon`) sets `ident1`,
+    because it narrows private-chat visibility, which old devices do not read (§11.1).
