@@ -85,6 +85,7 @@ pub fn stanza_tag(bytes: &[u8]) -> Option<String> {
     }
     let text = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
     text.lines()
+        .take_while(|line| line.trim() != "---")
         .find_map(|line| line.strip_prefix("-> "))
         .and_then(|rest| rest.split_whitespace().next())
         .map(str::to_string)
@@ -176,6 +177,15 @@ mod tests {
             Err(error) => error,
         };
         assert!(!error.to_string().contains("not-a-key"), "{error}");
+    }
+
+    #[test]
+    fn a_stanza_after_the_header_terminator_is_not_read() {
+        assert_eq!(stanza_tag(b"age-encryption.org/v1\n---\n-> X25519 ignored\n"), None);
+        assert_eq!(
+            stanza_tag(b"age-encryption.org/v1\n-> X25519 abc\n---\n-> X25519 ignored\n").as_deref(),
+            Some("X25519")
+        );
     }
 
     #[test]

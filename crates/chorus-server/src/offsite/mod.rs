@@ -55,13 +55,26 @@ pub struct LastRun {
 /// What the server remembers between runs, so a restart does not forget the last success, the last
 /// failure or when the monthly check last ran. One small JSON file next to the database.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct State {
     pub last_success: Option<LastRun>,
     pub last_failure: Option<LastRun>,
-    /// The last monthly check: when, whether it passed, and the object it looked at.
+    /// What this server uploaded last: the check compares an object with this, not only with the
+    /// manifest stored beside it (a replaced object and a matching manifest would otherwise pass).
+    pub last_upload: Option<UploadRecord>,
+    /// The last completed monthly check: when, whether it passed, and the object it looked at.
     pub last_check_at: Option<i64>,
     pub last_check_ok: Option<bool>,
     pub last_check_note: Option<String>,
+}
+
+/// What this server uploaded last, recorded so a check can tell an object it wrote from one that
+/// replaced it in the bucket.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UploadRecord {
+    pub object: String,
+    pub bytes: u64,
+    pub sha256: String,
 }
 
 impl State {
@@ -91,8 +104,9 @@ impl State {
 
     /// Note a success, keeping the failure history (a run after a failure clears nothing but the
     /// "last success" pointer).
-    pub fn success(&mut self, at: i64, object: String) {
-        self.last_success = Some(LastRun { at, object: Some(object), reason: None });
+    pub fn success(&mut self, at: i64, record: UploadRecord) {
+        self.last_success = Some(LastRun { at, object: Some(record.object.clone()), reason: None });
+        self.last_upload = Some(record);
     }
 
     pub fn failure(&mut self, at: i64, object: Option<String>, reason: String) {

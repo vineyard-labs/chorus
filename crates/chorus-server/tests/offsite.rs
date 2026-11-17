@@ -1053,3 +1053,56 @@ async fn a_body_dropped_mid_answer_is_retried() {
         accepted.load(Ordering::Relaxed)
     );
 }
+
+// ─── the monthly check against what this server uploaded ────────────────────
+
+#[tokio::test]
+async fn the_check_catches_a_consistent_replacement_of_object_and_manifest() {
+    let stand = StandIn::start().await;
+    let dir = test_dir("replace");
+    let mut cfg = seeded(&dir.0);
+    let (_, public) = crypto::keygen();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let snapshot = backup::create(&cfg, None).unwrap();
+    offsite::run_nightly(&cfg, &snapshot).await;
+    let record = offsite::State::read(&cfg).last_upload.unwrap();
+    assert_eq!(offsite::check(&cfg, None).await.unwrap().object, record.object);
+
+    // Someone with bucket access replaces the object and writes a manifest that matches it honestly
+    // (both need only the public recipient). The state file remembers what this server uploaded.
+    let recipient = crypto::recipient(&public).unwrap();
+    let mut ciphertext = Vec::new();
+    crypto::encrypt(&recipient, &mut ciphertext, |out| out.write_all(b"not the backup").map_err(Into::into)).unwrap();
+    let manifest = crafted_manifest(&record.object, &public, &ciphertext);
+    stand.put_raw(&record.object, &ciphertext);
+    stand.put_raw(&format!("{}.json", &record.object[..record.object.len() - 4]), &manifest.to_json().unwrap());
+    let error = offsite::check(&cfg, None).await.unwrap_err();
+    assert!(format!("{error:#}").contains("not the one this server uploaded"), "{error:#}");
+}
+
+#[tokio::test]
+async fn no_check_before_an_upload_and_a_failed_check_is_retried_next_night() {
+    let stand = StandIn::start().await;
+    let dir = test_dir("check-schedule");
+    let mut cfg = seeded(&dir.0);
+    let (_, public) = crypto::keygen();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let snapshot = backup::create(&cfg, None).unwrap();
+
+    // nothing uploaded yet: the check does not run and does not record a check time
+    offsite::run_check(&cfg).await;
+    assert!(offsite::State::read(&cfg).last_check_at.is_none());
+    assert!(!offsite::check_due(&cfg, chorus_server::now_ms()).await);
+
+    offsite::run_nightly(&cfg, &snapshot).await;
+    assert!(offsite::check_due(&cfg, chorus_server::now_ms()).await, "uploaded, never checked");
+
+    // a failed check is marked, but leaves last_check_at unset so the next night tries again
+    let object = offsite::State::read(&cfg).last_upload.unwrap().object;
+    stand.put_raw(&object, b"tampered");
+    offsite::run_check(&cfg).await;
+    let state = offsite::State::read(&cfg);
+    assert_eq!(state.last_check_ok, Some(false));
+    assert!(state.last_check_at.is_none(), "a failed check does not silence the next night");
+    assert!(offsite::check_due(&cfg, chorus_server::now_ms()).await);
+}

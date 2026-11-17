@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::config::Config;
 use crate::offsite::s3::{S3, hex};
-use crate::offsite::{Manifest, State, Uploaded, crypto, object_keys, set};
+use crate::offsite::{Manifest, State, UploadRecord, Uploaded, crypto, object_keys, set};
 
 /// How many jobs have been moved off the async worker (a credential file read, a state read or
 /// write, a part hash). Tests assert they rise; production only pays the atomic.
@@ -394,6 +394,15 @@ pub async fn check(cfg: &Config, object: Option<&str>) -> anyhow::Result<Check> 
     );
     let sha = hex(&hasher.finalize());
     ensure!(sha == manifest.ciphertext_sha256, "the object's SHA-256 does not match its manifest");
+    // Compare with what this server recorded uploading: a replacement object and a matching
+    // manifest (both written by someone with bucket access) would otherwise pass.
+    let recorded = read_state(cfg).await.last_upload;
+    if let Some(record) = recorded.filter(|record| record.object == key) {
+        ensure!(
+            bytes == record.bytes && sha == record.sha256,
+            "the object is not the one this server uploaded (its size or SHA-256 differs from the recorded upload)"
+        );
+    }
     Ok(Check { object: key, ciphertext_bytes: bytes, ciphertext_sha256: sha, manifest })
 }
 
@@ -556,7 +565,14 @@ pub async fn run_nightly(cfg: &Config, snapshot: &Path) {
                 parts = uploaded.manifest.parts,
                 "offsite backup uploaded"
             );
-            state.success(started, uploaded.object);
+            state.success(
+                started,
+                UploadRecord {
+                    object: uploaded.object.clone(),
+                    bytes: uploaded.manifest.ciphertext_bytes,
+                    sha256: uploaded.manifest.ciphertext_sha256.clone(),
+                },
+            );
             crate::metrics::get().note_offsite_success(started);
         }
         Err(error) => {
@@ -569,24 +585,29 @@ pub async fn run_nightly(cfg: &Config, snapshot: &Path) {
     write_state(cfg, state).await;
 }
 
-/// The monthly hook: check the newest object and record the result.
+/// The monthly hook: check the newest object and record the result. Nothing is checked until this
+/// server has uploaded once, and a failed check does not move `last_check_at`, so the next night
+/// tries again.
 pub async fn run_check(cfg: &Config) {
     if !cfg.offsite.configured() {
         return;
     }
     let at = crate::now_ms();
     let mut state = read_state(cfg).await;
-    state.last_check_at = Some(at);
+    if state.last_upload.is_none() {
+        return;
+    }
     match check(cfg, None).await {
         Ok(found) => {
             tracing::info!(object = %found.object, "offsite check passed: {}", found.summary());
+            state.last_check_at = Some(at);
             state.last_check_ok = Some(true);
             state.last_check_note = Some(found.summary());
             crate::metrics::get().note_offsite_check(at, true);
         }
         Err(error) => {
             let reason = format!("{error:#}");
-            tracing::error!(error = %reason, "offsite check failed");
+            tracing::error!(error = %reason, "offsite check failed; the next night tries again");
             state.last_check_ok = Some(false);
             state.last_check_note = Some(reason);
             crate::metrics::get().note_offsite_check(at, false);
@@ -595,13 +616,14 @@ pub async fn run_check(cfg: &Config) {
     write_state(cfg, state).await;
 }
 
-/// Whether the monthly check is due, from the state file.
+/// Whether the monthly check is due, from the state file: never before a successful upload, and
+/// `check_days` after the last *completed* check (a failed one is retried the next night).
 pub async fn check_due(cfg: &Config, now: i64) -> bool {
     let state = read_state(cfg).await;
     let days = cfg.offsite.check_days.max(1);
     match state.last_check_at {
         Some(at) => now - at >= days * 86_400_000,
-        None => true,
+        None => state.last_upload.is_some(),
     }
 }
 
