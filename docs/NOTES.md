@@ -590,8 +590,20 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   hooks inside the old single closure; the second test asserts the invariant that makes it
   impossible - and it fails if the claim is removed, because a start-from-zero chunk would then be
   accepted instead of refused. `tests/blobs.rs`'s partition proptest expects a duplicate of the
-  *first* chunk to be accepted now (it is that restart, and the cursor still cannot move past it);
-  every other duplicate is still `409`.'
+  every other duplicate is still `409`.
+- `welcome.read_only` (the queue's item 4; ENCRYPTION 9.1). One optional string on the welcome,
+  absent when the account may write: `"suspended"` today (D-167: a suspended account reads and
+  exports, and writes nothing) and `"upgrade_required"` for a device below what the account needs
+  (track E supplies that flag through `read_only_value(upgrade_required, suspended)`, which gives the
+  upgrade the priority when both apply). The engine keeps the last value verbatim
+  (`ClientEngine::read_only`), so a client that does not know a value still treats the connection as
+  read-only. The server computes it after authentication (never before: G3's rule) from
+  `accounts::suspended`, and both welcome builders - the reconcile one and the paged catch-up -
+  send it. Tests: `sync::tests::a_welcome_says_when_the_account_may_not_write` (no key when writable,
+  `"suspended"` when not, an unknown value kept, and the priority) and `sync_e2e`'s
+  `a_welcome_says_when_the_account_may_not_write` (a normal socket has no field; a suspended
+  account's says `"suspended"`; it fails when the server stops sending it). API 6a and SYNC 6.2
+  document the field; a client ignores it if it does not know it.
 
 - G3b 5b.4 (review of `f15d9fda`): **the lane bounds and the off-worker property are tested.**
   `app::work::tests::the_three_lanes_are_bounded_as_designed` asserts all three (Read two, Write one,

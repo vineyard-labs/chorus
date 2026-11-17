@@ -11,7 +11,7 @@ use chorus_core::model;
 use chorus_core::op::Op;
 use chorus_core::sync::{ClientEngine, ClientStore, ClockReading, Frame, MemStore};
 use chorus_core::time::TimeSource;
-use chorus_server::{app, auth, config::Config, db};
+use chorus_server::{accounts, app, auth, config::Config, db};
 use futures_util::{SinkExt, StreamExt};
 use p256::pkcs8::EncodePublicKey;
 use serde_json::{Value, json};
@@ -1668,6 +1668,49 @@ async fn next_frame(ws: &mut Ws) -> Option<Frame> {
             Ok(Some(Ok(_))) => {}
         }
     }
+}
+
+/// A raw sync socket signed in with `token`, and the Welcome it answered.
+async fn signed_socket_welcome(s: &Server, token: &str, device: &str) -> (Ws, Frame) {
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/api/v1/sync", s.base)).await.unwrap();
+    let clock = ClockReading { wall: chorus_server::now_ms(), mono: None, boot_id: None };
+    let hello = ClientEngine::new(device).on_connect(&mut MemStore::default(), clock, token);
+    ws.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await.unwrap();
+    loop {
+        match next_frame(&mut ws).await {
+            Some(frame @ Frame::Welcome { .. }) => return (ws, frame),
+            Some(Frame::Error { message, .. }) => panic!("hello refused: {message}"),
+            Some(_) => {}
+            None => panic!("closed before welcome"),
+        }
+    }
+}
+
+/// D-167: a suspended account's socket is told it may not write (`welcome.read_only`), after it has
+/// authenticated; a normal account's welcome carries nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_welcome_says_when_the_account_may_not_write() {
+    let s = start_with(Config::default()).await;
+    let a = enrol(&s, auth::InviteKind::System, None, 1, "stars").await;
+    let token = a["session"].as_str().unwrap().to_string();
+    let device = a["device_id"].as_str().unwrap().to_string();
+    let account = a["account_id"].as_str().unwrap().to_string();
+    let (first, welcome) = signed_socket_welcome(&s, &token, &device).await;
+    match welcome {
+        Frame::Welcome { read_only, .. } => assert!(read_only.is_none(), "a normal account writes: {read_only:?}"),
+        other => panic!("not a welcome: {other:?}"),
+    }
+    drop(first);
+    {
+        let conn = s.state.db.write(chorus_server::metrics::Class::Notifier);
+        accounts::suspend(&conn, &account, "test", chorus_server::now_ms()).unwrap();
+    }
+    let (_second, welcome) = signed_socket_welcome(&s, &token, &device).await;
+    match welcome {
+        Frame::Welcome { read_only, .. } => assert_eq!(read_only.as_deref(), Some("suspended")),
+        other => panic!("not a welcome: {other:?}"),
+    }
+    s.state.shutdown();
 }
 
 /// Is the socket still served? (A ping gets its pong.)

@@ -234,6 +234,11 @@ pub enum Frame {
         max_seq: BTreeMap<String, i64>,
         reconcile: bool,
         core_min: String,
+        /// The account may not write over this connection: `"suspended"` (D-167) or
+        /// `"upgrade_required"` (a device below what the account needs; track E sends it). Absent
+        /// when it may write; a client that does not know a value treats it as read-only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read_only: Option<String>,
     },
     Push {
         batch: String,
@@ -280,6 +285,18 @@ pub enum Frame {
     },
 }
 crate::tagged!(Frame, "t");
+
+/// The one `welcome.read_only` value: `"upgrade_required"` wins over `"suspended"` when both apply,
+/// and `None` means the account may write. One function, so every welcome builder agrees.
+pub fn read_only_value(upgrade_required: bool, suspended: bool) -> Option<&'static str> {
+    if upgrade_required {
+        Some("upgrade_required")
+    } else if suspended {
+        Some("suspended")
+    } else {
+        None
+    }
+}
 
 /// Whether a windowed replica leaves `o` out (SYNC §6.5): a message, reaction, attachment or
 /// read mark the server received before `window`. Received, not written: a message written
@@ -364,6 +381,9 @@ pub struct ClientEngine {
     /// Scopes whose digest check failed and are being re-pulled.
     pub repairs: u64,
     pub account_id: Option<String>,
+    /// The last welcome's `read_only` (D-167): what the UI shows instead of letting the person write
+    /// into a suspension or an outdated device. `None`: writes are allowed.
+    read_only: Option<String>,
     /// Scopes being re-pulled after a digest mismatch, with the ids the re-pull has delivered so
     /// far: at the next `caught` for the scope, confirmed ops not among them are swept (the
     /// account may no longer see them, e.g. it lost `view` on a channel).
@@ -448,6 +468,7 @@ impl ClientEngine {
             last_offset_ms: 0,
             repairs: 0,
             account_id: None,
+            read_only: None,
             repairing: HashMap::new(),
             repair_attempts: HashMap::new(),
             window: None,
@@ -675,6 +696,13 @@ impl ClientEngine {
         store.scopes().into_iter().map(|scope| Frame::Pull { after: store.cursor(&scope), scope }).collect()
     }
 
+    /// The last welcome's `read_only`: `Some("suspended")` or `Some("upgrade_required")` when the
+    /// account may not write over this connection, `None` when it may. A value this build does not
+    /// know is returned as it came: a client treats any value as read-only.
+    pub fn read_only(&self) -> Option<&str> {
+        self.read_only.as_deref()
+    }
+
     /// How many ops are waiting on a parent this device has not had accepted (as of the last
     /// `pump`): what a client can show as "N waiting to sync" instead of appearing stuck.
     pub fn waiting(&self) -> usize {
@@ -706,9 +734,10 @@ impl ClientEngine {
     pub fn on_frame(&mut self, store: &mut dyn ClientStore, frame: Frame) -> Vec<Frame> {
         let mut out = Vec::new();
         match frame {
-            Frame::Welcome { epoch, account_id, offset_ms, scopes, max_seq, reconcile, .. } => {
+            Frame::Welcome { epoch, account_id, offset_ms, scopes, max_seq, reconcile, read_only, .. } => {
                 self.last_offset_ms = offset_ms;
                 self.account_id = Some(account_id);
+                self.read_only = read_only;
                 store.set_epoch(&epoch);
                 // scopes the account lost while this device was away
                 for gone in store.scopes().into_iter().filter(|s| !scopes.contains(s)) {
@@ -1279,6 +1308,7 @@ impl MemServer {
                         max_seq,
                         reconcile,
                         core_min: "0.1.0".into(),
+                        read_only: None,
                     },
                 ));
                 if !reconcile {
@@ -1379,6 +1409,7 @@ mod tests {
                 max_seq: BTreeMap::new(),
                 reconcile: false,
                 core_min: String::new(),
+                read_only: None,
             },
         );
         engine
@@ -1742,6 +1773,40 @@ mod tests {
         assert_eq!(engine.waiting(), 0);
     }
 
+    /// D-167's `welcome.read_only`: absent when the account may write, one string when it may not,
+    /// and `"upgrade_required"` wins when both apply. A value this build does not know is kept - a
+    /// client treats any value as read-only.
+    #[test]
+    fn a_welcome_says_when_the_account_may_not_write() {
+        let welcome = |read_only: Option<&str>| Frame::Welcome {
+            server_time: 0,
+            epoch: "e".into(),
+            account_id: "a".into(),
+            offset_ms: 0,
+            scopes: vec!["account:a".into()],
+            max_seq: BTreeMap::new(),
+            reconcile: false,
+            core_min: "0.1.0".into(),
+            read_only: read_only.map(str::to_string),
+        };
+        let json = serde_json::to_value(welcome(None)).unwrap();
+        assert!(json.get("read_only").is_none(), "absent when writes are allowed: {json}");
+        assert_eq!(serde_json::to_value(welcome(Some("suspended"))).unwrap()["read_only"], "suspended");
+
+        assert_eq!(read_only_value(false, false), None);
+        assert_eq!(read_only_value(false, true), Some("suspended"));
+        assert_eq!(read_only_value(true, true), Some("upgrade_required"), "the upgrade wins");
+        assert_eq!(read_only_value(true, false), Some("upgrade_required"));
+
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        assert_eq!(engine.read_only(), None, "a normal welcome allows writes");
+        engine.on_frame(&mut store, welcome(Some("suspended")));
+        assert_eq!(engine.read_only(), Some("suspended"));
+        engine.on_frame(&mut store, welcome(Some("some_future_reason")));
+        assert_eq!(engine.read_only(), Some("some_future_reason"), "an unknown value is kept verbatim");
+    }
+
     /// P-4 of the second review: only an op that creates the entity it names holds later ops back.
     /// A `channel.set` held for its pending avatar does not delay a send into that channel; a held
     /// `channel.create` does.
@@ -1836,6 +1901,7 @@ mod tests {
                 max_seq: BTreeMap::new(),
                 reconcile: false,
                 core_min: String::new(),
+                read_only: None,
             },
         );
         let out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 1, digest: other });
@@ -1912,6 +1978,7 @@ mod tests {
             max_seq: BTreeMap::new(),
             reconcile,
             core_min: String::new(),
+            read_only: None,
         };
         let out = engine.on_frame(&mut store, welcome(true));
         let pushed: Vec<(String, Vec<Op>)> = out
@@ -1984,6 +2051,7 @@ mod tests {
             max_seq: BTreeMap::new(),
             reconcile: false,
             core_min: String::new(),
+            read_only: None,
         };
         engine.on_frame(&mut store, welcome);
         store.set_cursor("space:s", 7);

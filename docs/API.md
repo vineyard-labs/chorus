@@ -571,6 +571,12 @@ more are refused with `429 too_many_connections`); per account, open sockets (de
 oldest is closed with an error frame `too_many_connections`); per socket, frames (200 burst,
 50/s; over it an error frame `rate_limited`, then the socket closes).
 
+The `Welcome` frame carries `read_only` when the account may not write over this connection:
+`"suspended"` (D-167: a suspended account's devices read and export, and write nothing) or
+`"upgrade_required"` (a device below what the account needs; not sent yet). The field is absent
+when writes are allowed, `"upgrade_required"` wins when both apply, and a client that does not know
+a value treats the connection as read-only (SYNC.md 6.2).
+
 ## 7. Webhooks
 
 Owner accounts only. Configured in Settings → Advanced → Webhooks.

@@ -443,9 +443,15 @@ fn hello(s: &AppState, queue: &queue::Queue, token: &str, h: HelloIn) -> Result<
     let started = std::time::Instant::now();
     let sent_before = crate::metrics::get().catchup_ops_sent.load(Relaxed);
     let offset = now - clock.wall;
-    let who = {
+    let (who, read_only) = {
         let conn = s.db.write(Class::Catchup);
         let who = auth::authenticate(&conn, token, now, s.session_ttl())?;
+        // D-167: the account may not write while suspended, and the socket says so once - the device
+        // has authenticated, so this tells only the account itself. `upgrade_required` (a device
+        // below what the account needs, D-178/D-185) has no source on the server yet; when the
+        // version gate lands it passes the flag here and wins over a suspension.
+        let suspended = crate::accounts::suspended(&conn, &who.account_id)?;
+        let read_only = chorus_core::sync::read_only_value(false, suspended).map(str::to_string);
         conn.execute("UPDATE device SET clock_offset_ms = ?2 WHERE id = ?1", rusqlite::params![who.device_id, offset])?;
         let scopes = ingest::scopes_of(&conn, &who.account_id)?;
         let max_seq: BTreeMap<String, i64> =
@@ -465,6 +471,7 @@ fn hello(s: &AppState, queue: &queue::Queue, token: &str, h: HelloIn) -> Result<
                     max_seq,
                     reconcile: true,
                     core_min: "0.1.0".into(),
+                    read_only: read_only.clone(),
                 },
             );
             register(s, &conn, queue, &who.account_id, &who.device_id, scopes, window);
@@ -476,7 +483,7 @@ fn hello(s: &AppState, queue: &queue::Queue, token: &str, h: HelloIn) -> Result<
                 sample: ClockSample { server_time: now, mono: clock.mono, boot_id: clock.boot_id, offset_ms: offset },
             });
         }
-        who
+        (who, read_only)
     };
     loop {
         let draft = super::paged::build(s, &who.account_id, &cursors, window, None, || {
@@ -513,6 +520,7 @@ fn hello(s: &AppState, queue: &queue::Queue, token: &str, h: HelloIn) -> Result<
                 max_seq,
                 reconcile,
                 core_min: "0.1.0".into(),
+                read_only: read_only.clone(),
             },
         );
         if let Some(prefix) = prefix {

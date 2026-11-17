@@ -283,7 +283,8 @@ Reviews are computed by the server (it knows `seq`) and sync down as rows.
 // S→C
 {"t":"welcome","server_time":1790000000123,"epoch":"…","account_id":"…","offset_ms":-340,
  "scopes":["account:…","space:…"],"snapshot":["space:new…"],"core_min":"1.0.0",
- "reconcile":false}
+ "reconcile":false,
+ "read_only":"suspended"}   // optional: absent when the account may write; "upgrade_required" wins
 
 // C→S: outbox, in creation order, ≤ 500 ops or 1 MB per batch
 {"t":"push","batch":"b-17","ops":[{…op envelope…}]}          // "restore":true for reconcile pushes

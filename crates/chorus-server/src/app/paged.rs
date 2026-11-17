@@ -365,6 +365,7 @@ mod tests {
                 max_seq: BTreeMap::new(),
                 reconcile: false,
                 core_min: "0.1.0".into(),
+                read_only: None,
             },
         );
         let mut cursors = BTreeMap::new();
