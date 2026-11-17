@@ -1,6 +1,7 @@
 //! Sync socket, catch-up and ordered fan-out.
 
 use super::*;
+use std::sync::atomic::Ordering::Acquire;
 
 // ─── sync socket ─────────────────────────────────────────────────────────────
 
@@ -174,7 +175,7 @@ impl SocketSession {
             (None, Frame::Hello { token, epoch, cursors, clock, outbox, window, .. }) => {
                 self.window = window;
                 let h = HelloIn { epoch, cursors, clock, outbox, window };
-                match hello_start(s, queue, &token, &h) {
+                match hello_start(s, queue, &token, &h, &self.gone) {
                     Ok((session, catchup)) => {
                         self.unsigned = None;
                         self.signed = Some(Signed::add(s, &session.account_id, self.close.clone()));
@@ -256,6 +257,11 @@ impl SocketSession {
             let mut prepare = false;
             {
                 let conn = s.db.write(Class::Catchup);
+                if self.gone.load(Acquire) {
+                    // The client went while this segment waited for the writer: nothing more is
+                    // read for it and, above all, it is not registered (A1/4d).
+                    return Ok(SocketStep::Close);
+                }
                 if !auth::device_active(&conn, &sess.device_id) {
                     send(
                         queue,
@@ -291,7 +297,16 @@ impl SocketSession {
                         } else {
                             // The scopes the handoff ended with, so a scope gained during the
                             // catch-up is indexed before any live op (B2).
-                            register(s, &conn, queue, &sess.account_id, &sess.device_id, c.scopes(), self.window);
+                            register(
+                                s,
+                                &conn,
+                                queue,
+                                &sess.account_id,
+                                &sess.device_id,
+                                c.scopes(),
+                                self.window,
+                                &self.gone,
+                            );
                         }
                         drop(conn);
                         self.finish_catchup();
@@ -389,8 +404,14 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
     };
 
     // Frames that arrive while this socket waits for a work lane are kept (in order) for the next
-    // turns; dropping one would lose a pipelined push and its ack.
+    // turns; dropping one would lose a pipelined push and its ack. They are bounded (A6/4b): each
+    // one is charged from the same frame budget as a frame read at once, and the kept frames are
+    // capped in count and bytes, so a client cannot accumulate memory while its work waits for a
+    // lane — not before its Hello, and not while a pull or catch-up holds the only catch-up lane.
+    const BUFFERED_FRAMES: usize = 8;
+    const BUFFERED_BYTES: usize = 4 << 20;
     let mut buffered: std::collections::VecDeque<Message> = std::collections::VecDeque::new();
+    let mut buffered_bytes = 0usize;
     // A catch-up asks for another segment with `Again`; that runs before any buffered frame, so
     // nothing a client pipelined (a push and its ack) can overtake the Welcome.
     let mut resume = false;
@@ -401,7 +422,12 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
         } else {
             // on a public server anyone can open a socket: one that hasn't signed in with a Hello
             // within HELLO_WITHIN is closed rather than held open
+            let mut from_buffer = false;
             let next = if let Some(msg) = buffered.pop_front() {
+                if let Message::Text(text) = &msg {
+                    buffered_bytes = buffered_bytes.saturating_sub(text.len());
+                }
+                from_buffer = true;
                 Some(Ok(msg))
             } else if session.me.is_none() {
                 match tokio::time::timeout(HELLO_WITHIN, stream.next()).await {
@@ -430,7 +456,10 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
             if matches!(msg, Message::Close(_)) {
                 break;
             }
-            if limits.frames_per_second > 0.0
+            // A frame kept while a work item was pending was charged when it arrived (A6/4b); one
+            // read here is charged now.
+            if !from_buffer
+                && limits.frames_per_second > 0.0
                 && budget.take(limits.frame_burst, limits.frames_per_second, std::time::Instant::now()).is_err()
             {
                 send(
@@ -445,24 +474,33 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                 if let Some(sess) = &session.me {
                     let device = sess.device_id.clone();
                     let sender = queue.clone();
+                    // Typing work is dropped, not run, for a socket that has gone or overflowed
+                    // (A2): it is a database round trip nobody is waiting for.
+                    let live = gone.clone();
+                    let is_closed = queue.clone();
                     let _ = s
-                        .db_task(Class::Other, WorkLane::Read, move |s| {
-                            let conn = s.db.read(crate::metrics::current_class());
-                            let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
-                            if auth::device_active(&conn, &device)
-                                && peers.get(&device).is_some_and(|p| p.queue.same_channel(&sender))
-                                && let Ok(frame) = serde_json::from_str::<typing::Input>(&text)
-                            {
-                                typing::receive(
-                                    &conn,
-                                    &mut peers.by_device,
-                                    &device,
-                                    frame,
-                                    now_ms(),
-                                    &mut s.typing_starts.lock().unwrap_or_else(|e| e.into_inner()),
-                                );
-                            }
-                        })
+                        .db_task_while(
+                            Class::Other,
+                            WorkLane::Read,
+                            move || !live.load(Acquire) && !is_closed.closed(),
+                            move |s| {
+                                let conn = s.db.read(crate::metrics::current_class());
+                                let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
+                                if auth::device_active(&conn, &device)
+                                    && peers.get(&device).is_some_and(|p| p.queue.same_channel(&sender))
+                                    && let Ok(frame) = serde_json::from_str::<typing::Input>(&text)
+                                {
+                                    typing::receive(
+                                        &conn,
+                                        &mut peers.by_device,
+                                        &device,
+                                        frame,
+                                        now_ms(),
+                                        &mut s.typing_starts.lock().unwrap_or_else(|e| e.into_inner()),
+                                    );
+                                }
+                            },
+                        )
                         .await;
                 }
                 continue;
@@ -481,6 +519,8 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
             Some(_) => (Class::Other, WorkLane::Read),
         };
         let sender = queue.clone();
+        // Cloned before the session moves into the work task below: the pending loop watches it.
+        let close = session.close.clone();
         // The work may wait for a lane here; a client that goes away meanwhile must not be caught
         // up for and registered afterwards. The socket stays readable while the task is queued, so
         // a close (or a dead connection) cancels it, and the task itself checks that it is still
@@ -506,6 +546,11 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                     .await
             });
             let mut done = None;
+            // The socket stays readable while the work waits for a lane, and it must also notice the
+            // things that make the work pointless: a clean close frame (A2 — it used to match
+            // `Some(Ok(_))` and be dropped, so the task still took the lane), an overflowing queue,
+            // and a newer socket of this account going over its limit.
+            let watcher = queue.clone();
             loop {
                 tokio::select! {
                     joined = &mut task => {
@@ -514,7 +559,49 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                     }
                     next = stream.next() => match next {
                         // a pipelined frame: keep it for the next turn and keep waiting
-                        Some(Ok(msg @ Message::Text(_))) => buffered.push_back(msg),
+                        Some(Ok(ref msg @ Message::Text(ref text))) => {
+                            if limits.frames_per_second > 0.0
+                                && budget
+                                    .take(
+                                        limits.frame_burst,
+                                        limits.frames_per_second,
+                                        std::time::Instant::now(),
+                                    )
+                                    .is_err()
+                            {
+                                send(
+                                    &queue,
+                                    Frame::Error {
+                                        code: "rate_limited".into(),
+                                        message: "too many frames; slow down".into(),
+                                    },
+                                );
+                                gone.store(true, Relaxed);
+                                task.abort();
+                                break;
+                            }
+                            buffered_bytes += text.len();
+                            buffered.push_back(msg.clone());
+                            if buffered.len() > BUFFERED_FRAMES || buffered_bytes > BUFFERED_BYTES {
+                                // More than the socket may hold while its work waits: close it
+                                // rather than keep the memory. A reconnect resumes from cursors.
+                                send(
+                                    &queue,
+                                    Frame::Error {
+                                        code: "rate_limited".into(),
+                                        message: "too many frames sent while the socket was busy".into(),
+                                    },
+                                );
+                                gone.store(true, Relaxed);
+                                task.abort();
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) => {
+                            gone.store(true, Relaxed);
+                            task.abort();
+                            break;
+                        }
                         Some(Ok(_)) => {}
                         // the client closed, or the connection is gone
                         _ => {
@@ -522,6 +609,24 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                             task.abort();
                             break;
                         }
+                    },
+                    () = watcher.overflow() => {
+                        watcher.closing(Frame::Error {
+                            code: "slow_consumer".into(),
+                            message: "this device is not keeping up; reconnect and catch up".into(),
+                        });
+                        gone.store(true, Relaxed);
+                        task.abort();
+                        break;
+                    }
+                    () = close.notified() => {
+                        watcher.closing(Frame::Error {
+                            code: "too_many_connections".into(),
+                            message: "too many open connections for this account; closing the oldest".into(),
+                        });
+                        gone.store(true, Relaxed);
+                        task.abort();
+                        break;
                     }
                 }
             }
@@ -619,6 +724,7 @@ fn hello_start(
     queue: &queue::Queue,
     token: &str,
     h: &HelloIn,
+    gone: &std::sync::atomic::AtomicBool,
 ) -> Result<(ingest::Session, Option<super::paged::Catchup>), AuthError> {
     let started = std::time::Instant::now();
     let now = now_ms();
@@ -658,7 +764,7 @@ fn hello_start(
                 core_min: "0.1.0".into(),
             },
         );
-        register(s, &conn, queue, &who.account_id, &who.device_id, scopes, h.window);
+        register(s, &conn, queue, &who.account_id, &who.device_id, scopes, h.window, gone);
         drop(conn);
         let m = crate::metrics::get();
         m.hello_seconds.since(started);
@@ -687,6 +793,7 @@ fn hello_start(
     let catchup = super::paged::Catchup::new(&who.account_id, h.window, None, h.cursors.clone(), scopes, &server_epoch);
     Ok((session, Some(catchup)))
 }
+#[allow(clippy::too_many_arguments)] // the registration is exactly this: socket, device, scopes
 pub(super) fn register(
     s: &AppState,
     conn: &Connection,
@@ -695,9 +802,16 @@ pub(super) fn register(
     device: &str,
     scopes: Vec<String>,
     window: Option<i64>,
+    gone: &std::sync::atomic::AtomicBool,
 ) {
     // The prefix/tail is already queued. Still under the writer, register before any live push.
     let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
+    // A socket that has gone must not become a peer: teardown sets `gone` before it looks for a
+    // registration, and the check is under the same lock, so either this returns and teardown has
+    // nothing to remove, or the insert wins and teardown removes it (A1/4d).
+    if gone.load(Acquire) {
+        return;
+    }
     typing::disconnect(conn, &mut peers.by_device, device, now_ms());
     peers.insert(
         device.into(),
@@ -1108,7 +1222,16 @@ mod tests {
                     .unwrap();
                     let scopes = ingest::scopes_of(&conn, &id(*account)).unwrap();
                     let (queue, rx) = queue::Queue::new(0, 0);
-                    register(&fixture.s, &conn, &queue, &id(*account), &id(*device), scopes, None);
+                    register(
+                        &fixture.s,
+                        &conn,
+                        &queue,
+                        &id(*account),
+                        &id(*device),
+                        scopes,
+                        None,
+                        &std::sync::atomic::AtomicBool::new(false),
+                    );
                     fixture.devices.push(Device { id: id(*device), queue, rx });
                 }
             }
@@ -1386,7 +1509,7 @@ mod tests {
                 op.seq = Some(oplog::insert(&conn, &op, false, false).unwrap());
             }
             let scopes = ingest::scopes_of(&conn, &id(1)).unwrap();
-            register(&s, &conn, &queue, &id(1), &id(9), scopes, None);
+            register(&s, &conn, &queue, &id(1), &id(9), scopes, None, &std::sync::atomic::AtomicBool::new(false));
         }
         let worker = s.clone();
         let q = queue.clone();
@@ -1541,6 +1664,66 @@ mod tests {
                 .query_row("SELECT clock_offset_ms FROM device WHERE id=?1", [&device], |r| r.get(0))
                 .unwrap();
         assert_eq!(offset, 0, "no catch-up or registration was done for it");
+        s.shutdown();
+    }
+
+    /// A1/4d: the registration and the liveness decision are made together. `register` checks the
+    /// socket's flag under the peers lock while still holding the writer, so a hello whose blocking
+    /// work outlived its socket cannot insert a peer teardown has already passed.
+    #[test]
+    fn a_registration_for_a_socket_that_is_gone_leaves_no_peer() {
+        let fixture = Fixture::new(&[1], &[(1, 2)]);
+        let s = &fixture.s;
+        let conn = s.db.write(Class::Ingest);
+        let scopes = ingest::scopes_of(&conn, &id(1)).unwrap();
+        let (queue, _rx) = queue::Queue::new(0, 0);
+        let gone = std::sync::atomic::AtomicBool::new(true);
+        register(s, &conn, &queue, &id(1), &id(3), scopes.clone(), None, &gone);
+        assert!(s.peers.lock().unwrap().get(&id(3)).is_none(), "a socket that is gone is never a peer");
+        let live = std::sync::atomic::AtomicBool::new(false);
+        register(s, &conn, &queue, &id(1), &id(3), scopes, None, &live);
+        assert!(s.peers.lock().unwrap().get(&id(3)).is_some(), "a live socket is registered");
+        drop(conn);
+    }
+
+    /// A6/4b: frames pipelined while the socket's work waits for a lane are bounded, so one socket
+    /// cannot accumulate memory before its Hello or during a catch-up. A client that keeps sending
+    /// is closed (`rate_limited`) and is never registered as a peer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pipelined_frames_are_bounded_while_the_work_waits() {
+        use futures_util::{SinkExt, StreamExt};
+        let (s, base, token, device) = socket_server().await;
+        // Hold the catch-up lane so the hello's dispatch stays queued while the frames arrive.
+        let held = s.work_slots[WorkLane::Catchup as usize].clone().acquire_owned().await.unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
+        let padding = "y".repeat(64 * 1024);
+        for _ in 0..24 {
+            let frame = format!(r#"{{"t":"pull","scope":"space:x","after":0,"padding":"{padding}"}}"#);
+            if ws.send(tokio_tungstenite::tungstenite::Message::Text(frame.into())).await.is_err() {
+                break;
+            }
+        }
+        let mut closed = false;
+        for _ in 0..20 {
+            match tokio::time::timeout(std::time::Duration::from_millis(500), ws.next()).await {
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))) => {
+                    if text.contains("rate_limited") {
+                        closed = true;
+                        break;
+                    }
+                }
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => {
+                    closed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(closed, "the flooding socket was closed while its work waited for the lane");
+        drop(held);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(s.peers.lock().unwrap().len(), 0, "nothing of it was registered");
         s.shutdown();
     }
 

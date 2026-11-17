@@ -409,10 +409,13 @@ reconnects with its existing cursors and catches up through the paged path above
 lost, per-connection order stays `seq` order, and a client that already saw a frame sees it again
 only if it had not advanced its cursor past it, which the engine tolerates (ops are idempotent
 by id). A stalled device costs its bounded queue, its socket and whatever part of one paged prefix
-is resident (at most 64 KiB); it cannot slow another device, the writer or fan-out. Pausing the
-live stream instead and resuming from a cursor was rejected: it needs the queued ops kept (the
-memory the bound exists to cap) or re-read from the log per device, and it makes "complete" depend
-on a resumption that a permanently dead device never reaches.
+is resident (at most 64 KiB); it cannot slow another device, the writer or fan-out. Frames that
+arrive while the socket's work waits for a lane are kept in order, but bounded too (8 frames and
+4 MiB, each charged from the same frame budget): a client that keeps sending is closed with
+`rate_limited` rather than growing memory before its Hello or while a catch-up holds the lane.
+Pausing the live stream instead and resuming from a cursor was rejected: it needs the queued ops
+kept (the memory the bound exists to cap) or re-read from the log per device, and it makes
+"complete" depend on a resumption that a permanently dead device never reaches.
 
 ### 6.4 Digests
 

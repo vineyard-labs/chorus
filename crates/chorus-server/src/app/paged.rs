@@ -941,8 +941,8 @@ mod tests {
         let scopes = ingest::scopes_of(&conn, &id(2)).unwrap();
         let (paused, mut paused_rx) = super::queue::Queue::new(0, 0);
         let (live, mut live_rx) = super::queue::Queue::new(0, 0);
-        super::super::sync::register(s, &conn, &paused, &id(2), &id(200), scopes.clone(), None);
-        super::super::sync::register(s, &conn, &live, &id(2), &id(201), scopes, None);
+        super::super::sync::register(s, &conn, &paused, &id(2), &id(200), scopes.clone(), None, &false.into());
+        super::super::sync::register(s, &conn, &live, &id(2), &id(201), scopes, None, &false.into());
         s.peers.lock().unwrap().get_mut(&id(200)).unwrap().paused.insert(scope(10));
         let accepted: Vec<_> = [10, 11]
             .into_iter()

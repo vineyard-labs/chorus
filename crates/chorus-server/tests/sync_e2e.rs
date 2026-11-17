@@ -1798,7 +1798,9 @@ async fn unsigned_sync_sockets_are_limited_per_address() {
     assert!(let_in, "a closed socket's slot comes back");
 }
 
-/// OPS.md §9: a socket sending frames faster than its budget is closed with `rate_limited`.
+/// OPS.md §9: a socket sending frames faster than its budget is closed with `rate_limited`. Each
+/// frame is charged when it is *received*, so the test paces itself one ping at a time: hello plus
+/// four pings fit a burst of five, the fifth ping is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_socket_over_its_frame_budget_is_closed() {
     let mut cfg = Config::default();
@@ -1809,18 +1811,25 @@ async fn a_socket_over_its_frame_budget_is_closed() {
     let mut ws = signed_socket(&s, a["session"].as_str().unwrap(), a["device_id"].as_str().unwrap()).await;
     let ping =
         serde_json::to_string(&Frame::Ping { clock: ClockReading { wall: 0, mono: None, boot_id: None } }).unwrap();
-    for _ in 0..10 {
-        if ws.send(Message::Text(ping.clone().into())).await.is_err() {
-            break;
-        }
-    }
     let mut pongs = 0;
     let code = loop {
-        match next_frame(&mut ws).await {
-            Some(Frame::Pong { .. }) => pongs += 1,
-            Some(Frame::Error { code, .. }) => break code,
-            Some(_) => {}
-            None => panic!("closed without saying why"),
+        if ws.send(Message::Text(ping.clone().into())).await.is_err() {
+            panic!("closed without saying why");
+        }
+        let refused = loop {
+            match next_frame(&mut ws).await {
+                Some(Frame::Pong { .. }) => {
+                    pongs += 1;
+                    break None;
+                }
+                Some(Frame::Error { code, .. }) => break Some(code),
+                // welcome and caught frames arrive while the catch-up finishes
+                Some(_) => {}
+                None => panic!("closed without saying why"),
+            }
+        };
+        if let Some(code) = refused {
+            break code;
         }
     };
     assert_eq!(code, "rate_limited");
