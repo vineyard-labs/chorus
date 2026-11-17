@@ -390,3 +390,63 @@ Changed from the orchestrator's brief, with the reason:
 
 The other round 3 findings (part 1; part 2 findings 1, 4, 5, 8, 9, 11, 12, 13) stay open under
 their stage.
+
+## Stage 1's reviews (round 4)
+
+Three independent reviews of round 4's stage 1 (2026-11-16/17): H-A (`stage1-h-a`, seven
+findings), H-B (`stage1-h-b`, nine) and Astra (four). None found a way for the operator to get a
+key. Round 5 (lane B design agents, 2026-11-17) fixes the places where honest devices get stuck or
+diverge, and states two limits; decisions D-306 to D-309. Astra's findings are numbered as in its
+file (F1 the pin, F2 the recovery gap, F3 the lost intent, F4 the recovery schema); the round 5
+brief numbered F2 and F3 the other way round.
+
+| Finding | Verdict | Closed by | Where |
+| --- | --- | --- | --- |
+| H-A 1. Setup and reset devices write no `key.device`; nobody has their seal key | Will not build; fixed | D-308 | §4.2 "A rotation" (the registered seal key, used only if its kid is the roster's), §4.8 `key.wrap` (a roster device accepted) |
+| H-A 2. `key.recovery` keyed by `kind` overwrites the old key | Will not build; fixed | D-308 | §4.8 `key.recovery`, row key `rid`; §4.2 recovery keys: roots alone retire one; a code key is only made with a root |
+| H-A 3. A false "inactive" at a rotation evicts a device whose adder is gone | Accepted limit, now stated | D-309 | §4.2 "A rotation", §1.3 "Not claimed": for good, and listing it active again doesn't bring it back |
+| H-A 4. `recovery` and `wraps` outside the root's MAC can be stripped | Weakens; fixed | D-308 | §4.2 "A root record checks out" (`wraps` and `roster` agree, each roster recovery key verified), §4.9 |
+| H-A 5. `stale_key` vs "an applied root" for `key.device`; the Link maker misses an older-epoch record | Will not build; fixed | D-306 (wording), D-308 | §4.2 adoption ("a key record naming an older root is accepted while that root is applied"), "The device that added a name", §4.8 Who writes what, §5.2 step 5 |
+| H-A 6. `key.token.root`: epoch or kid | Wording; fixed | D-308 | §4.2 "Who holds root e", §4.8 `key.token`: the root's kid |
+| H-A 7. Device-side sorting of `roster` and `revoked`; `key.token.revoked` | Wording; fixed | D-308 | §4.2 "A root record checks out", "Who holds root e", §4.8 `key.token`, §4.9 |
+| H-B 1. A device offline at a sign-out can be shown a forged next root, new code or not | Weakens; limit stated, and what follows specified | D-309 | §1.1, §1.3 step 5, §5.6 step 6; §4.2: shown the real chain, the device asks to be approved and the approval replaces its chain |
+| H-B 2. Concurrent rotations strand revocations, a new code's anchor, the last holder | Will not build; fixed | D-306 | §4.2 "A root change … is an intent", "A root that carries a new code key", §4.8 "Epochs go alone", §5.6 step 6, §5.7 step 5 |
+| H-B 3. Crash between the revoke and the root in a sign-out | Will not build; fixed | D-307 | §5.6 step 1: intent, root until applied, then sessions, both resumed |
+| H-B 4. Crash between `key.device` and its proved `key.wrap` | Will not build; fixed | D-307 | §5.1 step 7, §4.8 `key.device.approval`: one op; `key.wrap` has no `proof` |
+| H-B 5. Reset epoch, "replaced" after a reset, revocations after a crash | Will not build; fixed | D-307 | §5.9 step 3 (newest applied + 1, drawn again on `conflict`, revocations resumed), §5.7 step 3 |
+| H-B 6. `welcome.read_only` vs plain spaces; `upgrade_required` vs `must_seal` | Will not build; fixed | D-309 | §9.1 (no writes at all), §9.2, §8.2 (`upgrade_required` first) |
+| H-B 7. Concurrent setup retries a refused epoch 1 forever | Will not build; fixed | D-307 | §5.1 step 4: drop the setup, the code is void, ask to be approved |
+| H-B 8. The maker can't tell a redeemed Link from an expired one | Weakens; fixed | D-308 | §5.2 step 6 (the Link's state `pending`, `redeemed`, `expired`), §4.2 |
+| H-B 9. An approved device left out after its approver is signed out | Weakens; already covered, now explicit | D-309 | §4.2 adoption bullet ("This holds for every device"), §5.1 step 7 |
+| Astra 1 (F1). "Already seen" pins a losing proposal | Will not build; fixed | D-306 | §4.2 "Only an adopted root pins its epoch", §11.2 `adopt.json` |
+| Astra 2 (F2). Recovery can't cross a missing intermediate wrap | Will not build; fixed | D-308 | §5.7 step 3: signature chain forward, the newest wrapped root, `prev` down; a gap is not a replacement |
+| Astra 3 (F3). A conflicting rotation drops a pending sign-out or new code | Will not build; fixed | D-306 | as H-B 2 |
+| Astra 4 (F4). `key.recovery.private` described as a bare PKCS#8 | Wording; fixed | D-308 | §4.8 `key.recovery`: the framed recovery secret of §4.9 |
+| Found in round 5. A device signed out at e + 1 holds `RKₑ`, so it can forge a variant of root e (same statement, its own valid `mac`, a revocation left out) for a device walking `prev` through e; that device's adder rule then adds the revoked device again | Real (it would hand a revoked device the newest root); fixed | D-308 | §4.9 MAC `root`: each root's `mac` covers the `mac` of the root below; §4.2 adoption checks it; §11.2 `adopt.json` |
+
+Changed from the orchestrator's brief, with the reason:
+
+- **Approval is one op, the wrap inside the approver's `key.device`** (`approval = {c, proof}`,
+  D-307), not "both persisted before either is pushed": whatever order a server applies two ops
+  in, another device could see the addition without its wrap and write one with no proof.
+- **H-B 1 is more than a sentence.** A device that adopted the false root pins its epoch (D-306),
+  so it never takes the real one by itself: its walk from the real chain fails. The text now says
+  it then asks to be approved, and the approved root (proved by the typed code) replaces its chain
+  from that epoch (D-309).
+- **A code key is only ever made with a root in stage 1** (D-308): no stage 1 flow made one apart
+  from a root, and it is what lets recovery read "no later root wraps this code" as "replaced". A
+  split's replacement order and its passing gaps are stage 4's.
+- **Each root's `mac` covers the `mac` of the root below** (D-308): a byte change to the `root`
+  MAC, made in this round because the forgery above is real and the fix is small and inside
+  stage 1.
+- **The Link's state needs an API addition** (D-308): `device_link` keeps `pending`, `redeemed`
+  (with the device id) or `expired`, and the account's devices can ask for it. API.md §2.1 was not
+  among this round's files; it gains the state with E2.
+
+Open for the short re-review: the changed paragraphs of §1.1, §1.3, §4.1, §4.2, §4.8 (`key.root`,
+`key.wrap`, `key.device`, `key.recovery`, `key.token`, Who writes what, Epochs go alone), §4.9
+(MAC `root` and the notes after the roster), §5.1 steps 4 and 7, §5.2 steps 5 and 6, §5.6 steps 1
+and 6, §5.7 steps 3 and 5, §5.9 step 3, §8.2's first sentence, §9.1, §9.2, §11.1 (E2) and §11.2's
+stage 1 list. In particular: whether a chain replaced on approval (D-309) is safe in every order,
+and whether the intent rule (D-306) leaves a race in which two devices keep writing roots on top
+of each other's.
