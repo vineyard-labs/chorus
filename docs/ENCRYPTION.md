@@ -1669,15 +1669,18 @@ combine. In core, about sixty lines, no dependency.
   already made; an op made within a millisecond of the page dying, whose record is not ready, is
   lost as it would be with no journal.
 
-  *Unlock.* A page that starts asks for the passphrase. The app derives `KEK`, opens `VK` and
-  imports it non-extractable, opens `device.auth` and `device.seal` (under `KEK`) and imports them
-  non-extractable, then drops `KEK` and zeroes every byte it opened; it opens the keyring's secrets
-  as non-extractable handles the same way. A wrong passphrase fails the tag of the header's `key`: "That
+  *Unlock.* A page that starts asks for the passphrase. In this order: (1) it listens on the
+  `chorus-vault` `BroadcastChannel` before anything else, so a lock made meanwhile reaches it;
+  (2) it derives `KEK`, opens `VK` and imports it non-extractable, opens `device.auth` and
+  `device.seal` (under `KEK`) and imports them non-extractable, then drops `KEK` and zeroes every
+  byte it opened, and opens the keyring's secrets as non-extractable handles the same way; (3)
+  only after that succeeds it reads `lockgen` and remembers it as its own generation; (4) if a
+  `lock` arrived during (2) or (3), it drops what it opened and shows the unlock screen again.
+  Only then does it show anything opened. A wrong passphrase fails the tag of the header's `key`: "That
   isn't the passphrase." No attempt count: the guessing that matters is offline. **Every page
   that starts asks for the passphrase**: a new tab, a reload (the "A new version of Chorus is
   ready · Reload" one included), a tab the browser discarded and restores. No tab ever gives its
-  handles to another, so nothing but the passphrase undoes a lock. The unlocked tab reads the lock
-  generation (`lockgen`, below) as it unlocks and remembers it.
+  handles to another, so nothing but the passphrase undoes a lock.
 
   *Changing the passphrase* (Settings › Advanced, this browser). `VK` in memory is a
   non-extractable handle and is never exported; the change works from the stored bytes. The
@@ -1688,15 +1691,23 @@ combine. In core, about sixty lines, no dependency.
   three; derives the new `KEK`; makes the new header (the same `vault_id`, the new salt, `key` =
   rec(new `KEK`, "vault.key", "", `VK`)) and the two device records under the new `KEK`; and
   writes all three in one IndexedDB `kv` transaction, every record encrypted before the
-  transaction opens. Then it zeroes the opened bytes and drops both `KEK`s. Every record under
-  `VK` is untouched, and open tabs keep working. A stop before the transaction commits leaves the
-  old passphrase working; after it, the new one; never both and never neither.
+  transaction opens. Inside that transaction it first reads the stored `vault` header and
+  compares its text with the header it validated the current passphrase against; if they differ
+  (another tab changed the passphrase meanwhile) it aborts, writes nothing, and says "The
+  passphrase was changed in another tab. Type the current one again." The read and the compare
+  need no `await` outside IndexedDB, so the transaction stays open, and IndexedDB runs two
+  read-write transactions on `kv` one after the other: of two concurrent changes, the second
+  sees the first's header and aborts. Then it zeroes the opened bytes and drops both `KEK`s.
+  Every record under `VK` is untouched, and open tabs keep working. A stop before the transaction
+  commits leaves the old passphrase working; after it, the new one; never both and never
+  neither.
 
   *Lock.* "Lock" is in the account menu (Basic). The **lock generation** is the plain `kv` entry
   `lockgen`, a JSON integer (absent is 0); only a lock changes it, and only upward. A lock (1)
   adds one to `lockgen` in one IndexedDB transaction and waits for it to commit; (2) then posts
-  `lock` on the `chorus-vault` `BroadcastChannel` and to the service worker; (3) reloads its own
-  tab to the unlock screen. A tab that gets `lock` reloads the same way, which drops its handles
+  `lock` on the `chorus-vault` `BroadcastChannel` and to the service worker, and closes every
+  notification of this site that shows opened words (`registration.getNotifications()`, those
+  tagged as opened, §6.2); (3) reloads its own tab to the unlock screen. A tab that gets `lock` reloads the same way, which drops its handles
   and everything opened. A tab can miss the broadcast (frozen, suspended, in the back-forward
   cache), so every unlocked tab also reads `lockgen` when it wakes (`visibilitychange` to
   visible, `pageshow`, `resume`), before each lease renewal (§6.2), and inside each IndexedDB
@@ -1704,8 +1715,12 @@ combine. In core, about sixty lines, no dependency.
   above its own makes it reload to the unlock screen before it does anything else. The service
   worker checks every lease and every push against `lockgen` (§6.2), so after step 1 commits no
   lease issued before the lock opens anything. Closing the last tab, or the browser, locks by
-  losing the memory without changing `lockgen`; the worker's lease then bounds it (§6.2). The
-  sync socket closes with the lock: the session is in the vault. What the person sees: "Lock"
+  losing the memory without changing `lockgen`; the worker's lease then bounds it (§6.2).
+  Erasing the copy (a sign-out, D-152, or "Forgot the passphrase?") is a lock first: it does
+  steps 1 and 2, then deletes everything, `vault` and `lockgen` included. A later vault starts its
+  `lockgen` at 0 again, so the worker also checks a lease's `vault` id against the header and
+  opens nothing when there is no header (§6.2). The sync socket closes with the lock: the session
+  is in the vault. What the person sees: "Lock"
   turns every tab of this browser to the unlock screen at once, and a sleeping tab when it
   wakes; each tab and each reload then asks the passphrase.
 
@@ -1810,8 +1825,9 @@ combine. In core, about sixty lines, no dependency.
   build, can use the keys (§1.3).
 - **Android**: the seal key's PKCS#8 wrapped by the Keystore AES key (§4.1); the keyring (key id,
   role, secret) as a table in the SQLCipher database, protected like the replica.
-- Both erase every key with the copy when signed out (D-152): the IndexedDB stores (the vault
-  header and every record with them), the Cache Storage and localStorage and sessionStorage
+- Both erase every key with the copy when signed out (D-152): on the web after a lock, which
+  ends the worker's lease (§4.10, *Lock*), the IndexedDB stores (the vault header and every
+  record with them), the Cache Storage and localStorage and sessionStorage
   records, the Keystore entries, the table.
 - The keyring is a cache: everything in it can be rebuilt from the root and the log, except the
   pins of other accounts' keys (§4.7), the scopes the device has seen sealed (§9.2), and what it
@@ -2515,26 +2531,39 @@ associated data binds.
 - **Web push** (§4.10, D-344): the service worker never reads the vault. It opens pushes only
   with handles an unlocked page lends it under a **lease**, and nothing promises more than the
   lease does: a page cannot terminate a worker.
-  - *The lease.* An unlocked page posts the worker `{type: "vault-lease", keys, ms, gen}`: `keys`
-    the non-extractable handles of the keyring keys that open notification envelopes and cards
-    (never `VK`, the device key or the session), `ms` at most 300 000, `gen` the lock generation
-    the page read at its unlock (§4.10, *Lock*). The worker reads `lockgen` from IndexedDB and
-    refuses a lease whose `gen` is below it; otherwise it sets the lease's end to its own clock's
+  - *The lease.* An unlocked page posts the worker `{type: "vault-lease", keys, ms, gen, vault}`:
+    `keys` the non-extractable handles of the keyring keys that open notification envelopes and
+    cards (never `VK`, the device key or the session), `ms` at most 300 000, `gen` the lock
+    generation the page read at its unlock (§4.10, *Lock*), `vault` the header's `vault` id. The
+    worker reads `vault` and `lockgen` from IndexedDB and refuses a lease when there is no header,
+    when its `vault` is not the header's, or when its `gen` is below `lockgen` (a lease is
+    **current** when it passes these three); otherwise it sets the lease's end to its own clock's
     now plus `ms` and keeps the handles in memory only. Every unlocked page renews it every 60 s
     (background-tab timers may stretch that to about a minute; five minutes covers it), after
     checking `lockgen` itself.
-  - *A push.* The worker first checks the lease: present, not past its end, and with a `gen` not
-    below `lockgen` as IndexedDB holds it now, it opens the envelopes and cards as before and shows
-    the words, storing nothing. Otherwise it drops any
+  - *A push.* The worker first checks the lease: present, not past its end, and current as
+    IndexedDB holds `vault` and `lockgen` now, it opens the envelopes and cards as before. The
+    opening is asynchronous, and a lock can commit meanwhile, so it checks again after opening and
+    before showing: still current, it shows the words (the notification tagged as opened), storing
+    nothing; otherwise it drops the handles and the words and shows the generic line instead. When
+    `showNotification` has resolved it checks a third time, and if the lease is no longer current
+    it closes that notification and shows the generic line. Nothing serialises a push with a lock
+    across the page and the worker, so the bound is stated: words opened before a lock's commit
+    can appear for the moment between the second check and the lock, and then they are closed by
+    the third check or by the locking page (§4.10, *Lock*, step 2), whichever comes first. What
+    the system did with a notification while it was shown (read on a lock screen, mirrored to a
+    watch) cannot be undone. Otherwise it drops any
     handles it holds, asks the window clients for a lease (`postMessage`) and waits at most 1 s;
     an unlocked page answers with one. With none, it shows a generic line ("New message",
     "Switched", "New post") with only plain account details (§2.3).
   - *Ending it.* The worker drops the handles on a `lock` message (and closes the notifications
     it showed with opened words), at the first event after the lease's end, and when it is
-    restarted (memory only), and refuses a lease or drops one whose `gen` is below `lockgen`. It
-    is never asked to stop and never assumed stopped. After a lock it opens nothing once the
-    lock's `lockgen` write has committed, whatever order the `lock` message and any tab's renewal
-    reach it in (both carry or meet the new generation). Without a lock, a page that closed (closing
+    restarted (memory only), and refuses a lease or drops one that is not current (no header, an
+    other `vault`, or a `gen` below `lockgen`), so erasing the copy ends it too. It
+    is never asked to stop and never assumed stopped. After a lock it starts opening nothing once
+    the lock's `lockgen` write has committed, whatever order the `lock` message and any tab's
+    renewal reach it in (both carry or meet the new generation), and a push already opening is
+    bounded as above. Without a lock, a page that closed (closing
     the last tab sends nothing) leaves the lease to its end: 5 minutes after the last renewal. A busy or stuck worker's memory holds the
     handles until the browser ends it, as any running app's memory holds its keys (§1.3).
   - Worker decryption, the lease's end and the generic fallback share `push.json` vectors.
