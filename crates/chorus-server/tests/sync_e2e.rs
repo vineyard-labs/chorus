@@ -3107,17 +3107,13 @@ async fn a_stalled_device_is_closed_at_its_queue_bound_and_catches_up_in_order()
     sender.drain(Q).await;
     healthy.drain(Q).await;
 
-    // The stalled device: a real hello on a raw socket, then nothing is ever read from it again.
-    let mut stalled_store = MemStore::default();
-    let mut stalled_engine = ClientEngine::new(stalled_e["device_id"].as_str().unwrap());
-    let (mut stalled_ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/api/v1/sync", s.base)).await.unwrap();
-    let hello = stalled_engine.on_connect(
-        &mut stalled_store,
-        ClockReading { wall: chorus_server::now_ms(), mono: None, boot_id: None },
-        stalled_e["session"].as_str().unwrap(),
-    );
-    stalled_ws.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The stalled device: it signs in and reads an initial batch (so its cursors have advanced),
+    // then nothing is read from it again while the others keep sending.
+    let mut stalled = Device::new(&stalled_e, 163);
+    stalled.connect(&s).await;
+    stalled.drain(Q).await;
+    let stalled_cursor = stalled.store.cursor(&space);
+    assert!(stalled_cursor > 0, "the stalled device read a first batch before it stalled");
 
     let total = 120usize;
     let text = "x".repeat(8 * 1024);
@@ -3204,11 +3200,12 @@ async fn a_stalled_device_is_closed_at_its_queue_bound_and_catches_up_in_order()
         high <= (96 * 1024 + 16 * 1024) as f64,
         "a socket's queue stayed within its bound (plus the one frame admitted into an empty queue): {high}"
     );
-    drop(stalled_ws);
-
-    // Reconnecting settles it: the real client engine catches up through the paged path and ends
-    // with exactly the ops the server says it may see, in seq order.
-    let mut back = Device::new(&stalled_e, 163);
+    // The device's socket stalls here (it is simply never read again); the server closes it for
+    // its queue bound. Reconnecting *the same replica* settles it: the real client engine catches
+    // up through the paged path from the cursor it had, in seq order, and ends with exactly the
+    // ops the server says it may see.
+    stalled.disconnect();
+    let mut back = stalled;
     back.connect(&s).await;
     let mut last: std::collections::HashMap<String, i64> = Default::default();
     loop {
@@ -3227,6 +3224,8 @@ async fn a_stalled_device_is_closed_at_its_queue_bound_and_catches_up_in_order()
         back.send(out).await;
     }
     assert!(back.engine.repairing().is_empty(), "the device is done repairing");
+    let first_to = last.get(&space).copied().unwrap_or(0);
+    assert!(first_to > stalled_cursor, "the catch-up continued past the cursor it had ({stalled_cursor})");
     let visible = visible_ops(&s.state, &acct, &space);
     assert_eq!(held_in(&back, &space), visible, "complete: exactly the ops the server offers");
     for id in got.lock().unwrap().iter() {

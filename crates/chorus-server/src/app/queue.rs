@@ -20,6 +20,10 @@ use super::*;
 /// Header, framing and enum allowance for one queued item.
 const FRAME_OVERHEAD: usize = 64;
 
+/// The most ops one fan-out frame may carry, however small they are (A4). The client's own batch
+/// limit is [`chorus_core::sync::BATCH_OPS`] (500), and this is above it.
+pub(crate) const MAX_FRAME_OPS: usize = 512;
+
 /// One queued item and what it costs while it waits.
 pub(super) struct Queued {
     pub(super) item: Outgoing,
@@ -164,9 +168,6 @@ impl Queue {
         }
         let waiting = c.bytes.fetch_add(bytes, Relaxed) + bytes;
         let queued = c.ops.fetch_add(ops, Relaxed) + ops;
-        let m = crate::metrics::get();
-        m.queue_bytes_high.fetch_max(waiting as u64, Relaxed);
-        m.queue_ops_high.fetch_max(queued as u64, Relaxed);
         let over = (c.max_bytes > 0 && waiting > c.max_bytes) || (c.max_ops > 0 && queued > c.max_ops);
         let alone = waiting == bytes && queued == ops;
         if over && !alone {
@@ -180,6 +181,11 @@ impl Queue {
             self.release(bytes, ops);
             return false;
         }
+        // Only what is really queued counts towards the peak: a refused frame (above) or one the
+        // writer has gone (below) must not raise the high-water mark (A7).
+        let m = crate::metrics::get();
+        m.queue_bytes_high.fetch_max(waiting as u64, Relaxed);
+        m.queue_ops_high.fetch_max(queued as u64, Relaxed);
         true
     }
 
@@ -188,13 +194,13 @@ impl Queue {
         let c = &*self.counters;
         let waiting = c.bytes.fetch_add(bytes, Relaxed) + bytes;
         let queued = c.ops.fetch_add(ops, Relaxed) + ops;
-        let m = crate::metrics::get();
-        m.queue_bytes_high.fetch_max(waiting as u64, Relaxed);
-        m.queue_ops_high.fetch_max(queued as u64, Relaxed);
         if self.tx.send(Queued { item, bytes, ops }).is_err() {
             self.release(bytes, ops);
             return false;
         }
+        let m = crate::metrics::get();
+        m.queue_bytes_high.fetch_max(waiting as u64, Relaxed);
+        m.queue_ops_high.fetch_max(queued as u64, Relaxed);
         true
     }
 

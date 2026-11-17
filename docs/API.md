@@ -550,7 +550,11 @@ The upgrade request counts against the rate limit (§1) like any other request. 
 its own limits (OPS.md §9): per client address, sockets that haven't signed in yet (default 30;
 more are refused with `429 too_many_connections`); per account, open sockets (default 20; the
 oldest is closed with an error frame `too_many_connections`); per socket, frames (200 burst,
-50/s; over it an error frame `rate_limited`, then the socket closes).
+50/s; over it an error frame `rate_limited`, then the socket closes); per socket, kept frames while
+its work waits for a lane (8 frames, 4 MiB, then `rate_limited` and a close); per push batch,
+4 × `BATCH_OPS` = 2 000 ops (every op answered `rate_limited` with a retry beyond it, nothing
+stored); per device, the outgoing queue (`sync_queue_bytes` / `sync_queue_ops`, a closed
+`slow_consumer` socket).
 
 ## 7. Webhooks
 

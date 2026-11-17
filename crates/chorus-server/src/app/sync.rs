@@ -888,6 +888,20 @@ fn push(
         send(queue, Frame::Error { code: "unauthenticated".into(), message: "this device was signed out".into() });
         return Ok(());
     }
+    // A batch larger than an honest client sends is refused before any work: the client's own
+    // limit is `BATCH_OPS` (500), so `MAX_PUSH_OPS` (four times it) only catches abuse. An 8 MiB
+    // frame of tiny ops would otherwise be unbounded work under the writer and, in fan-out, one
+    // huge frame per empty device queue (A4).
+    const MAX_PUSH_OPS: usize = 4 * chorus_core::sync::BATCH_OPS;
+    if ops.len() > MAX_PUSH_OPS {
+        let message = format!("at most {MAX_PUSH_OPS} ops per batch; send them in smaller batches");
+        let results = ops
+            .iter()
+            .map(|o| chorus_core::sync::AckResult::later(o.id.clone(), "rate_limited", message.clone(), 5_000))
+            .collect();
+        send(queue, Frame::Ack { batch, results });
+        return Ok(());
+    }
     let batch_started = std::time::Instant::now();
     let t = conn.transaction()?;
     let mut results = Vec::with_capacity(ops.len());
@@ -1005,10 +1019,14 @@ pub(crate) fn fan_out(
             }
         }
     }
-    // Each op's serialized size, once per batch: a queued frame is charged its own bytes, and
-    // serializing per device would be wasteful (queue.rs).
-    let weights: BTreeMap<i64, usize> =
-        deliver.iter().map(|(seq, o)| (*seq, serde_json::to_string(o).map_or(256, |text| text.len()))).collect();
+    // What one queued op may cost, computed once per batch: its serialized length **counted at
+    // what it keeps in memory**. A parsed `Op` (its Strings and its `serde_json::Value` payload
+    // tree) is two to three times its JSON text; charging only the text undercounted a stalled
+    // queue by that factor (A4). Serializing per device would be wasteful, so this is once per op.
+    let weights: BTreeMap<i64, usize> = deliver
+        .iter()
+        .map(|(seq, o)| (*seq, serde_json::to_string(o).map_or(256, |text| 2 * text.len() + 256)))
+        .collect();
     // ops that change who may view which channel (perms.rs): connected devices get the scope's
     // digest again, and one that gained or lost a channel repairs by re-pulling (SYNC.md §4.2)
     let rechecked: BTreeSet<&str> = fresh
@@ -1092,11 +1110,7 @@ pub(crate) fn fan_out(
             }
         }
         for (scope, ops) in by_scope {
-            let to = ops.last().and_then(|o| o.seq).unwrap_or(0);
-            let bytes: usize =
-                ops.iter().filter_map(|o| o.seq).map(|seq| weights.get(&seq).copied().unwrap_or(256)).sum();
-            let queued = ops.len();
-            p.queue.ops(Frame::Ops { scope: scope.into(), ops, to }, queued, bytes);
+            queue_scope_ops(p, scope, ops, &weights);
         }
     }
     // The end-of-catch-up digest for a scope a batch re-checked, once per (account, scope, window).
@@ -1129,6 +1143,38 @@ pub(crate) fn fan_out(
     Ok(())
 }
 
+/// Queue one scope's ops for one device, split so that a single frame never exceeds the socket's
+/// byte bound and never carries more than [`queue::MAX_FRAME_OPS`] ops (A4): an 8 MiB frame of many
+/// small ops would otherwise land whole in every empty device queue at once. The chunks keep seq
+/// order and each names its own last seq, so the device sees the same ops in the same order.
+fn queue_scope_ops(p: &Peer, scope: &str, ops: Vec<Op>, weights: &BTreeMap<i64, usize>) {
+    let unit = if p.queue.max_bytes() == 0 { 64 * 1024 } else { p.queue.max_bytes() };
+    queue_chunks(p, scope, ops, weights, unit);
+}
+
+/// [`queue_scope_ops`] with the byte unit given (the test drives it directly).
+fn queue_chunks(p: &Peer, scope: &str, ops: Vec<Op>, weights: &BTreeMap<i64, usize>, unit: usize) {
+    let mut chunk: Vec<Op> = Vec::new();
+    let mut bytes = 0usize;
+    let flush = |chunk: &mut Vec<Op>, bytes: &mut usize| {
+        let to = chunk.last().and_then(|o| o.seq).unwrap_or(0);
+        let queued = chunk.len();
+        p.queue.ops(Frame::Ops { scope: scope.into(), ops: std::mem::take(chunk), to }, queued, *bytes);
+        *bytes = 0;
+    };
+    for op in ops {
+        let weight = op.seq.and_then(|seq| weights.get(&seq).copied()).unwrap_or(256);
+        if !chunk.is_empty() && (bytes + weight > unit || chunk.len() >= queue::MAX_FRAME_OPS) {
+            flush(&mut chunk, &mut bytes);
+        }
+        bytes += weight;
+        chunk.push(op);
+    }
+    if !chunk.is_empty() {
+        flush(&mut chunk, &mut bytes);
+    }
+}
+
 /// The fan-out as it was before the scope index: every connected device, an account's scopes
 /// recomputed on every batch, and visibility decided per (device, op). Kept only as the reference
 /// the indexed version is compared against, frame for frame (`tests` below).
@@ -1150,6 +1196,10 @@ fn fan_out_reference(
             }
         }
     }
+    let weights: BTreeMap<i64, usize> = deliver
+        .iter()
+        .map(|(seq, o)| (*seq, serde_json::to_string(o).map_or(256, |text| 2 * text.len() + 256)))
+        .collect();
     let rechecked: BTreeSet<&str> = fresh
         .iter()
         .filter(|o| {
@@ -1192,10 +1242,7 @@ fn fan_out_reference(
             }
         }
         for (scope, ops) in by_scope {
-            let to = ops.last().and_then(|o| o.seq).unwrap_or(0);
-            let queued = ops.len();
-            let bytes = 256 * queued;
-            p.queue.ops(Frame::Ops { scope: scope.into(), ops, to }, queued, bytes);
+            queue_scope_ops(p, scope, ops, &weights);
         }
         for scope in rechecked.iter().filter(|sc| p.scopes.contains(**sc) && !p.paused.contains(**sc)) {
             let to = oplog::max_seq(conn, scope)?;
@@ -1301,6 +1348,131 @@ mod tests {
             }
             out
         }
+    }
+
+    /// A4: one scope's ops for one device are queued in frames no bigger than the socket's byte
+    /// bound and no more than `MAX_FRAME_OPS` ops, in order, each naming its own last sequence.
+    #[test]
+    fn a_fan_out_frame_is_split_into_bounded_chunks() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let s = Shared::new(conn, Config::default()).unwrap();
+        let (queue, mut rx) = queue::Queue::new(0, 0);
+        let peer = Peer {
+            account: id(1),
+            scopes: BTreeSet::new(),
+            paused: BTreeSet::new(),
+            window: None,
+            typing: typing::DeviceTyping::default(),
+            queue,
+        };
+        let op = |n: i64| Op {
+            id: new_id(n as u64, [1; 10]),
+            kind: "message.send".into(),
+            v: 1,
+            scope: scope(10),
+            entity_id: Some(new_id(n as u64 + 100, [2; 10])),
+            hlc: chorus_core::hlc::Hlc::new(n as u64, 0, 1),
+            device_at: n,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload: json!({"text": "x".repeat(300)}),
+            seq: Some(n),
+            account_id: Some(id(1)),
+            device_id: Some(id(2)),
+            occurred_at: Some(n),
+            received_at: Some(n),
+        };
+        // 1 KiB each against a 2 KiB bound: two per frame. The last few are tiny so the op bound
+        // (512) has to bind on its own.
+        let ops: Vec<Op> = (1..=600).map(op).collect();
+        let weights: BTreeMap<i64, usize> =
+            ops.iter().map(|o| (o.seq.unwrap_or(0), if o.seq.unwrap_or(0) <= 10 { 1024 } else { 8 })).collect();
+        queue_chunks(&peer, &scope(10), ops, &weights, 2_048);
+        let counters = peer.queue.counters();
+        let mut frames = Vec::new();
+        while let Ok(queued) = rx.try_recv() {
+            let (item, written) = queued.take(&counters);
+            written();
+            if let Outgoing::Sync(frame) = item {
+                frames.push(*frame);
+            }
+        }
+        assert!(frames.len() > 2, "the batch was split into several frames");
+        let mut seen = 0i64;
+        for frame in &frames {
+            let Frame::Ops { ops, to, .. } = frame else { panic!("only ops frames") };
+            assert!(ops.len() <= queue::MAX_FRAME_OPS, "at most MAX_FRAME_OPS ops per frame");
+            if ops.iter().any(|o| o.seq == Some(1) || o.seq == Some(9)) {
+                assert!(ops.len() <= 2, "two 1 KiB ops fit a 2 KiB frame, not more");
+            }
+            for o in ops {
+                assert!(o.seq.unwrap_or(0) > seen, "order within the scope");
+                seen = o.seq.unwrap_or(0);
+            }
+            assert_eq!(*to, seen, "each frame names its own last sequence");
+        }
+        assert_eq!(seen, 600, "every op was queued exactly once");
+        assert!(frames.len() >= 7, "five frames for the big ops and two for the tail: {}", frames.len());
+        s.shutdown();
+    }
+
+    /// A4: a push batch beyond any honest client's (`BATCH_OPS` × 4) is refused before any work,
+    /// with the retryable `rate_limited` the clients already understand, and nothing is stored.
+    #[test]
+    fn a_push_batch_over_the_op_cap_is_refused_before_any_work() {
+        let fixture = Fixture::new(&[1], &[(1, 2)]);
+        let s = &fixture.s;
+        let conn = s.db.write(Class::Ingest);
+        let session = ingest::Session {
+            account_id: id(1),
+            device_id: id(2),
+            sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
+        };
+        drop(conn);
+        let (queue, mut rx) = queue::Queue::new(0, 0);
+        let ops: Vec<Op> = (0..4 * chorus_core::sync::BATCH_OPS + 1)
+            .map(|n| Op {
+                id: new_id(n as u64 + 5_000, [7; 10]),
+                kind: "message.send".into(),
+                v: 1,
+                scope: scope(10),
+                entity_id: Some(new_id(n as u64 + 6_000, [8; 10])),
+                hlc: chorus_core::hlc::Hlc::new(n as u64, 0, 1),
+                device_at: n as i64,
+                tz_offset_min: 0,
+                mono: None,
+                boot_id: None,
+                time_source: TimeSource::Auto,
+                seen_seq: 0,
+                member_id: None,
+                payload: json!({}),
+                seq: None,
+                account_id: None,
+                device_id: None,
+                occurred_at: None,
+                received_at: None,
+            })
+            .collect();
+        let count = ops.len();
+        push(s, &queue, &session, "b".into(), ops, false).unwrap();
+        let counters = queue.counters();
+        let (item, written) = rx.try_recv().expect("one ack").take(&counters);
+        written();
+        let Outgoing::Sync(frame) = item else { panic!("an ack frame") };
+        let Frame::Ack { results, .. } = *frame else { panic!("an ack frame") };
+        assert_eq!(results.len(), count, "one result per op");
+        for r in results {
+            let error = r.error.expect("refused");
+            assert_eq!(error.code, "rate_limited");
+            assert!(error.retry, "retryable, so a client that can split will");
+        }
+        let stored: i64 = s.db.read(Class::Other).query_row("SELECT count(*) FROM op", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, 0, "nothing was stored");
     }
 
     fn apply(

@@ -1866,18 +1866,28 @@ frame, and cannot slow another device, the writer or fan-out.
 
 **Bounds and arithmetic.** `[server] sync_queue_bytes` defaults to 131 072 (128 KiB) and
 `sync_queue_ops` to 512; 0 turns either off. 1 500 devices × 128 KiB = **196.6 MB, 20.6% of the
-955 MB budget**, and 1 500 × 512 = **768 000 queued ops** (at the 250–400 B an op serializes to,
-the byte bound is reached first for real messages; the op bound catches many tiny frames). One
-frame is always admitted into an empty queue, so a single op larger than the bound still makes
-progress — the same rule as `oplog::scope_page` — and the peak can exceed a bound by that one frame.
+955 MB budget**, and 1 500 × 512 = **768 000 queued ops**. What is charged is what is held: an op
+costs `2 × its JSON length + 256` (a parsed `Op` — its Strings and its `serde_json::Value` payload
+tree — is two to three times its text; the earlier text-only count understated a stalled queue by
+that factor), a fan-out frame is **split** so it never exceeds the socket's byte bound and never
+carries more than 512 ops, and a frame with no ops costs its own serialization plus 64 bytes. A
+paged catch-up prefix is charged at its *resident* size only (at most 64 KiB; the rest is already
+spilled to an unlinked file). One frame is always admitted into an empty queue, so a single op
+larger than the bound still makes progress — the same rule as `oplog::scope_page` — and the peak
+can exceed a bound by that one frame. A push batch is capped at 4 × `BATCH_OPS` (2 000 ops, four
+times what an honest client sends): beyond it every op is answered the retryable `rate_limited` and
+nothing is stored, so one 8 MiB frame of tiny ops cannot become unbounded work under the writer.
 
-**What is counted** is what the queue keeps in memory: an op frame's ops' serialized sizes (each
-computed once per fan-out, not once per device), a 64-byte allowance per frame, and a paged
-catch-up prefix at its *resident* size only (at most 64 KiB; the rest is already spilled to an
-unlinked file). That is why a cold replica of 3.6 M ops does not trip the bound: it is one spooled
-item, not queued payload. A prefix and the closing `slow_consumer` frame are admitted past the
-bound — the first because it is the catch-up the device needs and its memory is capped elsewhere,
-the second so the device learns why it is being closed.
+**What is counted** is what the queue keeps in memory: an op at `2 × its JSON length + 256` (a
+parsed `Op` is two to three times its text; the text-only count was A4's undercount), computed once
+per fan-out, not once per device; a 64-byte allowance per frame; and a paged catch-up prefix at its
+*resident* size only (at most 64 KiB; the rest is already spilled to an unlinked file). One fan-out
+frame is **split** at the socket's byte bound and at 512 ops, so one 8 MiB push cannot land whole in
+every empty device queue. That is why a cold replica of 3.6 M ops does not trip the bound: it is one
+spooled item, not queued payload. A prefix and the closing `slow_consumer` frame are admitted past
+the bound - the first because it is the catch-up the device needs and its memory is capped elsewhere,
+the second so the device learns why it is being closed. The high-water gauges are raised only for a
+frame that was really queued, so a refused one no longer overstates the peak (A7).
 
 **Closing, not pausing.** Pausing a device's live stream and resuming from its cursor was rejected:
 resuming needs either the queued ops kept (exactly the memory the bound exists to cap) or a
