@@ -213,6 +213,17 @@ chorus-server migrate                   # run pending schema migrations (also au
   being refused; look for a held count that stays high with the same reason (a device retrying
   forever). A refused op is still `result="rejected"`.
 
+- **Uploads in progress** (D-167, finding 5). An unfinished upload holds the bytes it declared
+  against its account's quota, so it is visible in `reserved` rather than `usage`. One account may
+  have at most 16 open at once (`MAX_OPEN_UPLOADS` in `blobs.rs`; a 17th answers `429
+  too_many_uploads`, which clients retry once one finishes or is dropped, so a runaway client cannot
+  fill the shard directories). Expiry counts from the last chunk received - a continuation renews
+  the clock - and the sweep drops uploads untouched for a week (`UPLOAD_TTL_MS`), removing the row
+  and its `.part`. If a `.part` cannot be removed (another process holds it), the row stays, with
+  its reservation, so the next sweep retries; the failure is logged once per file, not every sweep.
+  The two indexes those queries seek with are in `0029_operator_powers.sql`
+  (`blob(uploaded_by, is_complete)`, `blob(is_complete, stored_at)`).
+
 - **Disk alarm** (D-167). `[server] disk_alarm_gb` (default 5; gibibytes; 0 turns it off) is the  free-space floor for two volumes: the one holding `data_dir` (database, blobs, export work) and
   the one holding the backups directory. `/metrics` carries `chorus_disk_free_bytes{volume="data"|
   "backups"}`, `chorus_disk_alarm{volume=…}` (1 below the floor, 0 at or above) and

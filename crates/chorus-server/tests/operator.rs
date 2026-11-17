@@ -2,7 +2,7 @@
 
 use base64::Engine as _;
 use chorus_server::config::Config;
-use chorus_server::{accounts, app, auth, config::WebhookTargets, db, follows, ingest, notifier};
+use chorus_server::{accounts, app, auth, blobs, config::WebhookTargets, db, follows, ingest, notifier};
 use p256::pkcs8::EncodePublicKey;
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -331,6 +331,114 @@ async fn proving_a_file_cannot_spend_the_bytes_an_upload_reserves() {
         .unwrap();
     assert_eq!(second.status(), 201);
     assert!(s.usage(ALICE).0 <= 1024 * 1024, "stored {} bytes on a 1 MiB quota", s.usage(ALICE).0);
+    s.state.shutdown();
+}
+
+/// D-167 finding 5a: expiry counts from the last chunk received. A row aged past the TTL that then
+/// receives a chunk is not dropped by the next sweep, and one left alone is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_continuation_renews_an_uploads_expiry() {
+    let s = Server::new(quota_config(0)).await; // no quota limit: the clock is what is under test
+    let client = reqwest::Client::new();
+    let bytes = content(192 * 1024);
+    let step = 64 * 1024;
+    let name = hash(&bytes);
+    let url = format!("{}/blobs/{name}", s.base);
+    let send = |start: usize| {
+        let client = client.clone();
+        let url = url.clone();
+        let bytes = bytes.clone();
+        async move {
+            client
+                .put(url)
+                .bearer_auth(ALICE_TOKEN)
+                .header("content-range", format!("bytes {start}-{}/{total}", start + step - 1, total = bytes.len()))
+                .header("content-type", "application/octet-stream")
+                .body(bytes[start..start + step].to_vec())
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(send(0).await.status(), 202);
+    let now = chorus_server::now_ms();
+    let old = now - blobs::UPLOAD_TTL_MS - 1;
+    s.conn().execute("UPDATE blob SET stored_at = ?2 WHERE hash = ?1", params![name, old]).unwrap();
+    assert_eq!(send(step).await.status(), 202, "the second chunk arrives long after the first");
+
+    let swept = blobs::expire_uploads(&s.conn(), &s.state.cfg, chorus_server::now_ms(), blobs::UPLOAD_TTL_MS).unwrap();
+    assert_eq!(swept, 0, "the last chunk renewed the clock");
+    let rows: i64 = s
+        .conn()
+        .query_row("SELECT count(*) FROM blob WHERE hash = ?1 AND is_complete = 0", [&name], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1, "still resumable");
+
+    // a third chunk, the whole file: it completes rather than expiring
+    assert_eq!(send(2 * step).await.status(), 201, "the file finished");
+    let rows: i64 = s
+        .conn()
+        .query_row("SELECT count(*) FROM blob WHERE hash = ?1 AND is_complete = 1", [&name], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+    s.state.shutdown();
+}
+
+/// D-167 finding 5b: one account cannot open unbounded uploads. Sixteen unfinished ones are
+/// allowed, the seventeenth is refused `429 too_many_uploads` (retryable), and another account is
+/// unaffected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incomplete_uploads_per_account_are_capped() {
+    let s = Server::new(quota_config(0)).await; // no quota limit: the cap is what refuses
+    let client = reqwest::Client::new();
+    for seed in 0..blobs::MAX_OPEN_UPLOADS as u8 {
+        let response = first_chunk(&client, &s.base, ALICE_TOKEN, 128 * 1024, seed).await;
+        assert_eq!(response.status(), 202, "upload {seed}");
+    }
+    let seventeenth = first_chunk(&client, &s.base, ALICE_TOKEN, 128 * 1024, 16).await;
+    assert_eq!(seventeenth.status(), 429, "the cap refuses a new upload");
+    let body: Value = seventeenth.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "too_many_uploads");
+    assert_eq!(body["error"]["retry"], true, "finishing or dropping one makes room");
+    let bobs = first_chunk(&client, &s.base, BOB_TOKEN, 128 * 1024, 17).await;
+    assert_eq!(bobs.status(), 202, "another account is unaffected");
+    s.state.shutdown();
+}
+
+/// Sol's finding 7: an abandoned `.part` that cannot be removed keeps its row (and its
+/// reservation), because expiry only walks rows - dropping it would forget the bytes on the disk.
+/// The next sweep removes both once the file can go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_abandoned_upload_whose_part_cannot_be_removed_is_retried() {
+    let s = Server::new(quota_config(0)).await;
+    let client = reqwest::Client::new();
+    let total = 128 * 1024;
+    assert_eq!(first_chunk(&client, &s.base, ALICE_TOKEN, total, 7).await.status(), 202);
+    let name = hash(b"an unfinished file 7");
+    let part = s.state.cfg.blob_dir().join(&name[..2]).join(&name[2..4]).join(format!("{name}.part"));
+    let old = chorus_server::now_ms() - blobs::UPLOAD_TTL_MS - 1;
+    s.conn().execute("UPDATE blob SET stored_at = ?2 WHERE hash = ?1", params![name, old]).unwrap();
+
+    // a part that cannot be unlinked, the way a held file cannot: the path is a non-empty directory
+    std::fs::remove_file(&part).unwrap();
+    std::fs::create_dir(&part).unwrap();
+    std::fs::write(part.join("held"), b"still here").unwrap();
+    let swept = blobs::expire_uploads(&s.conn(), &s.state.cfg, chorus_server::now_ms(), blobs::UPLOAD_TTL_MS).unwrap();
+    assert_eq!(swept, 1, "the row was looked at");
+    let rows: i64 = s.conn().query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&name], |r| r.get(0)).unwrap();
+    assert_eq!(rows, 1, "the row stays while the bytes are there");
+    let reserved: i64 =
+        s.conn().query_row("SELECT coalesce(sum(size),0) FROM blob WHERE is_complete = 0", [], |r| r.get(0)).unwrap();
+    assert_eq!(reserved, total as i64, "and its reservation");
+
+    // released: the next sweep removes the file and the row
+    std::fs::remove_dir_all(&part).unwrap();
+    std::fs::write(&part, content(4096)).unwrap();
+    let swept = blobs::expire_uploads(&s.conn(), &s.state.cfg, chorus_server::now_ms(), blobs::UPLOAD_TTL_MS).unwrap();
+    assert_eq!(swept, 1);
+    assert!(!part.exists(), "the part file is gone");
+    let rows: i64 = s.conn().query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&name], |r| r.get(0)).unwrap();
+    assert_eq!(rows, 0, "and so is the row");
     s.state.shutdown();
 }
 

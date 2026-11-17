@@ -28,7 +28,10 @@ impl IntoResponse for BlobError {
         // `retry` tells a client whether waiting could help. A quota (D-167) is 507 Insufficient
         // Storage — the one 5xx that will not clear itself, so a client that honours `retry`
         // reports it instead of looping; everything else keeps the old rule.
-        let retry = self.0.is_server_error() && self.0 != StatusCode::INSUFFICIENT_STORAGE;
+        // 429 is "too many for now": the one 4xx that is retryable by definition (an account's open
+        // uploads are capped, D-167 finding 5). 507 is the opposite - no amount of waiting frees it.
+        let retry = (self.0.is_server_error() && self.0 != StatusCode::INSUFFICIENT_STORAGE)
+            || self.0 == StatusCode::TOO_MANY_REQUESTS;
         (self.0, axum::Json(json!({"error": {"code": self.1, "message": self.1, "retry": retry}}))).into_response()
     }
 }
@@ -86,6 +89,31 @@ pub(crate) fn sharded(root: &std::path::Path, hash: &str) -> PathBuf {
 /// cannot hold a quota for ever (D-167 finding 4).
 pub const UPLOAD_TTL_MS: i64 = 7 * 86_400_000;
 
+/// Unfinished uploads one account may have open at once. Each is a row, a shard directory and a
+/// `.part` file, and holds its declared bytes against the quota, so an account cannot open millions
+/// of tiny ones and fill the inode table and the log (D-167 finding 5). Past it a new upload is
+/// refused `429 too_many_uploads`, which clients retry once one finishes or is dropped.
+pub const MAX_OPEN_UPLOADS: i64 = 16;
+
+/// Hashes whose abandoned `.part` could not be removed yet, so the warning is logged once per file
+/// rather than every sweep (the sweep retries them each time and keeps their rows).
+static UNREMOVED: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+
+fn note_unremoved(hash: &str, error: &std::io::Error) {
+    let mut seen = UNREMOVED.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.get_or_insert_with(Default::default).insert(hash.to_string()) {
+        tracing::warn!(blob = %hash, error = %error, "upload expiry: the part file cannot be removed yet; keeping its row for the next sweep");
+    }
+}
+
+fn unremoved_gone(hash: &str) {
+    if let Ok(mut seen) = UNREMOVED.lock()
+        && let Some(set) = seen.as_mut()
+    {
+        set.remove(hash);
+    }
+}
+
 /// Drop uploads that were started and abandoned: their rows and their part files, so their declared
 /// bytes stop holding quota. A row whose complete file is already in place (a crash after the
 /// verified rename, before SQLite was updated) is finished instead of dropped. At most `EXPIRY_MAX`
@@ -109,7 +137,18 @@ pub fn expire_uploads(
             conn.execute("UPDATE blob SET is_complete = 1, received = size WHERE hash = ?1", [hash])?;
             continue;
         }
-        let _ = std::fs::remove_file(dest.with_extension("part"));
+        match std::fs::remove_file(dest.with_extension("part")) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                // The bytes are still on the disk, so the reservation stays too: dropping the row
+                // here would forget that file for ever, because expiry only walks rows (Sol's
+                // finding 7 on D-167). The next sweep tries again.
+                note_unremoved(hash, &e);
+                continue;
+            }
+        }
+        unremoved_gone(hash);
         conn.execute("DELETE FROM blob WHERE hash = ?1 AND is_complete = 0", [hash])?;
     }
     Ok(stale.len())
@@ -427,17 +466,33 @@ pub async fn put_blob(
                 return Err(quota());
             }
             let mime = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream");
+            let now = now_ms();
             // claim this range before the bytes are written: another request for it (a second tab, a
             // resumed upload, a retry) finds the offset taken and answers 409 instead of writing over
             if current.is_none() {
+                let open: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM blob WHERE is_complete = 0 AND uploaded_by = ?1",
+                        [&me.account_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(internal)?;
+                if open >= MAX_OPEN_UPLOADS {
+                    return Err(BlobError(StatusCode::TOO_MANY_REQUESTS, "too_many_uploads"));
+                }
                 conn.execute(
                     "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete) VALUES (?1,?2,?3,?4,?5,?6,0)",
-                    params![hash, total as i64, mime, now_ms(), me.account_id, (end + 1) as i64],
+                    params![hash, total as i64, mime, now, me.account_id, (end + 1) as i64],
                 )
                 .map_err(internal)?;
             } else {
-                conn.execute("UPDATE blob SET received = ?2 WHERE hash = ?1", params![hash, (end + 1) as i64])
-                    .map_err(internal)?;
+                // a continuation renews the clock: expiry counts from the last chunk received, or a
+                // slow but live upload could be dropped between two of its parts (D-167 finding 5)
+                conn.execute(
+                    "UPDATE blob SET received = ?2, stored_at = ?3 WHERE hash = ?1",
+                    params![hash, (end + 1) as i64, now],
+                )
+                .map_err(internal)?;
             }
             me
         };

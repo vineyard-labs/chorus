@@ -551,6 +551,21 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   `the_cli_stores_the_id_a_device_invite_names` (an account whose id is a UUID and whose handle is
   `alice`: the stored `account_id` is the id, and the code redeems in-process onto that account).
 
+- Uploads in progress are bounded and their clock is the last chunk (Hydrogen's finding 5 and Sol's
+  finding 7). (a) A continuation updates `stored_at` with `received`: expiry counts from the last
+  chunk, so a slow but live upload is not swept between two of its parts. (b) One account may have
+  at most `MAX_OPEN_UPLOADS` (16) incomplete uploads; each is a row, a shard directory and a `.part`
+  and holds its declared bytes, so a 17th answers `429 too_many_uploads` - and `BlobError` now marks
+  a 429 retryable in the body, which it did not before (the web uploader already retries 429 by
+  status). (c) `expire_uploads` keeps the row (and its reservation) when the `.part` unlink fails
+  with anything but `NotFound`, because expiry only walks rows and dropping it would forget the
+  bytes for ever; the warning is logged once per file per process (`UNREMOVED`) and the next sweep
+  retries. Both quota/expiry queries are indexed by the two `CREATE INDEX IF NOT EXISTS` lines added
+  to `0029_operator_powers.sql` (blob is otherwise a full scan per query). Tests:
+  `a_continuation_renews_an_uploads_expiry`, `incomplete_uploads_per_account_are_capped`,
+  `an_abandoned_upload_whose_part_cannot_be_removed_is_retried` (a non-empty directory stands in
+  for a held file, then is released). OPS 7 states the cap and the sweep rule.
+
 - G3b 5b.4 (review of `f15d9fda`): **the lane bounds and the off-worker property are tested.**
   `app::work::tests::the_three_lanes_are_bounded_as_designed` asserts all three (Read two, Write one,
   Catch-up one) rather than only the catch-up lane, so deleting a bound fails a test.

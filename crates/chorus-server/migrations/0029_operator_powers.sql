@@ -21,3 +21,9 @@ CREATE TABLE IF NOT EXISTS operator_log (
 );
 
 CREATE INDEX IF NOT EXISTS operator_log_account ON operator_log(account_id, at);
+
+-- The quota and expiry queries filter `blob` by account and by completeness (D-167 finding 5):
+-- `usage`/`reserved`/the open-upload cap seek by uploader, and the expiry sweep by stored_at of the
+-- incomplete rows. Additive: an existing table gains two indexes, nothing else changes.
+CREATE INDEX IF NOT EXISTS blob_uploader_complete ON blob(uploaded_by, is_complete);
+CREATE INDEX IF NOT EXISTS blob_incomplete ON blob(is_complete, stored_at);
