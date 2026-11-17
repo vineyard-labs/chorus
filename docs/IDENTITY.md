@@ -648,7 +648,7 @@ field the server's stages read is plain. Unless said otherwise, ingest validatio
 | `front.change` v2 (entity: the front) | v1 actions with v2 entries `{subject_type, subject_id, layer_id, layer_ids?, is_primary, blend_id?, annotation?}`; `remove` takes `layer_ids?`; `resume` takes `layer_id?`; every presence action takes `break_locks`, `break_stuck` (bools); a `history_only` change may take `replaces` (held item ids, §8.5) | TL (SYNC §5.6) with write-ordered controls, as v1 (FRONTS "Event contract"); v2 semantics in §7.1 | `front_history::validate_new` extended: `layer_ids` 1–16 unique, first = `layer_id`; `blend_id` an own state; `annotation` a string ≤ 200 (readers check an envelope's length); `replaces` only with `history_only`, ≤ 100 `held:` ids; subjects owned (`fronts::write_denied`) | plain; `note`, `annotation` sealed (Private) |
 | `front.define` v2 | `follow_layers`: sparse `{<layer id>: {front, layer} or null}` | LWW per key (clock `follow:<layer id>`), as `purpose_layers` | own fronts (Body is the account id); no link to itself; cycles accepted (held by the resolver if they don't settle) | plain |
 | `front.lock` (new; entity: the front) | `{subject_type, subject_id, layer_id, strength: none/lock/stuck}` | LWW per (front, subject, layer) by HLC, the smaller id winning an equal clock (canonical, like `front.review_resolve`) | subject owned; values | plain |
-| `front.review_resolve` v2 | `{review_id: "held:<item>", resolution: apply/discard/hold/replaced, by?: [op ids]}` | LWW per `review_id`, canonical (HLC, id), as v1 | prefix and item shape (§8.5); `by` only with `replaced`, ≤ 100 ids of this account's ops | plain |
+| `front.review_resolve` v2 | `{review_id: "held:<item>", resolution: apply/discard/hold/replaced/erase, by?: [op ids]}` (`erase`: D-262, §8.7) | LWW per `review_id`, canonical (HLC, id), as v1 | prefix and item shape (§8.5); `by` only with `replaced`, ≤ 100 ids of this account's ops | plain |
 | `remap.create` (new; entity: the remap) | `{effective_at, until_at?, scope: full/partial/local, root?, entries: [{id, from: [ids], to: [ids], mode, past, counts, handles}], maintainer?, visibility?, note?}` | APP: immutable once made (a second create for the id is refused, like a message's); changes are a reversal plus a new remap | ≤ 500 entries; ids own (unknown ones pass, offline); a member in at most one `from`; `to` empty exactly for dormant, unknown and ended, and `past` is `keep` for those three (they have no separate heir, so an earlier record never reads as nobody); `counts` equal across entries sharing an heir; `until_at` > `effective_at`; `scope: full` names every live member the server knows | plain, visibility default Private; `note` sealed (Private) |
 | `remap.reverse` (new; entity: the remap) | `{reversed: bool}` | LWW by canonical (HLC, id) | the remap is this account's | plain |
 | `card.set` (E4's kind, next version; heir selectors, §4.8) | E4's fields plus `variant` (an opaque id), `read_from`, `read_until?`, `written_from?`, `written_until?`, `as_ids` (≤ 32, in order), `source` (`[{remap, entry}]`, the mappings the selector composes); `card` null evicts | LWW-F per field on the row keyed `(space, of_type, of_id, variant)`, length-prefixed (§4.8); a variant absent keeps E4's three-field key | `of_type: member`; `of_id`, `as_ids` and every `source` remap are the author's; half-open intervals with `from < until`; at release the server checks the rectangle against **every** applicable remap of the account, not only those in `source`, and withholds a selector that disagrees (§4.8) | `card` sealed (Card, as E4); the rest plain, `source` read only by the server and never forwarded |
@@ -1025,8 +1025,10 @@ checks use the canonical remap/reverse LWW fold; no physical deletion is needed.
 - **An offline remap that arrives late**: if switches recorded meanwhile name its `from` members
   after its `effective_at`, the remap is held `late`. Its options are the owner's: **apply** (full
   temporal reconcile: those switches read through lineage, and any with no single heir become held
-  `lineage`), **apply up to the remap** (apply it and discard those switches into Trash, never
-  dropped: the agent's reading of "drops all succeeding operations"), or **discard the remap**.
+  `lineage`), **apply up to the remap** (apply it and discard those switches into Trash,
+  restorable: R02's "drops all succeeding operations"; those switches were applied, so they are
+  never erased, D-262), or **discard the remap** (a held remap was never applied, so it may also
+  be erased, §8.7).
   "Up to" writes a `front.change {action: retract, target_op_id}` (or legacy `front.retract`)
   for each affected switch, alongside the remap's apply resolution. The preview lists those ids;
   the original ops and retracts remain. Trash restores with unretract, then any still-applicable
@@ -1748,7 +1750,8 @@ One op may carry several items: a late switch that also names a member with two 
 `held:<op id>` (`late`) and `held:<op id>#lineage`; a late remap that would also unsettle is
 `held:<op id>` and `held:<op id>#unsettled`. Each item is judged, stored and resolved on
 its own, so neither verdict hides the other. The op's outcome combines its whole-op items
-(`late`, `unsettled`, `lineage`) in this precedence: any `discard` → the op and its replacements
+(`late`, `unsettled`, `lineage`) in this precedence: an accepted `erase` (D-262, §8.7) purges the op,
+so nothing below applies to it; any `discard` → the op and its replacements
 stay out (it is in Trash); else any item waiting or on `hold` → out, waiting; else any `replaced`
 → the replacement ops in `by` fold instead (several `replaced` items with different `by`: the
 one with the greatest (resolution HLC, item id)); else, all `apply` → the op folds as itself.
@@ -1832,7 +1835,7 @@ where time(x) is x's effective time (effective_at, else occurred_at) as amended 
 ### 8.3 Where held ops live
 
 - **In the log**, as ordinary applied ops (`op.status` stays `applied`, §0.18). Nothing is dropped
-  or rewritten.
+  or rewritten, except that an op which was never applied may be erased on request (§8.7).
 - **Derived**: `identity::held::fold(account, ops, resolutions) -> Vec<HeldItem>` over the op set;
   the server keeps it in `front_held` (rebuilt by `chorus-server rebuild`), devices in their
   projection beside `front_systems`.
@@ -1863,7 +1866,8 @@ resolved ops in its generator (case a51).
   notification ("2 switches from Phone are waiting for you"), which replaces the review-card row of
   NOTIFICATIONS §7 for accounts past T. Items are grouped by device and time.
 - **Actions** (owner): **Apply all**, **Apply <device>'s** (one per device), **Discard all** ("Keep
-  the last online switch and set these aside?", confirmed), and per item.
+  the last online switch and set these aside?", confirmed), and per item; on a card whose op was
+  never applied, also **Delete forever** (§8.7).
 - **Record**: `front.review_resolve` v2 `{review_id: "held:<item>", resolution}`, one per item, in
   one batch; LWW per item like v1. One op's items show as one card with every reason ("arrived
   late, and Kit is now Kb and Kc"); "Place this change" on it writes `replaced` with the same `by`
@@ -1875,6 +1879,7 @@ resolved ops in its generator (case a51).
 | `discard` | out, into Trash | the lock wins | out, into Trash | out, into Trash |
 | `hold` | back to waiting (from Trash) | back to waiting | back to waiting | back to waiting |
 | `replaced` | done by the ops in `by` | done for this item by the ops in `by` | edited replacement config ops in `by` | done by the ops in `by` (may be empty only for explicitly dropping an ended entry) |
+| `erase` (D-262) | the op is purged, if it was never applied (§8.7) | not offered (the op was applied) | the op is purged, if never applied | the op is purged, if never applied |
 
 - **When an applied change reaches followers**: like a late arrival (NOTIFICATIONS §6): planned from
   the switch's real time under the ceiling, and if that is already past, at now + a random 0–2 min,
@@ -1913,7 +1918,44 @@ resolved ops in its generator (case a51).
 
 Discarded items are listed in Trash under "Set-aside changes" (from `front_held` rows resolved
 `discard`), with what they would have done, one card per op. **Restore** writes `hold` for every
-discarded item of that op, putting it back in "Waiting for you" rather than straight into history. Nothing is deleted (D-053).
+discarded item of that op, putting it back in "Waiting for you" rather than straight into history. Nothing is deleted (D-053), except by **Delete forever** on a never-applied op (§8.7),
+which removes its card from Trash for good.
+
+### 8.7 Erasing what was never applied (D-262)
+
+R02's "drops all succeeding operations" keeps its Trash meaning (restorable). D-262 adds a true
+discard, for operations that are not part of history because they were never applied.
+
+**Never applied**, exactly: an acked op O of this account such that
+
+1. O was out of the fold from its own ingest: its ingest judgment held it (a `late`, `unsettled`
+   or `lineage` item decided at ingest, §8.1), or O is a replacement (`replaces`, §8.5); and
+2. at no point in the account's resolution history did §8.1's combination fold O: replaying O's
+   item registers resolution by resolution, in `seq` order, never reaches "the op folds as
+   itself" (all `apply`) nor selects O through a winning `replaced` `by`; and
+3. O is not a remap with a companion manifest (its companions are ordinary ops it explains), and
+   no other op of the account names O except resolutions of O's own items and `by` lists of
+   resolutions that never won.
+
+So a switch held `late` and then discarded is never applied; one that was applied, even for a
+moment before a `hold`, is applied. A switch that folded and only later became `lineage`-held
+(when a held remap was applied, §4.10), the switches "apply up to the remap" retracts, a
+`locked` item's op (applied, minus a key) and every ordinary op are **applied history** and are
+never erased by this: Trash only. Ops without a `seq` are an unsent outbox, not this.
+
+**Record and effect.** "Delete forever" (in "Waiting for you" or Trash, confirmed: "This can't be
+undone") writes `front.review_resolve` v2 `{review_id, resolution: erase}` for each of O's whole-op
+items, in one batch. Ingest rechecks 1–3 over the complete account prefix (as §8.5's validation);
+if O is not eligible the batch is refused `forbidden` ("already part of history"), and nothing
+changes. If eligible, the server purges O as `chorus-server purge` does (DATA_MODEL "Rules": its
+payload becomes `{"purged":true}`, the id is kept, `data/purge.log` records the account, op id and
+"held erase"), in the same transaction that accepts the resolutions. A purged op is opaque
+everywhere (`op::is_purged`): it leaves `front_held` on the next fold, and its item and card are
+gone. The resolutions stay in the log as ordinary applied ops naming an op that is no longer
+there. `erase` takes precedence over every other resolution of O's items (§8.1's combination
+never sees O again). Nothing applied is ever purged by this path; D-053's CLI purge is unchanged.
+It amends D-053 only for never-applied held ops, and reveals nothing (§10.1 invariant 5): those
+ops were never in a follower surface.
 
 ---
 
@@ -2205,7 +2247,7 @@ and must get the same answers.
 | --- | --- | --- |
 | `contains/` | I1 | the cases of `fixtures/ui_chat_visible.json` and `fixtures/ui_search_subsystems.json` through stage 4 with the same answers; D-110 recursion, never upward, archived parts out; pref/row fallback by HLC; each switch on alone |
 | `access/` | I1, I3, I4 | I1 containment kept/speaker/side/profile answers; I1 `identity.fronting_layers` (D-260): absent equals today, `[front]` drops a co-conscious member from `fronting`, the `chat_alerts` default and `access`, an explicit `purpose_layers.chat_alerts` still wins, `[front, present]` counts a Present member; I3 lineage and closed_for_us; I4 general effects/exclusions, `see_messages` widening a `members` audience (and `see` never doing so), hard in D-098 chats and D-264 space chats (§12.2's s1), soft in internal chats; member audiences never relation-expanded |
-| `held/` | I2, I3, I6 | I2 generic prefix/resolution/Trash fixtures on v1 inputs; I3 lineage/late-remap cases; I6 real clash, lock, batch and turn-on cases (§8.2); finality under later corrections |
+| `held/` | I2, I3, I6 | I2 generic prefix/resolution/Trash fixtures on v1 inputs; `erase` (D-262): a held-then-discarded switch is purged, a once-applied one, a retracted "up to" switch and a lineage-held previously folded switch are refused; I3 lineage/late-remap cases; I6 real clash, lock, batch and turn-on cases (§8.2); finality under later corrections |
 | `lineage/` | I3 | modes, `past`, swaps, shifts, `until_at`, reversal, `recorded_as`, epochs, concurrent remaps |
 | `remap_preview/` | I3, I4, I6 | I3 gains/losses/dangling/counts/handles and existing Contains/front-level conflicts; I4 adds general effects; I6 adds mixed graph rounds, each only once implemented |
 | `tally/` | I3 | merged and split counts, closed polls final |
@@ -2478,7 +2520,7 @@ what the agent chose. D-163 lets the work proceed on these until the owner says 
 | D-181 | **The bounded fixed point (2026-11-15; IDENTITY §1.6).** Only layer following iterates, with simultaneous reads in one mixed front/layer graph (so map order cannot matter) up to an account limit, `identity.limit`, default 8, 1–32 (owner, R01, R02, R05). Stable means a round equals the one before; a settled follow cycle is a "closed cycle". Monotone closures (containment, `see`, `act`…) always settle at any depth and take no limit (D-012). A write that would not settle is refused on the device with each round shown (owner). Two offline writes that together don't settle: the later **by `seq`** is held, using the complete account-prefix ingest ledger (field winners remain LWW), so every replica decides alike and the original verdict is final (amends plan §4.1's "by HLC"). The resolver always returns a usable state: held ops are absent, and anything still unsettled falls back to cutting the latest follow link (as front cycles are cut today) until the remaining dependency graph settles; unavailable/cut recovery entries supply no purpose candidates. `one_shown` is a finite priority-resolved pair suppression pass with no unhide or iteration budget. *Mechanics are the agent's proposal.* | Owner (R01, R02, R05); claude-opus-5.5 (I0) |
 | D-182 | **Containment is a built-in relation; subsystems keep today's behaviour (2026-11-15; IDENTITY §5.6; owner, R05).** A subsystem member is the `from` of a Contains row (template type with a stable id) whose `to` is its subsystem group; who is inside stays group membership. The `member_subsystem:` pref is migrated by a written op, never deleted, and mirrored by new clients; migration rows remain pref-backed materializations with source-op provenance and no new link clock. Explicit ends/delete/restore edits compete with the pref by canonical write key, so an older device's later edit still counts. Per-subsystem switches are effect overrides on the row; their defaults equal today exactly: messages by anyone inside sit on our side (D-102, D-103) and a chat with the subsystem is everyone's inside (D-110) are on; "parts' chats come with it", the subsystem speaking in its parts' chats, parts shown as fronting with it and parts counting for its speakers, mentions, reads and alerts are off. Containment cycles settle and show as "closed cycle" in Advanced; Basic flows keep D-092's refusal. **Supersedes** D-092's note that UI6 slice 3 moves the link into a group field. SYNC §5.3's `parent_id` cycle guard stays (plan §4.4's "replaced by the bounded iteration" is withdrawn). *Representation and switch list are the agent's proposal.* | Owner (R05); claude-opus-5.5 (I0) |
 | D-183 | **A subsystem's profile lists its parts' posts; the status line is the member state note (2026-11-15; IDENTITY §5.9).** A subsystem member's Journal tab lists its own posts and those of everyone inside, recursively (Contains `posts` on, owner R05); another account sees a part's post there only if it may read the post and the Contains row's audience (default only us) reaches it with every end visible. The R05 status line is the existing member state note (D-122, D-138, D-159), one line beside the name on member rows, the front card, the switcher and the profile header; no new record (the agent's reading, kept). *The listing default and the placements are the agent's proposal, for the owner to confirm.* | Owner (R05); claude-opus-5.5 (I0) |
-| D-184 | **Held changes replace D-037's review window (2026-11-15; IDENTITY §8; owner, R01; amends D-037).** For an account past its turn-on (its first `ident6` op, or "Hold late offline switches"), a late offline presence change is held only when it clashes: another device's change recorded meanwhile (`seen_seq` < its `seq` < the late one's) comes before it in human time and overlaps a subject/layer edit or either is a Replace; an earlier offline edit is also held if its effect survives an unseen change at that change's post-state or the prefix frontier. An unseen active lock is a clash regardless of HLC/human time without the corresponding break flag. Otherwise it merges by real time as now. Also held: what a lock kept out, config that wouldn't settle, front records naming a member with no single heir, late or concurrent remaps. Held ops stay in the log as applied ops, out of every timeline and follower surface, listed in "Waiting for you", and resolved by `front.review_resolve` v2 (`held:` ids; apply, discard, hold, replaced): apply all, some devices', or discard (confirmed); discarded items go to Trash and can be put back. Applied ones reach followers like late arrivals, using the original targets' time, timezone and silent/extra-delay constraints; space timing stays acceptance-based. Locked applies are per key; unsettled applies are prefix-rechecked or replaced; ended lineage can be placed as any active own member or explicitly dropped. Before the turn-on, review cards are computed as today. *The exact test and the turn-on are the agent's proposal.* | Owner (R01, R09); claude-opus-5.5 (I0) |
+| D-184 | **Held changes replace D-037's review window (2026-11-15; IDENTITY §8; owner, R01; amends D-037).** For an account past its turn-on (its first `ident6` op, or "Hold late offline switches"), a late offline presence change is held only when it clashes: another device's change recorded meanwhile (`seen_seq` < its `seq` < the late one's) comes before it in human time and overlaps a subject/layer edit or either is a Replace; an earlier offline edit is also held if its effect survives an unseen change at that change's post-state or the prefix frontier. An unseen active lock is a clash regardless of HLC/human time without the corresponding break flag. Otherwise it merges by real time as now. Also held: what a lock kept out, config that wouldn't settle, front records naming a member with no single heir, late or concurrent remaps. Held ops stay in the log as applied ops, out of every timeline and follower surface, listed in "Waiting for you", and resolved by `front.review_resolve` v2 (`held:` ids; apply, discard, hold, replaced, and D-262's erase for ops never applied, §8.7): apply all, some devices', or discard (confirmed); discarded items go to Trash and can be put back. Applied ones reach followers like late arrivals, using the original targets' time, timezone and silent/extra-delay constraints; space timing stays acceptance-based. Locked applies are per key; unsettled applies are prefix-rechecked or replaced; ended lineage can be placed as any active own member or explicitly dropped. Before the turn-on, review cards are computed as today. *The exact test and the turn-on are the agent's proposal.* | Owner (R01, R09); claude-opus-5.5 (I0) |
 | D-185 | **The identity version gate (2026-11-15; IDENTITY §11.1–§11.2; owner, R09; shares D-178's mechanism).** `hello.caps` carries `identN`, cumulative, levels 1–6, with the minimal gate and persisted-rejection recovery in I1 before its first non-default override; `account.needs` holds the highest level the account has used. A device below it keeps receiving (new ops are opaque to old cores, so nothing is withheld) but every push except read marks and its own device prefs is refused `upgrade_required`; only retained upgrade_required rejections are relisted after welcome proves both required capabilities, and the outbox is pushed unchanged once updated. The migration of `member_subsystem:` and view rules set no level; default Duality/Equivalent/Overseer effects and exclusions require ident4, not a template exemption. *Levels and the exceptions are the agent's proposal.* | Owner (R09); claude-opus-5.5 (I0) |
 | D-186 | **Remaps and lineage (2026-11-15; IDENTITY §4; owner, R02, R09).** `remap.create` (immutable) and `remap.reverse` (LWW) in the account scope. Entries map `from` onto `to` in a mode (dormant, recreated, replaced, shared, unknown, ended) with a fixed heir rule, a `past` choice (keep, heirs, both) for earlier records, merged or split counts per converging group (owner, interview) and a handles choice. Lineage composes remaps in (`effective_at`, HLC, id) order; the entries of one remap substitute at once, so swaps are permutations and nothing needs a fixed point; the bounded iteration runs as the whole resolver inside `remap::preview`, which the remap screen is built from after asking for a full export. Reversal reverses the mapping only; everything written since stays (owner). Concurrent remaps that touch the same members, and a remap arriving after switches recorded meanwhile name its members, are held; applying the latter is the owner's "full temporal reconcile", "apply up to the remap" sets the later switches aside in Trash. An updated old device's front record with one heir folds as the heir, marked "recorded as"; with none or several it is held; messages, reactions and votes are never held. Provenance is the original stored id after the full fold; until_at bounds query time for both readings. Apply-up-to writes retracts, restored by unretract; companion manifests stage ordinary side effects without rewriting them. *Mechanics are the agent's proposal.* | Owner (R02, R09); claude-opus-5.5 (I0) |
 | D-187 | **What reads through a remap (2026-11-15; IDENTITY §4.4–§4.9).** Chat lists, exclusions, relation ends, composition parts, group effects, member lists, sticky speakers, notification rules (as a fallback) and single-heir post alerts read through lineage (mapping confers access, with a warning); authorship, mentions, reactions, votes and read marks read as records under `past`; claimed handles stay reserved (D-146) unless an entry passes them; profile parts, states, follows and permissions never move. A maintainer takes chats, lists, speakers and rules, never relations; without one a D-098 chat whose kept members all ended closes for us without touching `member_ids`, with a "<Member> is no longer present" derived notice, released externally only with the identity revision. A remap sends nothing; a fronting member's remap reaches followers only at a reveal (D-159's timing); other accounts see heirs through dated, composed Record selectors delivered at the reveal only where every endpoint and mapping is shared/visible; reversal replaces their released manifest. Open polls are recounted from partitions of Record-resolved ballots (merged = component's greatest HLC/op-id ballot); external partitions use only released visible mappings; closed polls stay final (D-136). Settles D-161's note on converging votes. *The agent's proposal, for the owner to confirm.* | Owner (R02, R08); claude-opus-5.5 (I0) |
@@ -2512,13 +2554,14 @@ against the actual decision text, not inferred just from the review's list:
 | D-011 | Optional/multiple primaries and simultaneous layers extend the front model (D-011 itself does not explicitly say exactly one primary) | D-191, §7.1–§7.2 |
 | D-017 | Descriptive relationship rows gain intra-account functional effects | D-188, §5 |
 | D-037 | Windowed reviews become opt-in clash holds from T, with restorable resolutions | D-184/D-196/D-202, §8 |
+| D-053 | Apps may erase (purge) a held op that was never applied; applied history and the CLI purge unchanged | D-262, §8.7 |
 | D-080 | Single-layer presence and whole-front-only following gain v2 layers, mixed following and per-layer override/Resume; legacy graph behavior retained | D-191/D-202, §7 |
 | D-084 | Multi-layer subjects filter notification selection then grants; no new implicit front/layer grant | D-191/D-202, §7.1 |
-| D-085 | Adds access purpose; explicit present effects can extend chosen pools | D-180/D-201, §1.4/§5.7 |
+| D-085 | Adds access purpose; explicit present effects can extend chosen pools; `chat_alerts` and `access` default to the account's fronting layers | D-180/D-201/D-260, §1.4/§5.7 |
 | D-081, D-086, D-161 | Ordinary votes still update recorded totals immediately; identity grouping gains released viewer-specific partitions without exposing voter identities; account ballot keys remain distinct | D-187/D-199, §4.9 |
 | D-097 | Internal hide_private becomes an overridable built-in soft view rule | D-194, §9.6 |
 | D-098, D-155 | Private DM kept/speaker sets may expand via see/act/lineage and narrow via exclusions; internal/read-as/shared-space distinctions retained | D-180/D-188/D-189/D-201, §§4.4, 5.7–5.8 |
-| D-102, D-103, D-110 | Switchable containment/relations extend display, purposes, chats and alignment beyond as-switched; unchanged defaults and D-110 recursion retained | D-182/D-188, §5.6 |
+| D-102, D-103, D-110 | Switchable containment/relations extend display, purposes, chats and alignment beyond as-switched; unchanged defaults and D-110 recursion retained; who is *counted* as fronting follows the account's fronting layers | D-182/D-188/D-260, §1.4/§5.6 |
 | D-092 | Link representation becomes Contains rather than the proposed group field; Basic cycle refusal retained | D-182, §5.6 |
 | D-122 | Front widget gains opt-in five-second cycling, non-standard notes and new placements; state note record reused | D-183/D-193, §5.9/§7.8 |
 | D-126, D-146 | Explicit remap handle passing can transfer a claim through ordinary conflict checks; reserved-by-default unchanged | D-187, §4.4/§4.7 |
@@ -2553,7 +2596,11 @@ Each with the default this design is built for, until the owner says otherwise.
    changes who sees and speaks (§5.2, §5.3 step 1, §11.1).
 2. **A replaced member's claimed handles** stay reserved on them (D-146); passing is a per-entry
    choice in the preview, default keep.
-3. **"Drops all succeeding operations"** (R02) sets them aside in Trash, restorable.
+3. **Decided (D-262):** "drops all succeeding operations" (R02) still sets them aside in Trash,
+   restorable; ops that were **never applied** (held from their own ingest and never folded, by
+   §8.7's exact test) may also be erased for good (`resolution: erase`, purged as the CLI purge
+   does). Applied history, including the switches "apply up to the remap" retracts, is never
+   erased (§4.10, §8.5–§8.7).
 4. **The status line** is the member state note (≤ 200 characters, one line shown); the owner said
    100 characters. Alternative: a separate 100-character field.
 5. **Duality's `one_shown`** defaults to all three scopes, our member list included. Alternative:
