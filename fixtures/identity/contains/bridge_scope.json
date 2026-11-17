@@ -147,6 +147,92 @@
         },
         "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden", "moss"] }]
       }
+    },
+    {
+      "name": "a newer legacy row with no group end stops the bridge",
+      "why": "§3.6: the row at the stable legacy id competes with the pref whatever its ends are, and a winning row with no group end is no link",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "26f0f512-9280-8ecd-9524-2b91f64204d0",
+            "type_id": "contains",
+            "ends": [{ "role": "from", "kind": "member", "id": "garden" }],
+            "created_seq": 1,
+            "link_clock": "000000000002-0000-00000001"
+          }
+        ],
+        "prefs": { "member_subsystem": { "garden": ["gA", "000000000001-0000-00000001"] } }
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": { "c": { "id": "c", "kind": "member_dm", "space": "dm", "listed": ["garden"] } },
+      "expect": {
+        "counted": {
+          "here": [],
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
+        },
+        "queries": [
+          { "call": "profile_posts", "member": "garden", "expect": ["garden"] },
+          { "call": "may_speak", "channel": "c", "member": "garden", "expect": true }
+        ]
+      }
+    },
+    {
+      "name": "a pref newer than a legacy row with no group end is no link either",
+      "why": "§3.6/§5.3 step 3: the pref wins, but the row it replaces has no `to` group to fill, so no pair arises",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "26f0f512-9280-8ecd-9524-2b91f64204d0",
+            "type_id": "contains",
+            "ends": [{ "role": "from", "kind": "member", "id": "garden" }],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          }
+        ],
+        "prefs": { "member_subsystem": { "garden": ["gA", "000000000002-0000-00000001"] } }
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": { "c": { "id": "c", "kind": "member_dm", "space": "dm", "listed": ["garden"] } },
+      "expect": {
+        "counted": {
+          "here": [],
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
+        },
+        "queries": [
+          { "call": "profile_posts", "member": "garden", "expect": ["garden"] },
+          { "call": "may_speak", "channel": "c", "member": "garden", "expect": true }
+        ]
+      }
     }
   ]
 }

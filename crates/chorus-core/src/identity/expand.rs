@@ -732,9 +732,13 @@ struct Link {
     replaces: Option<String>,
 }
 
-/// §3.6: among an explicit row link control (`ends`, delete, restore) and a pref write, the
+/// §3.6: among the legacy row's own link controls (`ends`, delete, restore) and a pref write, the
 /// greatest clock wins; a pref-sourced row carries no link clock of its own, so the pref decides
 /// it. An equal clock is decided by the smaller op id ([`link_after`]).
+///
+/// The row at the stable legacy id competes with the pref **whatever its ends are**: a row that lost
+/// its `to` group (or its ends entirely) is still the account's link control, so a winning row
+/// without a usable group end means no link, and the older pref does not come back.
 ///
 /// Today's `with_parts` only expands a group whose kind is `subsystem` and that is not deleted, so
 /// a pref naming any other group is no link at all; an explicit row expands whatever live group
@@ -743,46 +747,51 @@ fn containment_links(cfg: &Config) -> Vec<Link> {
     let mut out = Vec::new();
     // Only the stable legacy link competes with the pref (§3.6): an additional row of any type is
     // an ordinary row, even a member to group row of the Contains type at another id.
-    let mut candidates: BTreeMap<&str, &Relation> = BTreeMap::new();
-    for r in &cfg.relations {
-        if let Some(m) = member_of(r)
-            && r.ends.iter().any(|e| e.role == EndRole::To && e.kind == EndKind::Group)
-            && r.id == super::legacy_contains_id(&cfg.account_id, m)
-        {
-            candidates.insert(m, r);
-        }
-    }
+    let by_id: BTreeMap<&str, &Relation> = cfg.relations.iter().map(|r| (r.id.as_str(), r)).collect();
+    let legacy = |member: &str| -> Option<&Relation> {
+        by_id.get(super::legacy_contains_id(&cfg.account_id, member).as_str()).copied()
+    };
     let pref_group = |value: &Option<String>| -> Option<String> {
         value
             .as_ref()
             .filter(|g| cfg.groups.get(*g).is_some_and(|group| group.kind == GroupKind::Subsystem && !group.deleted))
             .cloned()
     };
-    for (member, row) in &candidates {
-        let Some((value, clock, op)) = cfg.prefs.member_subsystem.get(*member) else { continue };
-        if link_after((*clock, Some(op.as_str())), (row.link_clock.unwrap_or_default(), row.link_op.as_deref())) {
-            out.push(Link {
-                member: (*member).to_string(),
-                group: pref_group(value),
-                relation: super::legacy_contains_id(&cfg.account_id, member),
-                clock: *clock,
-                from_pref_only: false,
-                replaces: Some(row.id.clone()),
-            });
+    // Every member the bridge could speak for: those with a pref write, and those whose stable
+    // legacy row exists (even one whose ends no longer name it — it is inactive as a row, but it is
+    // still the later link control).
+    let mut members: BTreeSet<String> = cfg.prefs.member_subsystem.keys().cloned().collect();
+    for r in &cfg.relations {
+        if let Some(m) = member_of(r)
+            && r.id == super::legacy_contains_id(&cfg.account_id, m)
+        {
+            members.insert(m.to_string());
         }
     }
-    for (member, (value, clock, _op)) in &cfg.prefs.member_subsystem {
-        if candidates.contains_key(member.as_str()) {
-            continue; // competed above
+    for member in &members {
+        let row = legacy(member);
+        let relation = super::legacy_contains_id(&cfg.account_id, member);
+        let Some((value, clock, op)) = cfg.prefs.member_subsystem.get(member) else { continue };
+        let wins = match row {
+            Some(row) => {
+                link_after((*clock, Some(op.as_str())), (row.link_clock.unwrap_or_default(), row.link_op.as_deref()))
+            }
+            None => true,
+        };
+        if !wins {
+            continue;
         }
-        let Some(group) = pref_group(value) else { continue };
+        let group = pref_group(value);
+        if row.is_none() && group.is_none() {
+            continue;
+        }
         out.push(Link {
             member: member.clone(),
-            group: Some(group),
-            relation: super::legacy_contains_id(&cfg.account_id, member),
+            group,
+            relation,
             clock: *clock,
-            from_pref_only: true,
-            replaces: None,
+            from_pref_only: row.is_none(),
+            replaces: row.map(|r| r.id.clone()),
         });
     }
     sort::by(&mut out, |a, b| a.member.cmp(&b.member));
