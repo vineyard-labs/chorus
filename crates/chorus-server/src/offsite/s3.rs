@@ -183,6 +183,7 @@ impl S3 {
         query: Vec<(String, String)>,
         body: Vec<u8>,
         content_type: Option<&str>,
+        prehashed: Option<&str>,
     ) -> Result<reqwest::Response, S3Error> {
         let host = self.object_host();
         let mut headers: Vec<(String, String)> = Vec::new();
@@ -197,7 +198,10 @@ impl S3 {
                 path: &path,
                 query: &query,
                 headers: &headers,
-                payload: Payload::Bytes(&body),
+                payload: match prehashed {
+                    Some(hash) => Payload::Prehashed(hash),
+                    None => Payload::Bytes(&body),
+                },
                 at_ms: now,
             },
             &self.credentials,
@@ -276,7 +280,7 @@ impl S3 {
     pub async fn put_object(&self, key: &str, body: Vec<u8>, content_type: &str) -> Result<(), S3Error> {
         let path = self.object_path(key);
         self.with_retry(|| async {
-            self.send(Method::PUT, path.clone(), vec![], body.clone(), Some(content_type)).await.map(|_| ())
+            self.send(Method::PUT, path.clone(), vec![], body.clone(), Some(content_type), None).await.map(|_| ())
         })
         .await
     }
@@ -286,21 +290,52 @@ impl S3 {
         let query = vec![("uploads".to_string(), String::new())];
         let response = self
             .with_retry(|| async {
-                self.send(Method::POST, path.clone(), query.clone(), Vec::new(), Some(content_type)).await
+                self.send(Method::POST, path.clone(), query.clone(), Vec::new(), Some(content_type), None).await
             })
             .await?;
         let body = response.text().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))?;
         tag_value(&body, "UploadId").ok_or_else(|| S3Error::Xml("no UploadId in the multipart response".into()))
     }
 
-    /// Upload one part; S3 answers the part's `ETag`, which completing needs.
+    /// Upload one part whose SHA-256 the caller already computed (off the async worker); S3 answers
+    /// the part's `ETag`, which completing needs.
+    pub async fn upload_part_hashed(
+        &self,
+        key: &str,
+        upload: &str,
+        number: u32,
+        body: Vec<u8>,
+        hash: &str,
+    ) -> Result<String, S3Error> {
+        self.upload_part_body(key, upload, number, body, Some(hash)).await
+    }
+
+    /// Upload one part, hashing it here for the signature.
     pub async fn upload_part(&self, key: &str, upload: &str, number: u32, body: Vec<u8>) -> Result<String, S3Error> {
+        self.upload_part_body(key, upload, number, body, None).await
+    }
+
+    async fn upload_part_body(
+        &self,
+        key: &str,
+        upload: &str,
+        number: u32,
+        body: Vec<u8>,
+        prehashed: Option<&str>,
+    ) -> Result<String, S3Error> {
         let path = self.object_path(key);
         let query = vec![("partNumber".to_string(), number.to_string()), ("uploadId".to_string(), upload.to_string())];
         let response = self
             .with_retry(|| async {
-                self.send(Method::PUT, path.clone(), query.clone(), body.clone(), Some("application/octet-stream"))
-                    .await
+                self.send(
+                    Method::PUT,
+                    path.clone(),
+                    query.clone(),
+                    body.clone(),
+                    Some("application/octet-stream"),
+                    prehashed,
+                )
+                .await
             })
             .await?;
         let etag = response
@@ -323,7 +358,14 @@ impl S3 {
         let result = self
             .with_retry(|| async {
                 let response = self
-                    .send(Method::POST, path.clone(), query.clone(), xml.clone().into_bytes(), Some("application/xml"))
+                    .send(
+                        Method::POST,
+                        path.clone(),
+                        query.clone(),
+                        xml.clone().into_bytes(),
+                        Some("application/xml"),
+                        None,
+                    )
                     .await?;
                 // S3 documents a 200 whose body is an error: the headers go out before the object
                 // is assembled, so the answer is the body, not the status.
@@ -345,7 +387,7 @@ impl S3 {
         let path = self.object_path(key);
         let query = vec![("uploadId".to_string(), upload.to_string())];
         self.with_retry(|| async {
-            self.send(Method::DELETE, path.clone(), query.clone(), Vec::new(), None).await.map(|_| ())
+            self.send(Method::DELETE, path.clone(), query.clone(), Vec::new(), None, None).await.map(|_| ())
         })
         .await
     }
@@ -353,7 +395,7 @@ impl S3 {
     /// Start a streamed get; the caller reads chunks (hashing, decrypting or writing them).
     pub async fn get(&self, key: &str) -> Result<reqwest::Response, S3Error> {
         let path = self.object_path(key);
-        let sign = |path: String| async move { self.send(Method::GET, path, vec![], Vec::new(), None).await };
+        let sign = |path: String| async move { self.send(Method::GET, path, vec![], Vec::new(), None, None).await };
         self.with_retry(|| sign(path.clone())).await
     }
 
@@ -376,7 +418,7 @@ impl S3 {
         }
         let body = self
             .with_retry(|| async {
-                let response = self.send(Method::GET, path.clone(), query.clone(), Vec::new(), None).await?;
+                let response = self.send(Method::GET, path.clone(), query.clone(), Vec::new(), None, None).await?;
                 response.text().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))
             })
             .await?;

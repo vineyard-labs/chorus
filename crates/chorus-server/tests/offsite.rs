@@ -929,3 +929,35 @@ async fn a_skewed_date_is_refused() {
     }
     assert!(stand.refused() >= 2);
 }
+
+#[tokio::test]
+async fn parts_are_hashed_and_the_state_file_saved_on_blocking_threads() {
+    let stand = StandIn::start().await;
+    let (_, public) = crypto::keygen();
+    let dir = test_dir("off-worker");
+    let mut cfg = seeded(&dir.0);
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    cfg.offsite.part_bytes = 5 * 1024 * 1024;
+    let snapshot = backup::create(&cfg, None).unwrap();
+
+    // The counters are process-wide and other offsite tests run beside this one, so count the
+    // delta: it can only grow, and a rise of at least one per part is the claim.
+    let hashes_before = offsite::hash_jobs();
+    let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
+    assert!(
+        offsite::hash_jobs() - hashes_before >= uploaded.manifest.parts,
+        "each of the {} parts is hashed off the async worker",
+        uploaded.manifest.parts
+    );
+
+    let jobs_before = offsite::blocking_jobs();
+    let hashes_before = offsite::hash_jobs();
+    offsite::run_nightly(&cfg, &snapshot).await;
+    assert!(offsite::hash_jobs() > hashes_before, "the run hashed its parts");
+    assert!(
+        offsite::blocking_jobs() >= jobs_before + 3,
+        "credentials, the state read and the state write all ran off the worker ({} jobs)",
+        offsite::blocking_jobs() - jobs_before
+    );
+    assert!(offsite::State::read(&cfg).last_success.is_some());
+}

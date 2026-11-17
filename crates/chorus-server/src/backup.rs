@@ -312,7 +312,7 @@ pub fn start_nightly(cfg: Config) -> anyhow::Result<()> {
                     // offsite; once a month (check_days) also re-read the newest object. Both run
                     // here, off the async worker for file work and after the DB writer is done.
                     crate::offsite::run_nightly(&cfg, &snapshot).await;
-                    if cfg.offsite.configured() && crate::offsite::check_due(&cfg, now_ms()) {
+                    if cfg.offsite.configured() && crate::offsite::check_due(&cfg, now_ms()).await {
                         crate::offsite::run_check(&cfg).await;
                     }
                 }

@@ -24,9 +24,69 @@ use anyhow::{Context, ensure};
 use rusqlite::OpenFlags;
 use sha2::{Digest, Sha256};
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::config::Config;
 use crate::offsite::s3::{S3, hex};
 use crate::offsite::{Manifest, State, Uploaded, crypto, object_keys, set};
+
+/// How many jobs have been moved off the async worker (a credential file read, a state read or
+/// write, a part hash). Tests assert they rise; production only pays the atomic.
+static BLOCKING_JOBS: AtomicUsize = AtomicUsize::new(0);
+/// The part hashes computed off the async worker.
+static HASH_JOBS: AtomicUsize = AtomicUsize::new(0);
+
+/// For tests: how many blocking jobs have run, and reset the counters.
+pub fn blocking_jobs() -> usize {
+    BLOCKING_JOBS.load(Ordering::Relaxed)
+}
+
+pub fn hash_jobs() -> usize {
+    HASH_JOBS.load(Ordering::Relaxed)
+}
+
+pub fn reset_blocking_jobs() {
+    BLOCKING_JOBS.store(0, Ordering::Relaxed);
+    HASH_JOBS.store(0, Ordering::Relaxed);
+}
+
+/// The S3 credentials, read on a blocking thread: the file may be on a slow disk, and the nightly
+/// job runs on the server's only async worker.
+async fn credentials(offsite: &crate::config::Offsite) -> anyhow::Result<crate::offsite::sigv4::Credentials> {
+    let offsite = offsite.clone();
+    Ok(tokio::task::spawn_blocking(move || {
+        BLOCKING_JOBS.fetch_add(1, Ordering::Relaxed);
+        S3::credentials(&offsite)
+    })
+    .await
+    .context("the credential file could not be read")??)
+}
+
+/// The saved state, read on a blocking thread.
+async fn read_state(cfg: &Config) -> State {
+    let cfg = cfg.clone();
+    tokio::task::spawn_blocking(move || {
+        BLOCKING_JOBS.fetch_add(1, Ordering::Relaxed);
+        State::read(&cfg)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// The saved state, written (with its fsync) on a blocking thread.
+async fn write_state(cfg: &Config, state: State) {
+    let cfg = cfg.clone();
+    match tokio::task::spawn_blocking(move || {
+        BLOCKING_JOBS.fetch_add(1, Ordering::Relaxed);
+        state.write(&cfg)
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::error!(error = %error, "can't write the offsite state file"),
+        Err(error) => tracing::error!(error = %error, "can't write the offsite state file"),
+    }
+}
 
 /// The most bytes the uploader holds at once: one part. The memory test asserts this.
 pub const MAX_BUFFERED: usize = 8 * 1024 * 1024;
@@ -96,23 +156,23 @@ pub async fn upload(cfg: &Config, snapshot: &Path) -> anyhow::Result<Uploaded> {
     let offsite = &cfg.offsite;
     ensure!(offsite.configured(), "offsite backups are not configured");
     let recipient = crypto::recipient(&offsite.recipient)?;
-    let client = S3::new(offsite, S3::credentials(offsite)?)?;
+    let client = S3::new(offsite, credentials(offsite).await?)?;
     let part_bytes = offsite.part_size().min(MAX_BUFFERED);
     ensure!(part_bytes > 0, "offsite.part_bytes must be positive");
 
     // Read the finished set and the database facts on a blocking thread: no file IO on the worker.
     let snapshot = snapshot.to_path_buf();
-    let (backup_set, facts) = tokio::task::spawn_blocking(move || {
+    let (backup_set, facts, database_bytes, blob_bytes) = tokio::task::spawn_blocking(move || {
         let set = set::Set::open(&snapshot)?;
         let facts = database_facts(&set.directory.join("chorus.db"))?;
-        Ok::<_, anyhow::Error>((set, facts))
+        let (database_bytes, blob_bytes) = set.totals();
+        Ok::<_, anyhow::Error>((set, facts, database_bytes, blob_bytes))
     })
     .await
     .context("the backup set could not be read")??;
 
     let backup_id = backup_set.backup_id();
     let created_at_ms = backup_set.manifest.created_at_ms;
-    let (database_bytes, blob_bytes) = backup_set.totals();
     let (object, manifest_object) = object_keys(offsite, &facts.instance_id, created_at_ms, &backup_id);
 
     // Producer: tar → age → a bounded channel, all on a blocking thread.
@@ -228,7 +288,9 @@ async fn stream_parts(
     let mut etags: Vec<(u32, String)> = Vec::new();
     let mut max_buffered = 0usize;
     let mut number = 0u32;
-    let mut hasher = Sha256::new();
+    // The running hash over what is sent is updated beside each part's own hash, both on blocking
+    // threads: no SHA-256 of a part happens on the async worker.
+    let sent_hasher = Arc::new(Mutex::new(Sha256::new()));
     let mut sent = 0u64;
     while let Some(chunk) = rx.recv().await {
         buf.extend_from_slice(&chunk);
@@ -247,9 +309,9 @@ async fn stream_parts(
                 whole
             };
             max_buffered = max_buffered.max(part.len()).max(buf.len());
-            hasher.update(&part);
             sent += part.len() as u64;
-            let etag = client.upload_part(object, upload_id, number, part).await?;
+            let (part, hash) = hash_part(part, sent_hasher.clone()).await?;
+            let etag = client.upload_part_hashed(object, upload_id, number, part, &hash).await?;
             etags.push((number, etag));
             if buf.capacity() == 0 {
                 buf = Vec::with_capacity(part_bytes);
@@ -259,21 +321,38 @@ async fn stream_parts(
     if !buf.is_empty() {
         number += 1;
         ensure!(number <= 10_000, "an S3 object can have at most 10 000 parts");
-        hasher.update(&buf);
         sent += buf.len() as u64;
-        let etag = client.upload_part(object, upload_id, number, buf).await?;
+        let (buf, hash) = hash_part(buf, sent_hasher.clone()).await?;
+        let etag = client.upload_part_hashed(object, upload_id, number, buf, &hash).await?;
         etags.push((number, etag));
         max_buffered = max_buffered.max(part_bytes);
     }
     ensure!(!etags.is_empty(), "the backup set was empty");
-    Ok((etags, max_buffered, sent, hex(&hasher.finalize())))
+    let sent_sha256 = {
+        let hasher = sent_hasher.lock().expect("the sent hash is never poisoned");
+        hex(&hasher.clone().finalize())
+    };
+    Ok((etags, max_buffered, sent, sent_sha256))
+}
+
+/// Hash one part (and fold it into the running hash) on a blocking thread, so an 8 MiB SHA-256 does
+/// not stall the server's only async worker.
+async fn hash_part(part: Vec<u8>, running: Arc<Mutex<Sha256>>) -> anyhow::Result<(Vec<u8>, String)> {
+    tokio::task::spawn_blocking(move || {
+        HASH_JOBS.fetch_add(1, Ordering::Relaxed);
+        let hash = hex(&Sha256::digest(&part));
+        running.lock().expect("the sent hash is never poisoned").update(&part);
+        (part, hash)
+    })
+    .await
+    .context("hashing a part")
 }
 
 /// Read the newest object (or `object`) and prove it is the object its manifest describes.
 pub async fn check(cfg: &Config, object: Option<&str>) -> anyhow::Result<Check> {
     let offsite = &cfg.offsite;
     ensure!(offsite.configured(), "offsite backups are not configured");
-    let client = S3::new(offsite, S3::credentials(offsite)?)?;
+    let client = S3::new(offsite, credentials(offsite).await?)?;
     let key = match object {
         Some(key) => key.to_string(),
         None => {
@@ -334,7 +413,7 @@ pub async fn restore(cfg: &Config, identity_file: &Path, into: &Path, object: Op
     let data = compare_path(&cfg.server.data_dir);
     ensure!(!compare_path(&target).starts_with(&data), "never restore into the server's own data directory");
 
-    let client = S3::new(offsite, S3::credentials(offsite)?)?;
+    let client = S3::new(offsite, credentials(offsite).await?)?;
     let key = match object {
         Some(key) => key.to_string(),
         None => {
@@ -464,7 +543,7 @@ pub async fn run_nightly(cfg: &Config, snapshot: &Path) {
         return;
     }
     let started = crate::now_ms();
-    let mut state = State::read(cfg);
+    let mut state = read_state(cfg).await;
     match upload(cfg, snapshot).await {
         Ok(uploaded) => {
             tracing::info!(
@@ -483,9 +562,7 @@ pub async fn run_nightly(cfg: &Config, snapshot: &Path) {
             crate::metrics::get().note_offsite_failure(started);
         }
     }
-    if let Err(error) = state.write(cfg) {
-        tracing::error!(error = %error, "can't write the offsite state file");
-    }
+    write_state(cfg, state).await;
 }
 
 /// The monthly hook: check the newest object and record the result.
@@ -494,7 +571,7 @@ pub async fn run_check(cfg: &Config) {
         return;
     }
     let at = crate::now_ms();
-    let mut state = State::read(cfg);
+    let mut state = read_state(cfg).await;
     state.last_check_at = Some(at);
     match check(cfg, None).await {
         Ok(found) => {
@@ -511,14 +588,12 @@ pub async fn run_check(cfg: &Config) {
             crate::metrics::get().note_offsite_check(at, false);
         }
     }
-    if let Err(error) = state.write(cfg) {
-        tracing::error!(error = %error, "can't write the offsite state file");
-    }
+    write_state(cfg, state).await;
 }
 
 /// Whether the monthly check is due, from the state file.
-pub fn check_due(cfg: &Config, now: i64) -> bool {
-    let state = State::read(cfg);
+pub async fn check_due(cfg: &Config, now: i64) -> bool {
+    let state = read_state(cfg).await;
     let days = cfg.offsite.check_days.max(1);
     match state.last_check_at {
         Some(at) => now - at >= days * 86_400_000,
