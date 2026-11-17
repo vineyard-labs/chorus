@@ -102,7 +102,7 @@ Checked against the code; each is fixed in the section named.
 | **A network observer** | Timing and sizes. Push services (Google, Mozilla, Apple, ntfy) see timing and size of RFC 8291 records (D-061). | Read anything: TLS to the server, RFC 8291 to push services, and the inner payload is sealed again. |
 | **Whoever controls a client build** (the operator for the web app, served on every load; whoever signs the in-app Android update, installed silently on Android 12+, D-060) | Once a device runs the changed build: take its keys, and so read everything its account can open, history included. | Read accounts none of whose devices ran it. Change a phone that installed the release-signed APK from GitHub (D-072): it refuses an update signed with another key. |
 | **Other accounts** (followers, co-members) | Read what they are given, as today, and keep it. A removed member keeps what it already had. A later member of an audience, given old ciphertext by the operator, can open what was sealed for that audience before it joined, items since narrowed or deleted included (§4.3). A guest of one internal channel holds the key of the whole internal space (§4.4, open point 5). With the operator's help, a member of a space can make a sealed message read as another member's to the rest (they share its key). | Read content written after their removal (new epochs), or before they joined a space without `history` (join epochs). |
-| **A signed-out or stolen device** | Read its local copy (as today: SQLCipher on Android; the passphrase-protected vault on the web (§4.10); an unlocked session can read it). Until another device rotates, decrypt new ciphertext if someone gives it some; with the operator hiding the rotation from other accounts, act as its account toward them until they learn of it (§4.7). With the operator, against a device that hasn't been shown the rotation: write ops under the root it held, which such a device still counts (§4.11); on a chat's epoch that was current at its sign-out, sign a fork or a grant, which misleads only a device that hasn't accepted the true successor (§4.7, §4.11); show a device that holds the old root and hasn't adopted the new one (one offline at the sign-out, or the device signing out, whose push the operator answers as lost) a false next root, under which it seals the account's private data until the server shows it any genuine root it can't place on that chain; it then stops and asks to be approved, so this lasts exactly as long as the operator withholds every genuine root of the account from that device, which nothing bounds (§5.6 step 6); in the same way make the device that signed it out record that sign-out, and a new recovery code made with it, as not done though the real chain carries them, so the person is told to throw that code away: the approval that ends it says the code is in use after all, but a paper already thrown away is gone (§4.2); and give a device recovering the account a forged continuation, unless a new recovery code was made at the sign-out (§5.6 step 6, §5.7). A removed member, with the operator, can do the same in a chat for a device new to its account. | Fetch anything: its session is gone at once (D-152). Write anything that counts on a device that has adopted the rotation, whatever date it carries. |
+| **A signed-out or stolen device** | Read its local copy while it is unlocked (SQLCipher on Android, as today; on the web every stored value is in the passphrase-protected vault, and a stolen profile without the passphrase gives only the metadata §4.10 lists). Until another device rotates, decrypt new ciphertext if someone gives it some; with the operator hiding the rotation from other accounts, act as its account toward them until they learn of it (§4.7). With the operator, against a device that hasn't been shown the rotation: write ops under the root it held, which such a device still counts (§4.11); on a chat's epoch that was current at its sign-out, sign a fork or a grant, which misleads only a device that hasn't accepted the true successor (§4.7, §4.11); show a device that holds the old root and hasn't adopted the new one (one offline at the sign-out, or the device signing out, whose push the operator answers as lost) a false next root, under which it seals the account's private data until the server shows it any genuine root it can't place on that chain; it then stops and asks to be approved, so this lasts exactly as long as the operator withholds every genuine root of the account from that device, which nothing bounds (§5.6 step 6); in the same way make the device that signed it out record that sign-out, and a new recovery code made with it, as not done though the real chain carries them, so the person is told to throw that code away: the approval that ends it says the code is in use after all, but a paper already thrown away is gone (§4.2); and give a device recovering the account a forged continuation, unless a new recovery code was made at the sign-out (§5.6 step 6, §5.7). A removed member, with the operator, can do the same in a chat for a device new to its account. | Fetch anything: its session is gone at once (D-152). Write anything that counts on a device that has adopted the rotation, whatever date it carries. |
 | **Recovery friends** | Any 2 of them (the threshold) together can recover the account's keys, by design. | Fewer than the threshold learn nothing (Shamir). One dishonest friend, even with the operator, knows only the code read to it, which no other friend's device accepts (§4.9). |
 
 ### 1.2 What stays visible
@@ -132,9 +132,11 @@ cannot read it in the database, the backups, the logs, push payloads or exports.
 operator could still come to read it is an active step against particular devices, not a quiet
 look at stored data."
 
-On the web, a stolen browser profile holds passphrase-encrypted keys (§4.10, D-344).
-An unlocked session or a changed client build can use those keys; the passphrase protects
-the stored copy, not a running app.
+On the web, everything the app stores is encrypted under the person's unlock passphrase: the
+keys, the session, the opened copy and its snapshot, drafts and cached files (§4.10, D-344). A
+stolen browser profile gives metadata only (op ids, counts and sizes) unless the passphrase is
+guessed offline, which costs what §4.10 says. An unlocked session or a changed client build can
+use the keys; the passphrase protects the stored copy, not a running app.
 
 Those steps, without changing an app:
 
@@ -496,8 +498,10 @@ Thumbnails (≤ 480 px WebP, SYNC §8) are their own blob under the thumbnail ke
   and waits in a local `pending_seal` queue until it is sealed and, where §4.11 asks, given its
   `auth`; only then is it moved to the outbox. The sync sender reads only the outbox, so a plain
   op in a sealed scope is never sent. An app that dies in between seals what `pending_seal`
-  holds at the next start. The plaintext in the projection is protected at rest like the rest of
-  the replica (§4.10).
+  holds at the next start. Nothing opened is stored plain: on Android the projection, the
+  opened payloads and `pending_seal` are in the SQLCipher database; on the web each stored op
+  (opened payload and `pending_seal` included), the projection snapshot and the unsaved-ops
+  journal are vault records (§4.10).
 
 ---
 
@@ -507,9 +511,11 @@ Thumbnails (≤ 480 px WebP, SYNC §8) are their own blob under the thumbnail ke
 
 Each device keeps its device key (sign only, auth) and makes a **seal key**: P-256 for ECDH.
 
-- Web: generate the ECDH key extractable only during creation, export PKCS#8 into the
-  passphrase-encrypted vault, then import a non-extractable in-memory handle and drop the
-  extractable handle and plaintext (§4.10). The authentication device key uses the same vault.
+- Web: generate the ECDH key extractable only during creation, export PKCS#8 into the vault
+  (record `device.seal`), then import a non-extractable in-memory handle and drop the extractable
+  handle and the bytes (§4.10). The device key (sign only) is made the same way at enrolment,
+  after the vault and before `POST /auth/redeem` (record `device.auth`); a web device enrolled by
+  an older build replaces its device key when sealing starts for it (§4.10, "Enrolment").
 - Android: a software key (`KeyPairGenerator("EC")`, as `WebPushCrypto` does), its PKCS#8 bytes
   wrapped by a non-exportable Keystore AES-GCM key `chorus-seal-wrap-v1` in `noBackupFilesDir`,
   the pattern of `DatabaseKey`; erased with the copy (D-152). ECDH runs in core through UniFFI.
@@ -1505,29 +1511,165 @@ combine. In core, about sixty lines, no dependency.
 
 ### 4.10 Where devices keep keys
 
-- **Web (D-344)**: ask for an unlock passphrase on setup and each fresh page session before opening
-  keys. Derive a 256-bit wrapping key with WebCrypto PBKDF2-HMAC-SHA-256, 600,000 iterations over
-  UTF-8 bytes of the exact passphrase (no trimming or normalization) and a random 16-byte salt
-  stored with a versioned vault. Encrypt the device ECDH PKCS#8, authentication device secret,
-  keyring secret bytes, chain summary, dropped P keys and proposal/receipt state with AES-256-GCM,
-  fresh random 12-byte nonce for each write and AD `lp("chorus-web-vault/1") ‖ lp(account_id) ‖
-  lp(device_id) ‖ lp(role)` using §4.9 framing, with a distinct stable role per entry; the vault
-  format version is 1. Reject unsupported parameters before deriving. A passphrase change
-  re-encrypts all entries with a fresh salt/key and nonces, atomically replacing the vault only
-  after success. Persist only salt, parameters, nonce and ciphertext in IndexedDB; never persist
-  unwrapped CryptoKeys. At unlock decrypt and import ECDH and derived AES seal/wrap keys as
-  non-extractable in-memory handles. Non-extractable handles cannot themselves be wrapped;
-  encryption happens before import. The service worker receives handles only for the unlocked
-  session (§6.2), keeps no persistent usable handles, and cannot decrypt push text while locked.
-  Lock/restart drops handles and plaintext; show a generic notification while locked. Forgotten
-  passphrases require another device’s approval or recovery with the code; replace the local
-  encrypted vault after recovery. This protection is reusable wherever the app cannot otherwise
-  secure keys. A running malicious app can still use unlocked keys; a stolen browser profile alone
-  requires the passphrase.
+- **Web: the vault (D-344).** A stolen browser profile must not give anyone the account's keys,
+  its session, or anything the app has opened. So nothing the web app stores is plain except the
+  short list below: every other stored value is a **vault record**, encrypted under a random
+  **vault key** that only the person's unlock passphrase opens. Opened data is in memory only, and
+  only while the app is unlocked.
+
+  *What is protected.* Everything the app writes to IndexedDB, Cache Storage, localStorage or
+  sessionStorage: the device's authentication key and seal key, its session and device record,
+  the keyring, the chain summary, dropped `P` keys, recorded proposals and receipts, a recovering
+  device's recovery secret (§5.7), kept Link keys `L` (§5.2), key pins (§4.7), sealed-scope
+  markers (§9.2); every op as stored (the op as received and the opened payload beside it, §3.7),
+  the `pending_seal` queue, the outbox and the unsaved-ops journal among them; the projection
+  snapshot, sync metadata and clock; drafts; files waiting to upload and the offline file cache
+  (`blobs-v1`, which holds every cached file as a vault record, sealed or not); settings and
+  per-device UI state. The search index (§6.1) is built in memory after unlock and never stored.
+  **Plain, and nothing else:** the vault header; the stores' keys (op ids, file hashes, and the
+  names of the `kv` entries, `keyring:<kid>` among them); appearance preferences (theme, accent,
+  text size, so that the unlock screen looks right); flags that carry no id and no text (the
+  install prompt's, the name notice's). Anything stored later that is not on that list is a vault
+  record.
+
+  *The choice, and what it costs.* The other way was to keep opened data in memory only and
+  rebuild it at every unlock: at 100 000 ops that is projecting without a snapshot (6.7 s,
+  CLIENTS §4.3) plus opening every sealed field again (0.05–0.2 ms each, §10), so the app would
+  show nothing for 10 s or more after each unlock, offline too, against D-070's 2 s. Encrypting
+  each stored record keeps the snapshot, and with it the opening path. Measured with WebCrypto in
+  Node 26 on the owner's PC (2026-11-17, two runs); a browser's cost per call is estimated at 2–3×
+  this, and a mid-range phone at 3–5× a PC:
+
+  | Step | Measured | Effect |
+  | --- | --- | --- |
+  | Unlock: PBKDF2, 600 000 iterations | 133–143 ms | once per unlock |
+  | Snapshot, 32 MB at 100 000 ops: decrypt at open, encrypt per write | 32–41 ms, 33–34 ms | opening from the snapshot (0.35 s to mounted, CLIENTS §4.3) becomes about 0.55 s on a PC, estimated ≤ 0.8 s in a desktop browser and 1.2–1.8 s on a phone, counted from the passphrase's entry, against D-070's 2 s; the write runs off the main thread, every 10 s at most |
+  | Op records of about 300 bytes, 5 000 at a time | encrypt 71–84 ms, decrypt 77–79 ms (about 15 µs each) | 100 000 ops decrypt in 1.4 s on a PC, estimated 3–4 s in a browser, inside the background slices that already read 5 000 at a time: "ready to sync" at 100 000 ops goes from 4.4 s to an estimated 6–9 s; the first screen does not wait for it |
+  | One op written (a send) | about 15 µs | after the render, off the 50 ms path |
+  | A 50 000-message channel's first screen | nothing | read from memory; ≤ 150 ms unchanged |
+  | Storage | 29 bytes a record | 100 000 ops: about +2.9 MB on 31 MB |
+
+  E1 measures these in Chromium with `web/perf/open.spec.ts`, and the reconnect budget with them.
+  If decrypting 100 000 op records takes more than 2 s there, ops are stored in pages of
+  consecutive ids instead of one record each; that changes the `op` row below and needs its own
+  decision first.
+
+  *Format.* `lp`, `u8` and `b64` are §4.9's. Version 1 is exactly this; a reader refuses anything
+  else before it derives anything.
+
+  ```
+  KEK  = PBKDF2-HMAC-SHA-256(password = the UTF-8 bytes of the passphrase exactly as typed (no
+         trimming, no normalization), salt = 16 random bytes, iterations = 600 000, length = 32 bytes),
+         imported as a non-extractable AES-GCM key
+  VK   = 32 random bytes, the vault key; imported at unlock as a non-extractable AES-GCM key
+  AD(role, name)          = lp("chorus-web-vault/1") ‖ lp(vault_id) ‖ lp(role) ‖ lp(name)
+  rec(key, role, name, x) = u8(1) ‖ n ‖ AES-256-GCM(key, nonce n, AD(role, name), x)
+         n: 12 random bytes, fresh for every write; the GCM output is the ciphertext and its 16-byte tag
+  header = this UTF-8 text, members in this order, no whitespace:
+         {"v":1,"kdf":"pbkdf2-sha256","iter":600000,"salt":"<b64 of 16 bytes>","vault":"<b64 of 16 bytes>","key":"<b64 of rec(KEK, "vault.key", "", VK)>"}
+  ```
+
+  The header is stored as that text in `kv` under `vault`. `vault_id` is 16 random bytes drawn
+  with the vault. A reader accepts a header only with exactly these six members, `v` 1, `kdf`
+  `pbkdf2-sha256`, `iter` 600000, `salt` and `vault` decoding to 16 bytes and `key` to 61 bytes
+  that start with `0x01`; and a record only if its first byte is `0x01` and it has at least 29
+  bytes. Anything else is "This browser's copy is from a newer app, or damaged", and nothing is
+  derived. Records are stored as bytes: an IndexedDB value `{r: rec}` (`{id, r}` in `ops`,
+  `{hash, r}` in `blob_uploads`), a Cache Storage response's body, and `b64(rec)` in localStorage
+  and sessionStorage. Under one `VK` a device stays far below 2³² writes (a write per op and a
+  snapshot every 10 s at most is about 3.5 million a year).
+
+  | Role | Name | Plaintext | Stored in |
+  | --- | --- | --- | --- |
+  | `vault.key` | empty | the 32 bytes of `VK`, under `KEK` (every other record is under `VK`) | the header's `key` |
+  | `device.auth` | empty | PKCS#8 DER of the device key (ECDSA P-256), as WebCrypto exports `pkcs8` | `kv` |
+  | `device.seal` | empty | PKCS#8 DER of the seal key (ECDH P-256) | `kv` |
+  | `device` | empty | UTF-8 JSON of the device record without its keys: `device_id`, `short_id`, `account_id`, `is_admin`, `session`, `expires_at` and the signed-out fields | `kv` |
+  | `keyring` | the key id | UTF-8 JSON `{"role", "epoch", "secret"}`, `secret` the b64 of the key's bytes | `kv` `keyring:<kid>` |
+  | `chain` | empty | UTF-8 JSON of what the device keeps of its chain (below; §4.2, "A device's first root"), dropped `P` included | `kv` |
+  | `proposal` | the proposed root's kid | UTF-8 JSON of the proposal and its receipt (§4.2) | `kv` |
+  | `recovery` | empty | the 16 bytes `s` a recovering device keeps (§5.7) | `kv` |
+  | `link` | the Link's `link_kid` | the 16 bytes of `L` | `kv` |
+  | `pin` | the other account's id | UTF-8 JSON of the pin (§4.7, stage 2) | `kv` |
+  | `sealed` | the scope (`account:<id>`, `space:<id>`) | UTF-8 JSON of the scope's sealed marker (§9.2) | `kv` |
+  | `op` | the op id | UTF-8 JSON of the stored op, as today | `ops`; the journal |
+  | `snapshot`, `meta`, `hlc` | empty | UTF-8 JSON, as today | `kv` |
+  | `setting` | the setting's key | UTF-8 JSON of its value | `kv` |
+  | `draft` | the draft's storage key | UTF-8 JSON of the draft, as today | localStorage, sessionStorage |
+  | `ui` | the storage key | UTF-8 JSON of the value (collapsed groups, the chat folder) | localStorage, sessionStorage |
+  | `upload` | the file's hash | the file's bytes | `blob_uploads` |
+  | `blob` | the file's hash | the bytes as fetched | `blobs-v1` |
+
+  A JSON plaintext is read by parsing it, never compared as bytes. The unsaved-ops journal
+  (`chorus-unsaved-ops`) is the UTF-8 JSON list `[{"id": <op id>, "r": <b64 of rec>}, …]`,
+  merged by `id` as today. `pagehide` cannot wait for encryption, so each op's record is made when
+  the op is (before its IndexedDB write), and the journal writes records already made; an op made
+  within a millisecond of the page dying, whose record is not ready, is lost as it would be with
+  no journal.
+
+  *Unlock.* A page that starts asks for the passphrase. The app derives `KEK`, opens `VK`, imports
+  it non-extractable and zeroes its bytes, then opens `device.auth` and `device.seal` and imports
+  them non-extractable the same way, and the keyring's secrets as non-extractable handles; the
+  extractable bytes are dropped. A wrong passphrase fails the tag of the header's `key`: "That
+  isn't the passphrase." No attempt count: the guessing that matters is offline. A tab that starts
+  while another tab of the browser is unlocked (a new tab, or a reload) asks that tab over the
+  `chorus-vault` `BroadcastChannel` for its handles (a `CryptoKey` passes as a non-extractable
+  handle) and opens without the passphrase; with none unlocked, it asks the person.
+
+  *Lock.* "Lock" is in the account menu (Basic). It posts `lock` on `chorus-vault`, and every tab
+  reloads to the unlock screen, which drops its handles and everything opened; it posts `lock` to
+  the service worker, which ends its lease (§6.2) and closes the notifications it showed with
+  opened text. Closing the last tab, or the browser, locks by losing the memory. The sync socket
+  closes with the lock: the session is in the vault.
+
+  *Enrolment.* A web device makes its vault before its first key, so no key of it is ever stored
+  outside the vault. The passphrase (typed twice; the screen offers four random words from the
+  recovery word list, §4.9, and warns, without refusing, when the person's own is shorter than 12
+  characters) is the first step of every enrolment, before the device key is drawn: by a Link
+  (§5.2 step 4), by an invite that carries no key (the start of an approval, §5.1 step 7, or of a
+  recovery, §5.7 step 1), and the device of a reset (§5.9). Each key is drawn extractable,
+  exported (PKCS#8, or its secret bytes), written as its record, then imported non-extractable;
+  the extractable handle and the bytes are dropped.
+
+  A web device enrolled by an older build (a plain account's: its device key a non-extractable
+  `CryptoKey` stored in IndexedDB, which cannot be exported into a vault, and its copy plain) gets
+  its vault when sealing starts for it: before it turns encryption on (§5.1 step 1), draws an
+  approval code (§5.1 step 7), starts a recovery (§5.7 step 2) or a reset (§5.9). It then (1) asks
+  for the passphrase and makes the vault; (2) rewrites every stored value as a vault record,
+  deleting each plain copy in the same transaction (at 100 000 ops about 1.5 s of encryption on a
+  PC, plus the writes); (3) draws a new device key in the vault and enrols it as a new device of
+  the same account by an invite it makes itself (`POST /devices/invite` without `link`, as today:
+  it holds no root, so the invite carries no key), keeping the copy as any device link of the same
+  account does (CLIENTS §4.1); (4) signs the old device out (`POST /devices/{id}/revoke`, D-152,
+  without `wipe`): the old device has no seal key and is in no roster, so no root is made; (5)
+  deletes the old key pair. Each step is recorded in the vault (`setting` `vault-move`), and a
+  start after a stop resumes there; what the old device wrote and never sent goes out under the
+  new one. Then it goes on as the step it started from says.
+
+  *A forgotten passphrase.* The copy cannot be opened, by anyone: the device's keys and session
+  are inside it. The unlock screen's "Forgot the passphrase?" says so, says that what this browser
+  wrote and never sent is lost, and after a confirmation erases the copy (`sync/erase.ts`) and goes
+  to onboarding, where the browser enrols as a new web device, with a new vault and passphrase, by
+  a Link from another device or by recovery with the code (§5.7). The abandoned device is still in
+  the account's roster: the new device then shows "Sign out the copy you couldn't unlock", which
+  opens the device list, and the person signs it out there like any device (§5.6, a new root).
+
+  *What a stolen profile gives without the passphrase.* The header (the salt, the vault id, the
+  wrapped `VK`); the op ids (which the operator has too), and the number and sizes of the records
+  and the cached files; the appearance settings; that Chorus is installed. No key, session, name,
+  text or other content. Each guess costs 600 000 HMAC-SHA-256 iterations and a GCM tag check: at
+  published PBKDF2-HMAC-SHA-256 rates for a current high-end GPU (about 9 × 10⁹ iterations a
+  second, an estimate) that is about 1.5 × 10⁴ guesses a second per GPU. To try every value: a
+  six-digit number takes about a minute, eight random lowercase letters about 160 GPU-days, four
+  random words from the 2048-word list (44 bits) about 37 GPU-years, five about 76 000; half that
+  on average. A passphrase a person makes up is worth its real entropy, which is often far less
+  than its length suggests. The vault protects the stored copy; an unlocked session, or a changed
+  build, can use the keys (§1.3).
 - **Android**: the seal key's PKCS#8 wrapped by the Keystore AES key (§4.1); the keyring (key id,
   role, secret) as a table in the SQLCipher database, protected like the replica.
-- Both erase every key with the copy when signed out (D-152): the IndexedDB stores, the Keystore
-  entries, the table.
+- Both erase every key with the copy when signed out (D-152): the IndexedDB stores (the vault
+  header and every record with them), the Cache Storage and localStorage and sessionStorage
+  records, the Keystore entries, the table.
 - The keyring is a cache: everything in it can be rebuilt from the root and the log, except the
   pins of other accounts' keys (§4.7), the scopes the device has seen sealed (§9.2), and what it
   keeps of its own account's chain (§4.2, "A device's first root": each root's epoch, kid, `mac`
@@ -2185,7 +2327,9 @@ opened replica and the views the device keeps (friends' posts included, §6.3). 
 /search/messages` and `GET /search/posts` keep answering for plain data until E6 drops
 `message_fts`/`post_fts`; then they answer `410 gone`. Saved (bookmarks) and "Clear chat"
 (`chat_hidden:*`) become device filters. A windowed web tab (D-075) searches its window; older
-history pages in over REST as now and is searched as it arrives.
+history pages in over REST as now and is searched as it arrives. The web's index is built in
+memory after unlock and is never stored (§4.10); Android's FTS tables are in the SQLCipher
+database.
 
 ### 6.2 Notification text
 
@@ -2216,13 +2360,28 @@ associated data binds.
 - **Android** (FCM, UnifiedPush, the 5-minute check, D-096): the app process opens the envelopes
   with its keyring and the cards in its views. Before the first unlock after a reboot (its files
   are not readable yet) it shows "New message from @stars" or "@stars switched".
-- **Web push**: the page supplies non-extractable seal/wrap handles to the service worker
-  only while unlocked (§4.10, D-344); no usable handles persist in IndexedDB. The worker uses
-  those in-memory handles to open envelopes and cards as before. With no unlocked page, after
-  worker restart, or after lock, it shows a generic line (“New message”, “Switched”, “New post”)
-  with only plain account details. Lock tells the worker to drop handles and plaintext;
-  an unresponsive worker is terminated before lock completes. A fresh worker must request keys
-  from an unlocked page. Worker decryption and generic fallback share `push.json` vectors.
+- **Web push** (§4.10, D-344): the service worker never reads the vault. It opens pushes only
+  with handles an unlocked page lends it under a **lease**, and nothing promises more than the
+  lease does: a page cannot terminate a worker.
+  - *The lease.* An unlocked page posts the worker `{type: "vault-lease", keys, ms}`: `keys` the
+    non-extractable handles of the keyring keys that open notification envelopes and cards (never
+    `VK`, the device key or the session), `ms` at most 300 000. The worker sets its end to its
+    own clock's now plus `ms` and keeps the handles in memory only. Every unlocked page renews it
+    every 60 s (background-tab timers may stretch that to about a minute; five minutes covers
+    it).
+  - *A push.* The worker first checks the lease: present and not past its end, it opens the
+    envelopes and cards as before and shows the words, storing nothing. Otherwise it drops any
+    handles it holds, asks the window clients for a lease (`postMessage`) and waits at most 1 s;
+    an unlocked page answers with one. With none, it shows a generic line ("New message",
+    "Switched", "New post") with only plain account details (§2.3).
+  - *Ending it.* The worker drops the handles on a `lock` message (and closes the notifications
+    it showed with opened words), at the first event after the lease's end, and when it is
+    restarted (memory only). It is never asked to stop and never assumed stopped: after a lock
+    it may open pushes until it has handled the `lock` message, and in no case after the lease's
+    end, so the bound is 5 minutes after the last renewal, which also covers a page that closed
+    without a lock (closing the last tab sends nothing). A busy or stuck worker's memory holds the
+    handles until the browser ends it, as any running app's memory holds its keys (§1.3).
+  - Worker decryption, the lease's end and the generic fallback share `push.json` vectors.
 - A payload over the push limit (3000 bytes, FCM 2700) drops `text`; the device fetches the item
   (`GET /messages/{id}`, sealed) and opens it.
 - The inbox (`GET /notifications`) renders the same way.
