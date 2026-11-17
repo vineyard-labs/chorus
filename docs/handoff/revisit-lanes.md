@@ -462,6 +462,13 @@ track E. Where lane B's work stood:
 Merging `t3/revisit-lane-e` into the integration branch waits for those reviews and their
 fixes, and for a D2 item boundary.
 
+### Orchestrator handoff (from 2026-11-17 evening)
+
+The current state of both lanes, every running task with its thread id, the owner's decisions of
+2026-11-17 and the merge plan are kept in one living file outside the repo, appended as work moves:
+`F:\DunBuild\revisit-scratch\ORCHESTRATOR-HANDOFF.md`. It is newer than every state block above.
+A new orchestrator reads it right after this file.
+
 ## 9. Starting lane B
 
 A new top-level T3 thread: provider **Claude Foxglove**, model **Fable 5.2**, the existing worktree
