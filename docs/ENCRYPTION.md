@@ -15,7 +15,7 @@ The design is signed off in stages, each before its build (`docs/handoff/encrypt
 
 | Stage | Sections | Build | Status |
 | --- | --- | --- | --- |
-| 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Revised (round 8), awaiting a short re-review; see triage |
+| 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Revised (round 9), awaiting a short re-review; see triage |
 | 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Not signed off, see triage |
 | 3. Spaces | §4.4, §4.11's space half, §5.5, §5.6 steps 3 to 5 | E5 | Not signed off, see triage |
 | 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 | E6, E7, E8 | Not signed off, see triage |
@@ -1480,7 +1480,23 @@ fp = SHA-512("chorus-fingerprint/1" 0x00 lp(account id) lp(SPKI(G)))[0..60]
 for the pinned signing key `G`; shown as 12 groups of 5 digits, group i = u40be(fp[5i..5i+5]) mod
 100 000, zero-padded.
 
-**The recovery code (D-342).** Draw the same 16 random bytes `s` (128 bits of entropy). Encode using the BIP-39 English 2048-word list, pinned to the list in https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt and [BIP-39’s mnemonic encoding specification](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki). Pin the list’s UTF-8 LF bytes (including the final LF) to SHA-256 `2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda`. Use only its mnemonic encoding, never BIP-39’s mnemonic-to-seed PBKDF2: `Krec` still derives from `s` as above. Append the first four bits of SHA-256(s), read the 132 bits most significant first as twelve 11-bit indices, and display twelve words. Decode exactly twelve full English words, ASCII case-insensitive and separated by whitespace, validate the four checksum bits before recovery, and reject unknown words or an invalid checksum as a typo (the four-bit check detects 15/16 random errors, rather than the former 32-bit check). This replaces the former four-byte labelled checksum and Crockford text encoding, not `s`, `Krec`, recovery-secret bytes, MAC/signature statements, or wrap bytes. The list loads only with the lazy setup/recovery screen; printable paper and QR carry these words. §5.1 and §5.7 use this encoding. Fixtures replace text/checksum vectors, including all-zero s → eleven “abandon” words and “about”, round trips, unknown words and checksum failure; underlying secret/derivation vectors stay unchanged.
+**The recovery code (D-342).** Draw the same 16 random bytes `s` (128 bits of entropy). Encode using
+the BIP-39 English 2048-word list, pinned to the list in
+https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt and [BIP-39’s mnemonic encoding
+specification](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki). Pin the list’s UTF-8
+LF bytes (including the final LF) to SHA-256
+`2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda`. Use only its mnemonic encoding,
+never BIP-39’s mnemonic-to-seed PBKDF2: `Krec` still derives from `s` as above. Append the first
+four bits of SHA-256(s), read the 132 bits most significant first as twelve 11-bit indices, and
+display twelve words. Decode exactly twelve full English words, ASCII case-insensitive and separated
+by whitespace, validate the four checksum bits before recovery, and reject unknown words or an
+invalid checksum as a typo (the four-bit check detects 15/16 random errors, rather than the former
+32-bit check). This replaces the former four-byte labelled checksum and Crockford text encoding, not
+`s`, `Krec`, recovery-secret bytes, MAC/signature statements, or wrap bytes. The list loads only
+with the lazy setup/recovery screen; printable paper and QR carry these words. §5.1 and §5.7 use
+this encoding. Fixtures replace text/checksum vectors, including all-zero s → eleven “abandon” words
+and “about”, round trips, unknown words and checksum failure; underlying secret/derivation vectors
+stay unchanged.
 
 **Shamir.** GF(2⁸) with the polynomial 0x11b, byte by byte over the 32 bytes of `Kf`, x = 1…n.
 The passed-in randomness is 32·(t − 1) bytes for threshold t: coefficient k (1 ≤ k < t) of byte j
@@ -1489,7 +1505,25 @@ combine. In core, about sixty lines, no dependency.
 
 ### 4.10 Where devices keep keys
 
-- **Web (D-344)**: ask for an unlock passphrase on setup and each fresh page session before opening keys. Derive a 256-bit wrapping key with WebCrypto PBKDF2-HMAC-SHA-256, 600,000 iterations over UTF-8 bytes of the exact passphrase (no trimming or normalization) and a random 16-byte salt stored with a versioned vault. Encrypt the device ECDH PKCS#8, authentication device secret and keyring secret bytes with AES-256-GCM, fresh random 12-byte nonce for each write and AD `lp("chorus-web-vault/1") ‖ lp(account_id) ‖ lp(device_id) ‖ lp(role)` using §4.9 framing, with a distinct stable role per entry; the vault format version is 1. Reject unsupported parameters before deriving. A passphrase change re-encrypts all entries with a fresh salt/key and nonces, atomically replacing the vault only after success. Persist only salt, parameters, nonce and ciphertext in IndexedDB; never persist unwrapped CryptoKeys. At unlock decrypt and import ECDH and derived AES seal/wrap keys as non-extractable in-memory handles. Non-extractable handles cannot themselves be wrapped; encryption happens before import. The service worker receives handles only for the unlocked session (§6.2), keeps no persistent usable handles, and cannot decrypt push text while locked. Lock/restart drops handles and plaintext; show a generic notification while locked. Forgotten passphrases require another device’s approval or recovery with the code; replace the local encrypted vault after recovery. This protection is reusable wherever the app cannot otherwise secure keys. A running malicious app can still use unlocked keys; a stolen browser profile alone requires the passphrase.
+- **Web (D-344)**: ask for an unlock passphrase on setup and each fresh page session before opening
+  keys. Derive a 256-bit wrapping key with WebCrypto PBKDF2-HMAC-SHA-256, 600,000 iterations over
+  UTF-8 bytes of the exact passphrase (no trimming or normalization) and a random 16-byte salt
+  stored with a versioned vault. Encrypt the device ECDH PKCS#8, authentication device secret,
+  keyring secret bytes, chain summary, dropped P keys and proposal/receipt state with AES-256-GCM,
+  fresh random 12-byte nonce for each write and AD `lp("chorus-web-vault/1") ‖ lp(account_id) ‖
+  lp(device_id) ‖ lp(role)` using §4.9 framing, with a distinct stable role per entry; the vault
+  format version is 1. Reject unsupported parameters before deriving. A passphrase change
+  re-encrypts all entries with a fresh salt/key and nonces, atomically replacing the vault only
+  after success. Persist only salt, parameters, nonce and ciphertext in IndexedDB; never persist
+  unwrapped CryptoKeys. At unlock decrypt and import ECDH and derived AES seal/wrap keys as
+  non-extractable in-memory handles. Non-extractable handles cannot themselves be wrapped;
+  encryption happens before import. The service worker receives handles only for the unlocked
+  session (§6.2), keeps no persistent usable handles, and cannot decrypt push text while locked.
+  Lock/restart drops handles and plaintext; show a generic notification while locked. Forgotten
+  passphrases require another device’s approval or recovery with the code; replace the local
+  encrypted vault after recovery. This protection is reusable wherever the app cannot otherwise
+  secure keys. A running malicious app can still use unlocked keys; a stolen browser profile alone
+  requires the passphrase.
 - **Android**: the seal key's PKCS#8 wrapped by the Keystore AES key (§4.1); the keyring (key id,
   role, secret) as a table in the SQLCipher database, protected like the replica.
 - Both erase every key with the copy when signed out (D-152): the IndexedDB stores, the Keystore
@@ -2025,11 +2059,13 @@ device has verified, less what it revokes, plus the new code key; `revoked` nami
 code key (§4.2); `recovery` holding the new `key.recovery {kind: code}`; no device revoked and no
 session to end. It is settled like every proposal (§4.2): unsettled, "Your new recovery code is not
 confirmed yet. Keep both recovery codes."; discarded, "Another of your devices changed this
-account's keys at the same moment. The new recovery code was not made: throw it away and keep the
-one before it. Make a new one again if you still want one."; applied, the messages of D-336 ("The
+account's keys at the same moment. The new recovery code was not made: throw it away. Make a new
+one again if you still want one."; applied, the messages of D-336 ("The
 new recovery code is in use. Keep your previous recovery code as well until another of your
 devices has built on this change.", and once confirmed "… You can now throw away the one before it."; on an
-account with one device, keep both). It is a revoking change (§4.2), so stages 2 and 3 rotate on it
+account with one device, keep both). The discarded message also names which paper to keep:
+the code made on the winning device if it replaced the old one, otherwise the code before this
+proposal, using §4.2’s newest-roster check. It is a revoking change (§4.2), so stages 2 and 3 rotate on it
 as on a sign-out. A split among friends is not touched (stage 4, §5.8).
 
 ### 5.8 Recovery with friends (default any 2 of 3)
