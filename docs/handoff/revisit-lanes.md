@@ -434,6 +434,34 @@ Every finding below was routed to the lane that owns the code; none is fixed yet
   invalidation default dropping nothing for unknown kinds, a role set before the join lost, a
   guest override before the channel's creation never applied.
 
+### Lane A runs lane B too, from 2026-11-17 midday
+
+Lane B's orchestrator account is out of usage until 2026-11-22; the owner told lane A to take
+its work over. Lane B's handoff (`F:\DunBuild\revisit-scratch\laneB-handoff.md`, also on
+`t3/revisit-lane-e` as `docs/handoff/revisit-lane-b-handoff.md`) stays the reference for
+track E. Where lane B's work stood:
+
+- `t3/revisit-lane-e` (`98f725b6`): E1 core, web, Android, the sixteen review fixes, the web
+  key handles, the field classes, and stage 1's statements in code (E1a-3, 41 vectors anchored
+  by Python). Side branches not yet in it: `t3/e1-seal-fixes` (web keyring, derive only the
+  needed key, cost on handles) and `t3/seal-payload-classes` (whole-op sealing, the seven
+  class fixes, Android Keystore seal key and keyring table). A DeepSeek task is cherry-picking
+  them in and merging the integration branch in (`briefs/lb-integ2.txt`); no history rewrite,
+  because the reviews below read commits by hash.
+- None of that DeepSeek work had a review. Running now, two families each
+  (`briefs/rv-laneb.txt`): L1 the fixes, handles and keyring (Hydrogen in four parts, Astra);
+  L2 whole-op sealing and the class fixes (Hydrogen in two parts, Sol); L3 Android key
+  storage (Hydrogen, Sol); L4 stage 1's statements (Astra now, Hydrogen after).
+- Stage 1, round 5 (`t3/stage1-concurrency-crash-fixes`): group 1 committed (`1f2dd222`,
+  D-306) before the account ran out; continued on Claude Opus (`briefs/e0b-r5.txt`).
+- Stage 2 (E0c, `t3/rewrite-encryption-audiences`, Sol, `293ba081`..`583af76f`, D-310 to
+  D-317): rewritten, awaiting its two reviews.
+- Lane A's own: D2's catch-up redesign (`acfcdf6a`) and socket liveness (`11b45cd2`) are under
+  review (`briefs/rv-midday.txt`, Hydrogen in two parts, Sol).
+
+Merging `t3/revisit-lane-e` into the integration branch waits for those reviews and their
+fixes, and for a D2 item boundary.
+
 ## 9. Starting lane B
 
 A new top-level T3 thread: provider **Claude Foxglove**, model **Fable 5.2**, the existing worktree
