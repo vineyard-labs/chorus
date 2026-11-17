@@ -392,6 +392,15 @@ async fn an_upload_whose_part_is_already_full_can_start_again() {
 /// exact length, a private year-long cache, no sniffing, no scripting, and ranges. A streamed
 /// response keeps every one of them — including that it is still one Content-Length message, not
 /// a chunked one — and adds no disposition.
+/// The cache and security headers a ranged answer must keep, as the whole-file one does: a 206 is
+/// served from the same handler and must never lose them (F5).
+fn assert_range_headers(headers: &reqwest::header::HeaderMap) {
+    let get = |name: &str| headers.get(name).map(|v| v.to_str().unwrap().to_string());
+    assert_eq!(get("cache-control").as_deref(), Some("private, max-age=31536000, immutable"));
+    assert_eq!(get("x-content-type-options").as_deref(), Some("nosniff"));
+    assert_eq!(get("content-security-policy").as_deref(), Some("default-src 'none'; sandbox"));
+}
+
 fn assert_whole_file_headers(headers: &reqwest::header::HeaderMap, length: usize) {
     let get = |name: &str| headers.get(name).map(|v| v.to_str().unwrap().to_string());
     assert_eq!(get("content-type").as_deref(), Some(MIME));
@@ -429,12 +438,14 @@ async fn a_multi_megabyte_download_keeps_the_bytes_and_every_header() {
     assert_eq!(response.headers()["content-length"], (end - start + 1).to_string());
     assert_eq!(response.headers()["accept-ranges"], "bytes");
     assert_eq!(response.headers()["content-type"], MIME);
+    assert_range_headers(response.headers());
     let body = response.bytes().await.unwrap();
     assert_eq!(body.as_ref(), &bytes[start..=end]);
 
     // a suffix range reads the tail, as before
     let response = client.get(&url).bearer_auth(ALICE_TOKEN).header("range", "bytes=-64").send().await.unwrap();
     assert_eq!(response.status(), 206);
+    assert_range_headers(response.headers());
     assert_eq!(response.bytes().await.unwrap().as_ref(), &bytes[BIG - 64..]);
     s.state.shutdown();
 }
