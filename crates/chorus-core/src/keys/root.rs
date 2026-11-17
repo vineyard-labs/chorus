@@ -148,37 +148,43 @@ mod sealed {
     use crate::seal::error::Result;
 
     impl RootRecord<'_> {
-        /// `mac = b64(HMAC-SHA256(Kmacₑ, statement))`, 43 characters (§4.9).
-        pub fn mac(&self, kmac: &[u8], roster: &[RosterEntry], revoked: &[String]) -> Result<String> {
-            Ok(b64(&crypto::mac(kmac, &self.mac_statement_for(roster, revoked)?)))
+        /// `mac = b64(HMAC-SHA256(Kmacₑ, statement))`, 43 characters (§4.9). The key is a
+        /// `[u8; 32]`, so a secret of another length cannot reach the HMAC.
+        pub fn mac(&self, kmac: &[u8; crypto::KEY_LEN], roster: &[RosterEntry], revoked: &[String]) -> Result<String> {
+            let statement = self.mac_statement_for(roster, revoked)?;
+            Ok(b64(&crypto::mac(kmac, &statement)))
         }
 
-        /// Whether `tag` is this record's MAC. A tag that is not base64url is an error; a
-        /// well-formed one over another statement is `false`.
+        /// Whether `tag` is this record's MAC. A tag that is not base64url or not 32 bytes is an
+        /// error; a well-formed one over another statement is `false`.
         pub fn mac_verifies(
             &self,
-            kmac: &[u8],
+            kmac: &[u8; crypto::KEY_LEN],
             roster: &[RosterEntry],
             revoked: &[String],
             tag_b64: &str,
         ) -> Result<bool> {
-            let tag = unb64(tag_b64, "tag")?;
-            Ok(crypto::mac_verify(kmac, &self.mac_statement_for(roster, revoked)?, &tag))
+            let statement = self.mac_statement_for(roster, revoked)?;
+            let tag = crypto::key32(&unb64(tag_b64, "tag")?, "tag")?;
+            Ok(crypto::mac_verify(kmac, &statement, &tag))
         }
 
-        /// `self` or `chain`: `b64(r ‖ s)`, 86 characters, by the signing key (§4.9).
+        /// `self` or `chain`: `b64(r ‖ s)`, 86 characters, by the signing key (§4.9). The statement
+        /// is built — and refused if it cannot be — before the private key is parsed.
         pub fn sign(&self, signer: Signer, signing_pkcs8: &[u8]) -> Result<String> {
+            let statement = self.sig_statement_for(signer)?;
             let g = crypto::secret_from_pkcs8(signing_pkcs8)?;
-            Ok(b64(&crypto::sign(&g, &self.sig_statement_for(signer)?)))
+            Ok(b64(&crypto::sign(&g, &statement)))
         }
 
         /// Whether a signature verifies under `signing_spki`, either `s` or its negation (§4.9). A
         /// malformed key or signature is an error; a well-formed one over another statement is
         /// `false`.
         pub fn sig_verifies(&self, signer: Signer, signing_spki: &[u8], sig_b64: &str) -> Result<bool> {
-            let q = crypto::public_from_spki(signing_spki)?;
+            let statement = self.sig_statement_for(signer)?;
             let sig = crypto::signature(&unb64(sig_b64, "signature")?)?;
-            Ok(crypto::verifies(&q, &self.sig_statement_for(signer)?, &sig))
+            let q = crypto::public_from_spki(signing_spki)?;
+            Ok(crypto::verifies(&q, &statement, &sig))
         }
     }
 }

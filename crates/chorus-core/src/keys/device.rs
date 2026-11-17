@@ -17,6 +17,8 @@ pub const MAC_PURPOSE: &str = "device";
 pub const LINK_LABEL: &str = "chorus-linked/1";
 /// The text `seal_sig` signs, before the device id and the seal key (§4.1).
 pub const SEAL_SIG_PREFIX: &str = "chorus-seal-key\n";
+/// The Link secret's length (§4.2): 16 bytes, so a `&[u8; 16]` cannot be the wrong secret length.
+pub const LINK_SECRET_LEN: usize = 16;
 
 fn canonical(spki: &[u8]) -> Result<()> {
     if is_canonical_spki(spki) { Ok(()) } else { Err(Error::BadPoint) }
@@ -80,53 +82,63 @@ impl SealSig<'_> {
 
 #[cfg(feature = "seal")]
 mod sealed {
-    use super::{LinkTag, SealKeyStatement, SealSig};
+    use super::{LINK_SECRET_LEN, LinkTag, SealKeyStatement, SealSig};
     use crate::keys::crypto::{self, Label};
     use crate::seal::enc::{b64, unb64};
     use crate::seal::error::Result;
 
     impl SealKeyStatement<'_> {
         /// `mac = b64(HMAC-SHA256(Kmacₑ, statement))`, 43 characters (§4.9).
-        pub fn mac(&self, kmac: &[u8], account: &str) -> Result<String> {
-            Ok(b64(&crypto::mac(kmac, &self.mac_statement(account)?)))
+        pub fn mac(&self, kmac: &[u8; crypto::KEY_LEN], account: &str) -> Result<String> {
+            let statement = self.mac_statement(account)?;
+            Ok(b64(&crypto::mac(kmac, &statement)))
         }
 
-        /// Whether `tag` is this record's MAC; a malformed tag is an error, another statement's
-        /// tag is `false`.
-        pub fn mac_verifies(&self, kmac: &[u8], account: &str, tag_b64: &str) -> Result<bool> {
-            let tag = unb64(tag_b64, "tag")?;
-            Ok(crypto::mac_verify(kmac, &self.mac_statement(account)?, &tag))
+        /// Whether `tag` is this record's MAC; a malformed or wrongly-sized tag is an error,
+        /// another statement's tag is `false`.
+        pub fn mac_verifies(&self, kmac: &[u8; crypto::KEY_LEN], account: &str, tag_b64: &str) -> Result<bool> {
+            let statement = self.mac_statement(account)?;
+            let tag = crypto::key32(&unb64(tag_b64, "tag")?, "tag")?;
+            Ok(crypto::mac_verify(kmac, &statement, &tag))
         }
     }
 
     impl LinkTag<'_> {
         /// The tag, keyed by `HKDF(L, "chorus/v1/link")` where `L` is the Link's 16-byte secret.
-        pub fn tag(&self, link_secret: &[u8]) -> Result<String> {
+        /// The statement is built first, so a non-canonical seal key is refused before the secret
+        /// is derived from.
+        pub fn tag(&self, link_secret: &[u8; LINK_SECRET_LEN]) -> Result<String> {
+            let statement = self.statement()?;
             let key = crypto::hkdf(link_secret, Label::Link);
-            Ok(b64(&crypto::mac(&key, &self.statement()?)))
+            Ok(b64(&crypto::mac(&key, &statement)))
         }
 
-        /// Whether `tag` is this device's link tag under that secret.
-        pub fn tag_verifies(&self, link_secret: &[u8], tag_b64: &str) -> Result<bool> {
+        /// Whether `tag` is this device's link tag under that secret: the statement and the tag's
+        /// length are checked before the link key is derived.
+        pub fn tag_verifies(&self, link_secret: &[u8; LINK_SECRET_LEN], tag_b64: &str) -> Result<bool> {
+            let statement = self.statement()?;
+            let tag = crypto::key32(&unb64(tag_b64, "tag")?, "tag")?;
             let key = crypto::hkdf(link_secret, Label::Link);
-            let tag = unb64(tag_b64, "tag")?;
-            Ok(crypto::mac_verify(&key, &self.statement()?, &tag))
+            Ok(crypto::mac_verify(&key, &statement, &tag))
         }
     }
 
     impl SealSig<'_> {
-        /// `b64(r ‖ s)`, 86 characters, ECDSA P-256/SHA-256 by the device key over the text.
+        /// `b64(r ‖ s)`, 86 characters, ECDSA P-256/SHA-256 by the device key over the text. The
+        /// text is built first, so a bad seal key is refused before the private key is parsed.
         pub fn sign(&self, device_pkcs8: &[u8]) -> Result<String> {
+            let text = self.text()?;
             let d = crypto::secret_from_pkcs8(device_pkcs8)?;
-            Ok(b64(&crypto::sign(&d, self.text()?.as_bytes())))
+            Ok(b64(&crypto::sign(&d, text.as_bytes())))
         }
 
         /// Whether a signature is this device's over this seal key. The enrolling server checks
         /// it with the device's own `public_key`.
         pub fn verifies(&self, device_spki: &[u8], sig_b64: &str) -> Result<bool> {
-            let q = crypto::public_from_spki(device_spki)?;
+            let text = self.text()?;
             let sig = crypto::signature(&unb64(sig_b64, "signature")?)?;
-            Ok(crypto::verifies(&q, self.text()?.as_bytes(), &sig))
+            let q = crypto::public_from_spki(device_spki)?;
+            Ok(crypto::verifies(&q, text.as_bytes(), &sig))
         }
     }
 }

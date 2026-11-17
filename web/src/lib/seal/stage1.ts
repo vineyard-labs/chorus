@@ -19,6 +19,7 @@ import {
   importHmacKey,
   importSigningPrivate,
   importSigningPublic,
+  key32,
   macMatches,
   signWith,
   sigStatement,
@@ -222,9 +223,26 @@ async function tagOf(key: Bytes, statement: Bytes): Promise<string> {
   return b64(await hmacSha256(await importHmacKey(key), statement));
 }
 
-/** Whether a tag is that statement's under that key. */
-async function tagMatches(key: Bytes, statement: Bytes, tagB64: string): Promise<boolean> {
-  return macMatches(await importHmacKey(key), statement, unb64(tagB64));
+/**
+ * A check's answer: the statement (the caller's, already built, so its inputs were refused first),
+ * then the tag's 32 bytes, then the key. That order is the point — a wrong-length tag, or a
+ * statement that cannot be built, never reaches an HKDF or an HMAC with a secret.
+ */
+async function checkTag(statement: Bytes, key: () => Promise<Bytes>, tagB64: string): Promise<boolean> {
+  const tag = key32(unb64(tagB64));
+  return macMatches(await importHmacKey(await key()), statement, tag);
+}
+
+/** A 32-byte `Kmac` argument, `bad_length` otherwise (not a shorter secret). */
+function kmacOf(text: string): Bytes {
+  return key32(unb64(text));
+}
+
+/** A Link secret: 16 bytes (§4.2), `bad_length` otherwise. */
+function linkSecretOf(text: string): Bytes {
+  const raw = unb64(text);
+  if (raw.length !== 16) throw new SealError('bad_length');
+  return raw;
 }
 
 // ---- the entry points, one per `chorus_core::api` function (same arguments, same answers) ----
@@ -236,14 +254,16 @@ export async function sealRootFields(o: RootInput): Promise<string> {
 
 /** `seal_root_mac`: the `root` MAC over the fields, the roster and `revoked` (§4.9). */
 export async function sealRootMac(o: RootInput & { kmac: string; roster: Roster; revoked: string[] }): Promise<string> {
-  return b64(await hmacSha256(await importHmacKey(unb64(o.kmac)), rootMacStatement(o, o.roster, o.revoked)));
+  const statement = rootMacStatement(o, o.roster, o.revoked);
+  return tagOf(kmacOf(o.kmac), statement);
 }
 
 /** `seal_root_mac_check`: whether a tag is this root's MAC under that key. */
 export async function sealRootMacCheck(
   o: RootInput & { kmac: string; roster: Roster; revoked: string[]; tag: string },
 ): Promise<boolean> {
-  return tagMatches(unb64(o.kmac), rootMacStatement(o, o.roster, o.revoked), o.tag);
+  const statement = rootMacStatement(o, o.roster, o.revoked);
+  return checkTag(statement, async () => kmacOf(o.kmac), o.tag);
 }
 
 /** The two signature purposes of a root statement (§4.9). */
@@ -287,7 +307,7 @@ export async function sealDeviceMac(o: {
     o.account,
     concat(lpText(o.device_id), lp(canonicalSpki(unb64(o.seal_spki)))),
   );
-  return b64(await hmacSha256(await importHmacKey(unb64(o.kmac)), statement));
+  return tagOf(kmacOf(o.kmac), statement);
 }
 
 /** `seal_device_mac_check`: whether a tag is this record's MAC. */
@@ -303,7 +323,7 @@ export async function sealDeviceMacCheck(o: {
     o.account,
     concat(lpText(o.device_id), lp(canonicalSpki(unb64(o.seal_spki)))),
   );
-  return macMatches(await importHmacKey(unb64(o.kmac)), statement, unb64(o.tag));
+  return checkTag(statement, async () => kmacOf(o.kmac), o.tag);
 }
 
 /** The statement the `link` tag covers (§4.9), without the link key. */
@@ -329,8 +349,8 @@ export async function sealLinked(o: {
   seal_spki: string;
   link_secret: string;
 }): Promise<string> {
-  const key = await hkdf(unb64(o.link_secret), 'chorus/v1/link');
-  return b64(await hmacSha256(await importHmacKey(key), linkedStatement(o)));
+  const statement = linkedStatement(o);
+  return tagOf(await hkdf(linkSecretOf(o.link_secret), 'chorus/v1/link'), statement);
 }
 
 /** `seal_linked_check`: whether that Link secret made the tag. */
@@ -341,8 +361,8 @@ export async function sealLinkedCheck(o: {
   link_secret: string;
   tag: string;
 }): Promise<boolean> {
-  const key = await hkdf(unb64(o.link_secret), 'chorus/v1/link');
-  return macMatches(await importHmacKey(key), linkedStatement(o), unb64(o.tag));
+  const statement = linkedStatement(o);
+  return checkTag(statement, async () => hkdf(linkSecretOf(o.link_secret), 'chorus/v1/link'), o.tag);
 }
 
 /** `seal_seal_sig_input`: the text the device key signs (§4.1). */
@@ -392,7 +412,7 @@ export async function sealTokenMac(o: {
   revoked: boolean;
   kmac: string;
 }): Promise<string> {
-  return b64(await hmacSha256(await importHmacKey(unb64(o.kmac)), tokenMacStatement(o)));
+  return tagOf(kmacOf(o.kmac), tokenMacStatement(o));
 }
 
 /** `seal_token_mac_check`: whether a tag is this record's MAC. */
@@ -405,7 +425,8 @@ export async function sealTokenMacCheck(o: {
   kmac: string;
   tag: string;
 }): Promise<boolean> {
-  return macMatches(await importHmacKey(unb64(o.kmac)), tokenMacStatement(o), unb64(o.tag));
+  const statement = tokenMacStatement(o);
+  return checkTag(statement, async () => kmacOf(o.kmac), o.tag);
 }
 
 /** The `recovery` MAC statement (§4.9). */
@@ -444,7 +465,7 @@ export async function sealRecoveryMac(o: {
   holders?: string[] | null;
   kmac: string;
 }): Promise<string> {
-  return b64(await hmacSha256(await importHmacKey(unb64(o.kmac)), recoveryMacStatement(o)));
+  return tagOf(kmacOf(o.kmac), recoveryMacStatement(o));
 }
 
 /** `seal_recovery_mac_check`: whether a tag is this record's MAC. */
@@ -459,7 +480,8 @@ export async function sealRecoveryMacCheck(o: {
   kmac: string;
   tag: string;
 }): Promise<boolean> {
-  return macMatches(await importHmacKey(unb64(o.kmac)), recoveryMacStatement(o), unb64(o.tag));
+  const statement = recoveryMacStatement(o);
+  return checkTag(statement, async () => kmacOf(o.kmac), o.tag);
 }
 
 /** `seal_recovery_secret`: the recovery secret of §4.9, base64url. */
@@ -492,9 +514,11 @@ export async function sealApproveCodeDecode(typed: string): Promise<string> {
   return b64(codeBytes(typed));
 }
 
-/** `Ka = HKDF(a, "chorus/v1/approve")` (§4.9). */
+/** `Ka = HKDF(a, "chorus/v1/approve")` (§4.9), where `a` is the code's 10 bytes. */
 async function approveKey(a: string): Promise<Bytes> {
-  return hkdf(unb64(a), 'chorus/v1/approve');
+  const code = unb64(a);
+  if (code.length !== 10) throw new SealError('bad_length');
+  return hkdf(code, 'chorus/v1/approve');
 }
 
 /** The `approve` statement (§4.9). */
@@ -510,7 +534,8 @@ function approveStatement(o: { account: string; device_id: string; seal_spki: st
 
 /** `seal_approve`: the tag under that code (§4.9). */
 export async function sealApprove(o: { a: string; account: string; device_id: string; seal_spki: string }): Promise<string> {
-  return tagOf(await approveKey(o.a), approveStatement(o));
+  const statement = approveStatement(o);
+  return tagOf(await approveKey(o.a), statement);
 }
 
 /** `seal_approve_check`: whether that code made the tag. */
@@ -521,7 +546,8 @@ export async function sealApproveCheck(o: {
   seal_spki: string;
   tag: string;
 }): Promise<boolean> {
-  return tagMatches(await approveKey(o.a), approveStatement(o), o.tag);
+  const statement = approveStatement(o);
+  return checkTag(statement, () => approveKey(o.a), o.tag);
 }
 
 /** The `request` statement, the holder's account id last (§4.9). */
@@ -544,7 +570,8 @@ export async function sealRequest(o: {
   seal_spki: string;
   holder: string;
 }): Promise<string> {
-  return tagOf(await approveKey(o.a), requestStatement(o));
+  const statement = requestStatement(o);
+  return tagOf(await approveKey(o.a), statement);
 }
 
 /** `seal_request_check`: whether it is this holder's tag under that code. */
@@ -556,7 +583,8 @@ export async function sealRequestCheck(o: {
   holder: string;
   tag: string;
 }): Promise<boolean> {
-  return tagMatches(await approveKey(o.a), requestStatement(o), o.tag);
+  const statement = requestStatement(o);
+  return checkTag(statement, () => approveKey(o.a), o.tag);
 }
 
 /** The `proof` statement: the approved root's kid and signing key (§4.9). */
@@ -579,7 +607,8 @@ export async function sealProof(o: {
   root_kid: string;
   sign_spki: string;
 }): Promise<string> {
-  return tagOf(await approveKey(o.a), proofStatement(o));
+  const statement = proofStatement(o);
+  return tagOf(await approveKey(o.a), statement);
 }
 
 /** `seal_proof_check`: whether the code made it for that root. */
@@ -591,5 +620,6 @@ export async function sealProofCheck(o: {
   sign_spki: string;
   tag: string;
 }): Promise<boolean> {
-  return tagMatches(await approveKey(o.a), proofStatement(o), o.tag);
+  const statement = proofStatement(o);
+  return checkTag(statement, () => approveKey(o.a), o.tag);
 }

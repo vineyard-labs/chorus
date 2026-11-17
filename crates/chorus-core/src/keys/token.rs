@@ -43,14 +43,17 @@ mod sealed {
 
     impl TokenRecord<'_> {
         /// `mac = b64(HMAC-SHA256(Kmac, statement))`, 43 characters.
-        pub fn mac(&self, kmac: &[u8], account: &str) -> Result<String> {
-            Ok(b64(&crypto::mac(kmac, &self.mac_statement(account)?)))
+        pub fn mac(&self, kmac: &[u8; crypto::KEY_LEN], account: &str) -> Result<String> {
+            let statement = self.mac_statement(account)?;
+            Ok(b64(&crypto::mac(kmac, &statement)))
         }
 
-        /// Whether `tag` is this record's MAC.
-        pub fn mac_verifies(&self, kmac: &[u8], account: &str, tag_b64: &str) -> Result<bool> {
-            let tag = unb64(tag_b64, "tag")?;
-            Ok(crypto::mac_verify(kmac, &self.mac_statement(account)?, &tag))
+        /// Whether `tag` is this record's MAC: the tag is 32 bytes or it is `bad_length`, checked
+        /// before the HMAC runs.
+        pub fn mac_verifies(&self, kmac: &[u8; crypto::KEY_LEN], account: &str, tag_b64: &str) -> Result<bool> {
+            let statement = self.mac_statement(account)?;
+            let tag = crypto::key32(&unb64(tag_b64, "tag")?, "tag")?;
+            Ok(crypto::mac_verify(kmac, &statement, &tag))
         }
     }
 }

@@ -160,6 +160,12 @@ CODE2 = bytes((i * 7 + 3) & 0xFF for i in range(10))
 AT = "019a1b2c3d4e-0007-00000001"
 AT1 = "019a1b2c3d4e-0007-00000002"
 
+# lengths that are not their statement's: a tag and a Kmac are 32 bytes, a code is 10, a Link is 16
+SHORT = b64(bytes([1, 2, 3]))
+SHORT_CODE = b64(bytes(9))
+SHORT_LINK = b64(bytes(15))
+LENGTH = "a length that is not its statement's is `bad_length` before any key is derived or used (ENCRYPTION 4.9)"
+
 ROOT = {
     "account": "acc_vayne",
     "epoch": 5,
@@ -313,6 +319,11 @@ def build():
         [js(dict(moved, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, tag=tag1))],
         "one changed field (at) breaks the MAC: false",
         tag1 == root_mac(moved, KMAC, ROSTER, REVOKED))
+    # §4.9 gives a Kmac and a tag 32 bytes: a shorter one is not a shorter secret, it is bad_length
+    put("root_mac_short_kmac.json", "seal_root_mac",
+        [js(dict(ROOT, kmac=SHORT, roster=ROSTER, revoked=REVOKED))], LENGTH, error("bad_length"))
+    put("root_mac_check_short_tag.json", "seal_root_mac_check",
+        [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, tag=SHORT))], LENGTH, error("bad_length"))
     # §4.9's `sorted` is by UTF-8 bytes. "\ufffd" (ef bf bd) sorts below "\U0001f600" (f0 9f 98 80);
     # a comparison by UTF-16 code units puts the surrogate pair (d83d) first and is another MAC.
     ASTRAL = ["\U0001F600", "\uFFFD"]
@@ -345,6 +356,9 @@ def build():
         [js(dict(DEVICE, kmac=b64(KMAC2), tag=dev_tag))],
         "another Kmac does not make the device MAC: false",
         dev_tag == tag(KMAC2, mac_statement("device", "acc_vayne", lp(b"dev_new") + lp(unb64(DEVICE_SPKI)))))
+    put("device_mac_short_kmac.json", "seal_device_mac", [js(dict(DEVICE, kmac=SHORT))], LENGTH, error("bad_length"))
+    put("device_mac_check_short_tag.json", "seal_device_mac_check",
+        [js(dict(DEVICE, kmac=b64(KMAC), tag=SHORT))], LENGTH, error("bad_length"))
 
     link_st = b64(link_statement(dict(DEVICE, account="acc_vayne", device_id="dev_new")))
     put("linked_statement.json", "seal_linked_statement",
@@ -359,6 +373,13 @@ def build():
         "another Link secret does not check the tag: false",
         link == tag(hkdf(bytes(16), "chorus/v1/link"),
                     link_statement(dict(DEVICE, account="acc_vayne", device_id="dev_new"))))
+    # the Link's secret is 16 bytes (§4.2): 15 is not a shorter secret, and the tag is 32 bytes
+    put("linked_short_secret.json", "seal_linked",
+        [obj(account="acc_vayne", device_id="dev_new", seal_spki=DEVICE_SPKI, link_secret=SHORT_LINK)],
+        LENGTH, error("bad_length"))
+    put("linked_check_short_tag.json", "seal_linked_check",
+        [obj(account="acc_vayne", device_id="dev_new", seal_spki=DEVICE_SPKI, link_secret=b64(LINK), tag=SHORT)],
+        LENGTH, error("bad_length"))
 
     put("seal_sig_input.json", "seal_seal_sig_input", [obj(device_id="dev_new", seal_spki=DEVICE_SPKI)],
         "the text seal_sig signs: chorus-seal-key, the device id and the seal key, no frame (ENCRYPTION 4.1)",
@@ -378,6 +399,8 @@ def build():
         [js(dict(TOKEN, revoked=True, kmac=b64(KMAC), tag=tok_tag))],
         "flipping revoked changes the byte in the MAC: false",
         tok_tag == tag(KMAC, mac_statement("token", "acc_vayne", lpt("tok_1") + lpt(RK5) + lpt(TOKEN["ring"]) + u8(1))))
+    put("token_mac_check_short_tag.json", "seal_token_mac_check",
+        [js(dict(TOKEN, kmac=b64(KMAC), tag=SHORT))], LENGTH, error("bad_length"))
 
     rec_tag = tag(KMAC, mac_statement("recovery", "acc_vayne",
                                       lpt("rid_1") + lpt("code") + lp(unb64(G5_SPKI)) + lpt(RECOVERY["private"]) + u8(0) + ls([])))
@@ -401,6 +424,8 @@ def build():
         rec_tag == tag(KMAC2, mac_statement("recovery", "acc_vayne",
                                            lpt("rid_1") + lpt("code") + lp(unb64(G5_SPKI)) + lpt(RECOVERY["private"])
                                            + u8(0) + ls([]))))
+    put("recovery_mac_check_short_tag.json", "seal_recovery_mac_check",
+        [js(dict(RECOVERY, kmac=b64(KMAC), tag=SHORT))], LENGTH, error("bad_length"))
     # a threshold is one byte: 258 is refused, not written as 2 (ENCRYPTION 4.9's u8)
     put("recovery_mac_threshold_over_255.json", "seal_recovery_mac",
         [js(dict(RECOVERY_SHARES, threshold=258, kmac=b64(KMAC)))],
@@ -457,6 +482,12 @@ def build():
     put("approve_check_wrong_code.json", "seal_approve_check",
         [js(dict(DEVICE, a=b64(CODE2), tag=approve))],
         "another code does not make the tag: false", approve == tag(hkdf(CODE2, "chorus/v1/approve"), approve_statement(DEVICE)))
+    # the code is 10 bytes (§4.9): nine is `bad_length`, not a shorter key, and a tag is 32 bytes
+    put("approve_short_code.json", "seal_approve", [js(dict(DEVICE, a=SHORT_CODE))], LENGTH, error("bad_length"))
+    put("approve_check_short_code.json", "seal_approve_check",
+        [js(dict(DEVICE, a=SHORT_CODE, tag=approve))], LENGTH, error("bad_length"))
+    put("approve_check_short_tag.json", "seal_approve_check",
+        [js(dict(DEVICE, a=b64(CODE), tag=SHORT))], LENGTH, error("bad_length"))
 
     holder = dict(DEVICE, holder="acc_friend")
     request = tag(ka, request_statement(holder))
@@ -466,6 +497,7 @@ def build():
         [js(dict(holder, a=b64(CODE), tag=tag(ka, request_statement(dict(holder, holder="acc_other")))))],
         "another holder's request does not check under this one: false",
         False)
+    put("request_short_code.json", "seal_request", [js(dict(holder, a=SHORT_CODE))], LENGTH, error("bad_length"))
 
     proof = tag(ka, proof_statement(PROOF))
     put("proof_tag.json", "seal_proof", [js(dict(PROOF, a=b64(CODE)))],
@@ -473,6 +505,7 @@ def build():
     put("proof_check_wrong_root.json", "seal_proof_check",
         [js(dict(PROOF, a=b64(CODE), tag=tag(ka, proof_statement(dict(PROOF, root_kid=KID(0x71))))))],
         "a proof for another root does not check: false", False)
+    put("proof_short_code.json", "seal_proof", [js(dict(PROOF, a=SHORT_CODE))], LENGTH, error("bad_length"))
 
     put("fingerprint.json", "seal_fingerprint", [obj(account="acc_vayne", sign_spki=G5_SPKI)],
         "the fingerprint: SHA-512 of the account and the pinned signing key, 12 groups of five digits "

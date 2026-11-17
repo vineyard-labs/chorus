@@ -113,48 +113,97 @@ mod sealed {
     }
 
     /// The `b64(HMAC-SHA256(key, statement))` every tag is, 43 characters.
-    fn tag_of(key: &[u8], statement: &[u8]) -> String {
+    fn tag_of(key: &[u8; crypto::KEY_LEN], statement: &[u8]) -> String {
         b64(&crypto::mac(key, statement))
     }
 
-    /// Whether `tag` is the HMAC of `statement` under `key`.
-    fn tag_matches(key: &[u8], statement: &[u8], tag_b64: &str) -> Result<bool> {
-        Ok(crypto::mac_verify(key, statement, &unb64(tag_b64, "tag")?))
+    /// Whether `tag` is the HMAC of `statement` under `key`. The tag's length is checked before
+    /// the HMAC, so a wrong-length tag never reaches `mac_verify`.
+    fn tag_matches(key: &[u8; crypto::KEY_LEN], statement: &[u8], tag_b64: &str) -> Result<bool> {
+        let tag = crypto::key32(&unb64(tag_b64, "tag")?, "tag")?;
+        Ok(crypto::mac_verify(key, statement, &tag))
     }
 
     impl ApproveTag<'_> {
-        /// The `approve` tag: what the device publishes with its seal key.
-        pub fn tag(&self, key: &[u8]) -> Result<String> {
-            Ok(tag_of(key, &self.statement()?))
+        /// The `approve` tag: what the device publishes with its seal key, under a derived `Ka`.
+        pub fn tag(&self, key: &[u8; crypto::KEY_LEN]) -> Result<String> {
+            let statement = self.statement()?;
+            Ok(tag_of(key, &statement))
         }
 
-        /// Whether `tag` is this device's tag under that code's key.
-        pub fn tag_verifies(&self, key: &[u8], tag_b64: &str) -> Result<bool> {
-            tag_matches(key, &self.statement()?, tag_b64)
+        /// Whether `tag` is this device's tag under that key.
+        pub fn tag_verifies(&self, key: &[u8; crypto::KEY_LEN], tag_b64: &str) -> Result<bool> {
+            let statement = self.statement()?;
+            tag_matches(key, &statement, tag_b64)
+        }
+
+        /// The tag under a comparison code: the statement is built (and a bad seal key refused)
+        /// before the code keys anything, so a malformed request never derives from the secret.
+        pub fn tag_with_code(&self, code: &[u8; CODE_BYTES]) -> Result<String> {
+            let statement = self.statement()?;
+            Ok(tag_of(&key(code), &statement))
+        }
+
+        /// Whether `tag` is this device's tag under that code: statement, then the tag's length,
+        /// then the derivation, then the HMAC.
+        pub fn verifies_with_code(&self, code: &[u8; CODE_BYTES], tag_b64: &str) -> Result<bool> {
+            let statement = self.statement()?;
+            let tag = crypto::key32(&unb64(tag_b64, "tag")?, "tag")?;
+            Ok(crypto::mac_verify(&key(code), &statement, &tag))
         }
     }
 
     impl RequestTag<'_> {
         /// The `request` tag: what the recovering device shows the holder.
-        pub fn tag(&self, key: &[u8]) -> Result<String> {
-            Ok(tag_of(key, &self.statement()?))
+        pub fn tag(&self, key: &[u8; crypto::KEY_LEN]) -> Result<String> {
+            let statement = self.statement()?;
+            Ok(tag_of(key, &statement))
         }
 
-        /// Whether `tag` is this request's tag under that holder's code's key.
-        pub fn tag_verifies(&self, key: &[u8], tag_b64: &str) -> Result<bool> {
-            tag_matches(key, &self.statement()?, tag_b64)
+        /// Whether `tag` is this request's tag under that key.
+        pub fn tag_verifies(&self, key: &[u8; crypto::KEY_LEN], tag_b64: &str) -> Result<bool> {
+            let statement = self.statement()?;
+            tag_matches(key, &statement, tag_b64)
+        }
+
+        /// The tag under a comparison code (see [`ApproveTag::tag_with_code`]).
+        pub fn tag_with_code(&self, code: &[u8; CODE_BYTES]) -> Result<String> {
+            let statement = self.statement()?;
+            Ok(tag_of(&key(code), &statement))
+        }
+
+        /// Whether `tag` is this request's under that code.
+        pub fn verifies_with_code(&self, code: &[u8; CODE_BYTES], tag_b64: &str) -> Result<bool> {
+            let statement = self.statement()?;
+            let tag = crypto::key32(&unb64(tag_b64, "tag")?, "tag")?;
+            Ok(crypto::mac_verify(&key(code), &statement, &tag))
         }
     }
 
     impl ProofTag<'_> {
         /// The `proof` tag: what the approving device writes beside the root wrap.
-        pub fn tag(&self, key: &[u8]) -> Result<String> {
-            Ok(tag_of(key, &self.statement()?))
+        pub fn tag(&self, key: &[u8; crypto::KEY_LEN]) -> Result<String> {
+            let statement = self.statement()?;
+            Ok(tag_of(key, &statement))
         }
 
         /// Whether `proof` is this approval's tag under the approved device's code's key.
-        pub fn tag_verifies(&self, key: &[u8], tag_b64: &str) -> Result<bool> {
-            tag_matches(key, &self.statement()?, tag_b64)
+        pub fn tag_verifies(&self, key: &[u8; crypto::KEY_LEN], tag_b64: &str) -> Result<bool> {
+            let statement = self.statement()?;
+            tag_matches(key, &statement, tag_b64)
+        }
+
+        /// The tag under a comparison code (see [`ApproveTag::tag_with_code`]).
+        pub fn tag_with_code(&self, code: &[u8; CODE_BYTES]) -> Result<String> {
+            let statement = self.statement()?;
+            Ok(tag_of(&key(code), &statement))
+        }
+
+        /// Whether `proof` is this approval's under that code.
+        pub fn verifies_with_code(&self, code: &[u8; CODE_BYTES], tag_b64: &str) -> Result<bool> {
+            let statement = self.statement()?;
+            let tag = crypto::key32(&unb64(tag_b64, "tag")?, "tag")?;
+            Ok(crypto::mac_verify(&key(code), &statement, &tag))
         }
     }
 }

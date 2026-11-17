@@ -122,8 +122,16 @@ pub fn aes_open(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], ad: &[u8], ct: &[u
 }
 
 /// A 32-byte key from a slice.
+/// A secret or a tag of exactly `N` bytes, `bad_length` otherwise. Checked before the value is
+/// used, so a wrong-length secret never reaches a derivation and a wrong-length tag never reaches
+/// the HMAC (`keys::*` takes the fixed-size array, which cannot be wrong at all).
+pub fn array<const N: usize>(x: &[u8], what: &'static str) -> Result<[u8; N]> {
+    <[u8; N]>::try_from(x).map_err(|_| Error::BadLength { what, got: x.len() })
+}
+
+/// A 32-byte key argument (§4.9's `Kmac`, `Ka`, a tag).
 pub fn key32(x: &[u8], what: &'static str) -> Result<[u8; KEY_LEN]> {
-    <[u8; KEY_LEN]>::try_from(x).map_err(|_| Error::BadLength { what, got: x.len() })
+    array::<KEY_LEN>(x, what)
 }
 
 /// A 12-byte nonce from a slice.

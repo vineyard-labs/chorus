@@ -17,6 +17,9 @@ use crate::seal::error::{Error, Result};
 pub const MAC_PURPOSE: &str = "recovery";
 /// The label of the recovery secret, followed by its `0x00` terminator (§4.9).
 pub const SECRET_LABEL: &str = "chorus-recovery-key/1";
+/// The code's secret half (§4.9): 16 bytes, the seed `Krec` is derived from. The 20-byte
+/// `s ‖ check` a record carries is not it.
+pub const CODE_SECRET_LEN: usize = 16;
 
 /// Which recovery key a record is: the code's, or the friends' split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,28 +189,31 @@ impl<'a> Reader<'a> {
 
 #[cfg(feature = "seal")]
 mod sealed {
-    use super::{RecoveryRecord, RecoverySecret};
+    use super::{CODE_SECRET_LEN, RecoveryRecord, RecoverySecret};
     use crate::keys::crypto::{self, Label};
     use crate::seal::enc::{b64, unb64};
     use crate::seal::error::Result;
 
     impl RecoveryRecord<'_> {
         /// `mac = b64(HMAC-SHA256(Kmac, statement))`, 43 characters.
-        pub fn mac(&self, kmac: &[u8], account: &str) -> Result<String> {
-            Ok(b64(&crypto::mac(kmac, &self.mac_statement(account)?)))
+        pub fn mac(&self, kmac: &[u8; crypto::KEY_LEN], account: &str) -> Result<String> {
+            let statement = self.mac_statement(account)?;
+            Ok(b64(&crypto::mac(kmac, &statement)))
         }
 
-        /// Whether `tag` is this record's MAC.
-        pub fn mac_verifies(&self, kmac: &[u8], account: &str, tag_b64: &str) -> Result<bool> {
-            let tag = unb64(tag_b64, "tag")?;
-            Ok(crypto::mac_verify(kmac, &self.mac_statement(account)?, &tag))
+        /// Whether `tag` is this record's MAC: 32 bytes or `bad_length`, before the HMAC.
+        pub fn mac_verifies(&self, kmac: &[u8; crypto::KEY_LEN], account: &str, tag_b64: &str) -> Result<bool> {
+            let statement = self.mac_statement(account)?;
+            let tag = crypto::key32(&unb64(tag_b64, "tag")?, "tag")?;
+            Ok(crypto::mac_verify(kmac, &statement, &tag))
         }
     }
 
     impl RecoverySecret<'_> {
         /// `Krec = HKDF(code secret, "chorus/v1/recovery-code")`: what the code's copy is wrapped
-        /// under (§4.2, §4.9). The split's `Kf` is drawn, not derived.
-        pub fn code_key(code_secret: &[u8]) -> [u8; crypto::KEY_LEN] {
+        /// under (§4.2, §4.9). The split's `Kf` is drawn, not derived. The secret is the 16 bytes
+        /// of §4.9's recovery code, not the 20-byte `s ‖ check` it is checked with.
+        pub fn code_key(code_secret: &[u8; CODE_SECRET_LEN]) -> [u8; crypto::KEY_LEN] {
             crypto::hkdf(code_secret, Label::RecoveryCode)
         }
     }
