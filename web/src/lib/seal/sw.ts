@@ -350,13 +350,30 @@ export async function unwrap(key: Pick<SwHeldKey, 'wrap'>, wrapped: Bytes, what:
   return aesOpen(key.wrap, wrapped.slice(0, NONCE_LEN), wrapped.slice(NONCE_LEN), ad);
 }
 
+/** How deeply an opened value may nest: the same number as the module's and core's (126, §3.4). */
+const MAX_DEPTH = 126;
+
+/** The nesting rule alone: `bad_input` for a container at `MAX_DEPTH`, as core's opener refuses. */
+function checkDepth(value: unknown, depth = 0): void {
+  if (value === null || typeof value !== 'object') return;
+  if (depth >= MAX_DEPTH) throw new SwError('bad_input');
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) checkDepth(value[i], depth + 1);
+    return;
+  }
+  for (const member of Object.values(value as Record<string, unknown>)) checkDepth(member, depth + 1);
+}
+
 async function openValue(padded: Bytes): Promise<unknown> {
   const plain = unpad(padded);
+  let value: unknown;
   try {
-    return JSON.parse(decoder.decode(plain));
+    value = JSON.parse(decoder.decode(plain));
   } catch {
     throw new SwError('bad_input');
   }
+  checkDepth(value);
+  return value;
 }
 
 /** Open a `k` envelope under one held key: the value (§3.1), or `bad_padding`/`open_failed`. */

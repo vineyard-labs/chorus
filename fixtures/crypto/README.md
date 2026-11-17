@@ -126,7 +126,12 @@ a JS reader keeps no trace of it once parsed and core's writers never write one.
 A key that is not 32 bytes is `bad_length` everywhere a key is an argument, before any crypto and
 never as `no_key` or `open_failed`: a held key (`envelope_open_key16`), a wrap key
 (`wrap_unwrap_key16`), `Kmac` (`mac_key16`) and the secret a kid is taken of (`kid_secret_short`).
-The
+
+A sealed value nests at most 126 containers, and every reader answers `bad_input` one past it:
+`envelope_seal_depth_limit` / `envelope_open_depth_limit` are the deepest a compliant writer seals
+(the value is 126 arrays around `null`), and `_depth_over` is 127. The number is 128 (the container
+limit of Rust's JSON parser) less the one wrapper the api entry points put the value in, so this
+check, not the parser, is what answers. The
 `ad_` files are the bound-value tables of §3.3 for a message, a post, a quoted item, a forwarded
 snapshot, an attachment file key and a card. The `classes_` files are §2.1's classes: one op of
 every kind (`seal_classify`), plus where a sealed value lives (`seal_coordinates`) and what it

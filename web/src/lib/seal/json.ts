@@ -3,10 +3,10 @@
 // `JSON.stringify` is not an option: it keeps insertion order and formats numbers differently.
 //
 // The shapes here are the ones the document lets a sealed value hold: strings, integers, arrays,
-// objects, `null` and booleans, nested at most 128 deep. Anything else is `bad_input`, because core
-// or the vector contract refuses it: a fraction, an exponent form, negative zero and an integer
-// above 2^53 − 1 have no text both platforms agree on, and a string with an unpaired surrogate
-// cannot exist in Rust at all.
+// objects, `null` and booleans, nested at most `MAX_DEPTH` deep. Anything else is `bad_input`,
+// because core or the vector contract refuses it: a fraction, an exponent form, negative zero and
+// an integer above 2^53 − 1 have no text both platforms agree on, and a string with an unpaired
+// surrogate cannot exist in Rust at all.
 
 import { SealError } from './errors';
 import { utf8 } from './bytes';
@@ -14,8 +14,13 @@ import type { Bytes } from './bytes';
 
 const encoder = new TextEncoder();
 
-/** How deeply a sealed value may nest: the same limit as core's `envelope::MAX_DEPTH`. */
-export const MAX_DEPTH = 128;
+/**
+ * How deeply a sealed value may nest: the same number as core's `envelope::MAX_DEPTH`, 126. It is
+ * 128 minus the wrapper core's api puts the value in when it parses one, because `serde_json`
+ * refuses a text nested more than 128 containers deep: at 126 this limit, not that parser, is what
+ * answers, and every reader gives the same answer.
+ */
+export const MAX_DEPTH = 126;
 
 /** An unpaired UTF-16 surrogate: a string Rust could not hold (§4.9's UTF-8 text). */
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
@@ -77,6 +82,21 @@ function inner(value: unknown, depth: number): string {
 /** The canonical JSON text of a value: no spaces, keys sorted bytewise, UTF-8 characters as is. */
 export function canonicalJson(value: unknown): string {
   return inner(value, 0);
+}
+
+/**
+ * The nesting rule alone, for a value that is read rather than written: `bad_input` for a
+ * container at `MAX_DEPTH`. It is what core's `envelope::check_depth` does when it opens a
+ * value, so a reader refuses the same depth whatever wrote the envelope.
+ */
+export function checkDepth(value: unknown, depth = 0): void {
+  if (value === null || typeof value !== 'object') return;
+  if (depth >= MAX_DEPTH) throw new SealError('bad_input');
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) checkDepth(value[i], depth + 1);
+    return;
+  }
+  for (const member of Object.values(value as Record<string, unknown>)) checkDepth(member, depth + 1);
 }
 
 /** Canonical JSON as bytes. */

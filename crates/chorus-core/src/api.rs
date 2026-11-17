@@ -1467,6 +1467,9 @@ mod seal_crypto_api {
         let plain = cipher::open(&env, cipher::held_in(&held), &ad).map_err(code_err)?;
         let text = String::from_utf8(plain).map_err(|_| bad_input())?;
         let value: Value = serde_json::from_str(&text).map_err(|_| bad_input())?;
+        // the same nesting limit as the writer (§3.4): serde's own parser stops at 128 containers,
+        // and this is the number every reader enforces
+        envelope::check_depth(&value).map_err(code_err)?;
         Ok(js(&value))
     }
 

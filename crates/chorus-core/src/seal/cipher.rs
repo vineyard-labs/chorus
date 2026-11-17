@@ -114,8 +114,10 @@ pub fn file_key(f: &[u8; KEY_LEN], thumb: bool) -> [u8; KEY_LEN] {
 /// whose padded length is over [`file::MAX_PADDED`] is `bad_size`.
 pub fn file_seal(f: &[u8; KEY_LEN], thumb: bool, prefix: &[u8; file::PREFIX_LEN], plain: &[u8]) -> Result<Vec<u8>> {
     let key = file_key(f, thumb);
-    let padded = pad(plain)?;
+    // the plan comes first: it is what refuses an oversized file (`bad_size`), and padding first
+    // would allocate the input's padded size (>4 GiB) before the refusal (§3.6)
     let plan = file::plan(plain.len() as u64, prefix)?;
+    let padded = pad(plain)?;
     let blob_len = usize::try_from(plan.blob_len).map_err(|_| Error::TooLong("the file"))?;
     let mut blob: Vec<u8> = Vec::new();
     blob.try_reserve_exact(blob_len).map_err(|_| Error::TooLong("the file"))?;

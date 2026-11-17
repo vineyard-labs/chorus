@@ -162,8 +162,14 @@ pub fn canonical(v: &Value) -> String {
 /// the largest integer every platform holds exactly.
 pub const MAX_INT: i64 = 9_007_199_254_740_991;
 
-/// How deeply a sealed value may nest (§3.4): 128 containers.
-pub const MAX_DEPTH: usize = 128;
+/// How deeply a sealed value may nest (§3.4): 126 containers.
+///
+/// The number is not free: `serde_json` refuses a JSON text nested more than 128 containers deep,
+/// and `api`'s entry points parse the value inside one more (`{"value": …}`), so a value may hold
+/// 126 and no more if this check, not the parser, is to be the one that answers. Every reader uses
+/// this number: the writer (`canonical_value`), the opener (`check_depth`) and the web, which has
+/// no such parser limit but must give the same answer.
+pub const MAX_DEPTH: usize = 126;
 
 /// Whether a number may appear in a sealed value: an integer in ±[`MAX_INT`]. A fraction, an
 /// exponent form (serde_json keeps those as floats), negative zero and a larger integer are all
@@ -176,23 +182,41 @@ pub fn is_canonical_number(n: &serde_json::Number) -> bool {
     }
 }
 
+fn too_deep() -> Error {
+    Error::BadInput(format!("a sealed value nests deeper than {MAX_DEPTH}"))
+}
+
+/// The nesting rule alone: a container at depth [`MAX_DEPTH`] is [`Error::BadInput`]. An opener
+/// needs only this one — a value another writer sealed is read as it is, numbers and all — while
+/// [`canonical_value`] also refuses a number no other platform reproduces.
+pub fn check_depth(v: &Value) -> Result<()> {
+    containers(v, 0)
+}
+
+fn containers(v: &Value, depth: usize) -> Result<()> {
+    match v {
+        Value::Array(xs) => {
+            if depth >= MAX_DEPTH {
+                return Err(too_deep());
+            }
+            xs.iter().try_for_each(|x| containers(x, depth + 1))
+        }
+        Value::Object(o) => {
+            if depth >= MAX_DEPTH {
+                return Err(too_deep());
+            }
+            o.values().try_for_each(|x| containers(x, depth + 1))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn check_value(v: &Value, depth: usize) -> Result<()> {
     match v {
         Value::Null | Value::Bool(_) | Value::String(_) => Ok(()),
         Value::Number(n) if is_canonical_number(n) => Ok(()),
         Value::Number(n) => Err(Error::BadInput(format!("{n} is not an integer in ±(2^53 - 1)"))),
-        Value::Array(xs) => {
-            if depth >= MAX_DEPTH {
-                return Err(Error::BadInput(format!("a sealed value nests deeper than {MAX_DEPTH}")));
-            }
-            xs.iter().try_for_each(|x| check_value(x, depth + 1))
-        }
-        Value::Object(o) => {
-            if depth >= MAX_DEPTH {
-                return Err(Error::BadInput(format!("a sealed value nests deeper than {MAX_DEPTH}")));
-            }
-            o.values().try_for_each(|x| check_value(x, depth + 1))
-        }
+        _ => containers(v, depth),
     }
 }
 
@@ -329,5 +353,43 @@ mod tests {
         one_dot_zero["$s"] = serde_json::Number::from_f64(1.0).unwrap().into();
         assert_eq!(Envelope::from_value(&one_dot_zero).unwrap(), k_env());
         assert!(looks_sealed(&ok) && !looks_sealed(&json!({"s": 1})));
+    }
+
+    /// A value of `depth` nested arrays around `null`.
+    fn nest(depth: usize) -> Value {
+        let mut v = Value::Null;
+        for _ in 0..depth {
+            v = Value::Array(vec![v]);
+        }
+        v
+    }
+
+    #[test]
+    fn one_nesting_limit_for_the_writer_and_the_opener() {
+        // 126 containers: the writer seals it and an opener accepts it
+        assert!(canonical_value(&nest(MAX_DEPTH)).is_ok());
+        assert!(check_depth(&nest(MAX_DEPTH)).is_ok());
+        // one more is refused by this check, not by serde's own 128-container parser limit: the
+        // api's `{"value": …}` wrapper is the container the difference pays for
+        assert_eq!(canonical_value(&nest(MAX_DEPTH + 1)).unwrap_err().code(), "bad_input");
+        assert_eq!(check_depth(&nest(MAX_DEPTH + 1)).unwrap_err().code(), "bad_input");
+        assert_eq!(check_depth(&nest(MAX_DEPTH + 2)).unwrap_err().code(), "bad_input");
+        // an object member is a container like an array element
+        let mut deep = json!({"v": nest(MAX_DEPTH)});
+        assert_eq!(check_depth(&deep).unwrap_err().code(), "bad_input");
+        deep = json!({"v": nest(MAX_DEPTH - 1)});
+        assert!(check_depth(&deep).is_ok());
+        // the depth the api can parse: one wrapper plus MAX_DEPTH containers is inside serde's 128
+        assert!(serde_json::from_str::<Value>(&format!(r#"{{"value":{}}}"#, canonical(&nest(MAX_DEPTH)))).is_ok());
+    }
+
+    #[test]
+    fn canonical_value_refuses_numbers_no_other_platform_reproduces() {
+        for bad in [json!(1.5), json!(1e3), json!(-0.0), json!(9_007_199_254_740_992u64), json!(-1.5)] {
+            assert_eq!(canonical_value(&bad).unwrap_err().code(), "bad_input", "{bad}");
+        }
+        assert!(canonical_value(&json!(9_007_199_254_740_991u64)).is_ok());
+        assert!(canonical_value(&json!(-9_007_199_254_740_991i64)).is_ok());
+        assert_eq!(canonical_value(&json!(9_007_199_254_740_991u64)).unwrap(), "9007199254740991");
     }
 }
