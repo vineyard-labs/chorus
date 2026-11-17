@@ -597,36 +597,49 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   already matched; for `token:<id>`, `TK` from its `key.token`'s `ring`. So the operator can leave a
   roster device out by changing its registered seal key, never get a root wrapped to its own. For a
   sign-out, the additions are those the device had verified when the person chose the sign-out,
-  so a record the signed-out device writes in between is never wrapped to. Nothing is certified
+  so a record the signed-out device writes in between is never wrapped to; the root is one
+  proposal, made from that count and pushed unchanged (next bullet), so nothing is ever counted
+  again. Nothing is certified
   again and no device, recovery or token record is written again. The writing device is always
   in the new roster: it holds e, so it is in e's roster or an addition under e, the server lists
   it as active, and it never revokes itself. So an account is never left without a device
   holding its newest root, except by losing the device that holds it; then recovery (§5.7).
-- **A root change the person asks for is an intent until a root carries it.** Signing a device
-  out (§5.6), signing the other devices out after a recovery (§5.7 step 5), a new recovery code
-  (§5.6 step 6) and a reset (§5.9) are each recorded on the device first, before anything is
-  pushed, as an **intent**: the names to revoke, the recovery key to add (with the code's secret),
-  the additions the device had verified when the person chose the change, and the sessions to end.
-  The device keeps the intent across restarts until a root it has adopted satisfies it: every name
-  to revoke is revoked by that root or one before it on its chain, and the new recovery key is in
-  that root's roster. It pushes its root (§4.8, "Epochs go alone"); on `conflict` it adopts the
-  winner, and if the winner does not satisfy the intent it writes the next root on top of it for
-  what remains, again until one is applied. Sessions end only after (§5.6 step 1). On a root
-  written on top of a winner, the additions the device counts are none of the winner's: its
-  intent's snapshot is of the root before, and a device added under the winner that the new root
-  leaves out is added again by its adder (below). A new code is **re-anchored** at the root that
-  finally carries it: the anchor is inside the secret `key.recovery.private` wraps (§4.9), not on
-  the paper, so the device wraps the same code key's secret again with that root's epoch and
-  signing key and makes the record's `mac` under it; the person is not asked to print anything
-  again. The device erases the code's secret once a root carrying it is applied. A device that
-  cannot adopt the winner (the winner is not wrapped to it, §5.7 step 5) keeps its intent, ends no
-  session, and asks for the newest root as any left-out device does (below). A reset never adopts
-  a winner; it is drawn again (§5.9).
+- **A root change the person asks for is one proposal, refused if another wins.** Signing a
+  device out (§5.6, with a new recovery code if chosen, step 6), signing the other devices out
+  after a recovery (§5.7 step 5), a reset (§5.9) and, in stage 4, revoking a content token are
+  each one `key.root` op, the **proposal**, made when the person confirms the change and recorded
+  on the device before anything is pushed: the op as it will be pushed (its epoch e + 1, kid and
+  `mac` fixed), the new root's keys, and the sessions to end. A recovering device also keeps the
+  recovery secret it opened (§5.7 step 3). The code's secret is not kept: the new code key is
+  inside the proposal, wrapped under `Krec` (§4.9), and the paper is the person's. The device
+  pushes the proposal alone (§4.8, "Epochs go alone"), unchanged, again after a stop, until it
+  knows one durable fact about it, which it records: **applied** (the server answered `applied`,
+  or shows as the root of e + 1 a record with the proposal's kid and `mac`) or **discarded** (the
+  server answered `conflict`, or shows another record as the root of e + 1). An honest server
+  shows one root per epoch, so after a stop the record at e + 1 answers the question; with none
+  there yet, the device pushes again. That fact is the whole of the proposal's
+  completion: the device never writes a root for the same change again on its own, and never
+  asks again whether a later root carries it.
+  - **Applied:** the proposal is the device's root of e + 1 (adopted, its own copy, below). Then
+    the device ends the sessions the proposal lists (`POST /devices/{id}/revoke`, §5.6 step 1;
+    every old device after a reset, §5.9). That list is recorded with the proposal and kept
+    across restarts until each call has succeeded; it is the only part that outlives the fact.
+  - **Discarded:** another device of the account changed its keys at the same moment, and the
+    server applied that change first. The device forgets the proposal's keys (a new code key in
+    it is void), ends no session and writes nothing more for the change. It adopts the winner if
+    it can, as any device takes a newer root (below): by a wrap to itself or, for a recovering
+    device, by a wrap to the recovery key it opened (§5.7 step 3, from the secret it kept); if
+    neither opens, it is left out of the winner and asks to be approved (below). Then it tells
+    the person what was not done and why: "Another of your devices changed this account's keys
+    at the same moment. Signing out <device> was not done. Look at your devices and do it
+    again." (for a new code: "… The recovery code shown here was not saved: throw it away and
+    make a new one."; for a reset, §5.9). The person does it again from the new state, seeing
+    the current device list, which includes any device added meanwhile and lets them sign that
+    one out too. Two devices that change the keys at once therefore never write roots on top of
+    each other's: one change stands, and the person redoes the other by hand.
 - **A root that carries a new code key revokes every other code key** that the root before it
-  names in its roster or holds as an addition, so that of two codes made at once on two devices,
-  the one in the later root is the account's. A device whose own new code a later root revokes
-  tells the person: "The recovery code made on this device on <date> was replaced by a newer one
-  made on <device>. Keep that one and throw this one away."
+  names in its roster or holds as an addition, so the account has one code at a time: the newest
+  the person made.
 - **An addition the rotating device had not seen** (written under e while e + 1 was being made)
   is not in e + 1's roster and holds only e. It gets e + 1 in exactly two ways: the device that
   added it adds it again under e + 1 (next), or it is approved with a code (§5.1 step 7). No
@@ -675,7 +688,8 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   still adopts the genuine root of that epoch when it comes. Meanwhile it keeps the root it has,
   and the server refuses what it seals under it (`stale_key`, §8.2) until it catches up; a key
   record naming an older root is accepted while that root is applied (§4.8) and counts under that
-  root only. A device
+  root only. A proposal the device recorded is its root of that epoch only once it knows it was
+  applied (above). A device
   holding root a that sees a newer root with no wrap to itself, and no `key.wrap` to it, publishes
   an approval tag (drawing a new code, §4.9) and shows "Approve this device on your other device"
   (§5.1 step 7); whichever comes first, its adder adding it again or the approval, gives it the
@@ -966,8 +980,8 @@ a person's action on one device, which writes them in the same push (§4.11). Fi
 `key.space_epoch`) waits a random 0–30 s, pushes the epoch record with nothing that depends on
 it, and writes nothing sealed or wrapped under the new key until the server acknowledges the
 record `applied`. On `conflict` it forgets its key, adopts the winner and reseals anything
-pending; a root change the person asked for stays an intent and is written again on top of the
-winner while the winner doesn't carry it (§4.2), and its losing proposal pins nothing. A winning epoch carries in the same op what every holder needs to adopt it, so it
+pending; a root change the person asked for is discarded, never written again on top of the
+winner: the person is told and does it again (§4.2), and the losing proposal pins nothing. A winning epoch carries in the same op what every holder needs to adopt it, so it
 strands nobody if its writer stops right after: a root its `wraps` to its whole roster and the
 recovery keys made with it (`recovery`); an audience or card epoch its `ring`, which every device of the
 account opens (follower grants are then `keys::due`'s on any of them); a space epoch its `grants`
@@ -1612,18 +1626,22 @@ once per sign-out.
 
 ### 5.6 Signing a device out (D-152)
 
-1. D1 records the sign-out as an intent (§4.2) before it does anything else: D3 to revoke, the
-   additions D1 has verified now, and the new code if step 6 makes one. It pushes step 2's root
-   until it is applied (on `conflict`, again on top of the winner, §4.2); only then does it call
-   `POST /devices/{id}/revoke`, and the server ends D3's sessions as now. After a restart D1
-   resumes whichever of the two is unfinished, until both are done. The order is safe because
-   nothing D3 writes after the person chose the sign-out is ever wrapped to (the additions are the
-   intent's snapshot, §4.2), and a root once applied leaves D3 out whatever its session does. What
-   it costs: until the root is applied, an honest server still lets D3 fetch, for those seconds,
-   what other devices seal under the old root, which D3 could open anyway if the operator handed
-   it over (§1.1). The other order is worse: a stop or a lost race between the two would leave D3
-   signed out on the server with no root that leaves it out, and a recovering device could sign
-   out the only device holding a newer root than its own (§5.7 step 5).
+1. D1 makes the sign-out's proposal (§4.2) before it does anything else: step 2's root, counting
+   the additions D1 had verified when the person chose the sign-out, with the new code if step 6
+   makes one, and D3's sessions to end; it records it, then pushes it until it knows whether it
+   was applied. Applied: only then does it call `POST /devices/{id}/revoke`, and the server ends
+   D3's sessions as now; that call is recorded with the proposal and, after a restart, made again
+   until it has succeeded. Discarded (another device changed the keys first): D1 ends no session,
+   adopts the winner if it can and tells the person that signing out D3 was not done (§4.2); the
+   person looks at the current device list and does it again. The order is safe because nothing
+   D3 writes after the person chose the sign-out is ever wrapped to (the proposal counted the
+   additions then), and a root once applied leaves D3 out whatever its session does. What it
+   costs: until the root is applied, an honest server still lets D3 fetch, for those seconds, what
+   other devices seal under the old root, which D3 could open anyway if the operator handed it
+   over (§1.1); after a lost race, until the person does it again. The other order is worse: a
+   stop or a lost race between the two would leave D3 signed out on the server with no root that
+   leaves it out, and a recovering device could sign out the only device holding a newer root
+   than its own (§5.7 step 5).
 2. D1 rotates: `RKₑ₊₁`, `Xₑ₊₁`, `Gₑ₊₁`, `key.root {reason: signout, prev, chain, self, mac,
    wraps, roster, revoked, recovery}` pushed alone, `revoked` naming D3 (and the old recovery
    key, if a new code was made, step 6), its roster that of the root before plus the additions
@@ -1650,9 +1668,10 @@ once per sign-out.
    step 3) before it writes the rotation; it draws the new root first, so the new key anchors at
    it (§4.9). Step 2's root then carries the new `key.recovery` in its `recovery`, has it in its
    roster and names every other code key in `revoked` (§4.2), all in one op, so no stop leaves the
-   account without a working code. The new code is part of the sign-out's intent: if step 2's
-   root loses to another, the code is re-anchored at the root D1 writes on top of the winner and
-   the person keeps the paper they have (§4.2). A new split among friends is made after the root (stage 4, §5.8). If
+   account without a working code. The new code is part of the sign-out's proposal: if step 2's
+   root loses to another, the code is void with it (its anchor is a root that never was), D1 says
+   so ("The recovery code shown here was not saved: throw it away and make a new one.", §4.2), and
+   the person makes a new one when they do the sign-out again. A new split among friends is made after the root (stage 4, §5.8). If
    the person declines, the screen says what
    that leaves open: "A device you signed out could still, with whoever runs the server, fool a
    device you recover this account on later. Make a new recovery code to close that." (§1.3).
@@ -1693,12 +1712,13 @@ once per sign-out.
 5. It asks "Sign out your other devices?" (on by default after an admin invite, when they are
    presumably lost); yes runs §5.6 steps 1, 2 and 6 with `reason: recovery`, so recovery ends
    with a new root whose roster is this device, the recovery keys and the devices not signed
-   out (stages 2 and 3 add their steps). It is an intent (§4.2), and the device keeps the opened
-   recovery secret with it until it is satisfied or the person cancels. The device ends no
-   session before its own root is applied, so it never signs out a device that holds a root
-   newer than its own: on `conflict` it adopts the winner if the winner is wrapped to it or to the
-   recovery key (step 3 again, from the secret it kept) and writes its root on top; if neither,
-   it says what step 3 says when no newer root opens and signs nobody out.
+   out (stages 2 and 3 add their steps). It is one proposal (§4.2), with the opened recovery
+   secret kept beside it until the proposal is applied or discarded and, if discarded, the winner
+   adopted. The device ends no session before its own root is applied, so it never signs out a
+   device that holds a root newer than its own. If the proposal is discarded, §4.2's rule for a
+   discarded proposal is the whole of what happens: it signs nobody out, adopts the winner by a
+   wrap to itself or to the recovery key, or else asks to be approved, and tells the person that
+   signing out the other devices was not done.
 
 What the anchor doesn't stop: a device signed out after the code was made still holds a signing
 key of the chain, so with the operator (which withholds the real later roots) it could give a
@@ -1772,13 +1792,15 @@ on it.
    reset, prev: null, chain: null}` with new exchange and signing keys, `epoch` the newest applied
    epoch the server reports plus one, `wraps` and `roster` naming itself and the new code key,
    `recovery` holding the new code's `key.recovery`, and `revoked` naming every earlier device,
-   token and recovery key of the account, as one op that N pushes again after a stop until it is
-   applied. The reset is an intent (§4.2) that N keeps across restarts with the code's secret and
-   the list of old devices to sign out. On `conflict` (an old device rotated, or another reset
-   came first) N cannot adopt the winner: it draws the root again at the newest epoch plus one,
-   re-anchors the same code key there (§4.2: the person keeps the paper), recomputes `revoked`
-   from what the server now lists, and pushes again. Once the root is applied it signs every old
-   device out (`POST /devices/{id}/revoke`), resuming after a restart until each is done. The
+   token and recovery key of the account, as one op. The reset is a proposal (§4.2) that N
+   records with the list of old devices to sign out and pushes, again after a stop, until it is
+   applied or discarded. Applied: N signs every old device out (`POST /devices/{id}/revoke`),
+   resuming after a restart until each is done. Discarded (an old device rotated, or another
+   reset came first): N has no root to adopt; it forgets the proposal, the new code is void, and
+   it says "Another of your devices changed this account's keys at the same moment, so starting
+   over was not done. The recovery code shown here was not saved: throw it away. If you still
+   have that device, approve this one from it; otherwise start over again." Starting over again
+   draws everything afresh, at the newest applied epoch plus one, with a new code. The
    account's root, roster and recovery end there. A split
    among friends, if wanted, is made again afterwards (stage 4, §5.8); new audience epochs and
    grants (stage 2) and space epochs (stage 3) are due from the root as at setup.
