@@ -193,7 +193,7 @@ ran; nothing was built.
 
 | Decision | Where | Rule chosen where the owner left it open |
 | --- | --- | --- |
-| D-260 what counts as fronting | intro words, §1.2 `Prefs`, §1.3 `Counted.fronting`, §1.4, §2, §3.2, §11.1, §11.5, §13, §15.35 | pref `identity.fronting_layers` (1–16 layer ids, null = Fronting and Co-conscious, `[]` refused, any account device, Advanced); it is the default of `chat_alerts` **and** `access` (D-098's "fronts or is co-conscious" is the same notion), an explicit per-front `purpose_layers` still wins; `mentions`, `reading`, `authorship` unchanged; no gate level |
+| D-260 what counts as fronting | intro words, §1.2 `Prefs`, §1.3 `Counted.fronting`, §1.4, §2, §3.2, §11.1, §11.5, §13, §15.35 | pref `identity.fronting_layers` (1–16 layer ids, null = Fronting and Co-conscious, `[]` refused, any account device, Advanced); it is the default of `chat_alerts` **and** `access` (D-098's "fronts or is co-conscious" is the same notion), an explicit per-front `purpose_layers` still wins; `mentions`, `reading`, `authorship` unchanged; a value narrower than the default sets `ident1` (review Sol 1, below) |
 | D-261 uncertain relations act | §5.2, §5.3 step 1, §5.4, §11.1, §11.5, §15.1 | `certain` is a label the resolver never reads; editor warning lists the effects; `certain` alone no longer sets ident4 |
 | D-262 a true discard | §3.2, §4.10, §8.1, §8.3, §8.5, new §8.7, §11.5, §13, §15.3 | "never applied" = held by its own ingest judgment (or an unselected replacement) and never folded at any point of its resolution replay, not a remap with companions, unreferenced; `resolution: erase` makes the server purge it as the CLI purge does; anything ever folded (incl. "apply up to" retracts, later lineage holds, locked items) is Trash only |
 | D-263 Equivalent is present | §5.4, §12.2, §15.6 | `present` both ways for all five purposes; §12.2's chat answers unchanged |
@@ -214,14 +214,40 @@ Rules changed here that it implements:
 - §5.3 step 1 (D-261): drop the `certain` filter.
 - §5.4 (D-263): the Equivalent template's `present` is `both` for every purpose.
 - §5.7, §1.3 `access::may_speak`/`ChatAccess` (D-264): exclusions are hard for any chat whose
-  `Chat.space` is not internal and whose `chat_exclude` is non-empty.
+  `Chat.space` is not internal and whose `chat_exclude` is non-empty; a thread reads its parent
+  channel's `chat_exclude` with its own and is hard exactly where the parent is.
 - §1.3, §1.4, §3.2, §5.3 (D-265): the `see_messages` effect (directed, same path rule) and
-  `access::audience(cfg, c, listed)`.
+  `access::audience(cfg, c, listed: Option<&[String]>) -> Readers`: `Any` only for no `members`
+  audience; a `members` audience always gives `Only`, empty when it reads as nobody.
 - §6.2 (D-269): a composition missing `audience`/`alerts` reads `widen`/`loosen`.
 - §4.2 (D-270): `lineage::resolve` applicability for `Reading::Record` after `until_at`.
 - §8.1, §8.7 (D-262): `held::fold` treats an erased (purged) op as absent; the "never applied"
-  test replays item registers in `seq` order.
-- §7.1 (D-267): `notify::view_layered` beside `view_layers` (I6, `notify.rs`).
+  test replays item registers in `seq` order and fails on any fold of the op or a `replaced`
+  with a non-empty winning `by`; replacements are never eligible; an `erase` batch must cover
+  every whole-op item.
+- §7.1 (D-267): `notify::view_layered` beside `view_layers` (I6, `notify.rs`), fed the same
+  pool (granted layers, `one_shown_external` already applied); `stuck` false until `notifier`
+  sets it; unlisted layer ids last by id. §10.2: a widened layered view is a new fact, and
+  release equality compares `LayeredView`.
+
+### Review of the owner-answers revision (2026-11-17)
+
+Two independent reviews (`identity-owner-sol.md`, 2 findings; `identity-owner-h.md`, 9 findings;
+in `F:\DunBuildevisit-scratcheviews\`, not committed). All eleven held and were fixed with
+the smallest change; fixture rows in §11.5 were updated first where one applies.
+
+| # | Finding | Fix |
+| --- | --- | --- |
+| Sol 1 | A narrower `identity.fronting_layers` narrows `access`, but an old device keeps its hard-coded rule and still shows the chats | Gated, keeping the owner's intent: a value omitting `front` or `cocon` sets `ident1` (§11.1, §3.2, §1.4, §15.35; one sentence added to D-260). This matches how §11 gates `chat_exclude:*`, the other setting that hides chats. Like every level it makes old devices read-only and asks them to update, and the settings screen names devices below `ident1` before saving. Per §0.20 nothing already held is withheld, the same residual `chat_exclude:*` has. Wider values and null set no level |
+| Sol 2, H4 | Invariant 14's "one entry per subject" contradicts the layered view | Invariant 14: one entry per subject per granted layer in `LayeredView`, one per subject in the flat list, pings, `Diff` and log; a60 checks both shapes |
+| H1 | §10.2 sends a layer-grant widening down the policy path (immediate) and equality omits `LayeredView` | Narrowing re-plans as a restriction; widening is a new fact with its release floor; equality compares `LayeredView`; invariant 10 and the `presence_v2/` row say so |
+| H2 | `access::audience` returns a bare list, so an ended audience reads like "unrestricted" | Returns `Readers { Any, Only(Vec) }`; `Any` only without a `members` audience; §1.3, §4.4, §5.3; `access/` fixture for an ended listed member |
+| H3 | `erase` and replacements: no `review_id` for a replacement; an op whose replacement folded could be erased; partial batches | Replacements are never eligible; a `replaced` with a non-empty winning `by` makes the op applied history; `replaces` naming an item names the op; the batch must erase every whole-op item (§8.7, §15.3, `held/` fixtures) |
+| H5 | Stale "member audiences never relation-expanded" in the `access/` row | "never expanded without `see_messages`" |
+| H6 | Invariant 9 omits D-264 | Invariant 9 covers D-264 space chats, other accounts unaffected |
+| H7 | D-190's copy still says "Defaults narrow and tighten" | Removed |
+| H8 | "Everyone else listed may still speak"; threads unstated | "Everyone else of ours"; a thread reads its parent's exclusion with its own, hard where the parent is (`access/` fixture) |
+| H9 | `view_layered` inputs unstated; §2 omits it | §2 row names it; §7.1: same pre-trimmed pool as `view_layers`, `stuck` false until `notifier` sets it, unlisted layers last by id (`presence_v2/` fixture) |
 
 **Docs now out of step with IDENTITY** (outside this task's permitted files): DATA_MODEL
 (`follower_front_view.layers`, `see_messages` columns, `front_review` resolution `erase`, the new
