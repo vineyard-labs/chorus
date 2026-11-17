@@ -282,3 +282,16 @@ fn bench_chats(cfg: &Config) -> access::Chats {
     }
     chats
 }
+
+#[test]
+fn a_composition_missing_its_policy_reads_widen_and_loosen() {
+    // D-269: a composition missing `audience`/`alerts` widens and loosens, the owner's union rule.
+    let bare: Dated = serde_json::from_str("{\"since_at\":10}").unwrap();
+    assert_eq!(bare.audience, CompositionAudience::Widen);
+    assert_eq!(bare.alerts, CompositionAlerts::Loosen);
+    let explicit: Dated = serde_json::from_str("{\"audience\":\"narrow\",\"alerts\":\"tighten\"}").unwrap();
+    assert_eq!(explicit.audience, CompositionAudience::Narrow);
+    assert_eq!(explicit.alerts, CompositionAlerts::Tighten);
+    assert_eq!(Dated::default().audience, CompositionAudience::Widen);
+    assert_eq!(Dated::default().alerts, CompositionAlerts::Loosen);
+}

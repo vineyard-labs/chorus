@@ -183,11 +183,35 @@ pub struct State {
 /// One version of a composition (§6.2), in force from `since_at` (null = −∞).
 ///
 /// I1 carries the field so `Config` is complete and never reads the contents; I5 adds the parts,
-/// the share and the form.
+/// the share and the form. `audience` and `alerts` are read now because D-269 fixes their defaults:
+/// a composition missing either reads `widen`/`loosen` (owner 2026-11-17: a new blend's audience and
+/// permissions are the union of its parts').
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dated {
     #[serde(default)]
     pub since_at: Option<i64>,
+    #[serde(default)]
+    pub audience: CompositionAudience,
+    #[serde(default)]
+    pub alerts: CompositionAlerts,
+}
+
+/// §6.2 (D-269): what a blend does to its parts' audience. A missing value widens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompositionAudience {
+    #[default]
+    Widen,
+    Narrow,
+}
+
+/// §6.2 (D-269): what a blend does to its parts' announce policy. A missing value loosens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompositionAlerts {
+    #[default]
+    Loosen,
+    Tighten,
 }
 
 /// §1.2's account offset schedule: plain, versioned, explicit coverage. Core converts UTC with
