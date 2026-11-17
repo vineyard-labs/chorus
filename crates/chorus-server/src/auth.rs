@@ -169,6 +169,15 @@ pub fn peek_invite(conn: &Connection, code: &str, now: i64) -> Result<InvitePeek
     match inv {
         Some((kind, account, expires_at, max_uses, uses)) if expires_at >= now && uses < max_uses => {
             let account_id = if kind == "device" { account } else { None };
+            // D-167 (G5): a suspended account enrols no new device. A stranger holding the link must
+            // not learn that from the peek either - it answers exactly as it does an unknown code,
+            // or the 200-with-an-account-id would reveal the account and its suspension while
+            // redeeming the same link says "invalid".
+            if let Some(id) = &account_id
+                && crate::accounts::suspended(conn, id)?
+            {
+                return Err(AuthError::BadInvite);
+            }
             Ok(InvitePeek { kind, account_id })
         }
         _ => Err(AuthError::BadInvite),

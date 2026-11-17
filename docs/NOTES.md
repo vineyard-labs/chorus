@@ -536,6 +536,14 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   limit. Tests: `tests/operator.rs` `a_quota_lowered_during_an_upload_refuses_its_completion` and
   `proving_a_file_cannot_spend_the_bytes_an_upload_reserves`, both failing on the previous commit.
 
+- The invite peek reveals no suspension (Hydrogen's finding 4): `POST /auth/invite` answered a
+  suspended account's device invite with `200 {kind: "device", account_id}` while redeeming the same
+  link said it was invalid, so a stranger holding it learned both the account and its state.
+  `peek_invite` now asks `accounts::suspended` for a device invite and answers `BadInvite`, exactly
+  as an unknown code; system/person invites are unaffected. Test: the G5 redeem test peeks the
+  suspended link (same status and body as `not-a-code`) and again after the resume (200, the account
+  id back, before it is redeemed).
+
 - G3b 5b.4 (review of `f15d9fda`): **the lane bounds and the off-worker property are tested.**
   `app::work::tests::the_three_lanes_are_bounded_as_designed` asserts all three (Read two, Write one,
   Catch-up one) rather than only the catch-up lane, so deleting a bound fails a test.

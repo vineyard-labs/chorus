@@ -686,6 +686,25 @@ async fn a_new_device_cannot_enrol_on_a_suspended_account() {
     let (invalid, invalid_body) = redeem(&client, &s.base, "not-a-code", 42).await;
     assert_eq!(refused, 400, "{refusal}");
     assert_eq!((refused, &refusal), (invalid, &invalid_body), "the same answer an invalid code gets");
+    // the peek (POST /auth/invite) says nothing either: a 200 naming the account while the redeem
+    // answers "invalid" would tell a stranger both that the account exists and that it is suspended
+    let peek = |code: String| {
+        let client = client.clone();
+        let base = s.base.clone();
+        async move {
+            let response =
+                client.post(format!("{base}/auth/invite")).json(&json!({ "code": code })).send().await.unwrap();
+            (response.status().as_u16(), response.text().await.unwrap())
+        }
+    };
+    let (suspended_peek, suspended_body) = peek(code.clone()).await;
+    let (unknown_peek, unknown_body) = peek("not-a-code".to_string()).await;
+    assert_eq!(suspended_peek, 400, "{suspended_body}");
+    assert_eq!(
+        (suspended_peek, &suspended_body),
+        (unknown_peek, &unknown_body),
+        "peeking a suspended account's device invite answers as an unknown code"
+    );
     let uses: i64 =
         s.conn().query_row("SELECT uses FROM invite WHERE code_hash = ?1", [auth::hash(&code)], |r| r.get(0)).unwrap();
     assert_eq!(uses, 0, "the code is not used up by the refusal");
@@ -695,6 +714,11 @@ async fn a_new_device_cannot_enrol_on_a_suspended_account() {
 
     // resumed, the very same link enrols a device as usual
     assert!(accounts::resume(&s.conn(), ALICE, now + 1).unwrap());
+    let (peeked, peeked_body) = peek(code.clone()).await;
+    assert_eq!(peeked, 200, "{peeked_body}");
+    let peeked: Value = serde_json::from_str(&peeked_body).unwrap();
+    assert_eq!(peeked["kind"], "device");
+    assert_eq!(peeked["account_id"], ALICE, "the link names its account again once it may be used");
     let (status, body) = redeem(&client, &s.base, &code, 41).await;
     assert_eq!(status, 201, "{body}");
     assert_eq!(body["account_id"], ALICE);
