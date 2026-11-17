@@ -497,6 +497,13 @@ mod tests {
         let mut off = ecies_wrap(&secret_from_scalar(&[4; 32]).unwrap(), &q, &[1; 12], &[9; 32], f).unwrap();
         off[64] ^= 1;
         assert_eq!(ecies_unwrap(&d, &off, f).unwrap_err(), Error::BadPoint);
+        // a compressed ephemeral point: 0x02 or 0x03 as the first byte of E is not the uncompressed
+        // encoding a wrap carries (§4.9), whatever the other 64 bytes are
+        for prefix in [0x02u8, 0x03] {
+            let mut compressed = ecies_wrap(&secret_from_scalar(&[4; 32]).unwrap(), &q, &[1; 12], &[9; 32], f).unwrap();
+            compressed[0] = prefix;
+            assert_eq!(ecies_unwrap(&d, &compressed, f).unwrap_err(), Error::BadPoint);
+        }
         // and a wrap under another key does not open
         let w = ecies_wrap(&secret_from_scalar(&[4; 32]).unwrap(), &q, &[1; 12], &[9; 32], f).unwrap();
         assert_eq!(ecies_unwrap(&d, &w, WrapFor { to: "key:y", ..f }).unwrap_err(), Error::OpenFailed);

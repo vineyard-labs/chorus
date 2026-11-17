@@ -203,6 +203,20 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_file_is_refused_from_its_length_alone() {
+        // `file_seal` asks for the plan before it pads, so an input over the cap is refused from its
+        // length (`bad_size`, §3.6) instead of being copied into a >4 GiB padded buffer first — and
+        // a failed reservation is never reported as `too_long` for a file the format refuses anyway.
+        // The ordering itself cannot be observed without a 4 GiB buffer, which this machine must not
+        // allocate: what is pinned here is the length-only refusal both functions start from.
+        let p = [7u8; 7];
+        assert_eq!(file::plan(1 << 32, &p).unwrap_err(), Error::BadSize("file"));
+        assert_eq!(file::plan(1 << 32, &p).unwrap_err().code(), "bad_size");
+        // the largest file that fits still plans, and its padded length is the cap itself
+        assert_eq!(file::plan((1 << 32) - 1, &p).unwrap().padded_len, file::MAX_PADDED);
+    }
+
+    #[test]
     fn files() {
         let p = [7u8; 7];
         for len in [0usize, 10, 65_535, 150_000] {
