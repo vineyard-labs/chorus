@@ -14,7 +14,7 @@ use chorus_server::api_data::Principal;
 use chorus_server::search_view::CurrentView;
 use chorus_server::spaces;
 use common::Rng;
-use common::identity::World;
+use common::identity::{World, dm};
 use serde_json::{Value, json};
 
 const NOW: i64 = 1_790_000_000_000;
@@ -300,4 +300,44 @@ fn one_message_card_costs_the_message_not_the_history() {
         big_ms * 8.0 <= scan_ms + 8.0,
         "one card took {big_ms:.3} ms while the old whole-space query takes {scan_ms:.3} ms"
     );
+}
+
+/// N5-1 (Sol's review): the one state in which the old whole-space source and the per-message path
+/// could disagree is `space.set_sharing {member_names:false}` in a **DM** space — the old DM branch
+/// lists a present participant through `channel.member_ids` without that condition, while the
+/// per-message path has only the message branch. Ingest refuses the setting: `space.set_sharing` is
+/// allowed only in shared spaces (`perms::can`, and `space_sharing` has no other writer). This test
+/// is that proof, and it compares the DM world itself for every viewer and its messages.
+#[test]
+fn a_dm_space_cannot_withhold_its_member_names() {
+    let mut w = World::new();
+    let a = w.account("system", "lanterns");
+    let b = w.account("person", "robin");
+    let z = w.account("person", "wren");
+    let kai = w.member(&a, "Kai");
+    let rob = w.member(&b, "Rob");
+    let (dm_space, general) = dm(&mut w, &a, &b);
+    let kept = w.private_channel(&a, &dm_space, "Kept", &[&rob]);
+    let scope = format!("space:{dm_space}");
+    let m1 = w.say(&a, &dm_space, &general, &[&kai], "hello");
+    let m2 = w.say(&b, &dm_space, &kept, &[&rob], "kept");
+    for viewer in [&a, &b, &z] {
+        match (spaces::authors_reference(&w.c, viewer, &dm_space), spaces::authors(&w.c, viewer, &dm_space)) {
+            (Err(_), Err(_)) => {}
+            (Ok(old), Ok(new)) => assert_eq!(old, new, "DM authors for {viewer}"),
+            _ => panic!("one DM author query failed and the other did not"),
+        }
+        let p = Principal::owner(viewer);
+        for m in [&m1, &m2] {
+            let old = CurrentView::new(&w.c, &p).unwrap().card_reference(m).unwrap();
+            let new = CurrentView::new(&w.c, &p).unwrap().card(m).unwrap();
+            assert_eq!(old, new, "DM card {m} for {viewer}");
+        }
+    }
+    // neither the space's owner nor the other participant can write the setting there
+    for who in [&a, &b] {
+        let why = w.refused(who, "space.set_sharing", &scope, &dm_space, json!({"member_names": false}));
+        assert!(why.contains("only shared spaces"), "a DM space took a sharing setting: {why}");
+    }
+    assert_eq!(w.count("SELECT count(*) FROM space_sharing WHERE space_id = ?1", &[&dm_space]), 0);
 }
