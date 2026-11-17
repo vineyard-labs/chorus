@@ -383,18 +383,52 @@ fn search_finds_what_the_view_admits() {
 // IDENTITY.md §2's `CurrentView::channel` row is the only place this is decided today; the
 // resolver's `ChatAccess.visible` has to give both callers one answer.
 #[test]
-fn a_kept_chat_is_readable_through_rest_but_not_through_the_current_view() {
+fn a_kept_chat_is_readable_through_neither_rest_nor_the_current_view() {
     let mut c = chat();
     let chat = c.chat.clone();
+    let message = c.message.clone();
     let page = chorus_server::messages::Page::default();
-    // Nobody fronting: the view says no, the REST list says yes.
+    // The reader fronts June, not Kai: the view hides the chat kept to Kai, and every REST read of
+    // it must hide it too (D-098).
     c.w.legacy_switch(&c.a, json!([entry("front", &c.june)]));
     assert!(!with_view(&c.w, &c.a, |v| v.channel_visible(&chat)).unwrap());
     let p = Principal::owner(&c.a);
-    let listed = chorus_server::messages::list(&c.w.c, &p, &chat, &page).unwrap().unwrap();
-    assert_eq!(listed["items"].as_array().unwrap().len(), 1, "the REST read still lists it");
+    assert!(chorus_server::messages::list(&c.w.c, &p, &chat, &page).unwrap().is_none(), "the list hides it");
+    assert!(chorus_server::messages::one(&c.w.c, &p, &message).unwrap().is_none(), "the message read hides it");
+    assert!(chorus_server::messages::thread(&c.w.c, &p, &message, &page).unwrap().is_none(), "the thread hides it");
+    assert!(chorus_server::messages::revisions(&c.w.c, &p, &message).unwrap().is_none(), "the revisions hide it");
+    assert!(with_view(&c.w, &c.a, |v| v.card(&message)).unwrap().is_none(), "the card hides it");
+    let space: String = c.w.c.query_row("SELECT space_id FROM channel WHERE id = ?1", [&chat], |r| r.get(0)).unwrap();
+    // A thread under a message of the kept chat is hidden with it, even asked for directly.
+    let thread = c.w.channel(&c.a, &space, "thread", "thread", json!({"parent_message_id": message}));
+    let thread_page = chorus_server::messages::list(&c.w.c, &p, &thread, &page).unwrap();
+    assert!(thread_page.is_none(), "a thread under a kept chat is hidden with it");
+    // The space's channel list does not name it either.
+    let listed_channels = |p: &Principal| -> Vec<String> {
+        chorus_server::messages::channels(&c.w.c, p, &space).unwrap().unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["id"].as_str().map(str::to_string))
+            .collect()
+    };
+    assert!(!listed_channels(&p).contains(&chat), "the channel list names a hidden kept chat");
     // The peer in the DM reads it too, with no front of its own (the channel is the DM's).
     let peer = Principal::owner(&c.b);
     let theirs = chorus_server::messages::list(&c.w.c, &peer, &chat, &page).unwrap().unwrap();
     assert_eq!(theirs["items"].as_array().unwrap().len(), 1, "the peer reads its own DM");
+    assert!(chorus_server::messages::one(&c.w.c, &peer, &message).unwrap().is_some());
+    // And once the reader fronts Kai, the same reads answer again.
+    c.w.legacy_switch(&c.a, json!([entry("front", &c.kai)]));
+    let p = Principal::owner(&c.a);
+    let listed = chorus_server::messages::list(&c.w.c, &p, &chat, &page).unwrap().unwrap();
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1, "fronting Kai reads the chat");
+    assert!(chorus_server::messages::one(&c.w.c, &p, &message).unwrap().is_some());
+    let channels_again: Vec<String> = chorus_server::messages::channels(&c.w.c, &p, &space).unwrap().unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["id"].as_str().map(str::to_string))
+        .collect();
+    assert!(channels_again.contains(&chat), "fronting Kai lists the chat again");
 }

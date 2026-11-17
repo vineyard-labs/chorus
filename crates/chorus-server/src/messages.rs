@@ -41,6 +41,14 @@ fn readable() -> String {
     )
 }
 
+/// The D-098 kept-chat rule as `CurrentView` applies it: a chat kept to some of the reader's
+/// members is readable only while one of them fronts. REST reads of messages call this so they
+/// cannot serve a chat the view hides; the channel's own permissions stay the `readable()` and
+/// `channel_space` checks they always were.
+fn kept_chat_visible(conn: &Connection, p: &Principal, channel: &str) -> Result<bool, DataError> {
+    crate::search_view::CurrentView::new(conn, p)?.kept_chat_visible(channel)
+}
+
 /// Whether `account` (a device session, not a token) may read message `id` here: the rule of
 /// every read in this module. Notifications use it to drop items whose message is gone (D-149).
 pub(crate) fn readable_by(conn: &Connection, account: &str, id: &str) -> rusqlite::Result<bool> {
@@ -111,16 +119,27 @@ pub fn channels(conn: &Connection, p: &Principal, space: &str) -> Result<Option<
         visible = visible_message_sql("?2"),
     );
     let mut st = conn.prepare(&sql)?;
-    let items = st
+    let rows: Vec<(String, Value)> = st
         .query_map(params![space, p.account_id, !p.is_device()], |r| {
-            Ok(json!({
-                "id": r.get::<_, String>(0)?, "kind": r.get::<_, Option<String>>(1)?,
-                "category": r.get::<_, Option<String>>(2)?, "name": r.get::<_, Option<String>>(3)?,
-                "avatar_blob": r.get::<_, Option<String>>(7)?, "topic": r.get::<_, Option<String>>(4)?, "parent_message_id": r.get::<_, Option<String>>(5)?,
-                "archived": r.get::<_, Option<i64>>(6)?.is_some(),
-            }))
+            Ok((
+                r.get::<_, String>(0)?,
+                json!({
+                    "id": r.get::<_, String>(0)?, "kind": r.get::<_, Option<String>>(1)?,
+                    "category": r.get::<_, Option<String>>(2)?, "name": r.get::<_, Option<String>>(3)?,
+                    "avatar_blob": r.get::<_, Option<String>>(7)?, "topic": r.get::<_, Option<String>>(4)?, "parent_message_id": r.get::<_, Option<String>>(5)?,
+                    "archived": r.get::<_, Option<i64>>(6)?.is_some(),
+                }),
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    // a kept chat is not listed to a reader whose current front cannot read it (D-098)
+    let mut view = crate::search_view::CurrentView::new(conn, p)?;
+    let mut items = Vec::with_capacity(rows.len());
+    for (id, item) in rows {
+        if view.kept_chat_visible(&id).unwrap_or(false) {
+            items.push(item);
+        }
+    }
     Ok(Some(json!({"items": items})))
 }
 
@@ -168,7 +187,7 @@ fn page(
 /// `GET /channels/{id}/messages`: oldest first, 1–100 per page (default 50). `None` = 404.
 pub fn list(conn: &Connection, p: &Principal, channel: &str, q: &Page) -> Result<Option<Value>, DataError> {
     need_read(p)?;
-    if channel_space(conn, p, channel)?.is_none() {
+    if channel_space(conn, p, channel)?.is_none() || !kept_chat_visible(conn, p, channel)? {
         return Ok(None);
     }
     let limit = q.limit.unwrap_or(50).clamp(1, 100) as i64;
@@ -212,12 +231,30 @@ fn link_replies(conn: &Connection, p: &Principal, items: &mut [Value]) -> Result
 
 /// One message the caller can read.
 pub fn one(conn: &Connection, p: &Principal, id: &str) -> Result<Option<Value>, DataError> {
+    one_impl(conn, p, id, true)
+}
+
+/// [`one`] for a caller that has already applied the channel rule (the message card runs
+/// `CurrentView::message`, which includes it): skips the second view so a search page of cards does
+/// not build one per message.
+pub(crate) fn one_in_view(conn: &Connection, p: &Principal, id: &str) -> Result<Option<Value>, DataError> {
+    one_impl(conn, p, id, false)
+}
+
+fn one_impl(conn: &Connection, p: &Principal, id: &str, check_channel: bool) -> Result<Option<Value>, DataError> {
     need_read(p)?;
     let sql =
         format!("SELECT {COLS} FROM message m JOIN channel c ON c.id=m.channel_id WHERE m.id=?1 AND {}", readable());
     let Some(item) = conn.query_row(&sql, params![id, p.account_id, !p.is_device()], row).optional()? else {
         return Ok(None);
     };
+    // D-098: a message in a kept chat is readable only while one of the chat's members fronts
+    if check_channel {
+        let channel = item["channel_id"].as_str().unwrap_or_default().to_string();
+        if !kept_chat_visible(conn, p, &channel)? {
+            return Ok(None);
+        }
+    }
     let mut items = [item];
     link_replies(conn, p, &mut items)?;
     let [item] = items;
