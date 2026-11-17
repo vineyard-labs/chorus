@@ -500,3 +500,49 @@ re-review: §1.1's signed-out row, §1.3 step 5, §4.2 from "A rotation" to "A d
 particular: whether the stop rule ("cannot place") has a case in which an honest server stops a
 device that is not left out, and whether the report after a replacement misses anything a dropped
 root can carry.
+
+## Stage 1's round 6 re-review
+
+Two independent re-reviews of round 6 (2026-11-17): Astra (`stage1-r6-astra`, A1 to A4) and
+Hydrogen (`stage1-r6-h`, H1 to H8), in `F:\DunBuild\revisit-scratch\reviews\`. Both confirm that
+round 6 (D-320: concurrent key changes refused, not merged) closed every round 5 finding. What they
+found is narrower and local; overlaps: A1 = H3, A2 = H2, A4 = H5. Round 7 (lane B design agent,
+2026-11-17) fixes each with the smallest change, keeps D-320's model and every byte layout, and
+amends D-320 to D-323 in place ("amended in round 7"); no new decision number.
+
+| Finding | Verdict | Closed by | Where |
+| --- | --- | --- | --- |
+| A1 = H3. A false `conflict` voids the only live code and skips the sign-out's sessions | Breaks the claim; fixed | D-320 (amended) | §4.2 "A root change the person asks for is one proposal": a proposal is **unsettled** until the device's own chain settles it; `conflict`, or another record shown and not adopted, settles nothing; the person is told "not confirmed yet, keep both recovery codes", nothing is voided and no session list dropped; discarded only when a chain the device adopts has another root that checks out at that epoch (or an approval dropped its base); applied by the `applied` answer or its own record shown or adopted, including by `prev` from a later root (A1's run). Residual stated in §4.2, §1.1, §1.3 step 5 and §5.6 step 6: the operator alone can only delay the outcome; with the signed-out device's keys (the false-chain limit) it can make the device record discarded, which the approval corrects from the receipt, though a paper already thrown away is gone (H3's point 4) |
+| H4. An unsettled proposal built on a dropped root is pushed after approval | Breaks the claim; fixed | D-320 (amended) | A proposal records its **base** (epoch, kid, `mac`); §4.2 "An approval replaces the chain": a proposal whose base the replacement dropped, or whose epoch has another root on the approved chain, is discarded, never pushed, and the person told; a stopped device never pushes its proposal, and once released pushes again only one never answered whose base is still on its chain |
+| A3 = H6. The correction of a discarded proposal needs state the completion rule threw away; a re-push meeting `conflict` after an applied crash | Will not build; fixed | D-320 (amended) | §4.2 "The receipt": per proposal, non-secret (epoch, kid, `mac`, base, what it revokes, sessions with the calls done, a new code's rid, kid and date, the fact), kept beside the chain summary until a reset starts the device's chain again; the secret part only while unsettled; a new fact recorded before it is acted on. The re-push case is the same rule: `conflict` settles nothing, and its own record at e + 1 makes it applied. Setup (§5.1 step 4) and reset (§5.9 step 3) follow it too |
+| H1. Pre-reset roots stop every post-reset device on an honest server | Will not build; fixed | D-321 (amended) | §4.2 "A root the device cannot place": records below r, the epoch the device's chain starts at (its first-root walk's null-`prev` root, or its own reset; 1 from setup), are history, never a stop; the device knows by the epoch, which the statement covers, and a reset is written at the newest applied epoch plus one; the `reset` case is a reset newer than its newest root, so its own reset never stops it |
+| A2 = H2. The Link bootstrap write is forbidden by the stop rule | Will not build; fixed | D-321 (amended) | §4.2, §4.8 Who writes what, §5.2 step 5: a device whose first root e came from a Link writes, once, its `key.device` under e with `link` and its wrap of `RKₑ` to itself even while stopped, and nothing else |
+| A4 = H5. `adopt.json` releases a stop by an invalid record that §4.2 keeps | Will not build; fixed | D-323 (amended) | The rule wins and is now explicit in §4.2: an unverified record at an epoch stays a stop after the genuine root of that epoch is adopted, settled only by an approval; `adopt.json` changed to match. The other reading (ordinary adoption settles it) is unsound: the operator garbles a genuine root that left the device out and shows a false one that checks out |
+| H7. b = none drops nothing; reports treat revoked codes and tokens as sign-outs | Will not build; fixed | D-322, D-323 (amended) | §4.2 "An approval replaces the chain": b none drops all its roots; the report goes by kind: `device:` a "do it again?" sign-out, a revoked `recovery:` not kept is the code before (the lost-code message, no prompt), `token:` stage 4's |
+| H8. "Checks out" leaves `prev`/`chain` nullness and epoch continuity implicit; §4.10 omits the dropped `P` | Wording; fixed | D-322 (amended) | §4.2 "A root record checks out" states `self.e`, the null-iff rule, `chain.e` = e − 1 and `prev` opening to the root of e − 1; §4.10 lists the dropped roots' `P` and the receipts. H8's side note (the operator can trigger a stop at will) is now said in the stop rule |
+
+Changed from the orchestrator's brief, with the reason:
+
+- **A recovering device keeps its recovery secret until its own `key.device` is applied, and
+  takes newer roots by the recovery key's wrap meanwhile** (D-321 amended, §5.7 step 4). Checking
+  the other honest flows for the Link bootstrap stop found the same stop in recovery: a rotation
+  between the recovering device's adoption and its `key.device` left it out and forbade its own
+  bootstrap write. Exempting that write would not help (a record under the old root counts for no
+  rotation, and the device is its own adder), so the device moves to the newer root instead, which
+  is wrapped to the code key (in every roster until revoked). Approval (the approver writes the
+  approved device's records and re-adds it), setup (no chain) and a Link's maker (not stopped)
+  have no such stop.
+- **Setup's root and a reset follow the unsettled rule too** (§5.1 step 4, §5.9 step 3): both had
+  the same "`conflict` means discarded" fault (H6 named setup). A setup or reset answered
+  `conflict` keeps its code ("keep the recovery code shown here"), asks to be approved, and is
+  settled by the approved chain; a reset may be started over by the person, which supersedes it.
+- **A device has at most one unsettled proposal**: a second change while one is unsettled would be
+  at the same epoch and would meet the first.
+
+Byte layouts: none change in round 7; the server's checks are unchanged. Device state adds each
+proposal's base and receipt and the unsettled state. Open for the short re-review: §1.1's
+signed-out row, §1.3 step 5, §4.2 from "A root change the person asks for" to "A device's first
+root", §4.8 Who writes what and "Epochs go alone", §4.10's keyring bullet, §5.1 step 4, §5.2 step 5,
+§5.6 steps 1 and 6, §5.7 steps 4 and 5, §5.9 step 3, §11.2's stage 1 list. In particular: whether
+any order of events still lets a server answer alone void a code or skip a sign-out's sessions, and
+whether any honest flow still stops a device that is neither left out nor signed out by a reset.
