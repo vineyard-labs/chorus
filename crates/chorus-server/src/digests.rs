@@ -42,6 +42,19 @@ fn cached_in(conn: &Connection, account: &str, scope: &str, window: i64) -> anyh
     Ok(entry)
 }
 
+/// A current row for this pair and cutoff, or `None`: never refolds and never fills. Kept for a
+/// caller that must not refold under the writer (the catch-up handoff reads it outside the writer;
+/// the fan-out's recheck still needs the truth, see `app/sync.rs`).
+pub fn cached_now(
+    conn: &Connection,
+    account: &str,
+    scope: &str,
+    window: Option<i64>,
+) -> anyhow::Result<Option<Digest>> {
+    let cutoff = if scope.starts_with("space:") { window.unwrap_or(FULL) } else { FULL };
+    cached_in(conn, account, scope, cutoff)
+}
+
 /// Same wire digest as the reference. Each pair keeps its full row plus up to
 /// [`WINDOWS_PER_PAIR`] window cutoffs: a new cutoff is refolded and stored beside the others,
 /// and the least recently used one makes room for it. The full row is never evicted.
@@ -200,7 +213,7 @@ fn change_visibility_version(conn: &Connection) -> anyhow::Result<()> {
 /// see NOTES "Order-independent projectors"). The no-effect kinds listed below were proven unable
 /// to move any input, and each of them has a rule-table row saying why. Anything unrecognised in a
 /// space or channel stays risky until someone proves otherwise.
-pub(crate) fn visibility_changing(conn: &Connection, o: &Op) -> anyhow::Result<bool> {
+pub(crate) fn visibility_changing(conn: &Connection, o: &Op) -> rusqlite::Result<bool> {
     if !o.scope.starts_with("space:") {
         // Account and server scopes are not read by a space predicate at all (follows, buckets,
         // blocks, prefs, profiles, read marks and posts change views and notifications).
@@ -208,16 +221,13 @@ pub(crate) fn visibility_changing(conn: &Connection, o: &Op) -> anyhow::Result<b
     }
     match o.kind.as_str() {
         // Predicate inputs, or rows a predicate reads, directly.
-        "space.create"
-        | "space.join"
-        | "space.leave"
-        | "space.set_role"
-        | "space.set_roles"
-        | "space.set_permission"
-        | "channel.create"
-        | "channel.set_permission"
-        | "space.delete"
-        | "space.restore" => Ok(true),
+        "space.create" | "space.join" | "space.leave" | "space.set_role" | "space.set_roles" | "channel.create"
+        | "space.delete" | "space.restore" => Ok(true),
+        // A permission override moves a predicate only when it names the one it reads: `view` on a
+        // channel, `history` on a space. `send`, `react`, `pin`, `invite` and `manage` are not
+        // visibility inputs, so such an op neither moves the witness nor drops a row (D8 audit: the
+        // load traffic's "deny pin to everyone" was refolding every member's digest every 5 s).
+        "space.set_permission" | "channel.set_permission" => Ok(permission_moves_visibility(o)),
         // The full space fold: names/settings, but also `roles` (NOTES, projectors).
         "space.set" => Ok(true),
         // Proven unable to move a predicate input, even through its own projector or the fold.
@@ -246,6 +256,37 @@ pub(crate) fn visibility_changing(conn: &Connection, o: &Op) -> anyhow::Result<b
         "message.edit" => Ok(o.payload.get("attachments").is_some()),
         // Any kind added later in a space: risky until proven.
         _ => Ok(true),
+    }
+}
+
+/// Whether a permission override op names a permission that a visibility predicate reads: `view`
+/// on a channel (`can_sql`), `history` on a space (the history rule). Every other permission -
+/// `send`, `react`, `thread`, `pin`, `manage`, `attach`, `poll`, `aside`, `invite` - is not read by
+/// `visibility.rs` or `perms.rs`'s predicates, so an override naming only those moves nothing.
+pub(crate) fn permission_moves_visibility(o: &Op) -> bool {
+    let names = |perm: &str| {
+        ["allow", "deny"].iter().any(|key| {
+            o.payload
+                .get(*key)
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|list| list.iter().any(|v| v.as_str() == Some(perm)))
+        })
+    };
+    match o.kind.as_str() {
+        "channel.set_permission" => names("view"),
+        "space.set_permission" => names("history"),
+        _ => true,
+    }
+}
+
+/// Whether an op of a batch means the devices holding its scope must check their digest again:
+/// membership, a role definition or assignment, or a permission override that names `view` or
+/// `history`. The fan-out sends those devices a `caught`; the others need nothing.
+pub(crate) fn rechecking(o: &Op) -> bool {
+    match o.kind.as_str() {
+        "space.join" | "space.leave" | "space.set_role" | "space.set_roles" => true,
+        "channel.set_permission" | "space.set_permission" => permission_moves_visibility(o),
+        _ => false,
     }
 }
 
@@ -325,10 +366,16 @@ fn invalidate(conn: &Connection, o: &Op) -> anyhow::Result<usize> {
             "space.set_roles" => for_members()?,
             // Only `history` is read here, for the named account or for the members a role-level
             // override applies to (a guest has no role, so `one_sql` never reaches a role rule).
-            "space.set_permission" => match (target, target_id) {
-                (Some("account"), Some(account)) => for_account(account)?,
-                _ => for_members()?,
-            },
+            "space.set_permission" => {
+                if !permission_moves_visibility(o) {
+                    0
+                } else {
+                    match (target, target_id) {
+                        (Some("account"), Some(account)) => for_account(account)?,
+                        _ => for_members()?,
+                    }
+                }
+            }
             // A rename (and icon, colour, description, settings) runs the full entity fold of the
             // space, which recomputes every space column - including `roles`, a visibility input.
             // The role projectors now agree with that fold in any arrival order, so nothing should
@@ -350,10 +397,18 @@ fn invalidate(conn: &Connection, o: &Op) -> anyhow::Result<usize> {
             // can move an id an old or forged log already had elsewhere (the server refuses that
             // now, but a log that predates the check can be replayed): be wide rather than guess.
             "channel.create" => everywhere()?,
-            "channel.set_permission" => match (target, target_id) {
-                (Some("account"), Some(account)) => for_account(account)?,
-                _ => for_members()?,
-            },
+            // A channel override moves a predicate only when it names `view`; the other channel
+            // permissions are not read by `can_sql`.
+            "channel.set_permission" => {
+                if !permission_moves_visibility(o) {
+                    0
+                } else {
+                    match (target, target_id) {
+                        (Some("account"), Some(account)) => for_account(account)?,
+                        _ => for_members()?,
+                    }
+                }
+            }
             // Proved to change no visibility input (NOTES' rule table); listed one by one so a
             // kind added later falls through to `everywhere` until someone proves it safe.
             // `channel.set` cannot change `space_id`/`kind`/`parent_message_id`/`special`

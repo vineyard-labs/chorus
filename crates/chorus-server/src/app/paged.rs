@@ -1030,6 +1030,8 @@ mod tests {
             ("checklist.set", true),
             ("delete", false),
             ("restore", false),
+            ("perm_pin", false),
+            ("perm_invite", false),
             ("set_role", true),
             ("set_roles", true),
             ("clear", true),
@@ -1066,6 +1068,24 @@ mod tests {
                     "delete" | "restore" => {
                         let kind = if change == "delete" { "message.delete" } else { "message.restore" };
                         apply(&conn, 10, kind, id(90), json!({}));
+                    }
+                    "perm_pin" => {
+                        apply(
+                            &conn,
+                            10,
+                            "channel.set_permission",
+                            id(20),
+                            json!({"target_type":"role","target_id":"everyone","allow":[],"deny":["pin"]}),
+                        );
+                    }
+                    "perm_invite" => {
+                        apply(
+                            &conn,
+                            10,
+                            "space.set_permission",
+                            id(10),
+                            json!({"target_type":"role","target_id":"everyone","allow":["invite"],"deny":[]}),
+                        );
                     }
                     "set_role" | "set_roles" => {
                         let payload = if change == "set_role" {

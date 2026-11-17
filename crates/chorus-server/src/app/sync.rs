@@ -1029,22 +1029,10 @@ pub(crate) fn fan_out(
         .map(|(seq, o)| (*seq, serde_json::to_string(o).map_or(256, |text| 2 * text.len() + 256)))
         .collect();
     // ops that change who may view which channel (perms.rs): connected devices get the scope's
-    // digest again, and one that gained or lost a channel repairs by re-pulling (SYNC.md §4.2)
-    let rechecked: BTreeSet<&str> = fresh
-        .iter()
-        .filter(|o| {
-            matches!(
-                o.kind.as_str(),
-                "channel.set_permission"
-                    | "space.set_permission"
-                    | "space.set_role"
-                    | "space.set_roles"
-                    | "space.join"
-                    | "space.leave"
-            )
-        })
-        .map(|o| o.scope.as_str())
-        .collect();
+    // digest again, and one that gained or lost a channel repairs by re-pulling (SYNC.md §4.2).
+    // Only a permission that names `view`/`history` can have moved a predicate (D8's audit).
+    let rechecked: BTreeSet<&str> =
+        fresh.iter().filter(|o| crate::digests::rechecking(o)).map(|o| o.scope.as_str()).collect();
     let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
     // The caller holds the db lock, so scopes cannot change during this fan-out.
     //
@@ -1115,6 +1103,11 @@ pub(crate) fn fan_out(
         }
     }
     // The end-of-catch-up digest for a scope a batch re-checked, once per (account, scope, window).
+    // Only the accounts whose rows that op dropped get here (see `invalidate`): their visible set
+    // may have changed, so they need the truth. A warm row is one query; a cold one refolds the
+    // scope (`filtered_digest` in 1 000-op pages, or `oplog::digest` for an account scope) - the
+    // price of an exact digest for a `view`/`history` change. `rechecking` keeps the everyday
+    // permission churn (`pin`, `send`, `invite`) out of this path entirely (D8's audit).
     let mut digests: HashMap<(String, String, Option<i64>), chorus_core::sync::Digest> = HashMap::new();
     for scope in &rechecked {
         let to = oplog::max_seq(conn, scope)?;
@@ -1201,21 +1194,8 @@ fn fan_out_reference(
         .iter()
         .map(|(seq, o)| (*seq, serde_json::to_string(o).map_or(256, |text| 2 * text.len() + 256)))
         .collect();
-    let rechecked: BTreeSet<&str> = fresh
-        .iter()
-        .filter(|o| {
-            matches!(
-                o.kind.as_str(),
-                "channel.set_permission"
-                    | "space.set_permission"
-                    | "space.set_role"
-                    | "space.set_roles"
-                    | "space.join"
-                    | "space.leave"
-            )
-        })
-        .map(|o| o.scope.as_str())
-        .collect();
+    let rechecked: BTreeSet<&str> =
+        fresh.iter().filter(|o| crate::digests::rechecking(o)).map(|o| o.scope.as_str()).collect();
     let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
     let mut scopes_by_account: HashMap<&str, BTreeSet<String>> = HashMap::new();
     for (device, p) in peers.iter_mut() {

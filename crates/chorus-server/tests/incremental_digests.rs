@@ -900,6 +900,63 @@ fn account_scopes_keep_their_rows_across_follows_and_buckets() {
     }
 }
 
+/// D8's scale audit: a permission override that names no visibility permission (`send`, `pin`,
+/// `invite`, `react`) moves no predicate input, so it drops no digest row and moves no witness.
+/// The load traffic's "deny pin to everyone" every 5 s used to drop every member's rows and refold
+/// their digests; it now costs nothing.
+#[test]
+fn a_permission_change_that_names_no_view_or_history_keeps_every_warm_row() {
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    setup(&conn);
+    assert_eq!(warm(&conn, &[None]), 20);
+    check(&conn, &[None]);
+    let count = digests::verify(&conn).unwrap();
+    for (kind, entity, payload) in [
+        (
+            "channel.set_permission",
+            id(20),
+            json!({"target_type":"role","target_id":"everyone","allow":[],"deny":["pin","send"]}),
+        ),
+        (
+            "channel.set_permission",
+            id(20),
+            json!({"target_type":"account","target_id":id(2),"allow":["react"],"deny":[]}),
+        ),
+        (
+            "space.set_permission",
+            id(10),
+            json!({"target_type":"role","target_id":"everyone","allow":["invite"],"deny":[]}),
+        ),
+        (
+            "space.set_permission",
+            id(10),
+            json!({"target_type":"account","target_id":id(GUEST),"allow":[],"deny":["invite"]}),
+        ),
+    ] {
+        apply(&conn, 1, 10, kind, &entity, payload.clone(), 30);
+        assert_eq!(digests::verify(&conn).unwrap(), count, "{kind} {payload} drops no warmed row");
+        check(&conn, &[None]);
+    }
+    // A `view` override in the same position still drops, so the rule is about the permission,
+    // not about the kind.
+    apply(
+        &conn,
+        1,
+        10,
+        "channel.set_permission",
+        &id(20),
+        json!({"target_type":"role","target_id":"everyone","allow":[],"deny":["view"]}),
+        31,
+    );
+    assert_eq!(
+        digests::verify(&conn).unwrap(),
+        5,
+        "a view denial still drops every member's and the owner's row (the guest's five stay)"
+    );
+    after_change(&conn, None, 32);
+}
+
 /// Astra's sequence (HIGH): a role definition arriving *after* a newer one must not win. The role
 /// projector used to overwrite `space.roles` on arrival, so an offline older definition hid what
 /// the newer one had revealed; a later `space.set` then refolded the space by the core's HLC rule
