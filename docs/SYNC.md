@@ -430,20 +430,39 @@ and `cancel_held(id)` drops one before it is sent (it leaves through `Changes.re
 retryable errors stay pending and go again with the next pump, as before.
 
 **A parent that has not arrived (D-167 finding 6).** An op is never sent before the op that
-creates what it names: while an earlier op of this device that creates a message, channel or
-member is in flight or held — or has simply been chosen for the same batch — a later op that
-names it waits (`ClientEngine::pump`, `fill_batch`). The server refuses such an op for good
-(`forbidden`, `retry: false`: it cannot tell "not there yet" from "never there"), and a refused op
-is never sent again, so this is what keeps a dependent offline write — a reaction to a message
-held through a suspension, a send into a channel made offline, an op by a member made offline —
-from being lost when a held parent is answered after it. Waiting for the same batch matters
-because the server answers a batch op by op and can hold the parent (`slow_mode`, `blob_pending`)
-without storing it, then judge the dependent against a log that lacks it. The cost is one round
-trip per level of dependency among unsent ops; independent ops are not delayed, and a head of
-blocked ops does not hold up the batch (`fill_batch` walks past them, bounded by `PUMP_SCAN`).
-"Creates what it names" is exact: a create, an append (a message, a post, an attachment), or a
-`set` on a table whose only writes are upserts — an edit, a reaction, a read mark or a `set` on an
-existing entity never blocks anything.
+creates what it names: it waits while any op of this device it has not had accepted yet creates
+that entity — one in flight or held, or still pending anywhere in the outbox, ahead of it or
+**behind** it. The rule does not depend on the outbox being in creation order: a resume that
+merges another tab's list (`reload_meta`), a tab adopting another's ops (`adopt_local`) or two
+tabs writing in the same millisecond can leave a dependent first, and the engine holds it
+(`ClientEngine::pump`, `fill_batch`). The entities created by pending ops come from
+`ClientStore::pending_creates`, recomputed once per `pump`: a pass over the outbox ids (a 10 000-op
+outbox costs one pass per pump, and `pending` walks past the remembered blocked ids, so at most
+`MAX_IN_FLIGHT` passes, not one per op). An op is never blocked by the entity it creates itself,
+and `waiting()` reports how many ops the last pump found waiting, for the UI's "N waiting to
+sync". A true cycle — two pending ops each naming what the other creates — cannot resolve by
+waiting: the earliest in creation order goes and the server decides (a well-formed client does not
+make one). That check reads the outbox itself rather than only the ops the call examined, because
+a pump skips what an earlier one remembered, and it holds back while any pending op names an
+in-flight one (that is waiting, not a cycle).
+
+The server refuses such an op for good (`forbidden`, `retry: false`: it cannot tell "not there
+yet" from "never there"), and a refused op is never sent again, so this is what keeps a dependent
+offline write — a reaction to a message held through a suspension, a send into a channel made
+offline, an op by a member made offline — from being lost when a held parent is answered after it.
+Waiting for the same batch matters because the server answers a batch op by op and can hold the
+parent (`slow_mode`, `blob_pending`) without storing it, then judge the dependent against a log
+that lacks it. The cost is one round trip per level of dependency among unsent ops; independent
+ops are not delayed, and a head of blocked ops does not hold up the batch (`fill_batch` walks past
+them, bounded by `PUMP_SCAN`). "Creates what it names" is exact: a create, an append (a message, a
+post, an attachment), or a `set` on a table whose only writes are upserts — an edit, a reaction, a
+read mark or a `set` on an existing entity never blocks anything.
+
+The clocks are part of the answer (SYNC 3.1): `absorb` observes the HLCs of the ops a tab takes
+over, and `restore` advances past the newest op it restored even when no `hlc_last` was saved, so
+an op this device makes is always newer than everything it already holds — two tabs in the same
+millisecond included. The outbox's own HLC sort (`relist_unsent`) is display order; nothing about
+safety relies on it.
 
 **Suspended accounts (D-167).** While an account is suspended the server refuses every op it pushes
 with `{"code":"suspended","retry":true,"retry_after_ms":30000}`: the held-op path above keeps the op

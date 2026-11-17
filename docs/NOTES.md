@@ -501,6 +501,31 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   `a_held_op_is_counted_by_reason` (a suspended account pushes one op over the socket: held by
   `suspended`, `result="held"` grew, `rejected` did not).
 
+- Order-independent dependent ops (second review of the ordering rule, A and B): the outbox order
+  can be wrong without a restart — `reload_meta` appends this tab's ops after another tab's list,
+  `adopt_local` appends another tab's op, and `relist_unsent` returns before its sort when nothing
+  is unlisted — and its HLC sort was not creation order across tabs anyway (`absorb` did not
+  observe what it stored; a restore with no `hlc_last` could mint at or below a pending op).
+  Safety no longer depends on it: `fill_batch` holds an op whose named entity is created by **any**
+  unaccepted op of this device (in flight, held, chosen earlier in the batch, blocked earlier in
+  the walk, or pending anywhere in the outbox, before or after it), excluding the entity the op
+  itself creates. `ClientStore::pending_creates` (MemStore override: no op copies) is recomputed
+  once per `pump`; `pending` walks past the remembered blocked ids, so a pump is a small number of
+  linear passes. A true two-op cycle sends the earliest. `absorb` observes the HLCs it stores and
+  `restore` takes the newest restored op as a clock floor even without `hlc_last`; the HLC sort in
+  `relist_unsent` stays as display order only. `waiting()` is the UI's "N waiting to sync".
+  Tests: `sync::tests::a_head_of_more_blocked_ops_than_the_scan_bound_still_lets_the_outbox_through`
+  (3 000 blocked at the head, the independent op behind them goes on the second pump, then every
+  dependent in order), `a_cycle_of_two_pending_ops_does_not_deadlock` (and
+  `a_cycle_remembered_from_an_earlier_pump_still_lets_one_go`: the escape reads the outbox rather
+  than only what the call examined, because the walk skips what it remembered and the convergence
+  simulator caught the outbox stalling that way), and in `replica.rs`
+  `a_dependent_before_its_parent_in_the_outbox_still_goes_second` (both `reload_meta` and
+  `adopt_local`), `a_tab_that_absorbed_an_op_mints_its_next_one_above_it`,
+  `a_restore_without_a_saved_clock_still_mints_above_its_pending_ops`. Each fails with its fix
+  reverted (the dependent shares the first batch with its parent and goes first; the clocks come
+  out equal-or-older).
+
 - G3b 5b.4 (review of `f15d9fda`): **the lane bounds and the off-worker property are tested.**
   `app::work::tests::the_three_lanes_are_bounded_as_designed` asserts all three (Read two, Write one,
   Catch-up one) rather than only the catch-up lane, so deleting a bound fails a test.
