@@ -773,6 +773,53 @@ fn the_cli_refuses_a_device_invite_for_a_suspended_account() {
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("no account nobody"));
 }
 
+/// Hydrogen finding 6: `invite --kind device --account <handle>` stored the operator's text in the
+/// invite, after the suspension check had resolved it - so an account whose id is not its handle
+/// produced a link that cannot be redeemed ("no such account", internally).
+#[test]
+fn the_cli_stores_the_id_a_device_invite_names() {
+    let root = TempDir::new("chorus-operator-cli-id");
+    let data = root.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let id = "018bcfe5-6800-74e4-a4a5-0c19156f8c3c";
+    {
+        let mut c = db::open(&data.join("chorus.db")).unwrap();
+        db::migrate(&mut c).unwrap();
+        c.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person','alice',0)", [id]).unwrap();
+    }
+    std::fs::write(
+        root.path().join("chorus.toml"),
+        format!(
+            "[server]\ndata_dir = '{}'\npublic_url = 'https://example.invalid'\n",
+            data.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    let made = std::process::Command::new(env!("CARGO_BIN_EXE_chorus-server"))
+        .arg("--config")
+        .arg(root.path().join("chorus.toml"))
+        .args(["invite", "--kind", "device", "--account", "alice"])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let out = String::from_utf8_lossy(&made.stdout);
+    let code = out
+        .split("/i/")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("a link with a code")
+        .to_string();
+    let mut c = db::open(&data.join("chorus.db")).unwrap();
+    let stored: String =
+        c.query_row("SELECT account_id FROM invite WHERE code_hash = ?1", [auth::hash(&code)], |r| r.get(0)).unwrap();
+    assert_eq!(stored, id, "the invite names the account's id, not the handle the operator typed");
+    // and it redeems: the stored id is the account, so the new device is enrolled on it
+    let device = auth::DeviceIn { name: "phone".into(), platform: "android".into(), public_key: pubkey(51) };
+    let enrolled = auth::redeem(&mut c, &code, &device, None, chorus_server::now_ms(), 86_400_000);
+    assert!(enrolled.is_ok(), "{enrolled:?}");
+    assert_eq!(enrolled.unwrap().account_id, id, "the device joined that account");
+}
+
 /// Suspend and resume are idempotent, survive a restart and a backup, and leave a record.
 #[tokio::test]
 async fn suspension_survives_a_restart_and_a_backup_and_is_logged_once_per_change() {

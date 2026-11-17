@@ -544,6 +544,13 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   suspended link (same status and body as `not-a-code`) and again after the resume (200, the account
   id back, before it is redeemed).
 
+- The CLI stores the account id (Hydrogen's finding 6): `invite --kind device --account <handle>`
+  resolved the account for the suspension check, then passed the operator's raw text to
+  `auth::create_invite`, so a handle that was not the id made the invite name a non-account and
+  redemption failed with an internal error. The resolved id is passed now. Test:
+  `the_cli_stores_the_id_a_device_invite_names` (an account whose id is a UUID and whose handle is
+  `alice`: the stored `account_id` is the id, and the code redeems in-process onto that account).
+
 - G3b 5b.4 (review of `f15d9fda`): **the lane bounds and the off-worker property are tested.**
   `app::work::tests::the_three_lanes_are_bounded_as_designed` asserts all three (Read two, Write one,
   Catch-up one) rather than only the catch-up lane, so deleting a bound fails a test.

@@ -458,6 +458,7 @@ fn main() -> anyhow::Result<()> {
             // D-167 (G5): a suspended account enrolls no new device (its existing devices still
             // sign in and read). The operator is told plainly; the API's answer stays an
             // indistinguishable invalid code.
+            let mut invite_account = account.clone();
             if kind == InviteKind::Device {
                 let given = account.as_deref().unwrap_or_default();
                 let (id, _) = chorus_server::accounts::resolve(&conn, given)?;
@@ -466,11 +467,14 @@ fn main() -> anyhow::Result<()> {
                     "{id} is suspended: its devices can sign in and read, but no new device may be enrolled \
                      until it is resumed"
                 );
+                // Store the id, not what the operator typed: they may know the handle, but the
+                // invite's account (and the link's, D-153) has to name the account itself.
+                invite_account = Some(id);
             }
             let code = auth::create_invite(
                 &conn,
                 kind,
-                account.as_deref(),
+                invite_account.as_deref(),
                 "cli",
                 days * 24 * 3_600_000,
                 uses,
