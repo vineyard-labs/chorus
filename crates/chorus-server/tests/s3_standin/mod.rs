@@ -38,6 +38,10 @@ struct Upload {
 
 struct Inner {
     root: PathBuf,
+    /// `host:port` this server answers on (the path-style Host header).
+    host: String,
+    /// When set, requests are virtual-host style for this bucket: no bucket in the path.
+    virtual_bucket: Mutex<Option<String>>,
     access_key: String,
     secret: String,
     region: String,
@@ -68,6 +72,9 @@ impl StandIn {
     pub async fn with_credentials(access_key: &str, secret: &str, region: &str) -> StandIn {
         let root = chorus_server::offsite::Tree(test_dir());
         let dir = root.0.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let base = format!("http://{host}");
         let inner = Arc::new(Inner {
             root: dir.clone(),
             access_key: access_key.into(),
@@ -75,6 +82,8 @@ impl StandIn {
             region: region.into(),
             objects: Mutex::new(BTreeMap::new()),
             uploads: Mutex::new(BTreeMap::new()),
+            host,
+            virtual_bucket: Mutex::new(None),
             fail_part_once: Mutex::new(None),
             fail_complete_once: Mutex::new(None),
             page_size: AtomicUsize::new(usize::MAX),
@@ -88,14 +97,23 @@ impl StandIn {
             // the client uploads 8 MiB parts by default; axum's limit is 2 MB unless raised
             .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
             .with_state(inner.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
         // the tree guard would delete the dir while the server still writes: keep it until drop
         std::mem::forget(root);
         StandIn { base, root: dir, inner, server: Some(server) }
+    }
+
+    /// Serve virtual-host style for `bucket` (no bucket in the path; the Host names it). A test
+    /// still connects through `route_via`, since no DNS name points at the stand-in.
+    pub fn virtual_host(&self, bucket: &str) {
+        *self.inner.virtual_bucket.lock().unwrap() = Some(bucket.to_string());
+    }
+
+    /// The Host a virtual-host style client must send.
+    pub fn virtual_authority(&self, bucket: &str) -> String {
+        format!("{bucket}.{}", self.inner.host)
     }
 
     pub fn requests(&self) -> usize {
@@ -232,7 +250,7 @@ async fn handle(
         headers: &headers,
         body: &body,
     };
-    if let Err(why) = verify(&seen, &inner.access_key, &inner.secret, &inner.region) {
+    if let Err(why) = verify(&seen, &inner) {
         inner.refused.fetch_add(1, Ordering::Relaxed);
         let echo = inner.echo_next_error.lock().unwrap().take();
         let why = match echo {
@@ -241,9 +259,13 @@ async fn handle(
         };
         return (StatusCode::FORBIDDEN, xml_error("SignatureDoesNotMatch", &why)).into_response();
     }
-    let (bucket, key) = match split_path(uri.path()) {
-        Some(parts) => parts,
-        None => return (StatusCode::BAD_REQUEST, xml_error("InvalidURI", "no bucket in the path")).into_response(),
+    let virtual_bucket = inner.virtual_bucket.lock().unwrap().clone();
+    let (bucket, key) = match virtual_bucket {
+        Some(bucket) => (bucket, uri.path().trim_start_matches('/').to_string()),
+        None => match split_path(uri.path()) {
+            Some(parts) => parts,
+            None => return (StatusCode::BAD_REQUEST, xml_error("InvalidURI", "no bucket in the path")).into_response(),
+        },
     };
     if bucket != "chorus-test" {
         return (StatusCode::NOT_FOUND, xml_error("NoSuchBucket", "no such bucket")).into_response();
@@ -466,7 +488,17 @@ fn complete_parts(xml: &str) -> Vec<u32> {
 // ─── the independent verifier ────────────────────────────────────────────────
 
 /// Everything about a request that SigV4 covers, checked against the header the client sent.
-fn verify(seen: &Seen<'_>, access_key: &str, secret: &str, region: &str) -> Result<(), String> {
+fn verify(seen: &Seen<'_>, inner: &Inner) -> Result<(), String> {
+    let (access_key, secret, region) = (&inner.access_key, &inner.secret, &inner.region);
+    // The Host must be the one the addressing style says, or a proxy could route it elsewhere.
+    let expected_host = match inner.virtual_bucket.lock().unwrap().as_deref() {
+        Some(bucket) => format!("{bucket}.{}", inner.host),
+        None => inner.host.clone(),
+    };
+    let got_host = header_value(seen.headers, "host")?;
+    if got_host != expected_host {
+        return Err(format!("Host {got_host} is not {expected_host}"));
+    }
     let header = seen.headers.get("authorization").and_then(|v| v.to_str().ok()).ok_or("no Authorization header")?;
     let rest = header.strip_prefix("AWS4-HMAC-SHA256 ").ok_or("not an AWS4-HMAC-SHA256 request")?;
     let field = |name: &str| -> Option<String> {
@@ -492,6 +524,11 @@ fn verify(seen: &Seen<'_>, access_key: &str, secret: &str, region: &str) -> Resu
     if !amz_date.starts_with(parts[1]) {
         return Err("the date and x-amz-date disagree".into());
     }
+    let signed_at = amz_seconds(&amz_date).ok_or("x-amz-date is not YYYYMMDDTHHMMSSZ")?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    if (now - signed_at).unsigned_abs() > 15 * 60 {
+        return Err("x-amz-date is more than 15 minutes from now".into());
+    }
     let content_hash = header_value(seen.headers, "x-amz-content-sha256")?;
     if content_hash != "UNSIGNED-PAYLOAD" {
         let actual = hex(&sha256(seen.body));
@@ -501,7 +538,8 @@ fn verify(seen: &Seen<'_>, access_key: &str, secret: &str, region: &str) -> Resu
     }
 
     // Canonical request, from the request as received: its own encoder, its own sort.
-    let uri = seen.path.split('/').map(encode_path).collect::<Vec<_>>().join("/");
+    let decoded = seen.path.split('/').map(decode).collect::<Vec<_>>().join("/");
+    let uri = encode_path(&decoded);
     let mut query: Vec<(String, String)> =
         parse_query(seen.query).into_iter().map(|(n, v)| (encode_query(&n), encode_query(&v))).collect();
     query.sort();
@@ -526,11 +564,46 @@ fn verify(seen: &Seen<'_>, access_key: &str, secret: &str, region: &str) -> Resu
 }
 
 fn header_value(headers: &HeaderMap, name: &str) -> Result<String, String> {
-    headers
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .ok_or_else(|| format!("the signed header {name} is missing"))
+    // Every value of a header the signature covers, so a duplicate cannot hide behind the first.
+    let mut values = headers.get_all(name).iter();
+    let first = values
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| format!("the signed header {name} is missing"))?
+        .to_string();
+    if values.next().is_some() {
+        return Err(format!("the signed header {name} is sent more than once"));
+    }
+    Ok(first)
+}
+
+/// `YYYYMMDDTHHMMSSZ` to seconds since the epoch, as its own implementation.
+fn amz_seconds(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 16 || bytes[8] != b'T' || bytes[15] != b'Z' {
+        return None;
+    }
+    let number = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
+    let year = number(0..4)?;
+    let month = number(4..6)?;
+    let day = number(6..8)?;
+    let hour = number(9..11)?;
+    let minute = number(11..13)?;
+    let second = number(13..15)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 /// Its own RFC 3986 encoder, written separately from the signer's: a path segment keeps `/`

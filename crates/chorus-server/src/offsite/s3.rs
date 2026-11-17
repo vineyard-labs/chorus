@@ -51,6 +51,8 @@ pub struct S3 {
     path_style: bool,
     credentials: Credentials,
     service: &'static str,
+    /// Where requests connect, when a test's stand-in answers for the real host.
+    route: Option<String>,
 }
 
 impl S3 {
@@ -76,6 +78,7 @@ impl S3 {
             path_style: offsite.path_style,
             credentials,
             service: "s3",
+            route: None,
         })
     }
 
@@ -133,27 +136,49 @@ impl S3 {
     }
 
     /// The URL (scheme://host/path?query) for one object, and the path the signature covers.
-    pub fn object_url(&self, key: &str) -> (String, String) {
+    fn url_host(&self) -> String {
+        self.object_host()
+    }
+
+    /// Send requests to `base` (`http://127.0.0.1:port`) instead of the object's host, while still
+    /// signing and addressing the real one. For the in-process stand-in, whose address no DNS name
+    /// points at; production never calls this.
+    pub fn route_via(&mut self, base: &str) {
+        self.route = Some(base.trim_end_matches('/').to_string());
+    }
+
+    /// Where a request connects: the object's own host, or the stand-in's address.
+    fn connect_base(&self) -> String {
+        match &self.route {
+            Some(base) => base.clone(),
+            None => format!("{}://{}", self.endpoint.scheme(), self.url_host()),
+        }
+    }
+
+    /// The decoded path of one object, exactly as the signature covers it.
+    pub fn object_path(&self, key: &str) -> String {
         let base = self.endpoint.path().trim_end_matches('/');
         let key = key.trim_start_matches('/');
-        let path = if self.path_style { format!("{base}/{}/{}", self.bucket, key) } else { format!("{base}/{key}") };
-        (format!("{}://{}{path}", self.endpoint.scheme(), self.object_host()), path)
+        if self.path_style { format!("{base}/{}/{}", self.bucket, key) } else { format!("{base}/{key}") }
     }
 
-    /// The bucket URL for a list request.
-    fn bucket_url(&self) -> (String, String) {
+    /// The decoded path of the bucket root, for a list.
+    fn bucket_path(&self) -> String {
         let base = self.endpoint.path().trim_end_matches('/');
-        let path = format!("{base}/{}", self.bucket);
-        let host = self.authority();
-        (format!("{}://{host}{path}", self.endpoint.scheme()), path)
+        if self.path_style {
+            format!("{base}/{}", self.bucket)
+        } else if base.is_empty() {
+            "/".to_string()
+        } else {
+            format!("{base}/")
+        }
     }
 
-    /// Sign and send one request. `body` is the whole body (hash computed for the signature);
-    /// `content_type` is signed too.
+    /// Sign and send one request. `path` is decoded (the signer encodes it, and the wire target is
+    /// built from that encoding, never from a second one); `content_type` is signed and sent once.
     async fn send(
         &self,
         method: Method,
-        url: String,
         path: String,
         query: Vec<(String, String)>,
         body: Vec<u8>,
@@ -179,17 +204,16 @@ impl S3 {
             &self.region,
             self.service,
         )?;
-        let mut target = url;
+        // The wire target is the signed path, byte for byte; the Host header is the signed host.
+        let mut target = format!("{}{}", self.connect_base(), signed.path);
         if !signed.query.is_empty() {
             target.push('?');
             target.push_str(&signed.query);
         }
-        let mut request = self.http.request(method, target).header("authorization", &signed.authorization);
+        let mut request =
+            self.http.request(method, target).header("authorization", &signed.authorization).header("host", &host);
         for (name, value) in &signed.headers {
             request = request.header(name, value);
-        }
-        if let Some(kind) = content_type {
-            request = request.header("content-type", kind);
         }
         let response = request.body(body).send().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))?;
         self.expect_success(response).await
@@ -250,21 +274,19 @@ impl S3 {
     }
 
     pub async fn put_object(&self, key: &str, body: Vec<u8>, content_type: &str) -> Result<(), S3Error> {
-        let (url, path) = self.object_url(key);
+        let path = self.object_path(key);
         self.with_retry(|| async {
-            self.send(Method::PUT, url.clone(), path.clone(), vec![], body.clone(), Some(content_type))
-                .await
-                .map(|_| ())
+            self.send(Method::PUT, path.clone(), vec![], body.clone(), Some(content_type)).await.map(|_| ())
         })
         .await
     }
 
     pub async fn create_multipart(&self, key: &str, content_type: &str) -> Result<String, S3Error> {
-        let (url, path) = self.object_url(key);
+        let path = self.object_path(key);
         let query = vec![("uploads".to_string(), String::new())];
         let response = self
             .with_retry(|| async {
-                self.send(Method::POST, url.clone(), path.clone(), query.clone(), Vec::new(), Some(content_type)).await
+                self.send(Method::POST, path.clone(), query.clone(), Vec::new(), Some(content_type)).await
             })
             .await?;
         let body = response.text().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))?;
@@ -273,19 +295,12 @@ impl S3 {
 
     /// Upload one part; S3 answers the part's `ETag`, which completing needs.
     pub async fn upload_part(&self, key: &str, upload: &str, number: u32, body: Vec<u8>) -> Result<String, S3Error> {
-        let (url, path) = self.object_url(key);
+        let path = self.object_path(key);
         let query = vec![("partNumber".to_string(), number.to_string()), ("uploadId".to_string(), upload.to_string())];
         let response = self
             .with_retry(|| async {
-                self.send(
-                    Method::PUT,
-                    url.clone(),
-                    path.clone(),
-                    query.clone(),
-                    body.clone(),
-                    Some("application/octet-stream"),
-                )
-                .await
+                self.send(Method::PUT, path.clone(), query.clone(), body.clone(), Some("application/octet-stream"))
+                    .await
             })
             .await?;
         let etag = response
@@ -303,19 +318,12 @@ impl S3 {
             xml.push_str(&format!("<Part><PartNumber>{number}</PartNumber><ETag>{etag}</ETag></Part>"));
         }
         xml.push_str("</CompleteMultipartUpload>");
-        let (url, path) = self.object_url(key);
+        let path = self.object_path(key);
         let query = vec![("uploadId".to_string(), upload.to_string())];
         let result = self
             .with_retry(|| async {
                 let response = self
-                    .send(
-                        Method::POST,
-                        url.clone(),
-                        path.clone(),
-                        query.clone(),
-                        xml.clone().into_bytes(),
-                        Some("application/xml"),
-                    )
+                    .send(Method::POST, path.clone(), query.clone(), xml.clone().into_bytes(), Some("application/xml"))
                     .await?;
                 // S3 documents a 200 whose body is an error: the headers go out before the object
                 // is assembled, so the answer is the body, not the status.
@@ -334,21 +342,19 @@ impl S3 {
 
     /// Abort an unfinished upload; S3 forgets its parts (and stops billing for them).
     pub async fn abort_multipart(&self, key: &str, upload: &str) -> Result<(), S3Error> {
-        let (url, path) = self.object_url(key);
+        let path = self.object_path(key);
         let query = vec![("uploadId".to_string(), upload.to_string())];
         self.with_retry(|| async {
-            self.send(Method::DELETE, url.clone(), path.clone(), query.clone(), Vec::new(), None).await.map(|_| ())
+            self.send(Method::DELETE, path.clone(), query.clone(), Vec::new(), None).await.map(|_| ())
         })
         .await
     }
 
     /// Start a streamed get; the caller reads chunks (hashing, decrypting or writing them).
     pub async fn get(&self, key: &str) -> Result<reqwest::Response, S3Error> {
-        let (url, path) = self.object_url(key);
-        let sign = |url: String, path: String| async move {
-            self.send(Method::GET, url, path, vec![], Vec::new(), None).await
-        };
-        self.with_retry(|| sign(url.clone(), path.clone())).await
+        let path = self.object_path(key);
+        let sign = |path: String| async move { self.send(Method::GET, path, vec![], Vec::new(), None).await };
+        self.with_retry(|| sign(path.clone())).await
     }
 
     /// The whole object (small objects only: a manifest, a test's round trip).
@@ -360,7 +366,7 @@ impl S3 {
 
     /// One page of objects under `prefix`, and the token for the next page when there is one.
     async fn list_page(&self, prefix: &str, token: Option<&str>) -> Result<(Vec<Object>, Option<String>), S3Error> {
-        let (url, path) = self.bucket_url();
+        let path = self.bucket_path();
         let mut query = vec![("list-type".to_string(), "2".to_string())];
         if !prefix.is_empty() {
             query.push(("prefix".to_string(), prefix.to_string()));
@@ -370,8 +376,7 @@ impl S3 {
         }
         let body = self
             .with_retry(|| async {
-                let response =
-                    self.send(Method::GET, url.clone(), path.clone(), query.clone(), Vec::new(), None).await?;
+                let response = self.send(Method::GET, path.clone(), query.clone(), Vec::new(), None).await?;
                 response.text().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))
             })
             .await?;
@@ -547,7 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn url_shapes_for_path_and_virtual_host_styles() {
+    fn host_and_path_follow_the_addressing_style() {
         let base = Offsite {
             endpoint: "https://s3.example:9443".into(),
             bucket: "bucket".into(),
@@ -555,18 +560,22 @@ mod tests {
             ..Offsite::default()
         };
         let s3 = S3::new(&base, Credentials::new("a", "b", None)).unwrap();
-        assert_eq!(
-            s3.object_url("k/ey.age"),
-            ("https://s3.example:9443/bucket/k/ey.age".into(), "/bucket/k/ey.age".into())
-        );
         assert_eq!(s3.authority(), "s3.example:9443");
+        assert_eq!(s3.object_host(), "s3.example:9443");
+        assert_eq!(s3.object_path("k/ey.age"), "/bucket/k/ey.age");
+        assert_eq!(s3.connect_base(), "https://s3.example:9443");
+        assert_eq!(s3.bucket_path(), "/bucket");
         let virtual_host = Offsite { path_style: false, ..base.clone() };
         let s3 = S3::new(&virtual_host, Credentials::new("a", "b", None)).unwrap();
-        assert_eq!(s3.object_url("k/ey.age"), ("https://bucket.s3.example:9443/k/ey.age".into(), "/k/ey.age".into()));
+        assert_eq!(s3.object_host(), "bucket.s3.example:9443");
+        assert_eq!(s3.object_path("k/ey.age"), "/k/ey.age");
+        assert_eq!(s3.connect_base(), "https://bucket.s3.example:9443");
+        assert_eq!(s3.bucket_path(), "/");
         // an endpoint with a base path (a gateway served under /s3)
         let gateway = Offsite { endpoint: "https://gateway.example/s3/".into(), ..base };
         let s3 = S3::new(&gateway, Credentials::new("a", "b", None)).unwrap();
-        assert_eq!(s3.object_url("k"), ("https://gateway.example/s3/bucket/k".into(), "/s3/bucket/k".into()));
+        assert_eq!(s3.object_path("k"), "/s3/bucket/k");
+        assert_eq!(s3.bucket_path(), "/s3/bucket");
         // a non-http scheme is refused
         let ftp = Offsite { endpoint: "ftp://gateway.example".into(), ..gateway };
         assert!(matches!(S3::new(&ftp, Credentials::new("a", "b", None)), Err(S3Error::Config(_))));

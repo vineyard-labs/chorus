@@ -162,20 +162,14 @@ async fn a_tampered_request_header_is_refused() {
 }
 
 #[test]
-fn the_object_url_is_path_style_or_virtual_host() {
+fn the_object_path_is_path_style_or_virtual_host() {
     let mut offsite = config("https://s3.example:9443");
     offsite.path_style = true;
     let s3 = client(&offsite, SECRET);
-    assert_eq!(
-        s3.object_url("chorus/a b.age"),
-        ("https://s3.example:9443/chorus-test/chorus/a b.age".into(), "/chorus-test/chorus/a b.age".into())
-    );
+    assert_eq!(s3.object_path("chorus/a b.age"), "/chorus-test/chorus/a b.age");
     offsite.path_style = false;
     let s3 = client(&offsite, SECRET);
-    assert_eq!(
-        s3.object_url("chorus/a.age"),
-        ("https://chorus-test.s3.example:9443/chorus/a.age".into(), "/chorus/a.age".into())
-    );
+    assert_eq!(s3.object_path("chorus/a.age"), "/chorus/a.age");
 }
 
 // ─── step 3: the nightly upload, the memory bound, the monthly check ─────────
@@ -852,4 +846,86 @@ async fn listing_follows_every_page_and_newest_stays_newest() {
         "chorus/server-1/2026-11-05-aaaaaaaa.age",
         "the newest comes from the last page"
     );
+}
+
+// ─── what is signed is what is sent ─────────────────────────────────────────
+
+#[tokio::test]
+async fn a_key_with_reserved_characters_is_signed_as_it_is_sent() {
+    let stand = StandIn::start().await;
+    let s3 = client(&config(&stand.base), SECRET);
+    let key = "chorus/server-1/a b%c+d#e?f-é.age";
+    s3.put_object(key, b"body".to_vec(), "application/octet-stream").await.unwrap();
+    assert_eq!(s3.get_bytes(key).await.unwrap(), b"body");
+    assert!(stand.has_object(key));
+    let listed = s3.list("chorus/server-1/").await.unwrap();
+    assert!(listed.iter().any(|object| object.key == key), "{listed:?}");
+    // and the multipart path, with the same kind of key
+    let upload = s3.create_multipart(key, "application/octet-stream").await.unwrap();
+    let part = payload(2048, 5);
+    let etag = s3.upload_part(key, &upload, 1, part.clone()).await.unwrap();
+    s3.complete_multipart(key, &upload, &[(1, etag)]).await.unwrap();
+    assert_eq!(s3.get_bytes(key).await.unwrap(), part);
+}
+
+#[tokio::test]
+async fn virtual_host_addressing_works_for_every_call() {
+    let stand = StandIn::start().await;
+    stand.virtual_host("chorus-test");
+    let mut offsite = config(&stand.base);
+    offsite.path_style = false;
+    let mut s3 = client(&offsite, SECRET);
+    s3.route_via(&stand.base);
+    assert_eq!(
+        stand.virtual_authority("chorus-test"),
+        format!("chorus-test.{}", stand.base.trim_start_matches("http://"))
+    );
+    s3.put_object("chorus/v.age", b"virtual".to_vec(), "application/octet-stream").await.unwrap();
+    assert_eq!(s3.get_bytes("chorus/v.age").await.unwrap(), b"virtual");
+    s3.put_object("chorus/v.json", b"{}".to_vec(), "application/json").await.unwrap();
+    let listed = s3.list("chorus/").await.unwrap();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert_eq!(s3.newest("chorus/").await.unwrap().unwrap().key, "chorus/v.age");
+    // multipart through the bucket host too
+    let upload = s3.create_multipart("chorus/m.age", "application/octet-stream").await.unwrap();
+    let part = payload(4096, 7);
+    let etag = s3.upload_part("chorus/m.age", &upload, 1, part.clone()).await.unwrap();
+    s3.complete_multipart("chorus/m.age", &upload, &[(1, etag)]).await.unwrap();
+    assert_eq!(s3.get_bytes("chorus/m.age").await.unwrap(), part);
+}
+
+#[tokio::test]
+async fn a_skewed_date_is_refused() {
+    let stand = StandIn::start().await;
+    let authority = stand.base.trim_start_matches("http://");
+    let creds = Credentials::new(ACCESS_KEY, SECRET, None);
+    for skew in [-20 * 60 * 1000, 20 * 60 * 1000] {
+        let signed = chorus_server::offsite::sigv4::sign(
+            &chorus_server::offsite::sigv4::SignInput {
+                method: "PUT",
+                host: authority,
+                path: "/chorus-test/skew.json",
+                query: &[],
+                headers: &[],
+                payload: chorus_server::offsite::sigv4::Payload::Bytes(b"x"),
+                at_ms: chorus_server::now_ms() + skew,
+            },
+            &creds,
+            "us-east-1",
+            "s3",
+        )
+        .unwrap();
+        let header = |name: &str| signed.headers.iter().find(|(n, _)| n == name).unwrap().1.clone();
+        let response = reqwest::Client::new()
+            .put(format!("{}/chorus-test/skew.json", stand.base))
+            .header("authorization", &signed.authorization)
+            .header("x-amz-date", header("x-amz-date"))
+            .header("x-amz-content-sha256", header("x-amz-content-sha256"))
+            .body(b"x".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 403, "a {skew} ms skew must be refused");
+    }
+    assert!(stand.refused() >= 2);
 }
