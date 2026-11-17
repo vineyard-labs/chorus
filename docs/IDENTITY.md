@@ -2134,7 +2134,7 @@ through the real ingest and read paths; a passing attack is a hole. Track E took
 | 7 | **Mapping confers access only inside the account**: no other account's channel permissions, space membership or follows change; heir cards only where both ends' cards go | a53 | I3 |
 | 8 | **`one_shown` for others never moves at a switch**: directories use the lead half, follower views the revealed one | a54 | I4 |
 | 9 | **Relations are enforced**: an overseer or an excluded member can't speak in a D-098 chat; no `member_dm` ping while an excluded member is here; the other account can't learn our exclusions | a55 | I4 |
-| 10 | **Changes re-judge pending reveals** (§10.2): stricter → later, smaller or silent | a56 | I3, I4, I5 |
+| 10 | **Changes re-judge pending reveals** (§10.2): stricter → later, smaller or silent; wider (including a widened layered view, D-267) → a new fact, never sooner than its release floor | a56 | I3, I4, I5, I6 |
 | 11 | **A blend is an ordinary member** to a friend who may see it but not its parts: no surface names, counts or hints at the parts; `composition` never leaves | a57 | I5 |
 | 12 | **Loosen and widen stay inside the ceiling**, default or chosen (D-269); narrowing a part narrows the blend for everything pending | a58 | I5 |
 | 13 | **Frontstuck only at reveals**, to those who may see that member and layer; `lock` never leaves | a59 | I6 |
@@ -2155,9 +2155,13 @@ There are two paths, classified by **observable output**, not a kind-prefix matc
   notify constraints; preserve the previous due floor. An identity edit that also creates a
   new fact takes the second path too, and the stricter due time wins. Never use
   `on_policy_change` alone to publish lineage or recompute a shown half. A policy or grant change
-  that changes only a follower's layered view (D-267) re-plans it like any restriction.
+  that **narrows or revokes** what a follower's layered view (D-267) shows re-plans it like any
+  restriction; one that **widens** it (a newly granted layer, a looser announce policy) is a new
+  fact, below, never an immediate `on_policy_change` update.
 - **New fact**: remap apply/reverse/expiry, identity-derived archive/creation, `one_shown` edits
-  or condition-output changes (presence or time), composition/audience widening, and stuck transitions. Recompute
+  or condition-output changes (presence or time), composition/audience widening, a widening of
+  a follower's layered view (D-267: a grant or policy that would show a further layer or
+  member), and stuck transitions. Recompute
   the full candidate identity/front state, not `only_states = true` or an old cached base.
   Queue a **silent identity release even if no switch is pending**, with follower due floor
   `acceptance + settle + ceiling delay + applicable extra delays` (D-159 style, never `now`
@@ -2165,8 +2169,9 @@ There are two paths, classified by **observable output**, not a kind-prefix matc
   and retain that switch's ping/notify/offset constraints. A removal of access cancels grants
   immediately as today; no restriction can accelerate another fact's release. A pure lock
   (`none`↔`lock`) is own-account only; entering/leaving `stuck` is a fact. Equality compares
-  entries, states, stuck, selector manifest, directory visibility and count partition, not just
-  `Vec<Seen>`. A stuck-only change must survive no-op detection on both follower and space paths.
+  entries, the layered view (`LayeredView`, D-267), states, stuck, selector manifest, directory
+  visibility and count partition, not just `Vec<Seen>`, so a change only in the layered view is
+  never dropped as a no-op. A stuck-only change must survive no-op detection on both follower and space paths.
   A release whose flat list's subjects and layers equal those already revealed (only states,
   stuck, cards, the layered view's further layers or order, or other identity metadata change)
   is delivered like today's state-only reveal
@@ -2324,7 +2329,7 @@ and must get the same answers.
 | `tally/` | I3 | merged and split counts, closed polls final |
 | `effects/` | I4, I6 | I4 member/group rows, an uncertain row giving the same edges as a certain one (D-261), priority/off, explicit time schedules, one-N paths, reciprocal/exclusive, inseparable/templates; I6 adds blend-state ends |
 | `blend/` | I5 | composition at a time, share splits, audience narrow/widen with viewer inputs, policy tighten/loosen, attribution, overlap |
-| `presence_v2/` | I6 | v2 actions, several primaries, v1 ops on v2 fronts, pools with `layer_ids`; `view_layered` (D-267): a member in two granted layers appears in both, an ungranted layer is absent, `Someone` once per layer, the flat list unchanged |
+| `presence_v2/` | I6 | v2 actions, several primaries, v1 ops on v2 fronts, pools with `layer_ids`; `view_layered` (D-267): a member in two granted layers appears in both, an ungranted layer is absent, `Someone` once per layer, the flat list unchanged; a newly granted layer reaches the layered view only at its silent release (due ≥ acceptance + settle + ceiling delay), a narrowed grant at once, and a layered-only change is not a no-op |
 | `locks/` | I6 | the fold with locks, break flags, Replace, Undo, dormant locks |
 | `follow_layers/` | I6 | chains, closed cycles, unstable cycles (refused, held, cut), per-layer overrides and Resume |
 | `nonstandard/` | I6 | the notes |
