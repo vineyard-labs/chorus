@@ -38,7 +38,7 @@ impl TokenRecord<'_> {
 mod sealed {
     use super::TokenRecord;
     use crate::keys::crypto;
-    use crate::seal::enc::{b64, unb64};
+    use crate::seal::enc::b64;
     use crate::seal::error::Result;
 
     impl TokenRecord<'_> {
@@ -48,18 +48,28 @@ mod sealed {
             Ok(b64(&crypto::mac(kmac, &statement)))
         }
 
-        /// Whether `tag` is this record's MAC: the tag is 32 bytes or it is `bad_length`, checked
-        /// before the HMAC runs.
-        pub fn mac_verifies(&self, kmac: &[u8; crypto::KEY_LEN], account: &str, tag_b64: &str) -> Result<bool> {
+        /// Whether `tag` is this record's MAC: the statement first, then the 32-byte tag the caller
+        /// decoded, then the HMAC.
+        pub fn mac_verifies(
+            &self,
+            kmac: &[u8; crypto::KEY_LEN],
+            account: &str,
+            tag: &[u8; crypto::KEY_LEN],
+        ) -> Result<bool> {
             let statement = self.mac_statement(account)?;
-            let tag = crypto::key32(&unb64(tag_b64, "tag")?, "tag")?;
-            Ok(crypto::mac_verify(kmac, &statement, &tag))
+            Ok(crypto::mac_verify(kmac, &statement, tag))
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+
+    /// The 32 bytes of a tag the record made: `*_verifies` takes bytes, not the text, so the
+    /// caller decides the refusal order.
+    fn tag32(text: &str) -> [u8; crate::keys::crypto::KEY_LEN] {
+        crate::seal::enc::unb64_arr::<{ crate::keys::crypto::KEY_LEN }>(text, "tag").unwrap()
+    }
     use super::*;
 
     fn record() -> TokenRecord<'static> {
@@ -101,8 +111,8 @@ mod tests {
         let r = record();
         let tag = r.mac(&[3u8; 32], "acc_vayne").unwrap();
         assert_eq!(tag.len(), 43);
-        assert!(r.mac_verifies(&[3u8; 32], "acc_vayne", &tag).unwrap());
-        assert!(!TokenRecord { revoked: true, ..r }.mac_verifies(&[3u8; 32], "acc_vayne", &tag).unwrap());
-        assert!(!r.mac_verifies(&[4u8; 32], "acc_vayne", &tag).unwrap());
+        assert!(r.mac_verifies(&[3u8; 32], "acc_vayne", &tag32(&tag)).unwrap());
+        assert!(!TokenRecord { revoked: true, ..r }.mac_verifies(&[3u8; 32], "acc_vayne", &tag32(&tag)).unwrap());
+        assert!(!r.mac_verifies(&[4u8; 32], "acc_vayne", &tag32(&tag)).unwrap());
     }
 }

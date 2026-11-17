@@ -159,18 +159,17 @@ mod sealed {
             Ok(b64(&crypto::mac(kmac, &statement)))
         }
 
-        /// Whether `tag` is this record's MAC. A tag that is not base64url or not 32 bytes is an
-        /// error; a well-formed one over another statement is `false`.
+        /// Whether `tag` is this record's MAC. The statement comes first, then the tag (32 bytes
+        /// exactly, already decoded by the caller), then the key: one refusal order on both sides.
         pub fn mac_verifies(
             &self,
             kmac: &[u8; crypto::KEY_LEN],
             roster: &[RosterEntry],
             revoked: &[String],
-            tag_b64: &str,
+            tag: &[u8; crypto::KEY_LEN],
         ) -> Result<bool> {
             let statement = self.mac_statement_for(roster, revoked)?;
-            let tag = crypto::key32(&unb64(tag_b64, "tag")?, "tag")?;
-            Ok(crypto::mac_verify(kmac, &statement, &tag))
+            Ok(crypto::mac_verify(kmac, &statement, tag))
         }
 
         /// `self` or `chain`: `b64(r ‖ s)`, 86 characters, by the signing key (§4.9). The statement
@@ -183,15 +182,17 @@ mod sealed {
 
         /// Whether a signature verifies under `signing_spki`, either `s` or its negation (§4.9). A
         /// `self` signature is by the record's **own** signing key (§4.7): a valid signature by
-        /// another key is `false`, not this root's `self`. A malformed key or signature is an
-        /// error; a well-formed one over another statement is `false`.
+        /// another key is `false`, not this root's `self`. A malformed signature or a key that is
+        /// not a canonical point is an error **before** that comparison, so two bad arguments
+        /// always give the same code: the statement, then the signature, then the key, then the
+        /// comparison, then the answer.
         pub fn sig_verifies(&self, signer: Signer, signing_spki: &[u8], sig_b64: &str) -> Result<bool> {
             let statement = self.sig_statement_for(signer)?;
             let sig = crypto::signature(&unb64(sig_b64, "signature")?)?;
+            let q = crypto::public_from_spki(signing_spki)?;
             if signer == Signer::SelfKey && signing_spki != self.sign_spki {
                 return Ok(false);
             }
-            let q = crypto::public_from_spki(signing_spki)?;
             Ok(crypto::verifies(&q, &statement, &sig))
         }
     }
@@ -199,6 +200,12 @@ mod sealed {
 
 #[cfg(test)]
 mod tests {
+
+    /// The 32 bytes of a tag the record made: `*_verifies` takes bytes, not the text, so the
+    /// caller decides the refusal order.
+    fn tag32(text: &str) -> [u8; crate::keys::crypto::KEY_LEN] {
+        crate::seal::enc::unb64_arr::<{ crate::keys::crypto::KEY_LEN }>(text, "tag").unwrap()
+    }
     use super::*;
 
     /// The fixture key of `fixtures/crypto` (scalar 1) as a stand-in for any P-256 SPKI.
@@ -360,9 +367,9 @@ mod tests {
         let r = record(5, &x, &g_spki);
         let tag = r.mac(&kmac, &roster, &[]).unwrap();
         assert_eq!(tag.len(), 43);
-        assert!(r.mac_verifies(&kmac, &roster, &[], &tag).unwrap());
-        assert!(!r.mac_verifies(&[8u8; 32], &roster, &[], &tag).unwrap());
-        assert_eq!(r.mac_verifies(&kmac, &roster, &[], "not base64!").unwrap_err().code(), "bad_base64");
+        assert!(r.mac_verifies(&kmac, &roster, &[], &tag32(&tag)).unwrap());
+        assert!(!r.mac_verifies(&[8u8; 32], &roster, &[], &tag32(&tag)).unwrap());
+        assert!(!r.mac_verifies(&kmac, &roster, &[], &[0u8; 32]).unwrap());
 
         let sig = r.sign(Signer::SelfKey, &crate::keys::crypto::pkcs8(&g)).unwrap();
         assert_eq!(sig.len(), 86);

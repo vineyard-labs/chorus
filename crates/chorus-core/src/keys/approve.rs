@@ -104,7 +104,7 @@ impl ProofTag<'_> {
 mod sealed {
     use super::{ApproveTag, CODE_BYTES, ProofTag, RequestTag};
     use crate::keys::crypto;
-    use crate::seal::enc::{b64, unb64};
+    use crate::seal::enc::b64;
     use crate::seal::error::Result;
 
     /// `Ka = HKDF(a, "chorus/v1/approve")`, the key of every tag one code makes (§4.9).
@@ -117,11 +117,9 @@ mod sealed {
         b64(&crypto::mac(key, statement))
     }
 
-    /// Whether `tag` is the HMAC of `statement` under `key`. The tag's length is checked before
-    /// the HMAC, so a wrong-length tag never reaches `mac_verify`.
-    fn tag_matches(key: &[u8; crypto::KEY_LEN], statement: &[u8], tag_b64: &str) -> Result<bool> {
-        let tag = crypto::key32(&unb64(tag_b64, "tag")?, "tag")?;
-        Ok(crypto::mac_verify(key, statement, &tag))
+    /// Whether `tag` is the HMAC of `statement` under `key`, both already validated by the caller.
+    fn tag_matches(key: &[u8; crypto::KEY_LEN], statement: &[u8], tag: &[u8; crypto::KEY_LEN]) -> Result<bool> {
+        Ok(crypto::mac_verify(key, statement, tag))
     }
 
     impl ApproveTag<'_> {
@@ -132,9 +130,9 @@ mod sealed {
         }
 
         /// Whether `tag` is this device's tag under that key.
-        pub fn tag_verifies(&self, key: &[u8; crypto::KEY_LEN], tag_b64: &str) -> Result<bool> {
+        pub fn tag_verifies(&self, key: &[u8; crypto::KEY_LEN], tag: &[u8; crypto::KEY_LEN]) -> Result<bool> {
             let statement = self.statement()?;
-            tag_matches(key, &statement, tag_b64)
+            tag_matches(key, &statement, tag)
         }
 
         /// The tag under a comparison code: the statement is built (and a bad seal key refused)
@@ -144,12 +142,11 @@ mod sealed {
             Ok(tag_of(&key(code), &statement))
         }
 
-        /// Whether `tag` is this device's tag under that code: statement, then the tag's length,
-        /// then the derivation, then the HMAC.
-        pub fn verifies_with_code(&self, code: &[u8; CODE_BYTES], tag_b64: &str) -> Result<bool> {
+        /// Whether `tag` is this device's tag under that code: the statement, then the tag the
+        /// caller validated, then the derivation, then the HMAC.
+        pub fn verifies_with_code(&self, code: &[u8; CODE_BYTES], tag: &[u8; crypto::KEY_LEN]) -> Result<bool> {
             let statement = self.statement()?;
-            let tag = crypto::key32(&unb64(tag_b64, "tag")?, "tag")?;
-            Ok(crypto::mac_verify(&key(code), &statement, &tag))
+            Ok(crypto::mac_verify(&key(code), &statement, tag))
         }
     }
 
@@ -161,9 +158,9 @@ mod sealed {
         }
 
         /// Whether `tag` is this request's tag under that key.
-        pub fn tag_verifies(&self, key: &[u8; crypto::KEY_LEN], tag_b64: &str) -> Result<bool> {
+        pub fn tag_verifies(&self, key: &[u8; crypto::KEY_LEN], tag: &[u8; crypto::KEY_LEN]) -> Result<bool> {
             let statement = self.statement()?;
-            tag_matches(key, &statement, tag_b64)
+            tag_matches(key, &statement, tag)
         }
 
         /// The tag under a comparison code (see [`ApproveTag::tag_with_code`]).
@@ -173,10 +170,9 @@ mod sealed {
         }
 
         /// Whether `tag` is this request's under that code.
-        pub fn verifies_with_code(&self, code: &[u8; CODE_BYTES], tag_b64: &str) -> Result<bool> {
+        pub fn verifies_with_code(&self, code: &[u8; CODE_BYTES], tag: &[u8; crypto::KEY_LEN]) -> Result<bool> {
             let statement = self.statement()?;
-            let tag = crypto::key32(&unb64(tag_b64, "tag")?, "tag")?;
-            Ok(crypto::mac_verify(&key(code), &statement, &tag))
+            Ok(crypto::mac_verify(&key(code), &statement, tag))
         }
     }
 
@@ -188,9 +184,9 @@ mod sealed {
         }
 
         /// Whether `proof` is this approval's tag under the approved device's code's key.
-        pub fn tag_verifies(&self, key: &[u8; crypto::KEY_LEN], tag_b64: &str) -> Result<bool> {
+        pub fn tag_verifies(&self, key: &[u8; crypto::KEY_LEN], tag: &[u8; crypto::KEY_LEN]) -> Result<bool> {
             let statement = self.statement()?;
-            tag_matches(key, &statement, tag_b64)
+            tag_matches(key, &statement, tag)
         }
 
         /// The tag under a comparison code (see [`ApproveTag::tag_with_code`]).
@@ -200,10 +196,9 @@ mod sealed {
         }
 
         /// Whether `proof` is this approval's under that code.
-        pub fn verifies_with_code(&self, code: &[u8; CODE_BYTES], tag_b64: &str) -> Result<bool> {
+        pub fn verifies_with_code(&self, code: &[u8; CODE_BYTES], tag: &[u8; crypto::KEY_LEN]) -> Result<bool> {
             let statement = self.statement()?;
-            let tag = crypto::key32(&unb64(tag_b64, "tag")?, "tag")?;
-            Ok(crypto::mac_verify(&key(code), &statement, &tag))
+            Ok(crypto::mac_verify(&key(code), &statement, tag))
         }
     }
 }
@@ -213,6 +208,12 @@ pub use sealed::key;
 
 #[cfg(test)]
 mod tests {
+
+    /// The 32 bytes of a tag the record made: `*_verifies` takes bytes, not the text, so the
+    /// caller decides the refusal order.
+    fn tag32(text: &str) -> [u8; crate::keys::crypto::KEY_LEN] {
+        crate::seal::enc::unb64_arr::<{ crate::keys::crypto::KEY_LEN }>(text, "tag").unwrap()
+    }
     use super::*;
 
     fn spki() -> Vec<u8> {
@@ -275,19 +276,19 @@ mod tests {
         let approve = ApproveTag { account: "acc_vayne", device_id: "dev_new", seal_spki: &s };
         let tag = approve.tag(&ka).unwrap();
         assert_eq!(tag.len(), 43);
-        assert!(approve.tag_verifies(&ka, &tag).unwrap());
-        assert!(!approve.tag_verifies(&key(&[1u8; CODE_BYTES]), &tag).unwrap());
-        assert!(!ApproveTag { device_id: "dev_other", ..approve }.tag_verifies(&ka, &tag).unwrap());
+        assert!(approve.tag_verifies(&ka, &tag32(&tag)).unwrap());
+        assert!(!approve.tag_verifies(&key(&[1u8; CODE_BYTES]), &tag32(&tag)).unwrap());
+        assert!(!ApproveTag { device_id: "dev_other", ..approve }.tag_verifies(&ka, &tag32(&tag)).unwrap());
 
         let request = RequestTag { account: "acc_vayne", device_id: "dev_new", seal_spki: &s, holder: "acc_friend" };
         let tag = request.tag(&ka).unwrap();
-        assert!(request.tag_verifies(&ka, &tag).unwrap());
-        assert!(!RequestTag { holder: "acc_other", ..request }.tag_verifies(&ka, &tag).unwrap());
+        assert!(request.tag_verifies(&ka, &tag32(&tag)).unwrap());
+        assert!(!RequestTag { holder: "acc_other", ..request }.tag_verifies(&ka, &tag32(&tag)).unwrap());
 
         let proof =
             ProofTag { account: "acc_vayne", device_id: "dev_new", root_kid: "RK5KIDRK5KIDRK5KIDRK5K", sign_spki: &s };
         let tag = proof.tag(&ka).unwrap();
-        assert!(proof.tag_verifies(&ka, &tag).unwrap());
-        assert!(!ProofTag { root_kid: "RK6KIDRK6KIDRK6KIDRK6K", ..proof }.tag_verifies(&ka, &tag).unwrap());
+        assert!(proof.tag_verifies(&ka, &tag32(&tag)).unwrap());
+        assert!(!ProofTag { root_kid: "RK6KIDRK6KIDRK6KIDRK6K", ..proof }.tag_verifies(&ka, &tag32(&tag)).unwrap());
     }
 }

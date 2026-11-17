@@ -143,6 +143,9 @@ impl RecoverySecret<'_> {
 
     /// Read a recovery secret: the label, each length as stated, and then the end of the input. A
     /// wrong label, a truncated field or a trailing byte is `bad_input` (§4.9: decoding is strict).
+    /// The order is the one refusal order: the whole label, then each field with its own checks as
+    /// it is read (a non-canonical `sign_spki` is `bad_point` before the private half is read), so
+    /// two bad arguments always give the same code as the web's.
     pub fn decode(bytes: &[u8]) -> Result<OwnedRecoverySecret> {
         let mut r = Reader::new(bytes);
         r.label(SECRET_LABEL)?;
@@ -223,7 +226,7 @@ impl<'a> Reader<'a> {
 mod sealed {
     use super::{CODE_SECRET_LEN, RecoveryRecord, RecoverySecret};
     use crate::keys::crypto::{self, Label};
-    use crate::seal::enc::{b64, unb64};
+    use crate::seal::enc::b64;
     use crate::seal::error::Result;
 
     impl RecoveryRecord<'_> {
@@ -233,11 +236,16 @@ mod sealed {
             Ok(b64(&crypto::mac(kmac, &statement)))
         }
 
-        /// Whether `tag` is this record's MAC: 32 bytes or `bad_length`, before the HMAC.
-        pub fn mac_verifies(&self, kmac: &[u8; crypto::KEY_LEN], account: &str, tag_b64: &str) -> Result<bool> {
+        /// Whether `tag` is this record's MAC: the statement first, then the 32-byte tag the caller
+        /// decoded, then the HMAC.
+        pub fn mac_verifies(
+            &self,
+            kmac: &[u8; crypto::KEY_LEN],
+            account: &str,
+            tag: &[u8; crypto::KEY_LEN],
+        ) -> Result<bool> {
             let statement = self.mac_statement(account)?;
-            let tag = crypto::key32(&unb64(tag_b64, "tag")?, "tag")?;
-            Ok(crypto::mac_verify(kmac, &statement, &tag))
+            Ok(crypto::mac_verify(kmac, &statement, tag))
         }
     }
 
@@ -253,6 +261,12 @@ mod sealed {
 
 #[cfg(test)]
 mod tests {
+
+    /// The 32 bytes of a tag the record made: `*_verifies` takes bytes, not the text, so the
+    /// caller decides the refusal order.
+    fn tag32(text: &str) -> [u8; crate::keys::crypto::KEY_LEN] {
+        crate::seal::enc::unb64_arr::<{ crate::keys::crypto::KEY_LEN }>(text, "tag").unwrap()
+    }
     use super::*;
 
     fn spki() -> Vec<u8> {
@@ -415,10 +429,10 @@ mod tests {
         };
         let tag = r.mac(&[5u8; 32], "acc_vayne").unwrap();
         assert_eq!(tag.len(), 43);
-        assert!(r.mac_verifies(&[5u8; 32], "acc_vayne", &tag).unwrap());
+        assert!(r.mac_verifies(&[5u8; 32], "acc_vayne", &tag32(&tag)).unwrap());
         let other = vec!["acc_a".to_string(), "acc_c".to_string()];
-        assert!(!RecoveryRecord { holders: &other, ..r }.mac_verifies(&[5u8; 32], "acc_vayne", &tag).unwrap());
-        assert!(!r.mac_verifies(&[6u8; 32], "acc_vayne", &tag).unwrap());
+        assert!(!RecoveryRecord { holders: &other, ..r }.mac_verifies(&[5u8; 32], "acc_vayne", &tag32(&tag)).unwrap());
+        assert!(!r.mac_verifies(&[6u8; 32], "acc_vayne", &tag32(&tag)).unwrap());
         assert_eq!(RecoverySecret::code_key(&[1u8; 16]).len(), 32);
     }
 }

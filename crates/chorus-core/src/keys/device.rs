@@ -94,12 +94,16 @@ mod sealed {
             Ok(b64(&crypto::mac(kmac, &statement)))
         }
 
-        /// Whether `tag` is this record's MAC; a malformed or wrongly-sized tag is an error,
-        /// another statement's tag is `false`.
-        pub fn mac_verifies(&self, kmac: &[u8; crypto::KEY_LEN], account: &str, tag_b64: &str) -> Result<bool> {
+        /// Whether `tag` is this record's MAC: the statement, then the tag (32 bytes, decoded by the
+        /// caller), then the HMAC.
+        pub fn mac_verifies(
+            &self,
+            kmac: &[u8; crypto::KEY_LEN],
+            account: &str,
+            tag: &[u8; crypto::KEY_LEN],
+        ) -> Result<bool> {
             let statement = self.mac_statement(account)?;
-            let tag = crypto::key32(&unb64(tag_b64, "tag")?, "tag")?;
-            Ok(crypto::mac_verify(kmac, &statement, &tag))
+            Ok(crypto::mac_verify(kmac, &statement, tag))
         }
     }
 
@@ -113,13 +117,12 @@ mod sealed {
             Ok(b64(&crypto::mac(&key, &statement)))
         }
 
-        /// Whether `tag` is this device's link tag under that secret: the statement and the tag's
-        /// length are checked before the link key is derived.
-        pub fn tag_verifies(&self, link_secret: &[u8; LINK_SECRET_LEN], tag_b64: &str) -> Result<bool> {
+        /// Whether `tag` is this device's link tag under that secret: the statement, then the tag's
+        /// 32 bytes, then the derivation, then the HMAC.
+        pub fn tag_verifies(&self, link_secret: &[u8; LINK_SECRET_LEN], tag: &[u8; crypto::KEY_LEN]) -> Result<bool> {
             let statement = self.statement()?;
-            let tag = crypto::key32(&unb64(tag_b64, "tag")?, "tag")?;
             let key = crypto::hkdf(link_secret, Label::Link);
-            Ok(crypto::mac_verify(&key, &statement, &tag))
+            Ok(crypto::mac_verify(&key, &statement, tag))
         }
     }
 
@@ -145,6 +148,12 @@ mod sealed {
 
 #[cfg(test)]
 mod tests {
+
+    /// The 32 bytes of a tag the record made: `*_verifies` takes bytes, not the text, so the
+    /// caller decides the refusal order.
+    fn tag32(text: &str) -> [u8; crate::keys::crypto::KEY_LEN] {
+        crate::seal::enc::unb64_arr::<{ crate::keys::crypto::KEY_LEN }>(text, "tag").unwrap()
+    }
     use super::*;
 
     fn spki() -> Vec<u8> {
@@ -200,14 +209,14 @@ mod tests {
         let st = SealKeyStatement { device_id: "dev_abc", seal_spki: &key };
         let tag = st.mac(&[7u8; 32], "acc_vayne").unwrap();
         assert_eq!(tag.len(), 43);
-        assert!(st.mac_verifies(&[7u8; 32], "acc_vayne", &tag).unwrap());
-        assert!(!st.mac_verifies(&[8u8; 32], "acc_vayne", &tag).unwrap());
+        assert!(st.mac_verifies(&[7u8; 32], "acc_vayne", &tag32(&tag)).unwrap());
+        assert!(!st.mac_verifies(&[8u8; 32], "acc_vayne", &tag32(&tag)).unwrap());
 
         let t = LinkTag { account: "acc_vayne", device_id: "dev_abc", seal_spki: &key };
         let link = t.tag(&[9u8; 16]).unwrap();
         assert_eq!(link.len(), 43);
-        assert!(t.tag_verifies(&[9u8; 16], &link).unwrap());
-        assert!(!t.tag_verifies(&[10u8; 16], &link).unwrap());
+        assert!(t.tag_verifies(&[9u8; 16], &tag32(&link)).unwrap());
+        assert!(!t.tag_verifies(&[10u8; 16], &tag32(&link)).unwrap());
 
         let g = crate::keys::crypto::secret_from_scalar(&[3u8; 32]).unwrap();
         let g_spki = crate::keys::crypto::spki(&g.public_key());

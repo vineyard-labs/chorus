@@ -4,9 +4,9 @@
 // file, and refusals that only an out-of-range number shows.
 
 import { describe, expect, it } from 'vitest';
-import { b64, concat, lpText, u16be, u32be, u8, utf8 } from './bytes';
+import { b64, concat, lp, lpText, u16be, u32be, u8, unb64, utf8 } from './bytes';
 import { SealError } from './errors';
-import { codeBytes, codeText, recoveryMacStatement, recoverySecret, recoverySecretDecode, rootMacStatement } from './stage1';
+import { codeBytes, codeText, recoveryMacStatement, recoverySecret, recoverySecretDecode, rootMacStatement, sealRootSigCheck } from './stage1';
 import type { RootInput } from './stage1';
 
 /** The code the call refused with; fails the test if it did not refuse. */
@@ -187,5 +187,77 @@ describe('text that has no UTF-8', () => {
     expect(codeOf(() => recoveryMacStatement({ ...shares, threshold: 2, holders: ['acc_\ud800', 'acc_\ufffd'] }))).toBe(
       'bad_input',
     );
+  });
+});
+
+/** The code an async call refused with; fails the test if it did not refuse. */
+async function codeOfAsync(run: () => Promise<unknown>): Promise<string> {
+  try {
+    await run();
+  } catch (e) {
+    expect(e).toBeInstanceOf(SealError);
+    return (e as SealError).code;
+  }
+  throw new Error('expected a refusal, but the call succeeded');
+}
+
+const G4_SPKI =
+  'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEWRq3ceu8_W2cuQlNEGUordGmnUTCwfYn8InsWLnGGt-fTmq_DQRcDGk6PGitfJfKcr5k3vSib-zSY92YqSeA8A';
+
+/**
+ * One refusal order, as Rust's `RecoverySecret::decode` and `RootRecord::sig_verifies` have it:
+ * every public input is read and judged before a secret, and a malformed input is never answered
+ * with `false`. The barrel exports wasm's decoders, so no vector reaches these copies.
+ */
+describe('refusals come in one order', () => {
+  it('takes the whole recovery-secret label first: one byte is a truncation, not a wrong label', () => {
+    expect(codeOf(() => recoverySecretDecode(b64(new Uint8Array([1]))))).toBe('bad_length');
+    // a label with one wrong byte is a wrong label
+    const secret = unb64(recoverySecret({ account: 'a', anchor_epoch: 1, sign_spki: G5_SPKI, private_pkcs8: G5_PKCS8 }));
+    secret[0] = 'C'.charCodeAt(0);
+    expect(codeOf(() => recoverySecretDecode(b64(secret)))).toBe('bad_input');
+  });
+
+  it('checks the signing key as it reads it, before the private half and the end', () => {
+    const compressed = concat(new Uint8Array([2]), unb64(X1_SPKI).slice(27, 59));
+    const badSpki = concat(
+      utf8('chorus-recovery-key/1'),
+      u8(0),
+      lpText('acc_vayne'),
+      u32be(5),
+      lp(compressed),
+      u16be(0), // an empty private half, which would be bad_length
+      u8(0), // and a trailing byte, which would be bad_input
+    );
+    expect(codeOf(() => recoverySecretDecode(b64(badSpki)))).toBe('bad_point');
+
+    // with a canonical key the empty private half is the next refusal, before the trailing byte
+    const emptyHalf = concat(
+      utf8('chorus-recovery-key/1'),
+      u8(0),
+      lpText('acc_vayne'),
+      u32be(5),
+      lp(unb64(G5_SPKI)),
+      u16be(0),
+      u8(0),
+    );
+    expect(codeOf(() => recoverySecretDecode(b64(emptyHalf)))).toBe('bad_length');
+  });
+
+  it('refuses a malformed signature before it answers the self-key question', async () => {
+    // signing_spki is not the record's own key: the answer would be false, but the signature is
+    // not a signature at all, and Rust answers bad_signature
+    expect(
+      await codeOfAsync(() =>
+        sealRootSigCheck({ ...ROOT, signer: 'self', signing_spki: G4_SPKI, sig: b64(new Uint8Array(3)) }),
+      ),
+    ).toBe('bad_signature');
+    // and a key that is not a canonical point is bad_point, not false, for a well-formed signature
+    const otherSig = 'hWYoJZg0p6aKfwCvN8Wi_MwV1atwcxsEnNQW2D_-yVlGWUsSi2BHz0F4zgXp8Q6-Bk_D3ThoJ699miVV1zWRxQ';
+    expect(
+      await codeOfAsync(() =>
+        sealRootSigCheck({ ...ROOT, signer: 'self', signing_spki: b64(unb64(G4_SPKI).slice(0, 90)), sig: otherSig }),
+      ),
+    ).toBe('bad_point');
   });
 });

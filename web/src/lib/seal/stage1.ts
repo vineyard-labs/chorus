@@ -21,6 +21,7 @@ import {
   importSigningPublic,
   key32,
   macMatches,
+  signatureShape,
   signWith,
   sigStatement,
   verifyWith,
@@ -173,7 +174,13 @@ export function recoverySecret(o: {
   );
 }
 
-/** A recovery secret back to its four parts; a wrong label, a truncation or a trailing byte is `bad_input`. */
+/**
+ * A recovery secret back to its four parts. The refusals come in the order Rust's
+ * `RecoverySecret::decode` uses, so two simultaneous bad arguments give the same code on both
+ * sides: the whole label (a truncation inside it is `bad_length`, not a byte-by-byte `bad_input`),
+ * then each field as it is read — a non-canonical `sign_spki` is `bad_point` before the private
+ * half is read — then the end of the input, then the empty PKCS#8.
+ */
 export function recoverySecretDecode(secretB64: string): {
   account: string;
   anchor_epoch: number;
@@ -193,7 +200,9 @@ export function recoverySecretDecode(secretB64: string): {
     return (v[0] << 8) | v[1];
   };
   const label = utf8('chorus-recovery-key/1');
-  for (const want of label) if (take(1)[0] !== want) throw new SealError('bad_input');
+  // the whole label first, as Rust's `Reader::label` takes it: a cut inside it is `bad_length`
+  const got = take(label.length);
+  for (let i = 0; i < label.length; i++) if (got[i] !== label[i]) throw new SealError('bad_input');
   if (take(1)[0] !== 0) throw new SealError('bad_input');
   const accountBytes = take(len16());
   // `fromUtf8` is Rust's `from_utf8`: exact, so a leading U+FEFF stays a character (it does not
@@ -201,10 +210,11 @@ export function recoverySecretDecode(secretB64: string): {
   const account = fromUtf8(accountBytes);
   const e = take(4);
   const sign = take(len16());
+  canonicalSpki(sign); // before the private half is read: Rust checks it as it reads it
   const pkcs8 = take(len16());
-  if (at !== b.length) throw new SealError('bad_input');
-  canonicalSpki(sign);
+  // as Rust: the empty private half is refused before the end of the input is judged
   if (pkcs8.length === 0) throw new SealError('bad_length');
+  if (at !== b.length) throw new SealError('bad_input');
   return {
     account,
     // §4.9's `u32be`: the high bit is a value, not a sign, so the shift's result is made unsigned
@@ -296,11 +306,15 @@ export async function sealRootSigCheck(
 ): Promise<boolean> {
   const { purpose, e } = signerPurpose(o.signer, o.epoch);
   const statement = sigStatement(purpose, o.account, e, rootFields(o));
-  // §4.7: `self` is a signature by the record's own signing key. A valid signature by another key
-  // is not this root's `self`, so it is `false` before the key is even imported.
-  if (o.signer === 'self' && o.signing_spki !== o.sign_spki) return false;
+  // one refusal order, as Rust's `sig_verifies`: the statement, then the signature's own shape,
+  // then the key (canonical, and importable — so a point off the curve is `bad_point`), and only
+  // then the `self` rule. A malformed signature or key is never answered `false`.
+  const sig = signatureShape(unb64(o.sig));
   const key = await importSigningPublic(canonicalSpki(unb64(o.signing_spki)));
-  return verifyWith(key, statement, unb64(o.sig));
+  // §4.7: `self` is a signature by the record's own signing key, so another key — however valid
+  // its signature — is not this root's `self`
+  if (o.signer === 'self' && o.signing_spki !== o.sign_spki) return false;
+  return verifyWith(key, statement, sig);
 }
 
 /** `seal_device_mac`: the `device` MAC over the device id and the seal key's SPKI (§4.9). */

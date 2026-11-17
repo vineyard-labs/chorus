@@ -331,8 +331,6 @@ def build():
         [js(dict(ROOT, kmac=SHORT, roster=ROSTER, revoked=REVOKED))], LENGTH, error("bad_length"))
     put("root_mac_check_short_tag.json", "seal_root_mac_check",
         [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, tag=SHORT))], LENGTH, error("bad_length"))
-    # §4.9's `sorted` is by UTF-8 bytes. "\ufffd" (ef bf bd) sorts below "\U0001f600" (f0 9f 98 80);
-    # a comparison by UTF-16 code units puts the surrogate pair (d83d) first and is another MAC.
     ASTRAL = ["\U0001F600", "\uFFFD"]
     put("root_mac_astral_revoked.json", "seal_root_mac",
         [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=ASTRAL))],
@@ -568,6 +566,56 @@ def build():
     put("fingerprint.json", "seal_fingerprint", [obj(account="acc_vayne", sign_spki=G5_SPKI)],
         "the fingerprint: SHA-512 of the account and the pinned signing key, 12 groups of five digits "
         "(ENCRYPTION 4.7)", fingerprint(dict(account="acc_vayne", sign_spki=G5_SPKI)))
+    # One refusal order (§4.9 as the E2 design reads it): the statement and every public input
+    # first, then the tag, then the secret. Each of these gives two bad arguments at once, and both
+    # sides must answer the same code.
+    put("root_mac_check_bad_spki_short_kmac.json", "seal_root_mac_check",
+        [js(dict(bad, kmac=SHORT, roster=ROSTER, revoked=REVOKED, tag=tag1))],
+        "a bad statement beats a bad Kmac: the root is refused before the secret is read",
+        error("bad_point"))
+    put("root_mac_check_short_tag_short_kmac.json", "seal_root_mac_check",
+        [js(dict(ROOT, kmac=SHORT, roster=ROSTER, revoked=REVOKED, tag=SHORT))],
+        "the tag is public and comes before the secret: a short tag is bad_length, not the Kmac's",
+        error("bad_length"))
+    put("device_mac_check_bad_spki_short_kmac.json", "seal_device_mac_check",
+        [js(dict(DEVICE, seal_spki=compressed, kmac=SHORT, tag=dev_tag))],
+        "a bad seal key beats a bad Kmac on the device MAC too", error("bad_point"))
+    put("recovery_mac_check_rule_short_kmac.json", "seal_recovery_mac_check",
+        [js(dict(RECOVERY, threshold=2, kmac=SHORT, tag=rec_tag))],
+        "the record's kind rule is refused before the Kmac is read", error("bad_input"))
+    put("linked_check_bad_spki_short_secret.json", "seal_linked_check",
+        [js(dict(DEVICE, seal_spki=compressed, link_secret=SHORT_LINK, tag=link))],
+        "a bad seal key beats a short Link secret", error("bad_point"))
+    put("approve_check_bad_spki_short_code.json", "seal_approve_check",
+        [js(dict(DEVICE, seal_spki=compressed, a=SHORT_CODE, tag=approve))],
+        "a bad seal key beats a short code: the statement is built before the code is read",
+        error("bad_point"))
+    put("root_sig_check_other_key_malformed_sig.json", "seal_root_sig_check",
+        [js(dict(ROOT, signer="self", signing_spki=G4_SPKI, sig=SHORT))],
+        "a malformed signature is bad_signature even where the answer would have been false on the "
+        "signer's key", error("bad_signature"))
+    put("root_sig_check_other_key_bad_spki.json", "seal_root_sig_check",
+        [js(dict(ROOT, signer="self", signing_spki=b64(unb64(G4_SPKI)[:90]), sig=OTHER_KEY_SIG))],
+        "a key that is not a canonical point is bad_point before the signer is compared",
+        error("bad_point"))
+    put("root_sig_bad_spki_bad_pkcs8.json", "seal_root_sig",
+        [js(dict(bad, signer="self", signing_pkcs8="not base64!"))],
+        "a bad statement beats a bad private key: the statement is built before the key is parsed",
+        error("bad_point"))
+    # the recovery secret, where the label and each field are read whole before the rest
+    put("recovery_secret_decode_one_byte.json", "seal_recovery_secret_decode", [b64(b"\x01")],
+        "one byte is a truncation inside the label, so bad_length, not a byte-by-byte bad_input",
+        error("bad_length"))
+    bad_frame = (b"chorus-recovery-key/1\x00" + lpt(SECRET["account"]) + u32(SECRET["anchor_epoch"])
+                 + lp(unb64(compressed)) + u16(0) + b"\x00")
+    put("recovery_secret_decode_bad_spki_trailing.json", "seal_recovery_secret_decode", [b64(bad_frame)],
+        "a non-canonical signing key is bad_point before the end of the input is judged",
+        error("bad_point"))
+    empty_pkcs8 = recovery_secret(dict(SECRET, private_pkcs8="")) + b"\x00"
+    put("recovery_secret_decode_empty_pkcs8_trailing.json", "seal_recovery_secret_decode",
+        [b64(empty_pkcs8)],
+        "an empty private half is bad_length before the end of the input is judged",
+        error("bad_length"))
     return PUT
 
 

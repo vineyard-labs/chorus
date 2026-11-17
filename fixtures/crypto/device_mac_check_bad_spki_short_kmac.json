@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"device_id\":\"dev_new\",\"kmac\":\"AQID\",\"seal_spki\":\"Am_wO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoW\",\"tag\":\"iB2tGrM7vhWn40lMKQpaOEDQK9DFQHVpFnVfil8buQU\"}"
+  ],
+  "description": "a bad seal key beats a bad Kmac on the device MAC too",
+  "expect": {
+    "error": true,
+    "message": "bad_point"
+  },
+  "fn": "seal_device_mac_check"
+}

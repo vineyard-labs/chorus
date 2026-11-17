@@ -267,13 +267,23 @@ export async function signWith(key: CryptoKey, statement: Bytes): Promise<Bytes>
  * normalisation is needed.
  */
 export async function verifyWith(key: CryptoKey, statement: Bytes, sig: Bytes): Promise<boolean> {
-  if (sig.length !== 64) throw new SealError('bad_signature');
-  if (!inRange(sig.subarray(0, 32)) || !inRange(sig.subarray(32))) throw new SealError('bad_signature');
+  signatureShape(sig);
   try {
     return await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, sig, statement);
   } catch {
     throw new SealError('bad_signature');
   }
+}
+
+/**
+ * A signature argument's own checks, without a key: 64 bytes and `r`, `s` in `[1, n)`. Separate
+ * from [`verifyWith`] so a caller can refuse a malformed signature *before* it compares the key a
+ * statement must be signed by (the one refusal order).
+ */
+export function signatureShape(sig: Bytes): Bytes {
+  if (sig.length !== 64) throw new SealError('bad_signature');
+  if (!inRange(sig.subarray(0, 32)) || !inRange(sig.subarray(32))) throw new SealError('bad_signature');
+  return sig;
 }
 
 /** The order of P-256's base point (§4.9): `r` and `s` are in `[1, n)`. */
