@@ -68,6 +68,10 @@ impl S3 {
         }
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(30))
+            // generous for an 8 MiB part on a slow link, short enough that a stalled socket cannot
+            // hang the nightly job forever
+            .timeout(Duration::from_secs(120))
+            .read_timeout(Duration::from_secs(60))
             .user_agent(concat!("Chorus/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| S3Error::Config(format!("can't build the HTTP client: {e}")))?;
@@ -81,6 +85,20 @@ impl S3 {
             service: "s3",
             route: None,
         })
+    }
+
+    /// Rebuild the HTTP client with these timeouts; tests use short ones. Production values are set
+    /// in [`S3::new`]: 120 s for a whole request and 60 s for a read.
+    pub fn set_timeouts(&mut self, request: Duration, read: Duration) {
+        if let Ok(http) = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(request)
+            .read_timeout(read)
+            .user_agent(concat!("Chorus/", env!("CARGO_PKG_VERSION")))
+            .build()
+        {
+            self.http = http;
+        }
     }
 
     /// The credentials from the environment variables config names, else from the file it names.
@@ -290,12 +308,15 @@ impl S3 {
     pub async fn create_multipart(&self, key: &str, content_type: &str) -> Result<String, S3Error> {
         let path = self.object_path(key);
         let query = vec![("uploads".to_string(), String::new())];
-        let response = self
+        let body = self
             .with_retry(|| async {
-                self.send(Method::POST, path.clone(), query.clone(), Bytes::new(), Some(content_type), None).await
+                let response = self
+                    .send(Method::POST, path.clone(), query.clone(), Bytes::new(), Some(content_type), None)
+                    .await?;
+                // inside the retry: a connection dropped mid-answer is retried, not failed
+                response.text().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))
             })
             .await?;
-        let body = response.text().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))?;
         tag_value(&body, "UploadId").ok_or_else(|| S3Error::Xml("no UploadId in the multipart response".into()))
     }
 
@@ -407,10 +428,16 @@ impl S3 {
         self.with_retry(|| sign(path.clone())).await
     }
 
-    /// The whole object (small objects only: a manifest, a test's round trip).
+    /// The whole object (small objects only: a manifest, a test's round trip), the body read inside
+    /// the retry so a connection dropped mid-body is tried again.
     pub async fn get_bytes(&self, key: &str) -> Result<Vec<u8>, S3Error> {
-        let response = self.get(key).await?;
-        let bytes = response.bytes().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))?;
+        let path = self.object_path(key);
+        let bytes = self
+            .with_retry(|| async {
+                let response = self.send(Method::GET, path.clone(), vec![], Bytes::new(), None, None).await?;
+                response.bytes().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))
+            })
+            .await?;
         Ok(bytes.to_vec())
     }
 

@@ -1000,3 +1000,56 @@ async fn parts_are_hashed_and_the_state_file_saved_on_blocking_threads() {
     );
     assert!(offsite::State::read(&cfg).last_success.is_some());
 }
+
+// ─── timeouts, and body reads inside the retry ──────────────────────────────
+
+/// A listener that accepts connections and either never answers (the read times out) or answers with
+/// a body shorter than its Content-Length (the body read fails mid-answer). Returns the endpoint and
+/// the number of connections accepted.
+async fn stall_listener(short_body: bool) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::Ordering;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = accepted.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::Relaxed);
+            if short_body {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buffer = [0u8; 4096];
+                let _ = socket.read(&mut buffer).await;
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort").await;
+                let _ = socket.shutdown().await;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        }
+    });
+    (base, accepted)
+}
+
+#[tokio::test]
+async fn a_stalled_socket_times_out_and_is_retried() {
+    let (base, _accepted) = stall_listener(false).await;
+    let mut s3 = client(&config(&base), SECRET);
+    s3.set_timeouts(std::time::Duration::from_millis(300), std::time::Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    let error = s3.put_object("chorus/stall.json", b"x".to_vec(), "application/json").await.unwrap_err();
+    assert!(matches!(error, S3Error::Http(_)), "{error:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "the timeout fired, not a hang");
+}
+
+#[tokio::test]
+async fn a_body_dropped_mid_answer_is_retried() {
+    use std::sync::atomic::Ordering;
+    let (base, accepted) = stall_listener(true).await;
+    let s3 = client(&config(&base), SECRET);
+    let error = s3.create_multipart("chorus/dropped.age", "application/octet-stream").await.unwrap_err();
+    assert!(matches!(error, S3Error::Http(_)), "{error:?}");
+    assert!(
+        accepted.load(Ordering::Relaxed) >= 3,
+        "the body read is inside the retry: {} connections",
+        accepted.load(Ordering::Relaxed)
+    );
+}
