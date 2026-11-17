@@ -237,6 +237,103 @@ async fn upload(client: &reqwest::Client, base: &str, token: &str, bytes: &[u8])
     }
 }
 
+/// Hydrogen finding 1a: the completion check must count the completing upload's own bytes. It
+/// called `fits_uploading(.., 0, Some(&hash))`, which leaves the upload out of the reservations and
+/// adds nothing, so a quota lowered while the file was on its way was never seen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quota_lowered_during_an_upload_refuses_its_completion() {
+    let s = Server::new(quota_config(2)).await; // 2 MiB
+    let client = reqwest::Client::new();
+    let bytes = content(1024 * 1024);
+    let half = 512 * 1024;
+    let url = format!("{}/blobs/{}", s.base, hash(&bytes));
+    let first = client
+        .put(&url)
+        .bearer_auth(ALICE_TOKEN)
+        .header("content-range", format!("bytes 0-{}/{total}", half - 1, total = bytes.len()))
+        .header("content-type", "application/octet-stream")
+        .body(bytes[..half].to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 202, "a 1 MiB upload may start under a 2 MiB quota");
+    accounts::set_quota(&s.conn(), ALICE, Some(700 * 1024), chorus_server::now_ms()).unwrap();
+    let second = client
+        .put(&url)
+        .bearer_auth(ALICE_TOKEN)
+        .header("content-range", format!("bytes {half}-{}/{total}", bytes.len() - 1, total = bytes.len()))
+        .header("content-type", "application/octet-stream")
+        .body(bytes[half..].to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 507, "the full size no longer fits the lowered quota");
+    assert_eq!(second.json::<Value>().await.unwrap()["error"]["code"], "quota");
+    assert_eq!(s.usage(ALICE), (0, 0), "nothing is stored");
+    let rows: i64 = s.conn().query_row("SELECT count(*) FROM blob", [], |r| r.get(0)).unwrap();
+    assert_eq!(rows, 0, "the partial and its reservation are gone");
+    // raised again, the same bytes go through from the start
+    accounts::set_quota(&s.conn(), ALICE, Some(2 * 1024 * 1024), chorus_server::now_ms()).unwrap();
+    assert_eq!(upload(&client, &s.base, ALICE_TOKEN, &bytes).await.status(), 201);
+    s.state.shutdown();
+}
+
+/// Hydrogen finding 1b: `prove` may not treat a reservation as free space. Alice starts a 1 MiB
+/// upload (1 MiB reserved), then proves Bob's stored 1 MiB file: that is 2 MiB for a 1 MiB quota, so
+/// the proof is refused. It used `fits` (stored files only), and completion used `add = 0`, so the
+/// pair stored 2 MiB on a 1 MiB quota.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proving_a_file_cannot_spend_the_bytes_an_upload_reserves() {
+    let s = Server::new(quota_config(1)).await; // 1 MiB per account
+    let client = reqwest::Client::new();
+    accounts::set_quota(&s.conn(), BOB, Some(2 * 1024 * 1024), chorus_server::now_ms()).unwrap();
+    let bobs = content(1024 * 1024);
+    assert_eq!(upload(&client, &s.base, BOB_TOKEN, &bobs).await.status(), 201, "Bob stores it");
+
+    let mut mine = content(1024 * 1024);
+    mine[0] ^= 0xff; // the same size, different bytes
+    let half = 512 * 1024;
+    let url = format!("{}/blobs/{}", s.base, hash(&mine));
+    let first = client
+        .put(&url)
+        .bearer_auth(ALICE_TOKEN)
+        .header("content-range", format!("bytes 0-{}/{total}", half - 1, total = mine.len()))
+        .header("content-type", "application/octet-stream")
+        .body(mine[..half].to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 202, "Alice's own upload starts: 1 MiB reserved");
+
+    // Proving Bob's file would add its 1 MiB on top of the reservation she already holds.
+    let prove = client
+        .put(format!("{}/blobs/{}", s.base, hash(&bobs)))
+        .bearer_auth(ALICE_TOKEN)
+        .header("content-range", format!("bytes 0-{}/{total}", bobs.len() - 1, total = bobs.len()))
+        .header("content-type", "application/octet-stream")
+        .body(bobs.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prove.status(), 507, "the proof plus her reservation is over the quota");
+    assert_eq!(prove.json::<Value>().await.unwrap()["error"]["code"], "quota");
+    assert_eq!(s.usage(ALICE), (0, 0), "the refused proof charged nothing");
+
+    // Her own upload, finished, fits exactly - and never more than the quota.
+    let second = client
+        .put(&url)
+        .bearer_auth(ALICE_TOKEN)
+        .header("content-range", format!("bytes {half}-{}/{total}", mine.len() - 1, total = mine.len()))
+        .header("content-type", "application/octet-stream")
+        .body(mine[half..].to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 201);
+    assert!(s.usage(ALICE).0 <= 1024 * 1024, "stored {} bytes on a 1 MiB quota", s.usage(ALICE).0);
+    s.state.shutdown();
+}
+
 fn quota_config(mb: u64) -> Config {
     let mut cfg = Config::default();
     cfg.limits.blob_quota_mb = mb;
@@ -284,8 +381,8 @@ async fn abandoned_first_chunks_stop_at_the_quota() {
     s.state.shutdown();
 }
 
-/// The completion path and the reservation do not double-charge a file, and a lowered quota is
-/// checked against stored files only.
+/// The completion path and the reservation do not double-charge a file, and a lowered quota does
+/// not touch files already stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_completed_upload_frees_its_reservation_and_counts_once() {
     let s = Server::new(quota_config(0)).await; // no limit for the account: set per account below

@@ -526,6 +526,16 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   reverted (the dependent shares the first batch with its parent and goes first; the clocks come
   out equal-or-older).
 
+- One quota sum (Hydrogen's finding 1 on the operator commits): every point that adds bytes to an
+  account asks `accounts::fits_uploading`, which is `usage + the declared bytes of the account's
+  *other* uploads in progress + the bytes being added <= limit`. The first chunk passes the upload's
+  own total with `except = None` (nothing is reserved yet); completion passes the total with
+  `Some(&hash)` so its own reservation is not counted twice; `prove` passes the stored size with all
+  reservations counted. The completion call used `add = 0` and excluded the completing upload, so a
+  quota lowered mid-upload passed and a proof followed by finishing an upload stored twice the
+  limit. Tests: `tests/operator.rs` `a_quota_lowered_during_an_upload_refuses_its_completion` and
+  `proving_a_file_cannot_spend_the_bytes_an_upload_reserves`, both failing on the previous commit.
+
 - G3b 5b.4 (review of `f15d9fda`): **the lane bounds and the off-worker property are tested.**
   `app::work::tests::the_three_lanes_are_bounded_as_designed` asserts all three (Read two, Write one,
   Catch-up one) rather than only the catch-up lane, so deleting a bound fails a test.

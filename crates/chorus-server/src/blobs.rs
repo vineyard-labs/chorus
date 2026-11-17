@@ -387,12 +387,14 @@ pub async fn put_blob(
                     }
                     // proving it holds someone else's file makes it the caller's file too (it may then
                     // name it in its own ops), so it is charged at the stored size — at the first chunk,
-                    // and again where that proof completes
-                    if !crate::accounts::fits(&conn, &s.cfg, &me.account_id, r.size).map_err(internal)? {
+                    // and again where that proof completes. The size is added on top of every upload
+                    // still in progress: a reservation is bytes this account will store, so a proof
+                    // must not be allowed to spend them twice (D-167 finding 1).
+                    if !crate::accounts::fits_uploading(&conn, &s.cfg, &me.account_id, r.size, None).map_err(internal)? {
                         return Err(quota());
                     }
                     if end + 1 == total
-                        && !crate::accounts::fits(&conn, &s.cfg, &me.account_id, r.size).map_err(internal)?
+                        && !crate::accounts::fits_uploading(&conn, &s.cfg, &me.account_id, r.size, None).map_err(internal)?
                     {
                         return Err(quota());
                     }
@@ -475,9 +477,11 @@ pub async fn put_blob(
             return Err(bad("hash_mismatch"));
         }
         // D-167 once more, now that the size is final: a quota lowered while this upload ran, or two
-        // uploads that each started under the limit. The partial is not a stored file — it is removed
-        // and the account is told why — and nothing else is touched.
-        if !crate::accounts::fits_uploading(&conn, &s.cfg, &me.account_id, 0, Some(&hash)).map_err(internal)? {
+        // uploads that each started under the limit. These bytes become a stored file, so they are
+        // added in full (`total`); `Some(&hash)` takes this upload's own reservation out of the other
+        // half of the sum, or they would be charged twice. The partial is not a stored file — it is
+        // removed and the account is told why — and nothing else is touched.
+        if !crate::accounts::fits_uploading(&conn, &s.cfg, &me.account_id, total, Some(&hash)).map_err(internal)? {
             let _ = fs::remove_file(&part);
             conn.execute("DELETE FROM blob WHERE hash = ?1 AND is_complete = 0", [&hash]).map_err(internal)?;
             return Err(quota());
