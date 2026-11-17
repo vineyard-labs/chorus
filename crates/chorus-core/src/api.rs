@@ -757,13 +757,21 @@ fn op_and_payload(json: &str) -> Result<(Value, Value), String> {
     Ok((o, payload))
 }
 
-/// The `created` argument of plan/open: the creating op's payload for an edit, or `None`.
-fn created_payload(json: &str) -> Result<Option<Value>, String> {
+/// The `created` argument of plan/open: the op that created the item an edit changes, as
+/// `{"account_id": "<the creating op's account>", "payload": {…}}` (§3.3), or `None`. The account
+/// is not necessarily the editing op's; a bare payload is refused, because that would silently
+/// bind the editor's account.
+fn created_op(json: &str) -> Result<Option<(Option<String>, Value)>, String> {
     match json.trim() {
         "" | "{}" | "null" => Ok(None),
         text => {
             let v: Value = serde_json::from_str(text).map_err(|_| bad_input())?;
-            if v.is_object() { Ok(Some(v)) } else { Err(bad_input()) }
+            let account = v.get("account_id").and_then(Value::as_str).map(str::to_string);
+            let payload = v.get("payload").cloned().ok_or_else(bad_input)?;
+            if !payload.is_object() {
+                return Err(bad_input());
+            }
+            Ok(Some((account, payload)))
         }
     }
 }
@@ -805,7 +813,10 @@ fn slot_json(slot: &crate::seal::op::Slot) -> Value {
 pub fn seal_op_plan(op_json: &str, created_json: &str) -> Result<String, String> {
     let (o, payload) = op_and_payload(op_json)?;
     let kind = class_kind(&o)?.to_string();
-    let created = created_payload(created_json)?;
+    let created = created_op(created_json)?;
+    let creator = created
+        .as_ref()
+        .map(|(account, payload)| crate::seal::classes::Created { account_id: account.as_deref(), payload });
     let parts = crate::seal::classes::OpParts {
         kind: &kind,
         scope: o.get("scope").and_then(Value::as_str),
@@ -813,7 +824,7 @@ pub fn seal_op_plan(op_json: &str, created_json: &str) -> Result<String, String>
         account_id: o.get("account_id").and_then(Value::as_str),
         payload: &payload,
     };
-    let slots = crate::seal::op::plan(parts, created.as_ref()).map_err(|_| bad_input())?;
+    let slots = crate::seal::op::plan(parts, creator).map_err(|_| bad_input())?;
     Ok(js(&slots.iter().map(slot_json).collect::<Vec<_>>()))
 }
 
@@ -844,7 +855,10 @@ pub fn seal_op_open(op_json: &str, created_json: &str, keys_json: &str) -> Resul
     use std::collections::BTreeMap;
     let (o, payload) = op_and_payload(op_json)?;
     let kind = class_kind(&o)?.to_string();
-    let created = created_payload(created_json)?;
+    let created = created_op(created_json)?;
+    let creator = created
+        .as_ref()
+        .map(|(account, payload)| crate::seal::classes::Created { account_id: account.as_deref(), payload });
     let keys: Value = serde_json::from_str(keys_json).map_err(|_| bad_input())?;
     let map = keys.as_object().ok_or_else(bad_input)?;
     let mut held: BTreeMap<String, Vec<[u8; 32]>> = BTreeMap::new();
@@ -868,7 +882,7 @@ pub fn seal_op_open(op_json: &str, created_json: &str, keys_json: &str) -> Resul
         let named = field.map(|f| format!("{name}:{f}"));
         named.as_ref().and_then(|n| held.get(n)).or_else(|| held.get(name)).cloned().unwrap_or_default()
     };
-    match crate::seal::op::open(parts, created.as_ref(), resolve) {
+    match crate::seal::op::open(parts, creator, resolve) {
         Ok(opened) => Ok(js(&serde_json::json!({"ok": true, "op": with_payload(&o, opened)}))),
         Err(failures) => {
             let failures: Vec<Value> =
@@ -957,28 +971,23 @@ pub fn seal_coordinates(op_json: &str, path: &str) -> Result<String, String> {
 }
 
 /// The plain values the envelope at `path` binds, in §3.3's order, as `[[name, value], …]` with
-/// values as JSON. `created_json` is the creating op's payload for an edit (`message.edit`,
-/// `post.edit`, `attachment.set`), or empty/`{}`/`null` when the op binds its own payload.
+/// values as JSON. `created_json` is the op that created the item for an edit (`message.edit`,
+/// `post.edit`, `attachment.set`), as `{"account_id": …, "payload": {…}}`, or empty/`{}`/`null`
+/// when the op binds its own payload.
 pub fn seal_bound(op_json: &str, path: &str, created_json: &str) -> Result<String, String> {
     let o = class_op(op_json)?;
     let kind = class_kind(&o)?;
     let payload = o.get("payload").cloned().unwrap_or(Value::Null);
-    let created = match created_json.trim() {
-        "" | "{}" | "null" => None,
-        text => {
-            let v: Value = serde_json::from_str(text).map_err(|_| bad_input())?;
-            if !v.is_object() {
-                return Err(bad_input());
-            }
-            Some(v)
-        }
-    };
+    let created = created_op(created_json)?;
+    let creator = created
+        .as_ref()
+        .map(|(account, payload)| crate::seal::classes::Created { account_id: account.as_deref(), payload });
     let bound = crate::seal::classes::bound_values_opt(
         kind,
         o.get("account_id").and_then(Value::as_str),
         &payload,
         path,
-        created.as_ref(),
+        creator,
     )
     .map_err(|_| bad_input())?;
     let rows: Vec<Value> = bound

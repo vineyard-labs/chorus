@@ -1264,12 +1264,27 @@ pub fn coordinates(op: OpParts<'_>, path: &str) -> Result<OwnedCoordinates, Stri
 
 // ─── bound values (§3.3) ─────────────────────────────────────────────────────
 
+/// The op that created the item an edit changes (§3.3): its account id — the row's `account_id`,
+/// which is not necessarily the editing op's — and its payload, whose values the edit's envelopes
+/// bind. A caller passes it whenever it plans or opens an edit.
+#[derive(Clone, Copy, Debug)]
+pub struct Created<'a> {
+    pub account_id: Option<&'a str>,
+    pub payload: &'a Value,
+}
+
+/// Whether this op revises an item rather than creating one: its envelopes bind the creating op's
+/// values, not its own (§3.3).
+fn edits_an_item(kind: &str) -> bool {
+    matches!(kind, "message.edit" | "post.edit" | "attachment.set")
+}
+
 /// The payload whose values an op's envelopes bind (§3.3): for an edit, the creating op's payload
 /// the caller supplied; otherwise the op's own.
-fn binding_payload<'a>(kind: &str, payload: &'a Value, created: Option<&'a Value>) -> &'a Value {
-    match kind {
-        "message.edit" | "post.edit" | "attachment.set" => created.unwrap_or(payload),
-        _ => payload,
+fn binding_payload<'a>(kind: &str, payload: &'a Value, created: Option<&'a Created<'a>>) -> &'a Value {
+    match edits_an_item(kind) {
+        true => created.map_or(payload, |c| c.payload),
+        false => payload,
     }
 }
 
@@ -1291,18 +1306,23 @@ fn element_index<'a>(path: &'a str, array: &str) -> Option<&'a str> {
 }
 
 /// The plain values a sealed value binds, in §3.3's order, as `(name, canonical JSON text)` pairs
-/// for [`ad::ad`]. `created` is the creating op's payload for an edit: during E1 only
+/// for [`ad::ad`]. `created` is the op that created the item for an edit: during E1 only
 /// `message.edit`, `post.edit` and `attachment.set` bind anything, and §3.3 says an edit's
-/// envelopes bind the item's values, so the caller supplies that op's payload. Pass `None` when
-/// the op binds its own payload.
+/// envelopes bind the item's values — including its `account`, which is the creating op's, even
+/// when another account makes the edit. Pass `None` when the op binds its own payload.
 pub fn bound_values_opt(
     kind: &str,
     account_id: Option<&str>,
     payload: &Value,
     path: &str,
-    created: Option<&Value>,
+    created: Option<Created<'_>>,
 ) -> Result<Vec<(String, String)>, String> {
-    let source = binding_payload(kind, payload, created);
+    let source = binding_payload(kind, payload, created.as_ref());
+    // §3.3: "account is the account id of the op that created the item", not the edit's
+    let account_id = match (edits_an_item(kind), created) {
+        (true, Some(created)) => created.account_id,
+        _ => account_id,
+    };
     let account = account_id.map_or_else(|| "null".to_string(), |a| super::envelope::canonical(&Value::from(a)));
     let mut bound: Vec<(String, String)> = Vec::new();
     let table = match kind {
@@ -2606,12 +2626,14 @@ mod tests {
         assert!(bound_values("front.switch", Some("acc"), &note, "note").unwrap().is_empty());
     }
 
-    /// §3.3: an edit's envelopes bind the values of the item it edits, which the caller supplies.
+    /// §3.3: an edit's envelopes bind the values of the item it edits — and its `account` is the
+    /// creating op's, even when another account makes the edit.
     #[test]
     fn an_edit_binds_the_created_items_values() {
         let created = json!({"channel_id":"ch1","authors":["m1"],"attachments":["a1"],"text":"hi"});
         let edit = json!({"message_id":"msg1","text":"hi!","entities":[],"segments":[]});
-        let bound = bound_values_opt("message.edit", Some("acc"), &edit, "text", Some(&created)).unwrap();
+        let creator = Created { account_id: Some("acc"), payload: &created };
+        let bound = bound_values_opt("message.edit", Some("acc"), &edit, "text", Some(creator)).unwrap();
         assert_eq!(
             bound,
             vec![
@@ -2621,19 +2643,24 @@ mod tests {
                 ("attachments".to_string(), "[\"a1\"]".to_string()),
             ]
         );
+        // an edit by another account (a co-owner, an admin) still binds the item's account
+        let bound = bound_values_opt("message.edit", Some("other"), &edit, "text", Some(creator)).unwrap();
+        assert_eq!(bound[0], ("account".to_string(), "\"acc\"".to_string()));
         // without it the values are the edit's own, which is not what the creating op bound
         let alone = bound_values("message.edit", Some("acc"), &edit, "text").unwrap();
         assert_eq!(alone[1], ("channel_id".to_string(), "null".to_string()));
 
         let file = json!({"blob_hash":"h1","size":12});
         let set = json!({"alt_text":"A lamp","is_spoiler":false});
-        let bound = bound_values_opt("attachment.set", Some("acc"), &set, "alt_text", Some(&file)).unwrap();
+        let creator = Created { account_id: Some("acc"), payload: &file };
+        let bound = bound_values_opt("attachment.set", Some("acc"), &set, "alt_text", Some(creator)).unwrap();
         assert_eq!(bound[1], ("blob_hash".to_string(), "\"h1\"".to_string()));
         assert_eq!(bound[3], ("size".to_string(), "12".to_string()));
 
         let post = json!({"authors":["m1"],"attachments":[],"text":"hi"});
         let edited = json!({"post_id":"pst1","title":"t","text":"hi again","entities":[],"tags":[]});
-        let bound = bound_values_opt("post.edit", Some("acc"), &edited, "title", Some(&post)).unwrap();
+        let creator = Created { account_id: Some("acc"), payload: &post };
+        let bound = bound_values_opt("post.edit", Some("acc"), &edited, "title", Some(creator)).unwrap();
         assert_eq!(bound[1], ("authors".to_string(), "[\"m1\"]".to_string()));
     }
 }

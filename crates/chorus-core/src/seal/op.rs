@@ -65,9 +65,9 @@ fn present<'a>(kind: &str, classified: &classes::Classified, payload: &'a Value)
     Ok(out)
 }
 
-/// What to seal in this op: a slot for every sealed path present (§3.3). `created` is the creating
-/// op's payload for an edit, whose values its envelopes bind ([`classes::bound_values_opt`]).
-pub fn plan(op: OpParts<'_>, created: Option<&Value>) -> Result<Vec<Slot>, String> {
+/// What to seal in this op: a slot for every sealed path present (§3.3). `created` is the op that
+/// created the item for an edit, whose values its envelopes bind ([`classes::bound_values_opt`]).
+pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Vec<Slot>, String> {
     let classified = classes::classify(op.kind, op.payload)?;
     let mut slots = Vec::with_capacity(classified.sealed.len());
     for sealed in present(op.kind, &classified, op.payload)? {
@@ -122,7 +122,7 @@ pub fn finish(kind: &str, payload: &Value, sealed: &[(String, Value)]) -> Result
 #[cfg(feature = "seal")]
 pub fn open(
     op: OpParts<'_>,
-    created: Option<&Value>,
+    created: Option<classes::Created<'_>>,
     resolve: impl Fn(KeyRule, Option<&'static str>, &[[u8; envelope::KID_LEN]]) -> Vec<[u8; 32]>,
 ) -> Result<Value, Vec<(String, &'static str)>> {
     let classified = match classes::classify(op.kind, op.payload) {
@@ -138,7 +138,7 @@ pub fn open(
 fn open_classified(
     op: OpParts<'_>,
     classified: &classes::Classified,
-    created: Option<&Value>,
+    created: Option<classes::Created<'_>>,
     resolve: impl Fn(KeyRule, Option<&'static str>, &[[u8; envelope::KID_LEN]]) -> Vec<[u8; 32]>,
 ) -> Result<Value, Vec<(String, &'static str)>> {
     let mut failures: Vec<(String, &'static str)> = Vec::new();
@@ -512,17 +512,41 @@ mod tests {
     #[test]
     fn an_edit_binds_the_creating_op() {
         let created = json!({"channel_id":"ch1","authors":["m1"],"attachments":["a1"],"text":"hi","entities":[]});
+        let creator = classes::Created { account_id: Some("acc"), payload: &created };
         let edit = json!({"message_id":"msg1","text":"hi!","entities":[]});
-        let slots = plan(parts("message.edit", "space:s1", Some("msg1"), &edit), Some(&created)).unwrap();
+        let slots = plan(parts("message.edit", "space:s1", Some("msg1"), &edit), Some(creator)).unwrap();
         let bound: Vec<&str> = slots[0].bound.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(bound, vec!["account", "channel_id", "authors", "attachments"]);
         let sealed = finish("message.edit", &edit, &seal_all(&slots)).unwrap();
-        // opened with the same created payload
+        // opened with the same created op
         let opened =
-            open(parts("message.edit", "space:s1", Some("msg1"), &sealed), Some(&created), resolve_all).unwrap();
+            open(parts("message.edit", "space:s1", Some("msg1"), &sealed), Some(creator), resolve_all).unwrap();
         assert_eq!(opened, edit);
         // without it the AD differs, so the value does not open
         let failures = open(parts("message.edit", "space:s1", Some("msg1"), &sealed), None, resolve_all).unwrap_err();
+        assert_eq!(failures.len(), 2);
+        assert!(failures.iter().all(|(_, code)| *code == "open_failed"), "{failures:?}");
+    }
+
+    /// §3.3: an edit's envelopes bind the account of the op that *created* the item, not the
+    /// editing op's. An edit by another account seals with the creator's binding and opens with it
+    /// again; binding the editor's account instead would leave the value unopenable.
+    #[test]
+    fn an_edit_by_another_account_keeps_the_creators_binding() {
+        let created = json!({"channel_id":"ch1","authors":["m1"],"attachments":[],"text":"hi","entities":[]});
+        let creator = classes::Created { account_id: Some("acc_creator"), payload: &created };
+        let edit = json!({"message_id":"msg1","text":"edited by the co-owner","entities":[]});
+        let editor = parts("message.edit", "space:s1", Some("msg1"), &edit);
+        let slots = plan(editor, Some(creator)).unwrap();
+        assert_eq!(slots[0].bound[0], ("account".to_string(), "\"acc_creator\"".to_string()));
+        let sealed = finish("message.edit", &edit, &seal_all(&slots)).unwrap();
+        let sealed_parts = parts("message.edit", "space:s1", Some("msg1"), &sealed);
+        let opened = open(sealed_parts, Some(creator), resolve_all).unwrap();
+        assert_eq!(opened, edit);
+        // the editor's own account is not the binding: opening with the edit's account as creator
+        // fails
+        let wrong = classes::Created { account_id: Some("acc"), payload: &created };
+        let failures = open(sealed_parts, Some(wrong), resolve_all).unwrap_err();
         assert_eq!(failures.len(), 2);
         assert!(failures.iter().all(|(_, code)| *code == "open_failed"), "{failures:?}");
     }

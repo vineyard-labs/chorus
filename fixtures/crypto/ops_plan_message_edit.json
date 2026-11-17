@@ -1,7 +1,7 @@
 {
   "args": [
     "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.edit\",\"payload\":{\"entities\":[],\"message_id\":\"msg_1\",\"text\":\"Morning, all!\"},\"scope\":\"space:spc_lanterns\"}",
-    "{\"attachments\":[\"att_1\"],\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"text\":\"Morning\"}"
+    "{\"account_id\":\"acc_vayne\",\"payload\":{\"attachments\":[\"att_1\"],\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"text\":\"Morning\"}}"
   ],
   "description": "an edit, whose envelope binds the values of the message it edits — what to seal, with each value's associated data and padded plaintext (ENCRYPTION 3.3, 3.4)",
   "expect": [
