@@ -255,7 +255,7 @@ pub struct Resolution {
 | 1 Lineage | `lineage::resolve(l: &Lineage, id: &str, written_at: i64, at: i64, reading: Reading) -> Heirs` | remaps | what a recorded id reads as at `at` | server, devices |
 | 2 Presence | `presence::resolve(system: &front_system::System, follow: &LayerFollow, locks: &Locks, limit: u8) -> Settle<Fronts>`, passed `cfg.layer_follow`, `cfg.locks`, `cfg.limit` | fronts, layers, follow links, locks | each front's effective entries, purpose pools incl. `access`, issues | server, devices |
 | 3 Expansion | `expand::counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted>`; for other accounts `expand::one_shown_external(r: &Released, surface: Surface) -> BTreeSet<String>` | stage 2, relations, compositions, stage 1 for every end; a viewer's released revision | edge graph per effect, `here`, `shown`, `present`, own `one_shown` choices per front and for lists; one viewer's suppressed set per surface | server, devices |
-| 4 Access | `access::chat(cfg, c: &Counted, chats: &Chats, channel: &str, reader: Option<&str>) -> ChatAccess`; `access::may_speak(cfg, c, chats, channel, member) -> bool`; `access::side(cfg, c, speakers: &[String]) -> BTreeSet<String>`; `access::profile_posts(cfg, c, member) -> Vec<String>`; `access::audience(cfg, c, listed: &[String]) -> Vec<String>` (D-265: lineage-read `listed`, then everyone reaching one of them through `see_messages`) | stage 3, chat lists, exclusions | visibility, kept set, speakers, side, profile authors | server, devices |
+| 4 Access | `access::chat(cfg, c: &Counted, chats: &Chats, channel: &str, reader: Option<&str>) -> ChatAccess`; `access::may_speak(cfg, c, chats, channel, member) -> bool`; `access::side(cfg, c, speakers: &[String]) -> BTreeSet<String>`; `access::profile_posts(cfg, c, member) -> Vec<String>`; `access::audience(cfg, c, listed: Option<&[String]>) -> Readers` (D-265: lineage-read `listed`, then everyone reaching one of them through `see_messages`) | stage 3, chat lists, exclusions | visibility, kept set, speakers, side, profile authors | server, devices |
 | 5 Views | `view::apply(rules: &[view::Rule], target: view::Target, items: &[view::Item], ctx: &view::Ctx) -> Vec<view::Outcome>` | stage 4's allowed items, rules | shown / hidden / folded, with reasons | devices only |
 
 ```rust
@@ -291,6 +291,12 @@ pub enum Surface<'a> {
     Reveal { front: &'a str, candidates: &'a [notify::Seen] }, // the front being revealed and its planned view, after the ceiling
     Directory { open: &'a [String] },           // a directory or profile: the members otherwise open to the viewer
 }
+
+/// Who a message's `members` audience is for (D-265). `Any` only when the message has no `members`
+/// audience (`listed` is None). A `members` audience always gives `Only`, even when it reads as
+/// nobody (every listed member ended, or a stored empty list, which today shows to nobody):
+/// an empty `Only` is "restricted to nobody", never "unrestricted".
+pub enum Readers { Any, Only(Vec<String>) }
 
 pub struct ChatAccess {
     pub visible: bool,
@@ -842,7 +848,7 @@ rewritten: every reference keeps the id it was written with and is read through 
 | --- | --- | --- | --- |
 | Chat lists `member_ids` (D-097, D-098, D-110) | yes | Current | heirs see the chat, may speak where the list allows; dormant and unknown keep it; ended → §4.5 |
 | Chat exclusions (§5.7) | yes | Current | an ended member's exclusion drops |
-| Message-level `members` audiences | yes, the list only | Current | still matched against recorded presence; widened only by `see_messages` edges toward a listed member (D-265), never by `see` or `present` |
+| Message-level `members` audiences | yes, the list only | Current | still matched against recorded presence; widened only by `see_messages` edges toward a listed member (D-265), never by `see` or `present`; a list whose members all ended reads as nobody (`Readers::Only([])`), never as unrestricted |
 | Relation ends | yes | Current | an end resolving to nobody makes the row inactive (listed in the preview); never the maintainer |
 | Composition parts | for time and overlap only | Current | attribution and the overlap prompt read heirs (§6.5); a blend's audience and announce operands are its recorded parts, never heirs, as `visibility` and `notify_policy` never move (§6.4); never the maintainer |
 | Group membership (effects: `@group`, Contains parts, chats listing a subsystem) | yes | Current | the preview offers to add heirs to the groups for display and D-126 handle paths (real ops) |
@@ -1168,7 +1174,7 @@ At time `at`:
    - `posts`: a profile M lists posts by everyone M reaches.
    - `see_messages` (D-265): a message whose `members` audience lists L (lineage-read) is also
      for everyone who reaches some member of L by these edges, `access::audience`, in L's order
-     then canonical order. It shows while any of them is in the recorded front or co-conscious,
+     then canonical order, returned as `Readers::Only` (empty when L reads as nobody; §1.3). It shows while any of them is in the recorded front or co-conscious,
      the same match as today; exclusions do not apply (an audience is not a chat).
    - `inseparable`: classes of the undirected closure.
    - `listed`: direct edges only.
@@ -2322,7 +2328,7 @@ and must get the same answers.
 | Folder | Slice | Covers |
 | --- | --- | --- |
 | `contains/` | I1 | the cases of `fixtures/ui_chat_visible.json` and `fixtures/ui_search_subsystems.json` through stage 4 with the same answers; D-110 recursion, never upward, archived parts out; pref/row fallback by HLC; each switch on alone |
-| `access/` | I1, I3, I4 | I1 containment kept/speaker/side/profile answers; I1 `identity.fronting_layers` (D-260): absent equals today, a value omitting `front` or `cocon` sets `ident1` while `[front, cocon, present]` and null set no level (§11.1), `[front]` drops a co-conscious member from `fronting`, the `chat_alerts` default and `access`, an explicit `purpose_layers.chat_alerts` still wins, `[front, present]` counts a Present member; I3 lineage and closed_for_us; I4 general effects/exclusions, `see_messages` widening a `members` audience (and `see` never doing so), hard in D-098 chats and D-264 space chats (§12.2's s1), soft in internal chats; member audiences never relation-expanded |
+| `access/` | I1, I3, I4 | I1 containment kept/speaker/side/profile answers; I1 `identity.fronting_layers` (D-260): absent equals today, a value omitting `front` or `cocon` sets `ident1` while `[front, cocon, present]` and null set no level (§11.1), `[front]` drops a co-conscious member from `fronting`, the `chat_alerts` default and `access`, an explicit `purpose_layers.chat_alerts` still wins, `[front, present]` counts a Present member; I3 lineage and closed_for_us; I4 general effects/exclusions, `see_messages` widening a `members` audience (and `see` never doing so); `access::audience` (D-265): no `members` audience → `Readers::Any`, a stored `[A]` with A ended by a remap → `Readers::Only([])` and the message shows to nobody (never unrestricted), a stored `[]` → `Readers::Only([])` as today, hard in D-098 chats and D-264 space chats (§12.2's s1), soft in internal chats; member audiences never relation-expanded |
 | `held/` | I2, I3, I6 | I2 generic prefix/resolution/Trash fixtures on v1 inputs; `erase` (D-262): a held-then-discarded switch is purged, a once-applied one, a retracted "up to" switch and a lineage-held previously folded switch are refused; I3 lineage/late-remap cases; I6 real clash, lock, batch and turn-on cases (§8.2); finality under later corrections |
 | `lineage/` | I3 | modes, `past`, swaps, shifts, `until_at` (D-270: Record keeps epoch records after it, Current expires, §4.2's example), reversal, `recorded_as`, epochs, concurrent remaps |
 | `remap_preview/` | I3, I4, I6 | I3 gains/losses/dangling/counts/handles and existing Contains/front-level conflicts; I4 adds general effects; I6 adds mixed graph rounds, each only once implemented |
