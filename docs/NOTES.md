@@ -1936,3 +1936,27 @@ must have the producer's length and hash) catches a dropped or duplicated chunk 
 The small tests hid this because they compared two double hashes; the large one compared against
 the stand-in's own single hash of the stored object. Python's `hashlib` and `Get-FileHash` are what
 settled which side was wrong.
+
+**Traps the N4 reviews found, written down so they are not repeated.**
+
+- **S3 completes a multipart upload with `200 OK` before the object is assembled.** The body can be
+  `<Error>` even though the status is 2xx; a client that trusts the status marks a backup successful
+  when nothing was committed. The client now reads the completion body, treats `InternalError`,
+  `SlowDown` and `ServiceUnavailable` as retryable and anything else as terminal, and aborts the
+  upload on failure; the `.json` manifest is written first so a half-finished object can never be
+  "newest".
+- **A stand-in that reads `HeaderMap::get` hides a duplicate header.** The client once sent
+  `content-type` twice (from the signed headers and appended again), which real S3 either joins into
+  a different canonical value or refuses, while `get` saw only the first. The stand-in now reads
+  every value of each signed header and refuses a duplicate; the client sends what it signed, once.
+- **On Windows, `Path::join` with an archive member escapes the directory.** `..\victim`,
+  `C:\victim`, `C:relative` or `\\server\share\victim` passed the old `/`-only checks and
+  `File::create` truncated the victim. Only the exact names the writer produces are unpacked now,
+  checked as whole strings before a path is built, and restore unpacks into a staging directory it
+  created and renames it to the target only when every check passed.
+- **A counting global allocator cannot be used here.** The workspace sets `unsafe_code = "forbid"`,
+  so the memory test samples the process's working set from `Get-Process` while the upload runs
+  (28.3 MB with an 8 MiB part, including the in-process stand-in's request body) instead.
+- **A virtual-host list signs the bucket host but must also address it.** With `path_style = false`
+  the listing request went to the endpoint host while the signature named `bucket.endpoint`; the
+  client now builds the wire target from `signed.path` and sends the signed `Host` in both styles.

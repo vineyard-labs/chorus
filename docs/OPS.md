@@ -172,8 +172,10 @@ finished snapshot set to an `age`-encrypted upload and a monthly job re-reads th
 
 **What the server can and cannot do.** It holds only the public half (`offsite.recipient`, `age1…`):
 it cannot decrypt a backup, so it cannot itself "restore and check" one. The monthly check proves
-the bucket holds an intact copy (manifest recipient, byte count, SHA-256, `age` header); only the
-owner's identity proves that it decrypts, and that half is the `offsite restore` command, run where
+the bucket holds an intact copy of the object this server uploaded (its recorded size and SHA-256,
+the manifest beside it, the recipient, and the `age` header) - not that it decrypts, and not that it
+was encrypted to the configured recipient (the header names no recipient; the manifest does). Only
+the owner's identity proves decryption, and that half is the `offsite restore` command, run where
 the key is. The server also **never deletes** anything offsite: retention is the bucket's lifecycle
 rule, set by the owner.
 
@@ -185,15 +187,18 @@ rule, set by the owner.
    recover it. `offsite.recipient` goes in `chorus.toml`.
 2. Make a bucket, and credentials with only object read/write/list on that bucket where the
    provider allows (no bucket deletion, no policy changes).
-3. Set the bucket's lifecycle rule for retention (e.g. expire objects after 90 or 365 days). The
-   server never deletes, so the rule is the only retention there is; keep the newest object longer
-   than `offsite.check_days` so the monthly check always has something to read.
+3. Set the bucket's lifecycle rule for retention (e.g. expire objects after 90 or 365 days) **and**
+   an `AbortIncompleteMultipartUpload` rule after one day: the server never deletes, so the expiry
+   rule is the only retention there is (keep the newest object longer than `offsite.check_days` so
+   the monthly check always has something to read), and the abort rule cleans up parts left by a
+   crash or a failed completion.
 4. Put the credentials where the service can read them, not in `chorus.toml`: the environment
    variables `CHORUS_S3_ACCESS_KEY_ID` and `CHORUS_S3_SECRET_ACCESS_KEY` (and
    `CHORUS_S3_SESSION_TOKEN` for temporary credentials), or a file named by
    `offsite.credentials_file`: the access key id on the first line, the secret on the second, an
-   optional session token on the third (`root:chorus 0640` on Linux). An environment variable that
-   is set wins over the file.
+   optional session token on the third. On Linux the file must be `root:chorus 0600` - a group or
+   other readable mode is refused by name, not read; on Windows restrict its ACL to the service
+   account. An environment variable that is set wins over the file.
 
 ```toml
 [offsite]
@@ -205,23 +210,30 @@ path_style = true                          # true for MinIO and most self-hosted
                                            # false for provider virtual-host style (bucket.endpoint)
 recipient = "age1…"                        # from `offsite keygen`, on your PC
 credentials_file = ""                      # or use the environment variables above
-part_bytes = 8388608                       # 8 MiB parts; a real provider needs ≥ 5 MiB except the last
+part_bytes = 8388608                       # 8 MiB parts; at least 5 MiB and a multiple of 64 KiB
 check_days = 30                            # how often the monthly check re-reads the newest object
 ```
 
 All three of `endpoint`, `bucket` and `recipient` must be set; otherwise offsite is off and the
 nightly job skips it quietly. `region` defaults to `us-east-1`, `path_style` to true, `part_bytes`
-to 8 MiB, `check_days` to 30.
+to 8 MiB, `check_days` to 30. `part_bytes` is validated when the config is loaded: at least 5 MiB (a
+real provider's minimum for every part but the last) and a multiple of 64 KiB (what keeps a part a
+whole number of chunks).
 
 **What runs, and when.** After the nightly local snapshot has finished and closed (once a day; a
 late start catches up), the set — `manifest.json`, `chorus.db` and the blobs that manifest lists —
 is written as a `ustar` tar, encrypted with `age` to the recipient, and uploaded in parts as one
-stream. Nothing holds the whole backup: the peak in memory is one part (8 MiB by default) plus one
-64 KiB chunk, and no second full copy of the backup is written to disk. A failure never touches
-the local snapshot: the error is logged without secrets, the last failure is recorded, and the next
-night tries again. When `check_days` has passed, the same run downloads the newest object, compares
-its size and SHA-256 with the manifest beside it, checks the manifest's recipient and the age
-header's `X25519` stanza, and records pass or fail.
+stream. Nothing holds the whole backup: the uploader keeps one part (8 MiB by default) plus at most
+one queued 64 KiB chunk, parts are `bytes::Bytes` (a retry shares the buffer, never copies it), and
+no second full copy of the backup is written to disk; the manifest is held in memory at about 120
+bytes per blob. Measured rather than claimed: the 200 MB test samples the process's working set
+while uploading and reads 28.3 MB with an 8 MiB part, about 8 MB of which is the in-process
+stand-in's buffered request body. Requests time out after 120 s (60 s per read) so a dead socket
+cannot hang a backup. A failure never touches the local snapshot: the error is logged without
+secrets, the last failure is recorded, and the next night tries again. When `check_days` has passed,
+the same run downloads the newest object, compares its size and SHA-256 with the manifest beside it
+**and with the size and hash recorded when this server uploaded it**, checks the manifest's
+recipient and the age header's `X25519` stanza, and records pass or fail.
 
 Beside each object is a small JSON manifest (`<same name>.json`): backup id, server id and version,
 when the snapshot was made and uploaded, the recipient, the database and blob byte counts, the tar
@@ -236,7 +248,9 @@ failed, −1 not run yet). `GET /admin/health` has an `offsite` object with whet
 the endpoint, bucket, prefix and recipient, and the last success, failure and check with their
 reasons. The same record lives in `<data_dir>/offsite-state.json`, so a restart does not forget it.
 Nothing in either carries a credential; test `the_last_run_reaches_metrics_and_health_without_the_secret`
-holds that.
+holds that. The check runs only after this server has uploaded once, and a failed check is marked
+(`chorus_offsite_check_ok` 0) but does not move the last-completed time, so the next night tries
+again; `chorus_offsite_check_ok` stays −1 until the first completed check.
 
 **Restoring.** On the owner's PC, with the private key:
 `chorus-server offsite list` prints every `.age` object and its size;
@@ -256,7 +270,8 @@ bucket. On the first real upload, check: the provider's URL style (`path_style`)
 the credentials may `ListObjectsV2` under the prefix as well as read/write; that the part size the
 provider allows is at least what `part_bytes` says (5 MiB minimum except the last part); that the
 server's clock is within 15 minutes of real time (SigV4 refuses a skewed request); and that the
-lifecycle rule keeps the newest object longer than `check_days`. Some gateways want
+lifecycle rule keeps the newest object longer than `check_days` and aborts incomplete multipart
+uploads after a day. Some gateways want
 `UNSIGNED-PAYLOAD` for streamed bodies; this client hashes each part instead, which needs no
 special permission.
 
