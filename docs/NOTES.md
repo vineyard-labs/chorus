@@ -1871,3 +1871,30 @@ the reference (the differential test compares its frames too).
 
 Next numbered step: narrowing the digest invalidation, then the reviews left over from step 2 and
 the measurements of both kept-seed shapes under the machine-wide lock.
+
+## Identity lane D3: benches, a primary below `front`, and the pref's op id (2026-11-17)
+
+**Benches must run in `--release`, not in the `gate` profile.** IDENTITY §13's numbers (cold ≤ 10 ms,
+warm ≤ 2 ms, `may_speak` ≤ 0.2 ms) were taken in release. The `gate` profile is LTO-off with 16
+codegen units and is about twice as slow on the same shapes — the core bench
+(`identity::tests::resolve_500_members`) fails its own 2 ms warm line under `--profile gate` on this
+machine. `tests/identity_cost.rs` says so in its header; run it with
+`cargo test --release -p chorus-server --test identity_cost -- --ignored --nocapture`.
+
+**A primary cannot sit below the `front` layer.** `front::normalize` keeps at most one primary and
+only on the `front` level; a `co-conscious` primary is cleared. So "today's legacy `default_author`
+reads only `front`, the resolver's pool also holds a `co-conscious` primary" is not a difference
+today's data can produce. The real fourth difference between `default_author` and the resolver is a
+person account with something fronting: the resolver speaks as the person's own member (D-003
+"always the speaker"), `default_author` asks what is fronting first.
+
+**`pref` keeps no op id.** The projection's `lww_keyed` writes the winning value and its `hlc`, not
+the op id, so §3.6's equal-clock tie-break has nothing to compare on a `member_subsystem:` pref; the
+loader supplies the empty id (which loses to any id). Nothing competes with a pref today because
+there are no relation rows; when a link row and its pref are written in one batch, the row's op id
+is what the tie-break compares.
+
+**The gate's 150 ms search budget test fails while another checkout's workspace test runs.** It
+passes alone at 117–132 ms; four gate attempts tonight failed only on it (154–171 ms) with every
+other stage green. The common brief's rule applies: run it alone twice, gate once more, then report
+without looping.
