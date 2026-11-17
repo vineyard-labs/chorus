@@ -547,8 +547,8 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 | core `handles::member_handles` | default handle paths | not a consumer | D-126 paths come from groups, which Contains doesn't change |
 | server `perms::kept_to` (`listed_in`, `with_parts`) | who a D-098 chat is kept to, parts included | stage 4 `ChatAccess.kept` (lineage-read list, reached back through `see`) | D-098; D-110 recursion, never upward; D-155 DM spaces only; active members only |
 | server `perms::private_chat` | who may speak in a D-098 chat; only an account changes its own listed members | stage 4 `may_speak` (reached back through `act`, minus exclusions) | the `member_ids` editing rule; refusal text |
-| server `perms::write_denied` | calls `private_chat` in `dm` spaces | unchanged gate | D-155 |
-| server `search_view::CurrentView::channel` | current-front search, cards, blob reads | stage 4 `ChatAccess.visible`, using Body's resolved `present[access]` | never Read as (D-155); malformed membership never unrestricted (UI11b) |
+| server `perms::write_denied` | calls `private_chat` in `dm` spaces | unchanged gate; also `may_speak` in any non-internal chat our `chat_exclude:` names members for (D-264, §5.7) | D-155: a shared-space chat still has no speaker list; other accounts unaffected |
+| server `search_view::CurrentView::channel` | current-front search, cards, blob reads | stage 4 `ChatAccess.visible`, using Body's resolved `present[access]`; exclusions hard in D-098 chats and D-264 space chats | never Read as (D-155); malformed membership never unrestricted (UI11b); internal chats' exclusions stay soft |
 | server `search_view::CurrentView::audience`, `selection`, `message_sql`; `search.rs` author filter | message `members` audiences and `from:` | lineage-read audience ids (Current), matched only against lineage-read recorded front/cocon; author ids use Record at message time; identical mapping before SQL LIMIT and in context/card guards | never `see` or `present` expansion; no cross-account asides; callers `search.rs`, `blobs.rs`, `webhooks.rs` keep the same guard |
 | server `activity.rs` (`kept_to`, `member_rule`, `fronting`) | `member_dm` pings | stage 4 `kept` + stage 3 `present[chat_alerts]` at the message's time, its default the fronting layers (D-260) | D-098 rule defaults; D-147 only what sync would send; D-085 configuration at message time |
 | server `activity.rs` `kept_to(…).first()` | title "· for Kai", `reply_as` | first listed member, through lineage | D-098 wording |
@@ -1066,8 +1066,12 @@ edit leaves it two member ends; old readers never show it.
 
 - **Time**: `since_at`/`until_at` (null = always). Rows are in force for `at` in
   `[since_at, until_at)`.
-- **Uncertain**: `certain: false` makes the row descriptive only, with no effects, shown with an
-  "uncertain" label (interview: agent's reading, kept).
+- **Uncertain** (D-261): `certain: false` is a label, not a switch. The row keeps every effect its
+  type and overrides give, and is shown with an "uncertain" label. The relation editor warns
+  while the row is uncertain and has any effect on: "Marked uncertain, but it still changes who
+  sees and speaks: <the effects, as sentences>". Explanations name it too ("Ash sees what Cedar
+  sees, through an uncertain Duality"); the resolver itself never reads `certain`. To make a
+  relation do nothing, turn its effects off (`off` overrides) or end it.
 - **Condition**: an expression over recorded presence and time only (§9.2's `present`, `time`,
   `all`/`any`/`not`), so it can't depend on stage 3 and can't loop. R01's "attach viewing settings
   to people for when they front" is a `see` row with a presence condition: A sees what C sees
@@ -1086,7 +1090,7 @@ edit leaves it two member ends; old readers never show it.
 
 At time `at`:
 
-1. **Live rows**: not deleted, not held (§8), `certain`, in force at `at`, condition true on
+1. **Live rows**: not deleted, not held (§8), in force at `at` (`certain` is not read, D-261), condition true on
    stage 2's recorded presence (for our own surfaces; another account's are §1.6's), type live; member ends read through lineage (Current), retaining
    `(kind, id)` keys for group/state ends without expanding their contents. A member end reading
    as nobody makes the row inactive. A row whose ends, after lineage, name fewer than two
@@ -1165,7 +1169,7 @@ for the owner to confirm.
 | `one_shown` | `{scopes: [fronts, lists, others]}` | off | off | off |
 | `side` | both | both | off | back (D-102, D-103) |
 | `shown` | off | off | off | off (D-102) |
-| `present` | off | off | off | off |
+| `present` | off | both, every purpose (`authorship`, `mentions`, `reading`, `chat_alerts`, `access`): one is the other (D-263) | off | off |
 | `listed` | off | off | forward ("Overseer") | off |
 | `posts` | off | off | off | forward (R05: the profile lists its parts' posts) |
 
@@ -1174,7 +1178,8 @@ give: A reaches C through one Duality step and then the transitive Equivalent, s
 act where C may, because B is C. It never infers that A and C are equivalent or inseparable
 (`inseparable` classes use only inseparable edges, and Duality has none, so A can still be
 excluded alone), that A and C are a duality (`one_shown` pairs are direct: A and C may show together),
-that an uncertain relation does anything, or that a relation reaches another account.
+or that a relation reaches another account. An uncertain relation acts like a certain one
+(D-261); only its label and the editor's warning differ.
 
 ### 5.5 Technical and semantic changes
 
@@ -1232,8 +1237,20 @@ does not synthesize alert-purpose presence. This conservative split is §15.28. 
 - **Hard in D-098 chats** (DM spaces, D-155): the server leaves excluded members out of the
   speakers (`may_speak`), sends no `member_dm` ping while one is here, and hides the chat from
   `CurrentView`.
-- **Soft elsewhere** (internal channels, shared spaces): our lists and composer follow it; the
-  server doesn't refuse, as for every internal chat (D-010, D-097).
+- **Hard in a space chat with an explicit exclusion** (D-264): a chat in a space other than the
+  system's own (a `dm` or shared space, `Chat.space` ≠ internal) for which our
+  `chat_exclude:<channel>` names at least one member. The explicit exclusion rule is that
+  pref entry itself; there is no separate space-level switch (the smallest reading: a space chat
+  has no other "rules" record, and a chat with no exclusion has nothing to enforce). There the
+  server does for our account what it does in D-098 chats: `may_speak` refuses an excluded member
+  (closed under `inseparable`) as author of `message.send`/`forward`, edit segments and reactions
+  in that chat (`forbidden`, D-098's text); it sends our account no notification for that chat
+  while an excluded member is here; and `CurrentView` hides the chat (search, context, cards, blob
+  reads) meanwhile. Everyone else listed may still speak (an ordinary shared-space chat has no
+  speaker list, D-155). Only our account is affected: other accounts' delivery, notifications and
+  view of the chat never change, and a refusal goes only to our device.
+- **Soft elsewhere** (internal channels in the system's own space): our lists and composer follow
+  it; the server doesn't refuse, as for every internal chat (D-010, D-097).
 - It is our side's business only: the pref lives in our scope, so the other account never learns
   who is excluded (as D-098 keeps `member_ids` changes to each account).
 
@@ -1245,8 +1262,10 @@ through stages 1–4, natively, from `identity_cache`:
 | Server path | Uses |
 | --- | --- |
 | `perms::private_chat` (D-098 speaking) | `access::may_speak` (`act`, exclusions, lineage) |
+| `perms::write_denied` in a space chat with an explicit exclusion (D-264) | `access::may_speak` (exclusions only: no speaker list) |
 | `perms::kept_to` callers: `activity.rs` `member_dm` pings, title, `reply_as` | `ChatAccess.kept`, `present[chat_alerts]` at the message's time |
-| `search_view::CurrentView` (search, context, cards, blob reads) | `ChatAccess.visible` with resolved present[access] for inclusion, recorded here for exclusions |
+| `search_view::CurrentView` (search, context, cards, blob reads) | `ChatAccess.visible` with resolved present[access] for inclusion, recorded here for exclusions (D-098 chats and D-264 space chats) |
+| `activity.rs` notifications to our account for a D-264 space chat | none while an excluded member is here (recorded `here`, §5.7) |
 | `notifier` and `space_fronts` | `one_shown_external(r, Surface::Reveal)` per viewer, blend policies, `stuck` |
 | `profiles` (`Viewer`, `members`, `relationships`) | blend audiences, lead halves (`one_shown_external(r, Surface::Directory)`), relations only with every end visible |
 | `polls::recount` | merged groups |
@@ -2095,7 +2114,7 @@ Shared with ENCRYPTION §9.1 (D-178): `hello.caps` gains `identN`, cumulative (a
 | `ident1` | I1 | a Contains row carrying effect overrides (the per-subsystem switches), or any Contains row other than the stable legacy link of §3.6 (an old device reads only the pref); `identity.limit` |
 | `ident2` | I2 | `front.review_resolve` v2 (held items); every later level includes it |
 | `ident3` | I3 | `remap.create`, `remap.reverse`, a `card.set` selector |
-| `ident4` | I4 | any functional relation type or row other than Contains, including unchanged Duality, Equivalent or Overseer rows; a Contains type whose v2 fields differ from §5.4's template; a Contains row using `since_at`, `until_at`, `certain`, `condition`, `priority` or `supersedes`; `chat_exclude:*`; `time_rules` |
+| `ident4` | I4 | any functional relation type or row other than Contains, including unchanged Duality, Equivalent or Overseer rows; a Contains type whose v2 fields differ from §5.4's template; a Contains row using `since_at`, `until_at`, `condition`, `priority` or `supersedes` (`certain` alone sets no level: it changes no effect, D-261); `chat_exclude:*`; `time_rules` |
 | `ident5` | I5 | `composition` |
 | `ident6` | I6 | `front.change` v2, `front.lock`, `front.define` v2, `identity.hold_late`; a `state` end in `reltype.set` or `relationship.set` |
 
@@ -2165,12 +2184,12 @@ and must get the same answers.
 | Folder | Slice | Covers |
 | --- | --- | --- |
 | `contains/` | I1 | the cases of `fixtures/ui_chat_visible.json` and `fixtures/ui_search_subsystems.json` through stage 4 with the same answers; D-110 recursion, never upward, archived parts out; pref/row fallback by HLC; each switch on alone |
-| `access/` | I1, I3, I4 | I1 containment kept/speaker/side/profile answers; I1 `identity.fronting_layers` (D-260): absent equals today, `[front]` drops a co-conscious member from `fronting`, the `chat_alerts` default and `access`, an explicit `purpose_layers.chat_alerts` still wins, `[front, present]` counts a Present member; I3 lineage and closed_for_us; I4 general effects/exclusions; member audiences never relation-expanded |
+| `access/` | I1, I3, I4 | I1 containment kept/speaker/side/profile answers; I1 `identity.fronting_layers` (D-260): absent equals today, `[front]` drops a co-conscious member from `fronting`, the `chat_alerts` default and `access`, an explicit `purpose_layers.chat_alerts` still wins, `[front, present]` counts a Present member; I3 lineage and closed_for_us; I4 general effects/exclusions, hard in D-098 chats and D-264 space chats (§12.2's s1), soft in internal chats; member audiences never relation-expanded |
 | `held/` | I2, I3, I6 | I2 generic prefix/resolution/Trash fixtures on v1 inputs; I3 lineage/late-remap cases; I6 real clash, lock, batch and turn-on cases (§8.2); finality under later corrections |
 | `lineage/` | I3 | modes, `past`, swaps, shifts, `until_at`, reversal, `recorded_as`, epochs, concurrent remaps |
 | `remap_preview/` | I3, I4, I6 | I3 gains/losses/dangling/counts/handles and existing Contains/front-level conflicts; I4 adds general effects; I6 adds mixed graph rounds, each only once implemented |
 | `tally/` | I3 | merged and split counts, closed polls final |
-| `effects/` | I4, I6 | I4 member/group rows, priority/off, explicit time schedules, one-N paths, reciprocal/exclusive, inseparable/templates; I6 adds blend-state ends |
+| `effects/` | I4, I6 | I4 member/group rows, an uncertain row giving the same edges as a certain one (D-261), priority/off, explicit time schedules, one-N paths, reciprocal/exclusive, inseparable/templates; I6 adds blend-state ends |
 | `blend/` | I5 | composition at a time, share splits, audience narrow/widen with viewer inputs, policy tighten/loosen, attribution, overlap |
 | `presence_v2/` | I6 | v2 actions, several primaries, v1 ops on v2 fronts, pools with `layer_ids` |
 | `locks/` | I6 | the fold with locks, break flags, Replace, Undo, dormant locks |
@@ -2248,6 +2267,20 @@ votes would remain separate. A→B→C also retains `recorded_as=A`, as §4.2's 
 
 Never inferred: excluding Sol from p2 would hide nothing while only Luna is here (a Duality is not
 inseparable); Sol and Lune are not a duality and may show together.
+
+E1 also sets `present` both ways for every purpose (D-263). With only Lune here: `@front` reaches
+Lune then Luna, the default speaker pool is [Lune, Luna] (Lune stays first and primary, Luna is
+never primary), a read marks both, and Luna's "only while fronting" alerts ring. The table's chat
+answers do not change: p1 and d1 already showed through `see`, and p2 stays hidden because
+exclusions match recorded `here` (§5.7), where Lune is. Sol and Dawn gain nothing: Duality and
+Overseer set no `present`, and a path may use only one non-transitive edge.
+
+p2 is internal, so its exclusion is soft: our lists hide it, the server refuses nothing. Add s1,
+a chat in a shared space with account Y listing nobody, and `chat_exclude:s1` = [Lune] (D-264):
+the server always refuses our `message.send` as Lune or Luna in s1 (`forbidden`; Luna through
+`inseparable`), and while Lune or Luna is here it sends us no notification for s1 and hides it from our
+search. Sol may still send there; Y's view of s1 and its notifications are unchanged. With only
+Sol here s1 shows and notifies as today.
 
 Derivation: D1 contributes one non-transitive edge each way; E1 contributes transitive Luna↔Lune.
 Dawn→Luna (one N) may reach Lune (T) but cannot chain through D1 (a second N), so Dawn sees p1
@@ -2420,7 +2453,7 @@ what the agent chose. D-163 lets the work proceed on these until the owner says 
 | D-185 | **The identity version gate (2026-11-15; IDENTITY §11.1–§11.2; owner, R09; shares D-178's mechanism).** `hello.caps` carries `identN`, cumulative, levels 1–6, with the minimal gate and persisted-rejection recovery in I1 before its first non-default override; `account.needs` holds the highest level the account has used. A device below it keeps receiving (new ops are opaque to old cores, so nothing is withheld) but every push except read marks and its own device prefs is refused `upgrade_required`; only retained upgrade_required rejections are relisted after welcome proves both required capabilities, and the outbox is pushed unchanged once updated. The migration of `member_subsystem:` and view rules set no level; default Duality/Equivalent/Overseer effects and exclusions require ident4, not a template exemption. *Levels and the exceptions are the agent's proposal.* | Owner (R09); claude-opus-5.5 (I0) |
 | D-186 | **Remaps and lineage (2026-11-15; IDENTITY §4; owner, R02, R09).** `remap.create` (immutable) and `remap.reverse` (LWW) in the account scope. Entries map `from` onto `to` in a mode (dormant, recreated, replaced, shared, unknown, ended) with a fixed heir rule, a `past` choice (keep, heirs, both) for earlier records, merged or split counts per converging group (owner, interview) and a handles choice. Lineage composes remaps in (`effective_at`, HLC, id) order; the entries of one remap substitute at once, so swaps are permutations and nothing needs a fixed point; the bounded iteration runs as the whole resolver inside `remap::preview`, which the remap screen is built from after asking for a full export. Reversal reverses the mapping only; everything written since stays (owner). Concurrent remaps that touch the same members, and a remap arriving after switches recorded meanwhile name its members, are held; applying the latter is the owner's "full temporal reconcile", "apply up to the remap" sets the later switches aside in Trash. An updated old device's front record with one heir folds as the heir, marked "recorded as"; with none or several it is held; messages, reactions and votes are never held. Provenance is the original stored id after the full fold; until_at bounds query time for both readings. Apply-up-to writes retracts, restored by unretract; companion manifests stage ordinary side effects without rewriting them. *Mechanics are the agent's proposal.* | Owner (R02, R09); claude-opus-5.5 (I0) |
 | D-187 | **What reads through a remap (2026-11-15; IDENTITY §4.4–§4.9).** Chat lists, exclusions, relation ends, composition parts, group effects, member lists, sticky speakers, notification rules (as a fallback) and single-heir post alerts read through lineage (mapping confers access, with a warning); authorship, mentions, reactions, votes and read marks read as records under `past`; claimed handles stay reserved (D-146) unless an entry passes them; profile parts, states, follows and permissions never move. A maintainer takes chats, lists, speakers and rules, never relations; without one a D-098 chat whose kept members all ended closes for us without touching `member_ids`, with a "<Member> is no longer present" derived notice, released externally only with the identity revision. A remap sends nothing; a fronting member's remap reaches followers only at a reveal (D-159's timing); other accounts see heirs through dated, composed Record selectors delivered at the reveal only where every endpoint and mapping is shared/visible; reversal replaces their released manifest. Open polls are recounted from partitions of Record-resolved ballots (merged = component's greatest HLC/op-id ballot); external partitions use only released visible mappings; closed polls stay final (D-136). Settles D-161's note on converging votes. *The agent's proposal, for the owner to confirm.* | Owner (R02, R08); claude-opus-5.5 (I0) |
-| D-188 | **Relations with effects (2026-11-15; IDENTITY §5.1–§5.5, §5.8; owner, R03).** Relation types gain arity, directional, reciprocal, transitive and exclusive flags, a priority, allowed end kinds and one field per effect; relationships gain n-ary ends with roles (members, groups, blend states), time bounds, a presence condition, uncertainty, a priority and per-row effect overrides. Per ordered pair and effect the highest-priority row that sets that direction decides; paths may use any number of transitive edges and at most one other. Uncertain rows have no effects (the agent's reading, kept). Effects apply inside the account only; relations to other accounts stay descriptive. `one_shown` is a per-type setting with scopes fronts, our lists and other accounts (owner, interview); for other accounts it is judged from what each was revealed, else a lead half among eligible visible ends, with no influence from private rows or hidden ends. Exclusivity greedily reserves unexpanded (kind,id) endpoints in creation order before group/state expansion; lower rows never unhide a suppressed member. Semantic changes end a row and start a new one, optionally announced as a Journal post (default only us); technical changes edit in place. Shipped editable templates: Duality, Equivalent, Overseer, Contains, with the values of IDENTITY §5.4. The server enforces them wherever it already decides by member (D-098 speaking, pings, current-front search, follower and space views, profiles, tallies). *Flag semantics and template values are the agent's proposal.* | Owner (R03); claude-opus-5.5 (I0) |
+| D-188 | **Relations with effects (2026-11-15; IDENTITY §5.1–§5.5, §5.8; owner, R03).** Relation types gain arity, directional, reciprocal, transitive and exclusive flags, a priority, allowed end kinds and one field per effect; relationships gain n-ary ends with roles (members, groups, blend states), time bounds, a presence condition, uncertainty, a priority and per-row effect overrides. Per ordered pair and effect the highest-priority row that sets that direction decides; paths may use any number of transitive edges and at most one other. Uncertain rows keep their effects, with an editor warning (D-261, owner, replacing the agent's "no effects"). Effects apply inside the account only; relations to other accounts stay descriptive. `one_shown` is a per-type setting with scopes fronts, our lists and other accounts (owner, interview); for other accounts it is judged from what each was revealed, else a lead half among eligible visible ends, with no influence from private rows or hidden ends. Exclusivity greedily reserves unexpanded (kind,id) endpoints in creation order before group/state expansion; lower rows never unhide a suppressed member. Semantic changes end a row and start a new one, optionally announced as a Journal post (default only us); technical changes edit in place. Shipped editable templates: Duality, Equivalent, Overseer, Contains, with the values of IDENTITY §5.4. The server enforces them wherever it already decides by member (D-098 speaking, pings, current-front search, follower and space views, profiles, tallies). *Flag semantics and template values are the agent's proposal.* | Owner (R03); claude-opus-5.5 (I0) |
 | D-189 | **Chat exclusions (2026-11-15; IDENTITY §5.7; owner, R01's Chat Xa).** `chat_exclude:<channel>` is an account pref listing our members a chat is closed to; read through lineage and closed under `inseparable`. An exclusion beats any inclusion: the chat is hidden while an excluded member is here (recorded presence), whoever else is, and Read as doesn't bypass it. Hard in D-098 chats (the server leaves excluded members out of the speakers, pings and search); soft elsewhere. The other account never learns it. *Storage and the hard/soft split are the agent's proposal.* | Owner (R01); claude-opus-5.5 (I0) |
 | D-190 | **Blends (2026-11-15; IDENTITY §6; owner, R04).** One `composition` (form, parts with per-mille shares, narrow/widen, tighten/loosen, on-overlap, `since_at`) defines the three forms: a member that is its own someone, a reusable blend state shared by its parts' entries (`blend_id`, switched from I6, which brings v2 entries), and a preset. Switching a blend in beside a part asks "Take them out?" with "don't ask again" and refuses nothing (owner, interview). The server evaluates, per viewer and at each reveal, the blend's profile audience (narrow: its own and every part's; widen: its own or any part's) and its announce policy (tighten: the meet; loosen: the join; leaving and extra delays likewise), and the follower's ceiling still bounds it. Recorded time stays per subject; attributed time splits a blend's time by share, counting a member present beside it once and stopping nested traversal at any directly present composite. Audience widening waits for the common identity release, even on directories/profiles. A blend never acts beside its parts (the composer keeps it alone). Others see an ordinary member (owner, interview): `composition` never leaves the account. Defaults narrow and tighten. *Shares as integers, the evaluation and the composer rule are the agent's proposal.* | Owner (R04, R08); claude-opus-5.5 (I0) |
 | D-191 | **Several layers in one front (2026-11-15; IDENTITY §7.1–§7.2, §7.5–§7.7; owner, R01).** `front.change` v2: an entry holds `layer_ids` (its first kept as `layer_id` for upgraded shape adapters; old cores skip v2 events), several or no primaries, a sealed annotation and a `blend_id`; v2 Add and Remove add or take away layers, so changing one layer leaves the others alone; Replace resets the whole front except locked layers. Layers can follow layers across fronts (`front.define follow_layers`), with overrides and Resume per layer and front-level following taking precedence; links survive renames and deleting an end warns. Time in a front counts once per member across layers. No screen calls a front state invalid; non-standard states get a note. Follower views keep one entry per subject in the first layer both selected for notifications and granted (D-084), with no metadata from excluded contributions. Mixed following, canonical assembly, per-layer baseline copies and unavailable-purpose exclusions follow §7.5. *Shapes and the follower-view rule are the agent's proposal.* | Owner (R01); claude-opus-5.5 (I0) |
@@ -2486,7 +2519,9 @@ resolver, publication rule and slice prerequisites). Ordinary tally ops retain r
 
 Each with the default this design is built for, until the owner says otherwise.
 
-1. **Uncertain relations** have no effects (descriptive only). Alternative: effects with a warning.
+1. **Decided (D-261):** uncertain relations keep the effects their type gives; `certain` is a
+   label, the resolver never reads it, and the editor warns that an uncertain relation still
+   changes who sees and speaks (§5.2, §5.3 step 1, §11.1).
 2. **A replaced member's claimed handles** stay reserved on them (D-146); passing is a per-entry
    choice in the preview, default keep.
 3. **"Drops all succeeding operations"** (R02) sets them aside in Trash, restorable.
@@ -2494,9 +2529,11 @@ Each with the default this design is built for, until the owner says otherwise.
    100 characters. Alternative: a separate 100-character field.
 5. **Duality's `one_shown`** defaults to all three scopes, our member list included. Alternative:
    fronts and other accounts only, so both halves stay findable in the list.
-6. **Equivalent** sets no `present` effect: `@front` mentions and speakers don't treat the two as
-   one. Alternative: "one is the other" for those purposes too.
-7. **Chat exclusions** are hard only in D-098 chats.
+6. **Decided (D-263):** Equivalent sets `present` both ways for every purpose, so `@front`
+   mentions, speakers, reads, chat alerts and `access` treat the two as one (§5.4, §12.2).
+7. **Decided (D-264):** chat exclusions are hard in D-098 chats and in any chat outside the
+   system's own space for which our `chat_exclude:` names a member (that entry is the explicit
+   exclusion rule); soft in internal chats (§5.7, §5.8, §2).
 8. **A blend and its parts co-authoring**: the composer prevents it; the server doesn't refuse.
 9. **State ends** of a relation are blend states only, because ordinary states are sealed and the
    server couldn't enforce them.
