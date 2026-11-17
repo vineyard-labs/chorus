@@ -1035,18 +1035,43 @@ Every special projector was checked against the core fold and the class fixed:
 
 | Projector | Order-independent because |
 | --- | --- |
-| `space.set_roles`, `space.set_role` | the log is asked whether an *earlier* op of the same kind for the same key already has a clock at or after this one's (`seq < this` and `hlc >= this`); if so this op loses, which is the core's per-field LWW (an exact tie keeps the first applied, i.e. the earlier seq). Nothing extra is stored, and a rebuild folds the same log. |
+| `space.set_roles`, `space.set_role` | the winner's clock and op id are kept on the projected row (`roles_hlc`/`roles_op`, `role_hlc`/`role_op`; migration 0028, provisional) and an op writes only when its `(hlc, id)` beats the stored pair: the greatest HLC wins and an equal HLC goes to the **smallest op id**, which is exactly what the fold keeps (`model::dedupe` applies ascending `(hlc, id)`; `lww::Clocks::wins` is a strict `>`). One primary-key read, no scan of the log. |
 | `channel.set_permission`, `space.set_permission`, `handover.ack`, `checklist.set`, `message.poll_tally`, `post.poll_tally`, `field.set_value`, `poll.vote`, `pref.set` | `newer_than_stored` compares the stored HLC (fixed-width, so text order is HLC order) and only the winner writes; on an exact tie the first applied keeps it, as the core does. |
 | `space.set_sharing`, `front.review_resolve` | per-field clocks from `lww::apply_fields`, or a refold from the log. |
 | `message.poll_close`, `post.poll_close` | the earliest close wins in any order (D-136), as the core model does. |
 | `poll.nudge` | the SQL guard compares HLCs per (poll, account, member). |
 | `follow.request` | fills `target_account_id` only when it is null (idempotent). |
 | `read.mark` / `read.set` | refolded from the log (`read_state_scan`). |
-| `highlight.reorder` | same HLC-order check as the roles (it is a display key, never a predicate). |
+| `highlight.reorder` | the same stored-winner rule as the roles (`sort_hlc`/`sort_op`); it is a display key, never a predicate. |
 | `message.pin`/`unpin`, `follow.*` (rest) | the generic entity fold. |
 
-Proof: `incremental_digests::an_older_role_definition_arriving_last_cannot_undo_a_newer_one` is
-Astra's exact sequence (role definition at HLC 200 granting `view`, an offline HLC-100 one arriving
+Astra's follow-up review of `76f5518a` found that first fix still decided an exact tie by arrival
+(`seq`): of two ops with the SAME HLC, the first to arrive won, while the core fold and a rename's
+refold keep the smaller op id — so a role denial could lose to a grant, and reversing arrival
+changed who could see the space. The winner queries also grew with the log (a reorder's `EXISTS`
+scanned every earlier reorder of every account: 195 ms at 200 000, under the single writer). Both
+are now the same mechanism: the winning op's clock and id live on the projected row (`space`:
+`roles_hlc`/`roles_op`; `space_member`: `role_hlc`/`role_op`; `highlight`: `sort_hlc`/`sort_op`;
+migration **0028, provisional** — the seed branch adds 0031, so the number is renumbered at merge).
+`project::special` reads that pair, parses the clock and compares as a clock (`lww_beats`), and
+writes value + pair only when it wins; a rebuild replays the log through the same rule, and
+`prepare` (the fold a `space.set` rename runs) carries the pair it just chose, because it rewrites
+`roles` too. The migration backfills all three pairs from the log — greatest HLC, smallest id at an
+equal HLC — and rewrites the value the old arrival-order projector may have picked. Its own
+`ORDER BY hlc DESC, id ASC` uses text, which is clock order: the HLC string is fixed-width
+(`{:012x}-{:04x}-{:08x}`) and `chorus_core`'s `string_order_equals_clock_order` proptest pins that;
+the projector itself parses the stored clock and compares `Hlc`s.
+
+Proof: `projection::an_equal_clock_write_keeps_the_smallest_op_id_whatever_the_arrival_order` runs
+all three kinds × both arrival orders × both id orders (12 cases) and requires live ==
+`chorus_core::model`'s fold == `project::rebuild`, with the winning clock and id stored; it fails if
+the projector keeps the first arrival. `projector_scale::a_reorder_costs_its_own_work_not_the_reorder_history`
+builds 200 000 reorders of one highlight, replays them, and times one more: **0.028 ms with no
+history, 0.027 ms with 200 000**, against **195 ms** for the old `EXISTS` on the same history.
+
+The first finding's other proofs still stand:
+`incremental_digests::an_older_role_definition_arriving_last_cannot_undo_a_newer_one` is Astra's
+exact sequence (role definition at HLC 200 granting `view`, an offline HLC-100 one arriving
 after it, warm digest, rename, refold); it fails on `49ebfc64` and passes now, and it also asserts
 the incremental role projection equals `project::rebuild`'s. `an_older_role_assignment_arriving_last…`
 does the same for `space.set_role`. `tests/ingest_fuzz.rs::malformed_ops_never_fail_a_batch` now

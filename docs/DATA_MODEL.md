@@ -29,6 +29,7 @@ schemaless things, and a set of `v_*` views (§6) that pre-join the common quest
 | Trash stamps | For `message`, `post`, `member`, `member_group` and `channel` the reference projection also carries `created_by_account_id` (first create) and `deleted_by_account_id` (latest delete, cleared on restore), plus `deleted_by_member_id` (the delete op's acting `member_id`, null when none was named; cleared on restore; projection v6) for Trash's "Deleted by". Only those two accounts may restore (`core::restore::allowed`, D-053). |
 | Space owner and members | The reference projection stamps `space` rows with `created_by_account_id` as well: the creator, which is the server's `space.owner_account_id`. Who is in a space is the `space_member` **set** (`space.join`/`space.leave`, keyed `<space>|{"account_id":…}`); `space_member` rows carry only the role from `space.set_role` and never `exists`. A role counts while the join is present, else it is `member` (perms.rs). Since projection v5. Since v8 (D-133) the projection also has `space_permission` rows keyed `<space>|<target_type>|<target_id>` (`{allow, deny}`, like `channel_permission`'s `<channel>|…`) and `space_sharing` rows keyed `<space>|<account>` (`{member_names?, fronts?, fronts_delay_min?}`, only the keys ever written; absent = default). The server's `space_member.joined_at` has no core counterpart (the server filters history before sending). |
 | LWW clocks | Tables with field-level last-writer-wins carry `clocks` JSON: `{"name": "<hlc>", ...}`. Only the merge code reads it. |
+| Special-field winners | `space.roles`, `space_member.role` and `highlight.sort_key` are written one op at a time by the live projector, so their rows also carry the winning op's clock and id (`roles_hlc`/`roles_op`, `role_hlc`/`role_op`, `sort_hlc`/`sort_op`; migration 0028, provisional). An op wins when its `(HLC, op id)` beats the pair — the greatest HLC, and on an equal HLC the smallest op id, as `model::dedupe` + `lww::Clocks::wins` fold them. Kept so the projector never scans the log; the migration backfilled them once. |
 | HLC | String `"<physical_ms, 12 hex>-<counter, 4 hex>-<device short_id, 8 hex>"`, zero-padded, e.g. `"01a0c27d1e3f-0003-a1b2c3d4"`; plain string comparison = HLC order. See SYNC.md §3. |
 | Rich text | `text` (plain UTF-8) + `entities` JSON array `[{"type":"bold","offset":0,"length":5}, ...]`. Offsets/lengths are in **UTF-16 code units** (Telegram-compatible; what Android and JS use natively). Posts and journal entries may also carry `{"type":"heading","level":1|2,"offset","length"}` over one whole line (markup `# ` / `## `, D-134); `validate_new` refuses it on messages, at other levels, or over part of a line, and chat keeps `# ` literal. Renderers and `to_markup` drop entity types they don't know (`Rich::lenient`) instead of failing the text. |
 | Names | snake_case, singular table names. |
@@ -479,12 +480,15 @@ CREATE TABLE space (
   owner_account_id TEXT NOT NULL,
   name TEXT, icon TEXT, color TEXT, description TEXT,
   settings TEXT NOT NULL DEFAULT '{}',
+  roles TEXT NOT NULL DEFAULT '[]',        -- `space.set_roles`
+  roles_hlc TEXT, roles_op TEXT,          -- 0028 (provisional): the op that won `roles`
   created_at INTEGER NOT NULL, deleted_at INTEGER, clocks TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE space_member (
   space_id TEXT NOT NULL, account_id TEXT NOT NULL,
   role TEXT NOT NULL CHECK (role IN ('owner','admin','member','read_only')),
+  role_hlc TEXT, role_op TEXT, -- 0028 (provisional): the `space.set_role` op that won `role`
   joined_hlc TEXT, left_hlc TEXT,
   is_present INTEGER GENERATED ALWAYS AS (joined_hlc IS NOT NULL AND (left_hlc IS NULL OR joined_hlc > left_hlc)) STORED,
   joined_at INTEGER,          -- D-133 (0024, server only): received_at of the earliest join after the latest leave
@@ -709,7 +713,8 @@ CREATE TABLE post_revision (post_id TEXT NOT NULL, rev INTEGER NOT NULL, title T
 
 CREATE TABLE highlight (
   profile_member_id TEXT NOT NULL, post_id TEXT NOT NULL,
-  added_by_member TEXT NOT NULL, sort_key TEXT,
+  added_by_member TEXT, sort_key TEXT,
+  sort_hlc TEXT, sort_op TEXT,   -- 0028 (provisional): the `highlight.reorder` op that won `sort_key`
   added_hlc TEXT, removed_hlc TEXT,
   is_present INTEGER GENERATED ALWAYS AS (added_hlc IS NOT NULL AND (removed_hlc IS NULL OR added_hlc > removed_hlc)) STORED,
   PRIMARY KEY (profile_member_id, post_id)

@@ -1025,6 +1025,295 @@ fn a_role_change_survives_a_rebuild() {
     assert_eq!(state(&c), (true, "read_only".into(), true), "the rebuild kept the member, the role and the access");
 }
 
+/// The live projector's write path for one op with a clock of our choosing (an offline device's
+/// old write arriving late is the shape that used to depend on arrival order).
+#[allow(clippy::too_many_arguments)]
+fn accept_at(
+    c: &Connection,
+    account: &str,
+    id: &str,
+    kind: &str,
+    scope: &str,
+    entity: Option<&str>,
+    payload: Value,
+    hlc: Hlc,
+    at: i64,
+) -> Op {
+    let o = Op {
+        id: id.into(),
+        kind: kind.into(),
+        v: 1,
+        scope: scope.into(),
+        entity_id: entity.map(str::to_string),
+        hlc,
+        device_at: at,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload,
+        seq: None,
+        account_id: None,
+        device_id: None,
+        occurred_at: None,
+        received_at: None,
+    };
+    let s = ingest::Session {
+        account_id: account.into(),
+        device_id: "phone".into(),
+        sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
+    };
+    let (ack, new) = ingest::accept(c, &s, o, at, false).unwrap();
+    assert!(ack.error.is_none(), "{kind}: {:?}", ack.error);
+    new.expect("accepted").op
+}
+
+/// The live row and the winner pair it keeps for the three special fields.
+fn live_winner(
+    c: &Connection,
+    kind: &str,
+    space: &str,
+    friend: &str,
+    pm: &str,
+    post: &str,
+) -> (Value, Option<String>, Option<String>) {
+    let read = |r: &rusqlite::Row| -> rusqlite::Result<(String, Option<String>, Option<String>)> {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    };
+    let (value, hlc, id) = match kind {
+        "space.set_roles" => {
+            c.query_row("SELECT roles, roles_hlc, roles_op FROM space WHERE id = ?1", [space], read).unwrap()
+        }
+        "space.set_role" => c
+            .query_row(
+                "SELECT role, role_hlc, role_op FROM space_member WHERE space_id = ?1 AND account_id = ?2",
+                [space, friend],
+                read,
+            )
+            .unwrap(),
+        _ => c
+            .query_row(
+                "SELECT sort_key, sort_hlc, sort_op FROM highlight WHERE profile_member_id = ?1 AND post_id = ?2",
+                [pm, post],
+                read,
+            )
+            .unwrap(),
+    };
+    (
+        match kind {
+            // `roles` is stored as JSON; the other two are plain strings.
+            "space.set_roles" => serde_json::from_str::<Value>(&value).unwrap(),
+            _ => Value::String(value),
+        },
+        hlc,
+        id,
+    )
+}
+
+/// The same field as the core fold (`chorus_core::model`) writes it; this is what a rebuild and
+/// every client's refold compute.
+fn folded(p: &model::Projection, kind: &str, space: &str, friend: &str, pm: &str, post: &str) -> Value {
+    match kind {
+        "space.set_roles" => p.row("space", space).unwrap().fields["roles"].clone(),
+        "space.set_role" => p.row("space_member", &format!("{space}|{friend}")).unwrap().fields["role"].clone(),
+        _ => p.row("highlight_order", &format!("{pm}|{post}")).unwrap().fields["sort_key"].clone(),
+    }
+}
+
+fn equal_clock_case(kind: &str, flip: bool, low_first: bool) {
+    let (mut c, account, acct_scope, space_scope) = setup();
+    let space = space_scope.strip_prefix("space:").unwrap().to_string();
+    let friend = new_id(1, [210; 10]);
+    let pm = new_id(1, [211; 10]);
+    let post = new_id(1, [212; 10]);
+    c.execute("INSERT INTO account(id, kind, created_at) VALUES (?1, 'person', 0)", [&friend]).unwrap();
+    let hlc = Hlc::new((T + 9_000) as u64, 3, 2);
+    let ids = [new_id(T as u64 + 1, [1; 10]), new_id(T as u64 + 2, [2; 10])];
+    let (low, high) = if ids[0] < ids[1] { (ids[0].clone(), ids[1].clone()) } else { (ids[1].clone(), ids[0].clone()) };
+    // The two competing writes, with payloads "a" and "b"; `flip` decides which id carries which,
+    // so both id orders are covered, and `low_first` covers both arrival orders.
+    let (a, b) = match kind {
+        "space.set_roles" => (
+            json!({"roles": [{"id": "alpha", "name": "Alpha", "perms": ["view"]}]}),
+            json!({"roles": [{"id": "beta", "name": "Beta", "perms": ["view", "manage"]}]}),
+        ),
+        "space.set_role" => {
+            (json!({"account_id": friend, "role": "read_only"}), json!({"account_id": friend, "role": "admin"}))
+        }
+        _ => (
+            json!({"profile_member_id": pm, "post_id": post, "sort_key": "b"}),
+            json!({"profile_member_id": pm, "post_id": post, "sort_key": "a"}),
+        ),
+    };
+    let (low_payload, high_payload) = if flip { (b, a) } else { (a, b) };
+    let (scope, entity) = if kind == "highlight.reorder" {
+        (acct_scope.as_str(), Some(post.as_str()))
+    } else {
+        (space_scope.as_str(), Some(space.as_str()))
+    };
+    // What a rebuild folds: the key's whole history, prerequisite ops included.
+    let mut seen: Vec<Op> = Vec::new();
+    match kind {
+        "space.set_roles" => {
+            seen.push(
+                ingest::server_op(
+                    &c,
+                    &account,
+                    "space.create",
+                    &space_scope,
+                    Some(&space),
+                    json!({"kind": "shared", "name": "Book club"}),
+                    T,
+                )
+                .unwrap()
+                .op,
+            );
+        }
+        "space.set_role" => {
+            seen.push(
+                ingest::server_op(
+                    &c,
+                    &account,
+                    "space.create",
+                    &space_scope,
+                    Some(&space),
+                    json!({"kind": "shared", "name": "Book club"}),
+                    T,
+                )
+                .unwrap()
+                .op,
+            );
+            for (i, member) in [&account, &friend].into_iter().enumerate() {
+                seen.push(
+                    ingest::server_op(
+                        &c,
+                        &account,
+                        "space.join",
+                        &space_scope,
+                        Some(&space),
+                        json!({"account_id": member}),
+                        T + 1 + i as i64,
+                    )
+                    .unwrap()
+                    .op,
+                );
+            }
+        }
+        _ => {
+            seen.push(
+                ingest::server_op(
+                    &c,
+                    &account,
+                    "highlight.add",
+                    &acct_scope,
+                    Some(&post),
+                    json!({"profile_member_id": pm, "post_id": post}),
+                    T,
+                )
+                .unwrap()
+                .op,
+            );
+        }
+    }
+    let mut writes = vec![(low.clone(), low_payload), (high.clone(), high_payload)];
+    if !low_first {
+        writes.reverse();
+    }
+    for (id, payload) in writes {
+        seen.push(accept_at(&c, &account, &id, kind, scope, entity, payload, hlc, T + 2_000));
+    }
+
+    // The fold keeps the greatest clock and, on a tie, the smallest op id (whatever arrived first).
+    let fold = model::project(seen.iter());
+    let want = folded(&fold, kind, &space, &friend, &pm, &post);
+    let (live, stored_hlc, stored_op) = live_winner(&c, kind, &space, &friend, &pm, &post);
+    let case = format!("{kind}: flip={flip}, low_first={low_first}");
+    assert_eq!(live, want, "{case}: the live write must be the one the fold keeps");
+    assert_eq!(stored_hlc.as_deref(), Some(hlc.to_string().as_str()), "{case}: the winner's clock is stored");
+    assert_eq!(stored_op.as_deref(), Some(low.as_str()), "{case}: the smallest op id won the equal clock");
+
+    project::rebuild(&mut c).unwrap();
+    let (rebuilt, rebuilt_hlc, rebuilt_op) = live_winner(&c, kind, &space, &friend, &pm, &post);
+    assert_eq!(rebuilt, want, "{case}: a rebuild agrees with the fold");
+    assert_eq!(
+        (rebuilt_hlc.as_deref(), rebuilt_op.as_deref()),
+        (Some(hlc.to_string().as_str()), Some(low.as_str())),
+        "{case}: a rebuild keeps the winner's pair"
+    );
+}
+
+/// Astra's finding (HIGH): two writes with the SAME clock were decided by arrival order while the
+/// core fold - and so a rename's refold or a rebuild - keeps the smaller op id. A role change is a
+/// visibility input, so the wrong winner can widen access; the highlight one is the same rule.
+#[test]
+fn an_equal_clock_write_keeps_the_smallest_op_id_whatever_the_arrival_order() {
+    for kind in ["space.set_roles", "space.set_role", "highlight.reorder"] {
+        for flip in [false, true] {
+            for low_first in [false, true] {
+                equal_clock_case(kind, flip, low_first);
+            }
+        }
+    }
+}
+
+/// Migration 0028's backfill (provisional number): a database projected by the arrival-order rule
+/// keeps the first arrival's `roles` with no winner recorded. Applying the migration again after
+/// an upgrade takes the winner from the log - the fold's (greatest HLC, smallest id) - and stores
+/// the pair beside it, so the first write after the upgrade is judged against the right winner.
+#[test]
+fn the_migration_backfill_restores_the_fold_winner_from_the_log() {
+    let (mut c, account, _, space_scope) = setup();
+    let space = space_scope.strip_prefix("space:").unwrap().to_string();
+    let hlc = Hlc::new((T + 12_000) as u64, 5, 1);
+    let ids = [new_id(T as u64 + 3, [5; 10]), new_id(T as u64 + 4, [6; 10])];
+    let (low, high) = if ids[0] < ids[1] { (ids[0].clone(), ids[1].clone()) } else { (ids[1].clone(), ids[0].clone()) };
+    let grant = json!({"roles": [{"id": "alpha", "name": "Alpha", "perms": ["view"]}]});
+    let deny = json!({"roles": [{"id": "beta", "name": "Beta", "perms": ["view", "manage"]}]});
+    ingest::server_op(
+        &c,
+        &account,
+        "space.create",
+        &space_scope,
+        Some(&space),
+        json!({"kind": "shared", "name": "Book club"}),
+        T,
+    )
+    .unwrap();
+    // The larger id arrives first. The old projector kept it (the smaller id's write was rejected
+    // as "an earlier op already has this clock"), while the fold keeps the smaller id.
+    accept_at(&c, &account, &high, "space.set_roles", &space_scope, Some(&space), deny.clone(), hlc, T + 1_000);
+    accept_at(&c, &account, &low, "space.set_roles", &space_scope, Some(&space), grant.clone(), hlc, T + 1_001);
+    // What that projector left behind: the first arrival's value and no winner pair.
+    c.execute(
+        "UPDATE space SET roles = ?2, roles_hlc = NULL, roles_op = NULL WHERE id = ?1",
+        rusqlite::params![space, deny.to_string()],
+    )
+    .unwrap();
+    // A database at schema 27 has none of these columns; re-running 0028 is the upgrade path.
+    c.execute_batch(
+        "ALTER TABLE space DROP COLUMN roles_hlc; ALTER TABLE space DROP COLUMN roles_op;
+         ALTER TABLE space_member DROP COLUMN role_hlc; ALTER TABLE space_member DROP COLUMN role_op;
+         ALTER TABLE highlight DROP COLUMN sort_hlc; ALTER TABLE highlight DROP COLUMN sort_op;",
+    )
+    .unwrap();
+    db::set_meta(&c, "schema_version", "27").unwrap();
+    db::migrate(&mut c).unwrap();
+
+    let (roles, stored_hlc, stored_op) = live_winner(&c, "space.set_roles", &space, "", "", "");
+    assert_eq!(roles, grant["roles"], "the backfill wrote the fold's winner");
+    assert_eq!((stored_hlc.as_deref(), stored_op.as_deref()), (Some(hlc.to_string().as_str()), Some(low.as_str())));
+    // And the live projector now compares against that pair: at the same clock, a larger id
+    // (arriving later, as the old rule would have let it) cannot take the roles back.
+    let late = new_id(T as u64 + 9, [9; 10]);
+    assert!(late > high, "the newest id is the largest");
+    accept_at(&c, &account, &late, "space.set_roles", &space_scope, Some(&space), deny.clone(), hlc, T + 1_002);
+    let (roles, stored_hlc, stored_op) = live_winner(&c, "space.set_roles", &space, "", "", "");
+    assert_eq!(roles, grant["roles"], "the larger id still loses after the backfill");
+    assert_eq!((stored_hlc.as_deref(), stored_op.as_deref()), (Some(hlc.to_string().as_str()), Some(low.as_str())));
+}
+
 #[test]
 fn channel_images_are_independent_lww_fields_and_survive_rebuild() {
     let (mut c, account, _, scope) = setup();
