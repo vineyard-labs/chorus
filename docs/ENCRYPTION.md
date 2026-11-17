@@ -1711,17 +1711,65 @@ combine. In core, about sixty lines, no dependency.
   A web device enrolled by an older build (a plain account's: its device key a non-extractable
   `CryptoKey` stored in IndexedDB, which cannot be exported into a vault, and its copy plain) gets
   its vault when sealing starts for it: before it turns encryption on (§5.1 step 1), draws an
-  approval code (§5.1 step 7), starts a recovery (§5.7 step 2) or a reset (§5.9). It then (1) asks
-  for the passphrase and makes the vault; (2) rewrites every stored value as a vault record,
-  deleting each plain copy in the same transaction (at 100 000 ops about 1.5 s of encryption on a
-  PC, plus the writes); (3) draws a new device key in the vault and enrols it as a new device of
-  the same account by an invite it makes itself (`POST /devices/invite` without `link`, as today:
-  it holds no root, so the invite carries no key), keeping the copy as any device link of the same
-  account does (CLIENTS §4.1); (4) signs the old device out (`POST /devices/{id}/revoke`, D-152,
-  without `wipe`): the old device has no seal key and is in no roster, so no root is made; (5)
-  deletes the old key pair. Each step is recorded in the vault (`setting` `vault-move`), and a
-  start after a stop resumes there; what the old device wrote and never sent goes out under the
-  new one. Then it goes on as the step it started from says.
+  approval code (§5.1 step 7), starts a recovery (§5.7 step 2) or a reset (§5.9). This **move**
+  keeps both identities, the old device with its session and key pair and the new device key with
+  its invite and credentials, until the new credentials work and the old device's sign-out is
+  acknowledged. Its state is the `move` record: `{"phase", "old": {"device_id", "session",
+  "expires_at"}, "before": [device ids], "invite", "new": {"device_id", "session", "expires_at"}}`.
+  The app stops syncing and shows "Protecting this browser's copy…" until it ends; one tab runs it
+  (holding the Web Lock `chorus-vault-move`), others show the same screen. A start that finds the
+  header and `v1.move` asks for the passphrase and resumes at the recorded phase. The old device's
+  session, if it expires meanwhile, is renewed with the old key pair (`POST /auth/challenge`,
+  `POST /auth/session`) and written into `move`. Each step, and what a stop inside it leaves:
+
+  1. *Make.* The person types the passphrase twice. In memory the app draws the salt, `vault_id`,
+     `VK` and the new device key (extractable, exported to PKCS#8), and encrypts the header,
+     `device.next` (under `KEK`) and `move` (`phase` `encrypt`, `old` from the legacy device
+     record); then it writes the three in one `kv` transaction. A stop before the commit leaves
+     nothing: the next start makes the vault again from the beginning.
+  2. *Encrypt.* A legacy entry is any stored value not under a name the plain list allows: the
+     old `kv` entries, `ops` values without `r`, `blob_uploads` entries keyed by hash, `blobs-v1`
+     URLs outside `/vault/f/`, the old localStorage and sessionStorage keys, and plain ops in the
+     journal. The legacy `kv` `device` (the old key pair and session) stays until step 6. While
+     `move` exists a legacy value is "still to move", never "damaged". IndexedDB moves in batches
+     of up to 2 000 values: read them, encrypt all in memory, then one transaction writes the
+     records and deletes the plain values, with no `await` inside it (an IndexedDB transaction
+     commits at the first wait on anything else); an `ops` value is replaced in place by `{id, r}`.
+     A stop loses only the batch in memory; its plain values are still there. Cache Storage,
+     localStorage and sessionStorage have no transaction across keys, so for each legacy entry the
+     record is written first (a file's bytes, then its entry in `files`; a draft or UI value into
+     its collection record) and the legacy entry deleted after; a stop between leaves both, and the
+     resume deletes a legacy entry whose value its record already holds and moves the rest. When
+     none is left, `phase` becomes `invite`.
+  3. *Invite.* `GET /me` with the old session gives the account's device ids, written as `before`
+     with `phase` `invite`; then `POST /devices/invite` (without `link`, as today: the device holds
+     no root, so the invite carries no key), and its code is written as `invite` with `phase`
+     `redeem`. A stop after the call and before that write leaves an invite nobody recorded: it is
+     never redeemed and expires in a day; the resume, still at `invite`, makes another.
+  4. *Redeem.* `POST /auth/redeem` with the code and the new key's public key. Its answer is
+     written as `new` with `phase` `revoke`, in one transaction. If the answer is lost, or the page
+     stops before that write, the resume redeems again with the same code and key: if the first
+     never reached the server this one succeeds; if it did, the code is used up and the server
+     refuses. Then it reconciles: `GET /me` with the old session, and for each device id not in
+     `before`, `POST /auth/challenge` and `POST /auth/session` signed with the new key (API §2).
+     The server accepts the signature only for the device enrolled with that public key, so
+     exactly that one answers with a session, recorded as an answer would be. If none answers,
+     the code expired, or someone else redeemed it (a device the operator made, which holds no key
+     and shows in the device list): back to `invite` for a new code, with the same new key. The
+     copy is kept as for any device link of the same account (CLIENTS §4.1).
+  5. *Sign out the old device.* With the new session, `POST /devices/{old id}/revoke` without
+     `wipe` (D-152): the old device has no seal key and is in no roster, so no root is made. A
+     `204` is the acknowledgement, and the new session's working is the proof that the new
+     credentials work. A lost answer is repeated: a `404`, or `GET /me` no longer listing the old
+     device, also acknowledges. Then `phase` becomes `finish`.
+  6. *Finish.* One `kv` transaction writes `v1.device.auth` (the new key, re-encrypted under its
+     own role) and `v1.device` (the new device record), and deletes `v1.device.next`, `v1.move` and
+     the legacy `device` with the old key pair. A stop before the commit repeats this step; after
+     it, the move is over.
+
+  What the old device wrote and never sent goes out under the new one (CLIENTS §4.1). At 100 000
+  ops step 2 is about 1.5 s of encryption on a PC, plus the writes. Then the device goes on as the
+  step it started from says.
 
   *A forgotten passphrase.* The copy cannot be opened, by anyone: the device's keys and session
   are inside it. The unlock screen's "Forgot the passphrase?" says so, says that what this browser
