@@ -3,10 +3,23 @@
 // (ENCRYPTION.md §4.9); these are the two shapes it cannot hold — a list too long to write into a
 // file, and refusals that only an out-of-range number shows.
 
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { b64, concat, lp, lpText, u16be, u32be, u8, unb64, utf8 } from './bytes';
 import { SealError } from './errors';
-import { codeBytes, codeText, recoveryMacStatement, recoverySecret, recoverySecretDecode, rootMacStatement, sealRootSigCheck } from './stage1';
+import {
+  codeBytes,
+  codeText,
+  recoveryMacStatement,
+  recoverySecret,
+  recoverySecretDecode,
+  rootFields,
+  rootMacStatement,
+  sealFingerprint,
+  sealLinkedStatement,
+  sealRootSigCheck,
+  sealSealSigInput,
+} from './stage1';
 import type { RootInput } from './stage1';
 
 /** The code the call refused with; fails the test if it did not refuse. */
@@ -152,6 +165,10 @@ describe('the code text and the recovery secret, through stage1 itself', () => {
     // case, spaces, and I/L for 1 and O for 0 are what the document allows
     expect([...codeBytes('oooo-oooo-oooo-ooOo'.replace(/[oO]/g, '0'))]).toEqual([...a]);
     expect([...codeBytes('1111-1111-1111-11lL'.replace(/[lL]/g, '1'))]).toEqual([...codeBytes('1111-1111-1111-1111')]);
+    // `I`, `L` and `O` in both cases, which is what a person types for 1, 1 and 0
+    expect([...codeBytes('IIII-IIII-IIII-IIII')]).toEqual([...codeBytes('1111-1111-1111-1111')]);
+    expect([...codeBytes('LLLL-LLLL-LLLL-LLLL')]).toEqual([...codeBytes('1111-1111-1111-1111')]);
+    expect([...codeBytes('OOOO-OOOO-OOOO-OOOO')]).toEqual([...a]);
     expect(codeText(a)).toBe('0000-0000-0000-0000');
     // a character outside the alphabet is refused, whatever it upper-cases to (§4.9 is ASCII)
     for (const typed of ['0000-0000-0000-00\u00df', '0000-0000-0000-00\u0131', '0000-0000-0000-00\u017f']) {
@@ -190,8 +207,7 @@ describe('text that has no UTF-8', () => {
   });
 });
 
-/** The code an async call refused with; fails the test if it did not refuse. */
-async function codeOfAsync(run: () => Promise<unknown>): Promise<string> {
+/** The code an async call refused with; fails the test if it did not refuse. */async function codeOfAsync(run: () => Promise<unknown>): Promise<string> {
   try {
     await run();
   } catch (e) {
@@ -259,5 +275,43 @@ describe('refusals come in one order', () => {
         sealRootSigCheck({ ...ROOT, signer: 'self', signing_spki: b64(unb64(G4_SPKI).slice(0, 90)), sig: otherSig }),
       ),
     ).toBe('bad_point');
+  });
+});
+
+/** A vector's parsed JSON, so these tests are held to `fixtures/crypto/` and not to a constant. */
+function vector(name: string): { args: unknown[]; expect: unknown } {
+  return JSON.parse(
+    readFileSync(new URL(`../../../../fixtures/crypto/${name}`, import.meta.url), 'utf8'),
+  ) as { args: unknown[]; expect: unknown };
+}
+
+/**
+ * The functions the barrel exports from `layout.ts` (wasm) also exist here, and `fixtures.test.ts`
+ * runs the wasm ones, so nothing reached these copies. Each is now held to the vector it would
+ * answer for the same input: a copy that drifts from Rust fails here, where the drift is.
+ */
+describe('the statement builders whose barrel entry points are wasm', () => {
+  it('builds the root fields of `root_fields.json`, and refuses epoch 0', () => {
+    const root = JSON.parse(vector('root_fields.json').args[0] as string) as RootInput;
+    expect(b64(rootFields(root))).toBe(vector('root_fields.json').expect);
+    expect(codeOf(() => rootFields({ ...root, epoch: 0 }))).toBe('bad_input');
+  });
+
+  it('builds the statement of `linked_statement.json`', async () => {
+    expect(await sealLinkedStatement(JSON.parse(vector('linked_statement.json').args[0] as string))).toBe(
+      vector('linked_statement.json').expect,
+    );
+  });
+
+  it('builds the text of `seal_sig_input.json`', async () => {
+    expect(await sealSealSigInput(JSON.parse(vector('seal_sig_input.json').args[0] as string))).toBe(
+      vector('seal_sig_input.json').expect,
+    );
+  });
+
+  it('groups the fingerprint of `fingerprint.json`', async () => {
+    expect(await sealFingerprint(JSON.parse(vector('fingerprint.json').args[0] as string))).toEqual(
+      vector('fingerprint.json').expect,
+    );
   });
 });

@@ -616,6 +616,34 @@ def build():
         [b64(empty_pkcs8)],
         "an empty private half is bad_length before the end of the input is judged",
         error("bad_length"))
+    # The lengths Hydrogen's review listed as uncovered: every check that takes a tag, a MAC key or
+    # a code has a short one, on each entry point, so a new one cannot skip the rule silently.
+    put("token_mac_short_kmac.json", "seal_token_mac", [js(dict(TOKEN, kmac=SHORT))], LENGTH, error("bad_length"))
+    put("recovery_mac_short_kmac.json", "seal_recovery_mac",
+        [js(dict(RECOVERY_SHARES, kmac=SHORT))], LENGTH, error("bad_length"))
+    put("linked_check_short_secret.json", "seal_linked_check",
+        [obj(account="acc_vayne", device_id="dev_new", seal_spki=DEVICE_SPKI, link_secret=SHORT_LINK, tag=link)],
+        LENGTH, error("bad_length"))
+    put("request_check_short_code.json", "seal_request_check",
+        [js(dict(holder, a=SHORT_CODE, tag=request))], LENGTH, error("bad_length"))
+    put("request_check_short_tag.json", "seal_request_check",
+        [js(dict(holder, a=b64(CODE), tag=SHORT))], LENGTH, error("bad_length"))
+    put("proof_check_short_code.json", "seal_proof_check",
+        [js(dict(PROOF, a=SHORT_CODE, tag=proof))], LENGTH, error("bad_length"))
+    put("proof_check_short_tag.json", "seal_proof_check",
+        [js(dict(PROOF, a=b64(CODE), tag=SHORT))], LENGTH, error("bad_length"))
+    # the same kind rules on the check side, not only the MAC's
+    put("recovery_mac_check_code_with_threshold.json", "seal_recovery_mac_check",
+        [js(dict(RECOVERY, threshold=2, kmac=b64(KMAC), tag=rec_tag))],
+        "a code has no threshold, and a check refuses the record it could not MAC (ENCRYPTION 4.8)",
+        error("bad_input"))
+    put("recovery_mac_check_shares_no_threshold.json", "seal_recovery_mac_check",
+        [js(dict(RECOVERY_SHARES, threshold=None, kmac=b64(KMAC), tag=shares_tag))],
+        "a split without a threshold is refused by a check too (ENCRYPTION 4.8)", error("bad_input"))
+    put("recovery_mac_check_shares_eleven_holders.json", "seal_recovery_mac_check",
+        [js(dict(RECOVERY_SHARES, threshold=2, holders=[f"acc_{i}" for i in range(11)], kmac=b64(KMAC),
+                 tag=shares_tag))],
+        "at most ten holders, on the check side as well (ENCRYPTION 4.8)", error("bad_input"))
     return PUT
 
 
