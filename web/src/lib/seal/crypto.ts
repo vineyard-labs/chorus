@@ -2,10 +2,11 @@
 // SHA256, ECDH and ECDSA on P-256. Core implements the same bytes with Rust crates; the vectors in
 // `fixtures/crypto/` are what proves the two agree.
 //
-// Everything that uses a key takes a `CryptoKey`, so no caller here has to hold a raw secret: the
-// lower-level `importKey`/`generateKey` calls live in this file (`importAesKey`, the EC importers)
-// and in `keys.ts`/`device.ts`, which are the only places a raw secret or a key pair is seen at all.
-// A `CryptoKey` is what survives in IndexedDB (see `docs/ENCRYPTION.md` §4.10).
+// Everything that uses a key takes a handle, so no caller here has to hold a raw secret: the
+// lower-level `importKey`/`generateKey` calls live in this file (the EC importers) and in
+// `handles.ts`/`device.ts`, which are the only places a raw secret or a key pair is seen at all.
+// A handle is what survives in IndexedDB by way of the keyring, which keeps the key and rebuilds the
+// handle (§4.10).
 //
 // Key material never leaves this module as text except where the API returns it on purpose (a key
 // id, a wrap, a MAC, a signature). Nothing logs a key, a nonce or a plaintext.
@@ -13,7 +14,8 @@
 import { b64, bytesEqual, concat, lp, lpText, sha256, u32be, utf8 } from './bytes';
 import type { Bytes } from './bytes';
 import { SealError } from './errors';
-import type { ContentHandle, SealHandle, WrapHandle } from './handles';
+import { isAesKey, keyOf } from './handles';
+import type { ContentHandle, KeyPurpose, SealHandle, WrapHandle } from './handles';
 
 /** The labels of §4.9: no others exist, and none is a prefix of another. */
 export const HKDF_LABELS = [
@@ -73,40 +75,21 @@ export function nonce12(raw: Bytes): Bytes {
 }
 
 /**
- * An AES-256-GCM key from 32 raw bytes, non-extractable and usable for `usages` only. The bytes are
- * already derived (an HKDF output, an unwrapped secret), never a key the caller keeps.
+ * The key behind a handle, checked before any crypto: the object must be a handle this module made
+ * (`keyOf` finds a key only for those), its purpose must be one this operation takes, and its key
+ * must be usable — AES-GCM of 256 bits, never an AES-128 key WebCrypto would happily use, never an
+ * exportable one (§4.10), and carrying the usage about to be used. A wrong size is `bad_length`,
+ * the code core's `crypto::key32` gives a key that is not 32 bytes; everything else is `bad_key`.
  */
-export async function importAesKey(raw: Bytes, usages: KeyUsage[]): Promise<CryptoKey> {
-  if (raw.length !== 32) throw new SealError('bad_length');
-  return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, usages);
-}
-
-/**
- * The key an AES-256-GCM operation may use, checked before any crypto: an AES-GCM key of 256 bits,
- * never another size and never an AES-128 key WebCrypto would happily use. A wrong size is
- * `bad_length`, the code core's `crypto::key32` gives a key that is not 32 bytes; a key that cannot
- * be used here — an extractable one (§4.10: nothing here may leave the device as bytes), or one
- * whose usages do not cover the operation — is `bad_key`.
- */
-function gcmKey(key: CryptoKey, usage: KeyUsage): CryptoKey {
-  const algorithm = key?.algorithm as AesKeyAlgorithm | undefined;
+function handleKey(handle: unknown, purposes: readonly KeyPurpose[], usage: KeyUsage): CryptoKey {
+  const key = keyOf(handle);
+  if (!key) throw new SealError('bad_key');
+  const purpose = (handle as { purpose?: unknown }).purpose;
+  if (typeof purpose !== 'string' || !purposes.includes(purpose as KeyPurpose)) throw new SealError('bad_key');
+  const algorithm = key.algorithm as AesKeyAlgorithm | undefined;
   if (algorithm?.name !== 'AES-GCM' || algorithm.length !== 256) throw new SealError('bad_length');
-  if (key.extractable) throw new SealError('bad_key');
-  if (!key.usages.includes(usage)) throw new SealError('bad_key');
+  if (!isAesKey(key, [usage])) throw new SealError('bad_key');
   return key;
-}
-
-/**
- * The key of a purpose handle, checked at run time: the object must say the purpose this operation
- * takes, and its key must be usable for the usage. A handle that lost its purpose (or never had
- * one) is refused like a handle of the wrong purpose, because a seal key used as a wrap key would
- * write an envelope under the wrong HKDF label.
- */
-function handleKey(handle: { purpose?: unknown; key?: unknown } | null | undefined, purposes: readonly string[], usage: KeyUsage): CryptoKey {
-  if (!handle || typeof handle !== 'object') throw new SealError('bad_key');
-  if (typeof handle.purpose !== 'string' || !purposes.includes(handle.purpose)) throw new SealError('bad_key');
-  if (!(handle.key instanceof CryptoKey)) throw new SealError('bad_key');
-  return gcmKey(handle.key, usage);
 }
 
 /** AES-256-GCM encrypt with a key already checked for its purpose and usage. */
@@ -144,22 +127,6 @@ export async function aesOpen(handle: SealHandle | ContentHandle, nonce: Bytes, 
   // nonce and key, and the api refuses a wrong length with `bad_length` first)
   nonce12(nonce);
   return gcmOpen(handleKey(handle, ['seal', 'content'], 'decrypt'), nonce, sealed, ad);
-}
-
-/**
- * AES-256-GCM under a bare key that is not one of §4.10's held purposes: a file body key or an
- * ECIES key, whose HKDF label and associated data already keep it to its one use. A held seal,
- * wrap or content key goes through `aesSeal`/`wrapWith` instead, which check the purpose.
- */
-export async function aesSealRaw(key: CryptoKey, nonce: Bytes, plain: Bytes, ad: Bytes): Promise<Bytes> {
-  nonce12(nonce);
-  return gcmSeal(gcmKey(key, 'encrypt'), nonce, plain, ad);
-}
-
-/** The open half of [`aesSealRaw`]; any mismatch is `open_failed`, and its lengths are checked too. */
-export async function aesOpenRaw(key: CryptoKey, nonce: Bytes, sealed: Bytes, ad: Bytes): Promise<Bytes> {
-  nonce12(nonce);
-  return gcmOpen(gcmKey(key, 'decrypt'), nonce, sealed, ad);
 }
 
 /** `wrap AD = "chorus-wrap/1" 0x00 lp(what) lp(to) lp(context)` (§4.9). */

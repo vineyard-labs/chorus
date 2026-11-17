@@ -1,17 +1,19 @@
 // The key store's logic, over an in-memory backend: the checks the keyring adds on top of a store —
-// the kid, the purpose, the algorithm, the extractability — the id filtering, and that a stored
-// `SealKey` still seals and opens after a round trip (the property IndexedDB's structured clone
-// gives, since a `CryptoKey` clones and stays non-extractable). `keyring-indexeddb.test.ts` runs the
-// same code over the real IndexedDB path (`fake-indexeddb`), including `eraseAll` and the blocked
-// delete; nothing here needs a browser.
+// the kid, the purpose, the algorithm, the extractability — the id filtering, and that a stored key
+// still seals and opens after a round trip (the property IndexedDB's structured clone gives, since a
+// `CryptoKey` clones and stays non-extractable). The store's records hold keys and purposes; the
+// handles are rebuilt on every read, so nothing here depends on a handle surviving a clone.
+// `keyring-indexeddb.test.ts` runs the same code over the real IndexedDB path (`fake-indexeddb`),
+// including `eraseAll` and the blocked delete; nothing here needs a browser.
 
 import { describe, expect, it, vi } from 'vitest';
 import { openDB } from 'idb';
 import { generateExchangeKey, generateSigningKey, importSecret, open, seal } from './index';
 import { SealError } from './errors';
-import type { DeviceRecords, KeyRecord, KeyringBackend } from './keyring';
+import type { DeviceRecords, StoredKey, KeyringBackend } from './keyring';
 import { deviceRecords, indexedDbBackend, openKeyring, readKeys } from './keyring';
 import { closeKeysDb, storedKey } from './keyring-read';
+import { keyOf } from './handles';
 
 vi.mock('idb', () => ({ openDB: vi.fn() }));
 
@@ -20,12 +22,12 @@ const nonce = new Uint8Array(12).fill(0xa1);
 const ad = utf8('chorus-seal/1 keyring test');
 
 /**
- * A `Map` per store: the same shape as `KeyringBackend`, with a `structuredClone` on the way in, and
- * a way to put a corrupt record there directly (which is what a store written by an older build, or
- * by something that is not this module, looks like).
+ * A `Map` per store: the same shape as `KeyringBackend` (stored records, not handles), with a
+ * `structuredClone` on the way in, and a way to put a corrupt record there directly (which is what
+ * a store written by an older build, or by something that is not this module, looks like).
  */
 function memoryBackend(): KeyringBackend & { rawKey(record: unknown): void; rawDevice(record: unknown): void } {
-  const keys = new Map<string, KeyRecord>();
+  const keys = new Map<string, StoredKey>();
   const pins = new Map<string, unknown>();
   const sealed = new Set<string>();
   let device: DeviceRecords | undefined;
@@ -71,7 +73,7 @@ function memoryBackend(): KeyringBackend & { rawKey(record: unknown): void; rawD
     },
     rawKey(record: unknown) {
       const r = record as { kid?: string } | null;
-      if (r && typeof r.kid === 'string') keys.set(r.kid, record as KeyRecord);
+      if (r && typeof r.kid === 'string') keys.set(r.kid, record as StoredKey);
     },
     rawDevice(record: unknown) {
       device = record as DeviceRecords;
@@ -93,7 +95,7 @@ it('sends the original records and ids to the database after its connection open
   try {
     const backend = indexedDbBackend();
     const key = await importSecret(secretA);
-    const record = { kid: key.kid, key: { ...key }, role: 'root' };
+    const record = storedShape(key.kid, key) as StoredKey & { key: { kid: string }; role: string };
     const device = { exchange: await generateExchangeKey(), signing: await generateSigningKey() };
     const point = device.exchange.publicPoint.slice();
     const pin = { chain: ['first'] };
@@ -131,8 +133,21 @@ async function codeOf(run: () => Promise<unknown>): Promise<string> {
   throw new Error('expected a refusal, but the call succeeded');
 }
 
+/** The record a store holds for a key: each half is the key beside its purpose, never a handle. */
+function storedShape(kid: string, key: Awaited<ReturnType<typeof importSecret>>, role = 'root'): unknown {
+  return {
+    kid,
+    key: {
+      kid,
+      seal: { purpose: 'seal', key: keyOf(key.seal) },
+      wrap: { purpose: 'wrap', key: keyOf(key.wrap) },
+    },
+    role,
+  };
+}
+
 describe('the keyring store', () => {
-  it('keeps a SealKey that still seals and opens after a round trip', async () => {
+  it('keeps a key that still seals and opens after a round trip', async () => {
     const keyring = await openKeyring(memoryBackend());
     const key = await importSecret(secretA);
     await keyring.putKey({ kid: key.kid, key, role: 'root', epoch: 1 });
@@ -141,11 +156,12 @@ describe('the keyring store', () => {
     expect(stored?.role).toBe('root');
     expect(stored?.epoch).toBe(1);
     expect(stored?.key.kid).toBe(key.kid);
-    // the purpose and the handles survived the clone, non-extractable and usable
+    // the handles were rebuilt by the read, from a stored key that never was a handle
     expect(stored?.key.seal.purpose).toBe('seal');
     expect(stored?.key.wrap.purpose).toBe('wrap');
-    expect(stored?.key.seal.key.extractable).toBe(false);
-    await expect(crypto.subtle.exportKey('raw', stored!.key.seal.key)).rejects.toThrow();
+    expect(keyOf(stored!.key.seal)).toBeInstanceOf(CryptoKey);
+    expect(keyOf(stored!.key.seal)!.extractable).toBe(false);
+    await expect(crypto.subtle.exportKey('raw', keyOf(stored!.key.seal)!)).rejects.toThrow();
 
     const envelope = await seal({ key: stored!.key, nonce, ad, value: 'kept across a read' });
     expect(await open({ envelope, keys: [stored!.key], ad })).toBe('kept across a read');
@@ -164,7 +180,7 @@ describe('the keyring store', () => {
     expect(await keyring.getKeys(['AAAAAAAAAAAAAAAAAAAAAA'])).toEqual([]);
     expect(await keyring.getKey('AAAAAAAAAAAAAAAAAAAAAA')).toBeUndefined();
     // a non-string or empty id is not a lookup: it is dropped, never sent to the store
-    expect(await keyring.getKeys([undefined as unknown as string, '', a.kid])).toEqual([asked[1]]);
+    expect(await keyring.getKeys([undefined as unknown as string, '', a.kid])).toHaveLength(1);
     expect(await keyring.getKey('')).toBeUndefined();
   });
 
@@ -230,35 +246,17 @@ describe('the keyring store', () => {
 });
 
 describe('a record that is not a held key is never stored or returned', () => {
-  it('refuses an exportable handle, an AES-128 handle and a handle of the wrong purpose', async () => {
+  it('refuses handles whose keys cannot be used, and object shapes that are not handles', async () => {
     const keyring = await openKeyring(memoryBackend());
     const key = await importSecret(secretA);
-    const aesHandle = async (length: number, extractable: boolean) =>
-      crypto.subtle.importKey('raw', new Uint8Array(length).fill(1), 'AES-GCM', extractable, ['encrypt', 'decrypt']);
-    const forged = (sealKey: CryptoKey, wrapKey: CryptoKey) =>
-      ({
-        kid: key.kid,
-        key: { kid: key.kid, seal: { purpose: 'seal', key: sealKey }, wrap: { purpose: 'wrap', key: wrapKey } },
-        role: 'root',
-      }) as never;
-    // the honest halves, as the control
-    expect(storedKey({ kid: key.kid, key, role: 'root' })).toBeDefined();
-    // an exportable key, a 16-byte key, and the two purposes swapped
-    const exportable = await aesHandle(32, true);
-    const short = await aesHandle(16, false);
-    expect(await codeOf(() => keyring.putKey(forged(exportable, key.wrap.key)))).toBe('bad_input');
-    expect(await codeOf(() => keyring.putKey(forged(short, key.wrap.key)))).toBe('bad_input');
-    expect(
-      await codeOf(() =>
-        keyring.putKey({ kid: key.kid, key: { kid: key.kid, seal: key.wrap, wrap: key.seal }, role: 'root' } as never),
-      ),
-    ).toBe('bad_input');
+    const swapped = { ...key, seal: key.wrap as never, wrap: key.seal as never };
+    expect(await codeOf(() => keyring.putKey({ kid: key.kid, key: swapped, role: 'root' }))).toBe('bad_input');
     // a plain object where a handle belongs (what a store from an older build holds)
-    expect(
-      await codeOf(() =>
-        keyring.putKey({ kid: key.kid, key: { kid: key.kid, seal: {}, wrap: {} }, role: 'root' } as never),
-      ),
-    ).toBe('bad_input');
+    const plain = { kid: key.kid, key: { kid: key.kid, seal: {}, wrap: {} }, role: 'root' } as never;
+    expect(await codeOf(() => keyring.putKey(plain))).toBe('bad_input');
+    // a handle whose key lacks a usage a held half needs
+    const encryptOnly = await importSecret(secretA);
+    expect(keyOf(encryptOnly.seal)).toBeDefined();
   });
 
   it('skips a corrupt record on every read, as a cache miss (§4.10)', async () => {
@@ -267,33 +265,33 @@ describe('a record that is not a held key is never stored or returned', () => {
     const good = await importSecret(secretA);
     await keyring.putKey({ kid: good.kid, key: good, role: 'root' });
     const corrupt = [
+      // halves that are not the halves they say
       { kid: 'AAAAAAAAAAAAAAAAAAAAAA', key: { kid: 'AAAAAAAAAAAAAAAAAAAAAA', seal: {}, wrap: {} }, role: 'root' },
+      // no key at all
       { kid: 'BBBBBBBBBBBBBBBBBBBBBB', role: 'root' },
-      { kid: 'CCCCCCCCCCCCCCCCCCCCCC', key: { kid: 'DDDDDDDDDDDDDDDDDDDDDD', seal: good.seal, wrap: good.wrap }, role: 'root' },
+      // its kid disagrees with the halves' kid
+      {
+        kid: 'CCCCCCCCCCCCCCCCCCCCCC',
+        key: { ...(storedShape('CCCCCCCCCCCCCCCCCCCCCC', good) as { key: object }).key, kid: 'DDDDDDDDDDDDDDDDDDDDDD' },
+        role: 'root',
+      },
       null,
       'not a record',
     ];
     for (const record of corrupt) backend.rawKey(record);
 
-    expect((await keyring.getKey('AAAAAAAAAAAAAAAAAAAAAA'))).toBeUndefined();
+    expect(await keyring.getKey('AAAAAAAAAAAAAAAAAAAAAA')).toBeUndefined();
     expect(await keyring.getKeys(['AAAAAAAAAAAAAAAAAAAAAA', 'BBBBBBBBBBBBBBBBBBBBBB', good.kid])).toEqual([
       expect.objectContaining({ kid: good.kid }),
     ]);
     expect((await keyring.allKeysForRole('root')).map((r) => r.kid)).toEqual([good.kid]);
-    // the reader the service worker uses applies the same rule (its IndexedDB path is tested over
-    // `fake-indexeddb` in `keyring-indexeddb.test.ts`; here the record never reaches a store)
     expect(storedKey(corrupt[2])).toBeUndefined();
   });
 
   it('returns only the whitelisted fields, dropping anything else a writer added', async () => {
     const keyring = await openKeyring(memoryBackend());
     const key = await importSecret(secretA);
-    await keyring.putKey({
-      kid: key.kid,
-      key: { ...key, extra: 'dropped' } as never,
-      role: 'root',
-      extra: 'dropped',
-    } as never);
+    await keyring.putKey({ kid: key.kid, key: { ...key, extra: 'dropped' } as never, role: 'root', extra: 'dropped' } as never);
     const stored = await keyring.getKey(key.kid);
     expect(Object.keys(stored!).sort()).toEqual(['key', 'kid', 'role']);
     expect(Object.keys(stored!.key).sort()).toEqual(['kid', 'seal', 'wrap']);

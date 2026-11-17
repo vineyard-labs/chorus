@@ -10,12 +10,11 @@
 import { concat } from './bytes';
 import type { Bytes } from './bytes';
 import {
-  aesOpenRaw,
-  aesSealRaw,
+  aesOpen,
+  aesSeal,
   canonicalSpki,
   ecdhX,
   hkdf,
-  importAesKey,
   importExchangePublic,
   importPointEcdh,
   importSigningPublic,
@@ -28,6 +27,7 @@ import {
   verifyWith,
   wrapAd,
 } from './crypto';
+import { aesHandle } from './handles';
 import { importSecret } from './keys';
 import type { SealKey } from './keys';
 import { SealError } from './errors';
@@ -163,8 +163,8 @@ export async function eciesWrapWithKey(
   const qPoint = await pointOfPublic(q);
   nonce12(input.nonce);
   const x = await ecdhX(ephemeralPrivate, q);
-  const k = await importAesKey(await hkdf(x, 'chorus/v1/ecies', concat(point, qPoint)), ['encrypt']);
-  const ct = await aesSealRaw(k, input.nonce, input.secret, wrapAd(input.what, input.to, input.context));
+  const k = await aesHandle('content', await hkdf(x, 'chorus/v1/ecies', concat(point, qPoint)), ['encrypt']);
+  const ct = await aesSeal(k, input.nonce, input.secret, wrapAd(input.what, input.to, input.context));
   return concat(point, input.nonce, ct);
 }
 
@@ -196,8 +196,8 @@ export async function eciesUnwrap(input: EciesUnwrapInput): Promise<Bytes> {
   const e = await importPointEcdh(point);
   const qPoint = point65(publicPoint);
   const x = await ecdhX(privateKey, e);
-  const k = await importAesKey(await hkdf(x, 'chorus/v1/ecies', concat(point, qPoint)), ['decrypt']);
-  return aesOpenRaw(k, nonce, ct, wrapAd(what, to, contextBytes));
+  const k = await aesHandle('content', await hkdf(x, 'chorus/v1/ecies', concat(point, qPoint)), ['decrypt']);
+  return aesOpen(k, nonce, ct, wrapAd(what, to, contextBytes));
 }
 
 /**

@@ -8,7 +8,8 @@
 
 import { b64, u32be, unb64, utf8 } from './bytes';
 import type { Bytes } from './bytes';
-import { aesOpenRaw, aesSealRaw, hkdf, importAesKey, key32, sha256Text } from './crypto';
+import { aesOpen, aesSeal, hkdf, key32, sha256Text } from './crypto';
+import { aesHandle } from './handles';
 import { isPaddedLen, MAX_PADDED, pad, paddedLen, unpad } from './pad';
 import { SealError } from './errors';
 
@@ -97,16 +98,14 @@ export async function fileSeal(input: FileSealInput): Promise<FileSealed> {
   if (prefix.length !== PREFIX_LEN) throw new SealError('bad_length');
   const plain = unb64(input.plain);
   const plan = filePlan(plain.length, prefix);
-  const k = await importAesKey(await hkdf(key, thumb ? 'chorus/v1/thumb' : 'chorus/v1/file'), [
-    'encrypt',
-  ]);
+  const k = await aesHandle('content', await hkdf(key, thumb ? 'chorus/v1/thumb' : 'chorus/v1/file'), ['encrypt']);
   const padded = pad(plain);
   // one buffer of the plan's size: a chunk count is never spread into a call
   const blob = new Uint8Array(plan.blob_len);
   blob.set(MAGIC, 0);
   blob.set(prefix, MAGIC.length);
   for (const chunk of plan.chunks) {
-    const ct = await aesSealRaw(k, chunk.nonce, padded.slice(chunk.plain[0], chunk.plain[1]), MAGIC);
+    const ct = await aesSeal(k, chunk.nonce, padded.slice(chunk.plain[0], chunk.plain[1]), MAGIC);
     blob.set(ct, chunk.blob[0]);
   }
   return { blob: b64(blob), size: blob.length, hash: await sha256Text(blob) };
@@ -142,13 +141,11 @@ export async function fileOpen(input: FileOpenInput): Promise<string> {
   if (typeof thumb !== 'boolean') throw new SealError('bad_input');
   const blob = unb64(input.blob);
   const { plan } = parseBlob(blob);
-  const k = await importAesKey(await hkdf(key, thumb ? 'chorus/v1/thumb' : 'chorus/v1/file'), [
-    'decrypt',
-  ]);
+  const k = await aesHandle('content', await hkdf(key, thumb ? 'chorus/v1/thumb' : 'chorus/v1/file'), ['decrypt']);
   // one buffer of the padded length: a chunk count is never spread into a call
   const padded = new Uint8Array(plan.padded_len);
   for (const chunk of plan.chunks) {
-    const plain = await aesOpenRaw(k, chunk.nonce, blob.slice(chunk.blob[0], chunk.blob[1]), MAGIC);
+    const plain = await aesOpen(k, chunk.nonce, blob.slice(chunk.blob[0], chunk.blob[1]), MAGIC);
     padded.set(plain, chunk.plain[0]);
   }
   return b64(unpad(padded));

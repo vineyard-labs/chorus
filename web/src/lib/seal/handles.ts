@@ -1,17 +1,17 @@
-// A held symmetric key as ENCRYPTION.md §4.10 keeps one: the `CryptoKey` beside the purpose it was
-// derived for.
+// A held symmetric key as ENCRYPTION.md §4.10 keeps one: the purpose it was derived for, and — in a
+// place only this module can reach — the non-extractable `CryptoKey` itself.
 //
-// The purpose is a field of the object, not something a caller infers, because two AES-256-GCM
-// handles from the same secret — `seal` (HKDF "chorus/v1/seal") and `wrap` ("chorus/v1/wrap") —
-// have the same type, the same algorithm and the same usages, so nothing else tells them apart. A
-// swap would produce a `k` envelope no compliant reader can open (the ciphertext is under the wrong
-// label); with the purpose carried here, `aesSeal` refuses the wrap handle and `wrapWith` refuses
-// the seal one.
+// The purpose is not a field a caller can set: a handle is an object this module made, its key lives
+// in the module-private `WeakMap` below, and every operation asks for the key through that map. So
+// `{ purpose: 'seal', key: wrapHandle.key }` — which is what re-tagging a wrap handle as a seal one
+// looked like before — is not a handle at all: it has no key the map knows, and it is refused. The
+// same is true of a structured clone of a handle: the clone is another object, so it must be
+// rebuilt through `adoptHandle` (which is what the keyring does on every read, §4.10).
 //
-// The object is plain (`purpose` and `key`), so it survives the structured clone into IndexedDB
-// next to its purpose, and a handle read back cannot be mistaken for the other kind. A `CryptoKey`
-// itself still carries everything the run-time checks need: `aesSeal`/`aesOpen`/`wrapWith`/
-// `unwrapWith` require AES-GCM, 256 bits, non-extractable and the usage they are about to use.
+// Two AES-256-GCM handles from the same secret — `seal` (HKDF "chorus/v1/seal") and `wrap`
+// ("chorus/v1/wrap") — have the same type, algorithm and usages, so nothing but this provenance
+// tells them apart. A swap would write a `k` envelope under the wrong HKDF label, which no compliant
+// reader can open.
 
 import type { Bytes } from './bytes';
 import { SealError } from './errors';
@@ -19,30 +19,94 @@ import { SealError } from './errors';
 /** What a held symmetric key is for (§4.10). No handle is usable for another purpose. */
 export type KeyPurpose = 'seal' | 'wrap' | 'content';
 
-/** A key handle: the purpose, and the non-extractable key itself. */
+declare const handleBrand: unique symbol;
+
+/**
+ * A handle of one purpose. The brand is a unique symbol no other module can name, so a
+ * `SealHandle` cannot be built by hand in TypeScript either; `purpose` is there to read.
+ */
 export interface PurposeHandle<P extends KeyPurpose> {
   readonly purpose: P;
-  readonly key: CryptoKey;
+  readonly [handleBrand]: P;
 }
 
 /** `HKDF(S, "chorus/v1/seal")`: a `k` envelope's ciphertext, and a `w` envelope's content key. */
 export type SealHandle = PurposeHandle<'seal'>;
 /** `HKDF(S, "chorus/v1/wrap")`: the wraps a key appears in. */
 export type WrapHandle = PurposeHandle<'wrap'>;
-/** A `w` envelope's fresh content key: one use only, encrypt or decrypt. */
+/** A `w` envelope's fresh content key, or a file body key: one use, encrypt or decrypt. */
 export type ContentHandle = PurposeHandle<'content'>;
+/** Any of the three, where a reader must accept one of several purposes. */
+export type AnyHandle = SealHandle | WrapHandle | ContentHandle;
+
+/** The keys behind the handles this module made; nothing else is ever in here. */
+const KEYS = new WeakMap<object, CryptoKey>();
+
+class Handle {
+  readonly purpose: KeyPurpose;
+
+  constructor(purpose: KeyPurpose, key: CryptoKey) {
+    this.purpose = purpose;
+    KEYS.set(this, key);
+  }
+}
 
 /**
- * An AES-256-GCM handle from its 32 derived bytes, non-extractable, for `usages` only. This is the
- * one constructor: a handle built here always has an AES-256 key that cannot be exported.
+ * The `CryptoKey` of a handle, or `undefined` for anything this module did not make.
+ *
+ * Internal: §4.10's store keeps the key (a handle would lose its provenance in a structured clone,
+ * so a record holds the key and the purpose and a read rebuilds the handle). `./index` does not
+ * export this, and `sources.test.ts` fails if that ever changes; app code has no reason to hold a
+ * bare key, and every operation here takes a handle instead.
+ */
+export function keyOf(handle: unknown): CryptoKey | undefined {
+  if (typeof handle !== 'object' || handle === null) return undefined;
+  return KEYS.get(handle);
+}
+
+/** Whether `value` is a handle this module made, for `purpose`. */
+export function isHandleOf(value: unknown, purpose: KeyPurpose): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  const handle = value as { purpose?: unknown };
+  return handle.purpose === purpose && KEYS.has(value);
+}
+
+/** Whether `value` is a non-extractable AES-256-GCM key usable for all of `usages`. */
+export function isAesKey(value: unknown, usages: readonly KeyUsage[] = []): value is CryptoKey {
+  if (!(value instanceof CryptoKey)) return false;
+  const algorithm = value.algorithm as AesKeyAlgorithm | undefined;
+  if (algorithm?.name !== 'AES-GCM' || algorithm.length !== 256) return false;
+  if (value.extractable) return false;
+  return usages.every((usage) => value.usages.includes(usage));
+}
+
+/**
+ * The one way a handle is made from bytes: 32 of them, imported non-extractable for `usages`.
+ * Anything else is `bad_length`, as core's api refuses a key that is not 32 bytes.
  */
 export async function aesHandle<P extends KeyPurpose>(
   purpose: P,
   raw: Bytes,
   usages: KeyUsage[],
 ): Promise<PurposeHandle<P>> {
-  // core's api refuses a key that is not 32 bytes with `bad_length`, before any crypto
   if (raw.length !== 32) throw new SealError('bad_length');
   const key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, usages);
-  return { purpose, key };
+  return handle(purpose, key);
+}
+
+/**
+ * A handle rebuilt from a stored record (§4.10), where only the key and the purpose were kept: the
+ * key must already be a non-extractable AES-256-GCM key with every usage the purpose needs.
+ * `bad_length` for a key of another size, `bad_key` for one that is exportable or misses a usage.
+ */
+export function adoptHandle<P extends KeyPurpose>(purpose: P, key: unknown, usages: readonly KeyUsage[]): PurposeHandle<P> {
+  if (!(key instanceof CryptoKey)) throw new SealError('bad_key');
+  const algorithm = key.algorithm as AesKeyAlgorithm | undefined;
+  if (algorithm?.name !== 'AES-GCM' || algorithm.length !== 256) throw new SealError('bad_length');
+  if (!isAesKey(key, usages)) throw new SealError('bad_key');
+  return handle(purpose, key);
+}
+
+function handle<P extends KeyPurpose>(purpose: P, key: CryptoKey): PurposeHandle<P> {
+  return new Handle(purpose, key) as unknown as PurposeHandle<P>;
 }

@@ -1,15 +1,19 @@
 // The web device's key store (ENCRYPTION.md §4.10): the device's own seal and signing keys, and the
-// two non-extractable AES handles per key id the keyring learns, in the `chorus-keys` IndexedDB
+// two non-extractable AES keys per key id the keyring learns, in the `chorus-keys` IndexedDB
 // database that the service worker also reads (see `keyring-read.ts` for the read half).
 //
-// Raw secrets are never stored. A key arrives as a handle (`importSecret`), and the store keeps the
-// handle; the device gets a secret back when it needs one by opening the record that carries it (a
-// `ring` copy, a grant) and calling `importSecret` on the bytes it unwraps.
+// RAW SECRETS are never stored, and neither is a handle: a record holds each half's `CryptoKey`
+// beside the purpose it was derived for, and every read rebuilds the handle through `adoptHandle`.
+// A handle is an object a constructor made, so a structured clone of one is not a handle — and the
+// store's records are the only thing that survives a reload. The device gets a secret back when it
+// needs one by opening the record that carries it (a `ring` copy, a grant) and calling
+// `importSecret` on the bytes it unwraps.
 //
 // Every record is validated on the way in and on the way out, and only whitelisted fields are kept:
-// a plain object where a handle belongs, a key of another algorithm or size, an exportable key, or a
-// kid that disagrees with its key never reaches the store and never comes back from it. A corrupt
-// record already on disk is a cache miss (§4.10: the keyring is a rebuildable cache), not an error.
+// a plain object where a key belongs, a key of another algorithm or size, an exportable key, a half
+// that does not carry the usages its purpose needs, or a kid that disagrees with its key never
+// reaches the store and never comes back from it. A corrupt record already on disk is a cache miss
+// (§4.10: the keyring is a rebuildable cache), not an error.
 //
 // The keyring is a cache: everything in it can be rebuilt from the root and the log, except the
 // pins of other accounts' keys (§4.7) and the scopes the device has seen sealed (§9.2), which live
@@ -23,10 +27,12 @@ import { KEYRING_DB, closeKeysDb, openKeysDb, readKey, readKeys, storedKey, want
 import type { KeyringStoreName, StoredKey } from './keyring-read';
 import type { Bytes } from './bytes';
 import type { ExchangeKey, SigningKey } from './device';
+import { adoptHandle, isAesKey, keyOf } from './handles';
+import type { SealHandle, WrapHandle } from './handles';
 import { SealError } from './errors';
 
 export { KEYRING_DB, KEYRING_VERSION, storedKey } from './keyring-read';
-export type { KeyringStoreName, StoredKey, StoredKeyHandle } from './keyring-read';
+export type { KeyringStoreName, StoredHalf, StoredKey, StoredKeyHandle } from './keyring-read';
 export { readKey, readKeys } from './keyring-read';
 
 /** The device's own keys, kept as one record: the exchange key and the signing key of `device.ts`. */
@@ -42,19 +48,30 @@ export interface KeyMeta {
   scope?: string;
 }
 
-/** A key as it is stored: the handles and the caller's note about them. */
-export type KeyRecord = StoredKey;
+/** A key as the app hands it over and gets it back: the two handles and the caller's note. */
+export interface KeyRecord extends KeyMeta {
+  /** The store's key, the 22-character key id of §4.9. */
+  readonly kid: string;
+  /** The two handles, in the shape `importSecret` builds (§4.10). */
+  readonly key: { readonly kid: string; readonly seal: SealHandle; readonly wrap: WrapHandle };
+}
+
+/** The usages each stored half must carry: a held key both seals and opens (§4.10, §4.9). */
+const SEAL_USAGES: readonly KeyUsage[] = ['encrypt', 'decrypt'];
+const WRAP_USAGES: readonly KeyUsage[] = ['encrypt', 'decrypt'];
 
 /**
- * The four stores as the keyring needs them. The IndexedDB implementation is `indexedDbBackend()`;
+ * The four stores as the keyring needs them. They hold the *stored* record (see `keyring-read.ts`),
+ * not the handles: the keyring converts on the way in and rebuilds on the way out, so a backend is
+ * never handed a handle and never returns one. The IndexedDB implementation is `indexedDbBackend()`;
  * a test can hand `openKeyring` an in-memory one.
  */
 export interface KeyringBackend {
-  putKey(record: KeyRecord): Promise<void>;
-  getKey(kid: string): Promise<KeyRecord | undefined>;
+  putKey(record: StoredKey): Promise<void>;
+  getKey(kid: string): Promise<StoredKey | undefined>;
   /** The known ids among these, in the order asked, read in one transaction where the store allows. */
-  getKeys(kids: readonly string[]): Promise<KeyRecord[]>;
-  allKeysForRole(role: string): Promise<KeyRecord[]>;
+  getKeys(kids: readonly string[]): Promise<StoredKey[]>;
+  allKeysForRole(role: string): Promise<StoredKey[]>;
   putDevice(records: DeviceRecords): Promise<void>;
   getDevice(): Promise<DeviceRecords | undefined>;
   putPin(account: string, pin: unknown): Promise<void>;
@@ -66,7 +83,66 @@ export interface KeyringBackend {
 }
 
 /** The keyring as the app uses it: the backend's methods, with the store's own checks. */
-export type Keyring = KeyringBackend;
+export interface Keyring {
+  putKey(record: KeyRecord): Promise<void>;
+  getKey(kid: string): Promise<KeyRecord | undefined>;
+  getKeys(kids: readonly string[]): Promise<KeyRecord[]>;
+  allKeysForRole(role: string): Promise<KeyRecord[]>;
+  putDevice(records: DeviceRecords): Promise<void>;
+  getDevice(): Promise<DeviceRecords | undefined>;
+  putPin(account: string, pin: unknown): Promise<void>;
+  getPin(account: string): Promise<unknown | undefined>;
+  markSealed(scope: string): Promise<void>;
+  isSealed(scope: string): Promise<boolean>;
+  erase(onBlocked?: () => void): Promise<void>;
+}
+
+/**
+ * The record to store, or `bad_input`: both halves must be handles this module made, of the right
+ * purpose, over non-extractable AES-256-GCM keys with the usages a held key needs, under the kid
+ * the record names. Only the documented fields are kept.
+ */
+function storedFromRecord(record: unknown): StoredKey {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) throw new SealError('bad_input');
+  const r = record as Record<string, unknown>;
+  const key = r.key as { kid?: unknown; seal?: unknown; wrap?: unknown } | undefined;
+  if (!key || typeof key !== 'object') throw new SealError('bad_input');
+  if (typeof r.kid !== 'string' || r.kid.length !== 22 || key.kid !== r.kid) throw new SealError('bad_input');
+  const seal = keyOf(key.seal);
+  const wrap = keyOf(key.wrap);
+  if (!seal || !wrap) throw new SealError('bad_input');
+  if (!isAesKey(seal, SEAL_USAGES) || !isAesKey(wrap, WRAP_USAGES)) throw new SealError('bad_input');
+  if ((key.seal as { purpose?: unknown }).purpose !== 'seal' || (key.wrap as { purpose?: unknown }).purpose !== 'wrap') {
+    throw new SealError('bad_input');
+  }
+  const stored: StoredKey = {
+    kid: r.kid,
+    key: { kid: r.kid, seal: { purpose: 'seal', key: seal }, wrap: { purpose: 'wrap', key: wrap } },
+    role: r.role as string,
+  };
+  const checked = storedKey({ ...stored, epoch: r.epoch, scope: r.scope });
+  if (!checked) throw new SealError('bad_input');
+  return checked;
+}
+
+/** A stored record rebuilt into the app's record, or `undefined` when it is not a usable one. */
+function recordFromStored(stored: StoredKey | undefined): KeyRecord | undefined {
+  const valid = storedKey(stored);
+  if (!valid) return undefined;
+  try {
+    // the purpose is the record's, the key is a fresh handle: a handle is only ever made here or by
+    // `aesHandle`, so a value that came out of the store is never used as one
+    const seal = adoptHandle('seal', valid.key.seal.key, SEAL_USAGES);
+    const wrap = adoptHandle('wrap', valid.key.wrap.key, WRAP_USAGES);
+    const record: KeyRecord = { kid: valid.kid, key: { kid: valid.kid, seal, wrap }, role: valid.role };
+    if (valid.epoch !== undefined) record.epoch = valid.epoch;
+    if (valid.scope !== undefined) record.scope = valid.scope;
+    return record;
+  } catch {
+    // a key that is not usable for its purpose is a corrupt cache entry, i.e. a miss (§4.10)
+    return undefined;
+  }
+}
 
 /** A private P-256 key of one algorithm, non-extractable, with the usage its half needs (§4.10). */
 function isPrivateKey(value: unknown, name: 'ECDH' | 'ECDSA', usage: KeyUsage): value is CryptoKey {
@@ -108,13 +184,6 @@ export function deviceRecords(value: unknown): DeviceRecords | undefined {
   };
 }
 
-/** The record to store, or `bad_input`: the same check a read makes, and only its fields. */
-function checkedKey(record: unknown): StoredKey {
-  const stored = storedKey(record);
-  if (!stored) throw new SealError('bad_input');
-  return stored;
-}
-
 /** The record to store, or `bad_input`. */
 function checkedDevice(records: unknown): DeviceRecords {
   const stored = deviceRecords(records);
@@ -130,8 +199,9 @@ export function indexedDbBackend(): KeyringBackend {
   return {
     async putKey(record) {
       // checked, and so copied to its whitelisted fields, before the first await
-      const snapshot = checkedKey(record);
-      await (await openKeysDb()).put('keys', snapshot);
+      const checked = storedKey(record);
+      if (!checked) throw new SealError('bad_input');
+      await (await openKeysDb()).put('keys', checked);
     },
     getKey: (kid) => readKey(kid),
     getKeys: (kids) => readKeys(kids),
@@ -170,28 +240,29 @@ export function indexedDbBackend(): KeyringBackend {
 
 /**
  * The keyring over a backend: the app's calls, with the checks a store does not make (a kid that
- * disagrees with its key, an exportable handle, an empty scope) and `getKeys` returning the known
- * ids in the order asked. Every read passes a record through the same whitelist a write does, so a
- * corrupt cache entry is a miss here too.
+ * disagrees with its key, an exportable key, a half without the usages its purpose needs, an empty
+ * scope) and `getKeys` returning the known ids in the order asked. A write converts the handles into
+ * the stored halves; every read validates the record and rebuilds the handles, so a corrupt cache
+ * entry is a miss here too.
  *
  * `openKeyring()` with no argument is the IndexedDB store. The argument exists for the tests.
  */
 export async function openKeyring(backend: KeyringBackend = indexedDbBackend()): Promise<Keyring> {
   return {
     async putKey(record) {
-      await backend.putKey(checkedKey(record));
+      await backend.putKey(storedFromRecord(record));
     },
     async getKey(kid) {
       if (typeof kid !== 'string' || kid.length === 0) return undefined;
-      return storedKey(await backend.getKey(kid));
+      return recordFromStored(await backend.getKey(kid));
     },
     async getKeys(kids) {
       const wanted = wantedKids(kids);
       if (wanted.length === 0) return [];
       const rows = await backend.getKeys(wanted);
-      const byKid = new Map<string, StoredKey>();
+      const byKid = new Map<string, KeyRecord>();
       for (const row of rows) {
-        const record = storedKey(row);
+        const record = recordFromStored(row);
         if (record) byKid.set(record.kid, record);
       }
       return wanted.flatMap((kid) => {
@@ -203,7 +274,7 @@ export async function openKeyring(backend: KeyringBackend = indexedDbBackend()):
       if (typeof role !== 'string' || role.length === 0) return [];
       const rows = await backend.allKeysForRole(role);
       return rows.flatMap((row) => {
-        const record = storedKey(row);
+        const record = recordFromStored(row);
         return record ? [record] : [];
       });
     },

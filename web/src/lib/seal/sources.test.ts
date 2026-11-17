@@ -43,3 +43,22 @@ describe('no production file exports a private key (§4.10)', () => {
     expect(PRODUCTION.length).toBeGreaterThanOrEqual(10);
   });
 });
+
+describe('the handle internals stay inside the module', () => {
+  // §4.10: a handle's key is reachable only by this module's own code. `keyOf` (the key behind a
+  // handle) and `adoptHandle`/`aesHandle` (the constructors) live in `handles.ts`, which the
+  // keyring imports; `./index` — what the app sees — must not hand any of them out.
+  const index = () => readFileSync(dir + 'index.ts', 'utf8');
+
+  for (const internal of ['keyOf', 'adoptHandle', 'aesHandle', 'isAesKey', 'isHandleOf']) {
+    it(`does not export ${internal} from the module interface`, () => {
+      expect(index()).not.toMatch(new RegExp(`\\b${internal}\\b`));
+    });
+  }
+
+  it('names no raw AES entry point any more (the raw helpers are gone)', () => {
+    for (const file of PRODUCTION) {
+      expect(readFileSync(dir + file, 'utf8'), file).not.toMatch(/aes(Seal|Open)Raw|importAesKey/);
+    }
+  });
+});

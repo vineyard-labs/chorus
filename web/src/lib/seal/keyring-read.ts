@@ -1,14 +1,18 @@
 // The read half of the key store (ENCRYPTION.md §4.10): an IndexedDB database of its own,
-// `chorus-keys`, holding the two non-extractable AES handles per key id and the device's own P-256
+// `chorus-keys`, holding the two non-extractable AES keys per key id and the device's own P-256
 // keys. The page writes it (`keyring.ts`); the service worker reads it (§6.2), and a worker cannot
 // load the app, so this file imports nothing from it — only `idb`, WebCrypto's own types and the
-// shape of a purpose handle.
+// handle helpers.
 //
-// Raw secrets are never stored: a `SealKey` is `{ kid, seal, wrap }` of purpose handles, which
-// IndexedDB keeps by structured clone and which stay non-extractable after the clone.
+// What a record holds is the *key* beside the purpose it was derived for, never a handle: a handle
+// is an object a constructor made, and a structured clone of one is not. `keyring.ts` rebuilds the
+// handles through `adoptHandle` on every read, so a handle that comes back from the store is a
+// handle like any other.
+//
+// Raw secrets are never stored: neither half is exportable, before or after the clone.
 //
 // Every record read here is validated, because the keyring is a rebuildable cache (§4.10): a record
-// that is corrupt — a plain object where a handle belongs, an exportable key, a kid that disagrees
+// that is corrupt — a plain object where a key belongs, an exportable key, a kid that disagrees
 // with its key — is skipped, never returned and never thrown. A caller that wanted a key simply
 // does not find it and rebuilds it from the root, which is what the cache is for.
 //
@@ -16,7 +20,6 @@
 // `eraseAll` (§4.10, D-152) deletes this database and nothing else.
 
 import { openDB, type IDBPDatabase } from 'idb';
-import type { SealHandle, WrapHandle } from './handles';
 
 /** The database's name. One per origin: the page and the service worker share it. */
 export const KEYRING_DB = 'chorus-keys';
@@ -24,14 +27,20 @@ export const KEYRING_DB = 'chorus-keys';
 /** Its schema version. A change to a store's shape bumps this and adds an `upgrade` step. */
 export const KEYRING_VERSION = 1;
 
-/** A key id and the two purpose handles kept for it — structurally the module's `SealKey` (§4.10). */
-export interface StoredKeyHandle {
-  readonly kid: string;
-  readonly seal: SealHandle;
-  readonly wrap: WrapHandle;
+/** One half of a stored key: the key, and the purpose it was derived for. */
+export interface StoredHalf<P extends 'seal' | 'wrap'> {
+  readonly purpose: P;
+  readonly key: CryptoKey;
 }
 
-/** One `keys` record: the handles, and what the caller said about them (§4.10, §9.2). */
+/** A key id and the two halves kept for it (§4.10). */
+export interface StoredKeyHandle {
+  readonly kid: string;
+  readonly seal: StoredHalf<'seal'>;
+  readonly wrap: StoredHalf<'wrap'>;
+}
+
+/** One `keys` record: the halves, and what the caller said about them (§4.10, §9.2). */
 export interface StoredKey {
   /** The store's key, the 22-character key id of §4.9. */
   readonly kid: string;
@@ -51,15 +60,15 @@ export interface StoredKey {
 /** The names of its stores; `device` holds one record, `pins` one per account id. */
 export type KeyringStoreName = 'keys' | 'device' | 'pins' | 'sealed_scopes';
 
-/** A handle of one purpose: a plain object holding a non-extractable AES-256-GCM key (§4.10). */
-function isHandle(value: unknown, purpose: 'seal' | 'wrap'): value is SealHandle | WrapHandle {
+/** A half that is what its purpose says: a non-extractable AES-256-GCM key under the tag. */
+function isHalf(value: unknown, purpose: 'seal' | 'wrap'): value is StoredHalf<'seal'> | StoredHalf<'wrap'> {
   if (!value || typeof value !== 'object') return false;
-  const handle = value as { purpose?: unknown; key?: unknown };
-  if (handle.purpose !== purpose || !(handle.key instanceof CryptoKey)) return false;
-  const algorithm = handle.key.algorithm as AesKeyAlgorithm | undefined;
-  // a stored handle is never exportable: a clone keeps extractability, so a record with one was
+  const half = value as { purpose?: unknown; key?: unknown };
+  if (half.purpose !== purpose || !(half.key instanceof CryptoKey)) return false;
+  const algorithm = half.key.algorithm as AesKeyAlgorithm | undefined;
+  // a stored key is never exportable: a clone keeps extractability, so a record with one was
   // written by something other than `importSecret`
-  return algorithm?.name === 'AES-GCM' && algorithm.length === 256 && handle.key.extractable === false;
+  return algorithm?.name === 'AES-GCM' && algorithm.length === 256 && half.key.extractable === false;
 }
 
 /**
@@ -75,16 +84,16 @@ export function storedKey(value: unknown): StoredKey | undefined {
     return undefined;
   }
   if (record.scope !== undefined && typeof record.scope !== 'string') return undefined;
-  const handle = record.key;
-  if (!handle || typeof handle !== 'object') return undefined;
-  const halves = handle as Record<string, unknown>;
-  // the store's key and the handle's id must agree, and both halves must be the handles they say
-  if (halves.kid !== record.kid) return undefined;
-  if (!isHandle(halves.seal, 'seal') || !isHandle(halves.wrap, 'wrap')) return undefined;
+  const halves = record.key;
+  if (!halves || typeof halves !== 'object') return undefined;
+  const halvesRecord = halves as Record<string, unknown>;
+  // the store's key and the handle's id must agree, and both halves must be the halves they say
+  if (halvesRecord.kid !== record.kid) return undefined;
+  if (!isHalf(halvesRecord.seal, 'seal') || !isHalf(halvesRecord.wrap, 'wrap')) return undefined;
   const key: StoredKeyHandle = {
     kid: record.kid,
-    seal: halves.seal as SealHandle,
-    wrap: halves.wrap as WrapHandle,
+    seal: halvesRecord.seal as StoredHalf<'seal'>,
+    wrap: halvesRecord.wrap as StoredHalf<'wrap'>,
   };
   const out: { -readonly [K in keyof StoredKey]: StoredKey[K] } = { kid: record.kid, key, role: record.role };
   if (record.epoch !== undefined) out.epoch = record.epoch as number;

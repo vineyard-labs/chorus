@@ -5,9 +5,11 @@
 
 import { beforeAll, describe, expect, it } from 'vitest';
 import { aesSeal } from './crypto';
+import { keyOf } from './handles';
 import { importSecret, sealMulti } from './index';
 import type { SealKey } from './keys';
 import { buildAd, open, parseEnvelope, SwError } from './sw';
+import type { SwHeldKey } from './sw';
 
 const utf8 = (s: string) => new TextEncoder().encode(s);
 const b64url = (bytes: Uint8Array): string =>
@@ -135,6 +137,12 @@ describe('open: a padded plaintext that pad could not have produced', () => {
   // 1, 17 and 36 byte plaintexts, one that is all zeros, and one of marker-looking bytes.
   const ad = new Uint8Array(0);
   let held: SealKey;
+  /** The worker's view of a held key: the record's halves, as the page would have stored them. */
+  const workerKey = (key: SealKey): SwHeldKey => ({
+    kid: key.kid,
+    seal: { purpose: 'seal', key: keyOf(key.seal)! },
+    wrap: { purpose: 'wrap', key: keyOf(key.wrap)! },
+  });
   beforeAll(async () => {
     held = await importSecret(new Uint8Array(32).fill(0x11));
   });
@@ -150,7 +158,7 @@ describe('open: a padded plaintext that pad could not have produced', () => {
     padded.set(plain);
     padded[plain.length] = 0x80;
     const envelope = await seal(padded);
-    expect(await open(envelope, [held], ad)).toBe(null);
+    expect(await open(envelope, [workerKey(held)], ad)).toBe(null);
   });
 
   it('refuses a leading BOM in the opened JSON bytes', async () => {
@@ -159,7 +167,7 @@ describe('open: a padded plaintext that pad could not have produced', () => {
     padded.set(plain);
     padded[plain.length] = 0x80;
     const envelope = await seal(padded);
-    expect(await codeOfAsync(() => open(envelope, [held], ad))).toBe('bad_input');
+    expect(await codeOfAsync(() => open(envelope, [workerKey(held)], ad))).toBe('bad_input');
   });
 
   it('refuses a short, non-Padmé, over-padded or unterminated plaintext', async () => {
@@ -172,7 +180,7 @@ describe('open: a padded plaintext that pad could not have produced', () => {
     ];
     for (const bytes of cases) {
       const envelope = await seal(new Uint8Array(bytes));
-      expect(await codeOfAsync(() => open(envelope, [held], ad))).toBe('bad_padding');
+      expect(await codeOfAsync(() => open(envelope, [workerKey(held)], ad))).toBe('bad_padding');
     }
   });
 });
@@ -189,9 +197,14 @@ it('opens a w envelope using the keys and associated data present at call time',
     audiences: [{ key: a, wrapNonce: new Uint8Array(12).fill(5) }, { key: b, wrapNonce: new Uint8Array(12).fill(6) }],
   });
   const [first, second] = [a, b].sort((x, y) => x.kid < y.kid ? -1 : 1);
-  const keys = [{ ...first, wrap: second.wrap }, { ...second }];
+  const held = (key: SealKey): SwHeldKey => ({
+    kid: key.kid,
+    seal: { purpose: 'seal', key: keyOf(key.seal)! },
+    wrap: { purpose: 'wrap', key: keyOf(key.wrap)! },
+  });
+  const keys: { -readonly [K in keyof SwHeldKey]: SwHeldKey[K] }[] = [{ ...held(first), wrap: held(second).wrap }, held(second)];
   const pending = open(envelope, keys, ad);
-  keys[1].wrap = first.wrap;
+  keys[1].wrap = held(first).wrap;
   keys.length = 0;
   ad.fill(0);
   await expect(pending).resolves.toBe('shared');

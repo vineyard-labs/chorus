@@ -1,12 +1,12 @@
 // A held symmetric key as the document says a browser keeps one (ENCRYPTION.md §4.10, §4.9): the
-// key id beside two non-extractable AES-256-GCM handles derived from the secret, `seal` and `wrap`,
-// each carrying its purpose (`handles.ts`).
+// key id beside two AES-256-GCM handles derived from the secret, `seal` and `wrap`, each one an
+// opaque handle of its purpose (`handles.ts`).
 //
 // `importSecret` is the only place in this module that sees a raw symmetric secret, and it does not
 // keep it: the secret goes to HKDF, the derived keys are imported non-extractable, and the bytes
-// are dropped. Everything else works on the handles, so an app can keep a key across reloads by
-// structured-cloning the handle into IndexedDB (`CryptoKey` is cloneable) without ever storing a
-// secret it could export.
+// are dropped. Everything else works on the handles; the keyring keeps the key beside its purpose
+// (§4.10) and rebuilds the handle on every read, because a structured clone of a handle is a handle
+// no constructor made.
 
 import { b64 } from './bytes';
 import type { Bytes } from './bytes';
@@ -22,8 +22,8 @@ import type { ContentHandle, SealHandle, WrapHandle } from './handles';
  * - `wrap` is `HKDF(S, "chorus/v1/wrap")`: the key of the symmetric wraps this key appears in.
  *
  * Both are non-extractable and usable for encrypt and decrypt, so a handle seals as well as opens.
- * The shape is a plain object, so a structured clone (IndexedDB, a service worker message) carries
- * the two handles and the id, not their bytes — and the handles carry their purpose with them.
+ * The two handles are opaque: their keys are not reachable from outside the module, so a caller can
+ * hold a key and use it for exactly what its purpose allows.
  */
 export interface SealKey {
   /** `kid(S)`: 22 base64url characters (§4.9). The only identity an envelope names. */

@@ -13,6 +13,7 @@ import type { IDBPDatabase } from 'idb';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { importSecret, open, seal } from './index';
 import { closeKeysDb, openKeysDb, readKey, readKeys, storedKey } from './keyring-read';
+import { keyOf } from './handles';
 import { KEYRING_DB, KEYRING_VERSION, eraseAll, indexedDbBackend, openKeyring } from './keyring';
 
 const utf8 = (s: string) => new TextEncoder().encode(s);
@@ -47,10 +48,12 @@ describe('the IndexedDB keyring', () => {
     expect(stored?.scope).toBe('space:s1');
     expect(stored?.epoch).toBe(2);
     // the handles came back through IndexedDB's structured clone: still handles, still usable
+    // the handles were rebuilt on the read: each is opaque, and its key came back from the store
     expect(stored?.key.seal.purpose).toBe('seal');
     expect(stored?.key.wrap.purpose).toBe('wrap');
-    expect(stored?.key.seal.key instanceof CryptoKey).toBe(true);
-    expect(stored?.key.seal.key.extractable).toBe(false);
+    const inner = keyOf(stored!.key.seal)!;
+    expect(inner instanceof CryptoKey).toBe(true);
+    expect(inner.extractable).toBe(false);
     const envelope = await seal({ key: stored!.key, nonce, ad, value: 'out of the store' });
     expect(await open({ envelope, keys: [stored!.key], ad })).toBe('out of the store');
 
@@ -86,9 +89,13 @@ describe('the IndexedDB keyring', () => {
     await (await openKeyring()).putKey({ kid: a.kid, key: a, role: 'root' });
     const other = await openDB(KEYRING_DB, KEYRING_VERSION);
     try {
-      // a record whose key is not a handle, and one whose kid disagrees with its key
-      await other.put('keys', { kid: 'AAAAAAAAAAAAAAAAAAAAAA', key: {}, role: 'root' });
-      await other.put('keys', { kid: 'BBBBBBBBBBBBBBBBBBBBBB', key: { kid: 'CCCCCCCCCCCCCCCCCCCCCC' }, role: 'root' });
+      // a record whose halves are not the halves they say, and one whose kid disagrees with them
+      await other.put('keys', { kid: 'AAAAAAAAAAAAAAAAAAAAAA', key: { kid: 'AAAAAAAAAAAAAAAAAAAAAA' }, role: 'root' });
+      await other.put('keys', {
+        kid: 'BBBBBBBBBBBBBBBBBBBBBB',
+        key: { kid: 'CCCCCCCCCCCCCCCCCCCCCC', seal: { purpose: 'seal', key: null }, wrap: { purpose: 'wrap', key: null } },
+        role: 'root',
+      });
     } finally {
       other.close();
     }

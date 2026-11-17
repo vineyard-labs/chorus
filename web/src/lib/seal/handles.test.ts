@@ -1,13 +1,15 @@
-// The handle API (ENCRYPTION.md §4.10): a key is a `CryptoKey` handle, never raw bytes. The vectors
+// The handle API (ENCRYPTION.md §4.10): a key is an opaque handle, never raw bytes. The vectors
 // prove this code too — `raw.ts` is only a thin adapter over it — so what is left to test here is
-// what a vector cannot show: that a handle is really non-extractable, that opening picks by `kid`
-// and does not stop at a corrupt wrap, that a device key and a generated ephemeral round-trip, that
-// a signature needs the right statement, and that a handle survives the clone IndexedDB stores.
+// what a vector cannot show: that a handle is really non-extractable and carries no key a caller can
+// read, that opening picks by `kid` and does not stop at a corrupt wrap, that a device key and a
+// generated ephemeral round-trip, that a signature needs the right statement.
 
 import { describe, expect, it } from 'vitest';
 import { b64, concat, unb64, utf8 } from './bytes';
 import type { Bytes } from './bytes';
+import { aesSeal } from './crypto';
 import { SealError } from './errors';
+import { keyOf } from './handles';
 import {
   eciesUnwrap,
   eciesUnwrapKey,
@@ -44,25 +46,37 @@ async function codeOf(run: () => Promise<unknown>): Promise<string> {
   throw new Error('expected a refusal, but the call succeeded');
 }
 
+async function codeOfAsync(run: () => Promise<unknown>): Promise<string> {
+  try {
+    await run();
+  } catch (e) {
+    expect(e).toBeInstanceOf(SealError);
+    return (e as SealError).code;
+  }
+  throw new Error('expected a refusal, but the call succeeded');
+}
+
 describe('a held key is a handle, not bytes', () => {
   it('has the kid of its secret and cannot be exported', async () => {
     const key = await importSecret(secretA);
     expect(key.kid).toBe(await kidOf(secretA));
     expect(key.kid).toHaveLength(22);
     for (const [purpose, handle] of [['seal', key.seal], ['wrap', key.wrap]] as const) {
-      // the purpose travels with the handle, which is what keeps the two apart at run time
+      // the purpose is what keeps the two apart at run time, and the key is not on the object
       expect(handle.purpose).toBe(purpose);
-      expect(handle.key.extractable).toBe(false);
-      expect(handle.key.algorithm).toMatchObject({ name: 'AES-GCM', length: 256 });
-      expect([...handle.key.usages].sort()).toEqual(['decrypt', 'encrypt']);
+      expect(handle).not.toHaveProperty('key');
+      const inner = keyOf(handle)!;
+      expect(inner.extractable).toBe(false);
+      expect(inner.algorithm).toMatchObject({ name: 'AES-GCM', length: 256 });
+      expect([...inner.usages].sort()).toEqual(['decrypt', 'encrypt']);
     }
   });
 
   it('refuses to export either key, raw or as JWK', async () => {
     const key = await importSecret(secretA);
     for (const handle of [key.seal, key.wrap]) {
-      await expect(crypto.subtle.exportKey('raw', handle.key)).rejects.toThrow();
-      await expect(crypto.subtle.exportKey('jwk', handle.key)).rejects.toThrow();
+      await expect(crypto.subtle.exportKey('raw', keyOf(handle)!)).rejects.toThrow();
+      await expect(crypto.subtle.exportKey('jwk', keyOf(handle)!)).rejects.toThrow();
     }
   });
 
@@ -71,19 +85,14 @@ describe('a held key is a handle, not bytes', () => {
     expect(await codeOf(() => importSecret(new Uint8Array(33)))).toBe('bad_length');
   });
 
-  it('survives a structured clone, which is how IndexedDB keeps it', async () => {
+  it('does not survive a structured clone as a handle: the store keeps keys and rebuilds (§4.10)', async () => {
     const key = await importSecret(secretA);
     const cloned = structuredClone(key) as SealKey;
-    expect(cloned.kid).toBe(key.kid);
-    // the purpose is a field of the clone, so a handle read back is still the handle it was
-    expect(cloned.seal.purpose).toBe('seal');
-    expect(cloned.wrap.purpose).toBe('wrap');
-    expect(cloned.seal.key.extractable).toBe(false);
-    const envelope = await seal({ key, nonce, ad, value: { text: 'hello', n: 3 } });
-    expect(await open({ envelope, keys: [cloned], ad })).toEqual({ text: 'hello', n: 3 });
-    // and the clone seals bytes the original opens
-    const again = await seal({ key: cloned, nonce, ad, value: 'from the clone' });
-    expect(await open({ envelope: again, keys: [key], ad })).toBe('from the clone');
+    // the clone is another object, so it is not a handle this module made and nothing accepts it
+    expect(await codeOfAsync(() => aesSeal(cloned.seal, nonce, new Uint8Array(32), ad))).toBe('bad_key');
+    // what does survive is the key: the keyring stores it beside its purpose and rebuilds the
+    // handle on every read, which `keyring-indexeddb.test.ts` proves against a real store
+    expect(keyOf(cloned.seal)).toBeUndefined();
   });
 });
 
