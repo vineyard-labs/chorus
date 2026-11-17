@@ -101,7 +101,7 @@ Checked against the code; each is fixed in the section named.
     directly. It becomes a D-085 purpose (`access`) whose missing value means those two layers,
     which an unknown purpose wouldn't (`front_system::resolve` gives future purposes nobody) (§1.4).
 15. **The widget the owner described is the front widget.** The quick-switch widget (D-013,
-    D-014: a tap switches at once with Undo) stays as it is; cycling with a five-second commit is an
+    D-014: a tap switches at once with Undo) stays as it is; cycling with an idle commit (D-266, default five seconds) is an
     option of the F3.8 front widget, timed with `goAsync` plus a WorkManager fallback (§7.8).
 16. **Per-layer following needs per-layer overrides.** D-080's override and Resume are per front
     (`Front.overridden`); a manual edit of one following layer must override only that layer (§7.5).
@@ -1649,15 +1649,21 @@ long-press on items).
   entry's first layer to the next layer in the front's order, past the last to Away, then back to
   the first; a member's other layers stay. A locked or stuck row shows its mark, and a tap only says
   "Locked: open Chorus to change it"; the widget never sends break flags.
-- **The five-second commit**: taps change a draft in SharedPreferences (per widget: front, the op
-  id it started from, each subject's target) and redraw at once with "Saving in 5 s"; SPEC §9's
-  150 ms budget applies to that redraw. Five seconds after the last tap the draft becomes one
-  transaction of v2 `front.change` ops, undoable together through the existing Undo row (10 s
-  shown, 30 s accepted, `WidgetState`). The tap's broadcast keeps `goAsync()` open and waits the
-  five seconds (inside the ten a receiver may take); a tap counter in SharedPreferences lets only
-  the last waiter commit. If the process dies, a WorkManager one-time job at five seconds commits
-  instead, with `effective_at` set to the last tap's time when it runs late. Opening the app or
-  pressing Switch commits the draft first.
+- **The idle commit** (D-266, owner): taps are gathered, and the front change is written once the
+  person has been idle for the **idle time**, so a run of taps is one switch. The idle time is a
+  per-widget option beside the cycling switch, "Save after a pause of" 3, 5 or 8 seconds,
+  **default 5**; it lives in the widget's own SharedPreferences (device-local, like the widget's
+  other options; never synced). The choices stop at 8 s so the wait always fits inside the ten
+  seconds a receiver may take. Taps change a draft in SharedPreferences (per widget: front, the
+  op id it started from, each subject's target) and redraw at once with "Saving in N s"; SPEC
+  §9's 150 ms budget applies to that redraw. Each tap restarts the idle time. When it passes
+  with no tap, the draft becomes one transaction of v2 `front.change` ops sharing the last tap's
+  time as `effective_at`, undoable together through the existing Undo row (10 s shown, 30 s
+  accepted, `WidgetState`), so followers' collapse rules see one change. The tap's broadcast
+  keeps `goAsync()` open and waits the idle time; a tap counter in SharedPreferences lets only
+  the last waiter commit. If the process dies, a WorkManager one-time job at the idle time
+  commits instead, with the same `effective_at` when it runs late. Opening the app or pressing
+  Switch commits the draft first.
 - **Switch** opens the switch sheet, as now.
 - **The quick-switch widget** (D-013, D-014) is unchanged: a tap switches at once in Replace, Add
   or Remove with Undo; on an account using v2 fronts it writes v2 ops with the same meaning.
@@ -2529,7 +2535,7 @@ what the agent chose. D-163 lets the work proceed on these until the owner says 
 | D-190 | **Blends (2026-11-15; IDENTITY §6; owner, R04).** One `composition` (form, parts with per-mille shares, narrow/widen, tighten/loosen (widen and loosen by default with an editor warning, D-269), on-overlap, `since_at`) defines the three forms: a member that is its own someone, a reusable blend state shared by its parts' entries (`blend_id`, switched from I6, which brings v2 entries), and a preset. Switching a blend in beside a part asks "Take them out?" with "don't ask again" and refuses nothing (owner, interview). The server evaluates, per viewer and at each reveal, the blend's profile audience (narrow: its own and every part's; widen: its own or any part's) and its announce policy (tighten: the meet; loosen: the join; leaving and extra delays likewise), and the follower's ceiling still bounds it. Recorded time stays per subject; attributed time splits a blend's time by share, counting a member present beside it once and stopping nested traversal at any directly present composite. Audience widening waits for the common identity release, even on directories/profiles. A blend never acts beside its parts (the composer keeps it alone). Others see an ordinary member (owner, interview): `composition` never leaves the account. Defaults narrow and tighten. *Shares as integers, the evaluation and the composer rule are the agent's proposal.* | Owner (R04, R08); claude-opus-5.5 (I0) |
 | D-191 | **Several layers in one front (2026-11-15; IDENTITY §7.1–§7.2, §7.5–§7.7; owner, R01).** `front.change` v2: an entry holds `layer_ids` (its first kept as `layer_id` for upgraded shape adapters; old cores skip v2 events), several or no primaries, a sealed annotation and a `blend_id`; v2 Add and Remove add or take away layers, so changing one layer leaves the others alone; Replace resets the whole front except locked layers. Layers can follow layers across fronts (`front.define follow_layers`), with overrides and Resume per layer and front-level following taking precedence; links survive renames and deleting an end warns. Time in a front counts once per member across layers. No screen calls a front state invalid; non-standard states get a note. Follower views keep one entry per subject in the first layer both selected for notifications and granted (D-084), with no metadata from excluded contributions. Mixed following, canonical assembly, per-layer baseline copies and unavailable-purpose exclusions follow §7.5. *Shapes and the follower-view rule are the agent's proposal.* | Owner (R01); claude-opus-5.5 (I0) |
 | D-192 | **Front locks and frontstuck (2026-11-15; IDENTITY §7.3–§7.4; owner, R01).** `front.lock {subject, layer, strength: none/lock/stuck}`, LWW per key. In every replica's fold, a live change that would take away a locked (subject, layer) without `break_locks`, or a stuck one without `break_stuck`, leaves it in place and lists that part as held. History corrections, Resume, following and Undo are never guarded. Remove asks first and then sends the flag; "Break front locks" and "Break frontstuck" sit in the Switch menu while they apply. A lock stays on our devices; stuck is part of the status, shown on a follower's or space's entry only at a reveal timed like member states (D-159). *Fold rule and timing are the agent's proposal; lock private and stuck visible was the agent's reading, kept.* | Owner (R01); claude-opus-5.5 (I0) |
-| D-193 | **The front widget cycles fronts and layers (2026-11-15; IDENTITY §7.8; owner, R01).** An option of the F3.8 front widget (off by default): ‹ › cycle fronts; tapping a member row moves their layer outward and back; nothing is written until five seconds pass without a tap, then one undoable transaction; locked rows can't be changed from the widget; Switch opens the switch sheet. Timed with `goAsync` plus a WorkManager fallback that records the last tap's time. The quick-switch widget keeps D-013 and D-014. *The agent's proposal, for the owner to confirm.* | Owner (R01); claude-opus-5.5 (I0) |
+| D-193 | **The front widget cycles fronts and layers (2026-11-15; IDENTITY §7.8; owner, R01).** An option of the F3.8 front widget (off by default): ‹ › cycle fronts; tapping a member row moves their layer outward and back; nothing is written until the person has been idle for the widget's idle time (D-266: 3, 5 or 8 s, default 5), then one undoable transaction; locked rows can't be changed from the widget; Switch opens the switch sheet. Timed with `goAsync` plus a WorkManager fallback that records the last tap's time. The quick-switch widget keeps D-013 and D-014. *The agent's proposal, for the owner to confirm.* | Owner (R01); claude-opus-5.5 (I0) |
 | D-194 | **View conditions (2026-11-15; IDENTITY §9; owner, R06).** `view.rule` (sealed except target and enabled, device-only): an ordered list per target (member lists, chat list, Journal, profiles, widgets); the first rule whose condition matches decides show, hide, fold or pin. Conditions are a small expression tree over the reader, recorded presence, relations, field values, manual views (sealed fixed-key pref view.active) and friends' revealed fronts, in three-valued logic with a per-rule loosen or tighten for unknowns; `live` or `locked` (as at the item's time, later lineage applied). Explained in sentences; a rule can be paused on one device. `chat.hide_private` becomes the built-in last rule for internal private chats; D-098 chats stay hard. No rule can grant or remove access: they run after stage 4, on the device, and write nothing anyone else reads. *Grammar and evaluation are the agent's proposal.* | Owner (R06); claude-opus-5.5 (I0) |
 | D-195 | **Payload versions per kind and stable ids (2026-11-15; IDENTITY §3.1, §3.4).** `KindSpec` gains the highest version a core projects for each kind, replacing the global `CURRENT_V` check; an op at a newer version is opaque, as today. Sparse v2 entity patches carry only new fields (except rows with no v1 form); standalone front.change and front.review_resolve events carry their complete payload, including existing fields. They are never split into duplicate v1 events. Old cores store but cannot display them. Shipped templates and migrated rows use UUIDv8 ids from SHA-256 of `chorus.identity:<account>:<name>`, so two devices write the same entity (as D-090's profile fields). `PROJECTION_VERSION` rises once per slice that changes what core recognizes. | Spec (claude-opus-5.5, I0) |
 | D-196 | **Ingest judgments and migration provenance (I0b, 2026-11-15; §§1.6, 3.6, 8.2).** A complete account-prefix ledger separates server-seq judgment order from field LWW order, freezes historical presence/resolutions per judgment, and excludes space windows. Pending/partial prefixes are tentative. Migration materialization never outranks the pref it copied. Prefix checkpoints, not a local clock, make replay final; explicit later resolutions change applied state only. | Spec (GPT-6.1-sol, I0b) |
@@ -2563,7 +2569,7 @@ against the actual decision text, not inferred just from the review's list:
 | D-098, D-155 | Private DM kept/speaker sets may expand via see/act/lineage and narrow via exclusions; internal/read-as/shared-space distinctions retained | D-180/D-188/D-189/D-201, §§4.4, 5.7–5.8 |
 | D-102, D-103, D-110 | Switchable containment/relations extend display, purposes, chats and alignment beyond as-switched; unchanged defaults and D-110 recursion retained; who is *counted* as fronting follows the account's fronting layers | D-182/D-188/D-260, §1.4/§5.6 |
 | D-092 | Link representation becomes Contains rather than the proposed group field; Basic cycle refusal retained | D-182, §5.6 |
-| D-122 | Front widget gains opt-in five-second cycling, non-standard notes and new placements; state note record reused | D-183/D-193, §5.9/§7.8 |
+| D-122 | Front widget gains opt-in cycling with a configurable idle commit (D-266), non-standard notes and new placements; state note record reused | D-183/D-193, §5.9/§7.8 |
 | D-126, D-146 | Explicit remap handle passing can transfer a claim through ordinary conflict checks; reserved-by-default unchanged | D-187, §4.4/§4.7 |
 | D-133, D-160 | Delayed space-front entries may include stuck, previously excluded status; sharing remains off by default, no states/times/pings added | D-192/D-197, §7.4/§10.2 |
 | D-136 | Closed-poll finality retained; each external released partition freezes at close, not a post-close recount | D-199, §4.9 |
@@ -2624,7 +2630,9 @@ Each with the default this design is built for, until the owner says otherwise.
     and Message info, our own members and devices only (§1.4, §5.3, §10.1 invariant 17).
 15. **An overseer** reads but never speaks in an overseen member's private chats; the composer says
     so.
-16. **Front widget cycling** is off by default; the quick-switch widget is unchanged.
+16. **Decided (D-266):** front widget cycling stays off by default; when on, taps are gathered
+    and written as one switch after an idle time, per widget 3, 5 or 8 s, default 5 (§7.8); the
+    quick-switch widget is unchanged.
 17. **A lock guards a member's place in a layer**, not their primary star or position.
 18. **Follower views** show a member in several layers once, in the first notification-selected
     and granted layer. Alternative: reveal all granted memberships, requiring a new view shape.
