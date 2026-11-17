@@ -1633,7 +1633,6 @@ combine. In core, about sixty lines, no dependency.
   | `vault.key` | empty | the 32 bytes of `VK`, under `KEK` | the header's `key` |
   | `device.auth` | empty | PKCS#8 DER of the device key (ECDSA P-256), as WebCrypto exports `pkcs8`, under `KEK` | `kv` `v1.device.auth` |
   | `device.seal` | empty | PKCS#8 DER of the seal key (ECDH P-256), under `KEK` | `kv` `v1.device.seal` |
-  | `device.next` | empty | PKCS#8 DER of the new device key during a move (*Enrolment*), under `KEK` | `kv` `v1.device.next` |
   | `device` | empty | UTF-8 JSON of the device record without its keys: `device_id`, `short_id`, `account_id`, `is_admin`, `session`, `expires_at` and the signed-out fields | `kv` `v1.device` |
   | `move` | empty | UTF-8 JSON of a move's state (*Enrolment*) | `kv` `v1.move` |
   | `keyring` | empty | UTF-8 JSON object: key id → `{"role", "epoch", "secret"}`, `secret` the b64 of the key's bytes | `kv` `v1.keyring` |
@@ -1643,21 +1642,27 @@ combine. In core, about sixty lines, no dependency.
   | `links` | empty | UTF-8 JSON object: `link_kid` → b64 of the 16 bytes of `L` | `kv` `v1.links` |
   | `pins` | empty | UTF-8 JSON object: other account's id → its pin (§4.7, stage 2) | `kv` `v1.pins` |
   | `sealed` | empty | UTF-8 JSON object: scope (`account:<id>`, `space:<id>`) → its sealed marker (§9.2) | `kv` `v1.sealed` |
-  | `files` | empty | UTF-8 JSON object: file hash → `{"id": <opaque id>, "upload": true?}` | `kv` `v1.files` |
+  | `files` | empty | UTF-8 JSON object: file hash → `{"id": <opaque id>}`, for the cached downloads in `blobs-v1` | `kv` `v1.files` |
   | `settings` | empty | UTF-8 JSON object: setting's key → value | `kv` `v1.settings` |
   | `snapshot`, `meta`, `hlc` | empty | UTF-8 JSON, as today | `kv` `v1.snapshot`, `v1.meta`, `v1.hlc` |
   | `op` | the op id | UTF-8 JSON of the stored op, as today | `ops` `{id, r}`; the journal |
-  | `upload` | the opaque id | the file's bytes | `blob_uploads` `{id, r}` |
+  | `upload` | the opaque id | `lp(the file's hash) ‖ the file's bytes`: the record carries its own map entry | `blob_uploads` `{id, r}` |
   | `blob` | the opaque id | the bytes as fetched | `blobs-v1` `/vault/f/<opaque id>` |
   | `drafts.local`, `drafts.session` | empty | UTF-8 JSON object: draft's context key → draft, as today | `chorus-v1-drafts` in localStorage, in sessionStorage |
   | `ui.local`, `ui.session` | empty | UTF-8 JSON object: setting → value (collapsed groups, the chat folder) | `chorus-v1-ui` in localStorage, in sessionStorage |
 
   What used to be one entry per name (pins, sealed markers, Link keys, keyring keys, drafts) is
   now one record per role holding a JSON object, so no id reaches a storage key. Each is small
-  (the keyring a few tens of KB at most) and rewritten whole when it changes. `files` is the one
-  that grows with use (one entry per cached file); it is rewritten at most once a second, and at
-  start any `blobs-v1` or `blob_uploads` entry whose opaque id `files` doesn't hold (its map write
-  was lost to a stop) is deleted. A JSON plaintext is read by parsing it, never compared as bytes.
+  (the keyring a few tens of KB at most) and rewritten whole when it changes. A file waiting to
+  upload is the only copy of its bytes, so its record is self-contained: one IndexedDB put of
+  `{id, r}` holds the bytes and the file's hash together, nothing else has to be written with it,
+  and nothing ever deletes it but its upload's success. The app learns the pending uploads' hashes
+  by opening the `blob_uploads` records at unlock (there are few). `files` maps only the cached
+  downloads in `blobs-v1`, which can always be fetched again; it grows with use (one entry per
+  cached file) and is rewritten at most once a second. At start a `blobs-v1` entry whose opaque id
+  `files` doesn't hold (its map write was lost to a stop, or another tab's write of the map
+  replaced it) is deleted, and a `files` entry with no cache entry is dropped; the file is fetched
+  again when it is next needed. The sweep never looks at `blob_uploads`. A JSON plaintext is read by parsing it, never compared as bytes.
   The unsaved-ops journal (`chorus-unsaved-ops`) is the UTF-8 JSON list `[{"id": <op id>, "r":
   <b64 of rec>}, …]`, merged by `id` as today. `pagehide` cannot wait for encryption, so each op's
   record is made when the op is (before its IndexedDB write), and the journal writes records
@@ -1717,21 +1722,25 @@ combine. In core, about sixty lines, no dependency.
   `CryptoKey` stored in IndexedDB, which cannot be exported into a vault, and its copy plain) gets
   its vault when sealing starts for it: before it turns encryption on (§5.1 step 1), draws an
   approval code (§5.1 step 7), starts a recovery (§5.7 step 2) or a reset (§5.9). This **move**
-  keeps both identities, the old device with its session and key pair and the new device key with
-  its invite and credentials, until the new credentials work and the old device's sign-out is
-  acknowledged. Its state is the `move` record: `{"phase", "old": {"device_id", "session",
+  keeps both identities, the old device with its session and key pair and the new device key
+  (made in step 1, with the seal key) with its invite and credentials, until the new credentials
+  work and the old device's sign-out is acknowledged. Its state is the `move` record: `{"phase", "old": {"device_id", "session",
   "expires_at"}, "before": [device ids], "invite", "new": {"device_id", "session", "expires_at"}}`.
   The app stops syncing and shows "Protecting this browser's copy…" until it ends; one tab runs it
   (holding the Web Lock `chorus-vault-move`), others show the same screen. A start that finds the
-  header and `v1.move` asks for the passphrase and resumes at the recorded phase. The old device's
+  header and `v1.move` asks for the passphrase, unlocks as any start does (which opens both device
+  keys under `KEK`, then drops `KEK`), does not sync while `v1.move` exists, and resumes at the
+  recorded phase. The old device's
   session, if it expires meanwhile, is renewed with the old key pair (`POST /auth/challenge`,
   `POST /auth/session`) and written into `move`. Each step, and what a stop inside it leaves:
 
   1. *Make.* The person types the passphrase twice. In memory the app draws the salt, `vault_id`,
-     `VK` and the new device key (extractable, exported to PKCS#8), and encrypts the header,
-     `device.next` (under `KEK`) and `move` (`phase` `encrypt`, `old` from the legacy device
-     record); then it writes the three in one `kv` transaction. A stop before the commit leaves
-     nothing: the next start makes the vault again from the beginning.
+     `VK`, the new device key and the seal key (each extractable, exported to PKCS#8), and
+     encrypts the header, `device.auth` and `device.seal` (both under `KEK`) and `move` (`phase`
+     `encrypt`, `old` from the legacy device record); then it writes the four in one `kv`
+     transaction and drops `KEK` and the key bytes. A stop before the commit leaves nothing: the
+     next start makes the vault again from the beginning. After it, every later step needs only
+     `VK` and the handles an unlock gives.
   2. *Encrypt.* A legacy entry is any stored value not under a name the plain list allows: the
      old `kv` entries, `ops` values without `r`, `blob_uploads` entries keyed by hash, `blobs-v1`
      URLs outside `/vault/f/`, the old localStorage and sessionStorage keys, and plain ops in the
@@ -1742,8 +1751,10 @@ combine. In core, about sixty lines, no dependency.
      commits at the first wait on anything else); an `ops` value is replaced in place by `{id, r}`.
      A stop loses only the batch in memory; its plain values are still there. Cache Storage,
      localStorage and sessionStorage have no transaction across keys, so for each legacy entry the
-     record is written first (a file's bytes, then its entry in `files`; a draft or UI value into
-     its collection record) and the legacy entry deleted after; a stop between leaves both, and the
+     record is written first (a cached file's bytes, then its entry in `files`; a draft or UI
+     value into its collection record) and the legacy entry deleted after; a legacy upload is an
+     IndexedDB value and moves in a batch like the rest, its self-contained `upload` record
+     written and its plain value deleted in one transaction; a stop between leaves both, and the
      resume deletes a legacy entry whose value its record already holds and moves the rest. When
      none is left, `phase` becomes `invite`.
   3. *Invite.* `GET /me` with the old session gives the account's device ids, written as `before`
@@ -1767,9 +1778,9 @@ combine. In core, about sixty lines, no dependency.
      `204` is the acknowledgement, and the new session's working is the proof that the new
      credentials work. A lost answer is repeated: a `404`, or `GET /me` no longer listing the old
      device, also acknowledges. Then `phase` becomes `finish`.
-  6. *Finish.* One `kv` transaction writes `v1.device.auth` (the new key, re-encrypted under its
-     own role) and `v1.device` (the new device record), and deletes `v1.device.next`, `v1.move` and
-     the legacy `device` with the old key pair. A stop before the commit repeats this step; after
+  6. *Finish.* One `kv` transaction writes `v1.device` (the new device record) and deletes
+     `v1.move` and the legacy `device` with the old key pair; the device keys have been in
+     `v1.device.auth` and `v1.device.seal` since step 1. A stop before the commit repeats this step; after
      it, the move is over.
 
   What the old device wrote and never sent goes out under the new one (CLIENTS §4.1). At 100 000
