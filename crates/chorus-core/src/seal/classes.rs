@@ -890,37 +890,19 @@ fn pref_class(kind: &str, payload: &Map<String, Value>) -> PrefClass {
     PrefClass { member_state: key.starts_with(crate::member_state::KEY_PREFIX), server_read: server_reads_pref(key) }
 }
 
-/// No object key or array element `id` may contain `.` or `*` (§2.1's paths are dot-separated, and
-/// `*` is the table's element wildcard): `{"quote.text": "x"}` would report the sealed path
-/// `quote.text` without being the same value as `{"quote":{"text":"x"}}`, and a consumer that
-/// resolves paths by splitting on dots would silently drop it. Refused before classifying, so no
-/// value can hide behind an aliased path.
-fn plain_keys(value: &Value) -> Result<(), String> {
-    match value {
-        Value::Object(map) => {
-            for (key, child) in map {
-                if key.contains('.') || key.contains('*') {
-                    return Err(format!("a payload key must not contain '.' or '*': {key:?}"));
-                }
-                plain_keys(child)?;
-            }
-            Ok(())
-        }
-        Value::Array(items) => {
-            for item in items {
-                if let Some(id) = item.get("id").and_then(Value::as_str)
-                    && (id.is_empty() || id.contains('.') || id.contains('*'))
-                {
-                    return Err(format!(
-                        "a payload element id must be non-empty and must not contain '.' or '*': {id:?}"
-                    ));
-                }
-                plain_keys(item)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
+/// A structural key must be exactly what it says: §2.1's paths are dot-separated and `*` is the
+/// tables' element wildcard, so a key holding either would name a path that is not the value it
+/// holds (`{"quote.text": "x"}` would report the sealed path `quote.text` without being under
+/// `quote`, and a consumer that resolves paths by splitting on dots would silently drop it).
+///
+/// Only keys the classes *resolve* are checked, which is why this lives in the walk and not over
+/// the whole payload: the contents of a leaf value are one opaque value — a stage's `definition`, a
+/// preference's `value`, an account's `settings` — and its own keys are ordinary data, not paths.
+fn structural_key(key: &str) -> Result<(), String> {
+    if key.contains('.') || key.contains('*') {
+        return Err(format!("a payload key must not contain '.' or '*': {key:?}"));
     }
+    Ok(())
 }
 
 /// Whether the tables list entries *under* `path`: `poll` (for `poll.question`), `roles` (for
@@ -973,10 +955,10 @@ pub fn classify(kind: &str, payload: &Value) -> Result<Classified, String> {
     let Some(obj) = payload.as_object() else {
         return Err("the payload must be an object".to_string());
     };
-    plain_keys(payload)?;
     let prefs = pref_class(kind, obj);
     let root = Path::root();
     for (key, value) in obj {
+        structural_key(key)?;
         walk(kind, &root.child(key, Segment::Key(key.clone())), value, prefs, &mut out)?;
     }
     crate::sort::by(&mut out.sealed, |a, b| a.0.cmp(&b.0));
@@ -1009,6 +991,7 @@ fn walk(kind: &str, path: &Path, value: &Value, prefs: PrefClass, out: &mut Clas
     match value {
         Value::Object(m) => {
             for (key, child) in m {
+                structural_key(key)?;
                 walk(kind, &path.child(key, Segment::Key(key.clone())), child, prefs, out)?;
             }
             Ok(())
@@ -1912,6 +1895,36 @@ mod tests {
                 op::spec(kind).is_some() || SEALED_AHEAD.iter().any(|(ahead, _, _)| ahead == kind),
                 "PLAIN_PATHS names {kind}, which is neither in the catalogue nor in SEALED_AHEAD"
             );
+        }
+    }
+
+    /// §2.1's dotted-path rule is a rule about the payload's *structure*: a key the classes resolve.
+    /// A key inside a leaf value is data — a stage's definition, a preference's value, an account's
+    /// settings are each one opaque value — so a dot there is ordinary content, not an alias.
+    #[test]
+    fn a_dotted_key_inside_a_leaf_value_is_data() {
+        // (kind, payload, a path that proves the leaf was classified and not looked into)
+        let cases = [
+            ("stage.save", json!({"name":"s","definition":{"step.1":"breathe","step.2":"hold"}}), true, "definition"),
+            ("stage.save", json!({"name":"s","definition":[{"id":"a.b","t":"x"}]}), true, "definition"),
+            ("pref.set", json!({"device":"","key":"ui","value":{"editor.fontSize":14}}), true, "value"),
+            ("pref.set", json!({"device":"","key":"notify_chat","value":{"v1.enabled":true}}), false, "value"),
+            ("account.set", json!({"display_name":"A","handle":"a","settings":{"a.b":1}}), false, "settings"),
+            ("member.create", json!({"name":"m","sigils":[{"id":"x.y"}],"pk_id":"p.q"}), true, "sigils"),
+        ];
+        for (kind, payload, sealed, path) in cases {
+            let c = classify(kind, &payload).unwrap_or_else(|e| panic!("{kind}: {e}\n{payload}"));
+            let found =
+                if sealed { c.sealed.iter().any(|(p, _)| p == path) } else { c.plain.iter().any(|p| p == path) };
+            assert!(found, "{kind} {path}: sealed {:?} plain {:?}", c.sealed, c.plain);
+        }
+        // a key that *is* a path segment is still refused, at the top and inside a container
+        for payload in [
+            json!({"name":"s","definition":{"step.1":"x"},"na.me":"s"}),
+            json!({"name":"s","definition":{"step.1":"x"},"definition.inner":"y"}),
+            json!({"name":"s","definition.x":"y"}),
+        ] {
+            assert!(classify("stage.save", &payload).is_err(), "{payload}");
         }
     }
 
