@@ -345,7 +345,7 @@ fn seal_all(slots: &[chorus_core::seal::op::Slot]) -> Vec<(String, Value)> {
             let nonce = [i as u8 + 1; 12];
             // `cipher::seal_k` pads its input, so the slot's padded plaintext is unpadded first
             let plain = pad::unpad(&slot.plain).expect("a slot's plaintext is padded");
-            let env = cipher::seal_k(&key(slot.rule), &nonce, &slot.ad, plain);
+            let env = cipher::seal_k(&key(slot.rule), &nonce, &slot.ad, plain).expect("a test key seals");
             (slot.path.clone(), env.to_value())
         })
         .collect()

@@ -63,7 +63,7 @@ pub fn plan(op: OpParts<'_>, created: Option<&Value>) -> Result<Vec<Slot>, Strin
         let coordinates = classes::coordinates(op, &path)?;
         let bound = classes::bound_values_opt(op.kind, op.account_id, op.payload, &path, created)?;
         let ad = ad::ad(&coordinates.borrow(), &bound).map_err(|e| e.code().to_string())?;
-        let plain = pad::pad(envelope::canonical(value).as_bytes());
+        let plain = pad::pad(envelope::canonical(value).as_bytes()).map_err(|e| e.code().to_string())?;
         slots.push(Slot { path, rule, coordinates, bound, ad, plain });
     }
     Ok(slots)
@@ -304,7 +304,7 @@ mod tests {
             .map(|(i, slot)| {
                 let nonce = [i as u8 + 1; 12];
                 let plain = pad::unpad(&slot.plain).expect("a slot's plaintext is padded");
-                let env = cipher::seal_k(&KEY, &nonce, &slot.ad, plain);
+                let env = cipher::seal_k(&KEY, &nonce, &slot.ad, plain).expect("a test key seals");
                 (slot.path.clone(), env.to_value())
             })
             .collect()
@@ -322,7 +322,7 @@ mod tests {
         let paths: Vec<&str> = slots.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(paths, vec!["entities", "quote.entities", "quote.text", "text"]);
         assert!(slots[0].ad.starts_with(b"chorus-seal/1\0"));
-        assert_eq!(slots[0].plain, pad::pad(b"[]"));
+        assert_eq!(slots[0].plain, pad::pad(b"[]").unwrap());
         let sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
         assert!(envelope::looks_sealed(&sealed["text"]));
         assert_eq!(sealed["channel_id"], json!("ch1"));
