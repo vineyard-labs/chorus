@@ -702,3 +702,30 @@ Validation: `python scripts/api-check.py` and `python scripts/projection-check.p
 each commit. Check next: the move's reconciliation against API §2's challenge and session, the
 `lockgen` races in §11.2, and that every stored value of today's web client
 (`web/src/lib/sync/persist.ts`, the drafts and UI keys) has a row in the role table.
+
+
+## Stage 1's round 11 re-review
+
+Revised (round 12): ready for sign-off by the orchestrator after a check of these edits. Design
+revision by claude-opus-5.5, 2026-11-17, from Sol's `stage1-r11-sol.md` (F1 to F3) and
+Hydrogen's `stage1-r11-h.md` (1 to 4) in `F:/DunBuild/revisit-scratch/reviews/`, both read in
+full. Neither found a fault in the cryptography (Hydrogen verified the vault vectors byte for
+byte); each item is fixed with the smallest change, without redesign.
+
+| Item | Resolution | Sections and decisions |
+| --- | --- | --- |
+| Sol F1, breaks the claim, = Hydrogen 2, weakens: the start-up sweep deletes an unsent upload whose map write was lost | An `upload` record is self-contained, `lp(hash) ‖ bytes`, written in one IndexedDB put: the bytes and their map entry are one write and cannot be torn apart, and only the upload's success deletes it; the app learns pending hashes by opening those records at unlock. `files` maps only cached downloads, and the sweep covers `blobs-v1` only (re-fetchable), including entries lost to another tab's write of the map. | §4.10 role table and collections, move step 2, §11.2; D-344 |
+| Hydrogen 1, will not build: the move drops `KEK` before it writes the device keys, and never makes the seal key | Step 1 makes the new device key and the seal key, encrypts both under `KEK` and writes them with the header and `move` in one transaction, then drops `KEK`; a resume unlocks as any start does and does not sync while `move` exists; `device.next` and step 6's re-encryption are gone. | §4.10 "Enrolment" steps 1, 2, 6, role table, §11.2; D-344 |
+| Sol F2, breaks the claim: a push being opened when the lock commits can still show its words | The worker checks the lease again after opening and before showing (generic line if the lock committed), and again once `showNotification` resolves (closing it); the locking page closes every notification tagged as opened. Bound stated: words opened before the commit show only until the third check or the page's close, and what the system did with them meanwhile cannot be undone. | §4.10 "Lock" step 2, §6.2 "A push", "Ending it", §11.2; D-344 |
+| Sol F3, weakens: two concurrent passphrase changes, the second silently overwrites the first | The write transaction re-reads the stored header and compares it with the one validated; a difference aborts with "The passphrase was changed in another tab. Type the current one again." IndexedDB runs the two read-write transactions one after the other, so the second always sees the first. | §4.10 "Changing the passphrase", §11.2; D-344 |
+| Hydrogen 3, weakens: erasing deletes `lockgen` while a lease is live | An erase is a lock first (`lockgen` + 1, `lock` to tabs and worker, notifications closed), then deletes. Leases carry the header's `vault` id; the worker opens nothing without a header or under another vault id, so a new vault's `lockgen` starting at 0 cannot revive an old lease. | §4.10 "Lock", the erase line, §6.2, §11.2; D-344 |
+| Hydrogen 4, wording: the unlock steps' order | Listen on `chorus-vault` first; derive and open; only then read `lockgen` as the tab's generation; a `lock` that arrived meanwhile returns the tab to the unlock screen before anything is shown. | §4.10 "Unlock", §11.2; D-344 |
+
+Relative to round 11: the header, record layout, AD and every vector are unchanged; the
+`upload` plaintext gains its hash in front, `device.next` is removed, leases gain `vault`. No
+root, MAC, signature, wrap or recovery byte, no server check and no wire field changes. Nothing
+is left for the owner beyond round 11's list.
+
+Validation: `python scripts/api-check.py` and `python scripts/projection-check.py` pass before
+each commit. Check next: the three push checks in §6.2 against the lock's step order, and the
+move's step 1 against the unlock rule it now relies on.

@@ -15,7 +15,7 @@ The design is signed off in stages, each before its build (`docs/handoff/encrypt
 
 | Stage | Sections | Build | Status |
 | --- | --- | --- | --- |
-| 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Revised (round 11): ready for sign-off by the orchestrator after a check of these edits; see triage |
+| 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Revised (round 12): ready for sign-off by the orchestrator after a check of these edits; see triage |
 | 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Not signed off, see triage |
 | 3. Spaces | §4.4, §4.11's space half, §5.5, §5.6 steps 3 to 5 | E5 | Not signed off, see triage |
 | 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 | E6, E7, E8 | Not signed off, see triage |
@@ -3195,7 +3195,10 @@ exact bytes of every statement it makes and the expected result:
 
   The op record above still opens after the change. A wrong current passphrase changes nothing.
   The header and both device records are written in one transaction: a stop before its commit
-  leaves only the old passphrase working, after it only the new one.
+  leaves only the old passphrase working, after it only the new one. Two tabs validate the same
+  header and prepare different changes: the first commits, the second's transaction finds a
+  different header, aborts and writes nothing, and the first's new passphrase still opens the
+  vault.
 
   *A stolen profile:* an IndexedDB, Cache Storage, localStorage and sessionStorage dump of a
   vault with a sealed account, a projection snapshot, drafts, an unsent op, a pending upload, a
@@ -3205,6 +3208,11 @@ exact bytes of every statement it makes and the expected result:
   values and in storage keys: none is found, every storage key is one §4.10 lists, and the only
   plain values are those it lists.
 
+  *Files:* a file is queued for upload and the page is killed at once: the next start finds its
+  self-contained `upload` record, learns its hash by opening it, and uploads it; the start-up
+  sweep deletes nothing in `blob_uploads`. A cached download whose `files` entry was lost to a
+  stop, or to another tab's write of the map, is swept and fetched again when next shown.
+
   *Lock:* correct unlock imports non-extractable handles and nothing extractable remains. A new
   tab and a reload beside an unlocked tab ask the passphrase; no message gives a tab handles. Lock
   commits `lockgen` + 1 before it broadcasts. Races, each opening nothing after the commit: a
@@ -3213,11 +3221,20 @@ exact bytes of every statement it makes and the expected result:
   back-forward cache, `visibilitychange`) and reloads to the unlock screen before showing or
   renewing anything; a write by such a tab aborting on `lockgen`. A push after the lease's end,
   after a worker restart, or with no unlocked page shows the generic line, and one after a fresh
-  unlock opens.
+  unlock opens. A push whose opening is still pending when the lock commits shows the generic
+  line (second check); one whose `showNotification` is pending is closed once it resolves (third
+  check) or by the locking page's close, and replaced by the generic line. Unlock: a `lock`
+  arriving while a tab derives `KEK` or opens records sends it back to the unlock screen with
+  nothing shown; the generation it remembers is the one read after its opening succeeded.
+  Erasing (sign-out, "Forgot the passphrase?") with a live lease: the worker gets `lock`, and a
+  push after the erase finds no header and shows the generic line; after a new vault is made,
+  `lockgen` 0, a lease from the old vault is refused for its `vault` id.
 
   *Enrolment and the move:* enrolment by Link, by a keyless invite and by a reset asks the
   passphrase before the device key exists. An older build's device moves to the vault with a stop
-  injected inside every step: before and after step 1's commit; inside an IndexedDB batch (no
+  injected inside every step: before and after step 1's commit (after it, a restart unlocks and
+  opens both device keys, `v1.device.auth` and `v1.device.seal`, made in step 1, and does not
+  sync while `v1.move` exists); inside an IndexedDB batch (no
   partial batch is ever visible) and between a web-storage or Cache Storage record and its legacy
   delete (resumed, no value lost or doubled); after the invite call and before its write (a new
   invite, the old one never redeemed); after the redeem reached the server and before its answer
