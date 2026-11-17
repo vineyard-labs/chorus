@@ -75,7 +75,12 @@ pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Ve
         let coordinates = classes::coordinates(op, &path)?;
         let bound = classes::bound_values_opt(op.kind, op.account_id, op.payload, &path, created)?;
         let ad = ad::ad(&coordinates.borrow(), &bound).map_err(|e| e.code().to_string())?;
-        let canonical = envelope::canonical(sealed.value).into_bytes();
+        // §3.4: a fraction, an integer outside ±(2^53 - 1) or nesting past the limit has no text
+        // every platform reproduces, so it can never be a sealed value: the same check the
+        // single-value entry points use refuses it here, before anything is encrypted
+        let canonical = envelope::canonical_value(sealed.value)
+            .map_err(|e| format!("{}: {path}: {}", op.kind, e.code()))?
+            .into_bytes();
         slots.push(Slot { path, rule: sealed.rule, coordinates, bound, ad, canonical });
     }
     Ok(slots)
@@ -549,6 +554,43 @@ mod tests {
         let failures = open(sealed_parts, Some(wrong), resolve_all).unwrap_err();
         assert_eq!(failures.len(), 2);
         assert!(failures.iter().all(|(_, code)| *code == "open_failed"), "{failures:?}");
+    }
+
+    /// §3.4's JSON domain at planning: a fraction, an integer outside ±(2^53 − 1) and nesting
+    /// past the limit have no canonical text every platform reproduces, so plan refuses them
+    /// rather than hand a caller bytes to seal. The check is `envelope::canonical_value`, the same
+    /// one `seal_seal`/`seal_seal_multi` apply.
+    #[test]
+    fn plan_refuses_a_plaintext_outside_the_json_domain() {
+        let message = |text: Value| json!({"channel_id":"ch1","authors":["m1"],"text":text,"entities":[]});
+        for bad in [json!(1.5), json!(9007199254740992i64), json!(-9007199254740992i64)] {
+            let payload = message(bad.clone());
+            let err = plan(parts("message.send", "space:s1", Some("m1"), &payload), None).unwrap_err();
+            assert!(err.contains("bad_input"), "{bad}: {err}");
+        }
+        // the same number in a plain field is structure, not content: no slot, and no refusal
+        let plain_float = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+            "quote":{"message_id":"m0","offset":1.5,"length":1,"text":"x","entities":[]}});
+        assert!(plan(parts("message.send", "space:s1", Some("m1"), &plain_float), None).is_ok());
+        // a value nested past the limit is refused too (128 containers is the limit)
+        let mut deep = json!("x");
+        for _ in 0..130 {
+            deep = json!([deep]);
+        }
+        let payload = message(deep);
+        assert!(plan(parts("message.send", "space:s1", Some("m1"), &payload), None).is_err());
+        // 127 containers below the leaf are inside it
+        let mut ok = json!("x");
+        for _ in 0..127 {
+            ok = json!([ok]);
+        }
+        let payload = message(ok);
+        assert!(plan(parts("message.send", "space:s1", Some("m1"), &payload), None).is_ok());
+        // the largest integer that is still canonical is sealed
+        let payload = message(json!(9007199254740991i64));
+        let slots = plan(parts("message.send", "space:s1", Some("m1"), &payload), None).unwrap();
+        let text = slots.iter().find(|s| s.path == "text").unwrap();
+        assert_eq!(text.canonical, b"9007199254740991");
     }
 
     /// A key that aliases a sealed path (a literal dot) must never become a slot that cannot be

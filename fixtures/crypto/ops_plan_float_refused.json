@@ -1,0 +1,12 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"text\":1.5},\"scope\":\"space:spc_lanterns\"}",
+    ""
+  ],
+  "description": "a fraction in a sealed leaf has no canonical text every platform reproduces, so plan refuses the op (bad_input, ENCRYPTION 3.4) instead of handing out bytes to seal",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_op_plan"
+}

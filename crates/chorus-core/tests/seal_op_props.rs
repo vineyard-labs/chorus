@@ -102,6 +102,19 @@ fn value() -> impl Strategy<Value = Value> {
     })
 }
 
+/// A value pulled inside §3.4's JSON domain: a number that is not an integer in ±(2^53 − 1)
+/// becomes 0, recursively. `plan` refuses such a number in a sealed leaf — a fraction has no text
+/// every platform reproduces — so the generator must not put one there; the refusal is pinned by
+/// `plan_refuses_a_plaintext_outside_the_json_domain` instead.
+fn canonical(v: &Value) -> Value {
+    match v {
+        Value::Number(n) if !chorus_core::seal::envelope::is_canonical_number(n) => json!(0),
+        Value::Array(xs) => Value::Array(xs.iter().map(canonical).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), canonical(v))).collect()),
+        other => other.clone(),
+    }
+}
+
 // ---- a payload built from the class tables ----
 
 /// One segment of a concrete path: an object key, or the one array element (named by its id, else
@@ -230,7 +243,7 @@ fn generic(kind: &str, picks: &[bool], vals: &[Value]) -> Value {
         let value = if must_be_id(kind, pattern) || pattern.ends_with(".*.id") {
             json!("e0")
         } else {
-            vals[i % vals.len()].clone()
+            canonical(&vals[i % vals.len()])
         };
         insert(&mut payload, &concrete(pattern, &ids), value);
     }
@@ -241,7 +254,7 @@ fn generic(kind: &str, picks: &[bool], vals: &[Value]) -> Value {
 /// is plain, an ordinary key's is sealed, and a member's state either splits or clears.
 fn pref(picks: &[bool], vals: &[Value]) -> Value {
     let pick = |i: usize| picks[i % picks.len()];
-    let val = |i: usize| vals[i % vals.len()].clone();
+    let val = |i: usize| canonical(&vals[i % vals.len()]);
     let (key, value) = match (pick(0), pick(1)) {
         (true, true) => {
             // a member's state, sometimes cleared
