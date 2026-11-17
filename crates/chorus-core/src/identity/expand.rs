@@ -612,11 +612,12 @@ fn live_rows(cfg: &Config, at: i64) -> Vec<Row> {
                 None => continue, // an unlink: no link while the pref says so
             }
         }
-        if r.deleted || !r.certain || !in_force(&r, at) {
+        if r.deleted || !in_force(&r, at) {
             continue;
         }
         // §5.3 step 1: a row is live only when its condition is true. I1 cannot evaluate §9.2's
         // grammar, and an unevaluated condition is not true: the row is inactive until I4 (§9.4).
+        // certain is not read: D-261 makes an uncertain row act exactly like a certain one.
         if r.condition.is_some() {
             continue;
         }

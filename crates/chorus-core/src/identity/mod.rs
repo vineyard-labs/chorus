@@ -605,7 +605,8 @@ pub struct Relation {
     pub since_at: Option<i64>,
     #[serde(default)]
     pub until_at: Option<i64>,
-    /// `certain: false` makes the row descriptive only, with no effects. Default true.
+    /// The editor's label for "not sure this holds" (§5.2). D-261: the resolver never reads it — an
+    /// uncertain row acts exactly like a certain one; only the label and the editor's warning differ.
     #[serde(default = "default_true")]
     pub certain: bool,
     #[serde(default)]
