@@ -817,3 +817,49 @@ signature, wrap or recovery byte, no server check and no wire field changes.
 Validation: `python scripts/api-check.py` and `python scripts/projection-check.py` pass before
 each commit. Check next: that every write and every vault change in §4.10 and §6.2 now names
 the holder; the `chorus-sync` query as the old-build barrier against `web/src/lib/sync/client.ts`.
+
+
+## Stage 1's round 14 re-check
+
+Revised (round 15): ready for sign-off by the orchestrator after a check of these edits. Design
+revision by claude-opus-5.5, 2026-11-17, from Astra's `stage1-r14-astra.md` (R14-A1 to A3) and
+Hydrogen's `stage1-r14-h.md` (1 to 7) in `F:/DunBuild/revisit-scratch/reviews/`, both read in
+full. Both confirm R13-A1 and R13-A2 closed between new-build pages; what remained were the
+workers, the old pages and the handover's edges. Amendments are to D-345a, in place.
+
+| Item | Resolution | Sections |
+| --- | --- | --- |
+| R14-A2 = Hydrogen 1, breaks: a worker replaced by an update never gets `lock` and shows opened words after the cleanup | A durable revocation count, `kv` `revoke` (only rises; no erase deletes it), committed by a lock or an erase before anything else. Leases carry the `n` read at unlock; every worker generation reads `revoke` before opening, before showing and after `showNotification` resolves, closing its own notification if revoked. The in-memory lock count is replaced by it. | §4.10 "Lock", §6.2 |
+| R14-A3, medium: posting `lock` is not a boundary for an erase | The revocation commit is the boundary: erase deletes every store but `revoke` only after it; a stop between leaves a revoked vault and the erase runs again when next asked. Fixtures separate posting from handling. | §4.10 "Erase", §6.2, §11.2 |
+| R14-A1 = Hydrogen 2, breaks: an old page asks for `chorus-sync` only at the end of its start, so the query misses one frozen before | **A two-release rollout.** A gate release, out at least 30 days before the vault, takes the shared lock `chorus-gate` in its entry module before any storage access and reloads itself on a `reload` message. The vault release takes `chorus-build-vault` the same way. The move begins only when every window client (the worker's `clients.matchAll({type: "window", includeUncontrolled: true})`) holds `chorus-build-vault` and no `chorus-sync` request exists, re-checked every second, before each step's first write and before Finish; Encrypt re-runs if legacy entries reappear, and its "still to move, never damaged" rule holds after Finish. A page frozen anywhere in its start is a window client without the lock, so it blocks the move. Why not simpler: `chorus-sync` alone misses early pages; "every window client" alone misses back-forward-cache pages, which `clients.matchAll` doesn't list; a gate page holds a lock from its first instant (which keeps it out of the back-forward cache where browsers refuse to cache lock holders) and reloads on request. | §1.3, §4.10 "Old-build pages" |
+| Hydrogen 3, breaks: an erased vault's records in a waiting tab's sessionStorage read as damage | Restored: a record in a tab's own sessionStorage that fails its tag under the current vault is discarded when found, never damage. | §4.10 "Format", "Erase", §11.2 |
+| Hydrogen 4, will not build: "close it here" | "Chorus is open in another tab. Switch to that tab, or close it, to use Chorus here."; after 10 s without an answer, "The other Chorus tab isn't answering. Switch to it, or close it, to continue here." No page closes or focuses another. | §4.10 "One active tab" |
+| Hydrogen 5, will not build: a waiting tab stays waiting after the holder died | Waiting tabs re-probe `chorus-active` with `ifAvailable` on focus and visibility, and take it when free. | §4.10 "One active tab" |
+| Hydrogen 6, will not build: no shape for a second draft; `ui.session` is single-valued | `ui.session` keeps the record's value and fills only missing keys; a differing old draft goes under `<context key>~<h>`, `h` = b64 of the first 6 bytes of SHA-256 of its UTF-8 JSON, which makes a repeated merge idempotent; the composer offers it as "An earlier draft from before the update". | §4.10 "Old-build pages" |
+| Hydrogen 7 and Astra's handover notes | "Use it here" enqueues before posting, waits for an erase or a move to finish; a tab granted the lock posts `active` and other waiting tabs abort their queued requests; inside the holder, vault-changing operations run one at a time, and a lock or erase stops edits, timers and lease traffic, then drains the tab's own handlers; Lock writes pending replica state only when unlocked, and on a failed write keeps the lock and keys and offers "Try again" or "Lock anyway". | §4.10 "One active tab", "Lock" |
+
+**Remaining stated bounds.**
+- *Notifications:* after a revocation commit no worker of any generation opens a push or shows
+  words opened before it, except a push whose check before showing ran before the commit: its
+  words are on screen until its check after `showNotification` (immediate) or the locking tab's
+  close; if the browser ends that worker in between, until the next Chorus page starts (every
+  page closes `opened:<n>` notifications with `n` below `revoke`). What the system did with a
+  shown notification cannot be undone.
+- *A tab closed or crashed without a lock:* its lease lasts at most 5 minutes after its last
+  renewal.
+- *Old pages:* a page open since before the gate release, kept in the back-forward cache through
+  the move and then restored, runs its old code and can show and write plain data until it
+  reloads; the next start moves what it wrote. The gate release's 30 days make it unlikely, not
+  impossible.
+- *Session state:* a tab reloaded from an older build that has not been active since keeps its
+  old drafts and UI values plain in its session state until it is used or closed.
+
+Relative to round 14: the vault format, records, AD and vectors are unchanged; `revoke` is a new
+plain `kv` integer (no identity); leases gain `n`. No root, MAC, signature, wrap or recovery byte,
+no server check and no wire field changes. The gate release is a client release before E3; it
+belongs on the board with E3.
+
+Validation: `python scripts/api-check.py` and `python scripts/projection-check.py` pass before
+each commit. Check next: the three worker reads of `revoke` against a replaced worker and an
+erase; the window-client count against `LockInfo.clientId`; the gate release's entry-module
+order.
