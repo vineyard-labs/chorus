@@ -42,6 +42,7 @@ struct Scene {
     g1: String,
     g2: String,
     pc: String,
+    dm: String,
     msgs: Vec<String>,
 }
 
@@ -99,7 +100,57 @@ fn scene() -> Scene {
     msgs.push(w.say(&a, &s2, &g3, &[&kai], "here too"));
     // an archived member still has rows (and keeps any card it had)
     w.archive(&a, &ash);
-    Scene { w, a, b, z, fenn, sol, kai, june, ash, seg, rob, wr, s1, s2, g1, g2, pc, msgs }
+    // a member that is deleted outright: its messages stay, its card must not
+    let gone = w.member(&a, "Gone");
+    msgs.push(w.say(&a, &s1, &g2, &[&gone], "by a member deleted later"));
+    w.delete(&a, &gone);
+    // a guest: an account in no space, allowed to view one channel of s1
+    let guest_channel = w.channel(&a, &s1, "text", "partner", json!({}));
+    w.op(
+        &a,
+        "channel.set_permission",
+        &scope,
+        &guest_channel,
+        json!({"target_type": "account", "target_id": z, "allow": ["view"], "deny": []}),
+    );
+    msgs.push(w.say(&a, &s1, &guest_channel, &[&kai], "for the guest"));
+    // a permission change and a join after the messages exist
+    w.op(
+        &a,
+        "channel.set_permission",
+        &scope,
+        &guest_channel,
+        json!({"target_type": "account", "target_id": z, "allow": [], "deny": ["view"]}),
+    );
+    w.join(&a, &s1, &fenn);
+    msgs.push(w.say(&a, &s1, &g1, &[&june], "after fenn joined"));
+    // threads under a public and under a private parent
+    let public_parent = msgs[0].clone();
+    let private_parent = msgs[6].clone();
+    let public_thread = w.channel(&a, &s1, "thread", "public thread", json!({"parent_message_id": public_parent}));
+    msgs.push(w.say(&a, &s1, &public_thread, &[&kai], "in the public thread"));
+    let private_thread = w.channel(&a, &s1, "thread", "private thread", json!({"parent_message_id": private_parent}));
+    msgs.push(w.say(&a, &s1, &private_thread, &[&june], "in the private thread"));
+    // a forward, and a DM space with a kept private chat
+    let at = w.at();
+    let forwarded = w.id();
+    w.op(
+        &a,
+        "message.forward",
+        &scope,
+        &forwarded,
+        json!({
+            "channel_id": g1, "authors": [&june], "text": "forwarded",
+            "entities": [], "forward_of_id": msgs[0],
+            "forward_snapshot": [{"message_id": msgs[0], "authors": [&kai], "text": "hello", "entities": [], "occurred_at": at}]
+        }),
+    );
+    msgs.push(forwarded);
+    let (dm_space, dm_channel) = dm(&mut w, &a, &b);
+    let dm_kept = w.private_channel(&a, &dm_space, "Kept", &[&rob]);
+    msgs.push(w.say(&a, &dm_space, &dm_channel, &[&kai], "dm hello"));
+    msgs.push(w.say(&b, &dm_space, &dm_kept, &[&rob], "dm kept"));
+    Scene { w, a, b, z, fenn, sol, kai, june, ash, seg, rob, wr, s1, s2, g1, g2, pc, dm: dm_space, msgs }
 }
 
 impl Scene {
@@ -116,7 +167,7 @@ impl Scene {
     /// Every (viewer, space) and every (viewer, message) must answer as the old code did.
     fn assert_equivalent(&self) {
         for viewer in self.viewers() {
-            for space in [&self.s1, &self.s2] {
+            for space in [&self.s1, &self.s2, &self.dm] {
                 let old = spaces::authors_reference(&self.w.c, &viewer, space);
                 let new = spaces::authors(&self.w.c, &viewer, space);
                 match (&old, &new) {
@@ -150,6 +201,9 @@ fn the_rewritten_author_queries_answer_exactly_as_the_old_one() {
 #[test]
 fn generated_worlds_answer_exactly_as_the_old_queries() {
     let mut rng = Rng(0xd9d9_d9d9_u64);
+    // `thread`, `forward`, `guest`, `late join`, `segment-only author`, `dm`: each must occur, so
+    // the coverage cannot silently disappear as the generator changes
+    let mut seen = [false; 6];
     for world in 0..100 {
         let mut w = World::new();
         let owners: Vec<String> =
@@ -188,6 +242,10 @@ fn generated_worlds_answer_exactly_as_the_old_queries() {
                 let channel = if kept { &private } else { &public };
                 let text = format!("m{}", rng.next() % 1000);
                 let m = if rng.chance(30) {
+                    // the segment names another of the authoring account's members: a segment-only
+                    // author the message's `authors` does not list
+                    let only_i = (author_i + 1) % members[who_i].len();
+                    seen[4] |= only_i != author_i;
                     let at = w.at();
                     w.say_at(
                         &owners[who_i],
@@ -196,7 +254,7 @@ fn generated_worlds_answer_exactly_as_the_old_queries() {
                         &[&members[who_i][author_i]],
                         &text,
                         at,
-                        json!({"segments": [{"offset": 0, "length": 1, "authors": [&members[who_i][author_i]]}]}),
+                        json!({"segments": [{"offset": 0, "length": 1, "authors": [&members[who_i][only_i]]}]}),
                     )
                 } else {
                     w.say(&owners[who_i], &space, channel, &[&members[who_i][author_i]], &text)
@@ -210,11 +268,73 @@ fn generated_worlds_answer_exactly_as_the_old_queries() {
                     }
                 }
             }
+            // a thread under a message of this space, a forward, a guest channel, a permission
+            // change and a late join: all after messages exist
+            let scope = format!("space:{space}");
+            if let Some(parent) = msgs.last() {
+                seen[0] = true;
+                let thread = w.channel(&owner, &space, "thread", "thread", json!({"parent_message_id": parent}));
+                let who_i = in_space[rng.below(in_space.len() as u64) as usize];
+                msgs.push(w.say(&owners[who_i], &space, &thread, &[&members[who_i][0]], "in a thread"));
+            }
+            if rng.chance(25) && !msgs.is_empty() {
+                seen[1] = true;
+                let src = msgs[rng.below(msgs.len() as u64) as usize].clone();
+                let fwd = w.id();
+                let at = w.at();
+                w.op(
+                    &owner,
+                    "message.forward",
+                    &scope,
+                    &fwd,
+                    json!({"channel_id": public, "authors": [&members[owner_i][0]], "text": "fw", "entities": [],
+                           "forward_of_id": src,
+                           "forward_snapshot": [{"message_id": src, "authors": [&members[owner_i][0]], "text": "fw",
+                                                 "entities": [], "occurred_at": at}]}),
+                );
+                msgs.push(fwd);
+            }
             if rng.chance(30) {
-                let scope = format!("space:{space}");
+                seen[2] = true;
+                // a guest: an account that is in no space, allowed to view one channel here
+                let guest = if rng.chance(50) { &viewers[0] } else { &viewers[1] };
+                let partner = w.channel(&owner, &space, "text", "partner", json!({}));
+                w.op(
+                    &owner,
+                    "channel.set_permission",
+                    &scope,
+                    &partner,
+                    json!({"target_type": "account", "target_id": guest, "allow": ["view"], "deny": []}),
+                );
+                msgs.push(w.say(&owner, &space, &partner, &[&members[owner_i][0]], "for the guest"));
+                if rng.chance(40) {
+                    w.op(
+                        &owner,
+                        "channel.set_permission",
+                        &scope,
+                        &partner,
+                        json!({"target_type": "account", "target_id": guest, "allow": [], "deny": ["view"]}),
+                    );
+                }
+            }
+            if rng.chance(30) {
+                seen[3] = true;
+                let late = &viewers[rng.below(viewers.len() as u64) as usize];
+                w.join(&owner, &space, late);
+            }
+            if rng.chance(30) {
                 w.op(&owner, "space.set_sharing", &scope, &space, json!({"member_names": false}));
             }
             spaces.push(space);
+        }
+        // a DM space between two owners, with a kept chat and a message from each side
+        if rng.chance(40) {
+            seen[5] = true;
+            let (dm_space, dm_channel) = dm(&mut w, &owners[0], &owners[1]);
+            let kept = w.private_channel(&owners[0], &dm_space, "kept", &[&members[1][0]]);
+            msgs.push(w.say(&owners[0], &dm_space, &dm_channel, &[&members[0][0]], "dm hello"));
+            msgs.push(w.say(&owners[1], &dm_space, &kept, &[&members[1][0]], "dm kept"));
+            spaces.push(dm_space);
         }
         // only the system account may archive one of several members (a person's self stays active)
         if members[0].len() > 1 && rng.chance(40) {
@@ -238,6 +358,7 @@ fn generated_worlds_answer_exactly_as_the_old_queries() {
             }
         }
     }
+    assert_eq!(seen, [true; 6], "every generated shape must occur: {seen:?}");
 }
 
 /// One message card must cost this message, not the history behind it: the same card at no history
