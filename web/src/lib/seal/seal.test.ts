@@ -11,7 +11,7 @@ import { loadCore } from '../core';
 import { b64, unb64 } from './bytes';
 import { chunkPlan, filePlan } from './file';
 import { isPaddedLen, pad, paddedLen, unpad } from './pad';
-import { sealFilePlan, sealIsPaddedLen, sealPad, sealPaddedLen, sealUnpad } from './index';
+import { eciesWrap, importPublicKey, sealFilePlan, sealIsPaddedLen, sealKidPublic, sealPad, sealPaddedLen, sealUnpad, verify } from './index';
 
 beforeAll(async () => {
   await loadCore(readFileSync(fileURLToPath(new URL('../core/pkg/chorus_wasm_bg.wasm', import.meta.url))));
@@ -63,6 +63,30 @@ describe('padding at and above 2^32', () => {
     expect(Number.isNaN(paddedLen(NaN))).toBe(true);
     expect(isPaddedLen(Number.POSITIVE_INFINITY)).toBe(false);
     expect(isPaddedLen(2 ** 53 + 2)).toBe(false);
+  });
+});
+
+describe("kid(Q) hashes the encoding, and every use of the key refuses an off-curve point", () => {
+  // The one rule (§4.9): `kid(Q)` is a hash of the 91 canonical bytes, so an off-curve SPKI has a
+  // kid like any other — and nothing that *uses* a public key accepts it (ECIES, a signature check,
+  // a wrap). Core's `code::kid_public` and its crypto tests pin the same pair.
+  const OFF_CURVE =
+    'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+
+  it('gives the same kid for an off-curve point in Rust and here', async () => {
+    // SHA-256 of the 27-byte prefix followed by 64 zero bytes, first 16 bytes, base64url
+    expect(await sealKidPublic(OFF_CURVE)).toBe('FhPubfxu6YoU7IG0Hq45pQ');
+  });
+
+  it('refuses that key for ECIES, for verification and as an imported public key', async () => {
+    const recipient = unb64(OFF_CURVE);
+    await expect(
+      eciesWrap({ recipient, nonce: new Uint8Array(12).fill(1), secret: new Uint8Array(32), what: 'w', to: 'key:x' }),
+    ).rejects.toThrow(/bad_point/);
+    await expect(
+      verify({ key: recipient, statement: new TextEncoder().encode('s'), signature: new Uint8Array(64) }),
+    ).rejects.toThrow(/bad_point/);
+    await expect(importPublicKey(recipient)).rejects.toThrow(/bad_point/);
   });
 });
 

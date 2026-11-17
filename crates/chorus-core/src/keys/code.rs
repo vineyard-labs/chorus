@@ -26,6 +26,11 @@ pub fn is_canonical_spki(spki: &[u8]) -> bool {
 
 /// `kid(Q) = b64(SHA-256(SPKI(Q))[0..16])`, 22 characters (§4.9). The key must be in the canonical
 /// 91-byte SPKI form, so a compressed or hybrid encoding of the same point has no kid of its own.
+///
+/// Only the encoding is checked: a kid is a hash of bytes, not an acceptance of a key, so a point
+/// that is not on P-256 still has one (`kid_public_off_curve`). Every place that *uses* a public key
+/// refuses such a point first — [`crate::keys::crypto::public_from_spki`], and so ECIES, signature
+/// checks and every wrap, which all take a `PublicKey` from it.
 pub fn kid_public(spki: &[u8]) -> Result<String> {
     if !is_canonical_spki(spki) {
         return Err(Error::BadPoint);
@@ -176,6 +181,11 @@ mod tests {
         // anything but the one canonical encoding has no kid (§4.9)
         assert_eq!(kid_public(&[0; 91]).unwrap_err(), Error::BadPoint);
         assert_eq!(kid_public(&spki[..90]).unwrap_err(), Error::BadPoint);
+        // 27-byte canonical prefix then 64 zero bytes: coordinates (0, 0), not on P-256. The
+        // encoding is what a kid hashes, so it has one (computed with node's SHA-256); the point
+        // itself is refused wherever a public key is used (`signature_and_point_refusals`)
+        let off_curve = [&SPKI_PREFIX[..], &[0u8; 64]].concat();
+        assert_eq!(kid_public(&off_curve).unwrap(), "FhPubfxu6YoU7IG0Hq45pQ");
         let c = comparison_code("chorus-approve/1", &[b"a", b"d", &[1; 91]]).unwrap();
         assert_eq!(c.text.len(), 19);
         assert_eq!(c.text.matches('-').count(), 3);

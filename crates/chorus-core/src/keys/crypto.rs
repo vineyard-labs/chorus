@@ -481,6 +481,12 @@ mod tests {
         assert_eq!(public_from_point(&hybrid).unwrap_err(), Error::BadPoint);
         assert_eq!(public_from_point(&[0x00]).unwrap_err(), Error::BadPoint);
         assert_eq!(public_from_point(&[&[0x04][..], &[0u8; 64]].concat()).unwrap_err(), Error::BadPoint);
+        // an off-curve point in the one canonical 91-byte SPKI: the encoding has a kid (a hash of
+        // bytes is not an acceptance of a key), and every use takes a `PublicKey` from
+        // `public_from_spki`, which refuses the point — ECIES, a wrap, a signature check alike
+        let off_curve_spki = [&crate::keys::code::SPKI_PREFIX[..], &[0u8; 64]].concat();
+        assert_eq!(crate::keys::code::kid_public(&off_curve_spki).unwrap(), "FhPubfxu6YoU7IG0Hq45pQ");
+        assert_eq!(public_from_spki(&off_curve_spki).unwrap_err(), Error::BadPoint);
         // and a wrap shorter than E || nonce || tag is a length error, not a point one
         let f = WrapFor { what: "w", to: "key:x", context: b"" };
         assert_eq!(ecies_unwrap(&d, &[0u8; 91], f).unwrap_err().code(), "bad_length");

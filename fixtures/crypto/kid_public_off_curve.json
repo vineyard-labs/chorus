@@ -1,0 +1,8 @@
+{
+  "args": [
+    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  ],
+  "description": "kid(Q) is a hash of the encoding: an off-curve SPKI has one, and no use of the key accepts it",
+  "expect": "FhPubfxu6YoU7IG0Hq45pQ",
+  "fn": "seal_kid_public"
+}

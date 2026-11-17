@@ -131,7 +131,14 @@ A sealed value nests at most 126 containers, and every reader answers `bad_input
 `envelope_seal_depth_limit` / `envelope_open_depth_limit` are the deepest a compliant writer seals
 (the value is 126 arrays around `null`), and `_depth_over` is 127. The number is 128 (the container
 limit of Rust's JSON parser) less the one wrapper the api entry points put the value in, so this
-check, not the parser, is what answers. The
+check, not the parser, is what answers.
+
+`kid_public_off_curve` is the one rule for a public key that is not a point: `kid(Q)` is a hash of
+the canonical 91 bytes, so the encoding has a kid (`FhPubfxu6YoU7IG0Hq45pQ`, computed with node's
+SHA-256) and nothing that *uses* a key accepts it — `ecies_wrap_off_curve_spki` and
+`sig_verify_off_curve_spki` are both `bad_point`, as every ECIES wrap, wrap and signature check gets
+its `PublicKey` from the one parser that checks the point.
+The
 `ad_` files are the bound-value tables of §3.3 for a message, a post, a quoted item, a forwarded
 snapshot, an attachment file key and a card. The `classes_` files are §2.1's classes: one op of
 every kind (`seal_classify`), plus where a sealed value lives (`seal_coordinates`) and what it
