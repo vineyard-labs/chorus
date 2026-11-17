@@ -112,6 +112,7 @@ pub fn write_tar(set: &Set, out: &mut dyn Write) -> anyhow::Result<u64> {
 /// One ustar header, then the file's data follows. `name` must be a relative path.
 fn header(out: &mut dyn Write, name: &str, size: u64) -> anyhow::Result<u64> {
     ensure!(!name.is_empty() && !name.starts_with('/'), "a tar name must be relative: {name}");
+    ensure!(!name.contains('\\') && !name.contains(':'), "a tar name has a Windows separator or drive: {name}");
     ensure!(!name.split('/').any(|part| part == ".."), "a tar name must not climb: {name}");
     ensure!(size < 8 * 1024 * 1024 * 1024, "a tar entry is limited to 8 GiB");
     let mut block = [0u8; BLOCK];
@@ -169,10 +170,34 @@ fn split_name(name: &str) -> (String, String) {
     }
 }
 
-/// Unpack a tar stream into `into` (which must not exist yet). Returns the entry names.
+/// The only entry names a format-1 set contains: the snapshot's two files and one blob per sharded
+/// path. Checked as a whole string before any path is built, so a member can never name a path
+/// outside the destination (Windows `..\x`, `C:\x`, `\\server\share`, or a slash path with `..`).
+pub fn allowed_name(name: &str) -> bool {
+    if name == "snapshot/manifest.json" || name == "snapshot/chorus.db" {
+        return true;
+    }
+    if !name.is_ascii() || name.contains('\\') || name.contains(':') {
+        return false;
+    }
+    let parts: Vec<&str> = name.split('/').collect();
+    if parts.len() != 4 || parts[0] != "blobs" {
+        return false;
+    }
+    let hash = parts[3];
+    parts[1].len() == 2
+        && parts[2].len() == 2
+        && hash.len() == 64
+        && hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && &hash[..2] == parts[1]
+        && &hash[2..4] == parts[2]
+}
+
+/// Unpack a tar stream into `into`, a directory this function creates (so it must not exist yet).
+/// Only the names [`allowed_name`] accepts are written, each once. Returns the entry names.
 pub fn read_tar(mut input: impl Read, into: &Path) -> anyhow::Result<Vec<String>> {
     ensure!(!into.exists(), "the restore destination already exists: {}", into.display());
-    std::fs::create_dir_all(into)?;
+    std::fs::create_dir(into).with_context(|| format!("creating the restore directory {}", into.display()))?;
     let mut names = Vec::new();
     loop {
         let mut block = [0u8; BLOCK];
@@ -185,8 +210,8 @@ pub fn read_tar(mut input: impl Read, into: &Path) -> anyhow::Result<Vec<String>
         let leaf = field(&block[0..100]);
         let prefix = field(&block[345..500]);
         let name = if prefix.is_empty() { leaf } else { format!("{prefix}/{leaf}") };
-        ensure!(!name.is_empty() && !name.starts_with('/'), "a tar entry has a bad name: {name:?}");
-        ensure!(!name.split('/').any(|part| part == ".."), "a tar entry climbs out: {name}");
+        ensure!(allowed_name(&name), "a tar entry has a name this restore does not accept: {name:?}");
+        ensure!(!names.contains(&name), "a tar entry is a duplicate: {name}");
         let size = octal(&block[124..136]).context("a tar entry has a bad size")?;
         let kind = block[156];
         ensure!(kind == b'0' || kind == 0, "a tar entry is not a regular file: {name}");
@@ -304,19 +329,97 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A ustar header built here, exactly as a hostile archive would carry it: no validation.
+    fn raw_header(name: &str, size: u64) -> [u8; BLOCK] {
+        let mut block = [0u8; BLOCK];
+        put(&mut block[0..100], name.as_bytes());
+        put(&mut block[100..108], b"0000644\0");
+        put(&mut block[108..116], b"0000000\0");
+        put(&mut block[116..124], b"0000000\0");
+        put(&mut block[124..136], format!("{size:011o}\0").as_bytes());
+        put(&mut block[136..148], b"00000000000\0");
+        block[156] = b'0';
+        put(&mut block[257..263], b"ustar\0");
+        put(&mut block[263..265], b"00");
+        for byte in &mut block[148..156] {
+            *byte = b' ';
+        }
+        let sum: u32 = block.iter().map(|b| u32::from(*b)).sum();
+        put(&mut block[148..156], format!("{sum:06o}\0 ").as_bytes());
+        block
+    }
+
+    fn raw_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tar = Vec::new();
+        for (name, data) in entries {
+            tar.extend_from_slice(&raw_header(name, data.len() as u64));
+            tar.extend_from_slice(data);
+            let remainder = data.len() % BLOCK;
+            if remainder != 0 {
+                tar.extend(std::iter::repeat_n(0u8, BLOCK - remainder));
+            }
+        }
+        tar.extend_from_slice(&[0u8; BLOCK * 2]);
+        tar
+    }
+
     #[test]
-    fn a_name_that_climbs_out_is_refused() {
-        let root = temp("climb");
+    fn only_the_names_the_writer_produces_are_unpacked() {
+        assert!(allowed_name("snapshot/manifest.json"));
+        assert!(allowed_name("snapshot/chorus.db"));
+        let hash = "ab".repeat(32);
+        assert!(allowed_name(&format!("blobs/ab/ab/{hash}")));
+        assert!(!allowed_name(&format!("blobs/AB/ab/{hash}")));
+        assert!(!allowed_name(&format!("blobs/ab/ab/{}", hash.to_uppercase())));
+        assert!(!allowed_name(&format!("blobs/ac/ab/{hash}")));
+        assert!(!allowed_name("notes.txt"));
+        assert!(!allowed_name("snapshot/other.json"));
+    }
+
+    #[test]
+    fn a_hostile_archive_member_is_refused_before_any_path_is_built() {
+        // Every shape a Windows or Unix path parser could interpret: backslashes, drive and UNC
+        // prefixes, absolute paths, traversal, an unknown name and a duplicate.
+        let cases: [&[u8]; 7] = [
+            b"..\\outside.txt",
+            b"C:\\outside.txt",
+            b"C:outside.txt",
+            b"\\\\server\\share\\outside.txt",
+            b"/absolute.txt",
+            b"../outside.txt",
+            b"notes.txt",
+        ];
+        for name in cases {
+            let name = std::str::from_utf8(name).unwrap();
+            let root = temp("hostile");
+            std::fs::create_dir_all(&root).unwrap();
+            let sentinel = root.join("sentinel.txt");
+            std::fs::write(&sentinel, b"untouched").unwrap();
+            let tar = raw_tar(&[(name, b"payload")]);
+            let into = root.join("into");
+            let error = read_tar(&tar[..], &into).unwrap_err();
+            assert!(format!("{error:#}").contains("does not accept"), "{name}: {error:#}");
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched");
+            assert!(!root.join("outside.txt").exists(), "{name} escaped");
+            assert!(!into.join("outside.txt").exists());
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        // the same entry twice is refused, too
+        let root = temp("duplicate");
         std::fs::create_dir_all(&root).unwrap();
+        let tar = raw_tar(&[("snapshot/chorus.db", b"one"), ("snapshot/chorus.db", b"two")]);
+        let error = read_tar(&tar[..], &root.join("into")).unwrap_err();
+        assert!(format!("{error:#}").contains("duplicate"), "{error:#}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_name_that_climbs_out_is_refused_by_the_writer_too() {
         let mut tar = Vec::new();
         header(&mut tar, "../escape", 0).unwrap_err();
         header(&mut tar, "/absolute", 0).unwrap_err();
-        header(&mut tar, "ok/name", 3).unwrap();
-        tar.extend_from_slice(&[0u8; BLOCK * 2]);
-        let into = root.join("into");
-        let names = read_tar(&tar[..], &into).unwrap();
-        assert_eq!(names, vec!["ok/name"]);
-        std::fs::remove_dir_all(&root).unwrap();
+        header(&mut tar, "..\\escape", 0).unwrap_err();
+        header(&mut tar, "C:escape", 0).unwrap_err();
     }
 
     #[test]
@@ -324,7 +427,7 @@ mod tests {
         let root = temp("truncated");
         std::fs::create_dir_all(&root).unwrap();
         let mut tar = Vec::new();
-        header(&mut tar, "a", 2000).unwrap();
+        header(&mut tar, "snapshot/chorus.db", 2000).unwrap();
         tar.extend_from_slice(&[7u8; 100]); // 100 bytes of a 2000-byte file
         let into = root.join("into");
         assert!(read_tar(&tar[..], &into).is_err());

@@ -576,3 +576,130 @@ async fn keygen_never_overwrites_a_key() {
     let error = offsite::keygen(&first).unwrap_err();
     assert!(format!("{error:#}").contains("refusing to overwrite"), "{error:#}");
 }
+
+// ─── restore writes only what it unpacked, inside a directory it made ────────
+
+/// A ustar header built here, as a hostile archive would carry it (no writer validation).
+fn raw_header(name: &str, size: u64) -> [u8; 512] {
+    let mut block = [0u8; 512];
+    let put = |field: &mut [u8], value: &[u8]| {
+        let n = value.len().min(field.len());
+        field[..n].copy_from_slice(&value[..n]);
+    };
+    put(&mut block[0..100], name.as_bytes());
+    put(&mut block[100..108], b"0000644\0");
+    put(&mut block[108..116], b"0000000\0");
+    put(&mut block[116..124], b"0000000\0");
+    put(&mut block[124..136], format!("{size:011o}\0").as_bytes());
+    put(&mut block[136..148], b"00000000000\0");
+    block[156] = b'0';
+    put(&mut block[257..263], b"ustar\0");
+    put(&mut block[263..265], b"00");
+    for byte in &mut block[148..156] {
+        *byte = b' ';
+    }
+    let sum: u32 = block.iter().map(|b| u32::from(*b)).sum();
+    put(&mut block[148..156], format!("{sum:06o}\0 ").as_bytes());
+    block
+}
+
+fn hostile_tar(name: &str) -> Vec<u8> {
+    let mut tar = Vec::new();
+    tar.extend_from_slice(&raw_header(name, 7));
+    tar.extend_from_slice(b"payload");
+    tar.extend_from_slice(&[0u8; 512 - 7]);
+    tar.extend_from_slice(&[0u8; 1024]);
+    tar
+}
+
+/// Put an age-encrypted arbitrary tar in the bucket with a manifest that describes it honestly.
+fn put_crafted(stand: &StandIn, recipient: &str, ciphertext: &[u8], key: &str, manifest: &Manifest) {
+    assert_eq!(crypto::recipient(recipient).unwrap().to_string(), recipient);
+    stand.put_raw(key, ciphertext);
+    stand.put_raw(&format!("{}.json", &key[..key.len() - 4]), &manifest.to_json().unwrap());
+}
+
+fn crafted_manifest(key: &str, recipient: &str, ciphertext: &[u8]) -> Manifest {
+    Manifest {
+        format: 1,
+        backup_id: "0badf00d".into(),
+        server_id: "server".into(),
+        created_at_ms: chorus_server::now_ms(),
+        recipient: recipient.to_string(),
+        database_bytes: 0,
+        blob_bytes: 0,
+        tar_bytes: ciphertext.len() as u64,
+        ciphertext_bytes: ciphertext.len() as u64,
+        ciphertext_sha256: chorus_server::offsite::s3::sha256_hex(ciphertext),
+        schema_version: 1,
+        epoch: 1,
+        max_seq: 0,
+        op_count: 0,
+        server_version: "test".into(),
+        parts: 1,
+        uploaded_at_ms: chorus_server::now_ms(),
+        object: key.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn a_crafted_archive_cannot_write_outside_the_restore_directory() {
+    let stand = StandIn::start().await;
+    let dir = test_dir("crafted");
+    let mut cfg = seeded(&dir.0);
+    let identity_file = dir.0.join("offsite.key");
+    let public = offsite::keygen(&identity_file).unwrap();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+
+    for name in ["../outside.txt", "..\\outside.txt", "C:\\outside.txt", "/absolute.txt"] {
+        let tar = hostile_tar(name);
+        let mut ciphertext = Vec::new();
+        let recipient = crypto::recipient(&public).unwrap();
+        crypto::encrypt(&recipient, &mut ciphertext, |out| {
+            out.write_all(&tar)?;
+            Ok(())
+        })
+        .unwrap();
+        let key = format!("chorus/server/{}-0badf00d.age", rand::random::<u32>());
+        let manifest = crafted_manifest(&key, &public, &ciphertext);
+        put_crafted(&stand, &public, &ciphertext, &key, &manifest);
+
+        // a file beside the destination that a traversal would overwrite
+        let sentinel = dir.0.join("outside.txt");
+        std::fs::write(&sentinel, b"untouched").unwrap();
+        let into = dir.0.join(format!("restore-{:08x}", rand::random::<u32>()));
+        let verdict = offsite::restore(&cfg, &identity_file, &into, Some(&key)).await.unwrap();
+        assert!(!verdict.ok, "{name}: {}", verdict.paragraph());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched", "{name}");
+        assert!(!into.exists(), "{name}: the target must not be created");
+        let leftovers = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("chorus-offsite-"))
+            .count();
+        assert_eq!(leftovers, 0, "{name}: staging and download are cleaned up");
+    }
+}
+
+#[tokio::test]
+async fn restore_refuses_a_parent_component_and_an_existing_destination() {
+    let stand = StandIn::start().await;
+    let dir = test_dir("restore-guards");
+    let mut cfg = seeded(&dir.0);
+    let identity_file = dir.0.join("offsite.key");
+    let public = offsite::keygen(&identity_file).unwrap();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+
+    let into = dir.0.join("missing").join("..");
+    let error = offsite::restore(&cfg, &identity_file, &into, None).await.unwrap_err();
+    assert!(format!("{error:#}").contains("must not contain"), "{error:#}");
+    assert!(!dir.0.join("missing").exists());
+
+    // an existing destination is refused and left exactly as it was
+    let existing = dir.0.join("existing");
+    std::fs::create_dir_all(&existing).unwrap();
+    std::fs::write(existing.join("keep.txt"), b"keep").unwrap();
+    let error = offsite::restore(&cfg, &identity_file, &existing, None).await.unwrap_err();
+    assert!(format!("{error:#}").contains("already exists"), "{error:#}");
+    assert_eq!(std::fs::read(existing.join("keep.txt")).unwrap(), b"keep");
+}

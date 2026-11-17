@@ -17,7 +17,7 @@
 
 use std::fs::File;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, ensure};
@@ -309,15 +309,25 @@ pub async fn check(cfg: &Config, object: Option<&str>) -> anyhow::Result<Check> 
     Ok(Check { object: key, ciphertext_bytes: bytes, ciphertext_sha256: sha, manifest })
 }
 
-/// The owner's restore: download, verify, decrypt, unpack, and compare with the manifest.
+/// The owner's restore: download, verify, decrypt, unpack into a fresh staging directory, and only
+/// then rename it to `into`. A failure leaves `into` (which must not exist) alone: only the staging
+/// directory this run created is removed.
 pub async fn restore(cfg: &Config, identity_file: &Path, into: &Path, object: Option<&str>) -> anyhow::Result<Verdict> {
     let offsite = &cfg.offsite;
     ensure!(offsite.configured(), "offsite backups are not configured");
     let identity = crypto::identity(&std::fs::read_to_string(identity_file).context("reading the identity file")?)?;
+    ensure!(
+        !into.components().any(|part| matches!(part, std::path::Component::ParentDir)),
+        "the restore destination must not contain \"..\": {}",
+        into.display()
+    );
     ensure!(!into.exists(), "the restore destination already exists: {}", into.display());
-    let data = resolve(&cfg.server.data_dir);
     let target = resolve(into);
-    ensure!(!target.starts_with(&data), "never restore into the server's own data directory");
+    // Compare canonical paths: the deepest existing ancestor of the target against the data
+    // directory, folded to one case on Windows, so `..` and a differently-cased path cannot slip
+    // into the server's live data.
+    let data = compare_path(&cfg.server.data_dir);
+    ensure!(!compare_path(&target).starts_with(&data), "never restore into the server's own data directory");
 
     let client = S3::new(offsite, S3::credentials(offsite)?)?;
     let key = match object {
@@ -340,10 +350,12 @@ pub async fn restore(cfg: &Config, identity_file: &Path, into: &Path, object: Op
     ];
 
     // The ciphertext goes to a temporary file beside the destination, hashed as it streams; it is
-    // deleted before this returns.
-    let parent = into.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    // deleted before this returns. The unpacking goes to a staging directory this run creates, and
+    // is renamed to the target only when every check has passed.
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let temporary = parent.join(format!("chorus-offsite-{:08x}.age", rand::random::<u32>()));
+    let staging = parent.join(format!("chorus-offsite-{:08x}.part", rand::random::<u32>()));
     let download = download_to(&client, &key, &temporary).await;
     let outcome = match download {
         Ok((bytes, sha)) => {
@@ -353,7 +365,22 @@ pub async fn restore(cfg: &Config, identity_file: &Path, into: &Path, object: Op
                 lines.push("its SHA-256 or size does not match the manifest".into());
                 Err(anyhow::anyhow!("the object's hash does not match its manifest"))
             } else {
-                restore_file(&identity, &temporary, into, &manifest, &mut lines)
+                match restore_file(&identity, &temporary, &staging, &manifest, &mut lines) {
+                    Ok(()) => {
+                        // The target must still be absent: never merge into, or replace, a
+                        // directory that appeared while the restore was running.
+                        if target.exists() {
+                            Err(anyhow::anyhow!(
+                                "the restore destination appeared while restoring: {}",
+                                target.display()
+                            ))
+                        } else {
+                            std::fs::rename(&staging, &target)
+                                .with_context(|| format!("renaming {} to {}", staging.display(), target.display()))
+                        }
+                    }
+                    Err(error) => Err(error),
+                }
             }
         }
         Err(error) => Err(error),
@@ -362,8 +389,9 @@ pub async fn restore(cfg: &Config, identity_file: &Path, into: &Path, object: Op
     let ok = outcome.is_ok();
     if let Err(error) = outcome {
         lines.push(format!("failed: {error}"));
-        if into.is_dir() {
-            let _ = std::fs::remove_dir_all(into);
+        // Only the staging directory this run created: never the target, and never its parent.
+        if staging.is_dir() {
+            let _ = std::fs::remove_dir_all(&staging);
         }
     }
     Ok(Verdict { object: key, ok, lines })
@@ -578,6 +606,40 @@ fn resolve(path: &Path) -> std::path::PathBuf {
         }
     }
     out
+}
+
+/// `path` with its deepest existing ancestor canonicalised and the rest appended, folded to one
+/// case on Windows: what a path comparison should mean when the tail does not exist yet.
+fn compare_path(path: &Path) -> PathBuf {
+    let absolute = resolve(path);
+    let mut existing = absolute.as_path();
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canonical) = existing.canonicalize() {
+            let mut out = canonical;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return fold(out);
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => return fold(absolute),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn fold(path: PathBuf) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().to_lowercase())
+}
+
+#[cfg(not(windows))]
+fn fold(path: PathBuf) -> PathBuf {
+    path
 }
 
 #[cfg(test)]
