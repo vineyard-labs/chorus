@@ -14,6 +14,7 @@ export const SW_CODES = [
   'bad_base64',
   'bad_input',
   'bad_length',
+  'bad_key',
   'bad_padding',
   'bad_envelope',
   'newer_version',
@@ -296,7 +297,24 @@ async function importAes(raw: Bytes): Promise<CryptoKey> {
   return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']);
 }
 
+/**
+ * A key handle the worker may use: AES-256-GCM and non-extractable. A handle that is not one (a
+ * 16-byte key the page somehow stored, an AES-128 import) is `bad_length`, which is what core's
+ * api gives a key that is not 32 bytes; it is refused before anything is decrypted with it.
+ */
+function aesKey(key: CryptoKey): CryptoKey {
+  const algorithm = key?.algorithm as AesKeyAlgorithm | undefined;
+  if (algorithm?.name !== 'AES-GCM' || algorithm.length !== 256) throw new SwError('bad_length');
+  if (key.extractable) throw new SwError('bad_key');
+  return key;
+}
+
 async function aesOpen(key: CryptoKey, nonce: Bytes, sealed: Bytes, ad: Bytes): Promise<Bytes> {
+  // the length checks come first, outside the `try`: a wrong-sized key or nonce is an argument
+  // error, never `open_failed`
+  if (nonce.length !== NONCE_LEN) throw new SwError('bad_length');
+  aesKey(key);
+  if (!key.usages.includes('decrypt')) throw new SwError('bad_key');
   try {
     return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce, additionalData: ad, tagLength: 128 }, key, sealed));
   } catch {

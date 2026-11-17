@@ -121,7 +121,12 @@ list, a repeated key id and a wrong-length nonce are `bad_envelope` or `bad_leng
 member and refuses it, never as the copy's prototype. `$s` is an integer of any size: 2, 2⁵³ and
 2⁶⁴ are all `newer_version` (`envelope_check_version_2p53`, `_2p64`), and a fraction is
 `bad_envelope` (`envelope_check_version_fraction`). An integer-valued float is that integer, since
-a JS reader keeps no trace of it once parsed and core's writers never write one. The
+a JS reader keeps no trace of it once parsed and core's writers never write one.
+
+A key that is not 32 bytes is `bad_length` everywhere a key is an argument, before any crypto and
+never as `no_key` or `open_failed`: a held key (`envelope_open_key16`), a wrap key
+(`wrap_unwrap_key16`), `Kmac` (`mac_key16`) and the secret a kid is taken of (`kid_secret_short`).
+The
 `ad_` files are the bound-value tables of §3.3 for a message, a post, a quoted item, a forwarded
 snapshot, an attachment file key and a card. The `classes_` files are §2.1's classes: one op of
 every kind (`seal_classify`), plus where a sealed value lives (`seal_coordinates`) and what it

@@ -997,7 +997,7 @@ def stage0_cases():
         ("file_open_bad_thumb_bad_blob", "seal_file_open", [obj(file_key=key, thumb=None, blob="!")],
          "The thumbnail flag is checked before the blob is decoded.", error("bad_input")),
         ("mac_empty_key", "seal_mac", ["", SHORT],
-         "HMAC accepts an empty key and pads it with zeros.", tag(b"", unb64(SHORT))),
+         "An empty HMAC key is bad_length: Kmac is 32 bytes.", error("bad_length")),
         ("envelope_wide_version", "seal_envelope_check", [js({"$s": 2**53, "n": "!"})],
          "A newer version is reported before a malformed nonce.", error("newer_version")),
         ("envelope_unknown_proto_member", "seal_envelope_check", [js(dict(envelope, __proto__=None))],

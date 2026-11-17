@@ -1402,9 +1402,11 @@ mod seal_crypto_api {
         Ok(js(&enc::b64(&crypto::hkdf(&input, label))))
     }
 
-    /// `kid(S) = b64(HKDF(S, "chorus/v1/kid")[0..16])`, 22 characters (§4.9).
+    /// `kid(S) = b64(HKDF(S, "chorus/v1/kid")[0..16])`, 22 characters (§4.9). `S` is a 32-byte
+    /// secret like every symmetric key here: anything else is `bad_length`.
     pub fn seal_kid(secret_b64: &str) -> Result<String, String> {
-        let secret = enc::unb64(secret_b64, "secret").map_err(code_err)?;
+        let raw = enc::unb64(secret_b64, "secret").map_err(code_err)?;
+        let secret = crypto::key32(&raw, "secret").map_err(code_err)?;
         Ok(js(&crypto::kid_secret(&secret)))
     }
 
@@ -1521,16 +1523,20 @@ mod seal_crypto_api {
         Ok(js(&enc::b64(&secret)))
     }
 
-    /// `HMAC-SHA256(key, statement)`, 32 bytes (§4.9).
+    /// `HMAC-SHA256(key, statement)`, 32 bytes (§4.9). The key is `Kmac`'s 32 bytes: anything else
+    /// is `bad_length`, the code a wrong-length key gets everywhere else.
     pub fn seal_mac(key_b64: &str, statement_b64: &str) -> Result<String, String> {
-        let key = enc::unb64(key_b64, "key").map_err(code_err)?;
+        let raw = enc::unb64(key_b64, "key").map_err(code_err)?;
+        let key = crypto::key32(&raw, "key").map_err(code_err)?;
         let statement = enc::unb64(statement_b64, "statement").map_err(code_err)?;
         Ok(js(&enc::b64(&crypto::mac(&key, &statement))))
     }
 
-    /// Whether a MAC tag matches, in constant time.
+    /// Whether a MAC tag matches, in constant time. A key that is not `Kmac`'s 32 bytes is
+    /// `bad_length`; a tag of the wrong length is simply not the one that was made, so `false`.
     pub fn seal_mac_verify(key_b64: &str, statement_b64: &str, tag_b64: &str) -> Result<String, String> {
-        let key = enc::unb64(key_b64, "key").map_err(code_err)?;
+        let raw = enc::unb64(key_b64, "key").map_err(code_err)?;
+        let key = crypto::key32(&raw, "key").map_err(code_err)?;
         let statement = enc::unb64(statement_b64, "statement").map_err(code_err)?;
         let tag = enc::unb64(tag_b64, "tag").map_err(code_err)?;
         Ok(js(&crypto::mac_verify(&key, &statement, &tag)))

@@ -3,7 +3,10 @@
     "",
     "AQID"
   ],
-  "description": "HMAC accepts an empty key and pads it with zeros.",
-  "expect": "wlz2TbDzM55-gPvW4L6HmVamo9fkmHoqTQH7kPJ7Vjk",
+  "description": "An empty HMAC key is bad_length: Kmac is 32 bytes.",
+  "expect": {
+    "error": true,
+    "message": "bad_length"
+  },
   "fn": "seal_mac"
 }

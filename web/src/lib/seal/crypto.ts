@@ -53,9 +53,10 @@ export async function hkdf(input: Bytes, label: HkdfLabel, salt: Bytes = new Uin
   return new Uint8Array(bits);
 }
 
-/** `kid(S)` = the first 16 bytes of HKDF(S, "chorus/v1/kid"), base64url (22 characters). */
+/** `kid(S)` = the first 16 bytes of HKDF(S, "chorus/v1/kid"), base64url (22 characters). `S` is a
+ * 32-byte secret, as everywhere a key is taken: another length is `bad_length`. */
 export async function kidSecret(secret: Bytes): Promise<string> {
-  return b64((await hkdf(secret, 'chorus/v1/kid')).slice(0, 16));
+  return b64((await hkdf(key32(secret), 'chorus/v1/kid')).slice(0, 16));
 }
 
 /** A key argument: exactly 32 bytes, `bad_length` otherwise (core's `crypto::key32`). */
@@ -79,17 +80,37 @@ export async function importAesKey(raw: Bytes, usages: KeyUsage[]): Promise<Cryp
   return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, usages);
 }
 
+/**
+ * The key an AES-256-GCM operation may use, checked before any crypto: an AES-GCM key of 256 bits,
+ * never another size and never an AES-128 key WebCrypto would happily use. A wrong size is
+ * `bad_length`, the code core's `crypto::key32` gives a key that is not 32 bytes; an extractable
+ * key is `bad_key`, since nothing here may be able to leave the device as bytes (§4.10).
+ */
+function aesKey(key: CryptoKey): CryptoKey {
+  const algorithm = key.algorithm as AesKeyAlgorithm;
+  if (algorithm?.name !== 'AES-GCM' || algorithm.length !== 256) throw new SealError('bad_length');
+  if (key.extractable) throw new SealError('bad_key');
+  return key;
+}
+
 /** AES-256-GCM under a key handle: ciphertext with the 16-byte tag WebCrypto appends (§4.9). */
 export async function aesSeal(key: CryptoKey, nonce: Bytes, plain: Bytes, ad: Bytes): Promise<Bytes> {
   // WebCrypto would hash a wrong-length IV rather than refuse it
   nonce12(nonce);
+  aesKey(key);
+  if (!key.usages.includes('encrypt')) throw new SealError('bad_key');
   return new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: ad, tagLength: 128 }, key, plain));
 }
 
 /** AES-256-GCM open under a key handle; any mismatch is one answer, `open_failed` (§4.9). */
 export async function aesOpen(key: CryptoKey, nonce: Bytes, sealed: Bytes, ad: Bytes): Promise<Bytes> {
+  // a wrong-length nonce or key is an argument error, never a failed open: checked outside the
+  // `try`, so `bad_length` cannot be reported as `open_failed` (core's `aes_open` takes a typed
+  // nonce and key, and the api refuses a wrong length with `bad_length` first)
+  nonce12(nonce);
+  aesKey(key);
+  if (!key.usages.includes('decrypt')) throw new SealError('bad_key');
   try {
-    nonce12(nonce);
     return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce, additionalData: ad, tagLength: 128 }, key, sealed));
   } catch {
     // wrong key, wrong associated data or a changed byte: one answer, no oracle (§4.9)
@@ -249,17 +270,35 @@ export async function ecdhX(privateKey: CryptoKey, publicKey: CryptoKey): Promis
 
 /** An HMAC-SHA256 key from its raw bytes, non-extractable and `sign` only (§4.9's `Kmac`). */
 export async function importHmacKey(raw: Bytes): Promise<CryptoKey> {
-  // WebCrypto refuses an empty key. HMAC's block padding makes it equivalent to one zero byte.
-  const key = raw.length === 0 ? new Uint8Array(1) : raw;
-  return crypto.subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  // checked here rather than left to WebCrypto: an empty key is a `DOMException` there, and a
+  // 16-byte key would be used silently, while `Kmac` is 32 bytes (§4.9)
+  key32(raw);
+  return crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+}
+
+/**
+ * The key an HMAC may use: `Kmac`'s 32 bytes, non-extractable. A key of another size is
+ * `bad_length`, as core's api refuses one; an extractable key is `bad_key`.
+ */
+function hmacKey(key: CryptoKey): CryptoKey {
+  const algorithm = key.algorithm as HmacKeyAlgorithm;
+  if (algorithm?.name !== 'HMAC' || algorithm.hash?.name !== 'SHA-256' || algorithm.length !== 256) {
+    throw new SealError('bad_length');
+  }
+  if (key.extractable) throw new SealError('bad_key');
+  return key;
 }
 
 /** `HMAC-SHA256(key, statement)`, 32 bytes (§4.9). */
 export async function hmacSha256(key: CryptoKey, statement: Bytes): Promise<Bytes> {
+  hmacKey(key);
   return new Uint8Array(await crypto.subtle.sign('HMAC', key, statement));
 }
 
-/** Whether a tag matches, compared without an early exit (§4.9: constant time). */
+/**
+ * Whether a tag matches, compared without an early exit (§4.9: constant time). A tag that is not
+ * 32 bytes is not the one that was made, so it is `false`, not an error.
+ */
 export async function macMatches(key: CryptoKey, statement: Bytes, tag: Bytes): Promise<boolean> {
   const expected = owned(tag);
   return bytesEqual(await hmacSha256(key, statement), expected);
