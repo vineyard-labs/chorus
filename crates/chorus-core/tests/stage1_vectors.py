@@ -384,6 +384,11 @@ def build():
         rec_tag == tag(KMAC2, mac_statement("recovery", "acc_vayne",
                                            lpt("rid_1") + lpt("code") + lp(unb64(G5_SPKI)) + lpt(RECOVERY["private"])
                                            + u8(0) + ls([]))))
+    # a threshold is one byte: 258 is refused, not written as 2 (ENCRYPTION 4.9's u8)
+    put("recovery_mac_threshold_over_255.json", "seal_recovery_mac",
+        [js(dict(RECOVERY_SHARES, threshold=258, kmac=b64(KMAC)))],
+        "a recovery threshold above 255 is refused, not truncated to a byte (ENCRYPTION 4.9)",
+        error("bad_input"))
 
     secret = b64(recovery_secret(SECRET))
     put("recovery_secret.json", "seal_recovery_secret", [js(SECRET)],
@@ -396,6 +401,16 @@ def build():
     wrong = b"chorus-recovery-kez/1\x00" + unb64(secret)[22:]
     put("recovery_secret_wrong_label.json", "seal_recovery_secret_decode", [b64(wrong)],
         "a wrong label is not a recovery secret (ENCRYPTION 4.9)", error("bad_input"))
+    # the anchor epoch is u32be (§4.9): its high bit is a value, not a sign
+    high = dict(SECRET, anchor_epoch=2 ** 31 + 1)
+    high_secret = b64(recovery_secret(high))
+    put("recovery_secret_high_epoch.json", "seal_recovery_secret", [js(high)],
+        "an anchor epoch above 2^31 keeps its high bit in u32be (ENCRYPTION 4.9)", high_secret)
+    put("recovery_secret_decode_high_epoch.json", "seal_recovery_secret_decode", [high_secret],
+        "the same secret back: the anchor epoch is unsigned, not a negative number (ENCRYPTION 4.9)", high)
+    put("recovery_secret_negative_epoch.json", "seal_recovery_secret",
+        [js(dict(SECRET, anchor_epoch=-1))],
+        "a negative anchor epoch is refused, not wrapped to 0xffffffff (ENCRYPTION 4.9)", error("bad_input"))
 
     put("approve_code.json", "seal_approve_code", [obj(a=b64(CODE))],
         "the 10 secret bytes as a person reads them: 16 Crockford characters in four groups (ENCRYPTION 4.9)",

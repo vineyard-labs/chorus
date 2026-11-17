@@ -291,6 +291,15 @@ mod tests {
     }
 
     #[test]
+    fn a_roster_over_the_count_bound_is_too_long() {
+        let (x, g) = (spki(), spki2());
+        // §4.9's count is u16be: 65 536 entries are refused, never written as a count of 0
+        let roster: Vec<RosterEntry> =
+            (0..65_536).map(|i| RosterEntry::new(format!("device:d{i}"), "kidDkidDkidDkidD")).collect();
+        assert_eq!(record(5, &x, &g).mac_statement_for(&roster, &[]).unwrap_err().code(), "too_long");
+    }
+
+    #[test]
     fn a_second_encoding_of_a_key_is_no_statement() {
         let (x, g) = (spki(), spki2());
         let good = x.clone();

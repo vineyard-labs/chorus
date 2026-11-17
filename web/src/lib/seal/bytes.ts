@@ -71,6 +71,11 @@ export function unb64(text: string): Bytes {
 }
 
 export function concat(...parts: Bytes[]): Bytes {
+  return concatAll(parts);
+}
+
+/** [`concat`] over a list: a 65 535-entry one would be too many arguments to spread. */
+export function concatAll(parts: Bytes[]): Bytes {
   let total = 0;
   for (const part of parts) total += part.length;
   const out = new Uint8Array(total);
@@ -82,16 +87,28 @@ export function concat(...parts: Bytes[]): Bytes {
   return out;
 }
 
+/**
+ * An integer of §4.9's fixed widths: an integer in `0..=max`, or `bad_input`. Core's widths are
+ * types, so a value that does not fit cannot be written at all; masking here would make 258 and 2
+ * the same statement, which is what a MAC must never do.
+ */
+function integer(n: number, max: number): number {
+  if (!Number.isInteger(n) || n < 0 || n > max) throw new SealError('bad_input');
+  return n;
+}
+
 export function u8(n: number): Bytes {
-  return new Uint8Array([n & 0xff]);
+  return new Uint8Array([integer(n, 0xff)]);
 }
 
 export function u16be(n: number): Bytes {
-  return new Uint8Array([(n >>> 8) & 0xff, n & 0xff]);
+  const v = integer(n, 0xffff);
+  return new Uint8Array([v >>> 8, v & 0xff]);
 }
 
 export function u32be(n: number): Bytes {
-  return new Uint8Array([(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]);
+  const v = integer(n, 0xffff_ffff);
+  return new Uint8Array([(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff]);
 }
 
 /** `lp(x) = u16be(byte length of x) ‖ x`; core never truncates, so a longer part is `too_long`. */
@@ -113,7 +130,7 @@ export function lp32(bytes: Bytes): Bytes {
 /** `ls(xs) = u16be(count) ‖ lp(x₁) ‖ …`; the caller sorts where the document says so. */
 export function ls(items: string[]): Bytes {
   if (items.length > 0xffff) throw new SealError('too_long');
-  return concat(u16be(items.length), ...items.map(lpText));
+  return concatAll([u16be(items.length), ...items.map(lpText)]);
 }
 
 /** Whether two byte strings are equal, without an early exit. */

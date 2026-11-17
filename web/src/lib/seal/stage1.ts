@@ -10,7 +10,7 @@
 // Nothing here keeps a key: the caller passes the key it holds (32 raw bytes for a MAC's key, the
 // PKCS#8 of a signing key for a signature), and the module derives what it needs per call.
 
-import { b64, concat, lp, lpText, ls, u16be, u32be, u8, unb64, utf8 } from './bytes';
+import { b64, concat, concatAll, lp, lpText, ls, u16be, u32be, u8, unb64, utf8 } from './bytes';
 import type { Bytes } from './bytes';
 import {
   canonicalSpki,
@@ -63,8 +63,11 @@ export type Roster = [string, string][];
  * `revoked` sorted. A reordered roster is another statement; a reordered `revoked` is not.
  */
 export function rootMacStatement(o: RootInput, roster: Roster, revoked: string[]): Bytes {
-  const head = concat(u16be(roster.length), ...roster.map(([to, kid]) => concat(lpText(to), lpText(kid))));
-  return macStatement('root', o.account, concat(rootFields(o), head, ls(sortedTexts(revoked))));
+  // §4.9's count is u16be, so a longer roster is `too_long`, never a wrapped count of 0
+  if (roster.length > 0xffff) throw new SealError('too_long');
+  const entries = roster.map(([to, kid]) => concat(lpText(to), lpText(kid)));
+  const head = concatAll([u16be(roster.length), ...entries]);
+  return macStatement('root', o.account, concatAll([rootFields(o), head, ls(sortedTexts(revoked))]));
 }
 
 /** Bytewise ascending, as §4.9's `ls(…, sorted)` means (JS's default sort compares UTF-16 units). */
@@ -190,7 +193,8 @@ export function recoverySecretDecode(secretB64: string): {
   if (pkcs8.length === 0) throw new SealError('bad_length');
   return {
     account,
-    anchor_epoch: (e[0] << 24) | (e[1] << 16) | (e[2] << 8) | e[3],
+    // §4.9's `u32be`: the high bit is a value, not a sign, so the shift's result is made unsigned
+    anchor_epoch: ((e[0] << 24) | (e[1] << 16) | (e[2] << 8) | e[3]) >>> 0,
     sign_spki: b64(sign),
     private_pkcs8: b64(pkcs8),
   };
