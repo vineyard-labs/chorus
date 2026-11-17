@@ -44,6 +44,7 @@ struct Inner {
     objects: Mutex<BTreeMap<String, ObjectMeta>>,
     uploads: Mutex<BTreeMap<String, Upload>>,
     fail_part_once: Mutex<Option<u32>>,
+    fail_complete_once: Mutex<Option<(String, u32)>>,
     echo_next_error: Mutex<Option<String>>,
     requests: AtomicUsize,
     refused: AtomicUsize,
@@ -74,6 +75,7 @@ impl StandIn {
             objects: Mutex::new(BTreeMap::new()),
             uploads: Mutex::new(BTreeMap::new()),
             fail_part_once: Mutex::new(None),
+            fail_complete_once: Mutex::new(None),
             echo_next_error: Mutex::new(None),
             requests: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
@@ -111,6 +113,22 @@ impl StandIn {
     /// Fail the next upload of this part number once, with a 500 (the retry test).
     pub fn fail_part_once(&self, number: u32) {
         *self.inner.fail_part_once.lock().unwrap() = Some(number);
+    }
+
+    /// Answer the next completion with HTTP 200 and an `<Error>` body carrying `code` (as S3 does
+    /// while assembling the object), leaving the upload in place so a retry can complete it. An
+    /// empty code answers a 200 with no result at all.
+    pub fn fail_complete_once(&self, code: &str) {
+        self.fail_complete_times(1, code);
+    }
+
+    /// Answer the next `times` completions that way (a retry consumes one each).
+    pub fn fail_complete_times(&self, times: u32, code: &str) {
+        *self.inner.fail_complete_once.lock().unwrap() = Some((code.to_string(), times));
+    }
+
+    pub fn empty_complete_once(&self) {
+        self.fail_complete_once("");
     }
 
     pub fn object(&self, key: &str) -> Option<Vec<u8>> {
@@ -276,6 +294,28 @@ async fn handle(
         }
         Method::POST if param("uploadId").is_some() => {
             let upload_id = param("uploadId").unwrap_or_default();
+            // A completion that answers 200 with an error body, or with no result: the upload stays
+            // open so the client's retry (or abort) decides what happens next.
+            let fail = {
+                let mut slot = inner.fail_complete_once.lock().unwrap();
+                let mut fail = None;
+                let mut clear = false;
+                if let Some((code, remaining)) = slot.as_mut() {
+                    fail = Some(code.clone());
+                    *remaining -= 1;
+                    clear = *remaining == 0;
+                }
+                if clear {
+                    *slot = None;
+                }
+                fail
+            };
+            if let Some(code) = fail {
+                if code.is_empty() {
+                    return (StatusCode::OK, String::new()).into_response();
+                }
+                return (StatusCode::OK, xml_error(&code, "completion failed while assembling")).into_response();
+            }
             let Some(upload) = inner.uploads.lock().unwrap().remove(&upload_id) else {
                 return (StatusCode::NOT_FOUND, xml_error("NoSuchUpload", "no such upload")).into_response();
             };

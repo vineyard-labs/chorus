@@ -47,9 +47,11 @@ async fn a_multipart_upload_reads_back_byte_for_byte() {
     assert_eq!(stand.object(key), Some(expected.clone()), "the object holds every part, in order");
     assert_eq!(stand.object_size(key), Some(expected.len() as u64));
     assert_eq!(s3.get_bytes(key).await.unwrap(), expected, "and reads back through the client");
-    // Listing, and "newest" by name.
+    // Listing, and "newest" by name: an object counts only once its manifest is beside it.
+    assert!(s3.newest("chorus/").await.unwrap().is_none(), "no manifest yet");
+    s3.put_object("chorus/server-1/20261117-0a0b0c0d.json", b"{}".to_vec(), "application/json").await.unwrap();
     let listed = s3.list("chorus/").await.unwrap();
-    assert_eq!(listed.len(), 1);
+    assert_eq!(listed.len(), 2);
     assert_eq!(listed[0].key, key);
     assert_eq!(s3.newest("chorus/").await.unwrap().unwrap().key, key);
     assert!(s3.newest("nothing/").await.unwrap().is_none());
@@ -762,4 +764,72 @@ async fn an_echoed_secret_and_session_token_reach_no_error_state_or_health() {
     assert!(!all.contains(secret), "the secret leaked: {all}");
     assert!(!all.contains(token), "the session token leaked: {all}");
     assert!(reason.contains("<redacted>"), "{reason}");
+}
+
+// ─── completion is checked, a failure aborts, the manifest exists first ─────
+
+#[tokio::test]
+async fn a_200_with_an_error_body_is_not_a_completed_upload() {
+    let stand = StandIn::start().await;
+    let s3 = client(&config(&stand.base), SECRET);
+    let key = "chorus/server-1/complete.age";
+    let upload = s3.create_multipart(key, "application/octet-stream").await.unwrap();
+    let etag = s3.upload_part(key, &upload, 1, payload(1024, 1)).await.unwrap();
+    // a terminal completion error: no object, and the multipart upload is aborted
+    stand.fail_complete_once("InvalidPart");
+    let error = s3.complete_multipart(key, &upload, &[(1, etag)]).await.unwrap_err();
+    assert!(format!("{error}").contains("InvalidPart"), "{error}");
+    assert!(!stand.has_object(key));
+    assert_eq!(stand.open_uploads(), 0, "a terminal completion failure aborts the upload");
+}
+
+#[tokio::test]
+async fn a_completion_error_that_is_retryable_is_retried() {
+    let stand = StandIn::start().await;
+    let s3 = client(&config(&stand.base), SECRET);
+    let key = "chorus/server-1/complete-retry.age";
+    let upload = s3.create_multipart(key, "application/octet-stream").await.unwrap();
+    let etag = s3.upload_part(key, &upload, 1, payload(1024, 2)).await.unwrap();
+    stand.fail_complete_once("InternalError");
+    s3.complete_multipart(key, &upload, &[(1, etag)]).await.unwrap();
+    assert!(stand.has_object(key));
+}
+
+#[tokio::test]
+async fn a_completion_without_a_result_is_a_failure() {
+    let stand = StandIn::start().await;
+    let s3 = client(&config(&stand.base), SECRET);
+    let key = "chorus/server-1/empty-complete.age";
+    let upload = s3.create_multipart(key, "application/octet-stream").await.unwrap();
+    let etag = s3.upload_part(key, &upload, 1, payload(100, 3)).await.unwrap();
+    stand.empty_complete_once();
+    let error = s3.complete_multipart(key, &upload, &[(1, etag)]).await.unwrap_err();
+    assert!(format!("{error}").contains("completion"), "{error}");
+    assert!(!stand.has_object(key));
+    assert_eq!(stand.open_uploads(), 0);
+}
+
+#[tokio::test]
+async fn the_manifest_is_written_before_the_object_is_completed() {
+    let stand = StandIn::start().await;
+    let (_, public) = crypto::keygen();
+    let dir = test_dir("manifest-first");
+    let mut cfg = seeded(&dir.0);
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    cfg.offsite.part_bytes = 5 * 1024 * 1024;
+    let snapshot = backup::create(&cfg, None).unwrap();
+    stand.fail_complete_times(3, "InternalError");
+    let error = offsite::upload(&cfg, &snapshot).await.unwrap_err();
+    assert!(format!("{error}").contains("InternalError"), "{error}");
+    assert_eq!(stand.open_uploads(), 0, "the failed completion is aborted");
+    let manifests = stand.keys().into_iter().filter(|key| key.ends_with(".json")).count();
+    let objects = stand.keys().into_iter().filter(|key| key.ends_with(".age")).count();
+    assert_eq!(manifests, 1, "the manifest was written before the completion was attempted");
+    assert_eq!(objects, 0, "no object was completed");
+    let client = chorus_server::offsite::s3::S3::new(
+        &cfg.offsite,
+        chorus_server::offsite::s3::S3::credentials(&cfg.offsite).unwrap(),
+    )
+    .unwrap();
+    assert!(client.newest("chorus").await.unwrap().is_none(), "a manifest without an object is not newest");
 }

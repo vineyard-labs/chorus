@@ -206,8 +206,13 @@ pub async fn upload(cfg: &Config, snapshot: &Path) -> anyhow::Result<Uploaded> {
         uploaded_at_ms: crate::now_ms(),
         object: object.clone(),
     };
+    // The manifest goes first: an object is only "newest" once its manifest exists, so a failed
+    // completion can never leave a backup that looks complete and is not.
+    if let Err(error) = client.put_object(&manifest_object, manifest.to_json()?, "application/json").await {
+        let _ = client.abort_multipart(&object, &upload_id).await;
+        return Err(error.into());
+    }
     client.complete_multipart(&object, &upload_id, &etags).await?;
-    client.put_object(&manifest_object, manifest.to_json()?, "application/json").await?;
     Ok(Uploaded { object, manifest_object, manifest, max_buffered })
 }
 

@@ -33,6 +33,9 @@ pub enum S3Error {
     Http(String),
     #[error("storage answered HTTP {status}{}", .detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default())]
     Status { status: u16, detail: Option<String> },
+    /// A 200 whose body is an error (S3 completes a multipart upload that way): not retryable.
+    #[error("storage refused the request: {0}")]
+    Refused(String),
     #[error("storage answered something that isn't the expected XML: {0}")]
     Xml(String),
     #[error(transparent)]
@@ -302,19 +305,31 @@ impl S3 {
         xml.push_str("</CompleteMultipartUpload>");
         let (url, path) = self.object_url(key);
         let query = vec![("uploadId".to_string(), upload.to_string())];
-        self.with_retry(|| async {
-            self.send(
-                Method::POST,
-                url.clone(),
-                path.clone(),
-                query.clone(),
-                xml.clone().into_bytes(),
-                Some("application/xml"),
-            )
-            .await
-            .map(|_| ())
-        })
-        .await
+        let result = self
+            .with_retry(|| async {
+                let response = self
+                    .send(
+                        Method::POST,
+                        url.clone(),
+                        path.clone(),
+                        query.clone(),
+                        xml.clone().into_bytes(),
+                        Some("application/xml"),
+                    )
+                    .await?;
+                // S3 documents a 200 whose body is an error: the headers go out before the object
+                // is assembled, so the answer is the body, not the status.
+                let body = response.text().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))?;
+                completion_result(&body)
+            })
+            .await;
+        if let Err(error) = &result {
+            // A completion that did not happen leaves parts behind; forget them. (If it did happen
+            // and only the answer was lost, the abort is a no-op.)
+            let _ = self.abort_multipart(key, upload).await;
+            let _ = error;
+        }
+        result
     }
 
     /// Abort an unfinished upload; S3 forgets its parts (and stops billing for them).
@@ -359,14 +374,37 @@ impl S3 {
         Ok(parse_list(&body))
     }
 
-    /// The newest object under `prefix`: the greatest `(date, backup id)` in the name, which is
-    /// what the uploads' naming makes true without trusting a clock.
+    /// The newest object under `prefix` that has its manifest beside it: a completed `.age` whose
+    /// `.json` was never written is not a backup anyone can check or restore.
     pub async fn newest(&self, prefix: &str) -> Result<Option<Object>, S3Error> {
-        let mut objects = self.list(prefix).await?;
-        objects.retain(|object| object.key.ends_with(".age"));
-        objects.sort_by(|a, b| a.key.cmp(&b.key));
-        Ok(objects.pop())
+        let objects = self.list(prefix).await?;
+        let manifests: std::collections::HashSet<String> =
+            objects.iter().filter_map(|object| object.key.strip_suffix(".json").map(str::to_string)).collect();
+        Ok(objects
+            .into_iter()
+            .filter(|object| object.key.ends_with(".age"))
+            .filter(|object| object.key.strip_suffix(".age").is_some_and(|stem| manifests.contains(stem)))
+            .max_by(|a, b| a.key.cmp(&b.key)))
     }
+}
+
+/// Judge a CompleteMultipartUpload answer: a `<Error>` (even under HTTP 200) is a failure; the codes
+/// AWS documents as retryable become a 5xx so `with_retry` retries them; anything else is terminal.
+fn completion_result(body: &str) -> Result<(), S3Error> {
+    if let Some(code) = tag_value(body, "Code") {
+        let message = tag_value(body, "Message").unwrap_or_default();
+        let detail = if message.is_empty() { code.clone() } else { format!("{code}: {message}") };
+        let retryable = matches!(code.as_str(), "InternalError" | "SlowDown" | "ServiceUnavailable");
+        return Err(if retryable {
+            S3Error::Status { status: 503, detail: Some(detail) }
+        } else {
+            S3Error::Refused(detail)
+        });
+    }
+    if !body.contains("<CompleteMultipartUploadResult") {
+        return Err(S3Error::Xml("the completion answer has no CompleteMultipartUploadResult".into()));
+    }
+    Ok(())
 }
 
 /// `<Code>AccessDenied</Code>`, if the service sent one.
