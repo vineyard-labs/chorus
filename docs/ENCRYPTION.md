@@ -280,9 +280,11 @@ replaces it. Kinds with no payload fields (`*.archive`, `*.unarchive`, `*.delete
   so the operator too (open point 2).
 - **Device names**: the server lists devices and reconcile status by name; the default is the
   platform or model (open point 3).
-- **The system's time zone (D-343)** is sealed account-private under `P`. Devices compute local days and local-day statistics (`front_daily`, D8); the server stores and serves UTC only, including §2.5 and §7 statistics inputs.
 - **Preference keys**: some embed ids (`bookmark:<post id>`, `chat_hidden:<channel>`); the values
   are sealed (open point 10).
+
+The system's time zone is sealed account-private under `P` (D-343), rather than plain.
+Devices compute local days and statistics by local day; the server stores and serves UTC only.
 
 ### 2.4 Stored data that isn't an op
 
@@ -324,6 +326,7 @@ replaces it. Kinds with no payload fields (`*.archive`, `*.unarchive`, `*.delete
 | Profiles and role pills (`profiles.rs`) | parts, field values | Views with sealed parts (§6.3). |
 | Saved and scoped search (`search.rs`, `search_view.rs`, `posts.rs` FTS) | text, `bookmark:*`, `chat_hidden:*` | Devices (§6.1). |
 | Feeds' text filters (`feeds.rs` via `chorus_core::feed`) | free text, tags, mood | Unknown on the server; devices finish (§6.7). |
+| Local-day statistics (`front_daily`, D8) | system time zone | Devices cut UTC intervals at local midnight; the server stores and serves UTC intervals only. |
 | Post-history diffs (`post_history.rs`) | text | Devices. |
 | Webhook and SSE bodies (`webhooks::events_for`, `GET /stream`) | messages, members, posts | Envelopes; the helper (§6.9). |
 | Exports (`exports.rs`) | everything | Devices (§6.8). |
@@ -500,8 +503,9 @@ Thumbnails (≤ 480 px WebP, SYNC §8) are their own blob under the thumbnail ke
 
 Each device keeps its device key (sign only, auth) and makes a **seal key**: P-256 for ECDH.
 
-- Web: `generateKey({name: 'ECDH', namedCurve: 'P-256'}, false, ['deriveBits'])`, kept in
-  IndexedDB like the device key.
+- Web: generate the ECDH key extractable only during creation, export PKCS#8 into the
+  passphrase-encrypted vault, then import a non-extractable in-memory handle and drop the
+  extractable handle and plaintext (§4.10). The authentication device key uses the same vault.
 - Android: a software key (`KeyPairGenerator("EC")`, as `WebPushCrypto` does), its PKCS#8 bytes
   wrapped by a non-exportable Keystore AES-GCM key `chorus-seal-wrap-v1` in `noBackupFilesDir`,
   the pattern of `DatabaseKey`; erased with the copy (D-152). ECDH runs in core through UniFFI.
@@ -588,7 +592,7 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   again and no device, recovery or token record is written again. The writing device is always
   in the new roster: it writes a root only on a root e it holds as a name in e's roster or as an
   applied addition under e (a recovering device holds e first through the recovery key, so it
-  makes its proposal only once its own `key.device` under e is applied, §5.7 steps 4 and 5), the
+  makes its proposal only once it is in e’s roster or its own `key.device` under e is applied, §5.7 steps 4 and 5), the
   server lists it as active, and it never revokes itself. So an account is never left without a device
   holding its newest root, except by losing the device that holds it; then recovery (§5.7).
 - **A root change the person asks for is one proposal, refused if another wins.** Signing a
@@ -656,6 +660,17 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   waits for **confirmation** by another device (both below; D-336). The recorded facts are the
   whole of the proposal's completion: the device never writes a root for the same change again
   on its own, and never asks whether a later root carries it.
+  Message templates below use the proposal kind: for `code`, “Making the recovery code”
+  replaces “Signing out <device>”, and completion says “The recovery code was made”, including
+  “after all” when approval finds it. No sign-out or session claim is made for `code`.
+  Previous/both-code and disposal instructions apply to a replacement code (`signout`,
+  `recovery`, `code`, or a reset started over with an earlier paper). Initial setup and a first
+  reset say only that their code is in use; they have no previous paper to discard.
+  For every discarded-code message, first inspect the adopted chain's newest recovery roster:
+  if the prior code was revoked by a new code made on another device, say “Throw away the code
+  shown here. Keep the recovery code made on the other device” instead of “keep the one before
+  it”. If that code was replaced again, name the newest retained code. This also governs the
+  approval replacement report and §5.6–§5.7 messages.
   - **Applied:** the proposal is the device's root of e + 1 (adopted, its own copy, below): it
     seals under it and takes later roots from it. Then the device ends the sessions the proposal
     lists (`POST /devices/{id}/revoke`, §5.6 step 1; every old device after a reset, §5.9),
@@ -666,8 +681,8 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
     and which any genuine root of that epoch shown later stops (below); and the sessions it ended
     were ended by the server it asked. What applied does not tell the device is that the
     account's other devices have the new root, so it never tells the person, on applied alone, to
-    throw the previous recovery code away. With a new code it says: "The new recovery code is in
-    use. Keep your previous recovery code as well until another of your devices has caught up.";
+    throw the previous recovery code away. With a replacement code it says: "The new recovery code is in
+    use. Keep your previous recovery code as well until another of your devices has built on this change.";
     when the new root's roster names no other device: "This is your only device with this
     account's keys, so keep both recovery codes safe."
   - **Confirmed:** an applied proposal that carried a new code is confirmed once another device of
@@ -686,7 +701,6 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
     so a server that keeps the account split in two for good, this device and those on one side,
     the other devices on the other, can have it confirmed on this side; the person then sees
     their devices never show each other's changes.
-    Message scope: previous/both-code and disposal messages apply only when a code is replaced, including an earlier reset paper when starting over; initial setup has no previous paper. A reset replacement alone never permits disposal before confirmation. Confirmation proves one other holder, never that all branches have caught up. For code-only proposals, replace sign-out message templates with “Making the recovery code” and omit device/session claims. On a discarded race, inspect the adopted winner: if it replaced the code, say “Keep the recovery code made on the other device”; otherwise retain the previous-code instruction. These rules also govern §5.7 and approval replacement reports.
   - **Discarded:** another device of the account changed its keys at the same moment, and the
     server applied that change first (or an approval dropped the root it was built on). The
     device forgets the proposal's keys (a new code key in
@@ -1937,7 +1951,7 @@ once per sign-out.
 1. A device gets into the account without keys: an admin device invite
    (`scripts/invite.ps1 -Kind device -Account <id>`), or a Link whose secret was lost.
 2. It syncs the account scope and shows "Restore your keys" (code or friends).
-3. The code → `Krec` → the recovery secret (§4.9): the code key's private half and the anchor
+3. Decode the twelve words and validate the checksum (§4.9), then the code → `Krec` → the recovery secret (§4.9): the code key's private half and the anchor
    (`e₀`, `G_e₀`). The device first follows the public chain forward from the anchor: it accepts
    root `e₀`'s record only if its signing key is `G_e₀` and its `self` verifies, and each later
    root only if its `self` verifies and its `chain` verifies by the signing key of the root before
@@ -2000,7 +2014,7 @@ person whose paper is lost or was seen has no other way to a working code, and i
 with nothing to set. A device that holds the newest root as a roster name or an applied addition
 (§4.2, "A rotation") and has no unsettled proposal (else it shows that one as waiting) draws the
 next root e + 1 and the new code anchored at it (§4.9), shows the code and a printable page, and
-has the person type back two groups, as at setup (§5.1 step 3); nothing is written before. Then it
+has the person type back two requested words, as at setup (§5.1 step 3); nothing is written before. Then it
 records the proposal (§4.2) and pushes it alone: `key.root {reason: code, prev, chain, self, mac,
 wraps, roster, revoked, recovery}`, its roster the previous root's plus the additions under it the
 device has verified, less what it revokes, plus the new code key; `revoked` naming every other
@@ -2010,7 +2024,7 @@ confirmed yet. Keep both recovery codes."; discarded, "Another of your devices c
 account's keys at the same moment. The new recovery code was not made: throw it away and keep the
 one before it. Make a new one again if you still want one."; applied, the messages of D-336 ("The
 new recovery code is in use. Keep your previous recovery code as well until another of your
-devices has caught up.", and once confirmed "… You can now throw away the one before it."; on an
+devices has built on this change.", and once confirmed "… You can now throw away the one before it."; on an
 account with one device, keep both). It is a revoking change (§4.2), so stages 2 and 3 rotate on it
 as on a sign-out. A split among friends is not touched (stage 4, §5.8).
 
@@ -2104,8 +2118,10 @@ on it.
    it, settles nothing about a proposal recorded discarded, and N never needs its keys (an
    approval onto a chain that carries it gives N that chain from the approved root, and N then
    ends the old devices' sessions from the receipt and says whether its code is in use, §4.2).
-   N says the earlier code is void only once the new reset is confirmed (a newer reset leaves it no root
-   to reach, §5.7 step 3) or an approval drops it. The account's root, roster and recovery end there. A split
+   N says “Keep both recovery codes” on applied alone, including after a restart. Only
+   confirmation of the replacement reset (§4.2, D-336), or an approval dropping the earlier
+   reset, lets N declare its earlier code void. A later reset merely shown or answered applied
+   is insufficient; confirmation still proves only one other holder, not every branch. The account's root, roster and recovery end there. A split
    among friends, if wanted, is made again afterwards (stage 4, §5.8); new audience epochs and
    grants (stage 2) and space epochs (stage 3) are due from the root as at setup.
 4. Other accounts see the reset (no `chain`, so "@a started over with new keys", §4.7); once
@@ -2160,18 +2176,13 @@ associated data binds.
 - **Android** (FCM, UnifiedPush, the 5-minute check, D-096): the app process opens the envelopes
   with its keyring and the cards in its views. Before the first unlock after a reboot (its files
   are not readable yet) it shows "New message from @stars" or "@stars switched".
-- **Web push**: the page keeps, per key id, a non-extractable AES-GCM CryptoKey for sealing and
-  one for wrapping in an IndexedDB store `keys`, written whenever the keyring learns a key. The
-  service worker (plain JS, no wasm) reads that store, builds the associated data, opens one
-  level of wraps where the text needs it (a post's item key from `keys`, a `w` envelope's
-  content key: AES-GCM decrypt with the stored wrap key, `importKey` of the result as HKDF,
-  `deriveKey` with `chorus/v1/seal`), opens `text` and the cards it needs, and runs a small JS
-  copy of the switch sentence. Its JS runs on `fixtures/crypto/ad.json`, `envelope.json`,
-  `wrap.json`, `multi_envelope.json`, `push.json` (a post with attachments, a card with a non-null
-  avatar, each opened from its payload alone) and `fixtures/notify/describe.json`. Missing a key (an
-  epoch granted while no tab was open, until one opens), it shows the account's display name or
-  handle with a generic line ("New message", "Switched", "New post"), never anything it couldn't
-  read.
+- **Web push**: the page supplies non-extractable seal/wrap handles to the service worker
+  only while unlocked (§4.10, D-344); no usable handles persist in IndexedDB. The worker uses
+  those in-memory handles to open envelopes and cards as before. With no unlocked page, after
+  worker restart, or after lock, it shows a generic line (“New message”, “Switched”, “New post”)
+  with only plain account details. Lock tells the worker to drop handles and plaintext;
+  an unresponsive worker is terminated before lock completes. A fresh worker must request keys
+  from an unlocked page. Worker decryption and generic fallback share `push.json` vectors.
 - A payload over the push limit (3000 bytes, FCM 2700) drops `text`; the device fetches the item
   (`GET /messages/{id}`, sealed) and opens it.
 - The inbox (`GET /notifications`) renders the same way.
@@ -2264,6 +2275,7 @@ which is what moving servers needs.
 | Delivery (`visibility.rs`, SYNC §4.2) | scopes, channels, `visibility`, threads, `joined_at`, history |
 | Delayed and fuzzed reveals (NOTIFICATIONS §2–§6) | front ops' structure, ceilings, buckets, `notify_policy`, prefs listed in §2.2 |
 | Poll tallies, closes, nudges (D-086, D-136) | option ids, choices, times |
+| Statistics | UTC intervals only; local-day boundaries and aggregation move to devices (§2.5, D-343) |
 | Digests (SYNC §6.4) | op ids |
 | Key records (§4.8) | their plain fields |
 | Handles (D-126) | claims, account handles |
@@ -2944,7 +2956,7 @@ files, exports, tokens), NOTIFICATIONS §1, §5, §7 (payloads with `attachments
 avatar hash, the `recovery_request` kind; §5 notes that a follower sees an audience epoch change), CLIENTS (keyring storage, pins, sealed scopes, setup, typed codes,
 recovery screens with one code per friend, "Only us", the new recovery code at sign-out and its
 warning when declined, a key change that was not done because another device changed the keys
-first, a key change not confirmed yet (keep both recovery codes), the previous recovery code kept until another device has caught up and the one-device "keep both safe", a waiting key change and "use another of your devices", cancelling a key change never sent, "Make a new recovery code" in Settings (Basic, D-337), a device stopped by a root it cannot place and what an approval found missing or found done after all, "Saved with
+first, a key change not confirmed yet (keep both recovery codes), the previous recovery code kept until another device has built on the change and the one-device "keep both safe", a waiting key change and "use another of your devices", cancelling a key change never sent, "Make a new recovery code" in Settings (Basic, D-337), a device stopped by a root it cannot place and what an approval found missing or found done after all, "Saved with
 keys your other devices don't have", chat invitations as the first acceptance, "Use this device's copy of this
 chat", "This account may have been started over on another device"), DESIGN (Basic row 7, Devices, gains "Recovery code", D-337), OPS (seal-status `--scan` with
 the exports directory, `secure_delete`, the vacuum, backups), SPEC (§1
