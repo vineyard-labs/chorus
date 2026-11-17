@@ -409,7 +409,53 @@ pub fn authors_reference(conn: &Connection, me: &str, space: &str) -> Result<Val
 }
 
 /// Match the author-card rule when deciding whether a reader may fetch another account's avatar.
+///
+/// The old shape ran [`public_author_source`] over every space and filtered by the avatar (D9's
+/// audit). This one starts from the members whose avatar is that blob (`member_avatar_blob`) and
+/// asks whether the reader could see one of their cards anywhere: a message of theirs the reader
+/// can see in a space the reader is in, or a kept DM chat naming them while their account is
+/// present. The clauses are the same fragments the cards use (`visible_message_sql`, `can_sql`,
+/// the D-133 member-names rule, the D-098 DM participant set).
 pub fn author_avatar_visible(conn: &Connection, viewer: &str, hash: &str) -> rusqlite::Result<bool> {
+    let message_branch = |authors: &str| {
+        format!(
+            "EXISTS (SELECT 1 FROM {authors} au JOIN message m ON m.id = au.message_id
+                      JOIN channel c ON c.id = m.channel_id
+                      WHERE au.member_id = mb.id AND m.deleted_at IS NULL AND c.deleted_at IS NULL
+                        AND ({visible})
+                        AND NOT EXISTS (SELECT 1 FROM space_sharing ss
+                                        WHERE ss.space_id = c.space_id AND ss.account_id = m.account_id
+                                          AND ss.member_names = 0)
+                        AND EXISTS (SELECT 1 FROM scope_access sa
+                                    WHERE sa.account_id = ?2 AND sa.scope = 'space:' || c.space_id))",
+            visible = crate::visibility::visible_message_sql("?2")
+        )
+    };
+    let sql = format!(
+        "SELECT EXISTS(
+           SELECT 1 FROM member mb
+           WHERE mb.avatar_blob = ?1 AND mb.deleted_at IS NULL AND mb.account_id <> ?2
+             AND (
+               {own}
+               OR {segment}
+               OR EXISTS (SELECT 1 FROM channel c JOIN space s ON s.id = c.space_id AND s.kind = 'dm'
+                          CROSS JOIN json_each(CASE WHEN json_valid(c.member_ids) THEN c.member_ids ELSE '[]' END) x
+                          JOIN space_member sm ON sm.space_id = c.space_id AND sm.account_id = mb.account_id
+                            AND sm.is_present
+                          WHERE x.value = mb.id AND c.deleted_at IS NULL AND {can_view}
+                            AND EXISTS (SELECT 1 FROM scope_access sa
+                                        WHERE sa.account_id = ?2 AND sa.scope = 'space:' || c.space_id))
+             ))",
+        own = message_branch("message_author"),
+        segment = message_branch("message_segment_author"),
+        can_view = crate::perms::can_sql("?2", "c.id", "view"),
+    );
+    conn.prepare_cached(&sql)?.query_row(params![hash, viewer], |r| r.get(0))
+}
+
+/// [`author_avatar_visible`] in the shape it had before D9, kept for `tests/authors_scale.rs`. No
+/// route calls it.
+pub fn author_avatar_visible_reference(conn: &Connection, viewer: &str, hash: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM ({}) src JOIN member mb ON mb.id = src.member_id AND mb.deleted_at IS NULL

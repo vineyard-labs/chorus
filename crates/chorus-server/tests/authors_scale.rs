@@ -212,7 +212,11 @@ fn generated_worlds_answer_exactly_as_the_old_queries() {
         let mut members: Vec<Vec<String>> = Vec::new();
         for (i, o) in owners.iter().enumerate() {
             let n = 1 + rng.below(3) as usize;
-            members.push((0..n).map(|m| w.member(o, &format!("m{i}{m}"))).collect());
+            members.push(
+                (0..n)
+                    .map(|m| w.member_with(o, json!({"name": format!("m{i}{m}"), "avatar_blob": format!("a{i}-{m}")})))
+                    .collect(),
+            );
         }
         // two spaces; each owned by one account, joined by a random subset of the others and viewers
         let mut spaces = Vec::new();
@@ -341,6 +345,13 @@ fn generated_worlds_answer_exactly_as_the_old_queries() {
             let (o, m) = (owners[0].clone(), members[0][0].clone());
             w.archive(&o, &m);
         }
+        let hashes: Vec<String> =
+            w.c.prepare("SELECT DISTINCT avatar_blob FROM member WHERE avatar_blob IS NOT NULL ORDER BY avatar_blob")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
         let all_viewers: Vec<String> = viewers.iter().cloned().chain(owners.iter().cloned()).collect();
         for v in &all_viewers {
             for space in &spaces {
@@ -355,6 +366,13 @@ fn generated_worlds_answer_exactly_as_the_old_queries() {
                 let old = CurrentView::new(&w.c, &p).unwrap().card_reference(m).unwrap();
                 let new = CurrentView::new(&w.c, &p).unwrap().card(m).unwrap();
                 assert_eq!(old, new, "world {world}: card {m} for {v}");
+            }
+            for hash in hashes.iter().chain(["no-such-avatar".to_string()].iter()) {
+                assert_eq!(
+                    spaces::author_avatar_visible_reference(&w.c, v, hash).unwrap(),
+                    spaces::author_avatar_visible(&w.c, v, hash).unwrap(),
+                    "world {world}: avatar {hash} for {v}"
+                );
             }
         }
     }
@@ -461,4 +479,40 @@ fn a_dm_space_cannot_withhold_its_member_names() {
         assert!(why.contains("only shared spaces"), "a DM space took a sharing setting: {why}");
     }
     assert_eq!(w.count("SELECT count(*) FROM space_sharing WHERE space_id = ?1", &[&dm_space]), 0);
+}
+
+/// The avatar gate (D9 item 3): `spaces::author_avatar_visible` answers exactly what the old
+/// whole-history source answered, for every member with an avatar and every viewer.
+#[test]
+fn the_avatar_gate_answers_exactly_as_the_old_source() {
+    let mut s = scene();
+    let owners: Vec<(String, Vec<String>)> = vec![
+        (s.a.clone(), vec![s.kai.clone(), s.june.clone(), s.ash.clone(), s.seg.clone()]),
+        (s.b.clone(), vec![s.rob.clone()]),
+        (s.z.clone(), vec![s.wr.clone()]),
+    ];
+    for (account, members) in &owners {
+        let scope = format!("account:{account}");
+        for m in members {
+            s.w.op(account, "member.set", &scope, m, json!({"avatar_blob": format!("avatar-{m}")}));
+        }
+    }
+    let hashes: Vec<String> =
+        s.w.c
+            .prepare("SELECT DISTINCT avatar_blob FROM member WHERE avatar_blob IS NOT NULL ORDER BY avatar_blob")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+    assert!(hashes.len() >= 5, "the scene must have several avatars");
+    for viewer in s.viewers().iter().chain([&s.z, &s.sol]) {
+        for hash in hashes.iter().chain(["no-such-avatar".to_string()].iter()) {
+            assert_eq!(
+                spaces::author_avatar_visible_reference(&s.w.c, viewer, hash).unwrap(),
+                spaces::author_avatar_visible(&s.w.c, viewer, hash).unwrap(),
+                "avatar {hash} for {viewer}"
+            );
+        }
+    }
 }

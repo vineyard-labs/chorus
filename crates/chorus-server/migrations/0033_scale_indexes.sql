@@ -11,3 +11,8 @@ CREATE INDEX IF NOT EXISTS channel_space ON channel(space_id);
 -- sorting every match: 87 s for a common word on the 2 M-op seed (D8). `message_channel_time` covers
 -- an `in:` filter's channel; this one covers every other search. Additive and replayable.
 CREATE INDEX IF NOT EXISTS message_time ON message(occurred_at, id);
+
+-- The avatar gate (spaces.rs `author_avatar_visible`, per GET /blobs/{hash} for another account's
+-- member avatar) starts from the members whose avatar is that blob instead of reading every
+-- message: without this it scans member (small, but the old shape then read the whole history).
+CREATE INDEX IF NOT EXISTS member_avatar_blob ON member(avatar_blob) WHERE avatar_blob IS NOT NULL;
