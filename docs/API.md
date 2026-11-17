@@ -603,8 +603,9 @@ Implemented (M10.2, `webhooks.rs`):
 ```
 GET  /admin/accounts   /admin/devices   /admin/jobs
 POST /admin/backup                      run a backup now
-GET  /admin/health                      admin device session only; DB/WAL bytes, applied op count,
-                                        connected devices, pending notifications, latest backup
+GET  /admin/health                      admin device session only; DB/WAL bytes, applied op count
+                                        (maintained, not scanned per request), connected devices,
+                                        pending notifications, latest backup
                                         {at,size_bytes}, last recorded error, ntfy reachability,
                                         restore_window (below), process memory and free disk where
                                         the platform says (null otherwise)

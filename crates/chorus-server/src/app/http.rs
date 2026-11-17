@@ -823,9 +823,7 @@ async fn metrics_text(State(s): State<AppState>, headers: axum::http::HeaderMap)
                 snapshot_oldest_ms: s.db.oldest_snapshot_ms(),
                 db_bytes: size(db_path.clone()),
                 wal_bytes: size(db_path.with_extension("db-wal")),
-                op_count: conn
-                    .query_row("SELECT count(*) FROM op WHERE status='applied'", [], |r| r.get(0))
-                    .map_err(anyhow::Error::from)?,
+                op_count: crate::oplog::applied_count(&conn).map_err(ApiError::from)?,
                 disk_free: crate::export_job::free_space(&s.cfg.server.data_dir),
             })
         })

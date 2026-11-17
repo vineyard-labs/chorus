@@ -167,8 +167,8 @@ chorus-server migrate                   # run pending schema migrations (also au
 ## 7. Observability
 
 - Structured logs (JSON lines) in `logs/`, rolled daily, 14 days.
-- `GET /admin/health`: DB/WAL size, op count, connected devices, pending notifications, ntfy
-  reachability, last backup, last error.
+- `GET /admin/health`: DB/WAL size, op count (maintained on every insert, not counted per request),
+  connected devices, pending notifications, ntfy reachability, last backup, last error.
 - Optional Prometheus `GET /api/v1/metrics` (Advanced; `[server] metrics = true`, off by default and
   then a 404). Same guard as `/admin/health`: an admin device's session token as the bearer, so
   Caddy can stay public and no ordinary account or anonymous caller reads it. Aggregates only (API.md §8

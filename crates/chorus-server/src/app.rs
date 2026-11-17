@@ -184,6 +184,9 @@ impl Shared {
         let (burst, per_second) = cfg.security.rate();
         // export jobs that were running when the server stopped won't finish now
         crate::export_job::fail_interrupted(&conn, &cfg, now_ms())?;
+        // the applied-op count `/metrics` and `/admin/health` report is maintained, not counted;
+        // fill it once here for a database written before it existed
+        crate::oplog::init_applied_count(&conn)?;
         Ok(Arc::new(Shared {
             limiter: crate::ratelimit::Limiter::new(burst, per_second),
             db: db::Db::new(conn, cfg.server.db_readers)?,

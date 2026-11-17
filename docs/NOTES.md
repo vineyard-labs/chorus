@@ -1826,6 +1826,52 @@ Not done, with the reason:
   copy was made, and neither shape ran tonight. The step-3 tests establish the bounds; the numbers
   are still owed.
 
+## G3b: the applied-op count is maintained (D8 audit, 2026-11-17)
+
+`/metrics` and `/admin/health` each ran `SELECT count(*) FROM op WHERE status='applied'` on every
+request: **14.7 s cold and 1.07 s warm at 2 009 826 ops** on the one core (D8's audit, its #3 and
+#4). The count is now kept in `server_meta.op_applied_count`:
+
+- `oplog::insert` bumps it **in the caller's transaction**, so a rolled-back batch rolls the count
+  back with it. It is the only production writer of `op`: `ingest::accept` and the importer write
+  through it. Nothing else changes `status` (the column allows `rejected`/`superseded`, but no code
+  writes them) and nothing deletes an op row: a purge rewrites the target's payloads and keeps the
+  rows, an in-place rebuild swaps projection tables, and `rebuild_swap` copies `server_meta` with
+  the log, so the counter travels with it.
+- `Shared::new` fills it once from the real count when the key is absent — a database written before
+  this change — so the first scrape after the upgrade does not pay the scan. `oplog::applied_count`
+  also counts once (and stores it when the connection may write) for a fixture that never booted the
+  server, so no test has to know about the key.
+- Both routes read the counter; `/admin/health` still reports the same `op_count` field.
+
+Test: `tests/op_count.rs` — filled once, after ingest, after a rolled-back batch, after a purge,
+after an in-place rebuild and after a swap rebuild, and through `health::snapshot_db`.
+
+## G3b: every caller of the full-scope digest (D8 audit, 2026-11-17)
+
+`oplog::digest` (every op id of a scope) and `visibility::filtered_digest` (the reference refold in
+1 000-op pages) are both O(scope): **3.1 s per 19 301-op scope**, 0.16 ms/op (D8's audit, #5). The
+callers that can run on a request or connect path, and what each does now:
+
+| caller | path | now |
+| --- | --- | --- |
+| `paged::prepare` → `digests::digest_at` | a hello or pull catch-up (connect) | **outside the writer**, on the one catch-up lane; a current `scope_digest` row is one query, a cold one refolds once and the handoff stores it (`digests::remember`). This is step 3's redesign, and it is the only connect-path refold left |
+| `fan_out` → `digests::digest_in` | a push whose batch re-checks a scope | one query when the row is warm; a cold row refolds **under the ingest writer**. `digests::rechecking` now excludes overrides that name no `view`/`history`, so the load traffic's "deny `pin` to everyone" (which used to drop every member's row and refold every digest every 5 s) costs nothing; a `view`/`history` change or a membership/role change still re-checks, and that is exactly the set of accounts whose visible set may have changed |
+| `digests::verify` (→ `visible_digest_in`) | the invariant check | tests (`incremental_digests`) and the chaos harness only; the load harness compares the clients' digests with what they were sent, not with a refold |
+| `visibility::visible_digest` / `visible_digest_in` | the reference | the independent reference (`visibility_digest.rs`, `permissions`, `privacy_audit`, `perf`), and `digests.rs` itself |
+| `project::rebuild` / `rebuild_swap` | the CLI | replays the whole log; allowed to be proportional to history |
+
+The `rechecking` narrowing is also in `visibility_changing` and `invalidate`: a permission override
+that names only `send`, `react`, `thread`, `pin`, `manage`, `attach`, `poll`, `aside` or `invite`
+moves no predicate input, so it neither bumps the witness nor drops a row. The property test covers
+both halves (`a_permission_change_that_names_no_view_or_history_keeps_every_warm_row`, and the
+paged test that a segment staged before such an op is still published).
+
+Not done: the fan-out's cold refold is still under the writer for a role-wide `view`/`history`
+change (worst case one refold per connected account whose row was dropped). Making that cheaper
+needs either a wire change or a forced per-client repair; both are worse than a rare exact refold,
+and the everyday churn no longer reaches it.
+
 ## G3b step 1b: the catch-up finishes under load (2026-11-16)
 Two independent reviews of `08a1ef3a` found, from the code, why scenario b never finished: `hello`
 and `pull` ran `build` + `finish` in an unbounded loop while holding the **single** catch-up lane,
