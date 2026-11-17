@@ -751,10 +751,43 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   can make, costs it writes until the person approves it, which the operator could cost it anyway
   by refusing its pushes. It does not carry on with its own chain, because the operator could
   otherwise dress a genuine root it withholds as a reset and keep the device sealing under a false
-  one (§5.6 step 6). A keyless device gets its first root from a Link (§5.2), an approval whose
-  code the person typed (§5.1 step 7: the root comes with a proof made from that code), or a
+  one (§5.6 step 6).
+- **A device's first root.** A keyless device gets its first root from a Link (§5.2), an approval
+  whose code the person typed (§5.1 step 7: the root comes with a proof made from that code), or a
   recovery key, whose secret holds the account's anchor (§5.7); in each the person carries the
-  secret, and never from a wrap alone.
+  secret, and never from a wrap alone. That secret vouches for one root t: the Link's (opened with
+  `L`), the approved one (its kid and signing key in `proof`), or recovery's (the newest root wrapped
+  to the recovery key on the chain from the anchor). Above epoch 1, t cannot be checked out alone:
+  its `chain` needs the signing key of the root below, its `mac` covers the `mac` below, and a
+  recovery key in its roster may have been verified under an earlier root. So before it adopts
+  anything the device walks `prev` from t down to the root whose `prev` is null (epoch 1, or the
+  newest reset), opening each root with the one above, and then checks every record on the way
+  from the bottom up as "A root record checks out" says, each against the root below it, already
+  checked. If any record fails, it adopts nothing and says so ("These keys don't check out. Try
+  again, or approve this device from another one."). Otherwise it adopts t and every root below
+  it, and takes newer roots by `prev` as any device does. An approval that replaces a chain walks
+  the same way, stopping at the newest root it already holds (above).
+
+  What a device keeps of its chain, from its first root on, is only what later checks need: for
+  each root since the last reset its epoch, kid, `mac` and signing public key (to place a record of
+  that epoch and to check a `chain` above it); each name a root revoked, with that root's epoch
+  (never to wrap to it, and to report what a replaced chain carried); each recovery key verified
+  on the chain, with its rid, kid, public key and the epoch it was verified under; the newest
+  root's whole record (its roster, for the next rotation); and the newest `RKₑ`, which opens the
+  older ones through `prev` when one is needed (a Link's maker reading a `key.device` under an
+  older root, §5.2 step 5). After an approval replaced part of its chain it also keeps the
+  dropped roots' `P`, only to read what was stored under them (above). This is not a cache the log can rebuild: the log may hold other
+  records for the same epochs, so it is kept beside the keyring, as the pins of §4.7 are (§4.10).
+
+  The walk costs, per root, one AES-GCM unwrap, two P-256 signature checks and one HMAC over a
+  record of about 1 KB plus a quarter of a KB per roster name: a few milliseconds on a phone, so a
+  hundred roots take well under a second and a thousand a few seconds, once, when the device first
+  gets its keys. There is no bound and no checkpoint. Only the account's own devices make roots on
+  the chain the person's secret vouches for, one for each change a person confirmed (a sign-out, a
+  token revoked, a recovery), so the walk is as long as the account's own history since its last
+  reset, which the operator cannot lengthen. A checkpoint could only let the device skip records,
+  not trust more: t's `mac` already commits to every record below it, and the device needs every
+  record's `revoked` and recovery keys anyway.
 - **Exchange key pair** `Xₑ` (P-256 ECDH), made with each root epoch; the private half (PKCS#8)
   sealed under `Ringₑ` in the root record, the public half plain. Other accounts wrap grants to
   it.
@@ -1319,8 +1352,10 @@ combine. In core, about sixty lines, no dependency.
 - Both erase every key with the copy when signed out (D-152): the IndexedDB stores, the Keystore
   entries, the table.
 - The keyring is a cache: everything in it can be rebuilt from the root and the log, except the
-  pins of other accounts' keys (§4.7) and the scopes the device has seen sealed (§9.2), which it
-  keeps beside it.
+  pins of other accounts' keys (§4.7), the scopes the device has seen sealed (§9.2), and what it
+  keeps of its own account's chain (§4.2, "A device's first root": each root's epoch, kid, `mac`
+  and signing key, the revocations, the verified recovery keys, the newest record), which it keeps
+  beside it; so are its recorded proposals and the sessions they still have to end (§4.2).
 
 ### 4.11 Authenticated structure
 
@@ -1568,7 +1603,10 @@ once per sign-out.
    device ever sees the addition without its proof and writes a wrap without one (`keys::due`
    writes wraps only to additions that have none, and no other device knows the code). D is then
    the device that added it (§4.2). The approved device
-   checks `proof` before it adopts the root, and adopts later roots by `prev` (§4.2). If a
+   checks `proof`, then walks `prev` down from the root to epoch 1 or the newest reset and checks
+   every root on the way before it adopts any (§4.2, "A device's first root"; a device that held a
+   chain stops at the newest root it already holds, "An approval replaces the chain"), and adopts
+   later roots by `prev` (§4.2). If a
    rotation later leaves it out and D is gone by then, it draws a new code and is approved again
    the same way (§4.2). To slip in its own device, or its own root, the operator would need the code. Devices without
    `seal1` stay read-only until updated.
@@ -1587,7 +1625,9 @@ once per sign-out.
 4. D2 scans or pastes it, makes its device and seal keys, `POST /auth/redeem` → 201 with its
    device id, `link` and `link_kid`, then registers its seal key (`PUT /devices/seal-key`, §4.1).
    D1 need not be online.
-5. D2 opens `RKₑ` with `L`, checks its kid, syncs its account scope and opens the rest; writes
+5. D2 opens `RKₑ` with `L`, checks its kid, syncs its account scope, walks `prev` from root e
+   down to epoch 1 or the newest reset and checks every root on the way before it adopts e (§4.2,
+   "A device's first root"), and opens the rest; writes
    `key.device` for itself under e, with `link` (§4.9), and a `key.wrap` of `RKₑ` to itself. D1
    is the device that added it (§4.2). If D2 is then in no roster of a root newer than e (a
    rotation after step 4, by a device that had not seen D2's record), D1 adds it under the newest
@@ -1752,9 +1792,10 @@ once per sign-out.
    root only if its `self` verifies and its `chain` verifies by the signing key of the root before
    it on this chain. Of the roots so accepted it takes the newest whose wrap to `recovery:<rid>` (a
    `key.wrap` or a `wraps` entry) opens to a root whose kid is that record's, and from it walks
-   `prev` down to `e₀` as a device adopts a newer root (§4.2): each record on the way checks out
-   with the root its `prev` opened, and the walk ends at `e₀`'s record with the kid of the root it
-   reached. The roots between need no wrap to the recovery key; a missing one (a key that a
+   `prev` down past `e₀` to epoch 1 or the newest reset, as any device does for its first root
+   (§4.2, "A device's first root"): it checks every record on the way from the bottom up, and the
+   walk must pass `e₀`'s record with the kid of the root it reached there and the signing key
+   `G_e₀` of the anchor. The roots between need no wrap to the recovery key; a missing one (a key that a
    rotation left out before its adder added it again, §4.2) is not a replacement. A wrap whose root
    doesn't descend from the anchor is ignored, however well it opens. The root so reached is the
    device's; roots before `e₀` come from `prev`, and with them everything.
