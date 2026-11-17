@@ -1,0 +1,214 @@
+// The real IndexedDB path (ENCRYPTION.md §4.10, D-152), over `fake-indexeddb` (6.2.7, a devDependency
+// pinned exactly): everything `keyring.test.ts` checks over an in-memory backend, plus the parts that
+// only exist in a store — the database's own schema and index, records read from a second connection,
+// `CryptoKey`s surviving the structured clone, and `eraseAll` deleting the database while another
+// context holds it open.
+//
+// Node's `structuredClone` (which fake-indexeddb uses) keeps a `CryptoKey` a `CryptoKey`: it comes
+// back non-extractable and still usable, so these tests use the real handles rather than a stand-in.
+
+import 'fake-indexeddb/auto';
+import { openDB } from 'idb';
+import type { IDBPDatabase } from 'idb';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { importSecret, open, seal } from './index';
+import { closeKeysDb, openKeysDb, readKey, readKeys, storedKey } from './keyring-read';
+import { KEYRING_DB, KEYRING_VERSION, eraseAll, indexedDbBackend, openKeyring } from './keyring';
+
+const utf8 = (s: string) => new TextEncoder().encode(s);
+const nonce = new Uint8Array(12).fill(0xa1);
+const ad = utf8('chorus-seal/1 keyring indexeddb test');
+const secretA = new Uint8Array(32).fill(0x11);
+const secretB = new Uint8Array(32).fill(0x22);
+
+/** This context's connection dropped and the database deleted, so each case starts from nothing. */
+async function freshDb(): Promise<void> {
+  await closeKeysDb();
+  await new Promise<void>((resolve) => {
+    const request = indexedDB.deleteDatabase(KEYRING_DB);
+    request.onsuccess = () => resolve();
+    request.onerror = () => resolve();
+    request.onblocked = () => resolve();
+  });
+}
+
+beforeEach(freshDb);
+
+describe('the IndexedDB keyring', () => {
+  it('stores a held key and finds it again through the index and by id', async () => {
+    const keyring = await openKeyring();
+    const a = await importSecret(secretA);
+    const b = await importSecret(secretB);
+    await keyring.putKey({ kid: a.kid, key: a, role: 'space', scope: 'space:s1', epoch: 2 });
+    await keyring.putKey({ kid: b.kid, key: b, role: 'root' });
+
+    const stored = await keyring.getKey(a.kid);
+    expect(stored?.role).toBe('space');
+    expect(stored?.scope).toBe('space:s1');
+    expect(stored?.epoch).toBe(2);
+    // the handles came back through IndexedDB's structured clone: still handles, still usable
+    expect(stored?.key.seal.purpose).toBe('seal');
+    expect(stored?.key.wrap.purpose).toBe('wrap');
+    expect(stored?.key.seal.key instanceof CryptoKey).toBe(true);
+    expect(stored?.key.seal.key.extractable).toBe(false);
+    const envelope = await seal({ key: stored!.key, nonce, ad, value: 'out of the store' });
+    expect(await open({ envelope, keys: [stored!.key], ad })).toBe('out of the store');
+
+    expect((await keyring.getKeys([b.kid, a.kid, b.kid])).map((r) => r.kid)).toEqual([b.kid, a.kid]);
+    expect((await keyring.allKeysForRole('space')).map((r) => r.kid)).toEqual([a.kid]);
+    expect(await keyring.allKeysForRole('friend')).toEqual([]);
+    // an id that is not a string, or is empty, never reaches the store (and does not abort a batch)
+    expect(await keyring.getKeys([undefined as unknown as string, '', a.kid])).toHaveLength(1);
+    expect(await keyring.getKey('')).toBeUndefined();
+  });
+
+  it('reads the same record from a second connection, the way the worker does', async () => {
+    const a = await importSecret(secretA);
+    await (await openKeyring()).putKey({ kid: a.kid, key: a, role: 'root' });
+
+    // a second connection to the same database, as the service worker's own context would open
+    const other = await openDB(KEYRING_DB, KEYRING_VERSION);
+    const row = await other.get('keys', a.kid);
+    expect(storedKey(row)?.kid).toBe(a.kid);
+    other.close();
+
+    // and the readers open their own connection when ours is dropped
+    await closeKeysDb();
+    expect((await readKey(a.kid))?.kid).toBe(a.kid);
+    expect((await readKeys([a.kid, 'AAAAAAAAAAAAAAAAAAAAAA'])).map((r) => r.kid)).toEqual([a.kid]);
+    // a bad id is dropped rather than throwing an IndexedDB DataError
+    expect(await readKeys([undefined as unknown as string, ''])).toEqual([]);
+    expect(await readKey('')).toBeUndefined();
+  });
+
+  it('skips a record another writer left behind', async () => {
+    const a = await importSecret(secretA);
+    await (await openKeyring()).putKey({ kid: a.kid, key: a, role: 'root' });
+    const other = await openDB(KEYRING_DB, KEYRING_VERSION);
+    try {
+      // a record whose key is not a handle, and one whose kid disagrees with its key
+      await other.put('keys', { kid: 'AAAAAAAAAAAAAAAAAAAAAA', key: {}, role: 'root' });
+      await other.put('keys', { kid: 'BBBBBBBBBBBBBBBBBBBBBB', key: { kid: 'CCCCCCCCCCCCCCCCCCCCCC' }, role: 'root' });
+    } finally {
+      other.close();
+    }
+
+    expect(await readKey('AAAAAAAAAAAAAAAAAAAAAA')).toBeUndefined();
+    expect(await readKeys(['AAAAAAAAAAAAAAAAAAAAAA', 'BBBBBBBBBBBBBBBBBBBBBB', a.kid])).toHaveLength(1);
+    const keyring = await openKeyring();
+    expect(await keyring.getKey('AAAAAAAAAAAAAAAAAAAAAA')).toBeUndefined();
+    expect(await keyring.getKey('BBBBBBBBBBBBBBBBBBBBBB')).toBeUndefined();
+    expect((await keyring.allKeysForRole('root')).map((r) => r.kid)).toEqual([a.kid]);
+  });
+
+  it('deletes the database while another context closes on versionchange', async () => {
+    const a = await importSecret(secretA);
+    await (await openKeyring()).putKey({ kid: a.kid, key: a, role: 'root' });
+
+    let other: IDBPDatabase | undefined = await openDB(KEYRING_DB, KEYRING_VERSION, {
+      blocking() {
+        // what a context using this module does: close our own connection so the delete can go on
+        other?.close();
+        other = undefined;
+      },
+    });
+    try {
+      await eraseAll();
+      expect(other).toBeUndefined();
+    } finally {
+      other?.close();
+    }
+
+    // the database is gone, not merely emptied: a new one is created without the old record
+    const keyring = await openKeyring();
+    expect(await keyring.getKey(a.kid)).toBeUndefined();
+  });
+
+  it('calls onBlocked while another context holds the database, and resolves once it closes', async () => {
+    const a = await importSecret(secretA);
+    await (await openKeyring()).putKey({ kid: a.kid, key: a, role: 'root' });
+
+    // a connection that ignores versionchange: an older client, or a long-running transaction
+    const other = await openDB(KEYRING_DB, KEYRING_VERSION);
+    try {
+      let blocked = 0;
+      const erased = eraseAll(() => {
+        blocked++;
+      });
+      // the request is blocked, so the promise is still pending; the stores are already empty
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(blocked).toBe(1);
+      other.close();
+      await erased;
+      expect(blocked).toBe(1); // once, not once per check
+    } finally {
+      other.close();
+    }
+    expect(await readKey(a.kid)).toBeUndefined();
+  });
+
+  it('deletes a database this build cannot open (a newer schema), where the clear fails', async () => {
+    // a database at a version from a newer build, with no store this schema knows
+    const future = await openDB(KEYRING_DB, KEYRING_VERSION + 1, {
+      upgrade(d) {
+        d.createObjectStore('keys', { keyPath: 'kid' });
+      },
+    });
+    try {
+      await future.put('keys', { kid: 'AAAAAAAAAAAAAAAAAAAAAA' });
+    } finally {
+      future.close();
+    }
+    await closeKeysDb(); // our cached connection, if any, would be on the older version
+
+    // the clear cannot touch a store this schema does not know; the delete must still happen
+    await eraseAll();
+    const fresh = await openDB(KEYRING_DB, KEYRING_VERSION, {
+      upgrade(d) {
+        d.createObjectStore('keys', { keyPath: 'kid' });
+      },
+    });
+    try {
+      expect(await fresh.get('keys', 'AAAAAAAAAAAAAAAAAAAAAA')).toBeUndefined();
+    } finally {
+      fresh.close();
+    }
+  });
+
+  it('retries an open that failed instead of caching the failure', async () => {
+    // a schema newer than this build makes `openKeysDb` reject with VersionError
+    const future = await openDB(KEYRING_DB, KEYRING_VERSION + 1);
+    future.close();
+    await closeKeysDb();
+
+    await expect(openKeysDb()).rejects.toThrow();
+    // the failed open was forgotten: deleting the newer database lets the next call succeed
+    await freshDb();
+    const a = await importSecret(secretA);
+    const keyring = await openKeyring(indexedDbBackend());
+    await keyring.putKey({ kid: a.kid, key: a, role: 'root' });
+    expect((await keyring.getKey(a.kid))?.kid).toBe(a.kid);
+  });
+
+  it('keeps the device record and the pins in their own stores', async () => {
+    const { generateExchangeKey, generateSigningKey } = await import('./index');
+    const keyring = await openKeyring();
+    const device = { exchange: await generateExchangeKey(), signing: await generateSigningKey() };
+    await keyring.putDevice(device);
+    const stored = await keyring.getDevice();
+    expect(stored?.exchange.spki).toEqual(device.exchange.spki);
+    expect(stored?.exchange.privateKey.extractable).toBe(false);
+
+    await keyring.putPin('a2', { account: 'a2', kid: 'abc' });
+    expect(await keyring.getPin('a2')).toEqual({ account: 'a2', kid: 'abc' });
+
+    await keyring.markSealed('space:s1');
+    expect(await keyring.isSealed('space:s1')).toBe(true);
+
+    // eraseAll takes every store with it
+    await keyring.erase();
+    expect(await keyring.getDevice()).toBeUndefined();
+    expect(await keyring.getPin('a2')).toBeUndefined();
+    expect(await keyring.isSealed('space:s1')).toBe(false);
+  });
+});
