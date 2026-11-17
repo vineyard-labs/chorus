@@ -118,7 +118,10 @@ else the object holds, and both of `k` and `w`, neither of them, an unknown key,
 list, a repeated key id and a wrong-length nonce are `bad_envelope` or `bad_length`. A member named
 `__proto__` is an unknown key like any other (`envelope_open_proto_version`, where it is the only
 `$s`, and `envelope_open_proto_extra`, a valid envelope with one added): every reader sees it as a
-member and refuses it, never as the copy's prototype. The
+member and refuses it, never as the copy's prototype. `$s` is an integer of any size: 2, 2⁵³ and
+2⁶⁴ are all `newer_version` (`envelope_check_version_2p53`, `_2p64`), and a fraction is
+`bad_envelope` (`envelope_check_version_fraction`). An integer-valued float is that integer, since
+a JS reader keeps no trace of it once parsed and core's writers never write one. The
 `ad_` files are the bound-value tables of §3.3 for a message, a post, a quoted item, a forwarded
 snapshot, an attachment file key and a card. The `classes_` files are §2.1's classes: one op of
 every kind (`seal_classify`), plus where a sealed value lives (`seal_coordinates`) and what it

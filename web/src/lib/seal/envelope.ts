@@ -86,10 +86,10 @@ export function parseEnvelope(value: unknown): ParsedEnvelope {
   const o = plainObject(value);
   const version = o['$s'];
   // `$s` is a JSON integer; 1 is this version, anything greater is "needs a newer Chorus",
-  // anything else (0, negative, a fraction, a string) is a malformed envelope (§3.1).
-  if (typeof version !== 'number' || !Number.isInteger(version) || version >= 2 ** 64) {
-    throw new SealError('bad_envelope');
-  }
+  // anything else (0, negative, a fraction, a string) is a malformed envelope (§3.1). An integer
+  // too large to be a safe integer is still an integer: `Number.isInteger` keeps 2^53 and 2^64 as
+  // numbers, and core answers `newer_version` for a version past `u64` as well.
+  if (typeof version !== 'number' || !Number.isInteger(version)) throw new SealError('bad_envelope');
   if (version > 1) throw new SealError('newer_version');
   if (version !== 1) throw new SealError('bad_envelope');
   for (const key of Object.keys(o)) {

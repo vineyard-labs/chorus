@@ -230,10 +230,9 @@ export function parseEnvelope(value: unknown): SwEnvelope {
   const o = plainObject(value);
   const version = o['$s'];
   // `$s` is a JSON integer: 1 is this version, greater is `newer_version`, anything else is
-  // malformed (§3.1) — including 0, which is older, not newer.
-  if (typeof version !== 'number' || !Number.isInteger(version) || version >= 2 ** 64) {
-    throw new SwError('bad_envelope');
-  }
+  // malformed (§3.1) — including 0, which is older, not newer. An integer past 2^53 is still an
+  // integer (`Number.isInteger`), and core answers `newer_version` for one past `u64` too.
+  if (typeof version !== 'number' || !Number.isInteger(version)) throw new SwError('bad_envelope');
   if (version > 1) throw new SwError('newer_version');
   if (version !== 1) throw new SwError('bad_envelope');
   for (const key of Object.keys(o)) if (!ENVELOPE_KEYS.has(key)) throw new SwError('bad_envelope');

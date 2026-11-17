@@ -43,6 +43,21 @@ fn bad(m: &str) -> Error {
     Error::BadEnvelope(m.to_string())
 }
 
+/// `$s` as a version number, or `None` when it is not a JSON integer. A version past `u64` is still
+/// an integer: serde keeps one as an `f64`, and it saturates to `u64::MAX`, which is newer than any
+/// version this build reads. An integer-valued float (`1.0`) is that integer, which is also what a
+/// JS reader sees for it, since `JSON.parse` keeps no trace of the exponent or the fraction.
+fn version_of(v: &Value) -> Option<u64> {
+    if let Some(u) = v.as_u64() {
+        return Some(u);
+    }
+    let f = v.as_f64()?;
+    if !f.is_finite() || f.fract() != 0.0 || f < 0.0 {
+        return None;
+    }
+    Some(f as u64) // saturating, never a wrap: a larger integer is a larger version
+}
+
 /// Whether a plain JSON value is shaped as an envelope (an object holding `$s`): `validate_new`
 /// refuses such plain values so they can't pass for sealed ones.
 pub fn looks_sealed(v: &Value) -> bool {
@@ -56,7 +71,7 @@ impl Envelope {
         let o = v.as_object().ok_or_else(|| bad("an envelope is a JSON object"))?;
         match o.get("$s") {
             None => return Err(bad("no $s")),
-            Some(s) => match s.as_u64() {
+            Some(s) => match version_of(s) {
                 Some(VERSION) => {}
                 // only a version *newer* than this build is "needs a newer Chorus"; 0 is not
                 Some(other) if other > VERSION => return Err(Error::NewerVersion(other)),
@@ -303,6 +318,16 @@ mod tests {
         );
         // a newer version wins over unknown keys
         assert_eq!(Envelope::from_json(r#"{"$s":2,"z":1}"#).unwrap_err().code(), "newer_version");
+        // an integer greater than u64 is a version number too (serde keeps it as an f64), so it is
+        // newer, not malformed; a JS reader keeps no trace of the exponent, so an integer-valued
+        // float is that integer everywhere
+        assert_eq!(Envelope::from_json(r#"{"$s":9007199254740992}"#).unwrap_err().code(), "newer_version");
+        assert_eq!(Envelope::from_json(r#"{"$s":18446744073709551616}"#).unwrap_err().code(), "newer_version");
+        assert_eq!(Envelope::from_json(r#"{"$s":2.0}"#).unwrap_err().code(), "newer_version");
+        assert_eq!(Envelope::from_json(r#"{"$s":1.5}"#).unwrap_err().code(), "bad_envelope");
+        let mut one_dot_zero = ok.clone();
+        one_dot_zero["$s"] = serde_json::Number::from_f64(1.0).unwrap().into();
+        assert_eq!(Envelope::from_value(&one_dot_zero).unwrap(), k_env());
         assert!(looks_sealed(&ok) && !looks_sealed(&json!({"s": 1})));
     }
 }
