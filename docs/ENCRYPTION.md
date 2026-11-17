@@ -102,7 +102,7 @@ Checked against the code; each is fixed in the section named.
 | **A network observer** | Timing and sizes. Push services (Google, Mozilla, Apple, ntfy) see timing and size of RFC 8291 records (D-061). | Read anything: TLS to the server, RFC 8291 to push services, and the inner payload is sealed again. |
 | **Whoever controls a client build** (the operator for the web app, served on every load; whoever signs the in-app Android update, installed silently on Android 12+, D-060) | Once a device runs the changed build: take its keys, and so read everything its account can open, history included. | Read accounts none of whose devices ran it. Change a phone that installed the release-signed APK from GitHub (D-072): it refuses an update signed with another key. |
 | **Other accounts** (followers, co-members) | Read what they are given, as today, and keep it. A removed member keeps what it already had. A later member of an audience, given old ciphertext by the operator, can open what was sealed for that audience before it joined, items since narrowed or deleted included (§4.3). A guest of one internal channel holds the key of the whole internal space (§4.4, open point 5). With the operator's help, a member of a space can make a sealed message read as another member's to the rest (they share its key). | Read content written after their removal (new epochs), or before they joined a space without `history` (join epochs). |
-| **A signed-out or stolen device** | Read its local copy (as today: SQLCipher on Android; the browser profile on the web). Until another device rotates, decrypt new ciphertext if someone gives it some; with the operator hiding the rotation from other accounts, act as its account toward them until they learn of it (§4.7). With the operator, against a device that hasn't been shown the rotation: write ops under the root it held, which such a device still counts (§4.11); on a chat's epoch that was current at its sign-out, sign a fork or a grant, which misleads only a device that hasn't accepted the true successor (§4.7, §4.11); show a device that was offline at the sign-out a false next root, under which it seals until it is shown the real one (§5.6 step 6); and give a device recovering the account a forged continuation, unless a new recovery code was made at the sign-out (§5.6 step 6, §5.7). A removed member, with the operator, can do the same in a chat for a device new to its account. | Fetch anything: its session is gone at once (D-152). Write anything that counts on a device that has adopted the rotation, whatever date it carries. |
+| **A signed-out or stolen device** | Read its local copy (as today: SQLCipher on Android; the browser profile on the web). Until another device rotates, decrypt new ciphertext if someone gives it some; with the operator hiding the rotation from other accounts, act as its account toward them until they learn of it (§4.7). With the operator, against a device that hasn't been shown the rotation: write ops under the root it held, which such a device still counts (§4.11); on a chat's epoch that was current at its sign-out, sign a fork or a grant, which misleads only a device that hasn't accepted the true successor (§4.7, §4.11); show a device that holds the old root and hasn't adopted the new one (one offline at the sign-out, or the device signing out, whose push the operator answers as lost) a false next root, under which it seals the account's private data until the server shows it any genuine root it can't place on that chain; it then stops and asks to be approved, so this lasts exactly as long as the operator withholds every genuine root of the account from that device, which nothing bounds (§5.6 step 6); and give a device recovering the account a forged continuation, unless a new recovery code was made at the sign-out (§5.6 step 6, §5.7). A removed member, with the operator, can do the same in a chat for a device new to its account. | Fetch anything: its session is gone at once (D-152). Write anything that counts on a device that has adopted the rotation, whatever date it carries. |
 | **Recovery friends** | Any 2 of them (the threshold) together can recover the account's keys, by design. | Fewer than the threshold learn nothing (Shamir). One dishonest friend, even with the operator, knows only the code read to it, which no other friend's device accepts (§4.9). |
 
 ### 1.2 What stays visible
@@ -152,11 +152,16 @@ Those steps, without changing an app:
 5. **With a signed-out device or a removed member.** Together with a device signed out of the
    account, or a member removed from a chat, and an older state withheld from the device it
    targets: use that device's or member's old keys against a device not yet shown the removal or
-   the rotation (§4.7, §4.11); against a device of the account that was offline at the sign-out,
-   show it a false next root of the signed-out device's making, under which it seals the account's
-   private data until it is shown the real one, whether or not a new recovery code was made
-   (§5.6 step 6); and against a device recovering the account, forge its continuation unless a new
-   recovery code was made at the sign-out (§5.6 step 6, §5.7).
+   the rotation (§4.7, §4.11); against a device of the account that has not adopted the root the
+   sign-out made (one offline at the sign-out, or the device that made it, told that its root lost),
+   show it a false next root of the signed-out device's making, whether or not a new recovery code
+   was made, under which it seals the account's private data until the server shows it any genuine
+   root of the account it cannot place on that chain; then it stops writing and asks to be
+   approved, and the approval puts it back on the real chain and tells the person what to do again.
+   Nothing bounds how long the operator can keep it there by withholding every genuine root of the
+   account from that device; the person sees that device fall behind the others (§5.6 step 6). And
+   against a device recovering the account, forge its continuation unless a new recovery code was
+   made at the sign-out (§5.6 step 6, §5.7).
 
 Changing an app is the other way: a changed build shows by its hash (open point 16). Not claimed
 either: that metadata is hidden (§1.2); that what was once sealed for an audience stays out of
@@ -679,34 +684,74 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   down: each root record on the way checks out (above) with the root its `prev` opened, its `mac`
   covering the `mac` of the record it walks to next, and the walk ends at exactly the root it
   holds: the same epoch, kid and `mac` as the device's own copy. Then it adopts c, and with it every root
-  between; it needs no wrap of those. **Only an adopted root pins its epoch.** A device knows each
-  root it has adopted since the last reset by its epoch and kid, keeps its own copy of that record,
-  reads that root's roster and `revoked` only from its copy, and ignores any other record with the
-  same epoch, whatever its kid. Nothing else pins an epoch: not its own proposal for it (a root it
-  pushed that lost, §4.8), not an op the server refused, not a record it was shown and has not
-  verified; so a device whose proposal lost, or that was first shown a false record for an epoch,
-  still adopts the genuine root of that epoch when it comes. Meanwhile it keeps the root it has,
-  and the server refuses what it seals under it (`stale_key`, §8.2) until it catches up; a key
-  record naming an older root is accepted while that root is applied (§4.8) and counts under that
-  root only. A proposal the device recorded is its root of that epoch only once it knows it was
-  applied (above). A device
-  holding root a that sees a newer root with no wrap to itself, and no `key.wrap` to it, publishes
-  an approval tag (drawing a new code, §4.9) and shows "Approve this device on your other device"
-  (§5.1 step 7); whichever comes first, its adder adding it again or the approval, gives it the
-  root, and the prompt goes. This holds for every device, however it came in: one approved by its
-  code that a rotation left out after its approver was signed out (so no adder is left) gets the
-  root only by being approved again, as does the setup device left out of a rotation. A device
-  whose wrap of a newer root opens and checks out but whose `prev` walk reaches another root of an
-  epoch it has adopted (it was shown a false root, §5.6 step 6) adopts nothing from that chain and
-  asks to be approved the same way; the root an approval gives it, proved by the code the person
-  typed, replaces its own chain from that epoch on.
+  between; it needs no wrap of those.
+- **Only an adopted root pins its epoch.** A device knows each root it has adopted since the last
+  reset by its epoch, kid and `mac` (what it keeps: "A device's first root", below), reads a root's
+  roster and `revoked` only from its own copy, and never adopts another record of an epoch it has
+  adopted. Nothing else pins an epoch: not its own proposal for it (a root it pushed that lost,
+  §4.8), not an op the server refused, not a record it was shown and has not verified; so a device
+  whose proposal lost still adopts the genuine root of that epoch when it comes. Meanwhile it keeps
+  the root it has, and the server refuses what it seals under it (`stale_key`, §8.2) until it
+  catches up; a key record naming an older root is accepted while that root is applied (§4.8) and
+  counts under that root only. A proposal the device recorded is its root of that epoch only once
+  it knows it was applied (above).
+- **A root the device cannot place stops its writes.** Let a be the newest root a device has
+  adopted. A root record of its account that the server shows it is **placed** when it is the
+  device's own copy of that epoch (same kid and `mac`), or is newer than a and the device takes it
+  as above. Every other root record stops the device:
+  - at an epoch it has adopted (c < a, or c = a), any record with another kid or another `mac`,
+    whether or not the device can open it or check it out;
+  - at a newer epoch (c > a), a record it cannot take: no wrap to it and no `key.wrap` to it (it
+    was left out), a wrap that does not open, a record that does not check out, or a `prev` walk
+    that reaches a root other than its own copy of that epoch;
+  - a `reset` root (below).
+
+  An honest server applies one root per epoch and shows a device every root, so there the only
+  device ever stopped is one left out of a rotation, whose writes it would refuse `stale_key`
+  anyway; every other case is the server showing a fork, and the device cannot tell which side is
+  genuine without the person. A stopped device reads as before but seals nothing, writes no key
+  record and no root, and pushes nothing it has not already pushed (it keeps it, to seal again
+  under the root it is given); it never adopts the record that stopped it and reads nothing from
+  it. It publishes an approval tag (drawing a new code, §4.9) and shows "Approve this device on
+  your other device" (§5.1 step 7). A device that was only left out is released when it takes a
+  root at least as new as the one it lacked, from its adder adding it again (below) or from an
+  approval, whichever comes first; any other stop is released only by an approval. This holds for
+  every device, however it came in: one approved by its code that a rotation left out after its
+  approver was signed out (so no adder is left) gets the root only by being approved again, as
+  does the setup device left out of a rotation.
+- **An approval replaces the chain from where both agree.** The approved device checks `proof`
+  (§4.9) for the root c it is given and then walks `prev` down from c, checking every record as
+  "A device's first root" says (below), to the newest root b whose kid and `mac` equal its own copy
+  of that epoch (none, if the walk reaches epoch 1 or a reset first). Until a valid proof arrives
+  its chain stays as it is. Then the approved chain replaces its own above b: it adopts c and every
+  root between b and c, drops its own roots above b, and reads rosters and `revoked` from the
+  approved chain only. Every root record the server showed it before the approval is settled by
+  it: one not on the approved chain no longer stops the device; one shown later does again. Then:
+  - Writes the server refused under a dropped root (`stale_key`), and those not yet pushed, it
+    seals again under the newest root and pushes. Values the server stored under a dropped root
+    (only a server that showed the false root would) open only on this device, which keeps the
+    dropped roots' `P` for reading them: it lists them under Sync issues, "Saved with keys your
+    other devices don't have", each with a button that writes it again under the current keys.
+  - It compares what its dropped roots carried with the approved chain and tells the person what
+    is not on the approved chain, to do again: each name a dropped root revoked (a device, an old
+    code key, a token) that no root of the approved chain revokes ("Signing out <device> on <date>
+    was not kept. Do it again?": yes is a new sign-out, §5.6, even when that device's session has
+    already ended), and each code key a dropped root added that the approved chain's newest root
+    does not hold ("The recovery code made on this device on <date> is not in use: throw it away.
+    The account's earlier code still works; a new one is offered at the next sign-out.", §5.6 step
+    6, where it is then on by default). A proposal of its own that it recorded as discarded and
+    that is on the approved chain (same epoch, kid and `mac`) was applied after all: it ends that
+    proposal's sessions and tells the person it was done.
 - **No device ever wraps a root to a name revoked** by a root on its chain since the last reset,
   whatever the server says is active.
-- **A device never adopts a `reset` root.** One that holds a root and sees a `reset` root (which
-  it cannot link to its own by `prev`) lists "This account may have been started over on another
-  device" under Sync issues and carries on with its own chain. A real reset signs it out on the
-  server (§5.9), which is what stops it; a false one, which only the operator can make, changes
-  nothing it writes. A keyless device gets its first root from a Link (§5.2), an approval whose
+- **A device never adopts a `reset` root by itself.** One that holds a root and sees a `reset`
+  root (which it cannot link to its own by `prev`) lists "This account may have been started over
+  on another device" under Sync issues and stops writing as for any root it cannot place (above).
+  A real reset signs it out on the server (§5.9) soon after; a false one, which only the operator
+  can make, costs it writes until the person approves it, which the operator could cost it anyway
+  by refusing its pushes. It does not carry on with its own chain, because the operator could
+  otherwise dress a genuine root it withholds as a reset and keep the device sealing under a false
+  one (§5.6 step 6). A keyless device gets its first root from a Link (§5.2), an approval whose
   code the person typed (§5.1 step 7: the root comes with a proof made from that code), or a
   recovery key, whose secret holds the account's anchor (§5.7); in each the person carries the
   secret, and never from a wrap alone.
@@ -969,7 +1014,8 @@ itself added that is neither in the roster of the newest root it holds nor an ad
 and that no root on its chain revokes, a new record and wrap under that root (§4.2), a Link's maker
 counting as its own every device whose `key.device`, under any root it has adopted since the last
 reset, carries a `link` that verifies under a link key it keeps; never a wrap
-to a revoked name, and no record written again after a rotation. Stages 2 and 3 add, not signed
+to a revoked name, and no record written again after a rotation. A device stopped by a root it
+cannot place (§4.2) writes nothing that is due until it is released. Stages 2 and 3 add, not signed
 off: new epochs; grants to authenticated members that have none; card rewrites; after a root
 change, whatever is not yet stated under the new root (§4.11); values whose authenticated
 audience changed and that the device which changed it didn't finish resealing. It never adds a member,
@@ -1675,14 +1721,25 @@ once per sign-out.
    the person declines, the screen says what
    that leaves open: "A device you signed out could still, with whoever runs the server, fool a
    device you recover this account on later. Make a new recovery code to close that." (§1.3).
-   What a new code does not close: D3 holds `RKₑ` and `Gₑ`, so with the operator, which withholds
-   step 2's root, it can show a device that was offline at the sign-out (one that holds e and has
-   not yet seen e + 1) a false root e + 1 of its own, signed by `Gₑ` and wrapped to that device's
-   seal key. The device checks it out, adopts it and seals the account's private data under its
-   `P`, which D3 knows, until it is shown the real chain; then its `prev` walk from the real root
-   reaches a different e + 1, so it adopts nothing and asks to be approved (§4.2), and the approval
-   gives it the real root. A new code closes the same forgery only for a device recovering later
-   (§5.7), whose anchor is then past D3's keys. Stated in §1.3.
+   What a new code does not close: D3 holds `RKₑ` and `Gₑ`, so with the operator it can show a
+   device of the account that holds e and has not adopted the genuine e + 1 a false root e + 1 of
+   its own, signed by `Gₑ` and wrapped to that device's seal key, and go on making false roots
+   above it. That device can be one offline at the sign-out, from which the operator withholds
+   step 2's root, or D1 itself: the operator answers D1's push `conflict` and shows it the false
+   root as the winner, which D1 adopts as a discarded proposal says (§4.2). The device checks the
+   false root out, adopts it and seals the account's private data under its `P`, which D3 knows.
+   It does so until the server shows it any root record of the account it cannot place on that
+   chain (§4.2, "A root the device cannot place"): a genuine root at an epoch it has adopted,
+   wrapped to it or not, or a newer one it cannot take. Then it stops writing and asks to
+   be approved, and the approval gives it the real chain, which replaces the false one from the
+   newest root where both agree; the device tells the person what the false roots carried that is
+   not on the real chain (a sign-out, a new code), to do again. So the operator keeps the device on
+   the false chain only while it withholds from that device every genuine root of the account, and
+   nothing in the protocol bounds how long it can do that: the bound is how long the operator is
+   willing to show that device a version of the account in which nothing the person does on their
+   other devices appears (their roots, and anything sealed after the fork, would stop it or fail to
+   open). A new code closes the same forgery only for a device recovering later (§5.7), whose
+   anchor is then past D3's keys. Stated in §1.1 and §1.3.
 
 ### 5.7 Recovery with the code
 
