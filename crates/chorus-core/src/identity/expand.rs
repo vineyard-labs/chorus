@@ -96,6 +96,11 @@ pub struct Counted {
     /// per purpose; the default speaker and the readers read a named front's pool as well as
     /// Body's, so the front is part of the key.
     pub present: BTreeMap<String, BTreeMap<String, Pool>>,
+    /// The fronts whose authorship layers are unconfigured (D-080): the default speaker prefers the
+    /// `front` layer for these and the listed order otherwise, and only the pools' own order cannot
+    /// say which it is.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub authorship_layers_unset: BTreeSet<String>,
     /// `one_shown` scope `fronts`: front id → hidden (§1.6). I1: `Contains` turns `one_shown`
     /// off, so this is empty until I4's general rows and the Φ₃ pass.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -146,6 +151,7 @@ pub fn counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
             present_edges,
             shown,
             present,
+            authorship_layers_unset: fronts.authorship_layers_unset.clone(),
             hidden_fronts: BTreeMap::new(),
             hidden_lists: BTreeSet::new(),
             exclusive_set_aside,

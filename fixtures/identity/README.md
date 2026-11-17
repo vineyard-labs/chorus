@@ -40,12 +40,16 @@ behave like today's unconfigured Body needs `"authorship_layers": null` and
 `"notification_layers": null`; `front_system::Front`'s serde defaults are the *new front* ones.
 
 `expect.counted` is compared whole: `here`, `edges`, `present_edges`, `shown`, `present`,
-`hidden_fronts`, `hidden_lists`, `exclusive_set_aside`. Empty maps, lists and vectors are omitted
-(`skip_serializing_if`), so `"present"` is always present (Body's five purposes always are) and
-`"edges"` may be missing.
+`authorship_layers_unset`, `hidden_fronts`, `hidden_lists`, `exclusive_set_aside`. Empty maps, lists
+and vectors are omitted (`skip_serializing_if`), so `"present"` is always present (Body's five
+purposes always are) and `"edges"` may be missing.
 
 `present` is `{front: {purpose: pool}}` for every front the presence resolved: the default speaker
 and the readers read a named front's pool as well as Body's.
+
+`authorship_layers_unset` names the fronts whose `authorship_layers` are unconfigured (D-080): today's
+default speaker prefers the `front` layer for those and the listed order otherwise, so a consumer
+needs that flag beside the pool.
 
 `expect.queries[].call` is one of `chat` (fields: `channel`, optional `reader`), `may_speak`
 (`channel`, `member`), `side` (`speakers`), `profile_posts` (`member`).

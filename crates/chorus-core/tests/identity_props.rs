@@ -79,18 +79,24 @@ fn random_system() -> impl Strategy<Value = System> {
     let purpose = proptest::option::of(proptest::collection::vec(0u8..4, 0..3));
     // four purposes, `access` included: it is a D-085 purpose like the others (§1.4)
     let purposes = proptest::collection::vec(purpose, 4);
+    // Body's authorship layers: unconfigured (today's legacy preference), or a configured set that
+    // may be explicitly empty (an empty pool selects nobody).
+    let body_layers = proptest::option::of(proptest::collection::vec(0u8..4, 0..3));
     (
         entries,
         purposes,
+        body_layers,
         any::<bool>(),
         any::<bool>(),
         proptest::option::of(1usize..4),
-        proptest::collection::vec(any::<bool>(), 4),
+        proptest::collection::vec(0u8..3, 4),
     )
-        .prop_map(|(entries, purposes, deleted, overridden, follow, legacy)| {
+        .prop_map(|(entries, purposes, body_layers, deleted, overridden, follow, legacy)| {
             let mut body = Front::new("acct".into(), "Body".into());
             body.own = entries.into_iter().map(|(m, l, p)| entry(MEMBERS[m], LAYERS[l as usize], p)).collect();
             body.deleted = deleted;
+            body.authorship_layers =
+                body_layers.map(|layers| layers.into_iter().map(|l| LAYERS[l as usize].to_string()).collect());
             for (purpose, selection) in ["mentions", "reading", "chat_alerts", "access"].into_iter().zip(purposes) {
                 if let Some(layers) = selection {
                     body.purpose_layers.insert(
@@ -108,11 +114,12 @@ fn random_system() -> impl Strategy<Value = System> {
             for i in 1..=4usize {
                 let mut front = Front::new(format!("f{i}"), format!("f{i}"));
                 front.own = vec![entry(MEMBERS[i % MEMBERS.len()], LAYERS[i % LAYERS.len()], i % 2 == 0)];
-                // A named front may keep today's unconfigured authorship layers (§5.2, D-080).
-                front.authorship_layers = if legacy[i - 1] {
-                    None
-                } else {
-                    Some(chorus_core::sort::set([LAYERS[i % LAYERS.len()].to_string()]))
+                // A named front may keep today's unconfigured authorship layers (§5.2, D-080), or
+                // configure them — including an explicit empty set.
+                front.authorship_layers = match legacy[i - 1] {
+                    0 => None,
+                    1 => Some(chorus_core::sort::set(Vec::<String>::new())),
+                    _ => Some(chorus_core::sort::set([LAYERS[i % LAYERS.len()].to_string()])),
                 };
                 front.notification_layers = Some(chorus_core::sort::set([LAYERS[0].to_string()]));
                 fronts.insert(format!("f{i}"), front);
@@ -186,20 +193,65 @@ proptest! {
         prop_assert_eq!(ids(&counted.shown), here, "the display pool starts at `here`");
     }
 
-    /// §2: the default speaker and the readers read the same candidates the resolver exposes.
+    /// §2: the default speaker and the readers read the same candidates the resolver exposes — and
+    /// everything they need is in stage 3's output: the pool, and which fronts keep D-080's
+    /// unconfigured authorship layers. A `present` row puts an inferred part in both pools.
     #[test]
     fn the_default_speaker_and_the_readers_read_the_same_pool(
-        system in random_system(),
+        mut system in random_system(),
+        seed in 0usize..5,
+        part in 0usize..5,
         mode in 0u8..4,
         chosen in proptest::option::of(0usize..5),
         last in proptest::collection::vec(0usize..5, 0..3),
         per_member in any::<bool>(),
     ) {
-        let cfg = Config { account_id: "acct".into(), ..Default::default() };
+        // The seed fronts Body in one of the layers its authorship pool reads, so the row's `present`
+        // edges put the part into the authorship and reading pools (§5.6 switch 7).
+        {
+            let body = system.fronts.get_mut("acct").unwrap();
+            body.follow = None;
+            body.overridden = false;
+            let layer = body
+                .authorship_layers
+                .as_ref()
+                .and_then(|layers| layers.iter().next().cloned())
+                .unwrap_or_else(|| "front".to_string());
+            body.own.insert(0, entry(MEMBERS[seed], &layer, false));
+        }
+        let mut cfg = Config {
+            account_id: "acct".into(),
+            members: MEMBERS.iter().map(|m| ((*m).to_string(), member(m))).collect(),
+            types: BTreeMap::from([("contains".to_string(), RelType::contains())]),
+            groups: BTreeMap::from([(
+                "g".to_string(),
+                Group {
+                    id: "g".into(),
+                    kind: GroupKind::Subsystem,
+                    members: vec![MEMBERS[part].to_string()],
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let mut row = contains_row("r", MEMBERS[seed], "g", 1);
+        row.effects = Effects {
+            present: Some(chorus_core::identity::PresentValue::ByPurpose(BTreeMap::from([
+                ("authorship".to_string(), Directed::BACK),
+                ("reading".to_string(), Directed::BACK),
+                ("access".to_string(), Directed::BACK),
+            ]))),
+            ..Default::default()
+        };
+        cfg.relations.push(row);
+
         let now = current(system.clone());
         let moment = Moment { at: 10, presence: &now, reader: None };
-        let resolved = identity::resolve(&cfg, &moment);
-        let counted = resolved.counted.value();
+        // The same account with no relation row: §2's "byte-identical for an account with no new
+        // record" case.
+        let recorded_only = Config { relations: Vec::new(), ..cfg.clone() };
+        let plain = identity::resolve(&recorded_only, &moment);
+        let with_row = identity::resolve(&cfg, &moment);
         let owners: Vec<String> = MEMBERS.iter().map(|m| m.to_string()).collect();
         let base = speaker::SpeakerContext {
             mode: [
@@ -214,45 +266,67 @@ proptest! {
             ..Default::default()
         };
         for front_id in now.resolved.keys() {
-            let pools = &counted.present[front_id];
-            // The default speaker, computed from stage 3's pool alone: member, primary and layer.
-            let candidates: Vec<speaker::Fronter> = pools["authorship"]
-                .iter()
-                .map(|e| speaker::Fronter {
-                    member_id: e.member.clone(),
-                    is_primary: e.primary,
-                    level: e.layers.first().cloned().unwrap_or_default(),
-                })
-                .collect();
-            // `default_speaker_for_front` keeps today's level preference for a front whose
-            // authorship layers are unconfigured (D-080), and uses the independent order otherwise.
-            let legacy = now.system.fronts.get(front_id).is_some_and(|f| f.authorship_layers.is_none());
-            let context = if legacy {
-                speaker::SpeakerContext { fronting: candidates, eligible_fronting: None, ..base.clone() }
-            } else {
-                speaker::SpeakerContext { fronting: Vec::new(), eligible_fronting: Some(candidates), ..base.clone() }
+            // Everything the default speaker needs comes from stage 3: the pool (members, primary
+            // flags, layers) and which fronts keep D-080's unconfigured authorship layers.
+            let speaker_from = |counted: &chorus_core::identity::expand::Counted| -> Vec<String> {
+                let pools = &counted.present[front_id];
+                let candidates: Vec<speaker::Fronter> = pools["authorship"]
+                    .iter()
+                    .map(|e| speaker::Fronter {
+                        member_id: e.member.clone(),
+                        is_primary: e.primary,
+                        level: e.layers.first().cloned().unwrap_or_default(),
+                    })
+                    .collect();
+                let context = if counted.authorship_layers_unset.contains(front_id) {
+                    speaker::SpeakerContext { fronting: candidates, eligible_fronting: None, ..base.clone() }
+                } else {
+                    speaker::SpeakerContext { fronting: Vec::new(), eligible_fronting: Some(candidates), ..base.clone() }
+                };
+                speaker::default_speaker(&context)
             };
-            let from_resolver = speaker::default_speaker(&context);
-            let today = speaker::default_speaker_for_front(
+            let readers_from = |counted: &chorus_core::identity::expand::Counted| -> Vec<String> {
+                let candidates: Vec<Presence> = counted.present[front_id]["reading"]
+                    .iter()
+                    .map(|e| entry(&e.member, e.layers.first().map(String::as_str).unwrap_or("quiet"), e.primary))
+                    .collect();
+                reading::readers_for_front(per_member, &candidates, &owners)
+            };
+            let today_speaker = speaker::default_speaker_for_front(
                 &base,
                 &now.system,
                 "acct",
                 (front_id != "acct").then_some(front_id.as_str()),
             );
-            prop_assert_eq!(from_resolver, today, "the default speaker of {}", front_id);
-            // The readers, from the same pool: `readers_for_front` ignores the layer, the pool
-            // carries it anyway because the speaker needs it.
-            let reading_candidates: Vec<Presence> = pools["reading"]
-                .iter()
-                .map(|e| entry(&e.member, e.layers.first().map(String::as_str).unwrap_or("quiet"), e.primary))
-                .collect();
-            let from_resolver = reading::readers_for_front(per_member, &reading_candidates, &owners);
-            let today = reading::readers_for_front(
+            let today_readers = reading::readers_for_front(
                 per_member,
                 now.resolved[front_id].purpose_candidates.get("reading").map(Vec::as_slice).unwrap_or(&[]),
                 &owners,
             );
-            prop_assert_eq!(from_resolver, today, "the readers of {}", front_id);
+            // No new record: exactly today's answers.
+            prop_assert_eq!(
+                speaker_from(plain.counted.value()),
+                today_speaker.clone(),
+                "the default speaker of {}",
+                front_id
+            );
+            prop_assert_eq!(readers_from(plain.counted.value()), today_readers.clone(), "the readers of {}", front_id);
+            // With the switch on, stage 3 adds the part and never drops a recorded answer (§5.6).
+            let speaker = speaker_from(with_row.counted.value());
+            let readers = readers_from(with_row.counted.value());
+            prop_assert!(
+                today_speaker.is_empty() || speaker == today_speaker,
+                "{}: the recorded speaker still wins ({:?} vs {:?})",
+                front_id,
+                speaker,
+                today_speaker
+            );
+            for reader in &today_readers {
+                prop_assert!(readers.contains(reader), "{}: recorded reader {} kept", front_id, reader);
+            }
+            for extra in readers.iter().filter(|r| !today_readers.contains(r)) {
+                prop_assert_eq!(extra.as_str(), MEMBERS[part], "{}: only the part is added", front_id);
+            }
         }
     }
 }

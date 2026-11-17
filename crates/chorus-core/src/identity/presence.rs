@@ -10,7 +10,7 @@
 //! I1 does not iterate: Φ₂ (layer following) is I6, so `layer_follow`, `locks` and `limit` are
 //! carried and ignored, and the result is always settled.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
@@ -24,6 +24,11 @@ pub struct Fronts {
     pub fronts: BTreeMap<String, ResolvedFront>,
     /// The `access` purpose pool per front (§1.4), in the front's entry order.
     pub access: BTreeMap<String, Vec<Presence>>,
+    /// The fronts whose authorship layers are unconfigured (`authorship_layers: None`). Today's
+    /// default speaker prefers the `front` layer for such a front and the listed order for a
+    /// configured one (D-080, `speaker::default_speaker`), and only the front system knows which it
+    /// is, so the flag travels with the pools (stage 3 carries it on).
+    pub authorship_layers_unset: BTreeSet<String>,
 }
 
 impl Fronts {
@@ -37,10 +42,14 @@ impl Fronts {
 pub fn resolve(system: &System, _follow: &LayerFollow, _locks: &Locks, _limit: u8) -> Settle<Fronts> {
     let fronts = system.resolve();
     let mut access = BTreeMap::new();
+    let mut authorship_layers_unset = BTreeSet::new();
     for (id, resolved) in &fronts {
         access.insert(id.clone(), access_entries(system.fronts.get(id), resolved));
+        if system.fronts.get(id).is_none_or(|front| front.authorship_layers.is_none()) {
+            authorship_layers_unset.insert(id.clone());
+        }
     }
-    Settle::settled(Fronts { fronts, access })
+    Settle::settled(Fronts { fronts, access, authorship_layers_unset })
 }
 
 /// §1.4: `purpose_layers.access`, missing or null meaning Fronting and Co-conscious, `[]` nobody.

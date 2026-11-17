@@ -79,7 +79,8 @@
               "mentions": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
               "reading": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }]
             }
-          }
+          },
+          "authorship_layers_unset": ["acct"]
         },
         "queries": [
           {
@@ -203,7 +204,8 @@
               "mentions": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
               "reading": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }]
             }
-          }
+          },
+          "authorship_layers_unset": ["acct"]
         },
         "queries": [
           {
@@ -301,7 +303,8 @@
               "mentions": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
               "reading": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }]
             }
-          }
+          },
+          "authorship_layers_unset": ["acct"]
         },
         "queries": [
           { "call": "may_speak", "channel": "cw", "member": "garden", "expect": true },
@@ -381,7 +384,8 @@
               "mentions": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
               "reading": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }]
             }
-          }
+          },
+          "authorship_layers_unset": ["acct"]
         },
         "queries": [{ "call": "side", "speakers": ["garden"], "expect": ["garden"] }]
       }
@@ -457,7 +461,8 @@
               "mentions": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
               "reading": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }]
             }
-          }
+          },
+          "authorship_layers_unset": ["acct"]
         },
         "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden"] }]
       }
@@ -557,7 +562,8 @@
               "mentions": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
               "reading": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }]
             }
-          }
+          },
+          "authorship_layers_unset": ["acct"]
         },
         "queries": []
       }
@@ -659,7 +665,8 @@
               "mentions": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
               "reading": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }]
             }
-          }
+          },
+          "authorship_layers_unset": ["acct"]
         },
         "queries": [
           {

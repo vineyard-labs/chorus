@@ -100,7 +100,8 @@
               "mentions": [{ "member": "moss", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
               "reading": [{ "member": "moss", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }]
             }
-          }
+          },
+          "authorship_layers_unset": ["acct"]
         },
         "queries": [
           {

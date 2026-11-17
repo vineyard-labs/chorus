@@ -180,11 +180,7 @@
       "presence": { "layers": {}, "fronts": {} },
       "chats": { "c": { "id": "c", "kind": "member_dm", "space": "dm", "listed": ["garden"] } },
       "expect": {
-        "counted": {
-          "here": [],
-          "shown": [],
-          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
-        },
+        "counted": { "here": [], "shown": [], "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } } },
         "queries": [
           { "call": "profile_posts", "member": "garden", "expect": ["garden"] },
           { "call": "may_speak", "channel": "c", "member": "garden", "expect": true }
@@ -223,11 +219,7 @@
       "presence": { "layers": {}, "fronts": {} },
       "chats": { "c": { "id": "c", "kind": "member_dm", "space": "dm", "listed": ["garden"] } },
       "expect": {
-        "counted": {
-          "here": [],
-          "shown": [],
-          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
-        },
+        "counted": { "here": [], "shown": [], "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } } },
         "queries": [
           { "call": "profile_posts", "member": "garden", "expect": ["garden"] },
           { "call": "may_speak", "channel": "c", "member": "garden", "expect": true }

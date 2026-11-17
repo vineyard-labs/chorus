@@ -92,7 +92,8 @@
               "mentions": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
               "reading": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }]
             }
-          }
+          },
+          "authorship_layers_unset": ["acct"]
         },
         "queries": [
           {
