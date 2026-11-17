@@ -439,6 +439,13 @@ fn edges(cfg: &Config, at: i64) -> Graph {
     let mut present_claims: BTreeMap<String, Vec<Claim>> = BTreeMap::new();
     for row in &rows {
         let expanded = expand_ends(cfg, row, at);
+        // §5.3: "Empty expanded ends make the row inactive but do not restart exclusivity
+        // selection." The row grants nothing — no direct effect, no `present` — while the claim it
+        // already made in `exclusivity` above stands, so its endpoints are not handed to the next
+        // row.
+        if expanded.iter().any(|(_, ids)| ids.is_empty()) {
+            continue;
+        }
         let (froms, tos, peers) = roles(row, &expanded);
         // (x, y, direction) where Some(true) reads `forward`, Some(false) `back`, None a peer end.
         let mut pairs: Vec<(String, String, Option<bool>)> = Vec::new();

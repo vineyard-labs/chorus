@@ -1,0 +1,106 @@
+{
+  "description": "§5.3: a row with any empty expanded end is inactive — the whole row grants nothing — and the exclusivity claim it already made stands, so it does not hand its endpoints to the next row.",
+  "cases": [
+    {
+      "name": "a row with an empty end grants nothing",
+      "why": "§5.3 step 3: `from A` and `to [B, G]` with G a live subsystem that has no active members expands to [A], [B], []; the empty end makes the row inactive, so A→B is not a pair",
+      "config": {
+        "account_id": "acct",
+        "members": { "a": { "id": "a" }, "b": { "id": "b" } },
+        "groups": { "empty": { "id": "empty", "kind": "subsystem", "members": [] } },
+        "types": {
+          "sees": {
+            "id": "sees",
+            "directional": true,
+            "transitive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "sees",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "a" },
+              { "role": "to", "kind": "member", "id": "b" },
+              { "role": "to", "kind": "group", "id": "empty" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": { "c": { "id": "c", "kind": "member_dm", "space": "dm", "listed": ["a"] } },
+      "expect": {
+        "counted": {
+          "here": [],
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
+        },
+        "queries": [
+          { "call": "profile_posts", "member": "a", "expect": ["a"] },
+          { "call": "profile_posts", "member": "b", "expect": ["b"] },
+          { "call": "may_speak", "channel": "c", "member": "a", "expect": true }
+        ]
+      }
+    },
+    {
+      "name": "an exclusive row with an empty end still claims its endpoint",
+      "why": "§5.3 step 2: r1 (from A, to an empty group) was visited first and claimed A; the empty end makes r1 inactive (§5.3 step 3) but does not undo the claim, so r2 (from A, to B) is still set aside and neither grants anything",
+      "config": {
+        "account_id": "acct",
+        "members": { "a": { "id": "a" }, "b": { "id": "b" } },
+        "groups": { "empty": { "id": "empty", "kind": "subsystem", "members": [] } },
+        "types": {
+          "starts": {
+            "id": "starts",
+            "directional": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "starts",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "a" },
+              { "role": "to", "kind": "group", "id": "empty" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          },
+          {
+            "id": "r2",
+            "type_id": "starts",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "a" },
+              { "role": "to", "kind": "member", "id": "b" }
+            ],
+            "created_seq": 2,
+            "link_clock": "000000000002-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } },
+          "exclusive_set_aside": ["r2"]
+        },
+        "queries": [
+          { "call": "profile_posts", "member": "a", "expect": ["a"] },
+          { "call": "profile_posts", "member": "b", "expect": ["b"] }
+        ]
+      }
+    }
+  ]
+}
