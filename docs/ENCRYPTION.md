@@ -140,10 +140,13 @@ contact id is in the clear, but the op ids (UUIDv7) give when each op was made, 
 number and sizes of records and cached files they show how much the account did and when. After
 a move from an older build, a tab that has not been the active tab since keeps its old drafts
 and UI values plain in its own session state, which no other tab can reach, until it is used or
-closed (§4.10). The move begins only once every open page is of the vault's release; a page
-open since before the gate release that the browser kept in its back-forward cache and restores
-after the move runs its old code and can show and write plain data until it reloads, after which
-the next start moves what it wrote (§4.10, "Old-build pages"). An unlocked session or a changed client build can
+closed (§4.10). The move begins only once every open app page answers as the vault's release;
+an older page the barrier cannot see can still run: one kept in the back-forward cache through
+the move and restored (a gate-release page reloads at once; a page open since before the gate
+release runs its old code and can show and write plain data until it reloads; Safari caches
+lock-holding pages, so this applies there too), or, where no service worker can run, a page the
+person did not close. What such a page writes is plain on disk until the next active tab's start
+absorbs it (§4.10, "Old-build pages"). An unlocked session or a changed client build can
 use the keys; the passphrase protects the stored copy, not a running app.
 
 Those steps, without changing an app:
@@ -1565,13 +1568,15 @@ combine. In core, about sixty lines, no dependency.
   none is made from an account, space, member, contact, file or text, and the lookup from a role
   and a name to its storage key is inside the vault (the role table below gives each key):
   - IndexedDB `chorus`: in `kv`, the header under `vault`, the revocation count under `revoke`
-    (*Lock*) and the fixed `v1.…` names of the role table; in `ops`, the op ids; in
+    and the flag `erase-pending` while an erase is unfinished (*Lock*, *Erase*), and the fixed
+    `v1.…` names of the role table; in `ops`, the op ids; in
     `blob_uploads`, opaque file ids.
   - Cache Storage `blobs-v1`: request URLs `/vault/f/<opaque id>`.
   - localStorage: `chorus-v1-drafts`, `chorus-v1-ui`, `chorus-unsaved-ops` (whose list carries
     op ids beside the records), the appearance preferences (theme, accent, text size, so that the
     unlock screen looks right) and flags that carry no id and no text (the install prompt's, the
-    name notice's). sessionStorage: `chorus-v1-drafts` and `chorus-v1-ui`.
+    name notice's), and `chorus-vault`, the marker that a vault release has made a vault here
+    (*Old-build pages*). sessionStorage: `chorus-v1-drafts` and `chorus-v1-ui`.
   - Only during a move from an older build (*Enrolment*): the entries still to move, and the old
     device's record with its key pair until the move ends.
 
@@ -1691,18 +1696,21 @@ combine. In core, about sixty lines, no dependency.
   interleave with them.
   - *A second tab* (a new tab, or any tab while another holds the lock; `ifAvailable` finds it
     held) shows "Chorus is open in another tab. Switch to that tab, or close it, to use Chorus
-    here." and a "Use it here" button. The button first enqueues a request for the lock, then
-    posts `use-here` on the `chorus-active` `BroadcastChannel`, so the release cannot happen
-    before the request is queued. The holder, on `use-here`, locks (*Lock*) and releases; if an
-    erase or a move is running it finishes that first (its screen says so) and then releases. The
-    queued request is granted and that tab asks for the passphrase. A tab granted the lock posts
-    `active`; every other waiting tab then aborts its queued request (`AbortSignal`), so it never
-    becomes active without being asked again, and its button enqueues afresh. The lock is never
-    stolen (`steal` is not used): a holder that doesn't answer (frozen, busy, hung) keeps it, and
-    after 10 s the waiting tab says "The other Chorus tab isn't answering. Switch to it, or close
-    it, to continue here." No page can close or focus another tab; closing it releases the lock.
-    Stealing would let a holder that was frozen go on writing after it lost the lock, which is
-    what this rule removes.
+    here." and a "Use it here" button. A tab granted the lock draws a random holder id and posts
+    `active` with it on the `chorus-active` `BroadcastChannel`, and answers a `who` with it; a
+    waiting tab that has not heard one asks `who`. The button first enqueues a request for the
+    lock, then posts `use-here` naming the holder id it targets, so the release cannot happen
+    before the request is queued and only that holder acts on it. The holder locks (*Lock*) and
+    releases; if an erase or a move is running it finishes that first (its screen says so), then
+    locks and releases. The queued request is granted and that tab asks for the passphrase. A
+    waiting tab aborts its queued request (`AbortSignal`) when it hears `active` from a holder id
+    other than the one it targeted, so it never becomes active without being asked again and a
+    late `active` from the holder it now targets cancels nothing; its button enqueues afresh. The
+    lock is never stolen (`steal` is not used): a holder that doesn't answer (frozen, busy, hung)
+    keeps it, and after 10 s the waiting tab says "The other Chorus tab isn't answering. Switch to
+    it, or close it, to continue here." No page can close or focus another tab; closing it
+    releases the lock. Stealing would let a holder that was frozen go on writing after it lost
+    the lock, which is what this rule removes.
   - *A waiting tab probes again* with `ifAvailable` whenever it gains focus or becomes visible: if
     the lock is free (the active tab closed or crashed, and nobody is queued), it takes it and
     shows the unlock screen.
@@ -1721,7 +1729,9 @@ combine. In core, about sixty lines, no dependency.
     neither does, has no vault at all and cannot seal (the device stays read-only for sealed
     data, as one without `seal1`, §9.1).
 
-  *Unlock.* The tab takes `chorus-active` first, then asks for the passphrase. It derives `KEK`,
+  *Unlock.* The tab takes `chorus-active` first, finishes any pending erase (*Erase*) and absorbs
+  any legacy entry an older page left (*Old-build pages*, "After Finish"), then asks for the
+  passphrase. It derives `KEK`,
   opens `VK` and imports it non-extractable, opens `device.auth` and `device.seal` (under `KEK`)
   and imports them non-extractable, drops `KEK` and zeroes every byte it opened, and opens the
   keyring's secrets as non-extractable handles the same way, reads `revoke` for its leases
@@ -1750,30 +1760,36 @@ combine. In core, about sixty lines, no dependency.
 
   *Lock.* "Lock" is in the account menu (Basic), and "Use it here" in another tab asks for it. The
   **revocation count** is the plain `kv` entry `revoke`, a JSON integer (absent is 0) that only
-  rises and that no erase deletes; every worker generation reads it (§6.2). The active tab:
-  (1) *stops*: no new edits, timers, lease renewals or lease replies; (2) *revokes*: adds one to
-  `revoke` in one IndexedDB transaction and waits for the commit, before anything else reaches the
-  worker or the stores; (3) *drains*: waits for this tab's own handlers and writes already
-  running, and, only if it is unlocked, writes its pending replica state (the snapshot, the
-  journal, drafts) as records; if a write fails it keeps the lock and its keys, says what could
-  not be saved, and offers "Try again" or "Lock anyway" (losing that state, said), renewing no
-  lease meanwhile; (4) posts `lock` to the service worker and closes every notification of this
-  site tagged as opened (`registration.getNotifications()`, §6.2); (5) drops its handles and
-  everything opened by reloading to the unlock screen, which releases `chorus-active` as the page
-  goes. No other tab holds keys or writes, so none has to learn of it. Closing the active tab, or
-  the browser, locks by losing the memory without raising `revoke`; the worker's lease then
-  bounds it (§6.2). The sync socket closes with the lock: the session is in the vault.
+  rises and that no erase deletes; every worker generation reads it (§6.2), and a tab reads it
+  whenever it enters an unlocked state (*Unlock*, a vault made by enrolment or by a move's Make,
+  a new vault after an erase), before it posts any lease. The active tab:
+  (1) *stops*: no new edits, timers, lease renewals or lease replies, and it closes the sync
+  socket; (2) *revokes*: adds one to `revoke` in one IndexedDB transaction and waits for the
+  commit, before anything else reaches the worker or the stores; if the commit fails (a full
+  disk), the tab stays stopped, keeps the lock and its keys, posts no lease, and offers only "Try
+  again"; (3) *drains*: waits for this tab's own handlers and writes already running, and, only if
+  it is unlocked, writes its pending replica state (the snapshot, the journal, drafts) as records;
+  if a write fails it keeps the lock and its keys, says what could not be saved, and offers "Try
+  again" or "Lock anyway" (losing that state, said), renewing no lease meanwhile; (4) posts `lock`
+  to the service worker and closes every notification of this site tagged as opened
+  (`registration.getNotifications()`, §6.2); (5) drops its handles and everything opened by
+  reloading to the unlock screen, which releases `chorus-active` as the page goes. No other tab
+  holds keys or writes, so none has to learn of it. Closing the active tab, or the browser, locks
+  by losing the memory without raising `revoke`; the lease's expiry then bounds it (§6.2).
 
   *Erase* (a sign-out, D-152, or "Forgot the passphrase?") runs in the active tab, holding the
-  lock: steps 1 and 2 as for a lock (the revocation commit is the boundary), step 3 without
-  writing anything, step 4, then it deletes every store except `revoke`, then it releases the
-  lock (reloading to onboarding). A stop after the revocation commit and before the deletion
-  finished leaves a revoked vault: no worker opens anything under it, and the erase runs again at
-  the next start that is asked for it (a signed-out device's erase is repeated, D-152; "Forgot the
-  passphrase?" is chosen again). A new vault is made only by a tab holding the lock, and `revoke`
-  goes on counting across it. Another tab's sessionStorage cannot be reached: its records,
-  encrypted under the erased vault's `VK`, fail their tag under any later vault and are
-  discarded when that tab finds them (*Format*), never read as damage.
+  lock: step 1 as for a lock; step 2 commits `revoke` + 1 and the plain `kv` flag `erase-pending`
+  in one transaction (the boundary); step 3 drains without writing anything, drops the unsent ops
+  in memory and turns off the `pagehide` journal, since everything is being erased; step 4; then
+  it deletes every store except `revoke` and `erase-pending`, and only when every deletion has
+  succeeded it clears `erase-pending` and releases the lock (reloading to onboarding). **Every
+  tab that takes the lock looks for `erase-pending` first** and, if it is set, finishes the erase
+  the same way before any unlock, move, enrolment or lease: a stop anywhere after the commit, with
+  the header and keys still there or some stores deleted, is never opened as a vault. A new vault
+  is made only by a tab holding the lock, after any pending erase has finished, and `revoke` goes
+  on counting across it. Another tab's sessionStorage cannot be reached: its records, encrypted
+  under the erased vault's `VK`, fail their tag under any later vault and are discarded when that
+  tab finds them (*Format*), never read as damage.
 
   What the person sees: "Lock" turns the active tab to the unlock screen; any other tab already
   shows "Chorus is open in another tab", and whichever tab takes the lock next asks the passphrase.
@@ -1868,34 +1884,53 @@ combine. In core, about sixty lines, no dependency.
     (before the modules that read localStorage are imported), takes the shared Web Lock
     `chorus-gate`, holds it for the page's life, and listens on the `chorus-gate`
     `BroadcastChannel`: on `reload` it stops writing and reloads (which keeps the tab's
-    sessionStorage). It writes nothing new. It must be out for at least 30 days before the vault
-    release, so that pages open since before it have, in all likelihood, reloaded.
-  - *The vault release* takes, at the same point of its entry module, the shared Web Lock
-    `chorus-build-vault` (and `chorus-gate`), before any storage access. **The move begins only
-    when every window client of the origin is a vault-release page:** the active tab asks the
-    worker for `clients.matchAll({type: "window", includeUncontrolled: true})` and compares their
-    ids with the client ids of the held `chorus-build-vault` locks in `navigator.locks.query()`;
-    every window client must hold it, and no `chorus-sync` request may exist. Until then it posts
-    `reload` on `chorus-gate` (gate-release pages reload themselves into the vault release) and
-    shows "Reload or close your other Chorus tabs to continue. Reloading keeps their drafts." It
-    checks again every second, before each step's first write and before Finish, pausing if any
-    other page appears; before Finish it also looks for legacy entries again and re-runs Encrypt
-    if any reappeared. A page that holds no lock yet is still a window client, so a page of any
-    build stopped anywhere in its start (frozen between reading its head and asking for
-    `chorus-sync`, say) blocks the move; a vault-release page is counted only once it holds its
-    lock, which it takes before touching storage.
-  - *A simpler rule was not sound:* "no `chorus-sync` request" misses a page before it asks;
-    "every window client" alone, without the gate release, misses the pages a browser keeps in
-    the back-forward cache, which run nothing and are not listed by `clients.matchAll` until
-    restored, and a restored older page runs its old code. A gate-release page holds a Web Lock
-    from its first instant, which keeps it out of the back-forward cache where a browser refuses
-    to cache pages holding locks, and it reloads itself on `reload`.
-  - **What stays exposed, stated:** a page open since before the gate release that a browser
-    keeps in its back-forward cache through the move, then restores, runs its old code: it can
-    show the plain copy it loaded and write plain values until it reloads. Any start after that
-    finds the legacy entries and moves them (Encrypt's rule, which holds after Finish too: a
-    legacy entry is "still to move", never "damaged"), but until then they are plain on disk. The
-    30 days of the gate release make such a page unlikely, not impossible.
+    sessionStorage). On `pageshow` with `persisted` (restored from the back-forward cache) it
+    reads the plain localStorage marker `chorus-vault` synchronously and, if it is set, reloads at
+    once. It writes nothing new. It must be out for at least 30 days before the vault release, so
+    that pages open since before it have, in all likelihood, reloaded.
+  - *The vault release* sets the marker `chorus-vault` before it writes its first vault header
+    (enrolment or a move's Make) and never clears it. Every page of it, active or waiting, answers
+    a **roll call**: on `roll {nonce}` on the `chorus-build` `BroadcastChannel` it posts `here
+    {nonce, page, build: "vault"}`, `page` a random id drawn at its start.
+  - **The move begins only when every app page answers.** The active tab makes sure a service
+    worker is active (it registers `sw.js` and waits for `navigator.serviceWorker.ready`), asks it
+    for `clients.matchAll({type: "window", includeUncontrolled: true})`, keeps the top-level
+    clients whose URL path does not start with `/api/` (everything else on a Chorus server is the
+    app: every other path serves `index.html`; under `/api/` the server serves only JSON and file
+    bytes, which run no script, so such a tab is not an app page and cannot write), posts `roll`
+    with a fresh nonce, and collects answers for 1 s. It proceeds only when the number of distinct
+    answering pages, itself included, equals the number of those clients, and
+    `navigator.locks.query()` shows no `chorus-sync` request. This counts answers instead of
+    comparing a worker's `Client.id` with `LockInfo.clientId`, which the specifications equate but
+    which this design does not rely on. Until it passes, it posts `reload` on `chorus-gate`
+    (gate-release pages reload themselves into the vault release) and shows "Reload or close your
+    other Chorus tabs to continue. Reloading keeps their drafts." It repeats the roll call every
+    second, before each step's first write and before Finish, pausing if it fails; before Finish it
+    also looks for legacy entries again and re-runs Encrypt if any reappeared. A page of an older
+    build, or one frozen anywhere in its start, is a client that does not answer, so it blocks the
+    move; a vault-release page answers once its entry module has run, before it touches storage.
+  - *No service worker:* where none can run (disabled by the browser or a policy, some private
+    modes), the clients cannot be counted. The tab then shows "Close every other Chorus tab and
+    window, then confirm", and proceeds on the person's confirmation, a roll call no other page
+    answered, and no `chorus-sync` request. That rests on the person: an older page they missed is
+    the exposure below.
+  - *After Finish:* a legacy entry found later (written by an older page restored after the move)
+    is absorbed, never read as "damaged": a plain op becomes its `op` record unless one with that
+    id exists (then the plain copy is deleted); a plain upload becomes an `upload` record; old
+    drafts and UI values merge as in sessionStorage below, and old settings fill only keys
+    `v1.settings` lacks; stale legacy `kv` singletons (`device`, `meta`, `hlc`, `snapshot`) and old
+    cached files are deleted, never written over a `v1.` record. The active tab does this at its
+    start, after any pending erase.
+  - **What stays exposed, stated:** an older page the barrier cannot see. That is a page kept in
+    the back-forward cache through the move (`clients.matchAll` does not list it, and it cannot
+    answer) and then restored: a gate-release page reloads at its `pageshow`, so at most what it
+    writes before that handler runs; a page open since before the gate release runs its old code
+    and can show the plain copy it loaded and write plain values until it reloads. Safari keeps
+    pages that hold Web Locks in its back-forward cache, so there the gate release's lock does not
+    keep its pages out, and the `pageshow` reload is what covers them. Without a service worker,
+    any page the person did not close. Whatever such a page writes is plain on disk until the
+    next active tab's start absorbs it. The 30 days of the gate release make a pre-gate page
+    unlikely, not impossible.
 
   sessionStorage belongs to one tab, and a page can reach only its own, so the move finishes the
   shared stores and the moving tab's sessionStorage, not every tab's. **A tab moves its own
@@ -1905,19 +1940,19 @@ combine. In core, about sixty lines, no dependency.
   leaves both and the next activation repeats it):
   - `ui.session` keeps the value its record already holds for a key and takes the old value only
     for a key it lacks;
-  - `drafts.session`: an old draft whose context key is absent goes in under that key; one equal
-    to the value there adds nothing; one that differs is added as a second draft under
-    `<context key>~<h>`, `h` the b64 of the first 6 bytes of SHA-256 of the old draft's UTF-8 JSON,
-    so that repeating the merge after a stop finds that key and adds nothing again. The composer
-    of that context shows such a draft as "An earlier draft from before the update", to restore
-    or discard.
+  - `drafts.session`: an old draft whose context key is absent goes in under that key; one whose
+    value equals the value under that key or under any `<context key>~…` key adds nothing
+    (compared as values, not by a hash); one that differs from all of them is added under
+    `<context key>~<h>`, `h` the b64 of the first 6 bytes of SHA-256 of its UTF-8 JSON, with `-2`,
+    `-3`, … appended if that key already holds a different value. The composer of that context
+    shows such a draft as "An earlier draft from before the update", to restore or discard.
 
   A tab that is not active touches nothing, its legacy values included. **What stays exposed:**
   the sessionStorage of a tab reloaded from an older build that has not been the active tab since
   (or a tab kept in session restore) keeps its old drafts and UI values plain until that tab is
   used or closed (closing discards it, except what session restore keeps); a stolen profile that
   holds the browser's saved session state holds them. That is that tab's unsent drafts and UI
-  choices (chat folder, collapsed groups), beside the back-forward-cache case above.
+  choices (chat folder, collapsed groups), beside the older-page case above.
 
   What the old device wrote and never sent goes out under the new one (CLIENTS §4.1). At 100 000
   ops step 2 is about 1.5 s of encryption on a PC, plus the writes. Then the device goes on as the
@@ -2657,48 +2692,55 @@ associated data binds.
   lease does: a page cannot terminate a worker. The lease stays, with one active tab, because
   pushes must still open words while the active tab is in the background or just closed, and
   because the worker runs on its own and needs a bound when the tab goes without telling it.
-  - *The lease.* The active tab, and only it, posts the worker `{type: "vault-lease", keys, ms,
+  - *The lease.* The active tab, and only it, posts the worker `{type: "vault-lease", keys, until,
     n}`: `keys` the non-extractable handles of the keyring keys that open notification envelopes
-    and cards (never `VK`, the device key or the session), `ms` at most 300 000, `n` the
-    revocation count (`kv` `revoke`, §4.10, *Lock*) the tab read after it unlocked. The worker
-    sets the lease's end to its own clock's now plus `ms`, keeps the handles in memory only, and
-    remembers the sending client's id (for a notification click, §4.10). The active tab renews it
-    every 60 s (background-tab timers may stretch that to about a minute; five minutes covers
-    it). A lease is **live** while it is not past its end and `revoke` in IndexedDB is not above
-    its `n`.
+    and cards (never `VK`, the device key or the session), `until` the tab's own `Date.now()` plus
+    at most 300 000 ms, `n` the revocation count (`kv` `revoke`, §4.10, *Lock*) the tab read when
+    it entered its unlocked state. The worker refuses a lease without `n`, or whose `n` is not
+    `revoke`'s current value, or whose `until` is more than 300 000 ms after its own clock's now;
+    it keeps the handles in memory only, ends the lease at `until`, and remembers the sending
+    client's id (for a notification click, §4.10). The active tab renews it every 60 s
+    (background-tab timers may stretch that to about a minute; five minutes covers it). A lease
+    is **live** while the worker's clock is before `until` and `revoke` in IndexedDB equals its
+    `n`. Because `until` is set by the tab when it sends, a renewal delivered late after the tab
+    died still ends 5 minutes after it was sent; tab and worker read the same system clock.
   - *Why a durable count:* a `lock` message reaches only the worker the tab posts to. An update
     (`skipWaiting()`, `clients.claim()`) can replace that worker while the old one is still
     finishing a push event, and the old one never gets the message; and posting is not handling,
     so a push can be handled after an erase's deletion and before the `lock` message. Every worker
     generation reads the same IndexedDB, so `revoke` stops them all, and its commit, before
     anything else of a lock or an erase, is the boundary.
-  - *A push.* The worker reads `revoke` (1) before opening: the lease live, it opens the
-    envelopes and cards as before; (2) after opening and before showing: still live, it shows the
-    words in a notification tagged `opened:<n>`, storing nothing; otherwise it drops the words and
-    the handles and shows the generic line instead; (3) when `showNotification` has resolved:
-    revoked since, it closes that notification and shows the generic line. With no live lease it
-    asks the window clients for one (`postMessage`) and waits at most 1 s; the active tab, if
-    unlocked, answers. With none, it shows a generic line ("New message", "Switched", "New post")
-    with only plain account details (§2.3).
-  - *The bound, stated.* After a lock's or an erase's revocation commit, no worker of any
-    generation starts opening a push (check 1), and none shows words it opened before (check 2),
-    except a push whose check 2 ran before the commit: its words can be on screen from the moment
-    they are shown until its check 3, which follows `showNotification`'s resolution at once, or
-    until the locking tab's close (§4.10, *Lock* step 4) if it was already shown then, whichever
-    comes first. If the browser ends that worker between showing and check 3, and the notification
-    appeared after the locking tab's close, it stays until the next Chorus page starts: every
-    page, at its start and whether or not it gets the lock, closes the notifications tagged
-    `opened:<n>` with `n` below `revoke`. What the system did with a notification while it was
-    shown (read on a lock screen, mirrored to a watch) cannot be undone.
+  - *A push.* Each opened notification is tagged `opened:<n>:<id>`, `id` the push's own id (or a
+    random one), so two never replace each other and a worker finds its own. The worker reads
+    `revoke` (1) before opening: the lease live, it opens the envelopes and cards as before; (2)
+    after opening and before showing: still live, it shows the words, storing nothing; otherwise
+    it drops the words and the handles and shows the generic line instead; (3) when
+    `showNotification` has resolved: revoked since, it closes the notification with its own tag
+    and shows the generic line. With no live lease it asks the window clients for one
+    (`postMessage`) and waits at most 1 s; the active tab, if unlocked, answers. With none, it
+    shows a generic line ("New message", "Switched", "New post") with only plain account details
+    (§2.3).
+  - *The bounds, stated exactly.* **What a revocation commit stops is display, not decryption.**
+    A worker whose check 1 ran before the commit can still be decrypting, or start or finish
+    decrypting, after it: the words then exist in that worker's memory, as in any running app's
+    (§1.3), and are dropped at check 2. No words reach the screen from a push whose check 2 runs
+    after the commit. A push whose check 2 ran before the commit can have its words on screen from
+    the moment they are shown until its check 3, which follows `showNotification`'s resolution
+    at once, or until the locking tab's close (§4.10, *Lock* step 4) if it was already shown then,
+    whichever comes first. If the browser ends that worker between showing and check 3, and the
+    notification appeared after the locking tab's close, it stays until the next Chorus page
+    starts: every page, at its start and whether or not it gets the lock, closes the
+    notifications whose tag `opened:<n>:<id>` has an `n` below `revoke`. Without a lock (the tab
+    closed or crashed), a lease stays usable until its `until`: at most 5 minutes after the tab
+    sent its last renewal. What the system did with a notification while it was shown (read on a
+    lock screen, mirrored to a watch) cannot be undone.
   - *Ending it.* The worker drops the handles on a `lock` message (and closes the notifications
-    it showed with opened words), at the first event after the lease's end or after `revoke`
-    rose, and when it is restarted (memory only). It is never asked to stop and never assumed
-    stopped. A tab that closed or crashed without a lock (closing sends nothing, and `revoke` does
-    not rise) leaves the lease to its end: 5 minutes after the last renewal.
+    it showed with opened words), at the first event after `until` or after `revoke` changed, and
+    when it is restarted (memory only). It is never asked to stop and never assumed stopped.
     A busy or stuck worker's memory holds the handles until the browser ends it, as any running
     app's memory holds its keys (§1.3).
-  - Worker decryption, the lease's end, revocation and the generic fallback share `push.json`
-    vectors.
+  - Worker decryption, the lease's `until`, revocation, the tags and the generic fallback share
+    `push.json` vectors.
 - A payload over the push limit (3000 bytes, FCM 2700) drops `text`; the device fetches the item
   (`GET /messages/{id}`, sealed) and opens it.
 - The inbox (`GET /notifications`) renders the same way.
