@@ -99,6 +99,22 @@ fn named(conn: &Connection, account: &str, table: &str, filters: &[String]) -> R
 /// search finds; `tz` (minutes east of UTC) places dates. The older `in`/`from`/`has`/`before`/
 /// `after` parameters still narrow it (`before`/`after` in epoch ms, exclusive).
 pub fn messages(conn: &Connection, principal: &Principal, query: &MessageQuery) -> Result<Value, DataError> {
+    messages_with(conn, principal, query, false)
+}
+
+/// The shape this route used before D9: every match fetched, visibility-filtered and sorted before
+/// the `LIMIT`. Kept as the reference `tests/search_scale.rs` compares the route's page against; no
+/// route calls it.
+pub fn messages_reference(conn: &Connection, principal: &Principal, query: &MessageQuery) -> Result<Value, DataError> {
+    messages_with(conn, principal, query, true)
+}
+
+fn messages_with(
+    conn: &Connection,
+    principal: &Principal,
+    query: &MessageQuery,
+    reference: bool,
+) -> Result<Value, DataError> {
     // All callers get the current view. `current` remains accepted for older/newer clients,
     // but false must never be a way around the front/permission guard.
     let current_query = MessageQuery { current: true, ..query.clone() };
@@ -187,35 +203,90 @@ pub fn messages(conn: &Connection, principal: &Principal, query: &MessageQuery) 
          ORDER BY score,occurred_at DESC,id DESC LIMIT ?12"
     );
     let list = |ids: &[String], asked: bool| asked.then(|| serde_json::to_string(ids).unwrap_or_default());
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(
-        params![
-            fts,
-            principal.account_id,
-            list(&channels, !parsed.channels.is_empty()),
-            list(&authors, !parsed.from.is_empty()),
-            before,
-            after,
-            parsed.pinned,
-            !principal.is_device(),
-            cursor.as_ref().map(|c| c.score),
-            cursor.as_ref().map(|c| c.occurred_at),
-            cursor.as_ref().map(|c| c.id.as_str()),
-            (limit + 1) as i64,
-            query.channel_id,
-            allowed_channels,
-            front,
-            cutoffs,
-        ],
-        |r| Ok((json!({"id":r.get::<_,String>(0)?,"occurred_at":r.get::<_,i64>(1)?}), 0.0)),
+    let (channels_json, authors_json) =
+        (list(&channels, !parsed.channels.is_empty()), list(&authors, !parsed.from.is_empty()));
+    let (cursor_score, cursor_at, cursor_id) = match &cursor {
+        Some(c) => (Some(c.score), Some(c.occurred_at), Some(c.id.clone())),
+        None => (None, None, None),
+    };
+    let page = (limit + 1) as i64;
+    let is_token = !principal.is_device();
+    let args: Vec<&dyn rusqlite::ToSql> = vec![
+        &fts,
+        &principal.account_id,
+        &channels_json,
+        &authors_json,
+        &before,
+        &after,
+        &parsed.pinned,
+        &is_token,
+        &cursor_score,
+        &cursor_at,
+        &cursor_id,
+        &page,
+        &query.channel_id,
+        &allowed_channels,
+        &front,
+        &cutoffs,
+    ];
+    // The walk: the newest messages of the reader's own channels, through `message_time`, each
+    // tested against the full-text index by rowid; the expensive visibility predicate then runs on
+    // the window. FTS5 cannot seek by rowid for a prefix term (D9 measured 55 ms per candidate for
+    // `"people"*` against 0.06 ms for `"people"`), so when the query is one prefix term its plain
+    // form is tried first: a plain match implies the prefix match, so `plain OR exact` is exactly
+    // the exact query and the exact test only runs for candidates the plain one does not admit.
+    let exact = "EXISTS (SELECT 1 FROM message_fts WHERE message_fts MATCH ?1 AND message_fts.rowid = m.rowid)";
+    let plain = plain_term(&fts);
+    let match_cond = if fts.is_none() {
+        // no words: every candidate is a match (the old shape's `?1 IS NULL`)
+        "1".to_string()
+    } else {
+        match &plain {
+            Some(_) => format!(
+                "(EXISTS (SELECT 1 FROM message_fts WHERE message_fts MATCH ?17 AND message_fts.rowid = m.rowid) OR {exact})"
+            ),
+            None => exact.to_string(),
+        }
+    };
+    let bound = page + 32;
+    let walk_sql = format!(
+        "WITH cheap AS (
+           SELECT m.rowid AS rid, m.id AS mid, m.occurred_at AS at
+           FROM message m INDEXED BY message_time
+           JOIN channel c ON c.id = m.channel_id
+           WHERE m.deleted_at IS NULL AND c.deleted_at IS NULL
+             AND m.channel_id IN (SELECT value FROM json_each(?14))
+             AND (?13 IS NULL OR c.id=?13)
+             AND (?3 IS NULL OR c.id IN (SELECT value FROM json_each(?3)))
+             AND (?5 IS NULL OR m.occurred_at<?5)
+             AND (?6 IS NULL OR m.occurred_at>=?6)
+             AND (?7 = 0 OR m.pinned_at IS NOT NULL)
+             AND (?9 IS NULL OR 0.0 > ?9 OR (0.0 = ?9 AND
+                   (m.occurred_at < ?10 OR (m.occurred_at = ?10 AND m.id < ?11))))
+             AND {match_cond}
+           ORDER BY m.occurred_at DESC, m.id DESC LIMIT {bound})
+         SELECT ch.mid, ch.at, 0.0 AS score FROM cheap ch JOIN message m ON m.id = ch.mid
+         WHERE ({visible})
+           AND (?4 IS NULL OR EXISTS (SELECT 1 FROM
+                     (SELECT member_id FROM message_author WHERE message_id=m.id
+                      UNION SELECT member_id FROM message_segment_author WHERE message_id=m.id) ma
+                     WHERE ma.member_id IN (SELECT value FROM json_each(?4)))){has}
+         ORDER BY ch.at DESC, ch.mid DESC LIMIT ?12"
     );
-    let rows = match rows {
-        Ok(rows) => rows,
-        Err(rusqlite::Error::SqliteFailure(_, _)) => return Err(DataError::Bad("invalid search query".into())),
-        Err(error) => return Err(error.into()),
+    let mut walk_args = args.clone();
+    if plain.is_some() {
+        walk_args.push(&plain);
+    }
+    let rows = if reference {
+        run_page(conn, &sql, &args)?
+    } else {
+        // Author and `has:` filters stay on the whole-match shape: the walk's window would often
+        // fall short of a page and pay for both.
+        let filtered = !parsed.from.is_empty() || !parsed.has.is_empty();
+        fast_page(conn, &sql, &walk_sql, &fts, &plain, filtered, &args, &walk_args, limit)?
     };
     // Visibility already ran inside SQL, before the bounded result set is materialized/sorted.
-    let mut rows = rows.collect::<Result<Vec<_>, _>>()?;
+    let mut rows = rows;
     let next_cursor = if rows.len() > limit {
         rows.truncate(limit);
         let (last, score) = rows.last().expect("a paged search has a last row");
@@ -249,6 +320,70 @@ pub fn messages(conn: &Connection, principal: &Principal, query: &MessageQuery) 
         }
     }
     Ok(json!({"items":items,"next_cursor":next_cursor}))
+}
+
+/// The plain form of a single-term prefix query (`"people"*` -> `"people"`), which FTS5 can test
+/// by rowid cheaply; `None` for anything else, so the exact expression is used alone.
+fn plain_term(fts: &Option<String>) -> Option<String> {
+    let f = fts.as_deref()?;
+    let inner = f.strip_prefix('"')?.strip_suffix("\"*")?;
+    if inner.is_empty() || !inner.chars().all(char::is_alphanumeric) {
+        return None;
+    }
+    Some(format!("\"{inner}\""))
+}
+
+/// One page of search rows: `(item, score)`; both shapes select the constant `0.0` as the score, so
+/// the order is `occurred_at DESC, id DESC` whichever shape runs.
+fn run_page(conn: &Connection, sql: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<(Value, f64)>, DataError> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows =
+        stmt.query_map(args, |r| Ok((json!({"id": r.get::<_, String>(0)?, "occurred_at": r.get::<_, i64>(1)?}), 0.0)));
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(rusqlite::Error::SqliteFailure(_, _)) => return Err(DataError::Bad("invalid search query".into())),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Do at least `n` messages match `fts`? A bounded probe (at most `n + 1` rowids).
+fn fts_matches_at_least(conn: &Connection, fts: &str, n: i64) -> anyhow::Result<bool> {
+    let count: i64 = conn
+        .prepare_cached("SELECT count(*) FROM (SELECT rowid FROM message_fts WHERE message_fts MATCH ?1 LIMIT ?2)")?
+        .query_row(params![fts, n + 1], |r| r.get(0))?;
+    Ok(count > n)
+}
+
+/// The page from the walk when the query has many matches, else from the whole-match query. Both
+/// return the same rows in the same order; a window that does not fill the page falls back to the
+/// whole-match query, so the worst case is the shape this route had before D9.
+#[allow(clippy::too_many_arguments)]
+fn fast_page(
+    conn: &Connection,
+    whole: &str,
+    walk: &str,
+    fts: &Option<String>,
+    plain: &Option<String>,
+    filtered: bool,
+    args: &[&dyn rusqlite::ToSql],
+    walk_args: &[&dyn rusqlite::ToSql],
+    limit: usize,
+) -> Result<Vec<(Value, f64)>, DataError> {
+    let many = !filtered
+        && match fts {
+            Some(f) => fts_matches_at_least(conn, f, 4_000)?,
+            // a filter-only search (no words) has no match count to bound it: the walk is the point
+            None => true,
+        };
+    if many {
+        let rows = run_page(conn, walk, walk_args)?;
+        if rows.len() > limit {
+            return Ok(rows);
+        }
+    }
+    let _ = plain;
+    run_page(conn, whole, args)
 }
 
 /// One history message for a jump target that is no longer in the device's local replica.
