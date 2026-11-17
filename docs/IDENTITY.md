@@ -1317,8 +1317,8 @@ v2 entries, so its switching arrives with I6 (it can be defined from I5).
 ```json
 {"form": "member",
  "parts": [{"member_id": "…", "share_pm": 600}, {"member_id": "…"}],
- "audience": "narrow",
- "alerts": "tighten",
+ "audience": "widen",
+ "alerts": "loosen",
  "on_overlap": "ask",
  "since_at": null}
 ```
@@ -1326,8 +1326,19 @@ v2 entries, so its switching arrives with I6 (it can be defined from I5).
 - `share_pm`: per-mille integers (no floats, so every platform agrees). Missing shares split what
   is left evenly; the remainder of the integer division goes to the first missing part in order.
   None given → even split (owner's default).
-- `audience` `narrow` (default) or `widen`; `alerts` `tighten` (default) or `loosen`. Both default to
-  the stricter side: everything new starts "only us" (R08).
+- `audience` `widen` (default) or `narrow`; `alerts` `loosen` (default) or `tighten` (D-269,
+  owner: a new blend's audience and permissions are the union of its parts'). The device always
+  writes both fields; a composition missing one reads it as the default. The defaults are a
+  deliberate exception to "everything new starts only us" (R08, §10.1 invariant 1), bounded as
+  that invariant now says: a widened blend reaches only viewers who may already see one of its
+  parts (or X itself), only through its identity release (§6.4), and the follower's ceiling
+  still caps every announcement (D-115). I read "permissions" as the announce policy, so
+  `loosen` is the default with `widen`; "narrow and tighten remain choices" in D-269 says the same.
+- **The editor warns** while a composition is `widen` or `loosen`, before saving and on the
+  blend's sheet: "Anyone who may see Moss or Wren will be able to see Ember-glow, and Ember-glow
+  is announced as widely as the widest of them (within each follower's limits)", with the
+  viewers or buckets it adds over X's own audience, and a one-tap "Narrow to who may see all of
+  them" (`narrow` + `tighten`).
 - `on_overlap`: `ask` (default), `take_out`, `keep` (§6.3).
 - `since_at`: a **semantic** change sets it to now; a **technical** change keeps the previous one,
   rewriting that period. The composition at time t is, among X's composition ops with
@@ -1423,8 +1434,8 @@ nesting depth of the account's limit.
 A friend who may see X but not its parts sees X like any member (interview): no sign it is a blend,
 no part count, no "with someone". `composition` never appears in a view, card, profile, directory,
 notification, history, stat, export of another account, feed or SSE event (privacy case a57). With
-`widen`, a viewer who may see a part but not X's own audience sees X after the permitted release:
-the person chose that. Before release, no directory count, card grant or response validator changes.
+`widen` (the default since D-269; the editor warned, §6.2), a viewer who may see a part but not
+X's own audience sees X after the permitted release. Before release, no directory count, card grant or response validator changes.
 
 ### 6.8 Acting
 
@@ -2013,7 +2024,7 @@ through the real ingest and read paths; a passing attack is a hole. Track E took
 
 | # | Invariant (plan §4.10) | Case | Slice |
 | --- | --- | --- | --- |
-| 1 | **Everything new starts "only us"**: each identity record written with its defaults (relation row, Contains row, composition, heir card, announcement, stuck, view rule) gives a follower, a friend, a space member and a stranger no view, card, profile part, notification, history, stat or export row they didn't get before | a47 | I1, extended each slice |
+| 1 | **Everything new starts "only us"**: each identity record written with its defaults (relation row, Contains row, heir card, announcement, stuck, view rule) gives a follower, a friend, a space member and a stranger no view, card, profile part, notification, history, stat or export row they didn't get before. **The one exception is a blend's composition** (D-269: widen and loosen by default): a viewer may gain X, as an ordinary member, only if they may already see X's own audience or one of its parts, only at X's identity release (§6.4, §10.2), within their ceiling, and never a part, a part count or `composition` itself (invariant 11) | a47 | I1, extended each slice |
 | 2 | **Hidden ends hide the relation**: relationships, a subsystem's listed posts and heir cards reach a viewer only if the row's audience reaches them and every end is visible to them | a48 | I1, I3, I4 |
 | 3 | **Our own expansion stays ours**: `shown` and `present` edges and Contains switches never change a follower view, space front view, notification or author card | a49 | I1 |
 | 4 | **Old devices can't write**: a device below the account's level is refused `upgrade_required` on every push except read marks and its own device prefs, and keeps receiving | a50 | I2 |
@@ -2024,7 +2035,7 @@ through the real ingest and read paths; a passing attack is a hole. Track E took
 | 9 | **Relations are enforced**: an overseer or an excluded member can't speak in a D-098 chat; no `member_dm` ping while an excluded member is here; the other account can't learn our exclusions | a55 | I4 |
 | 10 | **Changes re-judge pending reveals** (§10.2): stricter → later, smaller or silent | a56 | I3, I4, I5 |
 | 11 | **A blend is an ordinary member** to a friend who may see it but not its parts: no surface names, counts or hints at the parts; `composition` never leaves | a57 | I5 |
-| 12 | **Loosen and widen stay inside the ceiling**; narrowing a part narrows the blend for everything pending | a58 | I5 |
+| 12 | **Loosen and widen stay inside the ceiling**, default or chosen (D-269); narrowing a part narrows the blend for everything pending | a58 | I5 |
 | 13 | **Frontstuck only at reveals**, to those who may see that member and layer; `lock` never leaves | a59 | I6 |
 | 14 | **Several layers reveal only granted layers** (D-084), one entry per subject; annotations never leave | a60 | I6 |
 | 15 | **Layer following from a private front** exposes no source id, name, configuration or raw history (NOTIFICATIONS §3's grant rule) | a61 | I6 |
@@ -2310,7 +2321,8 @@ groups claims neither group's member key and does not set either containment asi
 ### 12.3 R04: a blend that is its own member
 
 - **X** "Ember-glow", `composition {form: member, parts: [{Moss, share_pm: 600}, {Wren, share_pm:
-  400}], audience: narrow, alerts: tighten, on_overlap: ask}`; X's own `visibility` followers,
+  400}], audience: narrow, alerts: tighten, on_overlap: ask}` (chosen; a new blend defaults to
+  widen and loosen, D-269, the last row); X's own `visibility` followers,
   `notify_policy.announce` everyone.
 - **Moss**: visibility followers, announce everyone. **Wren**: visibility `buckets [close]`, announce
   `buckets [close]`, `extra_delay_range` 600–1200 s.
@@ -2325,7 +2337,7 @@ groups claims neither group's member key and does not set either containment asi
 | What F2 learns | nothing (X isn't announced to F2; Moss's leaving isn't announced by default) |
 | X in front 14:00–16:00 | recorded: X 120 min; attributed: Moss 72, Wren 48 |
 | Same, but Keep both | attributed: Moss 120 (counted once), Wren 48 |
-| With `alerts: loosen`, `audience: widen` | announce everyone, no extra delay in new policy; F2 may open X's profile only after its new fact release, and hears a switch ping only if an eligible switch reveal survives; a widening alone is silent |
+| With the defaults `alerts: loosen`, `audience: widen` (D-269) | announce everyone, no extra delay in new policy; F2 may open X's profile only after its new fact release, and hears a switch ping only if an eligible switch reveal survives; a widening alone is silent |
 
 The delay lower bounds above also include server acceptance and previously pending floors.
 The widen/loosen edit cannot shorten an already queued reveal. Once opened, F1/F2 see only X's
@@ -2472,7 +2484,7 @@ what the agent chose. D-163 lets the work proceed on these until the owner says 
 | D-187 | **What reads through a remap (2026-11-15; IDENTITY §4.4–§4.9).** Chat lists, exclusions, relation ends, composition parts, group effects, member lists, sticky speakers, notification rules (as a fallback) and single-heir post alerts read through lineage (mapping confers access, with a warning); authorship, mentions, reactions, votes and read marks read as records under `past`; claimed handles stay reserved (D-146) unless an entry passes them; profile parts, states, follows and permissions never move. A maintainer takes chats, lists, speakers and rules, never relations; without one a D-098 chat whose kept members all ended closes for us without touching `member_ids`, with a "<Member> is no longer present" derived notice, released externally only with the identity revision. A remap sends nothing; a fronting member's remap reaches followers only at a reveal (D-159's timing); other accounts see heirs through dated, composed Record selectors delivered at the reveal only where every endpoint and mapping is shared/visible; reversal replaces their released manifest. Open polls are recounted from partitions of Record-resolved ballots (merged = component's greatest HLC/op-id ballot); external partitions use only released visible mappings; closed polls stay final (D-136). Settles D-161's note on converging votes. *The agent's proposal, for the owner to confirm.* | Owner (R02, R08); claude-opus-5.5 (I0) |
 | D-188 | **Relations with effects (2026-11-15; IDENTITY §5.1–§5.5, §5.8; owner, R03).** Relation types gain arity, directional, reciprocal, transitive and exclusive flags, a priority, allowed end kinds and one field per effect; relationships gain n-ary ends with roles (members, groups, blend states), time bounds, a presence condition, uncertainty, a priority and per-row effect overrides. Per ordered pair and effect the highest-priority row that sets that direction decides; paths may use any number of transitive edges and at most one other. Uncertain rows keep their effects, with an editor warning (D-261, owner, replacing the agent's "no effects"). Effects apply inside the account only; relations to other accounts stay descriptive. `one_shown` is a per-type setting with scopes fronts, our lists and other accounts (owner, interview); for other accounts it is judged from what each was revealed, else a lead half among eligible visible ends, with no influence from private rows or hidden ends. Exclusivity greedily reserves unexpanded (kind,id) endpoints in creation order before group/state expansion; lower rows never unhide a suppressed member. Semantic changes end a row and start a new one, optionally announced as a Journal post (default only us); technical changes edit in place. Shipped editable templates: Duality, Equivalent, Overseer, Contains, with the values of IDENTITY §5.4. The server enforces them wherever it already decides by member (D-098 speaking, pings, current-front search, follower and space views, profiles, tallies). *Flag semantics and template values are the agent's proposal.* | Owner (R03); claude-opus-5.5 (I0) |
 | D-189 | **Chat exclusions (2026-11-15; IDENTITY §5.7; owner, R01's Chat Xa).** `chat_exclude:<channel>` is an account pref listing our members a chat is closed to; read through lineage and closed under `inseparable`. An exclusion beats any inclusion: the chat is hidden while an excluded member is here (recorded presence), whoever else is, and Read as doesn't bypass it. Hard in D-098 chats (the server leaves excluded members out of the speakers, pings and search); soft elsewhere. The other account never learns it. *Storage and the hard/soft split are the agent's proposal.* | Owner (R01); claude-opus-5.5 (I0) |
-| D-190 | **Blends (2026-11-15; IDENTITY §6; owner, R04).** One `composition` (form, parts with per-mille shares, narrow/widen, tighten/loosen, on-overlap, `since_at`) defines the three forms: a member that is its own someone, a reusable blend state shared by its parts' entries (`blend_id`, switched from I6, which brings v2 entries), and a preset. Switching a blend in beside a part asks "Take them out?" with "don't ask again" and refuses nothing (owner, interview). The server evaluates, per viewer and at each reveal, the blend's profile audience (narrow: its own and every part's; widen: its own or any part's) and its announce policy (tighten: the meet; loosen: the join; leaving and extra delays likewise), and the follower's ceiling still bounds it. Recorded time stays per subject; attributed time splits a blend's time by share, counting a member present beside it once and stopping nested traversal at any directly present composite. Audience widening waits for the common identity release, even on directories/profiles. A blend never acts beside its parts (the composer keeps it alone). Others see an ordinary member (owner, interview): `composition` never leaves the account. Defaults narrow and tighten. *Shares as integers, the evaluation and the composer rule are the agent's proposal.* | Owner (R04, R08); claude-opus-5.5 (I0) |
+| D-190 | **Blends (2026-11-15; IDENTITY §6; owner, R04).** One `composition` (form, parts with per-mille shares, narrow/widen, tighten/loosen (widen and loosen by default with an editor warning, D-269), on-overlap, `since_at`) defines the three forms: a member that is its own someone, a reusable blend state shared by its parts' entries (`blend_id`, switched from I6, which brings v2 entries), and a preset. Switching a blend in beside a part asks "Take them out?" with "don't ask again" and refuses nothing (owner, interview). The server evaluates, per viewer and at each reveal, the blend's profile audience (narrow: its own and every part's; widen: its own or any part's) and its announce policy (tighten: the meet; loosen: the join; leaving and extra delays likewise), and the follower's ceiling still bounds it. Recorded time stays per subject; attributed time splits a blend's time by share, counting a member present beside it once and stopping nested traversal at any directly present composite. Audience widening waits for the common identity release, even on directories/profiles. A blend never acts beside its parts (the composer keeps it alone). Others see an ordinary member (owner, interview): `composition` never leaves the account. Defaults narrow and tighten. *Shares as integers, the evaluation and the composer rule are the agent's proposal.* | Owner (R04, R08); claude-opus-5.5 (I0) |
 | D-191 | **Several layers in one front (2026-11-15; IDENTITY §7.1–§7.2, §7.5–§7.7; owner, R01).** `front.change` v2: an entry holds `layer_ids` (its first kept as `layer_id` for upgraded shape adapters; old cores skip v2 events), several or no primaries, a sealed annotation and a `blend_id`; v2 Add and Remove add or take away layers, so changing one layer leaves the others alone; Replace resets the whole front except locked layers. Layers can follow layers across fronts (`front.define follow_layers`), with overrides and Resume per layer and front-level following taking precedence; links survive renames and deleting an end warns. Time in a front counts once per member across layers. No screen calls a front state invalid; non-standard states get a note. Follower views keep one entry per subject in the first layer both selected for notifications and granted (D-084), with no metadata from excluded contributions. Mixed following, canonical assembly, per-layer baseline copies and unavailable-purpose exclusions follow §7.5. *Shapes and the follower-view rule are the agent's proposal.* | Owner (R01); claude-opus-5.5 (I0) |
 | D-192 | **Front locks and frontstuck (2026-11-15; IDENTITY §7.3–§7.4; owner, R01).** `front.lock {subject, layer, strength: none/lock/stuck}`, LWW per key. In every replica's fold, a live change that would take away a locked (subject, layer) without `break_locks`, or a stuck one without `break_stuck`, leaves it in place and lists that part as held. History corrections, Resume, following and Undo are never guarded. Remove asks first and then sends the flag; "Break front locks" and "Break frontstuck" sit in the Switch menu while they apply. A lock stays on our devices; stuck is part of the status, shown on a follower's or space's entry only at a reveal timed like member states (D-159). *Fold rule and timing are the agent's proposal; lock private and stuck visible was the agent's reading, kept.* | Owner (R01); claude-opus-5.5 (I0) |
 | D-193 | **The front widget cycles fronts and layers (2026-11-15; IDENTITY §7.8; owner, R01).** An option of the F3.8 front widget (off by default): ‹ › cycle fronts; tapping a member row moves their layer outward and back; nothing is written until five seconds pass without a tap, then one undoable transaction; locked rows can't be changed from the widget; Switch opens the switch sheet. Timed with `goAsync` plus a WorkManager fallback that records the last tap's time. The quick-switch widget keeps D-013 and D-014. *The agent's proposal, for the owner to confirm.* | Owner (R01); claude-opus-5.5 (I0) |
@@ -2572,7 +2584,9 @@ Each with the default this design is built for, until the owner says otherwise.
 19. **Heir cards** extend E4's card keys and paths; if I3 comes first, dated released selector
     manifests ride on today's author-card views, after E3. Alternative: require E4 before I3.
 20. **Contains cycles** are allowed only from Advanced; Basic keeps refusing them.
-21. **Blends default** to narrow and tighten.
+21. **Decided (D-269):** a new blend defaults to `widen` and `loosen` (the union of its parts'
+    audiences and announce policies), with an editor warning; narrow and tighten remain choices.
+    Invariant 1 names it as its one bounded exception (§6.2, §6.7, §10.1, §12.3).
 22. **Transitive paths** may include at most one edge of a non-transitive type (overseers apply
     once). Alternative: non-transitive edges only from someone directly here.
 23. **External `one_shown`** runs only for a relation the viewer may see with every end visible;
