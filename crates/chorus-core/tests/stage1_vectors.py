@@ -55,10 +55,12 @@ def lpt(s):
     return lp(s.encode())
 
 
-def ls(xs):
+def ls(xs, sort=True):
     # §4.9's "sorted" is bytewise ascending: the UTF-8 encoding's bytes, which for valid text is
-    # the code points' order (a `str` sort would be too, but the rule is the bytes)
-    xs = sorted(xs, key=lambda s: s.encode())
+    # the code points' order (a `str` sort would be too, but the rule is the bytes). Where the
+    # document says the record's own order (`revoked`), the caller's list goes in as given.
+    if sort:
+        xs = sorted(xs, key=lambda s: s.encode())
     return u16(len(xs)) + b"".join(lpt(x) for x in xs)
 
 
@@ -228,8 +230,11 @@ def root_fields(rec):
         unb64(rec["sign_spki"])) + lpt(rec["reason"]) + lpt(rec["at"])
 
 
-def root_mac(rec, kmac, roster, revoked):
-    tail = u16(len(roster)) + b"".join(lpt(to) + lpt(kid) for to, kid in roster) + ls(revoked)
+def root_mac(rec, kmac, roster, revoked, below=None):
+    """§4.9's `root` MAC: the fields, the roster and `revoked` in the record's own order, then
+    `lp(below)`, the 43-character mac of the root below (empty at epoch 1 and at a reset)."""
+    tail = (u16(len(roster)) + b"".join(lpt(to) + lpt(kid) for to, kid in roster)
+            + ls(revoked, sort=False) + lpt(below or ""))
     return tag(kmac, mac_statement("root", rec["account"], root_fields(rec) + tail))
 
 
@@ -305,38 +310,69 @@ def build():
     put("root_fields_bad_spki.json", "seal_root_fields", [js(bad)],
         "a compressed SPKI is not a key, so it has no statement (ENCRYPTION 4.9)", error("bad_point"))
 
-    tag1 = root_mac(ROOT, KMAC, ROSTER, REVOKED)
-    put("root_mac.json", "seal_root_mac", [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED))],
-        "the root MAC over the fields, the roster in order and revoked sorted (ENCRYPTION 4.9)", tag1)
+    # §4.9's `root` MAC: the fields, the roster and `revoked` **in the record's own order**,
+    # then `lp(below)`, the 43-character mac of the root below, empty at epoch 1 and at a reset
+    # (round 5). The roster and `revoked` must already be sorted by ASCII with no name twice — a
+    # device refuses a record whose lists are not (§4.2) — so the statement carries the
+    # order it is given, and a successor's MAC commits to its predecessor's exact MAC.
+    ROSTER1 = [["device:d1", KID_D1]]
+    epoch1_tag = root_mac(ROOT1, KMAC, ROSTER1, [])
+    put("root_mac_epoch1.json", "seal_root_mac",
+        [js(dict(ROOT1, kmac=b64(KMAC), roster=ROSTER1, revoked=[]))],
+        "the first root of a chain has no root below: lp(empty) ends the MAC (ENCRYPTION 4.9)",
+        epoch1_tag)
+    tag1 = root_mac(ROOT, KMAC, ROSTER, REVOKED, epoch1_tag)
+    put("root_mac.json", "seal_root_mac",
+        [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, below=epoch1_tag))],
+        "the root MAC over the fields, the roster, revoked in order and the epoch-1 root's MAC "
+        "(ENCRYPTION 4.9)", tag1)
     put("root_mac_roster_reordered.json", "seal_root_mac",
-        [js(dict(ROOT, kmac=b64(KMAC), roster=list(reversed(ROSTER)), revoked=REVOKED))],
+        [js(dict(ROOT, kmac=b64(KMAC), roster=list(reversed(ROSTER)), revoked=REVOKED, below=epoch1_tag))],
         "the roster is in the statement in the record's order: swapped entries are another MAC",
-        root_mac(ROOT, KMAC, list(reversed(ROSTER)), REVOKED))
+        root_mac(ROOT, KMAC, list(reversed(ROSTER)), REVOKED, epoch1_tag))
     put("root_mac_revoked_unsorted.json", "seal_root_mac",
-        [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=list(reversed(REVOKED))))],
-        "revoked is sorted by the statement, so the caller's order does not change the MAC", tag1)
+        [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=list(reversed(REVOKED)), below=epoch1_tag))],
+        "revoked is in the statement in the record's order too, so an unsorted list is another MAC "
+        "(a device refuses such a record, 4.2)", root_mac(ROOT, KMAC, ROSTER, list(reversed(REVOKED)), epoch1_tag))
+    RESET = dict(ROOT, epoch=9, reason="reset", at=AT1)
+    put("root_mac_reset.json", "seal_root_mac",
+        [js(dict(RESET, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED))],
+        "a reset starts a chain again, so its MAC has no root below either (ENCRYPTION 4.9)",
+        root_mac(RESET, KMAC, ROSTER, REVOKED))
+    put("root_mac_missing_below.json", "seal_root_mac",
+        [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED))],
+        "above epoch 1 the mac of the root below is part of the statement, and its absence is "
+        "refused (ENCRYPTION 4.9)", error("bad_input"))
+    put("root_mac_below_at_epoch1.json", "seal_root_mac",
+        [js(dict(ROOT1, kmac=b64(KMAC), roster=ROSTER1, revoked=[], below=epoch1_tag))],
+        "epoch 1 has no root below, so naming one is refused (ENCRYPTION 4.9)", error("bad_input"))
+    put("root_mac_below_at_reset.json", "seal_root_mac",
+        [js(dict(RESET, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, below=epoch1_tag))],
+        "nor has a reset (ENCRYPTION 4.9)", error("bad_input"))
+    put("root_mac_short_below.json", "seal_root_mac",
+        [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, below="AAA"))],
+        "the mac of the root below is a MAC's 43 characters (ENCRYPTION 4.9)", error("bad_length"))
     put("root_mac_check.json", "seal_root_mac_check",
-        [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, tag=tag1))],
+        [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, below=epoch1_tag, tag=tag1))],
         "a device checks the root MAC it computed itself: true", True)
     put("root_mac_check_wrong_key.json", "seal_root_mac_check",
-        [js(dict(ROOT, kmac=b64(KMAC2), roster=ROSTER, revoked=REVOKED, tag=tag1))],
-        "another Kmac does not make the same MAC: false", tag1 == root_mac(ROOT, KMAC2, ROSTER, REVOKED))
+        [js(dict(ROOT, kmac=b64(KMAC2), roster=ROSTER, revoked=REVOKED, below=epoch1_tag, tag=tag1))],
+        "another Kmac does not make the same MAC: false",
+        tag1 == root_mac(ROOT, KMAC2, ROSTER, REVOKED, epoch1_tag))
+    put("root_mac_check_wrong_below.json", "seal_root_mac_check",
+        [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, below=root_mac(ROOT, KMAC, ROSTER, REVOKED), tag=tag1))],
+        "a different root below is a different statement, so the MAC does not check: false", False)
     moved = dict(ROOT, at=AT1)
     put("root_mac_check_changed_at.json", "seal_root_mac_check",
-        [js(dict(moved, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, tag=tag1))],
+        [js(dict(moved, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, below=epoch1_tag, tag=tag1))],
         "one changed field (at) breaks the MAC: false",
-        tag1 == root_mac(moved, KMAC, ROSTER, REVOKED))
+        tag1 == root_mac(moved, KMAC, ROSTER, REVOKED, epoch1_tag))
     # §4.9 gives a Kmac and a tag 32 bytes: a shorter one is not a shorter secret, it is bad_length
     put("root_mac_short_kmac.json", "seal_root_mac",
-        [js(dict(ROOT, kmac=SHORT, roster=ROSTER, revoked=REVOKED))], LENGTH, error("bad_length"))
+        [js(dict(ROOT, kmac=SHORT, roster=ROSTER, revoked=REVOKED, below=epoch1_tag))], LENGTH, error("bad_length"))
     put("root_mac_check_short_tag.json", "seal_root_mac_check",
-        [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, tag=SHORT))], LENGTH, error("bad_length"))
-    ASTRAL = ["\U0001F600", "\uFFFD"]
-    put("root_mac_astral_revoked.json", "seal_root_mac",
-        [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=ASTRAL))],
-        "revoked is sorted by UTF-8 bytes: an astral character sorts after U+FFFD (ENCRYPTION 4.9)",
-        root_mac(ROOT, KMAC, ROSTER, ASTRAL))
-
+        [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, below=epoch1_tag, tag=SHORT))], LENGTH,
+        error("bad_length"))
     self_st = root_sig(ROOT, "self", G5_PKCS8)
     put("root_self.json", "seal_root_sig", [js(dict(ROOT, signer="self", signing_pkcs8=G5_PKCS8))],
         "self: a signature by G-e with e = the epoch over the root fields (ENCRYPTION 4.9)",
@@ -570,11 +606,11 @@ def build():
     # first, then the tag, then the secret. Each of these gives two bad arguments at once, and both
     # sides must answer the same code.
     put("root_mac_check_bad_spki_short_kmac.json", "seal_root_mac_check",
-        [js(dict(bad, kmac=SHORT, roster=ROSTER, revoked=REVOKED, tag=tag1))],
+        [js(dict(bad, kmac=SHORT, roster=ROSTER, revoked=REVOKED, below=epoch1_tag, tag=tag1))],
         "a bad statement beats a bad Kmac: the root is refused before the secret is read",
         error("bad_point"))
     put("root_mac_check_short_tag_short_kmac.json", "seal_root_mac_check",
-        [js(dict(ROOT, kmac=SHORT, roster=ROSTER, revoked=REVOKED, tag=SHORT))],
+        [js(dict(ROOT, kmac=SHORT, roster=ROSTER, revoked=REVOKED, below=epoch1_tag, tag=SHORT))],
         "the tag is public and comes before the secret: a short tag is bad_length, not the Kmac's",
         error("bad_length"))
     put("device_mac_check_bad_spki_short_kmac.json", "seal_device_mac_check",

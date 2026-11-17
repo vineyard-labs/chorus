@@ -64,14 +64,27 @@ export type Roster = [string, string][];
 
 /**
  * The root MAC statement (§4.9): the fields, then the roster **in the record's order**, then
- * `revoked` sorted. A reordered roster is another statement; a reordered `revoked` is not.
+ * `revoked` **in the record's order**, then `lp(below)` — the 43-character `mac` of the root below,
+ * empty at epoch 1 and at a reset. Both lists must already be sorted by ASCII text with no name
+ * twice (§4.2: a device refuses a record whose lists are not), so this builds the order it is
+ * given: the successor's MAC commits to its predecessor's exact `mac`, and a variant of that record
+ * with a revocation left out is another text.
  */
-export function rootMacStatement(o: RootInput, roster: Roster, revoked: string[]): Bytes {
+export function rootMacStatement(o: RootInput, roster: Roster, revoked: string[], below?: string | null): Bytes {
+  // the record's own public shape first (epoch, both SPKIs), then the lists and the chain
+  const fields = rootFields(o);
   // §4.9's count is u16be, so a longer roster is `too_long`, never a wrapped count of 0
   if (roster.length > 0xffff) throw new SealError('too_long');
+  const chain = below ?? '';
+  if (chain.length > 0) {
+    if (chain.length !== 43) throw new SealError('bad_length');
+    if (o.epoch === 1 || o.reason === 'reset') throw new SealError('bad_input');
+  } else if (o.epoch !== 1 && o.reason !== 'reset') {
+    throw new SealError('bad_input');
+  }
   const entries = roster.map(([to, kid]) => concat(lpText(to), lpText(kid)));
-  const head = concatAll([u16be(roster.length), ...entries]);
-  return macStatement('root', o.account, concatAll([rootFields(o), head, ls(sortedTexts(revoked))]));
+  const head = concatAll([u16be(roster.length), ...entries, ls(revoked), lpText(chain)]);
+  return macStatement('root', o.account, concat(fields, head));
 }
 
 /**
@@ -264,17 +277,22 @@ export async function sealRootFields(o: RootInput): Promise<string> {
   return b64(rootFields(o));
 }
 
-/** `seal_root_mac`: the `root` MAC over the fields, the roster and `revoked` (§4.9). */
-export async function sealRootMac(o: RootInput & { kmac: string; roster: Roster; revoked: string[] }): Promise<string> {
-  const statement = rootMacStatement(o, o.roster, o.revoked);
+/** `seal_root_mac`: the `root` MAC over the fields, the roster, `revoked` and the root below (§4.9). */
+export async function sealRootMac(o: RootInput & {
+  kmac: string;
+  roster: Roster;
+  revoked: string[];
+  below?: string | null;
+}): Promise<string> {
+  const statement = rootMacStatement(o, o.roster, o.revoked, o.below);
   return tagOf(kmacOf(o.kmac), statement);
 }
 
 /** `seal_root_mac_check`: whether a tag is this root's MAC under that key. */
 export async function sealRootMacCheck(
-  o: RootInput & { kmac: string; roster: Roster; revoked: string[]; tag: string },
+  o: RootInput & { kmac: string; roster: Roster; revoked: string[]; below?: string | null; tag: string },
 ): Promise<boolean> {
-  const statement = rootMacStatement(o, o.roster, o.revoked);
+  const statement = rootMacStatement(o, o.roster, o.revoked, o.below);
   return checkTag(statement, async () => kmacOf(o.kmac), o.tag);
 }
 

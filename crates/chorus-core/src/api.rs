@@ -1645,6 +1645,17 @@ mod seal_crypto_api {
         crypto::key32(&bytes(o, "kmac")?, "kmac").map_err(code_err)
     }
 
+    /// The `mac` of the root below (§4.9): a 43-character MAC text, absent (or `null`/`""`) at
+    /// epoch 1 and at a reset.
+    fn below_arg(o: &Value) -> Result<Option<String>, String> {
+        match o.get("below") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) if text.is_empty() => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text.clone())),
+            Some(_) => Err(bad_input()),
+        }
+    }
+
     /// A tag argument: 32 bytes, decoded here rather than inside the record's check, so every
     /// entry point refuses in one order — the statement and the tag (both public), then the secret.
     fn tag_bytes(o: &Value, key: &str) -> Result<[u8; crypto::KEY_LEN], String> {
@@ -1656,16 +1667,17 @@ mod seal_crypto_api {
         crypto::array::<{ device::LINK_SECRET_LEN }>(&bytes(o, "link_secret")?, "link_secret").map_err(code_err)
     }
 
-    /// A `key.root`'s `mac`: the root's object plus `kmac`, `roster` and `revoked` (§4.9).
+    /// A `key.root`'s `mac`: the root's object plus `kmac`, `roster`, `revoked` and `below` (§4.9).
     pub fn seal_root_mac(input_json: &str) -> Result<String, String> {
         let o = in_obj(input_json)?;
         let a = RootArgs::read(&o)?;
         let (r, rev) = (roster(&o, "roster")?, texts(&o, "revoked")?);
+        let below = below_arg(&o)?;
         let rec = a.record();
         // the statement's public inputs first, the secret second: one refusal order on both sides
-        rec.mac_statement_for(&r, &rev).map_err(code_err)?;
+        rec.mac_statement_for(&r, &rev, below.as_deref()).map_err(code_err)?;
         let kmac = kmac_arg(&o)?;
-        rec.mac(&kmac, &r, &rev).map_err(code_err)
+        rec.mac(&kmac, &r, &rev, below.as_deref()).map_err(code_err)
     }
 
     /// Whether a root's `mac` is the one this record makes: `false` for a changed field, another
@@ -1674,11 +1686,12 @@ mod seal_crypto_api {
         let o = in_obj(input_json)?;
         let a = RootArgs::read(&o)?;
         let (r, rev) = (roster(&o, "roster")?, texts(&o, "revoked")?);
+        let below = below_arg(&o)?;
         let rec = a.record();
-        rec.mac_statement_for(&r, &rev).map_err(code_err)?;
+        rec.mac_statement_for(&r, &rev, below.as_deref()).map_err(code_err)?;
         let tag = tag_bytes(&o, "tag")?;
         let kmac = kmac_arg(&o)?;
-        Ok(js(&rec.mac_verifies(&kmac, &r, &rev, &tag).map_err(code_err)?))
+        Ok(js(&rec.mac_verifies(&kmac, &r, &rev, below.as_deref(), &tag).map_err(code_err)?))
     }
 
     /// A root's `self` or `chain`: `{"statement", "sig"}` (§4.9). `signer` picks the key's purpose

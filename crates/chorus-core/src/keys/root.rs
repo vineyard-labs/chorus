@@ -11,7 +11,7 @@
 
 use super::code::is_canonical_spki;
 use super::statement::{mac_statement, sig_statement};
-use crate::seal::enc::{Buf, sorted};
+use crate::seal::enc::Buf;
 use crate::seal::error::{Error, Result};
 
 /// The MAC purpose of a `key.root` (§4.9).
@@ -22,6 +22,11 @@ pub const SELF_PURPOSE: &str = "root-self";
 pub const CHAIN_PURPOSE: &str = "root";
 /// The label of the fingerprint of a pinned signing key (§4.7).
 pub const FINGERPRINT_LABEL: &str = "chorus-fingerprint/1";
+/// The length of a MAC's text, base64url of 32 bytes (§4.9): what the `root` MAC of the root below
+/// carries.
+pub const MAC_TEXT_LEN: usize = 43;
+/// The one reason whose record has no root below (§4.8, §4.9), like epoch 1.
+pub const RESET_REASON: &str = "reset";
 
 /// A root's one statement: the fields of §4.9, which `self`, `chain` and the MAC all cover first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,17 +127,44 @@ impl RootRecord<'_> {
     }
 
     /// The MAC statement (§4.9): the root fields, then the roster **in the record's order**, then
-    /// `revoked` sorted (the document sorts that list, so its own order is not part of the
-    /// statement). A reordered roster is a different statement; a reordered `revoked` is not.
-    pub fn mac_statement_for(&self, roster: &[RosterEntry], revoked: &[String]) -> Result<Vec<u8>> {
+    /// `revoked` **in the record's order**, then `lp(below)` — the 43-character `mac` of the root
+    /// below, empty at epoch 1 and at a reset. Both lists must already be sorted by ASCII text with
+    /// no name twice (§4.2: a device refuses a record whose lists are not, and never sorts them
+    /// itself), so this builder encodes the order it is given rather than imposing one: the
+    /// successor's MAC commits to its predecessor's exact `mac`, and a variant of that record with a
+    /// revocation left out is a different text.
+    pub fn mac_statement_for(
+        &self,
+        roster: &[RosterEntry],
+        revoked: &[String],
+        below: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        // the record's own public shape first (epoch, both SPKIs), then the lists and the chain
+        let fields = self.fields()?;
         let count = u16::try_from(roster.len()).map_err(|_| Error::TooLong("a roster"))?;
         let mut tail = Buf::new();
         tail.u16(count);
         for entry in roster {
             tail.lp(&entry.to)?.lp(&entry.kid)?;
         }
-        tail.ls(&sorted(revoked))?;
-        let fields = self.fields()?;
+        tail.ls(revoked)?;
+        // the root below's MAC is a 43-character text; only epoch 1 and a reset have none
+        match below {
+            Some(text) => {
+                if text.len() != MAC_TEXT_LEN {
+                    return Err(Error::BadLength { what: "the mac of the root below", got: text.len() });
+                }
+                if self.epoch == 1 || self.reason == RESET_REASON {
+                    return Err(Error::BadInput("epoch 1 and a reset have no root below".into()));
+                }
+            }
+            None => {
+                if self.epoch != 1 && self.reason != RESET_REASON {
+                    return Err(Error::BadInput("a root above epoch 1 carries the mac of the root below".into()));
+                }
+            }
+        }
+        tail.lp(below.unwrap_or(""))?;
         mac_statement(MAC_PURPOSE, self.account, &[fields, tail.into_vec()].concat())
     }
 }
@@ -154,8 +186,14 @@ mod sealed {
     impl RootRecord<'_> {
         /// `mac = b64(HMAC-SHA256(Kmacₑ, statement))`, 43 characters (§4.9). The key is a
         /// `[u8; 32]`, so a secret of another length cannot reach the HMAC.
-        pub fn mac(&self, kmac: &[u8; crypto::KEY_LEN], roster: &[RosterEntry], revoked: &[String]) -> Result<String> {
-            let statement = self.mac_statement_for(roster, revoked)?;
+        pub fn mac(
+            &self,
+            kmac: &[u8; crypto::KEY_LEN],
+            roster: &[RosterEntry],
+            revoked: &[String],
+            below: Option<&str>,
+        ) -> Result<String> {
+            let statement = self.mac_statement_for(roster, revoked, below)?;
             Ok(b64(&crypto::mac(kmac, &statement)))
         }
 
@@ -166,9 +204,10 @@ mod sealed {
             kmac: &[u8; crypto::KEY_LEN],
             roster: &[RosterEntry],
             revoked: &[String],
+            below: Option<&str>,
             tag: &[u8; crypto::KEY_LEN],
         ) -> Result<bool> {
-            let statement = self.mac_statement_for(roster, revoked)?;
+            let statement = self.mac_statement_for(roster, revoked, below)?;
             Ok(crypto::mac_verify(kmac, &statement, tag))
         }
 
@@ -226,6 +265,9 @@ mod tests {
         .unwrap()
     }
 
+    /// A 43-character MAC text: what a successor carries of the root below.
+    const BELOW: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
     fn record<'a>(epoch: u32, exchange: &'a [u8], sign: &'a [u8]) -> RootRecord<'a> {
         RootRecord {
             account: "acc_vayne",
@@ -280,15 +322,15 @@ mod tests {
     }
 
     #[test]
-    fn the_mac_adds_the_roster_in_order_and_sorted_revoked() {
+    fn the_mac_adds_the_roster_revoked_and_the_root_below() {
         let (x, g) = (spki(), spki2());
         let r = record(5, &x, &g);
         let roster = [
             RosterEntry::new("device:d1", "kidD1kidD1kidD1kidD1"),
             RosterEntry::new("device:d2", "kidD2kidD2kidD2kidD2"),
         ];
-        let revoked = vec!["token:t1".to_string(), "device:d0".to_string()];
-        let st = r.mac_statement_for(&roster, &revoked).unwrap();
+        let revoked = vec!["device:d0".to_string(), "token:t1".to_string()];
+        let st = r.mac_statement_for(&roster, &revoked, Some(BELOW)).unwrap();
         assert!(st.starts_with(b"chorus-mac/1\0\0\x04root\0\x09acc_vayne"));
         let fields = r.fields().unwrap();
         let mut tail = Buf::new();
@@ -302,13 +344,42 @@ mod tests {
             .lp("kidD2kidD2kidD2kidD2")
             .unwrap()
             .ls(&["device:d0", "token:t1"])
+            .unwrap()
+            .lp(BELOW)
             .unwrap();
         assert!(st.ends_with(&[fields, tail.into_vec()].concat()));
         // the roster's own order is part of the statement: swapped entries are another statement
         let swapped = [roster[1].clone(), roster[0].clone()];
-        assert_ne!(r.mac_statement_for(&swapped, &revoked).unwrap(), st);
-        // `revoked` is sorted, so the caller's order is not
-        assert_eq!(r.mac_statement_for(&roster, &[revoked[1].clone(), revoked[0].clone()]).unwrap(), st);
+        assert_ne!(r.mac_statement_for(&swapped, &revoked, Some(BELOW)).unwrap(), st);
+        // and so is `revoked`'s: §4.9 takes it in the record's order, which a device refuses
+        // unless it is sorted by ASCII with no name twice, so the successor's MAC commits to it
+        let reordered = vec!["token:t1".to_string(), "device:d0".to_string()];
+        assert_ne!(r.mac_statement_for(&roster, &reordered, Some(BELOW)).unwrap(), st);
+        // another root below is another statement, and epoch 1's has none
+        let other = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        assert_ne!(r.mac_statement_for(&roster, &revoked, Some(other)).unwrap(), st);
+        let first = record(1, &x, &g);
+        let at_epoch1 = first.mac_statement_for(&roster, &revoked, None).unwrap();
+        // the empty `lp("")` is the last two bytes before the frame ends
+        assert!(at_epoch1.ends_with(&[0, 0]));
+    }
+
+    #[test]
+    fn the_root_below_is_empty_only_at_epoch_one_and_at_a_reset() {
+        let (x, g) = (spki(), spki2());
+        // epoch 1: no root below; one is refused
+        let first = record(1, &x, &g);
+        assert!(first.mac_statement_for(&[], &[], None).is_ok());
+        assert_eq!(first.mac_statement_for(&[], &[], Some(BELOW)).unwrap_err().code(), "bad_input");
+        // above it: the root below is required, and is a MAC's 43 characters
+        let later = record(5, &x, &g);
+        assert_eq!(later.mac_statement_for(&[], &[], None).unwrap_err().code(), "bad_input");
+        assert_eq!(later.mac_statement_for(&[], &[], Some("AAA")).unwrap_err().code(), "bad_length");
+        // a reset starts a chain again, so it has none either
+        let mut reset = record(9, &x, &g);
+        reset.reason = RESET_REASON;
+        assert!(reset.mac_statement_for(&[], &[], None).is_ok());
+        assert_eq!(reset.mac_statement_for(&[], &[], Some(BELOW)).unwrap_err().code(), "bad_input");
     }
 
     #[test]
@@ -317,7 +388,7 @@ mod tests {
         // §4.9's count is u16be: 65 536 entries are refused, never written as a count of 0
         let roster: Vec<RosterEntry> =
             (0..65_536).map(|i| RosterEntry::new(format!("device:d{i}"), "kidDkidDkidDkidD")).collect();
-        assert_eq!(record(5, &x, &g).mac_statement_for(&roster, &[]).unwrap_err().code(), "too_long");
+        assert_eq!(record(5, &x, &g).mac_statement_for(&roster, &[], Some(BELOW)).unwrap_err().code(), "too_long");
     }
 
     #[test]
@@ -326,7 +397,7 @@ mod tests {
         let r = record(0, &x, &g);
         assert_eq!(r.fields().unwrap_err().code(), "bad_input");
         assert_eq!(r.sig_statement_for(Signer::SelfKey).unwrap_err().code(), "bad_input");
-        assert_eq!(r.mac_statement_for(&[], &[]).unwrap_err().code(), "bad_input");
+        assert_eq!(r.mac_statement_for(&[], &[], None).unwrap_err().code(), "bad_input");
     }
 
     #[test]
@@ -340,7 +411,7 @@ mod tests {
         {
             let r = record(5, &spki, &g);
             assert_eq!(r.fields().unwrap_err().code(), code);
-            assert_eq!(r.mac_statement_for(&[], &[]).unwrap_err().code(), code);
+            assert_eq!(r.mac_statement_for(&[], &[], None).unwrap_err().code(), code);
             assert_eq!(r.sig_statement_for(Signer::SelfKey).unwrap_err().code(), code);
         }
     }
@@ -365,11 +436,11 @@ mod tests {
         let g = crate::keys::crypto::secret_from_scalar(&[3u8; 32]).unwrap();
         let g_spki = crate::keys::crypto::spki(&g.public_key());
         let r = record(5, &x, &g_spki);
-        let tag = r.mac(&kmac, &roster, &[]).unwrap();
+        let tag = r.mac(&kmac, &roster, &[], Some(BELOW)).unwrap();
         assert_eq!(tag.len(), 43);
-        assert!(r.mac_verifies(&kmac, &roster, &[], &tag32(&tag)).unwrap());
-        assert!(!r.mac_verifies(&[8u8; 32], &roster, &[], &tag32(&tag)).unwrap());
-        assert!(!r.mac_verifies(&kmac, &roster, &[], &[0u8; 32]).unwrap());
+        assert!(r.mac_verifies(&kmac, &roster, &[], Some(BELOW), &tag32(&tag)).unwrap());
+        assert!(!r.mac_verifies(&[8u8; 32], &roster, &[], Some(BELOW), &tag32(&tag)).unwrap());
+        assert!(!r.mac_verifies(&kmac, &roster, &[], Some(BELOW), &[0u8; 32]).unwrap());
 
         let sig = r.sign(Signer::SelfKey, &crate::keys::crypto::pkcs8(&g)).unwrap();
         assert_eq!(sig.len(), 86);

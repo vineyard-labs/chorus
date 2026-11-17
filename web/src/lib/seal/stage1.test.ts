@@ -76,6 +76,9 @@ const ROOT: RootInput = {
 
 const KID = 'kidDkidDkidDkidD';
 
+/** A 43-character MAC text: the mac of the root below, which every root above epoch 1 carries. */
+const ROOT_BELOW = 'A'.repeat(43);
+
 /** The recovery record of `fixtures/crypto/recovery_mac_shares.json`, before its threshold. */
 const shares = {
   account: 'acc_vayne',
@@ -90,7 +93,7 @@ describe('lists that do not fit their count', () => {
   it('refuses a roster past 65 535 entries instead of writing a wrapped count', () => {
     // core answers `too_long` for the same list (keys::root's `a_roster_over_the_count_bound...`)
     const tooMany: [string, string][] = Array.from({ length: 65_536 }, (_, i) => [`device:d${i}`, KID]);
-    expect(codeOf(() => rootMacStatement(ROOT, tooMany, []))).toBe('too_long');
+    expect(codeOf(() => rootMacStatement(ROOT, tooMany, [ROOT_BELOW]))).toBe('too_long');
 
     // the bound itself is a statement, and the entries it adds are exactly its entries' bytes
     const fits: [string, string][] = tooMany.slice(0, 0xffff);
@@ -100,12 +103,12 @@ describe('lists that do not fit their count', () => {
     ];
     const entries = (roster: [string, string][]): number =>
       roster.reduce((n, [to, kid]) => n + 2 + utf8(to).length + 2 + utf8(kid).length, 0);
-    const big = rootMacStatement(ROOT, fits, []);
-    const statement = rootMacStatement(ROOT, two, []);
+    const big = rootMacStatement(ROOT, fits, [], ROOT_BELOW);
+    const statement = rootMacStatement(ROOT, two, [], ROOT_BELOW);
     expect(big.length - statement.length).toBe(entries(fits) - entries(two));
 
     // and the count is the u16be of the number of entries, not of one
-    const tail = concat(u16be(2), lpText('device:d1'), lpText(KID), lpText('device:d2'), lpText(KID), u16be(0));
+    const tail = concat(u16be(2), lpText('device:d1'), lpText(KID), lpText('device:d2'), lpText(KID), u16be(0), lpText('A'.repeat(43)));
     expect(b64(statement.slice(statement.length - tail.length))).toBe(b64(tail));
   });
 
