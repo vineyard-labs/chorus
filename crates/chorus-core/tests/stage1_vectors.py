@@ -25,6 +25,13 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURES = os.path.abspath(os.path.join(HERE, "..", "..", "..", "fixtures", "crypto"))
 
+# G4's signature (scalar 3, the key of `root_chain.json`) over ROOT's root-self statement: a valid
+# signature that is not by ROOT's own signing key. It came from the web build once (`seal_sign` over
+# that statement); the anchor states its expected answer as a constant, as it does for every ECDSA
+# vector, and this one is the case where "valid" and "the record's own key" differ.
+OTHER_KEY_SIG = ("hWYoJZg0p6aKfwCvN8Wi_MwV1atwcxsEnNQW2D_-yVlGWUsSi2BHz0F4zgXp8Q6-Bk_D3ThoJ699miVV1"
+                 "zWRxQ")
+
 # ---- §4.9's encodings ----
 
 
@@ -348,6 +355,27 @@ def build():
     put("root_self_check_wrong_key.json", "seal_root_sig_check",
         [js(dict(ROOT, signer="self", signing_spki=G4_SPKI, sig="SIG_ROOT_SELF"))],
         "the same signature under G-e-1 does not verify: false", False, ecdsa=True)
+    # G4's own signature over ROOT's root-self statement (ROOT's sign_spki is G5): well formed and
+    # valid, but not by the key the record names, so it is not this root's `self` (§4.7, §4.9)
+    put("root_self_check_other_key_sig.json", "seal_root_sig_check",
+        [js(dict(ROOT, signer="self", signing_spki=G4_SPKI, sig=OTHER_KEY_SIG))],
+        "a valid signature by another key is not this root's self signature: false", False, ecdsa=True)
+    # §4.8: a root's epochs start at 1, and only `self` and `chain` sign one
+    put("root_fields_epoch0.json", "seal_root_fields", [js(dict(ROOT, epoch=0))],
+        "a root epoch starts at 1, so epoch 0 has no statement (ENCRYPTION 4.8)", error("bad_input"))
+    put("root_mac_epoch0.json", "seal_root_mac",
+        [js(dict(ROOT, epoch=0, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED))],
+        "epoch 0 has no root fields to MAC (ENCRYPTION 4.8)", error("bad_input"))
+    put("root_self_epoch0.json", "seal_root_sig",
+        [js(dict(ROOT, epoch=0, signer="self", signing_pkcs8=G5_PKCS8))],
+        "epoch 0 has no root-self statement (ENCRYPTION 4.8)", error("bad_input"))
+    put("root_chain_epoch0.json", "seal_root_sig",
+        [js(dict(ROOT, epoch=0, signer="chain", signing_pkcs8=G4_PKCS8))],
+        "epoch 0 has no epoch below it, so no chain (ENCRYPTION 4.8)", error("bad_input"))
+    put("root_sig_unknown_signer.json", "seal_root_sig",
+        [js(dict(ROOT, signer="owner", signing_pkcs8=G5_PKCS8))],
+        "only `self` and `chain` sign a root: any other signer is bad_input (ENCRYPTION 4.9)",
+        error("bad_input"))
 
     dev_tag = tag(KMAC, mac_statement("device", "acc_vayne", lp(b"dev_new") + lp(unb64(DEVICE_SPKI))))
     put("device_mac.json", "seal_device_mac", [js(dict(DEVICE, kmac=b64(KMAC)))],
@@ -431,6 +459,29 @@ def build():
         [js(dict(RECOVERY_SHARES, threshold=258, kmac=b64(KMAC)))],
         "a recovery threshold above 255 is refused, not truncated to a byte (ENCRYPTION 4.9)",
         error("bad_input"))
+    # §4.8's rules per kind: a code has no threshold and no holders; a split has 2 <= t <= holders
+    # <= 10, and its holders are distinct (one person holding two shares is not two of them)
+    put("recovery_mac_code_with_threshold.json", "seal_recovery_mac",
+        [js(dict(RECOVERY, threshold=2, kmac=b64(KMAC)))],
+        "a code's recovery key has no threshold (ENCRYPTION 4.8)", error("bad_input"))
+    put("recovery_mac_code_with_holders.json", "seal_recovery_mac",
+        [js(dict(RECOVERY, holders=["acc_a"], kmac=b64(KMAC)))],
+        "a code's recovery key has no holders (ENCRYPTION 4.8)", error("bad_input"))
+    put("recovery_mac_shares_no_threshold.json", "seal_recovery_mac",
+        [js(dict(RECOVERY_SHARES, threshold=None, kmac=b64(KMAC)))],
+        "a split needs its threshold (ENCRYPTION 4.8)", error("bad_input"))
+    put("recovery_mac_shares_threshold_one.json", "seal_recovery_mac",
+        [js(dict(RECOVERY_SHARES, threshold=1, kmac=b64(KMAC)))],
+        "a split's threshold is at least 2: one holder is no recovery with friends (ENCRYPTION 4.8)",
+        error("bad_input"))
+    put("recovery_mac_shares_eleven_holders.json", "seal_recovery_mac",
+        [js(dict(RECOVERY_SHARES, threshold=2, holders=[f"acc_{i}" for i in range(11)], kmac=b64(KMAC)))],
+        "a split has at most 10 holders, which bounds the subsets a recovering device tries "
+        "(ENCRYPTION 4.8)", error("bad_input"))
+    put("recovery_mac_shares_duplicate_holder.json", "seal_recovery_mac",
+        [js(dict(RECOVERY_SHARES, threshold=2, holders=["acc_a", "acc_b", "acc_a"], kmac=b64(KMAC)))],
+        "a split's holders are distinct: a repeated account would be two of the two needed "
+        "(ENCRYPTION 4.8, 1.1)", error("bad_input"))
 
     secret = b64(recovery_secret(SECRET))
     put("recovery_secret.json", "seal_recovery_secret", [js(SECRET)],

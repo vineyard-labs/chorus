@@ -63,8 +63,40 @@ pub struct RecoveryRecord<'a> {
 }
 
 impl RecoveryRecord<'_> {
+    /// §4.8's rules for the kind, which decide whether this record is recoverable at all: a **code**
+    /// has no threshold and no holders; a **split** has a threshold `2 ≤ t ≤ holders ≤ 10` and its
+    /// holders are distinct — one account holding two shares would be "two of them" (§1.1) alone,
+    /// and ten is what bounds the subsets a recovering device tries (§5.8's 252).
+    fn check_kind(&self) -> Result<()> {
+        match self.kind {
+            Kind::Code => {
+                if self.threshold.is_some() || !self.holders.is_empty() {
+                    return Err(Error::BadInput("a code's recovery key has no threshold and no holders".into()));
+                }
+            }
+            Kind::Shares => {
+                let threshold = self.threshold.ok_or_else(|| Error::BadInput("a split has a threshold".into()))?;
+                if threshold < 2 {
+                    return Err(Error::BadInput("a split's threshold is at least 2".into()));
+                }
+                if self.holders.len() > 10 {
+                    return Err(Error::BadInput("a split has at most 10 holders".into()));
+                }
+                if usize::from(threshold) > self.holders.len() {
+                    return Err(Error::BadInput("a split's threshold cannot exceed its holders".into()));
+                }
+                let sorted = sorted(self.holders);
+                if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+                    return Err(Error::BadInput("a split's holders are distinct accounts".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The MAC fields of `key.recovery` (§4.9).
     pub fn mac_fields(&self) -> Result<Vec<u8>> {
+        self.check_kind()?;
         if !is_canonical_spki(self.public_spki) {
             return Err(Error::BadPoint);
         }
@@ -324,6 +356,50 @@ mod tests {
         assert_eq!(Kind::parse("shares").unwrap(), Kind::Shares);
     }
 
+    #[test]
+    fn a_records_kind_decides_its_threshold_and_holders() {
+        let s = spki();
+        let two = vec!["acc_a".to_string(), "acc_b".to_string()];
+        let code = RecoveryRecord {
+            rid: "rid_1",
+            kind: Kind::Code,
+            public_spki: &s,
+            private: "cHJpdmF0ZQ",
+            threshold: None,
+            holders: &[],
+        };
+        // a code has no threshold and no holders
+        assert!(code.mac_fields().is_ok());
+        assert_eq!(RecoveryRecord { threshold: Some(2), ..code }.mac_fields().unwrap_err().code(), "bad_input");
+        assert_eq!(RecoveryRecord { holders: &two[..1], ..code }.mac_fields().unwrap_err().code(), "bad_input");
+        assert_eq!(RecoveryRecord { threshold: Some(0), ..code }.mac_fields().unwrap_err().code(), "bad_input");
+
+        // a split has 2 <= threshold <= holders <= 10, and distinct holders
+        let split = RecoveryRecord {
+            rid: "rid_2",
+            kind: Kind::Shares,
+            public_spki: &s,
+            private: "cHJpdmF0ZQ",
+            threshold: Some(2),
+            holders: &two,
+        };
+        assert!(split.mac_fields().is_ok());
+        for broken in [
+            RecoveryRecord { threshold: None, ..split },
+            RecoveryRecord { threshold: Some(1), ..split },
+            RecoveryRecord { threshold: Some(3), ..split },
+        ] {
+            assert_eq!(broken.mac_fields().unwrap_err().code(), "bad_input");
+        }
+        let eleven: Vec<String> = (0..11).map(|i| format!("acc_{i}")).collect();
+        assert_eq!(
+            RecoveryRecord { threshold: Some(2), holders: &eleven, ..split }.mac_fields().unwrap_err().code(),
+            "bad_input"
+        );
+        let repeated = vec!["acc_a".to_string(), "acc_a".to_string()];
+        assert_eq!(RecoveryRecord { holders: &repeated, ..split }.mac_fields().unwrap_err().code(), "bad_input");
+    }
+
     #[cfg(feature = "seal")]
     #[test]
     fn a_recovery_mac_binds_the_holders() {
@@ -340,7 +416,7 @@ mod tests {
         let tag = r.mac(&[5u8; 32], "acc_vayne").unwrap();
         assert_eq!(tag.len(), 43);
         assert!(r.mac_verifies(&[5u8; 32], "acc_vayne", &tag).unwrap());
-        let other = vec!["acc_a".to_string()];
+        let other = vec!["acc_a".to_string(), "acc_c".to_string()];
         assert!(!RecoveryRecord { holders: &other, ..r }.mac_verifies(&[5u8; 32], "acc_vayne", &tag).unwrap());
         assert!(!r.mac_verifies(&[6u8; 32], "acc_vayne", &tag).unwrap());
         assert_eq!(RecoverySecret::code_key(&[1u8; 16]).len(), 32);

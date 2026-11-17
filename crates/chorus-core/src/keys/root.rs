@@ -96,8 +96,12 @@ fn canonical(spki: &[u8]) -> Result<()> {
 
 impl RootRecord<'_> {
     /// The **root fields** of §4.9:
-    /// `u32be(epoch) lp(kid) lp(p) lp(SPKI(Xₑ)) lp(SPKI(Gₑ)) lp(reason) lp(at)`.
+    /// `u32be(epoch) lp(kid) lp(p) lp(SPKI(Xₑ)) lp(SPKI(Gₑ)) lp(reason) lp(at)`. §4.8's epochs
+    /// start at 1, so no record at epoch 0 has a statement at all.
     pub fn fields(&self) -> Result<Vec<u8>> {
+        if self.epoch == 0 {
+            return Err(Error::BadInput("a root epoch starts at 1".into()));
+        }
         canonical(self.exchange_spki)?;
         canonical(self.sign_spki)?;
         let mut b = Buf::new();
@@ -178,11 +182,15 @@ mod sealed {
         }
 
         /// Whether a signature verifies under `signing_spki`, either `s` or its negation (§4.9). A
-        /// malformed key or signature is an error; a well-formed one over another statement is
-        /// `false`.
+        /// `self` signature is by the record's **own** signing key (§4.7): a valid signature by
+        /// another key is `false`, not this root's `self`. A malformed key or signature is an
+        /// error; a well-formed one over another statement is `false`.
         pub fn sig_verifies(&self, signer: Signer, signing_spki: &[u8], sig_b64: &str) -> Result<bool> {
             let statement = self.sig_statement_for(signer)?;
             let sig = crypto::signature(&unb64(sig_b64, "signature")?)?;
+            if signer == Signer::SelfKey && signing_spki != self.sign_spki {
+                return Ok(false);
+            }
             let q = crypto::public_from_spki(signing_spki)?;
             Ok(crypto::verifies(&q, &statement, &sig))
         }
@@ -306,6 +314,15 @@ mod tests {
     }
 
     #[test]
+    fn epoch_zero_has_no_root_statement() {
+        let (x, g) = (spki(), spki2());
+        let r = record(0, &x, &g);
+        assert_eq!(r.fields().unwrap_err().code(), "bad_input");
+        assert_eq!(r.sig_statement_for(Signer::SelfKey).unwrap_err().code(), "bad_input");
+        assert_eq!(r.mac_statement_for(&[], &[]).unwrap_err().code(), "bad_input");
+    }
+
+    #[test]
     fn a_second_encoding_of_a_key_is_no_statement() {
         let (x, g) = (spki(), spki2());
         let good = x.clone();
@@ -334,24 +351,36 @@ mod tests {
     #[cfg(feature = "seal")]
     #[test]
     fn macs_and_signatures_over_a_root() {
-        let (x, g) = (spki(), spki2());
-        let r = record(5, &x, &g);
+        let (x, _) = (spki(), spki2());
         let kmac = [7u8; 32];
         let roster = [RosterEntry::new("device:d1", "kidD1kidD1kidD1kidD1")];
+        // the record names the key that signs it: a `self` signature must be by `sign_spki`
+        let g = crate::keys::crypto::secret_from_scalar(&[3u8; 32]).unwrap();
+        let g_spki = crate::keys::crypto::spki(&g.public_key());
+        let r = record(5, &x, &g_spki);
         let tag = r.mac(&kmac, &roster, &[]).unwrap();
         assert_eq!(tag.len(), 43);
         assert!(r.mac_verifies(&kmac, &roster, &[], &tag).unwrap());
         assert!(!r.mac_verifies(&[8u8; 32], &roster, &[], &tag).unwrap());
         assert_eq!(r.mac_verifies(&kmac, &roster, &[], "not base64!").unwrap_err().code(), "bad_base64");
 
-        let g = crate::keys::crypto::secret_from_scalar(&[3u8; 32]).unwrap();
-        let g_spki = crate::keys::crypto::spki(&g.public_key());
         let sig = r.sign(Signer::SelfKey, &crate::keys::crypto::pkcs8(&g)).unwrap();
         assert_eq!(sig.len(), 86);
         assert!(r.sig_verifies(Signer::SelfKey, &g_spki, &sig).unwrap());
-        // the same signature is not the chain's, and not another key's
+        // the same signature is not the chain's
         assert!(!r.sig_verifies(Signer::Previous, &g_spki, &sig).unwrap());
+
+        // a valid signature by another key is not this root's `self` (§4.7): the statement is the
+        // same, the signer is not the key the record names
         let other = crate::keys::crypto::secret_from_scalar(&[4u8; 32]).unwrap();
-        assert!(!r.sig_verifies(Signer::SelfKey, &crate::keys::crypto::spki(&other.public_key()), &sig).unwrap());
+        let other_spki = crate::keys::crypto::spki(&other.public_key());
+        let other_sig =
+            crate::seal::enc::b64(&crate::keys::crypto::sign(&other, &r.sig_statement_for(Signer::SelfKey).unwrap()));
+        assert!(crate::keys::crypto::verifies(
+            &other.public_key(),
+            &r.sig_statement_for(Signer::SelfKey).unwrap(),
+            &crate::keys::crypto::signature(&crate::seal::enc::unb64(&other_sig, "sig").unwrap()).unwrap()
+        ));
+        assert!(!r.sig_verifies(Signer::SelfKey, &other_spki, &other_sig).unwrap());
     }
 }

@@ -115,9 +115,11 @@ describe('lists that do not fit their count', () => {
         ),
       ).toBe('bad_input');
     }
-    // the thresholds a byte holds are still written, and 2 with two holders is a statement
+    // the thresholds a byte holds are still written; §4.8's split rules are a separate item
     expect(() => recoveryMacStatement({ ...shares, threshold: 2 })).not.toThrow();
-    expect(() => recoveryMacStatement({ ...shares, threshold: 0 })).not.toThrow();
+    expect(() =>
+      recoveryMacStatement({ ...shares, threshold: 3, holders: ['acc_a', 'acc_b', 'acc_c'] }),
+    ).not.toThrow();
   });
 });
 

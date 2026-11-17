@@ -45,6 +45,8 @@ export interface RootInput {
 
 /** `u32be(epoch) lp(kid) lp(p) lp(SPKI(Xₑ)) lp(SPKI(Gₑ)) lp(reason) lp(at)`. */
 export function rootFields(o: RootInput): Bytes {
+  // §4.8's epochs start at 1: no record at epoch 0 has a statement, and `u32be` covers the rest
+  if (o.epoch < 1) throw new SealError('bad_input');
   return concat(
     u32be(o.epoch),
     lpText(o.kid),
@@ -270,6 +272,9 @@ export async function sealRootMacCheck(
 export type Signer = 'self' | 'chain';
 
 function signerPurpose(signer: Signer, epoch: number): { purpose: string; e: number } {
+  // §4.9 has exactly two signers, and §4.8's epochs start at 1; anything else is not a statement
+  if (signer !== 'self' && signer !== 'chain') throw new SealError('bad_input');
+  if (!Number.isInteger(epoch) || epoch < 1 || epoch > 0xffff_ffff) throw new SealError('bad_input');
   if (signer === 'self') return { purpose: 'root-self', e: epoch };
   if (epoch < 2) throw new SealError('bad_input');
   return { purpose: 'root', e: epoch - 1 };
@@ -291,6 +296,9 @@ export async function sealRootSigCheck(
 ): Promise<boolean> {
   const { purpose, e } = signerPurpose(o.signer, o.epoch);
   const statement = sigStatement(purpose, o.account, e, rootFields(o));
+  // §4.7: `self` is a signature by the record's own signing key. A valid signature by another key
+  // is not this root's `self`, so it is `false` before the key is even imported.
+  if (o.signer === 'self' && o.signing_spki !== o.sign_spki) return false;
   const key = await importSigningPublic(canonicalSpki(unb64(o.signing_spki)));
   return verifyWith(key, statement, unb64(o.sig));
 }
@@ -440,6 +448,19 @@ export function recoveryMacStatement(o: {
   holders?: string[] | null;
 }): Bytes {
   if (o.kind !== 'code' && o.kind !== 'shares') throw new SealError('bad_input');
+  const holders = o.holders ?? [];
+  const threshold = o.threshold ?? null;
+  const sorted = sortedTexts(holders);
+  // §4.8's rules for the kind, as core's `RecoveryRecord::check_kind`: a code has no threshold and
+  // no holders; a split has 2 <= threshold <= holders <= 10, and distinct holders — one account
+  // holding two shares would be "two of them" (§1.1) alone
+  if (o.kind === 'code') {
+    if (threshold !== null || holders.length > 0) throw new SealError('bad_input');
+  } else {
+    if (threshold === null || threshold < 2) throw new SealError('bad_input');
+    if (sorted.length > 10 || threshold > sorted.length) throw new SealError('bad_input');
+    for (let i = 1; i < sorted.length; i++) if (sorted[i] === sorted[i - 1]) throw new SealError('bad_input');
+  }
   return macStatement(
     'recovery',
     o.account,
@@ -448,8 +469,8 @@ export function recoveryMacStatement(o: {
       lpText(o.kind),
       lp(canonicalSpki(unb64(o.public_spki))),
       lpText(o.private),
-      u8(o.threshold ?? 0),
-      ls(sortedTexts(o.holders ?? [])),
+      u8(threshold ?? 0),
+      ls(sorted),
     ),
   );
 }

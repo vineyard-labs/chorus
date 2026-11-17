@@ -102,5 +102,5 @@ fn every_stage_1_vector_is_one_the_anchor_covers() {
         computed.len() + ecdsa.len(),
         "the anchor and the folder disagree on how many stage 1 vectors there are"
     );
-    assert_eq!(ecdsa.len(), 3, "only a signature and its two checks are ECDSA only");
+    assert_eq!(ecdsa.len(), 4, "only the signature vectors and their checks are ECDSA only");
 }
