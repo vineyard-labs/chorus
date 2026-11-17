@@ -1,10 +1,21 @@
 //! Stage 1: lineage — what a recorded member id reads as at `at` (§4).
 //!
-//! **I1 has no remap record** (`remap.create` is I3), so this stage is the identity: every id
-//! reads as itself, nothing ended, no badge. The input types are the full shape §4.1/§3.2 writes,
-//! so `Config` does not change when I3 lands; `resolve` folds them once it does.
+//! §4.2's fold: applicable remaps in the total order (`effective_at`, `hlc`, `id`), each replacing
+//! every id its entries name. `Current` answers "who is this now" (access, presence); `Record`
+//! answers "whose is this record" (authorship, history, reactions, votes) and honours `past`.
+//!
+//! A remap is applicable at `at` when `effective_at ≤ at` and (`until_at` is null or `at <
+//! until_at`) — or, for `Record` only (D-270, owner 2026-11-17), when `until_at ≤ at` and the record
+//! was written inside the bounded epoch, `effective_at ≤ written_at < until_at`. So a time-bounded
+//! mapping expires for access and presence at `until_at`, while a record written while it was in
+//! force keeps reading through it; a record written before `effective_at` or from `until_at` on
+//! reads as if the mapping had expired.
+
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+
+use crate::hlc::Hlc;
 
 use super::Reason;
 
@@ -24,7 +35,7 @@ pub struct Lineage {
     pub remaps: Vec<Remap>,
 }
 
-/// §4.1/§3.2 `remap.create`. I1 carries the record and never applies it.
+/// §4.1/§3.2 `remap.create`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Remap {
     pub id: String,
@@ -44,6 +55,9 @@ pub struct Remap {
     /// `remap.reverse` (§4.7).
     #[serde(default)]
     pub reversed: bool,
+    /// The remap's own HLC: the second key of §4.2's total order.
+    #[serde(default)]
+    pub hlc: Hlc,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,25 +135,197 @@ pub struct Heirs {
 }
 
 impl Heirs {
-    /// The identity: what I1 answers for every id.
+    /// The identity: what an account with no remap answers for every id.
     pub fn identity(id: &str) -> Heirs {
         Heirs { ids: vec![id.to_string()], recorded_as: None, ended: false, why: Vec::new() }
     }
 }
 
-/// §4.2. I1 is the identity; I3 folds `l.remaps` in their total order.
-pub fn resolve(l: &Lineage, id: &str, _written_at: i64, _at: i64, _reading: Reading) -> Heirs {
-    // I1: no remap record exists, so the fold is empty for every account.
-    let _ = l;
-    Heirs::identity(id)
+/// §4.2, with D-270's bounded-epoch clause for `Record`.
+fn applicable(r: &Remap, written_at: i64, at: i64, reading: Reading) -> bool {
+    if r.reversed {
+        return false;
+    }
+    let live = r.effective_at <= at && r.until_at.is_none_or(|u| at < u);
+    // D-270: after a bounded remap ends, Current reads the mapping as expired, but a record written
+    // while it was in force keeps reading through it at every later query time.
+    let bounded = reading == Reading::Record
+        && r.until_at.is_some_and(|u| u <= at && r.effective_at <= written_at && written_at < u);
+    live || bounded
+}
+
+/// §4.1's table: what a `from` id reads as now, by mode.
+fn heirs(e: &RemapEntry) -> Vec<String> {
+    match e.mode {
+        // Dormant and unknown keep their own lineage; an ended one reaches nobody.
+        RemapMode::Dormant | RemapMode::Unknown => e.from.clone(),
+        RemapMode::Recreated | RemapMode::Replaced => e.to.clone(),
+        // Shared: the lineage is convergent, so both read as each other.
+        RemapMode::Shared => e.from.iter().chain(e.to.iter()).cloned().collect(),
+        RemapMode::Ended => Vec::new(),
+    }
+}
+
+/// §4.2: fold the applicable remaps in their total order, one substitution step each.
+pub fn resolve(l: &Lineage, id: &str, written_at: i64, at: i64, reading: Reading) -> Heirs {
+    let mut remaps: Vec<&Remap> = l.remaps.iter().filter(|r| applicable(r, written_at, at, reading)).collect();
+    remaps.sort_by(|a, b| {
+        a.effective_at.cmp(&b.effective_at).then_with(|| a.hlc.cmp(&b.hlc)).then_with(|| a.id.cmp(&b.id))
+    });
+    let mut ids = vec![id.to_string()];
+    let mut why = Vec::new();
+    for r in remaps {
+        let mut next: Vec<String> = Vec::new();
+        for x in &ids {
+            let Some(e) = r.entries.iter().find(|e| e.from.iter().any(|f| f == x)) else {
+                next.push(x.clone());
+                continue;
+            };
+            why.push(Reason::Lineage { remap: r.id.clone(), entry: e.id.clone(), from: x.clone() });
+            // §4.2: `past` decides what a record written before this remap reads as; every other
+            // record (and every Current question) reads the heirs.
+            if reading == Reading::Record && written_at < r.effective_at {
+                match e.past {
+                    Past::Keep => next.push(x.clone()),
+                    Past::Heirs => next.extend(heirs(e)),
+                    Past::Both => {
+                        next.push(x.clone());
+                        next.extend(heirs(e));
+                    }
+                }
+            } else {
+                next.extend(heirs(e));
+            }
+        }
+        // One remap's entries replace all at once; repeats keep their first position.
+        let mut seen = BTreeSet::new();
+        ids = next.into_iter().filter(|x| seen.insert(x.clone())).collect();
+    }
+    let ended = ids.is_empty();
+    let recorded_as = (ids != [id.to_string()]).then(|| id.to_string());
+    Heirs { ids, recorded_as, ended, why }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hlc::Hlc;
+
+    fn remap(id: &str, effective_at: i64, until_at: Option<i64>, hlc: u32) -> Remap {
+        Remap { id: id.into(), effective_at, until_at, hlc: Hlc::new(effective_at as u64, 0, hlc), ..Remap::default() }
+    }
+
+    fn entry(id: &str, from: &[&str], to: &[&str], mode: RemapMode, past: Past) -> RemapEntry {
+        RemapEntry {
+            id: id.into(),
+            from: from.iter().map(|s| (*s).to_string()).collect(),
+            to: to.iter().map(|s| (*s).to_string()).collect(),
+            mode,
+            past,
+            ..RemapEntry::default()
+        }
+    }
 
     #[test]
-    fn i1_lineage_is_the_identity() {
+    fn a_record_keeps_a_bounded_remap_for_its_own_period() {
+        // §4.2's example: A→B on [100,200) with `past: heirs`, then B→C from 200.
+        let l = Lineage {
+            remaps: vec![
+                Remap {
+                    entries: vec![entry("e1", &["a"], &["b"], RemapMode::Replaced, Past::Heirs)],
+                    ..remap("r1", 100, Some(200), 1)
+                },
+                Remap {
+                    entries: vec![entry("e2", &["b"], &["c"], RemapMode::Replaced, Past::Heirs)],
+                    ..remap("r2", 200, None, 1)
+                },
+            ],
+        };
+        // Before 200 both readings agree: A reads B.
+        assert_eq!(resolve(&l, "a", 100, 150, Reading::Current).ids, ["b"]);
+        assert_eq!(resolve(&l, "a", 100, 150, Reading::Record).ids, ["b"]);
+        // At 250, Current: the bounded remap has expired, so A is A and B is C.
+        assert_eq!(resolve(&l, "a", 0, 250, Reading::Current).ids, ["a"]);
+        assert_eq!(resolve(&l, "b", 0, 250, Reading::Current).ids, ["c"]);
+        // At 250, Record: a record written at 150 reads B (kept), then C.
+        let kept = resolve(&l, "a", 150, 250, Reading::Record);
+        assert_eq!(kept.ids, ["c"]);
+        assert_eq!(kept.recorded_as.as_deref(), Some("a"));
+        assert!(!kept.ended);
+        // A record written before the epoch or from its end on reads as if it had expired.
+        assert_eq!(resolve(&l, "a", 50, 250, Reading::Record).ids, ["a"]);
+        assert_eq!(resolve(&l, "a", 220, 250, Reading::Record).ids, ["a"]);
+        // The heir's own record stays the heir's (B→C applies: it was written after 200).
+        assert_eq!(resolve(&l, "b", 220, 250, Reading::Record).ids, ["c"]);
+    }
+
+    #[test]
+    fn modes_and_past_follow_the_table() {
+        let cases = [
+            (RemapMode::Dormant, Past::Keep, vec!["a"]),
+            (RemapMode::Unknown, Past::Keep, vec!["a"]),
+            (RemapMode::Ended, Past::Keep, vec![]),
+            (RemapMode::Shared, Past::Both, vec!["a", "b"]),
+        ];
+        for (mode, past, expected) in cases {
+            let l = Lineage {
+                remaps: vec![Remap {
+                    entries: vec![entry("e1", &["a"], &["b"], mode, past)],
+                    ..remap("r1", 100, None, 1)
+                }],
+            };
+            let h = resolve(&l, "a", 0, 150, Reading::Current);
+            assert_eq!(h.ids, expected, "{mode:?}");
+            assert_eq!(h.ended, expected.is_empty(), "{mode:?}");
+        }
+        // `past` only matters for a record written before the remap: keep, heirs, both.
+        let l = Lineage {
+            remaps: vec![Remap {
+                entries: vec![entry("e1", &["a"], &["b"], RemapMode::Replaced, Past::Both)],
+                ..remap("r1", 100, None, 1)
+            }],
+        };
+        assert_eq!(resolve(&l, "a", 50, 150, Reading::Record).ids, ["a", "b"]);
+        assert_eq!(resolve(&l, "a", 150, 150, Reading::Record).ids, ["b"], "a record from the epoch on reads heirs");
+        assert_eq!(resolve(&l, "a", 50, 150, Reading::Current).ids, ["b"], "Current never honours `past`");
+    }
+
+    #[test]
+    fn a_reversed_remap_applies_to_nothing() {
+        let l = Lineage {
+            remaps: vec![Remap {
+                reversed: true,
+                entries: vec![entry("e1", &["a"], &["b"], RemapMode::Replaced, Past::Heirs)],
+                ..remap("r1", 100, None, 1)
+            }],
+        };
+        assert_eq!(resolve(&l, "a", 150, 150, Reading::Record).ids, ["a"]);
+        assert_eq!(resolve(&l, "a", 150, 150, Reading::Current).ids, ["a"]);
+    }
+
+    #[test]
+    fn two_remaps_compose_in_the_total_order() {
+        // A→B then B→C: a record from before both reads C and is badged with A.
+        let l = Lineage {
+            remaps: vec![
+                Remap {
+                    entries: vec![entry("e1", &["a"], &["b"], RemapMode::Replaced, Past::Heirs)],
+                    ..remap("r2", 100, None, 1)
+                },
+                Remap {
+                    entries: vec![entry("e2", &["b"], &["c"], RemapMode::Replaced, Past::Heirs)],
+                    ..remap("r1", 100, None, 2)
+                },
+            ],
+        };
+        let h = resolve(&l, "a", 50, 150, Reading::Record);
+        assert_eq!(h.ids, ["c"], "the HLC orders them, not the id");
+        assert_eq!(h.recorded_as.as_deref(), Some("a"));
+        assert_eq!(h.why.len(), 2);
+    }
+
+    #[test]
+    fn an_account_with_no_remap_is_the_identity() {
         let l = Lineage::default();
         let h = resolve(&l, "moss", 10, 20, Reading::Current);
         assert_eq!(h.ids, ["moss"]);
