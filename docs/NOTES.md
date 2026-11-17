@@ -306,6 +306,23 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   additive; they shared one gate run).
 
 
+- G3b 5c.1 (N3 reviews of `acfcdf6a`, Hb1): **a cursor past the log gives up instead of holding
+  the one catch-up lane, and the handoff's delta bound is the scope's own ops.** `handoff` checked
+  `origin_gt(scope, last)`, but `last` starts at the cursor, so a `Pull { after }` with
+  `after > max_seq` never tripped it: the delta (global seq arithmetic, `last - base_at`) was then
+  far past `HANDOFF_OPS`, `publish` answered `NeedDigest` for ever, and `advance` called `prepare`
+  and looped **inside the one Catchup-lane permit** — every other device's catch-up waited. The
+  origin is now compared with the scope's `max_seq` before the digest step, so that Pull is
+  `GiveUp` (the socket gets `catchup_restarting`; the reconnect's Hello sees the cursor past the
+  log and reconciles). The delta bound is `scope_after(base_at, HANDOFF_OPS + 1).len() >
+  HANDOFF_OPS` — the same indexed query the delta reads — so 10 000 ops in *other* scopes no
+  longer turn a one-op delta in a quiet scope into a cold refold. Each `NeedDigest` round counts
+  like a discard (`Catchup::note_discard`) and gives up past `MAX_DISCARDS`. Tests:
+  `app::paged::tests::a_pull_past_the_log_gives_up_before_the_digest_step` and
+  `a_big_global_seq_gap_does_not_refold_a_quiet_scope` (both fail on `fc9b2837`), and
+  `sync_e2e::a_pull_past_the_log_gives_up_and_leaves_the_catch_up_lane_free` (the error arrives
+  within 3 s and another device's hello completes; on the parent the pull spun and that hello
+  never ran).
 - G3b 5b.1 (review of `f15d9fda`): **a read that needs the writer no longer holds its Read permit.**
   `Guard::promote` gives the lane back (`app::work::release_read_lane`; the permit lives in a
   thread-local for the duration of a Read-lane blocking task and is cleared when it ends) before it

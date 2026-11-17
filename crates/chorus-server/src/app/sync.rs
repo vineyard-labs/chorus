@@ -273,7 +273,16 @@ impl SocketSession {
                 // one writer hold: no accepted op can fall between the last frame and the peer.
                 match super::paged::publish(s, &conn, &mut c, queue)? {
                     super::paged::Fate::Published | super::paged::Fate::More => {}
-                    super::paged::Fate::NeedDigest => prepare = true,
+                    super::paged::Fate::NeedDigest => {
+                        // A handoff that keeps asking for a base costs a round like a discard: each
+                        // one refolds what `prepare` cannot read warm, under the catch-up lane
+                        // (Hb1). Past the bound the device is told to reconnect.
+                        if !c.note_discard() {
+                            drop(conn);
+                            return Ok(self.give_up(queue));
+                        }
+                        prepare = true;
+                    }
                     super::paged::Fate::Restarted => {
                         self.catchup = Some(c);
                         return Ok(SocketStep::Again);

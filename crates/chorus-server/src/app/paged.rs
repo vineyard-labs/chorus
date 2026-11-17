@@ -269,6 +269,16 @@ impl Catchup {
         self.drained = false;
         self.witness = None;
     }
+
+    /// Count one discard, or one handoff that asked for a fresh digest base: both cost the
+    /// catch-up a round. False once the catch-up has restarted too often and must give up.
+    pub(super) fn note_discard(&mut self) -> bool {
+        if self.discards >= MAX_DISCARDS {
+            return false;
+        }
+        self.discards += 1;
+        true
+    }
 }
 
 /// What one segment did.
@@ -297,10 +307,9 @@ pub(super) fn stage(s: &AppState, c: &mut Catchup, pages: usize, cancel: impl Fn
             if access != c.access {
                 // A scope gained or lost: pages staged against the old list may belong to a scope
                 // the account no longer holds. Published cursors are kept; this segment is not.
-                if c.discards >= MAX_DISCARDS {
+                if !c.note_discard() {
                     return Ok(Staged::GiveUp);
                 }
-                c.discards += 1;
                 c.reshape(access);
                 return Ok(Staged::Restarted);
             }
@@ -369,10 +378,9 @@ pub(super) fn publish(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &
         None => {
             let access = ingest::scopes_of(conn, &c.account)?;
             if access != c.access {
-                if c.discards >= MAX_DISCARDS {
+                if !c.note_discard() {
                     return Ok(Fate::GiveUp);
                 }
-                c.discards += 1;
                 c.reshape(access);
                 return Ok(Fate::Restarted);
             }
@@ -383,10 +391,9 @@ pub(super) fn publish(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &
     // see now; a changed one costs this segment only.
     let witness = crate::digests::visibility_version(conn)?;
     if c.witness.as_deref() != Some(witness.as_str()) {
-        if c.discards >= MAX_DISCARDS {
+        if !c.note_discard() {
             return Ok(Fate::GiveUp);
         }
-        c.discards += 1;
         c.next = c.published.clone();
         c.segment = Prefix::new();
         c.drained = false;
@@ -417,6 +424,14 @@ fn handoff(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &queue::Queu
     let mut tails: Vec<(String, Vec<Op>, i64)> = Vec::new();
     for scope in &scopes {
         let cursor = *c.next.get(scope).unwrap_or(&0);
+        // A cursor past what the log has is a restore this device has not reconciled (its Hello
+        // should have asked for reconciliation). Checked before the digest step: `last` starts at
+        // the cursor, so the old check could never fire, and the far-past delta then asked for a
+        // fresh base for ever, holding the one catch-up lane (Hb1).
+        let end = oplog::max_seq(conn, scope)?;
+        if c.origin_gt(scope, end) {
+            return Ok(Fate::GiveUp);
+        }
         let tail = oplog::scope_page(conn, scope, cursor, allowance + 1, PAGE_BYTES)?;
         if tail.len() > allowance {
             return Ok(Fate::More);
@@ -434,11 +449,18 @@ fn handoff(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &queue::Queu
     let mut ends = Vec::with_capacity(tails.len());
     for (scope, _, last) in &tails {
         let Some((base_witness, base_at, base)) = c.bases.get(scope) else { return Ok(Fate::NeedDigest) };
-        if *base_witness != witness || *base_at > *last || *last - *base_at > HANDOFF_OPS as i64 {
+        if *base_witness != witness || *base_at > *last {
             return Ok(Fate::NeedDigest);
         }
         let mut digest = *base;
         if *last > *base_at {
+            // The bound is this scope's own work, not global seq arithmetic: `op.seq` is shared by
+            // every scope, so a busy server moved it far past a quiet scope's base and turned a
+            // one-op delta into a cold refold (Hb1). The count is the same indexed query the delta
+            // itself reads, capped at the allowance.
+            if oplog::scope_after(conn, scope, *base_at, HANDOFF_OPS + 1)?.len() > HANDOFF_OPS {
+                return Ok(Fate::NeedDigest);
+            }
             let delta = crate::visibility::digest_between(conn, &c.account, scope, c.window, *base_at, *last)?;
             for (total, part) in digest.xor.iter_mut().zip(delta.xor) {
                 *total ^= part;
@@ -446,10 +468,6 @@ fn handoff(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &queue::Queu
             digest.count += delta.count;
         }
         ends.push((scope.clone(), *last, digest));
-    }
-    // A cursor past what the log has means a restore this device has not reconciled yet.
-    if ends.iter().any(|(scope, to, _)| c.origin_gt(scope, *to)) {
-        return Ok(Fate::GiveUp);
     }
     for (scope, tail, last) in tails {
         c.next.insert(scope.clone(), last);
@@ -1109,6 +1127,119 @@ mod tests {
             }
             drop(conn);
         }
+    }
+
+    /// Hb1 (HIGH): a Pull whose cursor is far past the log must give up - the reconnect's Hello
+    /// reconciles - instead of asking for a digest for ever while holding the one catch-up lane.
+    /// On the parent the handoff returns `NeedDigest`, `prepare` records a base at the log's end,
+    /// `last - base_at` is still far past the bound, and the loop never leaves the lane.
+    #[test]
+    fn a_pull_past_the_log_gives_up_before_the_digest_step() {
+        let fixture = Fixture::new();
+        let s = &fixture.s;
+        let (queue, mut rx) = super::queue::Queue::new(0, 0);
+        let last = {
+            let conn = s.db.read(Class::Other);
+            oplog::max_seq(&conn, &scope(10)).unwrap()
+        };
+        let mut c = new_catchup(s, &id(2), None, Some(&scope(10)), BTreeMap::from([(scope(10), last + 10_000)]));
+        match stage(s, &mut c, 64, || false).unwrap() {
+            Staged::Drained => {}
+            _ => panic!("a cursor past the log stages an empty, drained segment"),
+        }
+        let conn = s.db.write(Class::Catchup);
+        let fate = publish(s, &conn, &mut c, &queue).unwrap();
+        drop(conn);
+        assert!(matches!(fate, Fate::GiveUp), "a cursor past the log must give up, not ask for a digest");
+        assert_eq!(c.discards, 0, "it is not a restart to count against the catch-up");
+        let frames = drain(&queue, &mut rx);
+        assert!(
+            !frames.iter().any(|f| matches!(f, Frame::Caught { .. })),
+            "no digest is sent for a log this device is already past"
+        );
+    }
+
+    /// Hb1's second half: the handoff's delta bound must be the scope's own ops, not global seq
+    /// arithmetic. 10 000 ops in a space this account does not hold move `op.seq` without moving
+    /// this scope; one new op here is a one-op delta, not a cold refold of the quiet scope.
+    #[test]
+    fn a_big_global_seq_gap_does_not_refold_a_quiet_scope() {
+        let fixture = Fixture::new();
+        let s = &fixture.s;
+        let (queue, mut rx) = super::queue::Queue::new(0, 0);
+        let (base_at, base) = {
+            let conn = s.db.write(Class::Other);
+            crate::digests::digest_at(&conn, &id(2), &scope(10), None).unwrap()
+        };
+        let witness = {
+            let conn = s.db.read(Class::Other);
+            crate::digests::visibility_version(&conn).unwrap()
+        };
+        // A scope the account is not in: inserted raw, so only `op.seq` moves.
+        {
+            let conn = s.db.write(Class::Ingest);
+            conn.execute_batch("SAVEPOINT seq_gap").unwrap();
+            for n in 0..10_000 {
+                insert_raw(&conn, 11, n);
+            }
+            conn.execute_batch("RELEASE seq_gap").unwrap();
+            apply(&conn, 10, "message.send", id(95), json!({"channel_id":id(20),"text":"one new op"}));
+        }
+        let last = {
+            let conn = s.db.read(Class::Other);
+            oplog::max_seq(&conn, &scope(10)).unwrap()
+        };
+        assert!(last - base_at > HANDOFF_OPS as i64, "the global seq gap is far past the old bound");
+        let mut c = new_catchup(s, &id(2), None, Some(&scope(10)), BTreeMap::from([(scope(10), base_at)]));
+        c.bases.insert(scope(10), (witness, base_at, base));
+        match stage(s, &mut c, 64, || false).unwrap() {
+            Staged::Drained => {}
+            _ => panic!("the one new op is one page, drained"),
+        }
+        let conn = s.db.write(Class::Catchup);
+        let fate = publish(s, &conn, &mut c, &queue).unwrap();
+        drop(conn);
+        assert!(matches!(fate, Fate::Done), "a one-op delta must not ask for a fresh base");
+        assert_eq!(c.discards, 0);
+        let frames = drain(&queue, &mut rx);
+        let (to, digest) = frames
+            .iter()
+            .find_map(|f| match f {
+                Frame::Caught { to, digest, .. } => Some((*to, *digest)),
+                _ => None,
+            })
+            .expect("the handoff ends with the scope's digest");
+        let conn = s.db.read(Class::Other);
+        let want = crate::visibility::visible_digest_in(&conn, &id(2), &scope(10), None).unwrap();
+        drop(conn);
+        assert_eq!(to, last);
+        assert_eq!(digest, want, "the bounded delta still gives the exact digest");
+    }
+
+    /// `oplog::insert` without projection: a seq gap in another scope, which is all that test needs.
+    fn insert_raw(conn: &Connection, space: u8, n: u64) {
+        let op = Op {
+            id: new_id(n + 500_000, [8; 10]),
+            kind: "message.send".into(),
+            v: 1,
+            scope: scope(space),
+            entity_id: Some(new_id(n + 600_000, [7; 10])),
+            hlc: Hlc::new(n + 900_000, 0, 1),
+            device_at: (n + 900_000) as i64,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload: json!({}),
+            seq: None,
+            account_id: Some(id(1)),
+            device_id: Some(id(200)),
+            occurred_at: Some((n + 900_000) as i64),
+            received_at: Some((n + 900_000) as i64),
+        };
+        oplog::insert(conn, &op, false, false).unwrap();
     }
 
     /// A rollback moves no witness (so a discarded segment was not a false alarm), and an ordinary

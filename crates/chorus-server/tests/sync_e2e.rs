@@ -1721,6 +1721,48 @@ async fn answers(ws: &mut Ws) -> bool {
 
 /// OPS.md §9: an account keeps at most `sync_sockets_per_account` sockets; a new one closes the
 /// oldest with `too_many_connections`.
+/// Hb1 (HIGH): one Pull whose cursor is far past the log must not hold the only catch-up lane (a
+/// `Pull`'s `after` was never checked, and the handoff then asked for a digest for ever). The
+/// device is told to reconnect - its next Hello sees the cursor past the log and reconciles - and
+/// another device's hello catch-up, which takes the same lane, still finishes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_past_the_log_gives_up_and_leaves_the_catch_up_lane_free() {
+    let s = start().await;
+    let a = enrol(&s, auth::InviteKind::System, None, 31, "stars").await;
+    let account = a["account_id"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&a, 31);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let acct = phone.scope("account:");
+    phone.create("member.create", &acct, &new_id(1, [77; 10]), json!({"name": "Kai"})).await;
+    // A second device of the same account asks for a scope from far past its log.
+    let second = enrol(&s, auth::InviteKind::Device, Some(&account), 32, "").await;
+    let mut raw = signed_socket(&s, second["session"].as_str().unwrap(), second["device_id"].as_str().unwrap()).await;
+    let pull = Frame::Pull { scope: acct.clone(), after: 10_000_000 };
+    raw.send(Message::Text(serde_json::to_string(&pull).unwrap().into())).await.unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match next_frame(&mut raw).await {
+                Some(Frame::Error { code, .. }) => break code,
+                Some(_) => continue,
+                None => break "closed without an answer".to_string(),
+            }
+        }
+    })
+    .await
+    .expect("a cursor past the log must give up, not hold the catch-up lane asking for a digest");
+    assert_eq!(answer, "catchup_restarting");
+    // The lane is free: another device's hello (the same lane) completes.
+    let friend = enrol(&s, auth::InviteKind::Person, None, 33, "alex").await;
+    let mut laptop = Device::new(&friend, 33);
+    laptop.connect(&s).await;
+    laptop.drain(Q).await;
+    assert!(
+        laptop.store.scopes.iter().any(|sc| sc.starts_with("account:")),
+        "a second device's hello completed: the catch-up lane was released"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_account_has_a_limited_number_of_sync_sockets() {
     let mut cfg = Config::default();
