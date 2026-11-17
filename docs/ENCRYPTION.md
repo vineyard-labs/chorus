@@ -102,7 +102,7 @@ Checked against the code; each is fixed in the section named.
 | **A network observer** | Timing and sizes. Push services (Google, Mozilla, Apple, ntfy) see timing and size of RFC 8291 records (D-061). | Read anything: TLS to the server, RFC 8291 to push services, and the inner payload is sealed again. |
 | **Whoever controls a client build** (the operator for the web app, served on every load; whoever signs the in-app Android update, installed silently on Android 12+, D-060) | Once a device runs the changed build: take its keys, and so read everything its account can open, history included. | Read accounts none of whose devices ran it. Change a phone that installed the release-signed APK from GitHub (D-072): it refuses an update signed with another key. |
 | **Other accounts** (followers, co-members) | Read what they are given, as today, and keep it. A removed member keeps what it already had. A later member of an audience, given old ciphertext by the operator, can open what was sealed for that audience before it joined, items since narrowed or deleted included (§4.3). A guest of one internal channel holds the key of the whole internal space (§4.4, open point 5). With the operator's help, a member of a space can make a sealed message read as another member's to the rest (they share its key). | Read content written after their removal (new epochs), or before they joined a space without `history` (join epochs). |
-| **A signed-out or stolen device** | Read its local copy (as today: SQLCipher on Android; the browser profile on the web). Until another device rotates, decrypt new ciphertext if someone gives it some; with the operator hiding the rotation from other accounts, act as its account toward them until they learn of it (§4.7). With the operator, against a device that hasn't been shown the rotation: write ops under the root it held, which such a device still counts (§4.11); on a chat's epoch that was current at its sign-out, sign a fork or a grant, which misleads only a device that hasn't accepted the true successor (§4.7, §4.11); and give a device recovering the account a forged continuation, unless a new recovery code was made at the sign-out (§5.6 step 6, §5.7). A removed member, with the operator, can do the same in a chat for a device new to its account. | Fetch anything: its session is gone at once (D-152). Write anything that counts on a device that has adopted the rotation, whatever date it carries. |
+| **A signed-out or stolen device** | Read its local copy (as today: SQLCipher on Android; the browser profile on the web). Until another device rotates, decrypt new ciphertext if someone gives it some; with the operator hiding the rotation from other accounts, act as its account toward them until they learn of it (§4.7). With the operator, against a device that hasn't been shown the rotation: write ops under the root it held, which such a device still counts (§4.11); on a chat's epoch that was current at its sign-out, sign a fork or a grant, which misleads only a device that hasn't accepted the true successor (§4.7, §4.11); show a device that was offline at the sign-out a false next root, under which it seals until it is shown the real one (§5.6 step 6); and give a device recovering the account a forged continuation, unless a new recovery code was made at the sign-out (§5.6 step 6, §5.7). A removed member, with the operator, can do the same in a chat for a device new to its account. | Fetch anything: its session is gone at once (D-152). Write anything that counts on a device that has adopted the rotation, whatever date it carries. |
 | **Recovery friends** | Any 2 of them (the threshold) together can recover the account's keys, by design. | Fewer than the threshold learn nothing (Shamir). One dishonest friend, even with the operator, knows only the code read to it, which no other friend's device accepts (§4.9). |
 
 ### 1.2 What stays visible
@@ -152,13 +152,20 @@ Those steps, without changing an app:
 5. **With a signed-out device or a removed member.** Together with a device signed out of the
    account, or a member removed from a chat, and an older state withheld from the device it
    targets: use that device's or member's old keys against a device not yet shown the removal or
-   the rotation (§4.7, §4.11), and against a device recovering the account, forge its
-   continuation unless a new recovery code was made at the sign-out (§5.6 step 6, §5.7).
+   the rotation (§4.7, §4.11); against a device of the account that was offline at the sign-out,
+   show it a false next root of the signed-out device's making, under which it seals the account's
+   private data until it is shown the real one, whether or not a new recovery code was made
+   (§5.6 step 6); and against a device recovering the account, forge its continuation unless a new
+   recovery code was made at the sign-out (§5.6 step 6, §5.7).
 
 Changing an app is the other way: a changed build shows by its hash (open point 16). Not claimed
 either: that metadata is hidden (§1.2); that what was once sealed for an audience stays out of
 reach of that audience's later members if the operator hands it to them (§4.3); that a guest of
-one internal channel can't read the rest of the internal space (open point 5).
+one internal channel can't read the rest of the internal space (open point 5); that the operator
+can't lock one of the account's devices out: by listing a device as inactive while another
+rotates, it can leave that device out of the new root for good when the device that added it is
+gone and nobody approves it with a code, and listing it as active again later doesn't bring it
+back (§4.2). That costs the device access; it discloses nothing.
 
 ### 1.4 README wording
 
@@ -576,7 +583,12 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   roster plus the additions under e it has verified, minus the names e + 1 revokes, minus any
   name revoked by a root on its chain since the last reset, minus any name the server would
   refuse (a device it no longer lists as active, a token no longer live; leaving one out costs
-  it access, never discloses anything). Each name keeps the key it had where the device read it.
+  it access, never discloses anything). That cost can be for good, and it is an accepted limit:
+  the operator, by listing a device as inactive while another device rotates, leaves it out of
+  the new root; if the device that added it is gone (signed out, lost, or it was the setup
+  device, which has no adder) and no device that holds the root approves it with a code, it never
+  gets that root or any later one. Listing it as active again afterwards does not bring it back:
+  only its adder or an approval does (below), or recovery. Each name keeps the key it had where the device read it.
   An addition's key is in its record. A roster name has only a kid: for `device:<id>` (the setup
   device and a reset's device write no `key.device`, §5.1 step 4, §5.9 step 3) the rotating device
   takes the seal key the server has registered for that device (`device.seal_key`, §4.1) and uses
@@ -665,8 +677,15 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   record naming an older root is accepted while that root is applied (§4.8) and counts under that
   root only. A device
   holding root a that sees a newer root with no wrap to itself, and no `key.wrap` to it, publishes
-  an approval tag and shows "Approve this device on your other device" (§5.1 step 7); whichever
-  comes first, its adder adding it again or the approval, gives it the root, and the prompt goes.
+  an approval tag (drawing a new code, §4.9) and shows "Approve this device on your other device"
+  (§5.1 step 7); whichever comes first, its adder adding it again or the approval, gives it the
+  root, and the prompt goes. This holds for every device, however it came in: one approved by its
+  code that a rotation left out after its approver was signed out (so no adder is left) gets the
+  root only by being approved again, as does the setup device left out of a rotation. A device
+  whose wrap of a newer root opens and checks out but whose `prev` walk reaches another root of an
+  epoch it has adopted (it was shown a false root, §5.6 step 6) adopts nothing from that chain and
+  asks to be approved the same way; the root an approval gives it, proved by the code the person
+  typed, replaces its own chain from that epoch on.
 - **No device ever wraps a root to a name revoked** by a root on its chain since the last reset,
   whatever the server says is active.
 - **A device never adopts a `reset` root.** One that holds a root and sees a `reset` root (which
@@ -1489,8 +1508,9 @@ once per sign-out.
    device ever sees the addition without its proof and writes a wrap without one (`keys::due`
    writes wraps only to additions that have none, and no other device knows the code). D is then
    the device that added it (§4.2). The approved device
-   checks `proof` before it adopts the root, and adopts later roots by `prev` (§4.2).
-   To slip in its own device, or its own root, the operator would need the code. Devices without
+   checks `proof` before it adopts the root, and adopts later roots by `prev` (§4.2). If a
+   rotation later leaves it out and D is gone by then, it draws a new code and is approved again
+   the same way (§4.2). To slip in its own device, or its own root, the operator would need the code. Devices without
    `seal1` stay read-only until updated.
 
 ### 5.2 Link a device
@@ -1636,6 +1656,14 @@ once per sign-out.
    the person declines, the screen says what
    that leaves open: "A device you signed out could still, with whoever runs the server, fool a
    device you recover this account on later. Make a new recovery code to close that." (§1.3).
+   What a new code does not close: D3 holds `RKₑ` and `Gₑ`, so with the operator, which withholds
+   step 2's root, it can show a device that was offline at the sign-out (one that holds e and has
+   not yet seen e + 1) a false root e + 1 of its own, signed by `Gₑ` and wrapped to that device's
+   seal key. The device checks it out, adopts it and seals the account's private data under its
+   `P`, which D3 knows, until it is shown the real chain; then its `prev` walk from the real root
+   reaches a different e + 1, so it adopts nothing and asks to be approved (§4.2), and the approval
+   gives it the real root. A new code closes the same forgery only for a device recovering later
+   (§5.7), whose anchor is then past D3's keys. Stated in §1.3.
 
 ### 5.7 Recovery with the code
 
@@ -1973,7 +2001,7 @@ granted it, which is the side channel above. Nothing in NOTIFICATIONS §5 reads 
 
 ### 8.2 What the server adds
 
-In a sealed scope, at ingest of a new op: every path `SEALED` lists for the kind is an envelope
+In a sealed scope, at ingest of a new op, after the version gate (§9.1: `upgrade_required` is checked first): every path `SEALED` lists for the kind is an envelope
 (`must_seal`, retry: the device seals and sends again); each is well formed with a Padmé size; `k`
 or each `w` key is the one its `KeyRule` asks for (the space's epoch; the owning account's `P` in
 an internal space that has no epoch; the author's `P` for a non-public message, known to the server by `key.root.p`, projected as (account, root epoch) →
@@ -2030,16 +2058,21 @@ readers who left.
   the same.
 - A device without the capability, of a sealed account or in a sealed space: gets no op holding
   an envelope; its digests leave them out (the D-075 mechanism, `visibility::visible_digest_in`
-  with one more rule), so no repair loop; its pushes into a sealed scope are refused
-  `upgrade_required` (`retry: false`), which today's clients show in Sync issues with the
-  message "Update Chorus to keep syncing this chat".
+  with one more rule), so no repair loop. Its pushes are refused `upgrade_required` (`retry:
+  false`), which today's clients show in Sync issues with the message "Update Chorus to keep
+  syncing this chat": if its account is sealed, every push, into a plain space as much as a sealed
+  one; if its account is plain, every push into a sealed space (a shared space another account
+  sealed). The server checks this before `must_seal` (§8.2, §9.2), so such a device is told to
+  update, never to set up encryption, which it can't do yet.
 - **`welcome.read_only`**: one string field, absent when the account may write. Its values are
   `"suspended"` (lane A's: the account is suspended) and `"upgrade_required"` (this gate: the
   device lacks a capability its sealed account needs, `account.needs`). When both apply it is
   `"upgrade_required"` (lane A, 2026-11-16: updating is the one thing the person can do, and a
-  device below the gate is sent no sealed ops; after it updates it is told `"suspended"`). A client that doesn't know a value treats it as read-only. A device sent
-  `"upgrade_required"` may still push into a plain space; the server refuses only what lands in a
-  sealed scope.
+  device below the gate is sent no sealed ops; after it updates it is told `"suspended"`). A client that doesn't know a value treats it as read-only. `"upgrade_required"`
+  means the device may not write at all until it updates: every push from it is refused
+  `upgrade_required`, plain spaces included, so a suspended account gets no way to write through a
+  device below the gate, and read-only means the same on every client that knows the value and
+  every one that doesn't.
 
 ### 9.2 Sealed and plain side by side (E3 to E6)
 
@@ -2056,8 +2089,9 @@ readers who left.
   chat?" with the list of accounts that will hold its keys; Seal now is there earlier too, and
   locks out who hasn't set up. Admins can't seal (agent's proposal, D-222). Until it is sealed
   the header says "Not sealed yet: waiting for @owner" or "waiting for @b". Once sealed, a plain
-  member can't read new messages and its pushes there are refused `must_seal` (its device says
-  to set up encryption). An internal space seals with its account, under `P` while it has never
+  member can't read new messages, and its pushes there are refused: `upgrade_required` from a
+  device without `seal1` (checked first, §9.1: it is told to update), `must_seal` from one with it
+  (its device says to set up encryption). An internal space seals with its account, under `P` while it has never
   had a guest (§2.1); its own epochs start with its first guest (stage 3, §4.4).
 - **A device never unseals a chat.** Each device keeps in its keyring the scopes it has seen
   sealed (an epoch it accepted), and every device of a sealed account writes the checkpoint
@@ -2187,7 +2221,7 @@ Record the measurements in NOTES.md; if a budget fails, E1 says what to change b
 | Phase | Work | Done when |
 | --- | --- | --- |
 | **E1** Core | `chorus_core::seal` (classes, coordinates, bound values, AD, Padmé, envelope plan/finish/open/check) and `chorus_core::keys` (keyring, `due` with §4.11's rules, the space chain, recovery code, comparison codes, fingerprints, Shamir, wraps, MAC and signature statements, file layout); `authors` and `attachments` added to `REVISE_IMMUTABLE_FIELDS`; the `seal` feature with the ciphers (aes-gcm 0.10, hkdf 0.12, hmac 0.12, sha2 0.10, p256 0.14 `ecdh`+`ecdsa`+`pkcs8`; all already in the lockfile); wasm exports of the layouts and statements; UniFFI exports of the whole; `web/src/lib/seal/` on WebCrypto; the SW's AD builder and one-level unwrap | Every vector in `fixtures/crypto/` and `fixtures/keys/` passes on Rust, wasm in Node, UniFFI in the Android JVM tests and WebCrypto in vitest (the SW's JS on `ad.json`, `envelope.json`, `wrap.json`, `multi_envelope.json`); the fuzzers generate envelopes and never fail a projection; §10's measurements are in NOTES |
-| **E2** Root and devices (stage 1) | Seal keys registered after redeem, the call repeatable to add or replace the approval tag; `key.root` with signing keys, `p`, `at`, `self`, `chain`, `mac`, `wraps` and `roster` (with their own server checks), `revoked` and `recovery`; who holds a root (roster and additions) and the rotation's roster (§4.2); adoption by the `prev` chain; `key.wrap`, `key.device` with `link`, `key.recovery {code}`; `keys::due`'s root part (wraps to additions; each device adding again what it added, the Link's maker included); reset roots listed under Sync issues and never adopted; Link with the fragment secret (the QR encoder moved into core); approving a device by the typed secret code with its tag and proof; recovery anchored in the code's secret; the new recovery code offered at sign-out and carried in the rotation's root; setup with the code; restore with the code; sign-out rotation of the root; `caps`, the gate and `welcome.read_only` | On the emulator and the web against an isolated demo server: a second device links by QR and reads; a third links while the second signs a fourth out without having seen the third, and gets the newest root from the Link's maker; with all signed out, a new one restores with the code; a build without `seal1` gets no envelope, its push is refused and its welcome says `upgrade_required`; every stage 1 fixture of §11.2 passes; privacy_audit a32, a37, a57, and a47's root and device cases |
+| **E2** Root and devices (stage 1) | Seal keys registered after redeem, the call repeatable to add or replace the approval tag; `key.root` with signing keys, `p`, `at`, `self`, `chain`, `mac`, `wraps` and `roster` (with their own server checks), `revoked` and `recovery`; who holds a root (roster and additions) and the rotation's roster (§4.2); adoption by the `prev` chain; `key.wrap`, `key.device` with `link`, `key.recovery {code}`; `keys::due`'s root part (wraps to additions; each device adding again what it added, the Link's maker included); reset roots listed under Sync issues and never adopted; Link with the fragment secret (the QR encoder moved into core); approving a device by the typed secret code with its tag and proof; recovery anchored in the code's secret; the new recovery code offered at sign-out and carried in the rotation's root; setup with the code; restore with the code; sign-out rotation of the root; `caps`, the gate and `welcome.read_only` | On the emulator and the web against an isolated demo server: a second device links by QR and reads; a third links while the second signs a fourth out without having seen the third, and gets the newest root from the Link's maker; with all signed out, a new one restores with the code; a build without `seal1` gets no envelope, its pushes are refused `upgrade_required` (into a plain space too, and before `must_seal` in a sealed shared space of a plain account) and its welcome says `upgrade_required`; every stage 1 fixture of §11.2 passes; privacy_audit a32, a37, a57, and a47's root and device cases |
 | **E3** Private data (stage 1) | `P`, changing with the root (older values read through `prev`); the internal space's channels and messages under `P` while it has never had a guest (no space epochs); asides and members-only messages there, `mentions`, prefs, drafts, stages, front notes, the private names (§2.2), profile parts whose audience is private, sort keys, sigils, proxy tags; **files** of everything sealed here; `must_seal` and `stale_key` for `P` by the root's `p`; device-side exports; the server's exports refused for sealed data | A scan of the demo database after writing a private entry, aside, pref, note and photo on a sealed account finds no canary text and no plain file bytes; after a sign-out, older private values still open on the remaining devices and new ones are sealed under the new `P`; a device's export equals the server's export of the same data on a plain copy of the account (fixture); privacy_audit a38, a44 |
 | **E4** Views and audiences (stage 2) | `op.auth` stored and forwarded; only current-root ops counting; private posts (item keys under `P`) with the other posts; Views (§6.3), with `key.audience` filtered for other accounts; audience snapshots with `as_of`; "Only us" for an audience with no authenticated op; new item keys on an edit after a revocation; audience families with `members`, card keys, grants, `keys::due`; `auth` on the ops of §4.11 and on `POST /follows`; restated audiences; cards; posts' item keys; default handles from owning devices; feeds' three values; notifications rendered on devices (Android, web push, inbox) | privacy_audit a33–a35, a42, a46, a47's account cases and the extended reveal property test pass; a friend's profile and posts open offline; a follower's switch notification from a sealed account shows names on Android and in web push |
 | **E5** Spaces (stage 3) | `key.sealed`; an internal space's own epochs from its first guest; Signed space epochs (start, leave, join without history, revoke) with their `after` and `grants`, grants delivered to every member, the checkpoints (with `gen`) and chain of §4.11, floors, the server's `conflict` and `stale_key` on epochs and grants, invitations opened by the person, lazy successors after another member's revoking change, space card keys, the owner's Seal now with its list, sealed-scope memory, guests, files in spaces | Two accounts chat on an isolated demo with the server holding only ciphertext (scan); a removed member's keys don't open a message written after; a joiner without `history` can't open earlier ciphertext of that epoch; privacy_audit a36, a47's space cases, a49; the chaos test (SYNC §9.3) runs with key ops and envelopes |
@@ -2230,7 +2264,11 @@ exact bytes of every statement it makes and the expected result:
   a `reset` root listed and not adopted, the device's writes unchanged; a device in no roster of
   a newer root publishing its approval tag; a walk 3 → 2 → 1 through a variant of root 2 (the
   same statement and kid, a valid `mac` of its own made with `RK₂`, one revocation left out)
-  refused, because root 3's `mac` covers the genuine root 2's `mac`.
+  refused, because root 3's `mac` covers the genuine root 2's `mac`; a device that adopted a false
+  e + 1 (signed by `Gₑ`, wrapped to it) then shown the real e + 2: its walk reaches a different
+  e + 1, it adopts nothing and publishes its approval tag, and the approved root, with its proof,
+  replaces its chain from e + 1; an approved device left out of a rotation after its approver was
+  signed out drawing a new code and publishing its tag.
 - `intent.json`: a sign-out that loses to an unrelated rotation, written again at e + 2 for the
   names the winner did not revoke and counting none of the winner's additions; a sign-out the
   winner already satisfies, writing nothing; a new code from a losing root re-anchored at e + 2
