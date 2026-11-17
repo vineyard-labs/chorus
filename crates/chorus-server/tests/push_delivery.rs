@@ -23,7 +23,14 @@ struct Stats {
     peak: usize,
     arrivals: Vec<(String, Instant)>,
     done: Vec<(String, Vec<u8>)>,
-    answered: usize,
+}
+
+/// The endpoint's statistics and its key, so a handler can read the push's own text: the delay must
+/// follow the payload, not the arrival order (F3).
+#[derive(Clone)]
+struct EndpointState {
+    stats: Arc<Mutex<Stats>>,
+    key: p256::SecretKey,
 }
 
 /// Decrements on drop, so a request the sender abandons (a timeout) still leaves the count right.
@@ -35,28 +42,31 @@ impl Drop for Active {
 }
 
 async fn answer(
-    State(stats): State<Arc<Mutex<Stats>>>,
+    State(state): State<EndpointState>,
     Path((mode, device)): Path<(String, String)>,
     body: axum::body::Bytes,
 ) -> StatusCode {
-    let delay = {
-        let mut s = stats.lock().unwrap();
+    let text = push::decrypt(&state.key, &AUTH, &body)
+        .and_then(|plain| serde_json::from_slice::<Value>(&plain).ok())
+        .and_then(|v| v["text"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    // The delay follows the *payload*, not the arrival order: a sender that starts both pushes at
+    // once still gets "second" answered first, so the ordering assertion fails for it (F3).
+    let delay = match mode.as_str() {
+        "stuck" => Duration::from_secs(60),
+        "slow" => Duration::from_millis(120),
+        "first-slow" if text == "first" => Duration::from_millis(200),
+        _ => Duration::ZERO,
+    };
+    {
+        let mut s = state.stats.lock().unwrap();
         s.active += 1;
         s.peak = s.peak.max(s.active);
         s.arrivals.push((device.clone(), Instant::now()));
-        s.answered += 1;
-        match mode.as_str() {
-            "stuck" => Duration::from_secs(60),
-            "slow" => Duration::from_millis(120),
-            // only the first push to this endpoint is slow, so a sender that keeps one device's
-            // pushes in order shows them completing in that order
-            "first-slow" if s.answered == 1 => Duration::from_millis(200),
-            _ => Duration::ZERO,
-        }
-    };
-    let _active = Active(stats.clone());
+    }
+    let _active = Active(state.stats.clone());
     tokio::time::sleep(delay).await;
-    stats.lock().unwrap().done.push((device, body.to_vec()));
+    state.stats.lock().unwrap().done.push((device, body.to_vec()));
     StatusCode::OK
 }
 
@@ -69,12 +79,13 @@ struct Endpoint {
 impl Endpoint {
     async fn start() -> Endpoint {
         let stats = Arc::new(Mutex::new(Stats::default()));
-        let router =
-            axum::Router::new().route("/push/{mode}/{device}", axum::routing::post(answer)).with_state(stats.clone());
+        let key = p256::SecretKey::from_slice(&[5; 32]).unwrap();
+        let state = EndpointState { stats: stats.clone(), key: key.clone() };
+        let router = axum::Router::new().route("/push/{mode}/{device}", axum::routing::post(answer)).with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        Endpoint { base, stats, key: p256::SecretKey::from_slice(&[5; 32]).unwrap() }
+        Endpoint { base, stats, key }
     }
 
     fn endpoint(&self, mode: &str, device: &str) -> String {
@@ -214,6 +225,7 @@ async fn two_pushes_to_one_device_arrive_in_order() {
     .await;
     let stats = e.stats();
     assert_eq!(stats.done.len(), 2);
+    assert_eq!(stats.peak, 1, "the second push is not started until the first is answered");
     let texts: Vec<String> = stats
         .done
         .iter()
