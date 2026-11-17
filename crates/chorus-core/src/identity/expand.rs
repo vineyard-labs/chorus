@@ -238,64 +238,46 @@ fn strongly_connected(edges: &[Edge]) -> Vec<Vec<String>> {
     out
 }
 
-/// §1.6's closed cycle: a **simple** directed cycle inside the component that does not go out and
-/// back along one relation. A single symmetric row (a Duality, a two-way switch) is a 2-cycle with
-/// one relation and is not a cycle; a chain of two such rows is not either, even though both pairs
-/// form one strongly connected component (the Sol-Luna-Lune chain of §12.2).
+/// §1.6's closed cycle: a directed cycle inside the component that does not go out and back along
+/// one relation. A single symmetric row (a Duality, a two-way switch) is a 2-cycle with one relation
+/// and is not a cycle; a chain of two such rows is not either, even though both pairs form one
+/// strongly connected component (the Sol-Luna-Lune chain of §12.2).
 ///
-/// The search walks simple paths from each node, so the budget only bites on a pathological dense
-/// component; past it the answer is "no cycle", the narrower report.
+/// The check is polynomial and has no budget: for each edge `u → v` of relation R, is `u` reachable
+/// from `v` without using R? If so, that edge plus a shortest such path is a simple cycle through
+/// two relations. Scoping the search to one edge at a time is what keeps a dense symmetric group
+/// (one relation, many edges) from starving a real cycle elsewhere in the same component, and the
+/// answer is narrower than "any simple cycle": a cycle that alternates R, R', R, R' around four or
+/// more nodes is missed, which only under-reports the Advanced note and never changes an answer.
 fn has_cycle_through_two_relations(edges: &[Edge], component: &BTreeSet<String>) -> bool {
     let inside: Vec<&Edge> =
         edges.iter().filter(|e| component.contains(&e.from) && component.contains(&e.to)).collect();
     if inside.len() < 2 {
         return false;
     }
-    let mut budget = 20_000usize;
-    for start in component {
-        let mut path: BTreeSet<&str> = BTreeSet::new();
-        if path.insert(start.as_str()) && walk_cycle(start, start, &mut path, &BTreeSet::new(), &inside, &mut budget) {
-            return true;
-        }
-        if budget == 0 {
-            return false;
-        }
+    let mut out: BTreeMap<&str, Vec<&Edge>> = BTreeMap::new();
+    for e in &inside {
+        out.entry(e.from.as_str()).or_default().push(e);
     }
-    false
-}
-
-fn walk_cycle<'a>(
-    current: &'a str,
-    start: &'a str,
-    path: &mut BTreeSet<&'a str>,
-    relations: &BTreeSet<&'a str>,
-    inside: &[&'a Edge],
-    budget: &mut usize,
-) -> bool {
-    for e in inside {
-        if e.from != current {
+    for start in &inside {
+        if start.from == start.to {
             continue;
         }
-        if *budget == 0 {
-            return false;
-        }
-        *budget -= 1;
-        let mut seen = relations.clone();
-        seen.insert(e.relation.as_str());
-        if e.to == start {
-            if seen.len() > 1 {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        seen.insert(start.to.as_str());
+        let mut todo: Vec<&str> = vec![start.to.as_str()];
+        while let Some(node) = todo.pop() {
+            if node == start.from.as_str() {
                 return true;
             }
-            continue;
-        }
-        if path.contains(e.to.as_str()) {
-            continue;
-        }
-        path.insert(e.to.as_str());
-        let found = walk_cycle(e.to.as_str(), start, path, &seen, inside, budget);
-        path.remove(e.to.as_str());
-        if found {
-            return true;
+            for e in out.get(node).map(Vec::as_slice).unwrap_or(&[]) {
+                if e.relation == start.relation {
+                    continue; // the cycle must turn through another relation
+                }
+                if seen.insert(e.to.as_str()) {
+                    todo.push(e.to.as_str());
+                }
+            }
         }
     }
     false
@@ -966,6 +948,34 @@ mod tests {
             let mut got = strongly_connected(&edges);
             got.sort();
             assert_eq!(got, expected, "edges {edges:?}");
+        }
+    }
+
+    /// A dense symmetric group must not starve the search: 15 members joined both ways by one
+    /// relation (210 edges) is not a cycle itself, and a three-relation cycle hanging off it in the
+    /// same component is still reported.
+    #[test]
+    fn a_dense_symmetric_group_does_not_hide_a_real_cycle() {
+        let mut dense: Vec<Edge> = Vec::new();
+        for i in 0..15 {
+            for j in 0..15 {
+                if i != j {
+                    dense.push(edge(&format!("m{i:02}"), &format!("m{j:02}"), "dense"));
+                }
+            }
+        }
+        assert!(closed_cycles(&graph(&dense), &BTreeMap::new()).is_empty(), "one relation, no cycle");
+        let mut with_cycle = dense.clone();
+        // m00 <-> a, and the triangle a -> b -> c -> a through three relations
+        with_cycle.push(edge("m00", "a", "dense"));
+        with_cycle.push(edge("a", "m00", "dense"));
+        with_cycle.push(edge("a", "b", "r1"));
+        with_cycle.push(edge("b", "c", "r2"));
+        with_cycle.push(edge("c", "a", "r3"));
+        let reported = closed_cycles(&graph(&with_cycle), &BTreeMap::new());
+        assert_eq!(reported.len(), 1, "the component is one closed cycle: {reported:?}");
+        for member in ["a", "b", "c", "m00", "m14"] {
+            assert!(reported[0].iter().any(|m| m == member), "{member} is in the component: {reported:?}");
         }
     }
 

@@ -139,15 +139,49 @@ fn resolve_500_members() {
     let may_speak_total = started.elapsed();
     let may_speak = may_speak_total / (chats.len() as u32 * 3);
 
+    // §1.6's closed-cycle check on the shape that starved the first search: 15 members joined both
+    // ways by one relation (210 edges, not a cycle itself) plus a three-relation cycle hanging off
+    // them in the same component.
+    let mut dense: Vec<expand::Edge> = Vec::new();
+    let mut add = |from: &str, to: &str, relation: &str| {
+        dense.push(expand::Edge {
+            from: from.into(),
+            to: to.into(),
+            relation: relation.into(),
+            reltype: "contains".into(),
+            kind: expand::EdgeKind::Direct,
+            transitive: true,
+        });
+    };
+    for i in 0..15 {
+        for j in 0..15 {
+            if i != j {
+                add(&format!("g{i:02}"), &format!("g{j:02}"), "dense");
+            }
+        }
+    }
+    add("g00", "x", "dense");
+    add("x", "g00", "dense");
+    add("x", "y", "r1");
+    add("y", "z", "r2");
+    add("z", "x", "r3");
+    let graphs = std::collections::BTreeMap::from([(Effect::See, dense)]);
+    let started = Instant::now();
+    let closed = expand::closed_cycles(&graphs, &std::collections::BTreeMap::new());
+    let cycle_check = started.elapsed();
+    assert_eq!(closed.len(), 1, "the dense group plus the triangle is one closed cycle");
+
     eprintln!(
         "identity resolve_500_members: cold {cold:?}; warm presence-only {presence_only:?}; \
-         400 channel queries {queries:?} ({visible} visible); may_speak {may_speak:?} each"
+         400 channel queries {queries:?} ({visible} visible); may_speak {may_speak:?} each; \
+         closed-cycle check {cycle_check:?}"
     );
     assert_eq!(chats.len(), 400);
     assert!(cold <= Duration::from_millis(10), "full cold resolve {cold:?} over 10 ms");
     assert!(presence_only <= Duration::from_millis(2), "warm presence-only resolve {presence_only:?} over 2 ms");
     assert!(queries <= Duration::from_millis(400 * 2 / 10), "400 channel queries {queries:?} over 80 ms");
     assert!(may_speak <= Duration::from_micros(200), "warm may_speak {may_speak:?} over 0.2 ms");
+    assert!(cycle_check <= Duration::from_millis(5), "closed-cycle check {cycle_check:?} over 5 ms");
 }
 
 fn bench_members() -> BTreeMap<String, Member> {
