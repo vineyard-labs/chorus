@@ -134,8 +134,10 @@ look at stored data."
 
 On the web, everything the app stores is encrypted under the person's unlock passphrase: the
 keys, the session, the opened copy and its snapshot, drafts and cached files (§4.10, D-344). A
-stolen browser profile gives metadata only (op ids, counts and sizes) unless the passphrase is
-guessed offline, which costs what §4.10 says. An unlocked session or a changed client build can
+stolen browser profile gives metadata only unless the passphrase is guessed offline, which costs
+what §4.10 says: every plain storage key is a fixed name or an opaque id, so no account, space or
+contact id is in the clear, but the op ids (UUIDv7) give when each op was made, and with the
+number and sizes of records and cached files they show how much the account did and when. An unlocked session or a changed client build can
 use the keys; the passphrase protects the stored copy, not a running app.
 
 Those steps, without changing an app:
@@ -1548,11 +1550,23 @@ combine. In core, about sixty lines, no dependency.
   snapshot, sync metadata and clock; drafts; files waiting to upload and the offline file cache
   (`blobs-v1`, which holds every cached file as a vault record, sealed or not); settings and
   per-device UI state. The search index (§6.1) is built in memory after unlock and never stored.
-  **Plain, and nothing else:** the vault header; the stores' keys (op ids, file hashes, and the
-  names of the `kv` entries, `keyring:<kid>` among them); appearance preferences (theme, accent,
-  text size, so that the unlock screen looks right); flags that carry no id and no text (the
-  install prompt's, the name notice's). Anything stored later that is not on that list is a vault
-  record.
+  **Plain, and nothing else.** Every plain storage key is a fixed name or an opaque random id;
+  none is made from an account, space, member, contact, file or text, and the lookup from a role
+  and a name to its storage key is inside the vault (the role table below gives each key):
+  - IndexedDB `chorus`: in `kv`, the header under `vault`, the lock generation under `lockgen`
+    (*Lock*), and the fixed `v1.…` names of the role table; in `ops`, the op ids; in
+    `blob_uploads`, opaque file ids.
+  - Cache Storage `blobs-v1`: request URLs `/vault/f/<opaque id>`.
+  - localStorage: `chorus-v1-drafts`, `chorus-v1-ui` and `chorus-unsaved-ops` (whose list carries
+    op ids beside the records), the appearance preferences (theme, accent, text size, so that the
+    unlock screen looks right) and flags that carry no id and no text (the install prompt's, the
+    name notice's). sessionStorage: `chorus-v1-drafts` and `chorus-v1-ui`.
+  - Only during a move from an older build (*Enrolment*): the entries still to move, and the old
+    device's record with its key pair until the move ends.
+
+  An opaque id is 16 random bytes in b64, drawn when a file is first stored; the `files` record
+  maps each file's hash to it. Anything stored later that is not on this list is a vault record
+  under a fixed `v1.` name or an opaque id.
 
   *The choice, and what it costs.* The other way was to keep opened data in memory only and
   rebuild it at every unlock: at 100 000 ops that is projecting without a snapshot (6.7 s,
@@ -1592,51 +1606,80 @@ combine. In core, about sixty lines, no dependency.
   ```
 
   The header is stored as that text in `kv` under `vault`. `vault_id` is 16 random bytes drawn
-  with the vault. A reader accepts a header only with exactly these six members, `v` 1, `kdf`
-  `pbkdf2-sha256`, `iter` 600000, `salt` and `vault` decoding to 16 bytes and `key` to 61 bytes
-  that start with `0x01`; and a record only if its first byte is `0x01` and it has at least 29
-  bytes. Anything else is "This browser's copy is from a newer app, or damaged", and nothing is
-  derived. Records are stored as bytes: an IndexedDB value `{r: rec}` (`{id, r}` in `ops`,
-  `{hash, r}` in `blob_uploads`), a Cache Storage response's body, and `b64(rec)` in localStorage
-  and sessionStorage. Under one `VK` a device stays far below 2³² writes (a write per op and a
-  snapshot every 10 s at most is about 3.5 million a year).
+  with the vault and never changes (every record's AD binds it). A reader accepts a header only
+  with exactly these six members, `v` 1, `kdf` `pbkdf2-sha256`, `iter` 600000, `salt` and `vault`
+  decoding to 16 bytes and `key` to 61 bytes that start with `0x01`; and a record only if its
+  first byte is `0x01` and it has at least 29 bytes. Anything else is "This browser's copy is from
+  a newer app, or damaged", and nothing is derived (a move from an older build reads its legacy
+  entries by its own rule, *Enrolment*). Records are stored as bytes: an IndexedDB value `{r:
+  rec}` (`{id, r}` in `ops` and `blob_uploads`), a Cache Storage response's body, and `b64(rec)`
+  in localStorage and sessionStorage. Under one `VK` a device stays far below 2³² writes (a write
+  per op and a snapshot every 10 s at most is about 3.5 million a year).
 
-  | Role | Name | Plaintext | Stored in |
+  Two records are under `KEK`, not `VK`: the device key and the seal key. `KEK` is held only
+  during an unlock or a passphrase change, so a script running in an unlocked page, which can use
+  `VK` to decrypt every other record (the keyring's secrets, Link keys, the replica) and keep what
+  it reads, cannot read the bytes of those two keys without the passphrase; it can use their
+  handles while the page is unlocked. That is the running-app limit (§1.3): a script that captures
+  the passphrase as it is typed gets everything.
+
+  | Role | Name in AD | Plaintext | Storage key |
   | --- | --- | --- | --- |
-  | `vault.key` | empty | the 32 bytes of `VK`, under `KEK` (every other record is under `VK`) | the header's `key` |
-  | `device.auth` | empty | PKCS#8 DER of the device key (ECDSA P-256), as WebCrypto exports `pkcs8` | `kv` |
-  | `device.seal` | empty | PKCS#8 DER of the seal key (ECDH P-256) | `kv` |
-  | `device` | empty | UTF-8 JSON of the device record without its keys: `device_id`, `short_id`, `account_id`, `is_admin`, `session`, `expires_at` and the signed-out fields | `kv` |
-  | `keyring` | the key id | UTF-8 JSON `{"role", "epoch", "secret"}`, `secret` the b64 of the key's bytes | `kv` `keyring:<kid>` |
-  | `chain` | empty | UTF-8 JSON of what the device keeps of its chain (below; §4.2, "A device's first root"), dropped `P` included | `kv` |
-  | `proposal` | the proposed root's kid | UTF-8 JSON of the proposal and its receipt (§4.2) | `kv` |
-  | `recovery` | empty | the 16 bytes `s` a recovering device keeps (§5.7) | `kv` |
-  | `link` | the Link's `link_kid` | the 16 bytes of `L` | `kv` |
-  | `pin` | the other account's id | UTF-8 JSON of the pin (§4.7, stage 2) | `kv` |
-  | `sealed` | the scope (`account:<id>`, `space:<id>`) | UTF-8 JSON of the scope's sealed marker (§9.2) | `kv` |
-  | `op` | the op id | UTF-8 JSON of the stored op, as today | `ops`; the journal |
-  | `snapshot`, `meta`, `hlc` | empty | UTF-8 JSON, as today | `kv` |
-  | `setting` | the setting's key | UTF-8 JSON of its value | `kv` |
-  | `draft` | the draft's storage key | UTF-8 JSON of the draft, as today | localStorage, sessionStorage |
-  | `ui` | the storage key | UTF-8 JSON of the value (collapsed groups, the chat folder) | localStorage, sessionStorage |
-  | `upload` | the file's hash | the file's bytes | `blob_uploads` |
-  | `blob` | the file's hash | the bytes as fetched | `blobs-v1` |
+  | `vault.key` | empty | the 32 bytes of `VK`, under `KEK` | the header's `key` |
+  | `device.auth` | empty | PKCS#8 DER of the device key (ECDSA P-256), as WebCrypto exports `pkcs8`, under `KEK` | `kv` `v1.device.auth` |
+  | `device.seal` | empty | PKCS#8 DER of the seal key (ECDH P-256), under `KEK` | `kv` `v1.device.seal` |
+  | `device.next` | empty | PKCS#8 DER of the new device key during a move (*Enrolment*), under `KEK` | `kv` `v1.device.next` |
+  | `device` | empty | UTF-8 JSON of the device record without its keys: `device_id`, `short_id`, `account_id`, `is_admin`, `session`, `expires_at` and the signed-out fields | `kv` `v1.device` |
+  | `move` | empty | UTF-8 JSON of a move's state (*Enrolment*) | `kv` `v1.move` |
+  | `keyring` | empty | UTF-8 JSON object: key id → `{"role", "epoch", "secret"}`, `secret` the b64 of the key's bytes | `kv` `v1.keyring` |
+  | `chain` | empty | UTF-8 JSON of what the device keeps of its chain (below; §4.2, "A device's first root"), dropped `P` included | `kv` `v1.chain` |
+  | `proposals` | empty | UTF-8 JSON object: proposed root's kid → the proposal and its receipt (§4.2) | `kv` `v1.proposals` |
+  | `recovery` | empty | the 16 bytes `s` a recovering device keeps (§5.7) | `kv` `v1.recovery` |
+  | `links` | empty | UTF-8 JSON object: `link_kid` → b64 of the 16 bytes of `L` | `kv` `v1.links` |
+  | `pins` | empty | UTF-8 JSON object: other account's id → its pin (§4.7, stage 2) | `kv` `v1.pins` |
+  | `sealed` | empty | UTF-8 JSON object: scope (`account:<id>`, `space:<id>`) → its sealed marker (§9.2) | `kv` `v1.sealed` |
+  | `files` | empty | UTF-8 JSON object: file hash → `{"id": <opaque id>, "upload": true?}` | `kv` `v1.files` |
+  | `settings` | empty | UTF-8 JSON object: setting's key → value | `kv` `v1.settings` |
+  | `snapshot`, `meta`, `hlc` | empty | UTF-8 JSON, as today | `kv` `v1.snapshot`, `v1.meta`, `v1.hlc` |
+  | `op` | the op id | UTF-8 JSON of the stored op, as today | `ops` `{id, r}`; the journal |
+  | `upload` | the opaque id | the file's bytes | `blob_uploads` `{id, r}` |
+  | `blob` | the opaque id | the bytes as fetched | `blobs-v1` `/vault/f/<opaque id>` |
+  | `drafts.local`, `drafts.session` | empty | UTF-8 JSON object: draft's context key → draft, as today | `chorus-v1-drafts` in localStorage, in sessionStorage |
+  | `ui.local`, `ui.session` | empty | UTF-8 JSON object: setting → value (collapsed groups, the chat folder) | `chorus-v1-ui` in localStorage, in sessionStorage |
 
-  A JSON plaintext is read by parsing it, never compared as bytes. The unsaved-ops journal
-  (`chorus-unsaved-ops`) is the UTF-8 JSON list `[{"id": <op id>, "r": <b64 of rec>}, …]`,
-  merged by `id` as today. `pagehide` cannot wait for encryption, so each op's record is made when
-  the op is (before its IndexedDB write), and the journal writes records already made; an op made
-  within a millisecond of the page dying, whose record is not ready, is lost as it would be with
-  no journal.
+  What used to be one entry per name (pins, sealed markers, Link keys, keyring keys, drafts) is
+  now one record per role holding a JSON object, so no id reaches a storage key. Each is small
+  (the keyring a few tens of KB at most) and rewritten whole when it changes. `files` is the one
+  that grows with use (one entry per cached file); it is rewritten at most once a second, and at
+  start any `blobs-v1` or `blob_uploads` entry whose opaque id `files` doesn't hold (its map write
+  was lost to a stop) is deleted. A JSON plaintext is read by parsing it, never compared as bytes.
+  The unsaved-ops journal (`chorus-unsaved-ops`) is the UTF-8 JSON list `[{"id": <op id>, "r":
+  <b64 of rec>}, …]`, merged by `id` as today. `pagehide` cannot wait for encryption, so each op's
+  record is made when the op is (before its IndexedDB write), and the journal writes records
+  already made; an op made within a millisecond of the page dying, whose record is not ready, is
+  lost as it would be with no journal.
 
-  *Unlock.* A page that starts asks for the passphrase. The app derives `KEK`, opens `VK`, imports
-  it non-extractable and zeroes its bytes, then opens `device.auth` and `device.seal` and imports
-  them non-extractable the same way, and the keyring's secrets as non-extractable handles; the
-  extractable bytes are dropped. A wrong passphrase fails the tag of the header's `key`: "That
+  *Unlock.* A page that starts asks for the passphrase. The app derives `KEK`, opens `VK` and
+  imports it non-extractable, opens `device.auth` and `device.seal` (under `KEK`) and imports them
+  non-extractable, then drops `KEK` and zeroes every byte it opened; it opens the keyring's secrets
+  as non-extractable handles the same way. A wrong passphrase fails the tag of the header's `key`: "That
   isn't the passphrase." No attempt count: the guessing that matters is offline. A tab that starts
   while another tab of the browser is unlocked (a new tab, or a reload) asks that tab over the
   `chorus-vault` `BroadcastChannel` for its handles (a `CryptoKey` passes as a non-extractable
   handle) and opens without the passphrase; with none unlocked, it asks the person.
+
+  *Changing the passphrase* (Settings › Advanced, this browser). `VK` in memory is a
+  non-extractable handle and is never exported; the change works from the stored bytes. The
+  person types the current passphrase and the new one twice. The app derives the old `KEK` from
+  the current passphrase and the header's salt, opens the header's `key` to the 32 bytes of `VK`
+  and `device.auth` and `device.seal` to their PKCS#8 bytes (a wrong current passphrase fails the
+  tag, and nothing changes); draws a new 16-byte salt and a fresh 12-byte nonce for each of the
+  three; derives the new `KEK`; makes the new header (the same `vault_id`, the new salt, `key` =
+  rec(new `KEK`, "vault.key", "", `VK`)) and the two device records under the new `KEK`; and
+  writes all three in one IndexedDB `kv` transaction, every record encrypted before the
+  transaction opens. Then it zeroes the opened bytes and drops both `KEK`s. Every record under
+  `VK` is untouched, and open tabs keep working. A stop before the transaction commits leaves the
+  old passphrase working; after it, the new one; never both and never neither.
 
   *Lock.* "Lock" is in the account menu (Basic). It posts `lock` on `chorus-vault`, and every tab
   reloads to the unlock screen, which drops its handles and everything opened; it posts `lock` to
@@ -1677,9 +1720,11 @@ combine. In core, about sixty lines, no dependency.
   opens the device list, and the person signs it out there like any device (§5.6, a new root).
 
   *What a stolen profile gives without the passphrase.* The header (the salt, the vault id, the
-  wrapped `VK`); the op ids (which the operator has too), and the number and sizes of the records
-  and the cached files; the appearance settings; that Chorus is installed. No key, session, name,
-  text or other content. Each guess costs 600 000 HMAC-SHA-256 iterations and a GCM tag check: at
+  wrapped `VK`) and the lock generation; the fixed storage names, so that Chorus is installed and
+  which kinds of record exist; the op ids, which are UUIDv7 and so carry the time each op was made
+  (the operator has them too), and so how many ops there are and when the account was active; the
+  number and sizes of the records and the cached files; the appearance settings. No key, session,
+  account, space, member or contact id, name, text, file hash or other content. Each guess costs 600 000 HMAC-SHA-256 iterations and a GCM tag check: at
   published PBKDF2-HMAC-SHA-256 rates for a current high-end GPU (about 9 × 10⁹ iterations a
   second, an estimate) that is about 1.5 × 10⁴ guesses a second per GPU. To try every value: a
   six-digit number takes about a minute, eight random lowercase letters about 160 GPU-days, four
