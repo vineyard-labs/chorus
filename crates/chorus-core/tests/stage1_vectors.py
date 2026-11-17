@@ -373,6 +373,20 @@ def build():
     put("root_mac_check_short_tag.json", "seal_root_mac_check",
         [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, below=epoch1_tag, tag=SHORT))], LENGTH,
         error("bad_length"))
+    # `reason` gains `code` (D-337, round 8): a new recovery code made on its own. The statement's
+    # layout is unchanged, so lp("code") is the only difference from a sign-out's fields; the roster
+    # is the previous one plus the new code key, `revoked` names the old code key only.
+    KIND_CODE = KID(0x81)
+    ROOT_CODE = dict(ROOT, epoch=6, kid=KIND_CODE, p=KID(0x91), reason="code", at=AT1)
+    put("root_fields_code.json", "seal_root_fields", [js(ROOT_CODE)],
+        "a `code` root's fields: lp(\"code\") is the only difference from a sign-out's (ENCRYPTION 4.8, D-337)",
+        b64(root_fields(ROOT_CODE)))
+    ROSTER_CODE = ROSTER[:2] + [["recovery:r2", KID(0x71)]]
+    put("root_mac_code.json", "seal_root_mac",
+        [js(dict(ROOT_CODE, kmac=b64(KMAC), roster=ROSTER_CODE, revoked=["recovery:r1"], below=tag1))],
+        "a `code` root's MAC: the new code key added, the old one revoked, the sign-out's MAC below "
+        "(ENCRYPTION 4.8, D-337)",
+        root_mac(ROOT_CODE, KMAC, ROSTER_CODE, ["recovery:r1"], tag1))
     self_st = root_sig(ROOT, "self", G5_PKCS8)
     put("root_self.json", "seal_root_sig", [js(dict(ROOT, signer="self", signing_pkcs8=G5_PKCS8))],
         "self: a signature by G-e with e = the epoch over the root fields (ENCRYPTION 4.9)",
