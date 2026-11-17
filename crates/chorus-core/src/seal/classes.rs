@@ -2460,14 +2460,26 @@ mod tests {
     /// silently); only a listed container may be empty.
     #[test]
     fn an_unknown_empty_object_or_array_is_refused() {
-        for bogus in [json!({}), json!([])] {
+        for bogus in [json!({}), json!([]), json!([[], {}]), json!({"a": []}), json!([{}])] {
             let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"bogus":bogus});
             assert!(classify("message.send", &payload).is_err(), "{payload}");
+            let nested = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+                "poll":{"question":"q","multiple":false,"options":[],"bogus":bogus}});
+            assert!(classify("message.send", &nested).is_err(), "{nested}");
         }
         let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"poll":{}});
         assert!(classify("message.send", &payload).is_ok());
+        // the op entry points agree: the same op is refused rather than planned with the unknown
+        // field in it, and never passes check
+        let unknown = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"bogus":{}});
+        assert!(crate::seal::op::plan(parts("message.send", "space:s1", Some("m1"), "acc", &unknown), None).is_err());
+        assert_eq!(crate::seal::op::check("message.send", &unknown), vec![(String::new(), "bad_input")]);
         let payload = json!({"device":"","key":"theme","value":{}});
         assert!(classify("pref.set", &payload).is_ok());
+        // a listed container may be empty, but an unknown sibling inside it may not
+        let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+            "handover":{"deliver":true,"checklist":[],"bogus":{}}});
+        assert!(classify("message.send", &payload).is_err(), "{payload}");
     }
 
     fn parts<'a>(
