@@ -1182,8 +1182,8 @@ mod tests {
     fn witness_kinds_discard_a_staged_segment_and_narrowed_ones_keep_it() {
         let changes = [
             ("thread", true),
-            ("handover.ack", true),
-            ("checklist.set", true),
+            ("handover.ack", false),
+            ("checklist.set", false),
             ("delete", false),
             ("restore", false),
             ("perm_pin", false),

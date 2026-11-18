@@ -234,6 +234,15 @@ pub(crate) fn visibility_changing(conn: &Connection, o: &Op) -> rusqlite::Result
         "space.set_sharing" | "channel.set" | "channel.archive" | "channel.unarchive" | "channel.delete"
         | "channel.restore" | "message.delete" | "message.restore" | "message.poll_close" | "message.pin"
         | "message.unpin" | "message.poll_tally" => Ok(false),
+        // The tables these write are not read by any visibility predicate: a reaction, an ack and a
+        // checklist tick travel with their message (`visibility.rs` asks about the message, never
+        // the new row), a read mark is the account's own and reaches nobody, and an attachment's
+        // visibility is the message link that named it (`visible_attachment_sql` joins
+        // `item_attachment` to `message`; the attachment row's own columns are not read). One op in
+        // ten at 2 M ops is a read mark (D8): bumping the witness for it discarded catch-up
+        // segments for nothing.
+        "reaction.add" | "reaction.remove" | "read.mark" | "read.set" | "attachment.create" | "attachment.set"
+        | "handover.ack" | "checklist.set" => Ok(false),
         "message.send" | "message.forward" => {
             // A completely new message without files cannot alter any old lookup. The indexed
             // checks include all scopes, out-of-order reactions/edits, and threads before parents.
@@ -434,9 +443,12 @@ fn invalidate(conn: &Connection, o: &Op) -> anyhow::Result<usize> {
             _ => everywhere()?,
         }
     } else {
-        // Not a space- or message-scoped op: no space predicate reads it (follows, buckets,
-        // blocks, prefs and account/profile ops change views and notifications, not predicates).
-        0
+        // A space-scoped kind this file does not know: the proven no-effect kinds returned before
+        // `invalidate` was called, so anything reaching here is a kind added later, and that is
+        // exactly where a new visibility input would appear. Drop every cached row: returning 0
+        // left a stale row behind a witness that had already moved (`poll.*` in a space is the
+        // shape of it).
+        everywhere()?
     })
 }
 

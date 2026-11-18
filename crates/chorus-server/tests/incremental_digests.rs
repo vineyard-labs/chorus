@@ -381,6 +381,83 @@ fn new_message_storm_preserves_warmed_rows_and_rollback_preserves_digests() {
     check(&conn, &[None]);
 }
 
+/// The witness decides whether a catch-up segment is published, so an ordinary space op that
+/// cannot move a visibility input leaves it alone (a read mark is one op in ten at 2 M ops, D8),
+/// and a space kind nobody proved must drop every cached row - the moved witness would otherwise
+/// keep a stale row alive. (The 76f5518a review: reaction, read, attachment, ack and tick ops
+/// were on the risky default.)
+#[test]
+fn ordinary_space_kinds_leave_the_witness_alone_and_an_unknown_one_drops_every_row() {
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    setup(&conn);
+    let witness = |c: &Connection| -> i64 {
+        c.query_row(
+            "SELECT coalesce((SELECT CAST(value AS INTEGER) FROM server_meta WHERE key='digest_visibility_version'), 0)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let count = warm(&conn, &[None]);
+    assert!(count > 0);
+    check(&conn, &[None]);
+    let ordinary = [
+        ("reaction.add", id(100), json!({"target_type":"message","target_id":id(100),"member_id":id(80),"emoji":"x"})),
+        (
+            "reaction.remove",
+            id(100),
+            json!({"target_type":"message","target_id":id(100),"member_id":id(80),"emoji":"x"}),
+        ),
+        ("read.mark", id(100), json!({"channel_id":id(20),"message_id":id(100)})),
+        ("read.set", id(100), json!({"channel_id":id(20),"message_id":id(100)})),
+        ("attachment.create", id(61), json!({"blob_hash":"a".repeat(64),"name":"file"})),
+        ("attachment.set", id(61), json!({"alt_text":"a label"})),
+        ("handover.ack", id(100), json!({"message_id":id(100),"member_id":id(80)})),
+        ("checklist.set", id(100), json!({"message_id":id(100),"member_id":id(80),"item_id":"a","done":true})),
+    ];
+    for (kind, entity, payload) in ordinary {
+        let before = witness(&conn);
+        apply(&conn, 1, 10, kind, &entity, payload, 60);
+        assert_eq!(witness(&conn), before, "{kind} moves no witness");
+        assert_eq!(digests::verify(&conn).unwrap(), count, "{kind} drops no warmed row");
+        check(&conn, &[None]);
+    }
+    // A kind this build does not know, in a space: risky by default, so the witness moves and every
+    // cached row goes.
+    let before = witness(&conn);
+    {
+        let next: i64 = conn.query_row("SELECT coalesce(max(seq),0)+1 FROM op", [], |r| r.get(0)).unwrap();
+        let op = Op {
+            id: new_id(next as u64 + 1000, [241; 10]),
+            kind: "poll.cast".into(),
+            v: 1,
+            scope: scope(10),
+            entity_id: Some(id(120)),
+            hlc: Hlc::new(90, 0, 1),
+            device_at: 90,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload: json!({"poll_id": id(120)}),
+            seq: None,
+            account_id: Some(id(1)),
+            device_id: Some(id(200)),
+            occurred_at: Some(90),
+            received_at: Some(next),
+        };
+        conn.execute_batch("SAVEPOINT unknown_kind").unwrap();
+        let op = Op { seq: Some(oplog::insert(&conn, &op, false, false).unwrap()), ..op };
+        project::after_insert(&conn, &op).unwrap();
+        conn.execute_batch("RELEASE unknown_kind").unwrap();
+    }
+    assert_eq!(witness(&conn), before + 1, "an unknown space kind is risky by default");
+    assert_eq!(digests::verify(&conn).unwrap(), 0, "and drops every cached row");
+}
+
 #[test]
 fn upgrade_restore_and_purge_start_correct_or_empty() {
     let root = common::http_test_dir("digest-lifecycle");

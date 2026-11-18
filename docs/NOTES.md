@@ -1220,7 +1220,7 @@ invalidating op, and several invalidation rules had no test that could fail.
 **G3b narrowed which rows each rule drops.** Until now any "risky" op deleted every `space:*` row
 for every account, so everyday acts (an edit, a delete, an archive) threw away every device's
 digest and the next reconnect refolded the whole log — the cost incremental digests exist to
-remove. `before_project` now keeps its witness and its set of risky kinds exactly as they were
+remove. `before_project` then kept its witness and its set of risky kinds exactly as they were
 (see "no behaviour a client can see changes": the paged catch-up restarts on any of them) and only
 the deletion is narrowed, in `digests::invalidate`. Two facts decide every rule:
 
@@ -1249,7 +1249,9 @@ the deletion is narrowed, in `digests::invalidate`. Two facts decide every rule:
 | `space.set_permission`, role or everyone target | every `space:*` row of present members and owner | `can_space_sql`'s role levels; a guest has no role, so `role IS NULL` returns before any role rule and a guest cannot be affected | only the op author's row: `a_space_history_denial_hides_messages_from_before_a_rejoin` |
 | `space.set` | every space row of the space's **present members and owner** | the op runs the generic fold of the whole space row, which recomputes `roles` (read by `perms.rs`) as well as names/settings; the projectors are order-independent now, but a refold is where a future visibility column would appear | only the op's own space's rows, or nothing: the proptest and `settings_sharing_archive_and_edits_keep_every_warm_row_and_a_rename_drops_them` |
 | `space.set_sharing` | **nothing** | its fields are a view/notification policy, never a predicate, and its own projector keeps per-field clocks | — (the proptest compares every pair after it) |
-| `space.create` (and any kind added later) | every `space:*` row | the space row decides whether this space's items are visible at all — to members, the owner **and** guests (`can_sql`'s join on `space`), and to other scopes' ops that name them | drop nothing or only members: proptest |
+| `reaction.add`, `reaction.remove`, `read.mark`, `read.set`, `attachment.create`, `attachment.set`, `handover.ack`, `checklist.set` | **nothing**, and the witness does not move either | the rows they write are read by no predicate: a reaction, an ack and a checklist tick travel with their message (`visibility.rs` asks about the message; `visible_attachment_sql` joins `item_attachment` to `message`, so an attachment's own columns decide nothing), and a read mark is the account's own state and reaches nobody. They used to take the unknown-kind default (`Ok(true)`): the witness moved for every one of them and every catch-up segment staged at that moment was discarded for nothing — a read mark is one op in ten at 2 M ops (D8) | — (the proptest compares every pair after each; the witness side is `ordinary_space_kinds_leave_the_witness_alone_and_an_unknown_one_drops_every_row`) |
+| `space.create` | every `space:*` row | the space row decides whether this space's items are visible at all — to members, the owner **and** guests (`can_sql`'s join on `space`), and to other scopes' ops that name them | drop nothing or only members: proptest |
+| any **other** space-scoped kind (including one added later) | every `space:*` row | a kind nobody proved is exactly where a new visibility input would appear, so it is risky in `visibility_changing` and must drop every row: the witness has already moved, and a surviving row would be a stale answer behind it. `invalidate`'s final branch used to return 0 here — "not space-, channel- or message-scoped" — which no kind reaching it is, since `visibility_changing` only says yes for `space:*` | drop nothing: `ordinary_space_kinds_leave_the_witness_alone_and_an_unknown_one_drops_every_row` (an unproven `poll.cast`) |
 | `channel.create` | every `space:*` row | a channel that did not exist becomes visible to members and owner, and a repeat create can move an id an old or forged log already had elsewhere (`foreign_space` refuses it now, a pre-check log can still be replayed) | drop nothing: `a_late_channel_create_reveals_messages_that_named_it` and the proptest |
 | `channel.set_permission`, account target | every `space:*` row of that account | `can_sql`'s account override decides `view`/`history` for it, for this space's channels, threads and messages | drop nothing: `a_guest_override_reveals_earlier_channel_messages` and the proptest |
 | `channel.set_permission`, role or everyone target | every `space:*` row of present members and owner | `can_sql`'s role levels; guests are answered before any role rule | only the op author's row: `renames_settings_sharing_archive_and_edits_keep_every_warm_row` |
@@ -1257,6 +1259,16 @@ the deletion is narrowed, in `digests::invalidate`. Two facts decide every rule:
 | `message.send`, `message.forward` that are risky (a file, or an earlier reference to the id) | every `space:*` row | the message becomes visible, its `attachment.create` op can live in another space, and an op elsewhere that named it becomes visible with it | any narrowing: the five `late ...`/`attach` regressions and the proptest |
 | `message.edit` whose payload carries `attachments` | every `space:*` row | the link set changes; the `attachment.create` op it reaches can be in another space | any narrowing: `a_message_edit_that_links_a_file_reveals_the_earlier_attach_op` |
 | other `message.*` (edit without `attachments`, delete, restore, `poll_close`; `pin`/`unpin`/`poll_tally` were never risky) | **nothing** | `visibility`, `channel_id`, `received_at`, `account_id` and a thread's parent are create-only, the text is not read, and no predicate reads `deleted_at` or a poll's state | — (the narrowing; the proptest compares every pair after these ops) |
+
+**The witness was narrowed later (the 76f5518a review).** `visibility_changing` returned `Ok(true)` for
+everything it did not recognise in a space, and an unrecognised kind reached `invalidate`'s last
+branch, which returned 0 rows. So the eight everyday kinds above both moved the witness (every
+in-flight catch-up segment staged at that moment was thrown away) and dropped nothing. They are now
+listed as proven no-effect, so they move no witness; and the last branch of `invalidate` is
+`everywhere()`, because every kind that reaches it is space-scoped and unproven — the one place a
+new visibility input would appear, where a surviving row would answer from before the witness moved.
+The table's witness assertions are
+`ordinary_space_kinds_leave_the_witness_alone_and_an_unknown_one_drops_every_row`.
 
 The property test now keeps **five spaces warm for four accounts**: three shared spaces with all
 three accounts present in each, a DM with account 2 in it, and the owner's internal space with a
