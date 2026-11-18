@@ -255,7 +255,7 @@
     },
     {
       "name": "a shared chat with an exclusion refuses the excluded member only",
-      "why": "D-264: outside our own space, our `chat_exclude:` is the explicit exclusion rule; everyone else of ours may still speak and the chat stays visible",
+      "why": "D-264: outside our own space, our `chat_exclude:` is the explicit exclusion rule; the excluded member is refused as a speaker and the chat hides while they are here, and everyone else of ours may still speak",
       "config": {
         "account_id": "acct",
         "members": {
