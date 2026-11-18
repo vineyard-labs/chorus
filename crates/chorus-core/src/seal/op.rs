@@ -572,16 +572,18 @@ mod tests {
         let plain_float = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
             "quote":{"message_id":"m0","offset":1.5,"length":1,"text":"x","entities":[]}});
         assert!(plan(parts("message.send", "space:s1", Some("m1"), &plain_float), None).is_ok());
-        // a value nested past the limit is refused too (128 containers is the limit)
+        // a value nested past the limit is refused too, and the limit is the constant b2 shares
+        // (`envelope::MAX_DEPTH`), never a number copied into this test
+        let limit = envelope::MAX_DEPTH;
         let mut deep = json!("x");
-        for _ in 0..130 {
+        for _ in 0..=limit {
             deep = json!([deep]);
         }
         let payload = message(deep);
         assert!(plan(parts("message.send", "space:s1", Some("m1"), &payload), None).is_err());
-        // 127 containers below the leaf are inside it
+        // exactly the limit's containers below the leaf are inside it
         let mut ok = json!("x");
-        for _ in 0..127 {
+        for _ in 0..limit {
             ok = json!([ok]);
         }
         let payload = message(ok);

@@ -1567,7 +1567,7 @@ id-addressed array were the live shape, and are now refused.
 The JSON entry points (`seal_op_plan`, `seal_op_open`, `seal_bound`) take the creating op for an
 edit as `{"account_id": …, "payload": {…}}`; a bare payload is refused, because it would silently
 bind the editing account (3.3 says the creating op's). `plan` also refuses a sealed value outside
-3.4's domain (fractions, integers over 2^53 − 1, nesting past 128) by calling
+3.4's domain (fractions, integers over 2^53 − 1, nesting past `envelope::MAX_DEPTH`) by calling
 `envelope::canonical_value`, and `Slot::canonical` is the unpadded canonical text: `seal_k`/`seal_w`
 pad once.
 
