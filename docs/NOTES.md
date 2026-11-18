@@ -17,6 +17,12 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   folder, `cargo clean --profile dev`. Not Chorus's, leave alone: `F:\DunBuild\target`.
   Keep usage down with `CARGO_INCREMENTAL=0` and `CARGO_PROFILE_DEV_DEBUG=line-tables-only`,
   `CARGO_PROFILE_TEST_DEBUG=line-tables-only` (full debug info hit LNK1318 PDB errors).
+- **Check F: before trusting a failed build** (2026-11-18: 20 MB free). A full F: does not fail like
+  a full disk: `rustc` died with `0xc0000409` (`STATUS_STACK_BUFFER_OVERRUN`) compiling an unrelated
+  test, the next run read the truncated rlib back as `invalid metadata`/E0786 plus hundreds of
+  nonsense type errors, and the run after that failed to link (`LNK1180 insufficient disk space`,
+  `LNK1318 PDB`). Deleting `chorus-target-handles` artifacts older than a day freed 5.7 GB and the
+  same tree then passed untouched. `(Get-PSDrive F).Free` first, then read the error.
 - The ignored 1M-op perf tests need ~5 GB: set `CHORUS_PERF_DIR` to a roomy drive (a failed run
   leaves its copy in the temp folder otherwise).
 
@@ -138,6 +144,15 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   bindgen must use the same profile as its DLL.
 - Android, JBR and Node ship different Unicode case tables: fallback name ordering uses
   ASCII-only folding (D-091). Android's tables can also lag Rust's for new characters.
+- **Open: `to_markup` cannot round-trip close-crossing entities** (found 2026-11-18 by
+  `chorus-core --test text_props`, `serialize_then_parse_is_stable`, seed `cc 6c942cb9…`). Input
+  `_~~_[_@kai_🌌](https://a.b)` parses to `text "~~@kai🌌"` with `Italic 0..6`, `TextLink(url) 2..8`
+  and `Mention(kai) 2..6` — a link that *crosses* the italic's end. `to_markup` pops through the
+  crossing link, closes and reopens it (`*\\~\\~[@kai](https://a.b)*[🌌](https://a.b)`), and the
+  reparse cannot rejoin the two links: `TextLink 2..6` + `TextLink 6..8` instead of one `2..8`. The
+  fix is a semantic choice (clip or extend one entity when the parser builds the set), not a
+  serializer patch; the failing case is not pinned in `text_props.proptest-regressions` so it does
+  not keep every lane's gate red. Whoever owns text markup: decide which entity wins, then pin it.
 
 ## Server and SQLite
 
@@ -1171,6 +1186,21 @@ equal HLC — and rewrites the value the old arrival-order projector may have pi
 `ORDER BY hlc DESC, id ASC` uses text, which is clock order: the HLC string is fixed-width
 (`{:012x}-{:04x}-{:08x}`) and `chorus_core`'s `string_order_equals_clock_order` proptest pins that;
 the projector itself parses the stored clock and compares `Hlc`s.
+
+**A missing row is the same rule's other half** (Hydrogen, `76f5518a`): `space.set_role` and
+`highlight.reorder` wrote with an `UPDATE`, so a write that arrived **before** the `space.join` /
+`highlight.add` it applies to updated nothing, and the later add then wrote the default (role
+`member`, a null sort key) — while the core fold keeps the field whichever order it sees. Both now
+write through `INSERT .. ON CONFLICT` as an invisible placeholder: `space_member` gets its `role`
+and role pair with `joined_hlc` NULL, so `is_present` is 0, it grants no `scope_access`, and every
+read that must not see a non-member filters `is_present` (`spaces::list`'s guest check is reached
+only through `scope_access`); the later join's `element_set` writes only the clock columns
+(`joined_hlc`/`left_hlc`, `joined_at`), so the role survives. `highlight` works the same way with
+`added_hlc` NULL until its add. Test:
+`projection::a_role_and_a_reorder_before_their_add_give_the_same_row_in_both_orders` — one
+database per arrival order, the two rows identical in everything the fold owns (`joined_at` is a
+receipt time by D-133, so it is asserted only to be present), equal to `model::project` and to a
+rebuild; on the parent the write-first order ends with role `member` and a null sort key.
 
 Proof: `projection::an_equal_clock_write_keeps_the_smallest_op_id_whatever_the_arrival_order` runs
 all three kinds × both arrival orders × both id orders (12 cases) and requires live ==

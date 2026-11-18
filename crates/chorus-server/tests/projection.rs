@@ -1244,6 +1244,133 @@ fn equal_clock_case(kind: &str, flip: bool, low_first: bool) {
     );
 }
 
+/// Hydrogen's second finding in the 76f5518a review: a `space.set_role` that arrives BEFORE the
+/// `space.join` it applies to updated no row (the member row did not exist yet), so the role was
+/// lost until some later op rewrote it; a `highlight.reorder` before its `highlight.add` had the
+/// same hole. The core fold keeps both fields whichever arrives first. The projector writes either
+/// through `INSERT .. ON CONFLICT` as an invisible placeholder (`is_present` 0, no
+/// `scope_access`), which the later add fills in, so both orders give one row, the same in each,
+/// and a rebuild agrees.
+#[test]
+fn a_role_and_a_reorder_before_their_add_give_the_same_row_in_both_orders() {
+    for kind in ["space.set_role", "highlight.reorder"] {
+        let write_first = out_of_order_add(kind, true);
+        let add_first = out_of_order_add(kind, false);
+        assert_eq!(write_first, add_first, "{kind}: the arrival order changed the row");
+    }
+}
+
+/// One database holding the add and the write in the given order; returns the row (with its clocks
+/// and presence) after checking it against the core fold and a rebuild.
+fn out_of_order_add(kind: &str, write_first: bool) -> String {
+    let (mut c, account, acct_scope, space_scope) = setup();
+    let space = space_scope.strip_prefix("space:").unwrap().to_string();
+    let friend = new_id(1, [220; 10]);
+    let pm = new_id(1, [221; 10]);
+    let post = new_id(1, [222; 10]);
+    c.execute("INSERT INTO account(id, kind, created_at) VALUES (?1, 'person', 0)", [&friend]).unwrap();
+    let mut ops = vec![
+        ingest::server_op(
+            &c,
+            &account,
+            "space.create",
+            &space_scope,
+            Some(&space),
+            json!({"kind": "shared", "name": "Book club"}),
+            T,
+        )
+        .unwrap()
+        .op,
+    ];
+    // One id and one clock for the add, one for the write: the same in both orders and both runs.
+    let (add_id, write_id) = (new_id(T as u64 + 91, [3; 10]), new_id(T as u64 + 92, [4; 10]));
+    let (add_hlc, write_hlc) = (Hlc::new((T + 100) as u64, 0, 1), Hlc::new((T + 200) as u64, 0, 1));
+    let (add_kind, add_entity, add_payload) = if kind == "space.set_role" {
+        ("space.join", space.clone(), json!({"account_id": friend}))
+    } else {
+        ("highlight.add", post.clone(), json!({"profile_member_id": pm, "post_id": post}))
+    };
+    let (write_kind, write_entity, write_payload) = if kind == "space.set_role" {
+        ("space.set_role", space.clone(), json!({"account_id": friend, "role": "read_only"}))
+    } else {
+        ("highlight.reorder", post.clone(), json!({"profile_member_id": pm, "post_id": post, "sort_key": "a"}))
+    };
+    let scope = if kind == "highlight.reorder" { acct_scope.as_str() } else { space_scope.as_str() };
+    let order: [(&str, &str, &str, &serde_json::Value, Hlc, i64); 2] = if write_first {
+        [
+            (&write_id, write_kind, &write_entity, &write_payload, write_hlc, T + 1),
+            (&add_id, add_kind, &add_entity, &add_payload, add_hlc, T + 2),
+        ]
+    } else {
+        [
+            (&add_id, add_kind, &add_entity, &add_payload, add_hlc, T + 1),
+            (&write_id, write_kind, &write_entity, &write_payload, write_hlc, T + 2),
+        ]
+    };
+    for (id, k, entity, payload, hlc, at) in order {
+        ops.push(accept_at(&c, &account, id, k, scope, Some(entity), payload.clone(), hlc, at));
+    }
+    let row = |c: &Connection| -> String {
+        if kind == "space.set_role" {
+            // Everything the core fold owns. `joined_at` is deliberately not in it: D-133 makes it
+            // the server clock at which the current stretch began, so it is a receipt time and
+            // moves with arrival order by definition.
+            c.query_row(
+                "SELECT role || '|' || coalesce(role_hlc,'') || '|' || coalesce(role_op,'') || '|' ||
+                        coalesce(joined_hlc,'') || '|' || coalesce(left_hlc,'') || '|' || is_present
+                   FROM space_member WHERE space_id = ?1 AND account_id = ?2",
+                [&space, &friend],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        } else {
+            c.query_row(
+                "SELECT coalesce(sort_key,'') || '|' || coalesce(sort_hlc,'') || '|' || coalesce(sort_op,'') || '|' ||
+                        coalesce(added_hlc,'') || '|' || coalesce(removed_hlc,'') || '|' || is_present || '|' ||
+                        coalesce(added_by_member,'')
+                   FROM highlight WHERE profile_member_id = ?1 AND post_id = ?2",
+                [&pm, &post],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        }
+    };
+    let live = row(&c);
+    // The fold keeps the field whichever arrived first, and the row must carry what it keeps.
+    let fold = model::project(ops.iter());
+    let want = if kind == "space.set_role" {
+        fold.row("space_member", &format!("{space}|{friend}")).unwrap().fields["role"].clone()
+    } else {
+        fold.row("highlight_order", &format!("{pm}|{post}")).unwrap().fields["sort_key"].clone()
+    };
+    let kept = if kind == "space.set_role" { "read_only" } else { "a" };
+    assert_eq!(want, Value::String(kept.into()), "{kind}: the fold keeps the field");
+    let case = format!("{kind}: write_first={write_first}");
+    assert!(live.starts_with(&format!("{kept}|")), "{case}: the field is on the row ({live})");
+    if kind == "space.set_role" {
+        let present: bool = c
+            .query_row(
+                "SELECT is_present FROM space_member WHERE space_id = ?1 AND account_id = ?2",
+                [&space, &friend],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(present, "{case}: the join is present");
+        let joined_at: Option<i64> = c
+            .query_row(
+                "SELECT joined_at FROM space_member WHERE space_id = ?1 AND account_id = ?2",
+                [&space, &friend],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(joined_at.is_some(), "{case}: the join records when this stretch began");
+        assert!(ingest::can_access(&c, &friend, &space_scope).unwrap(), "{case}: the join granted access");
+    }
+    project::rebuild(&mut c).unwrap();
+    assert_eq!(row(&c), live, "{case}: a rebuild gives the same row");
+    live
+}
+
 /// Astra's finding (HIGH): two writes with the SAME clock were decided by arrival order while the
 /// core fold - and so a rename's refold or a rebuild - keeps the smaller op id. A role change is a
 /// visibility input, so the wrong winner can widen access; the highlight one is the same rule.

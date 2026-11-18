@@ -1491,10 +1491,17 @@ fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
                 params![o.entity().unwrap_or(""), p("account_id")],
                 o,
             )? {
+                // `INSERT .. ON CONFLICT`, not an UPDATE: the assignment can arrive before the
+                // `space.join` it belongs to (an offline device), and an UPDATE with no row lost it
+                // until a later op rewrote the role. The placeholder is not a member (`joined_hlc`
+                // stays NULL, so `is_present` is 0) and grants no `scope_access`; the join fills the
+                // same row in, and `element_set` only writes the clock columns, so the role stays.
                 exec(
                     conn,
-                    "UPDATE space_member SET role = ?3, role_hlc = ?4, role_op = ?5
-                     WHERE space_id = ?1 AND account_id = ?2",
+                    "INSERT INTO space_member (space_id, account_id, role, role_hlc, role_op)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(space_id, account_id) DO UPDATE SET
+                       role = excluded.role, role_hlc = excluded.role_hlc, role_op = excluded.role_op",
                     params![o.entity(), p("account_id"), p("role"), o.hlc.to_string(), o.id],
                 )?;
             }
@@ -1536,10 +1543,14 @@ fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
                 params![p("profile_member_id"), p("post_id")],
                 o,
             )? {
+                // Same placeholder rule as a role: a reorder can arrive before its
+                // `highlight.add`, and an UPDATE with no row lost the sort key.
                 exec(
                     conn,
-                    "UPDATE highlight SET sort_key = ?3, sort_hlc = ?4, sort_op = ?5
-                     WHERE profile_member_id = ?1 AND post_id = ?2",
+                    "INSERT INTO highlight (profile_member_id, post_id, sort_key, sort_hlc, sort_op)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(profile_member_id, post_id) DO UPDATE SET
+                       sort_key = excluded.sort_key, sort_hlc = excluded.sort_hlc, sort_op = excluded.sort_op",
                     params![p("profile_member_id"), p("post_id"), p("sort_key"), o.hlc.to_string(), o.id],
                 )?;
             }
