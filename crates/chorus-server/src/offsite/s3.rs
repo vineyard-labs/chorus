@@ -180,16 +180,19 @@ impl S3 {
     }
 
     /// The host that serves one object: the endpoint itself (path style) or the bucket in front
-    /// of it (virtual-host style).
+    /// of it (virtual-host style). Lowercased, because the Host header is case-insensitive and the
+    /// signature covers the lowercased form: what is signed and what is sent must be one value.
     fn object_host(&self) -> String {
-        if self.path_style {
-            return self.authority();
-        }
-        let host = self.endpoint.host_str().unwrap_or_default();
-        match self.endpoint.port() {
-            Some(port) => format!("{}.{host}:{port}", self.bucket),
-            None => format!("{}.{host}", self.bucket),
-        }
+        let host = if self.path_style {
+            self.authority()
+        } else {
+            let host = self.endpoint.host_str().unwrap_or_default();
+            match self.endpoint.port() {
+                Some(port) => format!("{}.{host}:{port}", self.bucket),
+                None => format!("{}.{host}", self.bucket),
+            }
+        };
+        host.to_ascii_lowercase()
     }
 
     /// The URL (scheme://host/path?query) for one object, and the path the signature covers.
@@ -241,11 +244,13 @@ impl S3 {
         content_type: Option<&str>,
         prehashed: Option<&str>,
     ) -> Result<reqwest::Response, S3Error> {
-        self.send_on(&self.http, method, path, query, body, content_type, prehashed).await
+        self.send_on(&self.http, method, path, query, body, content_type, prehashed, None).await
     }
 
     /// Sign and send one request. `path` is decoded (the signer encodes it, and the wire target is
     /// built from that encoding, never from a second one); `content_type` is signed and sent once.
+    /// `total` bounds this one request end to end (body included), for a whole-object download whose
+    /// deadline is scaled to its size; `None` leaves the client's own deadline.
     #[allow(clippy::too_many_arguments)]
     async fn send_on(
         &self,
@@ -256,6 +261,7 @@ impl S3 {
         body: Bytes,
         content_type: Option<&str>,
         prehashed: Option<&str>,
+        total: Option<Duration>,
     ) -> Result<reqwest::Response, S3Error> {
         let host = self.object_host();
         let mut headers: Vec<(String, String)> = Vec::new();
@@ -288,6 +294,9 @@ impl S3 {
         }
         let mut request =
             http.request(method, target).header("authorization", &signed.authorization).header("host", &host);
+        if let Some(total) = total {
+            request = request.timeout(total);
+        }
         for (name, value) in &signed.headers {
             request = request.header(name, value);
         }
@@ -491,25 +500,35 @@ impl S3 {
 
     /// Start a streamed get; the caller reads chunks (hashing, decrypting or writing them). This is
     /// a whole-object download, so it runs on the client with no total timeout (the idle-read
-    /// timeout still applies): a large backup on a slow link must not be cut off.
+    /// timeout still applies): a large backup on a slow link must not be cut off. [`S3::get_within`]
+    /// adds a deadline scaled to the object's size.
     pub async fn get(&self, key: &str) -> Result<reqwest::Response, S3Error> {
         let path = self.object_path(key);
         let sign = |path: String| async move {
-            self.send_on(&self.http_download, Method::GET, path, vec![], Bytes::new(), None, None).await
+            self.send_on(&self.http_download, Method::GET, path, vec![], Bytes::new(), None, None, None).await
         };
         self.with_retry(|| sign(path.clone())).await
     }
 
-    /// The whole object (a manifest, a test's round trip), the body read inside the retry so a
-    /// connection dropped mid-body is tried again. Like [`S3::get`], a whole-object read: no total
-    /// timeout, only the idle-read one.
+    /// A streamed get bounded end to end at `total`: the deadline a check or a restore gives a whole
+    /// object (scaled to its size). A peer that trickles a byte at a time cannot hold the nightly
+    /// loop past it, while a slow but progressing link inside the deadline still finishes.
+    pub async fn get_within(&self, key: &str, total: Duration) -> Result<reqwest::Response, S3Error> {
+        let path = self.object_path(key);
+        let sign = |path: String| async move {
+            self.send_on(&self.http_download, Method::GET, path, vec![], Bytes::new(), None, None, Some(total)).await
+        };
+        self.with_retry(|| sign(path.clone())).await
+    }
+
+    /// The whole object for a caller that needs it in memory (a small manifest). A control request:
+    /// bounded in total like a list or a put, with the body read inside the retry so a connection
+    /// dropped mid-body is tried again.
     pub async fn get_bytes(&self, key: &str) -> Result<Vec<u8>, S3Error> {
         let path = self.object_path(key);
         let bytes = self
             .with_retry(|| async {
-                let response = self
-                    .send_on(&self.http_download, Method::GET, path.clone(), vec![], Bytes::new(), None, None)
-                    .await?;
+                let response = self.send(Method::GET, path.clone(), vec![], Bytes::new(), None, None).await?;
                 response.bytes().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))
             })
             .await?;
@@ -785,6 +804,11 @@ mod tests {
         assert_eq!(s3.object_path("k/ey.age"), "/k/ey.age");
         assert_eq!(s3.connect_base(), "https://bucket.s3.example:9443");
         assert_eq!(s3.bucket_path(), "/");
+        // the Host is case-insensitive and the signature covers the lowercased form: a bucket with
+        // capitals is signed and sent lowercased
+        let mixed = Offsite { bucket: "Bucket-Name".into(), ..virtual_host.clone() };
+        let s3 = S3::new(&mixed, Credentials::new("a", "b", None)).unwrap();
+        assert_eq!(s3.object_host(), "bucket-name.s3.example:9443");
         // an endpoint with a base path (a gateway served under /s3)
         let gateway = Offsite { endpoint: "https://gateway.example/s3/".into(), ..base };
         let s3 = S3::new(&gateway, Credentials::new("a", "b", None)).unwrap();

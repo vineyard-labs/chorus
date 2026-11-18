@@ -369,32 +369,29 @@ pub async fn check(cfg: &Config, object: Option<&str>) -> anyhow::Result<Check> 
     let offsite = &cfg.offsite;
     ensure!(offsite.configured(), "offsite backups are not configured");
     let client = S3::new(offsite, credentials(offsite).await?)?;
+    // The record of what this server uploaded is required, not optional: a newer object (or an
+    // older copy of the same bytes) can be made with the public recipient alone, so only the key,
+    // size and hash this server wrote prove the bucket still holds *its* backup. Without a key the
+    // record decides which object to read - never the bucket's newest listing.
+    let record = read_state(cfg).await.last_upload.with_context(|| match object {
+        Some(key) => format!("{key} is not the object this server uploaded: no upload is recorded"),
+        None => "this server has not uploaded an offsite backup yet".to_string(),
+    })?;
     let key = match object {
         Some(key) => key.to_string(),
-        None => {
-            client
-                .newest(offsite.prefix.trim_matches('/'))
-                .await?
-                .context("there is no offsite backup to check yet")?
-                .key
-        }
+        None => record.object.clone(),
     };
     ensure!(key.ends_with(".age"), "not an offsite backup object: {key}");
-    // The record of what this server uploaded is required, not optional: a newer object (or one an
-    // older copy of the same bytes) can be made with the public recipient alone, so only the key,
-    // size and hash this server wrote prove the bucket still holds *its* backup.
-    let record = read_state(cfg)
-        .await
-        .last_upload
-        .with_context(|| format!("{key} is not the object this server uploaded: no upload is recorded"))?;
     ensure!(record.object == key, "{key} is not the object this server uploaded (it recorded {})", record.object);
     let manifest_key = format!("{}.json", &key[..key.len() - ".age".len()]);
     let manifest = Manifest::from_json(&client.get_bytes(&manifest_key).await?)?;
     ensure!(manifest.object == key, "the manifest describes {}, not {key}", manifest.object);
     ensure!(manifest.recipient.trim() == offsite.recipient.trim(), "the manifest names a different recipient");
 
-    let mut response =
-        client.get(&key).await.with_context(|| format!("reading the recorded object {key}, which the check needs"))?;
+    let mut response = client
+        .get_within(&key, download_deadline(manifest.ciphertext_bytes))
+        .await
+        .with_context(|| format!("reading the recorded object {key}, which the check needs"))?;
     let mut hasher = Sha256::new();
     let mut bytes = 0u64;
     let mut head: Vec<u8> = Vec::with_capacity(4096);
@@ -493,7 +490,7 @@ pub async fn restore_named(
     let _temporary = OwnedFile::acquire(&temporary).map_err(|error| {
         anyhow::anyhow!("the temporary ciphertext path is not free ({}): {error}", temporary.display())
     })?;
-    let download = download_to(&client, &key, &temporary).await;
+    let download = download_to(&client, &key, &temporary, manifest.ciphertext_bytes).await;
     let outcome = match download {
         Ok((bytes, sha)) => {
             let hash_ok = bytes == manifest.ciphertext_bytes && sha == manifest.ciphertext_sha256;
@@ -596,9 +593,22 @@ fn restore_file(
     Ok(())
 }
 
-/// Stream an object to `path`, returning (bytes, lowercase hex SHA-256).
-async fn download_to(client: &S3, key: &str, path: &Path) -> anyhow::Result<(u64, String)> {
-    let mut response = client.get(key).await?;
+/// A whole-object download may take this long before it is given up on: a 10-minute grace plus the
+/// time the object would take at 32 KiB/s. That is about two hours for a 200 MB backup and about
+/// fifteen minutes for a 10 MB one: no slow but progressing link is cut off, and a peer that
+/// trickles a byte at a time cannot hold the nightly loop for longer than that.
+const DOWNLOAD_GRACE: std::time::Duration = std::time::Duration::from_secs(600);
+const MIN_DOWNLOAD_RATE: u64 = 32 * 1024;
+
+/// The deadline for a whole object of `bytes`, scaled to its size (see [`DOWNLOAD_GRACE`]).
+fn download_deadline(bytes: u64) -> std::time::Duration {
+    DOWNLOAD_GRACE + std::time::Duration::from_secs(bytes / MIN_DOWNLOAD_RATE)
+}
+
+/// Stream an object to `path`, returning (bytes, lowercase hex SHA-256). The download is bounded by
+/// [`download_deadline`], so a trickling peer cannot hold the caller for ever.
+async fn download_to(client: &S3, key: &str, path: &Path, expected_bytes: u64) -> anyhow::Result<(u64, String)> {
+    let mut response = client.get_within(key, download_deadline(expected_bytes)).await?;
     let mut file = std::fs::File::create(path)?;
     let mut hasher = Sha256::new();
     let mut bytes = 0u64;
@@ -824,6 +834,16 @@ fn fold(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_download_deadline_grows_with_the_object_and_stays_finite() {
+        assert_eq!(download_deadline(0), DOWNLOAD_GRACE);
+        assert_eq!(download_deadline(MIN_DOWNLOAD_RATE), DOWNLOAD_GRACE + std::time::Duration::from_secs(1));
+        // a 200 MB backup may take nearly two hours on a very slow link, but not for ever
+        let big = download_deadline(200 * 1024 * 1024);
+        assert!(big > std::time::Duration::from_secs(3600), "{big:?}");
+        assert!(big < std::time::Duration::from_secs(7200), "{big:?}");
+    }
 
     #[test]
     fn the_channel_writer_chunks_exactly_and_never_grows_without_bound() {

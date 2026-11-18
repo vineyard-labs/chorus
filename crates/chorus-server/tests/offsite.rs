@@ -11,19 +11,18 @@ use s3_standin::{ACCESS_KEY, Listing, SECRET, StandIn};
 /// The tests that move tens of MB hold this, so one test's peak is not another's.
 static HEAVY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Sample this process's working set while the work runs, from one PowerShell process, until `done`
+/// Sample one process's working set while the work runs, from one PowerShell process, until `done`
 /// exists (the work finished; `stop_watching` creates it) or `max_seconds` passes (so a panicking
 /// test cannot leave a sampler running), and return the maximum. The workspace forbids `unsafe`, so
 /// the test cannot install a counting global allocator; the sampled working set is the process's
 /// real high-water mark for the whole run, and `Uploaded::max_buffered` remains the client's own
 /// bound. A monotonic `PeakWorkingSet64` would include tests that ran earlier in the same binary, so
 /// it is sampled instead.
-fn watch_memory(done: &std::path::Path, max_seconds: u32) -> Option<std::process::Child> {
+fn watch_memory_for(pid: u32, done: &std::path::Path, max_seconds: u32) -> Option<std::process::Child> {
     let script = format!(
-        "$p=Get-Process -Id {}; $max=0; $i=0; while (-not (Test-Path '{}') -and $i -lt {}) {{ \
+        "$p=Get-Process -Id {pid}; $max=0; $i=0; while (-not (Test-Path '{}') -and $i -lt {}) {{ \
          $p.Refresh(); if ($p.WorkingSet64 -gt $max) {{ $max=$p.WorkingSet64 }}; \
          Start-Sleep -Milliseconds 25; $i++ }}; $max",
-        std::process::id(),
         done.display(),
         max_seconds * 40
     );
@@ -38,6 +37,29 @@ fn watch_memory(done: &std::path::Path, max_seconds: u32) -> Option<std::process
 fn stop_watching(done: &std::path::Path, child: Option<std::process::Child>) -> Option<u64> {
     let _ = std::fs::write(done, b"done");
     watched_peak(child)
+}
+
+/// Run one measured test in a process of its own and sample *that* process's working set. The
+/// shared test binary's allocator pages from earlier tests (the 144 MB round-trip test sorts before
+/// the 200 MB upload) must not count against an upload's bound: measuring them made the assertion
+/// depend on test order (a full-suite run read 56.6 MiB against a 48 MiB bound). The child runs only
+/// the named `#[ignore]` test, which does the work and its non-memory assertions.
+fn measured_in_a_fresh_process(test: &str, bound: u64, what: &str) {
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let dir = test_dir("measured");
+    let done = dir.0.join("memory-done");
+    let mut child = std::process::Command::new(&exe)
+        .args(["--exact", test, "--ignored", "--nocapture", "--test-threads=1"])
+        .spawn()
+        .unwrap_or_else(|error| panic!("can't start the measured child {test}: {error}"));
+    let watcher = watch_memory_for(child.id(), &done, 300);
+    let status = child.wait().expect("the measured child");
+    let sampled = measured_peak(stop_watching(&done, watcher), what);
+    assert!(status.success(), "the measured child {test} failed ({status}); run it with --ignored --exact {test}");
+    eprintln!("offsite {what}: sampled working-set peak {sampled:?} bytes (bound {bound})");
+    if let Some(sampled) = sampled {
+        assert!(sampled <= bound, "{what}: the process worked at {sampled} bytes (bound {bound})");
+    }
 }
 
 fn watched_peak(child: Option<std::process::Child>) -> Option<u64> {
@@ -364,10 +386,13 @@ async fn a_nightly_upload_decrypts_to_exactly_the_backup_set() {
     );
 }
 
+/// The measured 200 MB upload, run in its own process by
+/// [`the_upload_holds_one_part_and_not_the_backup`]: other tests in this binary leave allocator
+/// pages behind, and those must not count against the upload's bound.
 #[tokio::test]
-async fn the_upload_holds_one_part_and_not_the_backup() {
+#[ignore = "run by the_upload_holds_one_part_and_not_the_backup in a fresh process"]
+async fn measured_200mb_upload_child() {
     // A 200 MB set: one blob, written and hashed in 1 MiB chunks (never in one buffer).
-    let _heavy = HEAVY.lock().await;
     let stand = StandIn::start().await;
     let (secret, public) = crypto::keygen();
     let dir = test_dir("large");
@@ -403,19 +428,7 @@ async fn the_upload_holds_one_part_and_not_the_backup() {
     assert!(hash.len() == 64);
 
     let part = cfg.offsite.part_size();
-    // What the process held during the upload: the client's one part, the stand-in's buffered
-    // request body (same process), and small tar/age/HTTP buffers. The bound allows one part on
-    // each side plus 32 MiB for the test harness (SQLite, the runtime, the stand-in's pages).
-    let watcher = watch_memory(&dir.0.join("memory-done"), 300);
     let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
-    let sampled = measured_peak(stop_watching(&dir.0.join("memory-done"), watcher), "the 200 MB upload");
-    eprintln!("offsite upload: sampled working-set peak {sampled:?} bytes (part {part})");
-    if let Some(sampled) = sampled {
-        assert!(
-            sampled <= 2 * part as u64 + 32 * 1024 * 1024,
-            "the process worked at {sampled} bytes for a {part}-byte part"
-        );
-    }
     assert!(uploaded.max_buffered <= part, "buffered {} bytes for a {part}-byte part", uploaded.max_buffered);
     assert_eq!(uploaded.manifest.parts, (uploaded.manifest.ciphertext_bytes as usize).div_ceil(part));
     assert!(uploaded.manifest.ciphertext_bytes >= size, "the ciphertext carries the 200 MB blob");
@@ -451,6 +464,14 @@ async fn the_upload_holds_one_part_and_not_the_backup() {
     assert_eq!(expected.finalize().to_vec(), plain, "and to the tar itself");
 }
 
+/// The 200 MB upload is measured in a process of its own: one part on each side (the client and the
+/// in-process stand-in's buffered request body) plus 32 MiB for that process's own harness.
+#[test]
+fn the_upload_holds_one_part_and_not_the_backup() {
+    let part = chorus_server::config::Offsite::default().part_size();
+    measured_in_a_fresh_process("measured_200mb_upload_child", 2 * part as u64 + 32 * 1024 * 1024, "the 200 MB upload");
+}
+
 /// A working-set sample, or `None` where there is no measurement. On Windows a sampler that did not
 /// produce a number fails the test: silently treating it as 0 would make the memory assertion
 /// vacuous, which is exactly how the old test passed.
@@ -469,13 +490,15 @@ fn measured_peak(peak: Option<u64>, what: &str) -> Option<u64> {
     }
 }
 
+/// The measured 100,000-blob upload, run in its own process by
+/// [`a_hundred_thousand_blobs_upload_one_entry_at_a_time`].
 #[tokio::test]
-async fn a_hundred_thousand_blobs_upload_one_entry_at_a_time() {
+#[ignore = "run by a_hundred_thousand_blobs_upload_one_entry_at_a_time in a fresh process"]
+async fn measured_hundred_thousand_blobs_child() {
     // The same 100,000-blob set `set::entries` documents, but through a full upload: the tar is
     // walked one entry at a time, so the extra memory is the manifest (about 120 bytes per blob),
     // never a second list of paths. The blobs are empty files, so the set is about 51 MB of tar and
     // the run is short; what is asserted is memory, parts and the byte-for-byte object.
-    let _heavy = HEAVY.lock().await;
     let stand = StandIn::start().await;
     let (secret, public) = crypto::keygen();
     let dir = test_dir("blobs-100k");
@@ -503,19 +526,7 @@ async fn a_hundred_thousand_blobs_upload_one_entry_at_a_time() {
     drop(manifest); // the test's own copy must not count against the upload's peak
 
     let part = cfg.offsite.part_size();
-    let done = dir.0.join("memory-done");
-    let watcher = watch_memory(&done, 300);
     let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
-    let sampled = measured_peak(stop_watching(&done, watcher), "the 100k-blob upload");
-    eprintln!("offsite 100k upload: sampled working-set peak {sampled:?} bytes (part {part})");
-    if let Some(sampled) = sampled {
-        // one part on each side (the client and the in-process stand-in), the manifest (about 12 MB
-        // at 100k blobs), the 10 MB manifest text the set reads whole, and 32 MiB for the harness
-        assert!(
-            sampled <= 2 * part as u64 + 12 * 1024 * 1024 + 10 * 1024 * 1024 + 32 * 1024 * 1024,
-            "the process worked at {sampled} bytes for {part}-byte parts and 100,000 blobs"
-        );
-    }
     assert!(uploaded.max_buffered <= part, "buffered {} bytes for a {part}-byte part", uploaded.max_buffered);
     assert_eq!(uploaded.manifest.parts, (uploaded.manifest.ciphertext_bytes as usize).div_ceil(part));
     assert_eq!(uploaded.manifest.blob_bytes, 0, "the blobs are empty, and the set counts what it lists");
@@ -540,6 +551,18 @@ async fn a_hundred_thousand_blobs_upload_one_entry_at_a_time() {
     assert!(
         plain_len > 100_000 * 512,
         "a tar entry for each of the 100,000 blobs is in the stream ({plain_len} bytes)"
+    );
+}
+
+/// One part on each side, the manifest (12 MB at 100k blobs), the 10 MB manifest text the set reads
+/// whole, and 32 MiB for the measured process's own harness.
+#[test]
+fn a_hundred_thousand_blobs_upload_one_entry_at_a_time() {
+    let part = chorus_server::config::Offsite::default().part_size();
+    measured_in_a_fresh_process(
+        "measured_hundred_thousand_blobs_child",
+        2 * part as u64 + 12 * 1024 * 1024 + 10 * 1024 * 1024 + 32 * 1024 * 1024,
+        "the 100k-blob upload",
     );
 }
 
@@ -1209,6 +1232,23 @@ async fn virtual_host_addressing_works_for_every_call() {
 }
 
 #[tokio::test]
+async fn a_mixed_case_bucket_signs_the_host_it_sends() {
+    // The Host header is case-insensitive, but what is signed must be what goes on the wire: a
+    // bucket configured with capitals must not send `Host: Chorus-Test...` while signing
+    // `host:chorus-test...`.
+    let stand = StandIn::start().await;
+    stand.virtual_host("chorus-test");
+    let mut offsite = config(&stand.base);
+    offsite.path_style = false;
+    offsite.bucket = "Chorus-Test".into();
+    let mut s3 = client(&offsite, SECRET);
+    s3.route_via(&stand.base);
+    s3.put_object("chorus/v.age", b"virtual".to_vec(), "application/octet-stream").await.unwrap();
+    assert!(stand.has_object("chorus/v.age"));
+    assert_eq!(s3.get_bytes("chorus/v.age").await.unwrap(), b"virtual");
+}
+
+#[tokio::test]
 async fn a_skewed_date_is_refused() {
     let stand = StandIn::start().await;
     let authority = stand.base.trim_start_matches("http://");
@@ -1379,6 +1419,40 @@ async fn a_stalled_download_still_times_out_on_an_idle_read() {
 }
 
 #[tokio::test]
+async fn a_download_with_a_size_scaled_deadline_is_cut_when_the_peer_trickles() {
+    // The bound check() and restore() give a whole object: the body takes about a second, the
+    // deadline is 400 ms, so the trickle is cut while a genuinely slow (but bounded) body passes
+    // the test above.
+    let base = slow_body_listener(8, 64 * 1024, 120, false).await;
+    let mut s3 = client(&config(&base), SECRET);
+    s3.set_timeouts(std::time::Duration::from_secs(10), std::time::Duration::from_secs(5));
+    let mut response = s3.get_within("chorus/trickle.age", std::time::Duration::from_millis(400)).await.unwrap();
+    let started = std::time::Instant::now();
+    let error = loop {
+        match response.chunk().await {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("the trickle finished instead of being cut"),
+            Err(error) => break error,
+        }
+    };
+    assert!(started.elapsed() < std::time::Duration::from_secs(3), "the total deadline cut it: {error}");
+}
+
+#[tokio::test]
+async fn a_small_object_read_keeps_the_control_deadline() {
+    // get_bytes is what reads the manifest; a trickling peer must not hold it - and the nightly
+    // loop that awaits the check - without a bound. 40 bytes at one every 50 ms takes 2 s, far past
+    // the 300 ms control deadline.
+    let base = slow_body_listener(40, 1, 50, false).await;
+    let mut s3 = client(&config(&base), SECRET);
+    s3.set_timeouts(std::time::Duration::from_millis(300), std::time::Duration::from_secs(5));
+    let started = std::time::Instant::now();
+    let error = s3.get_bytes("chorus/manifest.json").await.unwrap_err();
+    assert!(matches!(error, S3Error::Http(_)), "{error:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "the control deadline cut it");
+}
+
+#[tokio::test]
 async fn a_stalled_socket_times_out_and_is_retried() {
     let (base, _accepted) = stall_listener(false).await;
     let mut s3 = client(&config(&base), SECRET);
@@ -1482,6 +1556,14 @@ async fn the_check_verifies_the_recorded_object_not_a_newer_one() {
     // An object this server never recorded is never reported as verified, even by an explicit ask.
     let error = offsite::check(&cfg, Some(newer)).await.unwrap_err();
     assert!(format!("{error:#}").contains("not the object this server uploaded"), "{error:#}");
+
+    // Without a key, the public API checks the record too: it must not consult "newest" and then
+    // fail on the object it found there.
+    assert_eq!(
+        offsite::check(&cfg, None).await.unwrap().object,
+        record.object,
+        "check(cfg, None) verifies the recorded object, not the bucket's newest"
+    );
 }
 
 #[tokio::test]

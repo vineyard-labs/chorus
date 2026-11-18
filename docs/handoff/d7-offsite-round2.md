@@ -68,3 +68,33 @@ per-request (A-only) comparison in `tests/rest_fuzz.rs`; do not change the route
    object, ownership-safe cleanup, wrong key, bounded memory, large slow transfer, monthly
    integrity distinction) as a runnable test + a short report. Local stand-in only; no R2.
 3. Operator runbook gaps to record in OPS once the matrix exists.
+
+## Round 3 — Hydrogen's re-review of `5ea28299..28e4aa61` (2026-11-18)
+
+Verdict: **not merge**. Report preserved at `reviews/d7d-rereview-hydrogen.md` (the reviewer could
+not write it; this lane copied it). Every finding checked against the code:
+
+- **H-1 (High):** the 200 MB memory test measured the whole shared test binary's working set, so
+  the full suite read 56.64 MiB against the 48 MiB bound once the 144 MB round-trip test had run.
+  Fix: each measured upload runs in a fresh child process (`measured_200mb_upload_child`,
+  `measured_hundred_thousand_blobs_child`, `measured_in_a_fresh_process`).
+- **M-1:** `check(cfg, None)` listed the bucket and picked `newest` before consulting the record.
+  Fixed: the record decides the key; a test asserts `check(cfg, None)` returns the recorded object.
+- **M-2:** the wire `Host` kept a bucket's capitals while `sign` lowercased the host. Fixed in
+  `S3::object_host`; a mixed-case virtual-host test added.
+- **M-3:** `get_bytes` used the download client, and a trickling peer could hold a download - and
+  the nightly loop - for ever. Fixed: `get_bytes` on the control client; `get_within` with a
+  deadline scaled to the object (`download_deadline` = 10 min + bytes / 32 KiB/s) for check and
+  restore; tests for the trickle and for the manifest read.
+- **L-1/L-2** (doc drift; global-counter tests; `newest` in the endless-token test; a mid-stream
+  interruption test; the mid-restore TOCTOU note): **not started**.
+
+State: the changes above are committed `wip:` **untested**. The build stopped on ENOSPC
+(F: 0.06 GiB free at the time, C: 1.37 GiB); no gate and no review have seen them.
+
+Next step: free space for this lane's build output on F: (stale `chorus-catchup-writes-*` scratch
+in `F:\DunBuild\tmp` is D2's, not this lane's to delete; ask the orchestrator), then
+`cargo test -p chorus-server --test offsite` and `--lib offsite`, fix L-1/L-2, run
+`verify.py --changed=HEAD` through the gate script, commit, and request a focused Hydrogen
+re-review of `4ba9241f..<new tip>`.
+
