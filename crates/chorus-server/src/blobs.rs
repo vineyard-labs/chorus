@@ -96,6 +96,12 @@ pub const UPLOAD_TTL_MS: i64 = 7 * 86_400_000;
 /// refused `429 too_many_uploads`, which clients retry once one finishes or is dropped.
 pub const MAX_OPEN_UPLOADS: i64 = 16;
 
+/// Where the last expiry sweep stopped, as `(stored_at, hash, account_id)`: a row whose part cannot
+/// be removed must not sit at the head of every sweep and starve the rows behind it (D1 review,
+/// finding 4). The sweep continues after the cursor and starts over after a short page; a restart
+/// begins at the start, which costs one extra pass over the oldest rows.
+static EXPIRY_CURSOR: std::sync::Mutex<Option<(i64, String, String)>> = std::sync::Mutex::new(None);
+
 /// Hashes whose abandoned `.part` could not be removed yet, so the warning is logged once per file
 /// rather than every sweep (the sweep retries them each time and keeps their rows).
 static UNREMOVED: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
@@ -127,13 +133,26 @@ pub fn expire_uploads(
 ) -> anyhow::Result<usize> {
     const EXPIRY_MAX: usize = 200;
     let cutoff = now.saturating_sub(max_age_ms);
+    let after = EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut st = conn.prepare_cached(
-        "SELECT hash, account_id, size, mime FROM blob_upload WHERE stored_at < ?1 ORDER BY stored_at LIMIT ?2",
+        "SELECT hash, account_id, size, mime, stored_at FROM blob_upload
+         WHERE stored_at < ?1 AND (?2 = 0 OR (stored_at, hash, account_id) > (?3, ?4, ?5))
+         ORDER BY stored_at, hash, account_id LIMIT ?6",
     )?;
-    let stale: Vec<(String, String, i64, String)> = st
-        .query_map(params![cutoff, EXPIRY_MAX as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+    let stale: Vec<(String, String, i64, String, i64)> = st
+        .query_map(
+            params![
+                cutoff,
+                after.is_some() as i64,
+                after.as_ref().map(|a| a.0).unwrap_or(0),
+                after.as_ref().map(|a| a.1.clone()).unwrap_or_default(),
+                after.as_ref().map(|a| a.2.clone()).unwrap_or_default(),
+                EXPIRY_MAX as i64
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?
         .collect::<Result<_, _>>()?;
-    for (hash, account, size, mime) in &stale {
+    for (hash, account, size, mime, _) in &stale {
         let dest = sharded(&cfg.blob_dir(), hash);
         if dest.metadata().is_ok_and(|m| m.len() == (*size).max(0) as u64) {
             // the bytes are the stored file: a crash after the rename, not an abandoned upload
@@ -156,6 +175,14 @@ pub fn expire_uploads(
         unremoved_gone(&key);
         conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])?;
     }
+    // a short page means the sweep reached the end: the next one starts over, and rows whose part
+    // is still held are retried then, not at the head of every page
+    let next = if stale.len() < EXPIRY_MAX {
+        None
+    } else {
+        stale.last().map(|(hash, account, _, _, at)| (*at, hash.clone(), account.clone()))
+    };
+    *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = next;
     Ok(stale.len())
 }
 
@@ -944,5 +971,49 @@ mod tests {
         assert_eq!(upload(&fresh), Some(1024), "an upload still in progress is left alone");
         assert_eq!(file(&renamed), Some((4096, true)), "a file that was renamed is promoted, not dropped");
         assert!(done.exists(), "and its bytes stay");
+    }
+
+    /// D1's second review (finding 4): a row whose part cannot be removed used to sit at the head of
+    /// every sweep, so with a full page of them the rows behind were never reached. The sweep now
+    /// continues after a keyset cursor: two hundred stuck rows, then one ordinary abandoned upload -
+    /// the next sweep reaches it.
+    #[test]
+    fn a_stuck_head_does_not_starve_the_sweep() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-expire-head-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let now = 10 * 86_400_000;
+        let old = now - UPLOAD_TTL_MS - 1;
+        let insert = |hash: &str| {
+            conn.execute(
+                "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+                 VALUES (?1,'a',8,'image/png',0,?2)",
+                rusqlite::params![hash, old],
+            )
+            .unwrap();
+        };
+        for i in 0..200u32 {
+            let hash = format!("{:064x}", i + 1);
+            insert(&hash);
+            let part = sharded(&cfg.blob_dir(), &hash).with_extension("a.part");
+            std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+            std::fs::create_dir(&part).unwrap();
+            std::fs::write(part.join("held"), b"x").unwrap();
+        }
+        let victim = format!("{:064x}", 999u32);
+        insert(&victim);
+        let victim_part = sharded(&cfg.blob_dir(), &victim).with_extension("a.part");
+        std::fs::write(&victim_part, vec![1u8; 8]).unwrap();
+
+        assert_eq!(expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS).unwrap(), 200, "the stuck head");
+        assert_eq!(expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS).unwrap(), 1, "the row behind them is reached");
+        assert!(!victim_part.exists(), "and swept");
+        assert_eq!(expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS).unwrap(), 200, "the pass after it starts over");
+        // leave the process-wide cursor clean for the other tests in this binary
+        *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }

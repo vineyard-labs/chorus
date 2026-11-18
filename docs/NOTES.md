@@ -630,6 +630,16 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   Alice finishing into a holder of it; it fails on the old shared-row code with 403 for Bob). Rows
   left incomplete in `blob` by an upgrade are deleted by the migration: an unfinished upload is not
   stored data, and the client re-sends it.
+
+- Expiry moves past rows it cannot remove (D1's second review, finding 4): `expire_uploads` took the
+  oldest 200 rows on every call, so a row whose part cannot be unlinked sat at the head of every
+  sweep and rows 201+ were never reached - their reservations, and the bytes behind them, stayed
+  for ever. The sweep now continues after a process-wide keyset cursor `(stored_at, hash, account)`,
+  ordered the same way, and starts over after a short page: a stuck row is retried when the scan
+  wraps, not at the head of every page. A restart begins at the start, which costs one extra pass
+  over the oldest rows. Test: `blobs::tests::a_stuck_head_does_not_starve_the_sweep` (200 stuck
+  rows, then one abandoned upload behind them: the next sweep removes it; it fails with the cursor
+  removed).
  `tests/blobs.rs`'s partition proptest expects a duplicate of the
   every other duplicate is still `409`.
 - `welcome.read_only` (the queue's item 4; ENCRYPTION 9.1). One optional string on the welcome,
