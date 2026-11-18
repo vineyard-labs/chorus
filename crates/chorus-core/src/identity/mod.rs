@@ -70,7 +70,9 @@ pub struct Config {
     #[serde(default)]
     pub prefs: Prefs,
     /// Config op ids that are held (§8.1). They are already left out of `Config`; the set is
-    /// carried so the ingest ledger and `Unsettled` items can name them.
+    /// carried so the ingest ledger and `Unsettled` items can name them. D-262: an erased op (a
+    /// true discard of something never applied) is absent from this set and from every fold, because
+    /// `op::is_purged` makes it opaque everywhere — the resolver never sees it.
     #[serde(default)]
     pub held: BTreeSet<String>,
 }
