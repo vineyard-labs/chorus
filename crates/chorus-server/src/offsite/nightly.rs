@@ -60,6 +60,12 @@ pub fn reset_blocking_jobs() {
     HASH_JOBS.store(0, Ordering::Relaxed);
 }
 
+/// Note one job moved off the async worker (the health answer's state read uses this too, so it is
+/// counted with the credential reads, state writes and part hashes).
+pub(crate) fn note_blocking_job() {
+    BLOCKING_JOBS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// The S3 credentials, read on a blocking thread: the file may be on a slow disk, and the nightly
 /// job runs on the server's only async worker.
 async fn credentials(offsite: &crate::config::Offsite) -> anyhow::Result<crate::offsite::sigv4::Credentials> {

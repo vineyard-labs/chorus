@@ -582,7 +582,7 @@ async fn the_last_run_reaches_metrics_and_health_without_the_secret() {
     let state = offsite::State::read(&cfg);
     assert!(state.last_success.is_some(), "a successful night is remembered");
     assert!(state.last_failure.is_none());
-    let disk = health::snapshot_disk(&cfg).unwrap();
+    let disk = health::snapshot_disk(&cfg).await.unwrap();
     assert_eq!(disk["offsite"]["configured"], true);
     assert!(disk["offsite"]["last_success_at"].as_i64().unwrap() > 0);
     let text = metrics::render(&metrics::Live::default());
@@ -599,7 +599,7 @@ async fn the_last_run_reaches_metrics_and_health_without_the_secret() {
     let state = offsite::State::read(&cfg);
     let failure = state.last_failure.unwrap();
     assert!(failure.reason.as_deref().unwrap_or_default().contains("403"), "{failure:?}");
-    let disk = health::snapshot_disk(&cfg).unwrap().to_string();
+    let disk = health::snapshot_disk(&cfg).await.unwrap().to_string();
     assert!(!disk.contains("this-wrong-secret-91b3"), "the health answer leaked the secret");
     let text = metrics::render(&metrics::Live::default());
     assert!(!text.contains("this-wrong-secret-91b3"));
@@ -905,7 +905,7 @@ async fn an_echoed_secret_and_session_token_reach_no_error_state_or_health() {
     offsite::run_nightly(&cfg, &snapshot).await;
 
     let state_text = std::fs::read_to_string(offsite::State::path(&cfg)).unwrap();
-    let health_text = health::snapshot_disk(&cfg).unwrap().to_string();
+    let health_text = health::snapshot_disk(&cfg).await.unwrap().to_string();
     let failure = offsite::State::read(&cfg).last_failure.expect("a failure is recorded");
     let reason = failure.reason.clone().unwrap_or_default();
     let all = format!("{reason}\n{state_text}\n{health_text}");
@@ -1001,7 +1001,7 @@ async fn listing_follows_every_page_and_newest_stays_newest() {
     );
 }
 
-// ─── what is signed is what is sent ─────────────────────────────────────────
+// ─── what is signed is what is sent, and listings that must not be trusted ──
 
 #[tokio::test]
 async fn a_truncated_page_without_a_token_is_refused_not_taken_as_the_end() {
@@ -1466,4 +1466,60 @@ async fn a_preexisting_staging_or_temp_name_is_never_reused_or_removed() {
         .count();
     assert_eq!(leftovers, 1, "only the file this test made remains");
     std::fs::remove_file(&temporary).unwrap();
+}
+
+// ─── the health answer reads the state file off the async worker ─────────────
+
+#[tokio::test]
+async fn the_admin_health_answer_reads_the_offsite_state_off_the_async_worker() {
+    let dir = test_dir("health-off-worker");
+    let cfg = seeded(&dir.0);
+    // /admin/health is admin-only, so the test needs an admin session
+    let conn = db::open(&cfg.db_path()).unwrap();
+    let account: String = conn.query_row("SELECT id FROM account LIMIT 1", [], |r| r.get(0)).unwrap();
+    conn.execute("UPDATE account SET is_admin = 1 WHERE id = ?1", params![account]).unwrap();
+    conn.execute(
+        "INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at)
+         VALUES (?1,?1,?1,?1,'cli','test',0)",
+        [&account],
+    )
+    .unwrap();
+    let token = "offsite-health-session";
+    conn.execute(
+        "INSERT INTO session(token_hash,device_id,created_at,expires_at) VALUES (?1,?2,?3,?4)",
+        params![
+            chorus_server::auth::hash(token),
+            account,
+            chorus_server::now_ms(),
+            chorus_server::now_ms() + 86_400_000
+        ],
+    )
+    .unwrap();
+    drop(conn);
+
+    // The state file the answer must reflect; reading it is filesystem work for the async worker.
+    let state = offsite::State {
+        last_check_ok: Some(true),
+        last_check_note: Some("read from the state file".into()),
+        ..offsite::State::default()
+    };
+    state.write(&cfg).unwrap();
+
+    let shared = chorus_server::app::Shared::new(db::open(&cfg.db_path()).unwrap(), cfg.clone()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api/v1/admin/health", listener.local_addr().unwrap());
+    let running = shared.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, chorus_server::app::router(running)).await.unwrap() });
+    let before = offsite::blocking_jobs();
+    let response = reqwest::Client::new().get(&url).bearer_auth(token).send().await.unwrap();
+    let status = response.status();
+    let body: serde_json::Value = response.json().await.unwrap();
+    server.abort();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["offsite"]["last_check_note"], "read from the state file", "the answer read the state: {body}");
+    assert!(
+        offsite::blocking_jobs() > before,
+        "the offsite state read ran off the async worker ({} jobs)",
+        offsite::blocking_jobs() - before
+    );
 }

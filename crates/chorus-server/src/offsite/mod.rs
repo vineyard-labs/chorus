@@ -115,9 +115,22 @@ impl State {
     }
 }
 
-/// The public half of the configuration, for the health answer: never a credential.
-pub fn health(cfg: &Config) -> serde_json::Value {
-    let state = State::read(cfg);
+/// The public half of the configuration, for the health answer: never a credential. The state file
+/// is read (and parsed) on a blocking thread: `/admin/health` runs on the server's only async
+/// worker, where a slow disk must not pause every other request.
+pub async fn health(cfg: &Config) -> serde_json::Value {
+    let for_read = cfg.clone();
+    let state = tokio::task::spawn_blocking(move || {
+        nightly::note_blocking_job();
+        State::read(&for_read)
+    })
+    .await
+    .unwrap_or_default();
+    health_from(cfg, &state)
+}
+
+/// The health answer from state already read, for a caller on a blocking thread or a test.
+pub fn health_from(cfg: &Config, state: &State) -> serde_json::Value {
     let o = &cfg.offsite;
     serde_json::json!({
         "configured": o.configured(),

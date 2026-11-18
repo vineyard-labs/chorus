@@ -773,7 +773,7 @@ async fn admin_health(
         })
         .await?;
     // The disk part (sizes, last backup, free space) runs with no database guard held.
-    for (key, value) in crate::health::snapshot_disk(&s.cfg)?.as_object().cloned().unwrap_or_default() {
+    for (key, value) in crate::health::snapshot_disk(&s.cfg).await?.as_object().cloned().unwrap_or_default() {
         health[key] = value;
     }
     if let Some(url) = &s.cfg.push.ntfy_url {
