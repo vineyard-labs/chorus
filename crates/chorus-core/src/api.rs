@@ -1132,14 +1132,16 @@ pub fn seal_kid_public(spki_b64: &str) -> Result<String, String> {
     Ok(js(&crate::keys::code::kid_public(&spki).map_err(code_err)?))
 }
 
-/// The recovery code for its 16 secret bytes, `XXXX-XXXX-…` (§4.9).
+/// The recovery code for its 16 secret bytes: twelve BIP-39 English words, one space between
+/// them (§4.9, D-342). The word list loads only where a code is shown or typed — on the web,
+/// the lazy setup/recovery module — never in the opening bundle.
 pub fn seal_recovery_code(secret_b64: &str) -> Result<String, String> {
     let raw = enc::unb64(secret_b64, "secret").map_err(code_err)?;
     let secret: [u8; 16] = raw.as_slice().try_into().map_err(|_| bad_input())?;
     Ok(js(&crate::keys::code::recovery_code(&secret)))
 }
 
-/// A typed recovery code back to its 16 secret bytes: `typo` or `bad_code` when it isn't one.
+/// A typed recovery code back to its 16 secret bytes: `typo` when it is not one (ENCRYPTION 4.9).
 pub fn seal_recovery_code_decode(typed: &str) -> Result<String, String> {
     Ok(js(&enc::b64(&crate::keys::code::decode_recovery_code(typed).map_err(code_err)?)))
 }

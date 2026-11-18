@@ -44,12 +44,6 @@ pub fn hash_input(label: &str, parts: &[&[u8]]) -> Result<Vec<u8>> {
     Ok(b.into_vec())
 }
 
-/// `"chorus-recovery/1" ‖ s`: the recovery code's check input. No `0x00` here: the document
-/// writes it without one, and `s` is a fixed 16 bytes.
-pub fn recovery_check_input(s: &[u8; 16]) -> Vec<u8> {
-    [b"chorus-recovery/1".as_slice(), s].concat()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

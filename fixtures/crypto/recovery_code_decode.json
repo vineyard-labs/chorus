@@ -1,0 +1,8 @@
+{
+  "args": [
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+  ],
+  "description": "the canonical string back to its 16 secret bytes (ENCRYPTION 4.9)",
+  "expect": "AAAAAAAAAAAAAAAAAAAAAA",
+  "fn": "seal_recovery_code_decode"
+}

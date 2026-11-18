@@ -1,11 +1,11 @@
 {
   "args": [
-    "000G-40R4-0M30-E209-185G-R38E-1XEW-VTW"
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon"
   ],
-  "description": "31 symbols is not a recovery code",
+  "description": "eleven words is not a code",
   "expect": {
     "error": true,
-    "message": "bad_code"
+    "message": "typo"
   },
   "fn": "seal_recovery_code_decode"
 }

@@ -1,8 +1,8 @@
 {
   "args": [
-    "000G-40R4-0M30-E209-185G-R38E-1XEW-VTWB"
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon able"
   ],
-  "description": "a code with one wrong symbol is a typo",
+  "description": "a word whose low bit differs changes only the four checksum bits, which no longer match",
   "expect": {
     "error": true,
     "message": "typo"

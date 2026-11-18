@@ -1,0 +1,11 @@
+{
+  "args": [
+    "exercise kidney stａble ozone visual police diamond try exercise kidney stable paper"
+  ],
+  "description": "a full-width letter is not its ASCII letter: no NFKD, no case folding",
+  "expect": {
+    "error": true,
+    "message": "typo"
+  },
+  "fn": "seal_recovery_code_decode"
+}

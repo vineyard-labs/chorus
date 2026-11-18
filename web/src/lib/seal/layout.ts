@@ -86,16 +86,6 @@ export async function sealKidPublic(spkiB64: string): Promise<string> {
   return call(() => wasm.sealKidPublic(spkiB64), json<string>);
 }
 
-/** The recovery code for its 16 secret bytes (§4.9). */
-export async function sealRecoveryCode(secretB64: string): Promise<string> {
-  return call(() => wasm.sealRecoveryCode(secretB64), json<string>);
-}
-
-/** A typed recovery code back to its 16 secret bytes (§4.9); `typo`/`bad_code` otherwise. */
-export async function sealRecoveryCodeDecode(typed: string): Promise<string> {
-  return call(() => wasm.sealRecoveryCodeDecode(typed), json<string>);
-}
-
 /** Shamir's split of a 32-byte secret into `n` shares, any `t` of which recover it (§4.9). */
 export async function sealShamirSplit(secretB64: string, t: number, n: number, randomB64: string): Promise<string[]> {
   return call(() => wasm.sealShamirSplit(secretB64, t, n, randomB64), json<string[]>);

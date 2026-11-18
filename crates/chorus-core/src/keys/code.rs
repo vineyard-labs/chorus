@@ -6,10 +6,9 @@
 
 use sha2::{Digest, Sha256, Sha512};
 
-use super::statement::{hash_input, recovery_check_input};
+use super::statement::hash_input;
 use crate::seal::enc::{b64, crockford, group4, uncrockford};
 use crate::seal::error::{Error, Result};
-
 /// The fixed 27-byte start of a canonical P-256 `SPKI(Q)` (§4.9): DER SubjectPublicKeyInfo,
 /// id-ecPublicKey on prime256v1, a 66-byte BIT STRING whose first content byte is `0x04`
 /// (uncompressed), so the whole encoding is 91 bytes.
@@ -72,25 +71,88 @@ pub fn fingerprint(label: &str, parts: &[&[u8]]) -> Result<Vec<String>> {
         .collect())
 }
 
-/// The recovery code's 4 check bytes: `SHA-256("chorus-recovery/1" ‖ s)[0..4]`.
-pub fn recovery_check(s: &[u8; 16]) -> [u8; 4] {
-    let mut c = [0u8; 4];
-    c.copy_from_slice(&Sha256::digest(recovery_check_input(s))[..4]);
-    c
+// ---- the recovery code (ENCRYPTION.md §4.9, D-342) ----
+
+/// The BIP-39 English word list as the document pins it: UTF-8, LF line endings, a final LF, whose
+/// SHA-256 is [`BIP39_SHA256`].
+pub const BIP39_ENGLISH: &str = include_str!("bip39_english.txt");
+/// The SHA-256 of [`BIP39_ENGLISH`]'s bytes (§4.9, D-342).
+pub const BIP39_SHA256: &str = "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda";
+/// A recovery code's word count (§4.9): twelve words, 132 bits.
+pub const RECOVERY_WORDS: usize = 12;
+/// The ASCII whitespace a typed code may carry: U+0009, U+000A, U+000C, U+000D, U+0020 (§4.9).
+const ASCII_SPACE: [char; 5] = ['\t', '\n', '\u{c}', '\r', ' '];
+
+/// The 2048 words, in the list's order.
+fn bip39_words() -> impl Iterator<Item = &'static str> {
+    BIP39_ENGLISH.split('\n').filter(|word| !word.is_empty())
 }
 
-/// The recovery code for its 16 secret bytes: 32 characters shown as eight groups of four.
+/// A word's index in the list, compared as bytes.
+fn bip39_index(word: &str) -> Option<usize> {
+    bip39_words().position(|entry| entry == word)
+}
+
+/// `SHA-256(s)`, whose first four bits are the code's checksum (§4.9).
+fn checksum_bits(s: &[u8; 16]) -> u8 {
+    Sha256::digest(s)[0] >> 4
+}
+
+/// The recovery code for its 16 secret bytes (§4.9, D-342): the 128 bits and the first four bits of
+/// `SHA-256(s)`, read most significant first as twelve 11-bit indices into the BIP-39 English list,
+/// joined by single spaces. Never BIP-39's mnemonic-to-seed: `Krec` derives from `s` as §4.9 says.
 pub fn recovery_code(s: &[u8; 16]) -> String {
-    group4(&crockford(&[s.as_slice(), &recovery_check(s)].concat()))
+    let check = checksum_bits(s);
+    let mut out = String::with_capacity(96);
+    for w in 0..RECOVERY_WORDS {
+        let mut index = 0usize;
+        for b in 0..11 {
+            let bit = w * 11 + b;
+            let value = if bit < 128 { (s[bit / 8] >> (7 - bit % 8)) & 1 } else { (check >> (3 - (bit - 128))) & 1 };
+            index = (index << 1) | usize::from(value);
+        }
+        if w > 0 {
+            out.push(' ');
+        }
+        out.push_str(bip39_words().nth(index).expect("eleven bits index one of 2048 words"));
+    }
+    out
 }
 
-/// A typed recovery code back to its 16 secret bytes. [`Error::BadCode`] if it isn't 32 Crockford
-/// characters, [`Error::Typo`] ("That code has a typo") if the check doesn't match.
+/// A typed recovery code back to its 16 secret bytes (§4.9's five steps): trim and split on runs of
+/// ASCII whitespace, fold A-Z to a-z and nothing else (no Unicode case folding, no NFKD), compare
+/// exactly twelve words as bytes, then check the four bits after the secret. Any other code point —
+/// a no-break space, U+0085, U+FEFF, an ideographic space, a full-width letter, the Kelvin sign — is
+/// part of a token, so that token is not a word. Anything wrong is [`Error::Typo`].
 pub fn decode_recovery_code(typed: &str) -> Result<[u8; 16]> {
-    let v = uncrockford(typed, 20)?;
+    let mut indices = [0usize; RECOVERY_WORDS];
+    let mut count = 0usize;
+    for token in typed.split(ASCII_SPACE).filter(|token| !token.is_empty()) {
+        if count == RECOVERY_WORDS {
+            return Err(Error::Typo);
+        }
+        let mut folded = String::with_capacity(token.len());
+        for ch in token.chars() {
+            folded.push(if ch.is_ascii_uppercase() { ch.to_ascii_lowercase() } else { ch });
+        }
+        indices[count] = bip39_index(&folded).ok_or(Error::Typo)?;
+        count += 1;
+    }
+    if count != RECOVERY_WORDS {
+        return Err(Error::Typo);
+    }
     let mut s = [0u8; 16];
-    s.copy_from_slice(&v[..16]);
-    if recovery_check(&s)[..] != v[16..] {
+    for (w, &index) in indices.iter().enumerate() {
+        for b in 0..11 {
+            let bit = w * 11 + b;
+            if bit < 128 && (index >> (10 - b)) & 1 == 1 {
+                s[bit / 8] |= 1 << (7 - bit % 8);
+            }
+        }
+    }
+    // the four checksum bits are the last four of the twelfth word
+    let four = u8::try_from(indices[RECOVERY_WORDS - 1] & 0xf).expect("four bits");
+    if four != checksum_bits(&s) {
         return Err(Error::Typo);
     }
     Ok(s)
@@ -124,10 +186,8 @@ mod tests {
 
     #[test]
     fn exact_answers_from_an_independent_implementation() {
-        // SHA-512 and SHA-256 with node's crypto, and the Crockford text written out by hand from
-        // the document: these do not come from this crate.
-        let s: [u8; 16] = core::array::from_fn(|i| (i * 17) as u8);
-        assert_eq!(recovery_code(&s), "008J-4CT4-ANK7-F24S-NAXW-SQFE-ZZV3-0PVT");
+        // SHA-512 and SHA-256 with node's crypto, and the fingerprint written out from the
+        // document: these do not come from this crate.
         let fp = fingerprint("chorus-fingerprint/1", &[b"a", &[1; 91]]).unwrap();
         assert_eq!(
             fp,
@@ -139,19 +199,79 @@ mod tests {
     }
 
     #[test]
-    fn recovery_round_trip_and_typo() {
+    fn the_word_list_is_the_one_the_document_pins() {
+        // §4.9 (D-342): the list's UTF-8 LF bytes, final LF included
+        let digest = Sha256::digest(BIP39_ENGLISH.as_bytes());
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, BIP39_SHA256);
+        assert_eq!(bip39_words().count(), 2048);
+        assert!(BIP39_ENGLISH.ends_with('\n'));
+        assert_eq!(bip39_words().next(), Some("abandon"));
+        assert_eq!(bip39_words().last(), Some("zoo"));
+    }
+
+    #[test]
+    fn a_recovery_code_is_twelve_words() {
+        // the canonical strings of §11.2's fixtures: all-zero is eleven "abandon" and "about"
+        let zero = [0u8; 16];
+        assert_eq!(
+            recovery_code(&zero),
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+        );
+        assert_eq!(decode_recovery_code(&recovery_code(&zero)).unwrap(), zero);
+        let ff = [0xffu8; 16];
+        assert_eq!(recovery_code(&ff), "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong");
         let s: [u8; 16] = core::array::from_fn(|i| (i * 17) as u8);
         let code = recovery_code(&s);
-        assert_eq!(code.len(), 39);
+        assert_eq!(code.split(' ').count(), RECOVERY_WORDS);
+        assert!(code.chars().all(|c| c.is_ascii_lowercase() || c == ' '));
         assert_eq!(decode_recovery_code(&code).unwrap(), s);
-        assert_eq!(decode_recovery_code(&code.to_lowercase().replace('-', "")).unwrap(), s);
-        // as a person types it: spaces for hyphens, I or l for 1, O or o for 0
-        assert_eq!(decode_recovery_code(&code.replace('-', " ").replace('1', "I").replace('0', "o")).unwrap(), s);
-        assert_eq!(decode_recovery_code(&code.replace('-', " ").replace('1', "l").replace('0', "O")).unwrap(), s);
-        let mut typo: Vec<char> = code.chars().collect();
-        typo[0] = if typo[0] == 'A' { 'B' } else { 'A' };
-        let typo: String = typo.into_iter().collect();
-        assert_eq!(decode_recovery_code(&typo).unwrap_err(), Error::Typo);
-        assert_eq!(decode_recovery_code("ABC").unwrap_err(), Error::BadCode);
+        // decoding trims and folds ASCII only: uppercase, tabs, runs of spaces, a trailing newline
+        let messy = format!("\t {}\n", code.to_uppercase().replace(' ', " \t "));
+        assert_eq!(decode_recovery_code(&messy).unwrap(), s);
+        // the code text is the secret and nothing else: no trailing space, no group marks
+        assert!(!code.ends_with(' '));
+        assert_eq!(code.matches(' ').count(), RECOVERY_WORDS - 1);
+    }
+
+    #[test]
+    fn a_wrong_word_count_a_word_or_a_checksum_is_a_typo() {
+        let s: [u8; 16] = core::array::from_fn(|i| (i * 17) as u8);
+        let code = recovery_code(&s);
+        let words: Vec<&str> = code.split(' ').collect();
+        // eleven and thirteen
+        assert_eq!(decode_recovery_code(&words[..11].join(" ")).unwrap_err(), Error::Typo);
+        assert_eq!(decode_recovery_code(&format!("{code} zoo")).unwrap_err(), Error::Typo);
+        // a word that is not in the list
+        let unknown = format!("zzz {}", words[1..].join(" "));
+        assert_eq!(decode_recovery_code(&unknown).unwrap_err(), Error::Typo);
+        // every word of the list is a word, but the four checksum bits must still match
+        let other = if words[0] == "abandon" { "ability" } else { "abandon" };
+        let wrong = format!("{other} {}", words[1..].join(" "));
+        assert_eq!(decode_recovery_code(&wrong).unwrap_err(), Error::Typo);
+    }
+
+    #[test]
+    fn decoding_normalises_nothing_but_ascii_case() {
+        // §4.9: any other code point is part of a token, so that token is not a word of the list.
+        // Each of these differs from a real code in a way Unicode normalisation would hide.
+        let s: [u8; 16] = core::array::from_fn(|i| (i * 17) as u8);
+        let code = recovery_code(&s);
+        let words: Vec<&str> = code.split(' ').collect();
+        let rest = words[1..].join(" ");
+        // U+212A (the Kelvin sign) lowercases to "k" under Unicode folding; "kite" with it as its
+        // first letter is not "kite" here, so the token is not a word
+        assert_eq!(decode_recovery_code(&format!("\u{212A}ite {rest}")).unwrap_err(), Error::Typo);
+        // a no-break space, U+0085, U+FEFF and an ideographic space are not the separators §4.9
+        // names, so they stay inside a token
+        for space in ['\u{a0}', '\u{85}', '\u{feff}', '\u{3000}'] {
+            let joined = format!("{}{space}", words[0]);
+            assert_eq!(decode_recovery_code(&format!("{joined}{rest}")).unwrap_err(), Error::Typo, "{space:?}");
+        }
+        // a full-width letter is not its ASCII letter
+        let first = words[0];
+        let wide = first.replacen(|c: char| c.is_ascii_alphabetic(), "\u{ff41}", 1);
+        assert_ne!(wide, first);
+        assert_eq!(decode_recovery_code(&format!("{wide} {rest}")).unwrap_err(), Error::Typo);
     }
 }

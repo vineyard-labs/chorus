@@ -61,8 +61,6 @@ export {
   sealMacStatement,
   sealPad,
   sealPaddedLen,
-  sealRecoveryCode,
-  sealRecoveryCodeDecode,
   sealRecoverySecret,
   sealRecoverySecretDecode,
   sealRootFields,

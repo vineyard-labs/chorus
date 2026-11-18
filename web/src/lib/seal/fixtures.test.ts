@@ -17,6 +17,7 @@ import { loadCore } from '../core';
 import { b64, unb64, utf8 } from './bytes';
 import { isSealCode, SealError } from './errors';
 import * as seal from './index';
+import { decodeRecoveryCode, recoveryCode } from './recovery-code';
 import * as raw from './raw';
 import { SwError, swFixtureApi } from './sw';
 
@@ -66,8 +67,13 @@ const table: Record<string, Entry> = {
     run: (f) => seal.sealSigStatement(f.args[0] as string, f.args[1] as string, f.args[2] as number, f.args[3] as string),
   },
   seal_kid_public: { impl: 'wasm', run: (f) => seal.sealKidPublic(f.args[0] as string) },
-  seal_recovery_code: { impl: 'wasm', run: (f) => seal.sealRecoveryCode(f.args[0] as string) },
-  seal_recovery_code_decode: { impl: 'wasm', run: (f) => seal.sealRecoveryCodeDecode(f.args[0] as string) },
+  // the word list loads only with the setup/recovery screen (§4.9, D-342), so these two run the
+  // lazy web module rather than wasm: `index.ts` does not export them, by design
+  seal_recovery_code: { impl: 'webcrypto', run: (f) => recoveryCode(unb64(f.args[0] as string)) },
+  seal_recovery_code_decode: {
+    impl: 'webcrypto',
+    run: async (f) => b64(await decodeRecoveryCode(f.args[0] as string)),
+  },
   seal_shamir_split: {
     impl: 'wasm',
     run: (f) =>

@@ -437,18 +437,6 @@ pub fn seal_kid_public(spki_b64: &str) -> Result<String, JsError> {
     wrap(api::seal_kid_public(spki_b64))
 }
 
-/// The recovery code for its 16 secret bytes (§4.9).
-#[wasm_bindgen(js_name = sealRecoveryCode)]
-pub fn seal_recovery_code(secret_b64: &str) -> Result<String, JsError> {
-    wrap(api::seal_recovery_code(secret_b64))
-}
-
-/// A typed recovery code back to its 16 secret bytes (§4.9).
-#[wasm_bindgen(js_name = sealRecoveryCodeDecode)]
-pub fn seal_recovery_code_decode(typed: &str) -> Result<String, JsError> {
-    wrap(api::seal_recovery_code_decode(typed))
-}
-
 /// Shamir's split of a 32-byte secret (§4.9).
 #[wasm_bindgen(js_name = sealShamirSplit)]
 pub fn seal_shamir_split(secret_b64: &str, t: u32, n: u32, random_b64: &str) -> Result<String, JsError> {

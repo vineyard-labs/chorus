@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import struct
 import sys
 
@@ -100,6 +101,61 @@ def labelled(label, parts):
 
 
 CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+# ---- the recovery code (ENCRYPTION.md \u00a74.9, D-342) ----
+
+# The list is the file core compiles in, so the anchor and Rust read the same bytes; the document
+# pins those bytes by their SHA-256 (UTF-8, LF, a final LF included).
+BIP39_PATH = os.path.join(HERE, "..", "src", "keys", "bip39_english.txt")
+BIP39_SHA256 = "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda"
+
+
+def bip39_words():
+    with open(BIP39_PATH, encoding="utf-8", newline="") as f:
+        text = f.read()
+    if hashlib.sha256(text.encode()).hexdigest() != BIP39_SHA256:
+        raise SystemExit("the BIP-39 list in core is not the one ENCRYPTION.md pins")
+    words = text.split("\n")
+    assert words[-1] == "" and len(words) == 2049, "2048 words and a final LF"
+    return words[:-1]
+
+
+WORDS = bip39_words()
+ASCII_SPACE = " \t\n\f\r"
+
+
+def recovery_code(s):
+    """The 128 bits and the first four of SHA-256(s), most significant first, as twelve 11-bit
+    indices into the list, joined by single spaces (\u00a74.9)."""
+    bits = "".join(f"{b:08b}" for b in s) + f"{hashlib.sha256(s).digest()[0]:08b}"[:4]
+    return " ".join(WORDS[int(bits[i * 11:(i + 1) * 11], 2)] for i in range(12))
+
+
+def decode_recovery_code(typed):
+    """\u00a74.9's five steps, raising ValueError("typo") exactly where the document says so."""
+    tokens = [tok for tok in re.split("[" + re.escape(ASCII_SPACE) + "]+", typed.strip(ASCII_SPACE)) if tok]
+    if len(tokens) != 12:
+        raise ValueError("typo")
+    indices = []
+    for token in tokens:
+        folded = "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in token)
+        if folded not in WORDS:
+            raise ValueError("typo")
+        indices.append(WORDS.index(folded))
+    bits = "".join(f"{i:011b}" for i in indices)
+    s = bytes(int(bits[i:i + 8], 2) for i in range(0, 128, 8))
+    if bits[128:] != f"{hashlib.sha256(s).digest()[0]:08b}"[:4]:
+        raise ValueError("typo")
+    return s
+
+
+def assert_typo(typed):
+    try:
+        decode_recovery_code(typed)
+    except ValueError:
+        return
+    raise SystemExit(f"the anchor decodes {typed!r}, but the vector says typo")
+
 
 
 def crockford(x):
@@ -613,6 +669,51 @@ def build():
         "a proof for another root does not check: false", False)
     put("proof_short_code.json", "seal_proof", [js(dict(PROOF, a=SHORT_CODE))], LENGTH, error("bad_length"))
 
+    # The recovery code (\u00a74.9, D-342): twelve BIP-39 English words for 16 secret bytes and a
+    # four-bit checksum. The canonical string is lowercase, single ASCII spaces, nothing around it.
+    secret = bytes(range(16))
+    put("recovery_code_encode.json", "seal_recovery_code", [b64(secret)],
+        "the code for bytes 00 to 0f: twelve BIP-39 English words, single spaces (ENCRYPTION 4.9)",
+        recovery_code(secret))
+    put("recovery_code_all_zero.json", "seal_recovery_code", [b64(bytes(16))],
+        "all-zero s is eleven \"abandon\" and \"about\" (ENCRYPTION 4.9, 11.2)", recovery_code(bytes(16)))
+    put("recovery_code_all_ff.json", "seal_recovery_code", [b64(bytes([0xFF] * 16))],
+        "all-ff s is eleven \"zoo\" and \"wrong\" (ENCRYPTION 4.9, 11.2)", recovery_code(bytes([0xFF] * 16)))
+    put("recovery_code_decode.json", "seal_recovery_code_decode", [recovery_code(bytes(16))],
+        "the canonical string back to its 16 secret bytes (ENCRYPTION 4.9)", b64(bytes(16)))
+    messy = "  " + "\t".join(recovery_code(bytes(16)).upper().split(" ")) + " \n"
+    assert decode_recovery_code(messy) == bytes(16)
+    put("recovery_code_decode_messy.json", "seal_recovery_code_decode", [messy],
+        "uppercase, tabs and spaces around the words: A-Z folds to a-z and ASCII whitespace splits "
+        "(ENCRYPTION 4.9)", b64(bytes(16)))
+    zero_words = recovery_code(bytes(16)).split(" ")
+    # one word whose low bit differs keeps the secret's bits and breaks the checksum, deterministically
+    flipped = WORDS[WORDS.index(zero_words[11]) ^ 1]
+    for name, typed, why in [
+            ("recovery_code_decode_typo", " ".join(zero_words[:11] + [flipped]),
+             "a word whose low bit differs changes only the four checksum bits, which no longer match"),
+            ("recovery_code_decode_malformed", " ".join(zero_words[:11]),
+             "eleven words is not a code"),
+            ("recovery_code_decode_thirteen_words", recovery_code(bytes(16)) + " zoo",
+             "thirteen words is not a code"),
+            ("recovery_code_decode_unknown_word", "zzz " + " ".join(zero_words[1:]),
+             "a word that is not in the list is a typo"),
+            ("recovery_code_decode_no_break_space", recovery_code(bytes(16)).replace(" ", "\u00a0", 1),
+             "a no-break space is part of a token, so that token is not a word"),
+            ("recovery_code_decode_next_line", recovery_code(bytes(16)).replace(" ", "\u0085", 1),
+             "U+0085 is not one of the five ASCII whitespace code points"),
+            ("recovery_code_decode_bom", recovery_code(bytes(16)).replace(" ", "\ufeff", 1),
+             "U+FEFF is part of a token, not a separator"),
+            ("recovery_code_decode_ideographic_space", recovery_code(bytes(16)).replace(" ", "\u3000", 1),
+             "an ideographic space is part of a token"),
+            ("recovery_code_decode_fullwidth",
+             recovery_code(bytes([0x4F] * 16)).replace("stable", "st\uff41ble", 1),
+             "a full-width letter is not its ASCII letter: no NFKD, no case folding"),
+            ("recovery_code_decode_kelvin",
+             recovery_code(bytes([0x4F] * 16)).replace("kidney", "\u212aidey", 1),
+             "the Kelvin sign lowercases to k under Unicode folding; it is not k here")]:
+        assert_typo(typed)
+        put(name + ".json", "seal_recovery_code_decode", [typed], why, error("typo"))
     put("fingerprint.json", "seal_fingerprint", [obj(account="acc_vayne", sign_spki=G5_SPKI)],
         "the fingerprint: SHA-512 of the account and the pinned signing key, 12 groups of five digits "
         "(ENCRYPTION 4.7)", fingerprint(dict(account="acc_vayne", sign_spki=G5_SPKI)))

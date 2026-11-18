@@ -77,13 +77,40 @@ fn crockford_answers_and_refusals() {
 
 #[test]
 fn recovery_code_answers() {
+    // §4.9 (D-342): twelve BIP-39 English words for the 16 secret bytes and a four-bit checksum.
+    // These strings were checked against the anchor (`tests/stage1_vectors.py`) and the vectors.
     let secret: [u8; 16] = core::array::from_fn(|i| i as u8);
-    assert_eq!(code::recovery_code(&secret), "000G-40R4-0M30-E209-185G-R38E-1XEW-VTWA");
-    assert_eq!(code::recovery_code(&[0xff; 16]), "ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZYP6-ZNDM");
-    assert_eq!(code::decode_recovery_code("000g 40r4 0m3o e2o9 185g r38e 1xew vtwa").unwrap(), secret);
-    assert_eq!(code::decode_recovery_code("000G-40R4-0M30-E209-185G-R38E-1XEW-VTWB").unwrap_err(), Error::Typo);
-    // 31 symbols: one short of the 32 a recovery code has
-    assert_eq!(code::decode_recovery_code("000G-40R4-0M30-E209-185G-R38E-1XEW-VTW").unwrap_err(), Error::BadCode);
+    assert_eq!(
+        code::recovery_code(&secret),
+        "abandon amount liar amount expire adjust cage candy arch gather drum buyer"
+    );
+    assert_eq!(code::recovery_code(&[0xff; 16]), "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong");
+    assert_eq!(
+        code::recovery_code(&[0x00; 16]),
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+    );
+    // the same code in what a person types: uppercase, tabs and runs of spaces
+    assert_eq!(
+        code::decode_recovery_code("ABANDON\tamount  liar amount expire adjust cage candy arch gather drum buyer ")
+            .unwrap(),
+        secret
+    );
+    // a word that is not in the list, and one fewer word, are both typos
+    assert_eq!(
+        code::decode_recovery_code("zzz amount liar amount expire adjust cage candy arch gather drum buyer")
+            .unwrap_err(),
+        Error::Typo
+    );
+    assert_eq!(
+        code::decode_recovery_code("abandon amount liar amount expire adjust cage candy arch gather drum").unwrap_err(),
+        Error::Typo
+    );
+    // the twelfth word carries the checksum: another word of the list breaks it
+    let text = code::recovery_code(&secret);
+    let words: Vec<&str> = text.split(' ').collect();
+    let flipped = if words[11] == "buyer" { "buzz" } else { "buyer" };
+    let broken = format!("{} {flipped}", words[..11].join(" "));
+    assert_eq!(code::decode_recovery_code(&broken).unwrap_err(), Error::Typo);
 }
 
 #[test]

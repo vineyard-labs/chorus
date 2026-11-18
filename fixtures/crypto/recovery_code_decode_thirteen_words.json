@@ -1,0 +1,11 @@
+{
+  "args": [
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about zoo"
+  ],
+  "description": "thirteen words is not a code",
+  "expect": {
+    "error": true,
+    "message": "typo"
+  },
+  "fn": "seal_recovery_code_decode"
+}

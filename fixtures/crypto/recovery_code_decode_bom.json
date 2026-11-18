@@ -1,0 +1,11 @@
+{
+  "args": [
+    "abandon﻿abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+  ],
+  "description": "U+FEFF is part of a token, not a separator",
+  "expect": {
+    "error": true,
+    "message": "typo"
+  },
+  "fn": "seal_recovery_code_decode"
+}
