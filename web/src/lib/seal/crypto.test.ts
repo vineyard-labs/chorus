@@ -93,6 +93,17 @@ describe('AES-GCM key and nonce lengths', () => {
 });
 
 describe('a handle is opaque: only this module makes one', () => {
+  it('cannot be minted through the constructor a handle exposes', async () => {
+    const key = await importSecret(raw());
+    // every object exposes its constructor: reaching the class must not be enough to make a handle
+    const Ctor = (key.wrap as unknown as { constructor: new (...args: unknown[]) => unknown }).constructor;
+    const anyKey = await crypto.subtle.importKey('raw', raw(0x33), 'AES-GCM', false, ['encrypt', 'decrypt']);
+    expect(() => new Ctor('seal', anyKey)).toThrow();
+    expect(() => new Ctor(Symbol('forged'), 'seal', anyKey)).toThrow();
+    // the honest constructors still make handles
+    expect((await aesSeal(key.seal, nonce, plain, ad)).length).toBe(plain.length + 16);
+  });
+
   it('cannot change a real wrap handle into a seal handle in place', async () => {
     const key = await importSecret(raw());
     expect(Reflect.set(key.wrap, 'purpose', 'seal')).toBe(false);

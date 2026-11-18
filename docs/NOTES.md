@@ -2025,3 +2025,24 @@ TypeScript readonly does not prevent JavaScript mutation. Seal handles now freez
 the public object and retain purpose beside the CryptoKey in the private WeakMap.
 Crypto dispatch and keyring persistence validate the private purpose. Regression
 covers Reflect.set, defineProperty, wrong-purpose encryption and persistence.
+
+
+### 2026-11-18 (later): b2 second F1 re-review
+
+Hydrogen re-reviewed `06186fe4..15880253` read-only: **MERGE**, F1-R1 closed, all seven F1 items
+pass; five non-blocking findings (handle minting through the exposed constructor; the worker's
+`aesKey` lacks `instanceof CryptoKey`; device records are validated twice and fields read twice;
+two stale comments; two test gaps). The saved notes are
+`F:\DunBuild\revisit-scratch\reviews\b2-f1-rereview2-hydrogen.md`.
+
+The constructor finding is fixed here (wip): `Handle` takes a module-private symbol token and its
+prototype is frozen, so `new (handle.constructor)('seal', key)` throws; `crypto.test.ts` proves it
+and fails on the pre-fix code. The other four findings remain; they are web-only edits.
+
+**Blocker:** a changed-base gate now covers 198 files (the base branch moved) and runs
+rust+wasm+android; the Android stage crashed twice with "Gradle daemon disappeared", and that run
+brought F: from 3.26 GiB free to 0.06 GiB. Builds, gates and reviewer sessions are stopped until
+F: is back above the 8 GiB rule; no other lane's process or artifact was touched (only stale
+`F:\DunBuild\tmp\chorus-catchup-writes-*` test temp and one idle antigravity run folder were
+removed). Next: gate this commit alone, fix the remaining four findings with regression tests,
+gate, then commission a focused re-review.

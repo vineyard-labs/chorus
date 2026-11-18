@@ -42,15 +42,25 @@ export type AnyHandle = SealHandle | WrapHandle | ContentHandle;
 /** The keys behind the handles this module made; nothing else is ever in here. */
 const KEYS = new WeakMap<object, Readonly<{ purpose: KeyPurpose; key: CryptoKey }>>();
 
+/** The one token `Handle` accepts: a class instance exposes its constructor, not this symbol. */
+const TOKEN = Symbol('chorus key handle');
+
 class Handle {
   readonly purpose: KeyPurpose;
 
-  constructor(purpose: KeyPurpose, key: CryptoKey) {
+  constructor(token: symbol, purpose: KeyPurpose, key: CryptoKey) {
+    // a caller can reach this class through `handle.constructor`; without the module's token the
+    // object is not a handle, and nothing is registered for it
+    if (token !== TOKEN) throw new TypeError('a key handle is made by its module');
     this.purpose = purpose;
     KEYS.set(this, Object.freeze({ purpose, key }));
     Object.freeze(this);
   }
 }
+
+// the instance is frozen above; the prototype is frozen too, so a handle's class cannot be extended
+// or patched to observe or replace anything
+Object.freeze(Handle.prototype);
 
 /**
  * The `CryptoKey` of a handle, or `undefined` for anything this module did not make.
@@ -108,5 +118,5 @@ export function adoptHandle<P extends KeyPurpose>(purpose: P, key: unknown, usag
 }
 
 function handle<P extends KeyPurpose>(purpose: P, key: CryptoKey): PurposeHandle<P> {
-  return new Handle(purpose, key) as unknown as PurposeHandle<P>;
+  return new Handle(TOKEN, purpose, key) as unknown as PurposeHandle<P>;
 }
