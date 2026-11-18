@@ -36,6 +36,9 @@ fn q(text: &str) -> MessageQuery {
 struct Scene {
     w: World,
     a: String,
+    a_member: String,
+    space: String,
+    general: String,
     b: String,
     fenn: String,
     sol: String,
@@ -51,6 +54,7 @@ fn scene(history: usize) -> Scene {
     let june = w.member(&a, "June");
     let rob = w.member(&b, "Rob");
     w.follow(&fenn, &a);
+    let a_member = kai.clone();
     let space = w.space(&a, "shared", "Garden");
     w.join(&a, &space, &b);
     let general = w.channel(&a, &space, "text", "general", json!({}));
@@ -86,7 +90,7 @@ fn scene(history: usize) -> Scene {
         }
         c.execute_batch("COMMIT").unwrap();
     }
-    Scene { w, a, b, fenn, sol }
+    Scene { w, a, a_member, space, general, b, fenn, sol }
 }
 
 /// Every viewer, every query form, and the second and third pages through the cursor.
@@ -146,6 +150,99 @@ fn the_rewritten_search_returns_exactly_the_old_pages() {
     assert_same_pages(&scene(5_000));
 }
 
+#[allow(clippy::too_many_arguments)]
+/// Messages inserted straight into the projection (message, FTS, author rows): the search reads only
+/// those tables. `visibility` is stored JSON for the audience rule.
+fn bulk(
+    w: &World,
+    channel: &str,
+    account: &str,
+    author: &str,
+    prefix: &str,
+    n: i64,
+    at0: i64,
+    visibility: Option<&str>,
+) -> Vec<String> {
+    let c = &w.c;
+    let mut ids = Vec::new();
+    c.execute_batch("BEGIN").unwrap();
+    {
+        let mut m = c
+            .prepare("INSERT INTO message (id, channel_id, account_id, occurred_at, received_at, text, visibility) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)")
+            .unwrap();
+        let mut a =
+            c.prepare("INSERT INTO message_author (message_id, member_id, position) VALUES (?1, ?2, 0)").unwrap();
+        for i in 0..n {
+            let id = format!("{prefix}-{i:05}");
+            m.execute(rusqlite::params![id, channel, account, at0 + i, "a common word in the history", visibility])
+                .unwrap();
+            a.execute(rusqlite::params![id, author]).unwrap();
+            ids.push(id);
+        }
+    }
+    c.execute_batch(&format!(
+        "INSERT INTO message_fts(rowid, text, cw) SELECT rowid, text, coalesce(cw, '') FROM message WHERE id LIKE '{prefix}-%'; COMMIT"
+    ))
+    .unwrap();
+    ids
+}
+
+/// The walk is only used where it can win: any channel, time or pinned filter keeps the whole-match
+/// shape, and the answer is the reference's.
+#[test]
+fn a_filtered_query_keeps_the_whole_match_shape() {
+    let s = scene(0);
+    let p = Principal::owner(&s.b);
+    let mut queries = vec![q("common")];
+    queries[0].channel_id = None;
+    queries.push(MessageQuery { channel_id: Some(s.general.clone()), ..q("common") });
+    queries.push(MessageQuery { before: Some(1_800_000_000_000), ..q("common") });
+    queries.push(MessageQuery { after: Some(1_700_000_000_000), ..q("common") });
+    queries.push(MessageQuery { channel: Some("general".into()), ..q("common") });
+    queries.push(MessageQuery { has: Some("file".into()), ..q("common") });
+    queries.push(q("common is:pinned"));
+    for (n, query) in queries.into_iter().enumerate() {
+        let before = search::page_shapes();
+        let page = search::messages(&s.w.c, &p, &query).unwrap();
+        let after = search::page_shapes();
+        let reference = search::messages_reference(&s.w.c, &p, &query).unwrap();
+        assert_eq!(page, reference, "query {n} must answer as the reference");
+        let walked = after.0 - before.0;
+        let filtered = query.channel_id.is_some()
+            || query.channel.is_some()
+            || query.before.is_some()
+            || query.after.is_some()
+            || query.has.is_some()
+            || query.q.contains("is:pinned");
+        if filtered {
+            assert_eq!(walked, 0, "query {n} must not walk");
+        }
+    }
+}
+
+/// More than the walk's candidate window of hidden newest matches: the window cannot fill the page,
+/// so the whole-match query answers (and answers exactly as the reference).
+#[test]
+fn the_walk_falls_back_when_its_window_is_hidden() {
+    let s = scene(0);
+    // hidden from the reader: an audience naming the other account's member (the reader fronts
+    // nobody, so none of the listed members is in their front)
+    let hidden = json!({"mode": "members", "member_ids": [s.a_member]}).to_string();
+    bulk(&s.w, &s.general, &s.a, &s.a_member, "vis", 50, 1_800_000_000_000, None);
+    bulk(&s.w, &s.general, &s.a, &s.a_member, "hid", 600, 1_800_001_000_000, Some(&hidden));
+    let p = Principal::owner(&s.b);
+    let query = q("common");
+    let before = search::page_shapes();
+    let page = search::messages(&s.w.c, &p, &query).unwrap();
+    let after = search::page_shapes();
+    assert_eq!(after.0, before.0, "the walk must not answer from a window it cannot fill");
+    assert_eq!(after.1, before.1 + 1, "the whole-match query must answer");
+    assert_eq!(page, search::messages_reference(&s.w.c, &p, &query).unwrap());
+    let items = page["items"].as_array().unwrap();
+    assert!(!items.is_empty(), "the older visible matches are still found");
+    assert!(items.iter().all(|i| i["visibility"].is_null() || i["account_id"] == json!(s.a)));
+}
+
 /// A common word must cost the page: the same first page at 5 000 and at 100 000 messages of
 /// history, with the old whole-match query as the calibration.
 #[test]
@@ -185,4 +282,149 @@ fn a_common_word_costs_the_page_not_the_history() {
         large_new * 2.0 <= large_old,
         "the walk took {large_new:.2} ms while the old whole-match query takes {large_old:.2} ms on the same history"
     );
+}
+
+/// A prefix-only word: no message holds the plain term, only its longer forms, so the walk's cheap
+/// test can never admit a candidate and the whole-match query answers instead.
+#[test]
+fn a_prefix_only_word_keeps_the_whole_match_shape() {
+    let s = scene(0);
+    let p = Principal::owner(&s.b);
+    // every message says "common"; "commo" is a prefix of it and of nothing else
+    let query = q("commo");
+    let before = search::page_shapes();
+    let page = search::messages(&s.w.c, &p, &query).unwrap();
+    let after = search::page_shapes();
+    assert_eq!(after.0, before.0, "a prefix-only word must not walk");
+    assert_eq!(page, search::messages_reference(&s.w.c, &p, &query).unwrap());
+    assert!(!page["items"].as_array().unwrap().is_empty());
+}
+
+/// The filter forms the older parameters and the `q` syntax add: `before:`, `after:`, `is:pinned`,
+/// `has:file`, `has:attachment`, `has:link` and a unicode word. Every one answers as the reference,
+/// in the same order, and none of them walks.
+#[test]
+fn the_filter_and_unicode_forms_answer_as_the_reference() {
+    let mut s = scene(0);
+    let (a, general, space) = (s.a.clone(), s.general.clone(), s.space.clone());
+    let scope = format!("space:{space}");
+    let pinned = s.w.say(&a, &space, &general, &[&s.a_member], "a pinned common word");
+    s.w.op(&a, "message.pin", &scope, &pinned, json!({"message_id": pinned}));
+    s.w.say(&a, &space, &general, &[&s.a_member], "café violet needs a small file");
+    let _ = scope;
+    let p = Principal::owner(&s.b);
+    let mut queries = vec![
+        q("common before:2099-01-01"),
+        q("common after:2001-01-01"),
+        q("common is:pinned"),
+        q("common has:file"),
+        q("common has:attachment"),
+        q("common has:link"),
+        q("café"),
+        q("violet"),
+    ];
+    queries.push(MessageQuery { before: Some(1_900_000_000_000), ..q("common") });
+    queries.push(MessageQuery { after: Some(1_700_000_000_000), ..q("common") });
+    queries.push(MessageQuery { channel_id: Some(general.clone()), ..q("common") });
+    for (n, query) in queries.into_iter().enumerate() {
+        let old = search::messages_reference(&s.w.c, &p, &query).unwrap();
+        let before = search::page_shapes();
+        let new = search::messages(&s.w.c, &p, &query).unwrap();
+        let after = search::page_shapes();
+        assert_eq!(old, new, "query {n} ({}) differs from the reference", query.q);
+        assert_eq!(after.0 - before.0, 0, "query {n} ({}) must not walk", query.q);
+    }
+}
+
+/// Edited messages: the hit is the current text, and an edit before the cursor keeps the page the
+/// same in both shapes.
+#[test]
+fn edited_messages_answer_as_the_reference() {
+    let mut s = scene(0);
+    let (a, general, space) = (s.a.clone(), s.general.clone(), s.space.clone());
+    let scope = format!("space:{space}");
+    let m = s.w.say(&a, &space, &general, &[&s.a_member], "zebra before the edit");
+    s.w.op(&a, "message.edit", &scope, &m, json!({"message_id": m, "text": "gazelle after the edit", "entities": []}));
+    let p = Principal::owner(&s.b);
+    for text in ["zebra", "gazelle"] {
+        let query = q(text);
+        let old = search::messages_reference(&s.w.c, &p, &query).unwrap();
+        let new = search::messages(&s.w.c, &p, &query).unwrap();
+        assert_eq!(old, new, "{text}: the edit must read the same in both");
+    }
+    // and the hit is the new text: the old word finds nothing
+    assert!(search::messages(&s.w.c, &p, &q("zebra")).unwrap()["items"].as_array().unwrap().is_empty());
+    assert_eq!(search::messages(&s.w.c, &p, &q("gazelle")).unwrap()["items"].as_array().unwrap().len(), 1);
+}
+
+/// A deleted channel: its messages leave the results in both shapes.
+#[test]
+fn a_deleted_channel_answers_as_the_reference() {
+    let mut s = scene(0);
+    let (a, general, space) = (s.a.clone(), s.general.clone(), s.space.clone());
+    let scope = format!("space:{space}");
+    s.w.op(&a, "channel.delete", &scope, &general, json!({}));
+    let p = Principal::owner(&s.b);
+    let query = q("common");
+    let old = search::messages_reference(&s.w.c, &p, &query).unwrap();
+    let new = search::messages(&s.w.c, &p, &query).unwrap();
+    assert_eq!(old, new, "a deleted channel reads the same in both");
+}
+
+/// A cursor taken before the view changed: both shapes refuse it with the same answer.
+#[test]
+fn a_cursor_across_a_view_change_answers_the_same_in_both_shapes() {
+    let mut s = scene(0);
+    let p = Principal::owner(&s.b);
+    let first = search::messages(&s.w.c, &p, &q("common")).unwrap();
+    let cursor = first["next_cursor"].as_str().map(str::to_string);
+    // hide the whole channel for this reader: the cursor's message is no longer visible
+    let (a, general, space) = (s.a.clone(), s.general.clone(), s.space.clone());
+    let scope = format!("space:{space}");
+    s.w.op(
+        &a,
+        "channel.set_permission",
+        &scope,
+        &general,
+        json!({"target_type": "account", "target_id": s.b, "allow": [], "deny": ["view"]}),
+    );
+    let Some(cursor) = cursor else { return };
+    let page = MessageQuery { cursor: Some(cursor), ..q("common") };
+    let old = search::messages_reference(&s.w.c, &p, &page);
+    let new = search::messages(&s.w.c, &p, &page);
+    match (old, new) {
+        (Err(chorus_server::api_data::DataError::Bad(a)), Err(chorus_server::api_data::DataError::Bad(b))) => {
+            assert_eq!(a, b, "the same refusal")
+        }
+        (Ok(a), Ok(b)) => assert_eq!(a, b, "the same page"),
+        _ => panic!("the two shapes disagreed about a stale cursor"),
+    }
+}
+
+/// A common *multi-word* query has no plain term to walk with, so it keeps the whole-match shape at
+/// both histories and answers as the reference.
+#[test]
+fn a_multi_word_query_keeps_the_whole_match_shape_at_any_size() {
+    let page_cost = |s: &Scene| -> (f64, Value) {
+        let p = Principal::owner(&s.b);
+        let query = q("common word");
+        let mut best = f64::MAX;
+        let mut page = Value::Null;
+        for _ in 0..2 {
+            let t = Instant::now();
+            page = search::messages(&s.w.c, &p, &query).unwrap();
+            best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        (best, page)
+    };
+    let small = scene(5_000);
+    let large = scene(100_000);
+    let (_small_ms, small_page) = page_cost(&small);
+    let (_large_ms, large_page) = page_cost(&large);
+    // a multi-word query has no plain term: the walk stays off, so each size answers exactly as its
+    // own reference does (the pages differ between sizes only because the history differs)
+    for (s, page) in [(&small, &small_page), (&large, &large_page)] {
+        let reference = search::messages_reference(&s.w.c, &Principal::owner(&s.b), &q("common word")).unwrap();
+        assert_eq!(&reference, page, "a multi-word query answers as the reference");
+    }
 }

@@ -235,55 +235,56 @@ fn messages_with(
     // `"people"*` against 0.06 ms for `"people"`), so when the query is one prefix term its plain
     // form is tried first: a plain match implies the prefix match, so `plain OR exact` is exactly
     // the exact query and the exact test only runs for candidates the plain one does not admit.
-    let exact = "EXISTS (SELECT 1 FROM message_fts WHERE message_fts MATCH ?1 AND message_fts.rowid = m.rowid)";
     let plain = plain_term(&fts);
-    let match_cond = if fts.is_none() {
-        // no words: every candidate is a match (the old shape's `?1 IS NULL`)
-        "1".to_string()
-    } else {
-        match &plain {
-            Some(_) => format!(
-                "(EXISTS (SELECT 1 FROM message_fts WHERE message_fts MATCH ?17 AND message_fts.rowid = m.rowid) OR {exact})"
-            ),
-            None => exact.to_string(),
-        }
+    let exact_src = "EXISTS (SELECT 1 FROM message_fts WHERE message_fts MATCH ?1 AND message_fts.rowid = src.rid)";
+    let match_cond = match &plain {
+        Some(_) => format!(
+            "(EXISTS (SELECT 1 FROM message_fts WHERE message_fts MATCH ?17 AND message_fts.rowid = src.rid) OR {exact_src})"
+        ),
+        None => exact_src.to_string(),
     };
     let bound = page + 32;
     let walk_sql = format!(
-        "WITH cheap AS (
-           SELECT m.rowid AS rid, m.id AS mid, m.occurred_at AS at
+        "WITH src AS (
+           SELECT m.rowid AS rid, m.id AS mid, m.occurred_at AS at, m.channel_id AS ch
            FROM message m INDEXED BY message_time
-           JOIN channel c ON c.id = m.channel_id
-           WHERE m.deleted_at IS NULL AND c.deleted_at IS NULL
+           WHERE m.deleted_at IS NULL
              AND m.channel_id IN (SELECT value FROM json_each(?14))
-             AND (?13 IS NULL OR c.id=?13)
-             AND (?3 IS NULL OR c.id IN (SELECT value FROM json_each(?3)))
-             AND (?5 IS NULL OR m.occurred_at<?5)
-             AND (?6 IS NULL OR m.occurred_at>=?6)
-             AND (?7 = 0 OR m.pinned_at IS NOT NULL)
              AND (?9 IS NULL OR 0.0 > ?9 OR (0.0 = ?9 AND
                    (m.occurred_at < ?10 OR (m.occurred_at = ?10 AND m.id < ?11))))
-             AND {match_cond}
-           ORDER BY m.occurred_at DESC, m.id DESC LIMIT {bound})
+           ORDER BY m.occurred_at DESC, m.id DESC LIMIT {candidates}),
+         cheap AS (
+           SELECT src.rid, src.mid, src.at FROM src JOIN channel c ON c.id = src.ch
+           WHERE c.deleted_at IS NULL AND {match_cond}
+           ORDER BY src.at DESC, src.mid DESC LIMIT {bound})
          SELECT ch.mid, ch.at, 0.0 AS score FROM cheap ch JOIN message m ON m.id = ch.mid
          WHERE ({visible})
            AND (?4 IS NULL OR EXISTS (SELECT 1 FROM
                      (SELECT member_id FROM message_author WHERE message_id=m.id
                       UNION SELECT member_id FROM message_segment_author WHERE message_id=m.id) ma
                      WHERE ma.member_id IN (SELECT value FROM json_each(?4)))){has}
-         ORDER BY ch.at DESC, ch.mid DESC LIMIT ?12"
+         ORDER BY ch.at DESC, ch.mid DESC LIMIT ?12",
+        candidates = CANDIDATES,
     );
     let mut walk_args = args.clone();
     if plain.is_some() {
         walk_args.push(&plain);
     }
+    // The walk is used only when it can win: one prefix term whose plain form is cheap to test,
+    // and none of the filters that either change the candidate order (channel, `in:`, time,
+    // pinned) or that the walk would have to apply after its window (author, `has:`). Everything
+    // else keeps the whole-match query, where SQLite picks the index from the filters.
+    let filtered = !parsed.from.is_empty()
+        || !parsed.has.is_empty()
+        || query.channel_id.is_some()
+        || !parsed.channels.is_empty()
+        || before.is_some()
+        || after.is_some()
+        || parsed.pinned;
     let rows = if reference {
         run_page(conn, &sql, &args)?
     } else {
-        // Author and `has:` filters stay on the whole-match shape: the walk's window would often
-        // fall short of a page and pay for both.
-        let filtered = !parsed.from.is_empty() || !parsed.has.is_empty();
-        fast_page(conn, &sql, &walk_sql, &fts, &plain, filtered, &args, &walk_args, limit)?
+        fast_page(conn, &sql, &walk_sql, &fts, &plain, !filtered, &args, &walk_args, limit)?
     };
     // Visibility already ran inside SQL, before the bounded result set is materialized/sorted.
     let mut rows = rows;
@@ -361,9 +362,25 @@ fn fts_matches_at_least(conn: &Connection, fts: &str, n: i64) -> Result<bool, Da
     }
 }
 
-/// The page from the walk when the query has many matches, else from the whole-match query. Both
-/// return the same rows in the same order; a window that does not fill the page falls back to the
-/// whole-match query, so the worst case is the shape this route had before D9.
+/// How many of the newest messages the walk looks at before it gives up and the whole-match query
+/// answers (its candidate window).
+const CANDIDATES: i64 = 500;
+
+// Pages answered by each shape, per thread (test observability only; the route never reads them).
+thread_local! {
+    static WALK_PAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WHOLE_PAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `(walked, whole)` pages answered on this thread so far: how the next search chose its shape.
+#[doc(hidden)]
+pub fn page_shapes() -> (usize, usize) {
+    (WALK_PAGES.with(|c| c.get()), WHOLE_PAGES.with(|c| c.get()))
+}
+
+/// The page from the walk when it can win, else from the whole-match query. Both return the same
+/// rows in the same order; a window that does not fill the page falls back to the whole-match
+/// query, so the worst case is the shape this route had before D9.
 #[allow(clippy::too_many_arguments)]
 fn fast_page(
     conn: &Connection,
@@ -371,24 +388,25 @@ fn fast_page(
     walk: &str,
     fts: &Option<String>,
     plain: &Option<String>,
-    filtered: bool,
+    walk_allowed: bool,
     args: &[&dyn rusqlite::ToSql],
     walk_args: &[&dyn rusqlite::ToSql],
     limit: usize,
 ) -> Result<Vec<(Value, f64)>, DataError> {
-    let many = !filtered
-        && match fts {
-            Some(f) => fts_matches_at_least(conn, f, 4_000)?,
-            // a filter-only search (no words) has no match count to bound it: the walk is the point
-            None => true,
-        };
-    if many {
+    if walk_allowed
+        && let Some(plain) = plain.as_deref()
+        // a prefix-only word (no message holds the plain term) would pay FTS5's term expansion on
+        // every candidate: leave it to the whole-match query
+        && fts_matches_at_least(conn, plain, 0)?
+        && fts_matches_at_least(conn, fts.as_deref().unwrap_or_default(), 4_000)?
+    {
         let rows = run_page(conn, walk, walk_args)?;
         if rows.len() > limit {
+            WALK_PAGES.with(|c| c.set(c.get() + 1));
             return Ok(rows);
         }
     }
-    let _ = plain;
+    WHOLE_PAGES.with(|c| c.set(c.get() + 1));
     run_page(conn, whole, args)
 }
 
