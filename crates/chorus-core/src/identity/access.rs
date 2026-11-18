@@ -159,12 +159,21 @@ struct Answer {
     excluded: Vec<String>,
     /// The chat's space, kept so the thread branch can decide "hard exactly as the parent is".
     internal: bool,
+    /// D-098: this chat has a real speaker list (a DM with a kept set). An empty list then means
+    /// "nobody", never "not limited" — which matters once exclusions empty it.
+    speaker_limited: bool,
 }
 
 impl Answer {
     /// A chat whose access cannot be read: hidden, nobody kept, nobody may speak.
     fn unknown(why: Vec<Reason>) -> Answer {
-        Answer { access: ChatAccess::hidden(why), determined: false, excluded: Vec::new(), internal: true }
+        Answer {
+            access: ChatAccess::hidden(why),
+            determined: false,
+            excluded: Vec::new(),
+            internal: true,
+            speaker_limited: false,
+        }
     }
 }
 
@@ -272,7 +281,7 @@ fn chat_at(
     let kept: Vec<String> = kept_pool.iter().map(|e| e.member.clone()).collect();
     // D-098: speakers are the ones who reach a listed member through `act`; an internal chat is
     // soft (D-097), and a shared space never limits. Empty = not limited.
-    let speakers: Vec<String> = if !limits || chat.space != SpaceKind::Dm || kept.is_empty() {
+    let mut speakers: Vec<String> = if !limits || chat.space != SpaceKind::Dm || kept.is_empty() {
         Vec::new()
     } else {
         reach(&seeds, Effect::Act, act, Walk::Against).into_iter().map(|e| e.member).collect()
@@ -290,6 +299,13 @@ fn chat_at(
     let recorded = here_pool(cfg, c);
     let excluded = exclusions(cfg, chats, channel);
     let internal = chat.space == SpaceKind::Internal;
+    // §5.3 step 5: `act` reaches the speakers "minus exclusions"; a D-098 DM with a kept set keeps
+    // its limit even when that empties the list (an empty list is "not limited" only where there is
+    // no list at all, §1.2/§5.7).
+    if !internal {
+        speakers.retain(|m| !excluded.contains(m));
+    }
+    let speaker_limited = limits && chat.space == SpaceKind::Dm && !kept.is_empty();
     // The reasons of the answer: each listed member (only where the list limits), then every edge
     // that put an inferred member there, once, then the rule that decided visibility (§1.5).
     let mut why: Vec<Reason> =
@@ -355,6 +371,7 @@ fn chat_at(
         determined: !malformed,
         excluded,
         internal,
+        speaker_limited,
     }
 }
 
@@ -405,6 +422,10 @@ pub fn may_speak(cfg: &Config, c: &Counted, chats: &Chats, channel: &str, member
     // them in every chat whose list is a real limit.
     if !answer.internal && answer.excluded.iter().any(|m| m == member) {
         return false;
+    }
+    if answer.speaker_limited {
+        // D-098: the kept set makes this list decide; empty means nobody, not everyone.
+        return answer.access.speakers.iter().any(|m| m == member);
     }
     answer.access.speakers.is_empty() || answer.access.speakers.iter().any(|m| m == member)
 }
