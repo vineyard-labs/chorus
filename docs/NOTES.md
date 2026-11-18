@@ -306,6 +306,20 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   additive; they shared one gate run).
 
 
+- G3b 5c.7 (N3 reviews, Hb2/Hb3): **typing work is cancelled with its socket, and a closing hello
+  takes no `Signed` slot.** A typing frame awaited `db_task_while` in the socket loop, so a close,
+  a disconnect, an overflow or an eviction was not seen while it waited for a Read permit — and the
+  frame was then applied for a socket that had gone. It now runs as a dispatched task under the
+  same `select!` watchers as a frame's work (stream, overflow, close notify), aborting on the
+  client's end. Separately, `hello_start` runs on the blocking thread: a socket that closed while
+  it ran still reached `Signed::add`, taking a slot past the account's limit and evicting a healthy
+  socket. The gone flag is checked in `hello_start` before `Welcome` and again in `dispatch` before
+  `Signed::add`; such a socket sends no Welcome, registers nothing and takes no slot. Tests:
+  `app::sync::tests::typing_work_stops_when_the_client_closes_while_it_waits` (every Read permit
+  held, the frame arrives, the client goes, the permits are returned: a test-only counter proves
+  the work never ran) and `a_socket_that_closes_during_its_hello_cannot_evict_a_healthy_one` (a
+  test-only hold inside `hello_start`, a one-slot account: with the checks disabled the healthy
+  socket is evicted and the test fails on the slot count; with them it stays and answers a ping).
 - G3b 5c.6 (N3 reviews, Ha5): **restarts are consecutive, not lifetime.** The witness is
   server-wide, so a large catch-up on a busy server met more unrelated bumps than `MAX_DISCARDS` in
   total, was closed with `catchup_restarting`, and the reconnect met the same fate. Publishing a

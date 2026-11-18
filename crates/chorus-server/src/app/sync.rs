@@ -10,6 +10,12 @@ pub(crate) mod test_hooks {
     use super::*;
     /// The Hello token whose dispatch panics (tests only: the clean-close path of a failed task).
     pub(crate) static PANIC_WHEN: Mutex<Option<String>> = Mutex::new(None);
+    /// A Hello token whose `hello_start` waits after authentication and before `Welcome` until the
+    /// test releases it (the socket-closed-during-hello race, Hb3).
+    pub(crate) static HOLD_HELLO: Mutex<Option<(String, std::sync::mpsc::Receiver<()>)>> = Mutex::new(None);
+    /// Typing work that actually reached the database (tests only: a frame for a socket that has
+    /// gone must be dropped, never run).
+    pub(crate) static TYPING_RAN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 }
 
 /// How long a new sync socket may stay open without a Hello.
@@ -184,6 +190,12 @@ impl SocketSession {
                 let h = HelloIn { epoch, cursors, clock, outbox, window };
                 match hello_start(s, queue, &token, &h, &self.gone) {
                     Ok((session, catchup)) => {
+                        if self.gone.load(Acquire) {
+                            // The client went while authentication and `Welcome` ran on the blocking
+                            // thread: taking a `Signed` slot now can evict a healthy socket of the
+                            // same account (Hb3).
+                            return Ok(SocketStep::Close);
+                        }
                         self.unsigned = None;
                         self.signed = Some(Signed::add(s, &session.account_id, self.close.clone()));
                         self.me = Some(session);
@@ -518,33 +530,120 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                     let device = sess.device_id.clone();
                     let sender = queue.clone();
                     // Typing work is dropped, not run, for a socket that has gone or overflowed
-                    // (A2): it is a database round trip nobody is waiting for.
+                    // (A2): it is a database round trip nobody is waiting for. It runs as a
+                    // dispatched task so a close, a disconnect, an overflow or an eviction stops it
+                    // instead of being queued behind it while it waits for a lane (Hb2).
                     let live = gone.clone();
                     let is_closed = queue.clone();
-                    let _ = s
-                        .db_task_while(
-                            Class::Other,
-                            WorkLane::Read,
-                            move || !live.load(Acquire) && !is_closed.closed(),
-                            move |s| {
-                                let conn = s.db.read(crate::metrics::current_class());
-                                let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
-                                if auth::device_active(&conn, &device)
-                                    && peers.get(&device).is_some_and(|p| p.queue.same_channel(&sender))
-                                    && let Ok(frame) = serde_json::from_str::<typing::Input>(&text)
-                                {
-                                    typing::receive(
-                                        &conn,
-                                        &mut peers.by_device,
-                                        &device,
-                                        frame,
-                                        now_ms(),
-                                        &mut s.typing_starts.lock().unwrap_or_else(|e| e.into_inner()),
-                                    );
+                    let state = s.clone();
+                    let mut task = tokio::spawn(async move {
+                        state
+                            .db_task_while(
+                                Class::Other,
+                                WorkLane::Read,
+                                move || !live.load(Acquire) && !is_closed.closed(),
+                                move |s| {
+                                    #[cfg(test)]
+                                    test_hooks::TYPING_RAN.fetch_add(1, Relaxed);
+                                    let conn = s.db.read(crate::metrics::current_class());
+                                    let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
+                                    if auth::device_active(&conn, &device)
+                                        && peers.get(&device).is_some_and(|p| p.queue.same_channel(&sender))
+                                        && let Ok(frame) = serde_json::from_str::<typing::Input>(&text)
+                                    {
+                                        typing::receive(
+                                            &conn,
+                                            &mut peers.by_device,
+                                            &device,
+                                            frame,
+                                            now_ms(),
+                                            &mut s.typing_starts.lock().unwrap_or_else(|e| e.into_inner()),
+                                        );
+                                    }
+                                },
+                            )
+                            .await
+                    });
+                    let watcher = queue.clone();
+                    let close = session.close.clone();
+                    loop {
+                        tokio::select! {
+                            joined = &mut task => {
+                                let _ = joined;
+                                break;
+                            }
+                            next = stream.next() => match next {
+                                Some(Ok(ref msg @ Message::Text(ref text))) => {
+                                    if limits.frames_per_second > 0.0
+                                        && budget
+                                            .take(
+                                                limits.frame_burst,
+                                                limits.frames_per_second,
+                                                std::time::Instant::now(),
+                                            )
+                                            .is_err()
+                                    {
+                                        send(
+                                            &queue,
+                                            Frame::Error {
+                                                code: "rate_limited".into(),
+                                                message: "too many frames; slow down".into(),
+                                            },
+                                        );
+                                        gone.store(true, Relaxed);
+                                        task.abort();
+                                        break;
+                                    }
+                                    buffered_bytes += text.len();
+                                    buffered.push_back(msg.clone());
+                                    if buffered.len() > BUFFERED_FRAMES || buffered_bytes > BUFFERED_BYTES {
+                                        send(
+                                            &queue,
+                                            Frame::Error {
+                                                code: "rate_limited".into(),
+                                                message: "too many frames sent while the socket was busy".into(),
+                                            },
+                                        );
+                                        gone.store(true, Relaxed);
+                                        task.abort();
+                                        break;
+                                    }
+                                }
+                                Some(Ok(Message::Close(_))) => {
+                                    gone.store(true, Relaxed);
+                                    task.abort();
+                                    break;
+                                }
+                                Some(Ok(_)) => {}
+                                _ => {
+                                    gone.store(true, Relaxed);
+                                    task.abort();
+                                    break;
                                 }
                             },
-                        )
-                        .await;
+                            () = watcher.overflow() => {
+                                watcher.closing(Frame::Error {
+                                    code: "slow_consumer".into(),
+                                    message: "this device is not keeping up; reconnect and catch up".into(),
+                                });
+                                gone.store(true, Relaxed);
+                                task.abort();
+                                break;
+                            }
+                            () = close.notified() => {
+                                watcher.closing(Frame::Error {
+                                    code: "too_many_connections".into(),
+                                    message: "too many open connections for this account; closing the oldest".into(),
+                                });
+                                gone.store(true, Relaxed);
+                                task.abort();
+                                break;
+                            }
+                        }
+                    }
+                    if gone.load(Relaxed) {
+                        break;
+                    }
                 }
                 continue;
             }
@@ -944,6 +1043,19 @@ fn hello_start(
             offset_ms: offset,
         },
     };
+    // Tests only: hold the hello here so a test can close the socket first (Hb3).
+    #[cfg(test)]
+    if let Some((when, release)) = &*test_hooks::HOLD_HELLO.lock().unwrap_or_else(|e| e.into_inner())
+        && when == token
+    {
+        let _ = release.recv();
+    }
+    // The client may have gone while this ran on the blocking thread. Say nothing and take no
+    // `Signed` slot: a slot here can evict a healthy socket of the same account (Hb3). The caller
+    // checks the same flag again before taking the slot.
+    if gone.load(Acquire) {
+        return Ok((session, None));
+    }
     // A restore hello (the epoch moved), or cursors past what the log has, only asks for
     // reconciliation: its subsequent Pulls carry the history. Only scopes the account still holds
     // count: a cursor left over from a scope it lost is not a cursor past the log (d2b item 3).
@@ -2260,6 +2372,100 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(s.peers.lock().unwrap().len(), 0, "nothing is left registered");
+        s.shutdown();
+    }
+
+    /// Hb2: typing work is a droppable round trip, not a wait the socket cannot leave. With every
+    /// Read permit held, a typing frame waits in the socket's select; the client then goes and the
+    /// work is cancelled before it ever reaches the database. On the parent the loop awaited the
+    /// lane outside its select, so the frame was still run for a socket that had gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn typing_work_stops_when_the_client_closes_while_it_waits() {
+        use futures_util::{SinkExt, StreamExt};
+        let (s, base, token, device) = socket_server().await;
+        test_hooks::TYPING_RAN.store(0, Relaxed);
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !s.peers.lock().unwrap().by_device.contains_key(&device) {
+            match tokio::time::timeout_at(deadline, ws.next()).await {
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_)))) => {}
+                other => panic!("the hello did not finish: {other:?}"),
+            }
+        }
+        // Hold every Read permit: the typing work must be waiting for one.
+        let mut held = Vec::new();
+        while let Ok(permit) = s.work_slots[WorkLane::Read as usize].clone().try_acquire_owned() {
+            held.push(permit);
+        }
+        assert!(!held.is_empty(), "the Read lane has permits to hold");
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(json!({"t": "typing"}).to_string().into()))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(ws);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        drop(held); // the lane frees up: the typing work must already have been cancelled
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(test_hooks::TYPING_RAN.load(Relaxed), 0, "typing work ran for a socket whose client had gone");
+        s.shutdown();
+    }
+
+    /// Hb3: a socket that closes while its hello runs on the blocking thread must take no `Signed`
+    /// slot - taking one past the account's limit evicts a healthy socket. The hello is held after
+    /// authentication, the client goes, the hello is released: the healthy socket (the account's
+    /// only slot) must stay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_socket_that_closes_during_its_hello_cannot_evict_a_healthy_one() {
+        use futures_util::{SinkExt, StreamExt};
+        let (s, base, token, device) = socket_server_with(|cfg| {
+            cfg.security.sync_sockets_per_account = Some(1);
+        })
+        .await;
+        let (mut healthy, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
+        healthy.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !s.peers.lock().unwrap().by_device.contains_key(&device) {
+            match tokio::time::timeout_at(deadline, healthy.next()).await {
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_)))) => {}
+                other => panic!("the healthy hello did not finish: {other:?}"),
+            }
+        }
+        let (release, hold) = std::sync::mpsc::channel();
+        *test_hooks::HOLD_HELLO.lock().unwrap_or_else(|e| e.into_inner()) = Some((token.clone(), hold));
+        let (mut dying, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
+        dying.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await; // it is held in hello_start
+        drop(dying);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await; // the runner sees it
+        release.send(()).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let signed: usize = s.sockets().by_account.values().map(Vec::len).sum();
+        *test_hooks::HOLD_HELLO.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        assert_eq!(signed, 1, "the closed socket took no slot; the healthy one kept its only one");
+        // and the healthy socket is still served
+        healthy
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::to_string(&Frame::Ping {
+                    clock: chorus_core::sync::ClockReading { wall: now_ms(), mono: None, boot_id: None },
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let mut pong = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !pong {
+            match tokio::time::timeout_at(deadline, healthy.next()).await {
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))) => {
+                    pong = serde_json::from_str::<Frame>(&text).is_ok_and(|f| matches!(f, Frame::Pong { .. }));
+                }
+                Ok(Some(Ok(_))) => {}
+                _ => break,
+            }
+        }
+        assert!(pong, "the healthy socket still answers");
         s.shutdown();
     }
 
