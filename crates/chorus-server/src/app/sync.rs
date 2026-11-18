@@ -10,12 +10,48 @@ pub(crate) mod test_hooks {
     use super::*;
     /// The Hello token whose dispatch panics (tests only: the clean-close path of a failed task).
     pub(crate) static PANIC_WHEN: Mutex<Option<String>> = Mutex::new(None);
+    /// A test-controlled gate: the hook clones it and waits **without** holding the hook's mutex
+    /// (a lock held across the wait would stop every other test's sockets from signing in).
+    pub(crate) struct Gate {
+        open: Mutex<bool>,
+        cv: std::sync::Condvar,
+    }
+    impl Gate {
+        pub(crate) fn new() -> std::sync::Arc<Gate> {
+            std::sync::Arc::new(Gate { open: Mutex::new(false), cv: std::sync::Condvar::new() })
+        }
+        pub(crate) fn wait(&self) {
+            let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+            while !*open {
+                open = self.cv.wait(open).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        pub(crate) fn release(&self) {
+            *self.open.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            self.cv.notify_all();
+        }
+    }
     /// A Hello token whose `hello_start` waits after authentication and before `Welcome` until the
     /// test releases it (the socket-closed-during-hello race, Hb3).
-    pub(crate) static HOLD_HELLO: Mutex<Option<(String, std::sync::mpsc::Receiver<()>)>> = Mutex::new(None);
+    pub(crate) static HOLD_HELLO: Mutex<Option<(String, std::sync::Arc<Gate>)>> = Mutex::new(None);
+    /// A device whose catch-up handoff waits just before `register` until the test releases it (the
+    /// register-versus-teardown race). `REGISTER_HELD` tells the test the hold was reached.
+    pub(crate) static HOLD_REGISTER: Mutex<Option<(String, std::sync::Arc<Gate>)>> = Mutex::new(None);
+    pub(crate) static REGISTER_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     /// Typing work that actually reached the database (tests only: a frame for a socket that has
     /// gone must be dropped, never run).
     pub(crate) static TYPING_RAN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// The gate for `key` when it matches, with the hook's lock already released.
+    pub(crate) fn held(
+        hook: &Mutex<Option<(String, std::sync::Arc<Gate>)>>,
+        key: &str,
+    ) -> Option<std::sync::Arc<Gate>> {
+        hook.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|(when, gate)| (when == key).then(|| gate.clone()))
+    }
 }
 
 /// How long a new sync socket may stay open without a Hello.
@@ -338,6 +374,13 @@ impl SocketSession {
                         return Ok(self.give_up(queue));
                     }
                     super::paged::Fate::Done => {
+                        // Tests only: hold the handoff here so a test can close the socket between
+                        // the last check and the registration.
+                        #[cfg(test)]
+                        if let Some(gate) = test_hooks::held(&test_hooks::HOLD_REGISTER, &sess.device_id) {
+                            test_hooks::REGISTER_HELD.store(true, Relaxed);
+                            gate.wait();
+                        }
                         if let Some(only) = c.only.as_deref() {
                             // A pull: its pages are queued, so the scope is live again.
                             self.unpause(s, queue, only);
@@ -1045,10 +1088,8 @@ fn hello_start(
     };
     // Tests only: hold the hello here so a test can close the socket first (Hb3).
     #[cfg(test)]
-    if let Some((when, release)) = &*test_hooks::HOLD_HELLO.lock().unwrap_or_else(|e| e.into_inner())
-        && when == token
-    {
-        let _ = release.recv();
+    if let Some(gate) = test_hooks::held(&test_hooks::HOLD_HELLO, token) {
+        gate.wait();
     }
     // The client may have gone while this ran on the blocking thread. Say nothing and take no
     // `Signed` slot: a slot here can evict a healthy socket of the same account (Hb3). The caller
@@ -2292,7 +2333,7 @@ mod tests {
         ws.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
         // Read the hello's frames until it is registered as a peer. (A generous bound: the whole
         // lib test binary runs in parallel, and this wait is not the property under test.)
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
         while !s.peers.lock().unwrap().by_device.contains_key(&device) {
             match tokio::time::timeout_at(deadline, ws.next()).await {
                 Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_)))) => {}
@@ -2386,7 +2427,7 @@ mod tests {
         test_hooks::TYPING_RAN.store(0, Relaxed);
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
         ws.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
         while !s.peers.lock().unwrap().by_device.contains_key(&device) {
             match tokio::time::timeout_at(deadline, ws.next()).await {
                 Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_)))) => {}
@@ -2424,21 +2465,21 @@ mod tests {
         .await;
         let (mut healthy, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
         healthy.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
         while !s.peers.lock().unwrap().by_device.contains_key(&device) {
             match tokio::time::timeout_at(deadline, healthy.next()).await {
                 Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_)))) => {}
                 other => panic!("the healthy hello did not finish: {other:?}"),
             }
         }
-        let (release, hold) = std::sync::mpsc::channel();
-        *test_hooks::HOLD_HELLO.lock().unwrap_or_else(|e| e.into_inner()) = Some((token.clone(), hold));
+        let gate = test_hooks::Gate::new();
+        *test_hooks::HOLD_HELLO.lock().unwrap_or_else(|e| e.into_inner()) = Some((token.clone(), gate.clone()));
         let (mut dying, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
         dying.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await; // it is held in hello_start
         drop(dying);
         tokio::time::sleep(std::time::Duration::from_millis(300)).await; // the runner sees it
-        release.send(()).unwrap();
+        gate.release();
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let signed: usize = s.sockets().by_account.values().map(Vec::len).sum();
         *test_hooks::HOLD_HELLO.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -2466,6 +2507,150 @@ mod tests {
             }
         }
         assert!(pong, "the healthy socket still answers");
+        s.shutdown();
+    }
+
+    /// A close that lands between the handoff's last check and `register` must leave no peer: the
+    /// registration checks the socket's flag under the peers lock while still holding the writer.
+    /// Driven through the real `advance` - a test-only hold sits just before the registration, the
+    /// client goes, the hold is released - rather than through `register` with the flag preset.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_close_before_the_registration_leaves_no_peer() {
+        use futures_util::SinkExt;
+        let (s, base, token, device) = socket_server().await;
+        let gate = test_hooks::Gate::new();
+        *test_hooks::HOLD_REGISTER.lock().unwrap_or_else(|e| e.into_inner()) = Some((device.clone(), gate.clone()));
+        test_hooks::REGISTER_HELD.store(false, Relaxed);
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
+        // The hello's catch-up is empty, so it reaches the handoff and is held before `register`.
+        let start = std::time::Instant::now();
+        while !test_hooks::REGISTER_HELD.load(Relaxed) {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "the hello never reached the registration hold"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            !s.peers.lock().unwrap().by_device.contains_key(&device),
+            "nothing is registered before the hold is released"
+        );
+        drop(ws);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await; // the runner sets gone
+        gate.release();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        *test_hooks::HOLD_REGISTER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        assert!(
+            !s.peers.lock().unwrap().by_device.contains_key(&device),
+            "a socket that closed before its registration left a peer"
+        );
+        s.shutdown();
+    }
+
+    /// A clean close while a frame's work waits for a lane stops the socket: the pending loop sees
+    /// the Close, marks the socket gone, cancels the queued work and tears down; the hello never
+    /// runs (its device clock is untouched). (Hb5: nothing tested the Close arm of the pending
+    /// loop.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_close_frame_while_the_work_waits_stops_the_socket() {
+        use futures_util::{SinkExt, StreamExt};
+        let (s, base, token, device) = socket_server().await;
+        let held = s.work_slots[WorkLane::Catchup as usize].clone().acquire_owned().await.unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        ws.send(tokio_tungstenite::tungstenite::Message::Close(None)).await.unwrap();
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(Ok(_)) = ws.next().await {}
+        })
+        .await;
+        assert!(closed.is_ok(), "the socket is closed after the client's Close frame");
+        drop(held);
+        assert!(!s.peers.lock().unwrap().by_device.contains_key(&device), "the held hello never registered");
+        let offset: i64 = {
+            let conn = s.db.read(Class::Other);
+            conn.query_row("SELECT clock_offset_ms FROM device WHERE id=?1", [&device], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(offset, 0, "the held hello never ran");
+        s.shutdown();
+    }
+
+    /// A queue overflow while a frame's work waits closes the socket with `slow_consumer`: the
+    /// pending loop watches the queue, not only the client. (Hb5: the overflow arm had no test.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_queue_overflow_while_the_work_waits_closes_the_socket() {
+        use futures_util::{SinkExt, StreamExt};
+        let (s, base, token, device) = socket_server().await;
+        let held = s.work_slots[WorkLane::Catchup as usize].clone().acquire_owned().await.unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // Fill the socket's queue past its byte bound from its own sender, as a fan-out would.
+        let queue = s.queues.lock().unwrap().values().next().cloned().expect("the socket's queue");
+        assert!(queue.ops(Frame::Pong { server_time: 0 }, 1, 200_000), "one frame into an empty queue");
+        assert!(!queue.ops(Frame::Pong { server_time: 0 }, 1, 200_000), "the next one crosses the bound");
+        let mut code = None;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while code.is_none() {
+            match tokio::time::timeout_at(deadline, ws.next()).await {
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))) => {
+                    if let Ok(Frame::Error { code: c, .. }) = serde_json::from_str::<Frame>(&text) {
+                        code = Some(c);
+                    }
+                }
+                Ok(Some(Ok(_))) => {}
+                _ => break,
+            }
+        }
+        drop(held);
+        assert_eq!(code.as_deref(), Some("slow_consumer"), "the overflow is what closed the socket");
+        s.shutdown();
+    }
+
+    /// A newer socket of the account evicts the oldest even while its work waits for a lane: the
+    /// pending loop listens for the close notify. (Hb5: that arm had no test.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_newer_socket_evicts_one_whose_work_waits() {
+        use futures_util::{SinkExt, StreamExt};
+        let (s, base, token, device) = socket_server_with(|cfg| {
+            cfg.security.sync_sockets_per_account = Some(1);
+        })
+        .await;
+        let (mut a, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
+        a.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !s.peers.lock().unwrap().by_device.contains_key(&device) {
+            match tokio::time::timeout_at(deadline, a.next()).await {
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_)))) => {}
+                other => panic!("the first hello did not finish: {other:?}"),
+            }
+        }
+        // A's typing work waits for every Read permit.
+        let mut held = Vec::new();
+        while let Ok(permit) = s.work_slots[WorkLane::Read as usize].clone().try_acquire_owned() {
+            held.push(permit);
+        }
+        a.send(tokio_tungstenite::tungstenite::Message::Text(json!({"t": "typing"}).to_string().into())).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // B signs in: the account's limit evicts A (the oldest), which is waiting.
+        let (mut b, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
+        b.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
+        let mut code = None;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while code.is_none() {
+            match tokio::time::timeout_at(deadline, a.next()).await {
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))) => {
+                    if let Ok(Frame::Error { code: c, .. }) = serde_json::from_str::<Frame>(&text) {
+                        code = Some(c);
+                    }
+                }
+                Ok(Some(Ok(_))) => {}
+                _ => break,
+            }
+        }
+        drop(held);
+        assert_eq!(code.as_deref(), Some("too_many_connections"), "the oldest socket is told why it goes");
         s.shutdown();
     }
 

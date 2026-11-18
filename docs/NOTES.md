@@ -306,6 +306,23 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   additive; they shared one gate run).
 
 
+- G3b 5c.8 (N3 reviews, Ha6/Hb5): **the tests that were meant to prove the publish check now do,
+  and the pending loop's three other exits have tests.** 
+  `a_change_between_a_snapshot_and_its_publish_is_not_published_and_the_next_segment_sees_it`
+  ignored `check`'s repairs and never looked at what was published, so it passed with the witness
+  check removed. It now requires no **digest** repair (`check` counts a repair only for a `Caught`
+  the client cannot match; a `Scope` frame's pull of the scope it grants is normal) and that no op
+  the account may no longer see appears in any `Frame::Ops`; with the witness check disabled it
+  fails on the `deny` case. New: `a_close_before_the_registration_leaves_no_peer` (a test-only gate
+  just before `register` in `advance`'s handoff: the client closes while it is held, the gate opens,
+  and the real registration path runs — not `register` with the flag preset; the teardown removes a
+  peer inserted at that point, so this test alone cannot distinguish the check),
+  `a_close_frame_while_the_work_waits_stops_the_socket` (the Close arm: the socket tears down and
+  the held hello never runs), `a_queue_overflow_while_the_work_waits_closes_the_socket`
+  (`slow_consumer` from the overflow arm) and `a_newer_socket_evicts_one_whose_work_waits`
+  (`too_many_connections` from the close-notify arm). The test hooks are `Gate`s that are cloned out
+  of their mutex before waiting: a receiver awaited under the hook's lock blocked every other
+  test's hello.
 - G3b 5c.7 (N3 reviews, Hb2/Hb3): **typing work is cancelled with its socket, and a closing hello
   takes no `Signed` slot.** A typing frame awaited `db_task_while` in the socket loop, so a close,
   a disconnect, an overflow or an eviction was not seen while it waited for a Read permit — and the

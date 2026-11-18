@@ -833,11 +833,9 @@ mod tests {
                 _ => None,
             };
             let Some((scope, to, digest)) = caught else {
-                for out in engine.on_frame(&mut store, frame) {
-                    if let Frame::Pull { scope, .. } = out {
-                        repaired.insert(scope);
-                    }
-                }
+                // A `Scope` frame legitimately asks for a pull of the scope it grants; only a
+                // `Caught` whose digest the client cannot match is a repair.
+                for _ in engine.on_frame(&mut store, frame) {}
                 continue;
             };
             // What the client holds for the scope right now, and what the server says it may see
@@ -985,7 +983,35 @@ mod tests {
                 .unwrap();
                 assert!(changed);
                 let scopes = c.scopes();
-                check(s, scopes.clone(), drain(&queue, &mut rx), window);
+                let frames = drain(&queue, &mut rx);
+                // The client must end exact: the digest it receives matches what it holds, so it
+                // asks for no repair - and no op it may no longer see was published. (Ha6/Hb5: this
+                // used to pass on the witness check alone, because it ignored `check`'s repairs.)
+                let repaired = check(s, scopes.clone(), frames.clone(), window);
+                assert!(
+                    repaired.is_empty(),
+                    "{case} (window {window:?}): a discard must leave the client exact (repaired {repaired:?})"
+                );
+                let delivered: std::collections::BTreeSet<String> = frames
+                    .iter()
+                    .filter_map(|f| match f {
+                        Frame::Ops { ops, .. } => Some(ops.iter().map(|o| o.id.clone())),
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect();
+                let revoked: std::collections::BTreeSet<String> = {
+                    let conn = s.db.read(Class::Other);
+                    let all = oplog::scope_after(&conn, &scope(10), 0, 20_000).unwrap();
+                    let visible_now: std::collections::BTreeSet<String> =
+                        visible(&conn, &id(2), window, all.clone()).unwrap().into_iter().map(|o| o.id).collect();
+                    all.into_iter().filter(|o| !visible_now.contains(&o.id)).map(|o| o.id).collect()
+                };
+                assert!(
+                    delivered.is_disjoint(&revoked),
+                    "{case} (window {window:?}): a revoked op was published: {:?}",
+                    delivered.intersection(&revoked).next()
+                );
                 if case == "leave" {
                     assert!(!scopes.contains(&scope(10)), "a scope the account left is not in the catch-up");
                 }
