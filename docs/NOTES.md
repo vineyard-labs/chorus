@@ -306,6 +306,19 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   additive; they shared one gate run).
 
 
+- G3b 5c.6 (N3 reviews, Ha5): **restarts are consecutive, not lifetime.** The witness is
+  server-wide, so a large catch-up on a busy server met more unrelated bumps than `MAX_DISCARDS` in
+  total, was closed with `catchup_restarting`, and the reconnect met the same fate. Publishing a
+  segment is progress and now resets `Catchup.discards` (the handoff's final enqueue too), so the
+  bound counts a run of restarts with no progress between them. The cold digest base is still
+  refolded whenever the witness moved: the server **cannot soundly** decide whether a bump touched
+  *this* account's inputs — permissions are read when a digest is refolded, not recorded per account
+  or per scope, so there is nothing to compare against the base; a per-scope witness would be a new
+  table and invalidation path. Kept, therefore: the refold, with the reset bounding the loop. Test:
+  `app::paged::tests::a_catch_up_survives_more_witness_bumps_than_the_discard_bound` — ~20 segments,
+  a channel created in a space the account is not in before every other segment: 10 bumps past the
+  bound, the catch-up still reaches its `Caught` with every visible op and exact digests; with the
+  reset removed it gives up instead.
 - G3b 5c.5 (N3 reviews, Ha2/Hb4): **the Drain wait sees the socket die, and the writer releases
   what it leaves behind.** `SocketStep::Drain` awaited `progress.changed()` alone, so a client that
   went away, a close notify, an eviction or an overflow were not seen; and a writer that exited

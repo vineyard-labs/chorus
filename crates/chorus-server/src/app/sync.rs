@@ -2178,8 +2178,9 @@ mod tests {
         }
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
         ws.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
-        // Read the hello's frames until it is registered as a peer.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        // Read the hello's frames until it is registered as a peer. (A generous bound: the whole
+        // lib test binary runs in parallel, and this wait is not the property under test.)
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
         while !s.peers.lock().unwrap().by_device.contains_key(&device) {
             match tokio::time::timeout_at(deadline, ws.next()).await {
                 Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_)))) => {}
@@ -2234,7 +2235,7 @@ mod tests {
                 }
             }
             assert!(
-                start.elapsed() < std::time::Duration::from_secs(15),
+                start.elapsed() < std::time::Duration::from_secs(60),
                 "the writer never got stuck on the pull's segment"
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;

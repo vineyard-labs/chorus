@@ -32,8 +32,10 @@ const SEGMENT_BYTES: usize = 2 * 1024 * 1024;
 /// the digest delta from the base [`prepare`] computed outside. A longer tail is another segment; a
 /// longer delta asks for a fresh base.
 const HANDOFF_OPS: usize = 2048;
-/// Segments a catch-up may throw away (a changed witness or scope list) before the device is told
-/// to reconnect. Published segments are kept, so the reconnect resumes from the cursors it has.
+/// Segments a catch-up may throw away in a row (a changed witness or scope list, or a handoff that
+/// keeps asking for a fresh digest base) before the device is told to reconnect. Publishing a
+/// segment is progress and resets the count. Published segments are kept, so the reconnect resumes
+/// from the cursors it has.
 pub(super) const MAX_DISCARDS: usize = 8;
 
 /// Server-wide catch-up spool accounting, owned by one `Shared`: the permit semaphore and what the
@@ -497,6 +499,11 @@ pub(super) fn publish(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &
         let prefix = std::mem::replace(&mut c.segment, Prefix::new());
         enqueue(queue, prefix);
         c.published = c.next.clone();
+        // Progress: the restarts that came before this published segment do not count against the
+        // ones after it. Without this a large catch-up on a busy server (whose unrelated witness
+        // bumps do not concern it) gave up after `MAX_DISCARDS` bumps in total and the reconnect
+        // repeated the same fate (Ha5).
+        c.discards = 0;
     }
     if !c.drained {
         return Ok(Fate::Published);
@@ -597,6 +604,8 @@ fn handoff(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &queue::Queu
     let prefix = std::mem::replace(&mut c.segment, Prefix::new());
     enqueue(queue, prefix);
     c.published = c.next.clone();
+    // The catch-up finished: any restarts it survived are history, not a reason to fail the next.
+    c.discards = 0;
     Ok(Fate::Done)
 }
 
@@ -1343,6 +1352,92 @@ mod tests {
             received_at: Some((n + 900_000) as i64),
         };
         oplog::insert(conn, &op, false, false).unwrap();
+    }
+
+    /// Ha5: the witness is server-wide, so a large catch-up on a busy server met more unrelated
+    /// bumps than `MAX_DISCARDS` *in total* and gave up with `catchup_restarting`; every reconnect
+    /// met the same fate. A published segment is progress and resets the count. The bump here is a
+    /// channel created in a space the account is not in: it moves the witness without changing
+    /// anything this account may see, so the pages and digests must still be exact.
+    ///
+    /// The digest base is still refolded when the witness moved (see NOTES: the server cannot
+    /// soundly tell which account's inputs a bump touched), so this is about the count, not the
+    /// refold.
+    #[test]
+    fn a_catch_up_survives_more_witness_bumps_than_the_discard_bound() {
+        let fixture = Fixture::new();
+        let s = &fixture.s;
+        // ~20 pages, one per segment: the fixture's own history plus raw messages the catch-up
+        // only has to read and filter.
+        {
+            let conn = s.db.write(Class::Ingest);
+            conn.execute_batch("SAVEPOINT more_history").unwrap();
+            for n in 0..9500u64 {
+                let mut op = Op {
+                    id: new_id(n + 950_000, [248; 10]),
+                    kind: "message.send".into(),
+                    v: 1,
+                    scope: scope(10),
+                    entity_id: Some(new_id(n + 850_000, [249; 10])),
+                    hlc: Hlc::new(n + 10, 0, 2),
+                    device_at: (n + 10) as i64,
+                    tz_offset_min: 0,
+                    mono: None,
+                    boot_id: None,
+                    time_source: TimeSource::Auto,
+                    seen_seq: 0,
+                    member_id: None,
+                    payload: json!({"channel_id": id(20), "text": "y".repeat(100), "entities": []}),
+                    seq: None,
+                    account_id: Some(id(1)),
+                    device_id: Some(id(200)),
+                    occurred_at: Some((n + 10) as i64),
+                    received_at: Some((n + 10) as i64),
+                };
+                op.seq = Some(oplog::insert(&conn, &op, false, false).unwrap());
+            }
+            conn.execute_batch("RELEASE more_history").unwrap();
+        }
+        let (queue, mut rx) = super::queue::Queue::new(0, 0);
+        let mut c = new_catchup(s, &id(2), None, None, BTreeMap::new());
+        let mut segments = 0;
+        let mut bumps = 0;
+        drive(s, &queue, &mut c, 1, |_| {
+            segments += 1;
+            if segments % 2 == 0 {
+                bumps += 1;
+                let conn = s.db.write(Class::Ingest);
+                apply(
+                    &conn,
+                    11,
+                    "channel.create",
+                    id(60 + (bumps % 30) as u8),
+                    json!({"space_id": id(11), "kind": "text"}),
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(bumps > MAX_DISCARDS, "the test really passes the discard bound ({bumps} bumps)");
+        let scopes = c.scopes();
+        let frames = drain(&queue, &mut rx);
+        assert!(
+            frames.iter().any(|f| matches!(f, Frame::Caught { scope: sc, .. } if sc == &scope(10))),
+            "the catch-up finished with its digest instead of giving up"
+        );
+        let delivered: usize = frames
+            .iter()
+            .filter_map(|f| match f {
+                Frame::Ops { ops, .. } => Some(ops.len()),
+                _ => None,
+            })
+            .sum();
+        let expected = {
+            let conn = s.db.read(Class::Other);
+            visible(&conn, &id(2), None, oplog::scope_after(&conn, &scope(10), 0, 100_000).unwrap()).unwrap().len()
+        };
+        assert_eq!(delivered, expected, "every visible op was delivered");
+        check(s, scopes, frames, None);
     }
 
     /// A rollback moves no witness (so a discarded segment was not a false alarm), and an ordinary
