@@ -228,7 +228,9 @@ one queued 64 KiB chunk, parts are `bytes::Bytes` (a retry shares the buffer, ne
 no second full copy of the backup is written to disk; the manifest is held in memory at about 120
 bytes per blob. Measured rather than claimed: the 200 MB test samples the process's working set
 while uploading and reads 28.3 MB with an 8 MiB part, about 8 MB of which is the in-process
-stand-in's buffered request body. Requests time out after 120 s (60 s per read) so a dead socket
+stand-in's buffered request body. Control requests (list, start, part, complete, abort, put) time
+out after 120 s; a whole-object download has no total limit - a large backup on a slow link must
+finish - but every read that goes 60 s without data fails the request, so a dead socket still
 cannot hang a backup. A failure never touches the local snapshot: the error is logged without
 secrets, the last failure is recorded, and the next night tries again. When `check_days` has passed,
 the same run downloads the object it recorded uploading (never simply the newest object), compares

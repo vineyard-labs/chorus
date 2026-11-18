@@ -1041,6 +1041,81 @@ async fn stall_listener(short_body: bool) -> (String, std::sync::Arc<std::sync::
     (base, accepted)
 }
 
+/// A listener that answers with the request headers read, then writes `chunks` blocks of `chunk`
+/// bytes `gap_ms` apart (a slow but live body), or - with `stall` - answers the headers and then
+/// sends nothing (an idle read).
+async fn slow_body_listener(chunks: usize, chunk: usize, gap_ms: u64, stall: bool) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut seen = Vec::new();
+                let mut byte = [0u8; 1024];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut byte).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => seen.extend_from_slice(&byte[..n]),
+                    }
+                }
+                let total = if stall { 100 } else { chunks * chunk };
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n\r\n");
+                let _ = socket.write_all(head.as_bytes()).await;
+                if stall {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    return;
+                }
+                let block = vec![7u8; chunk];
+                for _ in 0..chunks {
+                    if socket.write_all(&block).await.is_err() {
+                        return;
+                    }
+                    let _ = socket.flush().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(gap_ms)).await;
+                }
+            });
+        }
+    });
+    base
+}
+
+#[tokio::test]
+async fn a_whole_object_download_is_not_cut_by_the_control_request_timeout() {
+    // A body that takes longer than the control requests' total timeout (about 900 ms against
+    // 300 ms). A check or a restore of a large backup must not fail because the link is slow.
+    let (chunks, chunk, gap) = (6usize, 64 * 1024, 150u64);
+    let base = slow_body_listener(chunks, chunk, gap, false).await;
+    let mut s3 = client(&config(&base), SECRET);
+    s3.set_timeouts(std::time::Duration::from_millis(300), std::time::Duration::from_secs(5));
+    let started = std::time::Instant::now();
+    let mut response = s3.get("chorus/slow.age").await.unwrap();
+    let mut body = Vec::new();
+    while let Some(part) = response.chunk().await.unwrap() {
+        body.extend_from_slice(&part);
+    }
+    assert_eq!(body.len(), chunks * chunk, "every byte of the slow body arrived");
+    assert!(body.iter().all(|byte| *byte == 7));
+    assert!(started.elapsed() > std::time::Duration::from_millis(600), "the body really was slow");
+}
+
+#[tokio::test]
+async fn a_stalled_download_still_times_out_on_an_idle_read() {
+    let base = slow_body_listener(0, 1, 0, true).await;
+    let mut s3 = client(&config(&base), SECRET);
+    s3.set_timeouts(std::time::Duration::from_secs(10), std::time::Duration::from_millis(200));
+    let mut response = s3.get("chorus/stall.age").await.unwrap();
+    let started = std::time::Instant::now();
+    let error = loop {
+        match response.chunk().await {
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("a stalled body answered an end"),
+            Err(error) => break error,
+        }
+    };
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "the idle read timed out: {error}");
+}
+
 #[tokio::test]
 async fn a_stalled_socket_times_out_and_is_retried() {
     let (base, _accepted) = stall_listener(false).await;

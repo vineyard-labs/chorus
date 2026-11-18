@@ -1,6 +1,11 @@
 //! A small S3 client for offsite backups (D-165) over the server's existing HTTP client: multipart
 //! upload (create, part, complete, abort), a plain put, a streamed get and a prefix list.
 //!
+//! Two HTTP clients: control requests (everything but a download) are bounded at 120 s in total, so
+//! a dead socket cannot hang the nightly job; a whole-object GET has no total limit, because a
+//! 200 MiB backup at 1 MiB/s would otherwise always fail, but every client has a 60 s idle-read
+//! timeout, so a download that truly stalls still fails.
+//!
 //! Nothing here can leak a credential: [`S3Error`] carries the request's status and the service's
 //! error text (scrubbed of the secret before it is built), never the `Authorization` header, and
 //! [`Credentials`](crate::offsite::sigv4::Credentials)'s `Debug` redacts the secret.
@@ -43,9 +48,20 @@ pub enum S3Error {
     Io(#[from] std::io::Error),
 }
 
+/// How long a control request may take in total: generous for an 8 MiB part on a slow link, short
+/// enough that a stalled socket cannot hang the nightly job forever.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a read may go without data before the request fails (every client, downloads included).
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The service a bucket lives on, and the credentials to reach it.
 pub struct S3 {
+    /// Control requests: list, create, part upload, complete, abort, put. Bounded in total.
     http: reqwest::Client,
+    /// Whole-object reads: no total timeout (a large backup on a slow link must finish), but the
+    /// same connection and idle-read timeouts as the control client.
+    http_download: reqwest::Client,
     endpoint: Url,
     bucket: String,
     region: String,
@@ -54,6 +70,18 @@ pub struct S3 {
     service: &'static str,
     /// Where requests connect, when a test's stand-in answers for the real host.
     route: Option<String>,
+}
+
+/// One HTTP client: a total request deadline (`None` for downloads) and an idle-read deadline.
+fn build_client(request: Option<Duration>, read: Duration) -> Result<reqwest::Client, S3Error> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(read)
+        .user_agent(concat!("Chorus/", env!("CARGO_PKG_VERSION")));
+    if let Some(request) = request {
+        builder = builder.timeout(request);
+    }
+    builder.build().map_err(|e| S3Error::Config(format!("can't build the HTTP client: {e}")))
 }
 
 impl S3 {
@@ -66,17 +94,9 @@ impl S3 {
         if offsite.bucket.trim().is_empty() {
             return Err(S3Error::Config("offsite.bucket is empty".into()));
         }
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            // generous for an 8 MiB part on a slow link, short enough that a stalled socket cannot
-            // hang the nightly job forever
-            .timeout(Duration::from_secs(120))
-            .read_timeout(Duration::from_secs(60))
-            .user_agent(concat!("Chorus/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| S3Error::Config(format!("can't build the HTTP client: {e}")))?;
         Ok(S3 {
-            http,
+            http: build_client(Some(CONTROL_TIMEOUT), READ_TIMEOUT)?,
+            http_download: build_client(None, READ_TIMEOUT)?,
             endpoint,
             bucket: offsite.bucket.trim().to_string(),
             region: offsite.region.trim().to_string(),
@@ -87,17 +107,15 @@ impl S3 {
         })
     }
 
-    /// Rebuild the HTTP client with these timeouts; tests use short ones. Production values are set
-    /// in [`S3::new`]: 120 s for a whole request and 60 s for a read.
+    /// Rebuild both HTTP clients with these timeouts; tests use short ones. `request` bounds the
+    /// control requests in total; `read` is the idle-read timeout for both clients. A download has
+    /// no total timeout either way: only its idle reads are bounded.
     pub fn set_timeouts(&mut self, request: Duration, read: Duration) {
-        if let Ok(http) = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            .timeout(request)
-            .read_timeout(read)
-            .user_agent(concat!("Chorus/", env!("CARGO_PKG_VERSION")))
-            .build()
-        {
+        if let Ok(http) = build_client(Some(request), read) {
             self.http = http;
+        }
+        if let Ok(download) = build_client(None, read) {
+            self.http_download = download;
         }
     }
 
@@ -209,10 +227,25 @@ impl S3 {
         }
     }
 
-    /// Sign and send one request. `path` is decoded (the signer encodes it, and the wire target is
-    /// built from that encoding, never from a second one); `content_type` is signed and sent once.
+    /// Sign and send one request on the control client. See [`S3::send_on`].
     async fn send(
         &self,
+        method: Method,
+        path: String,
+        query: Vec<(String, String)>,
+        body: Bytes,
+        content_type: Option<&str>,
+        prehashed: Option<&str>,
+    ) -> Result<reqwest::Response, S3Error> {
+        self.send_on(&self.http, method, path, query, body, content_type, prehashed).await
+    }
+
+    /// Sign and send one request. `path` is decoded (the signer encodes it, and the wire target is
+    /// built from that encoding, never from a second one); `content_type` is signed and sent once.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_on(
+        &self,
+        http: &reqwest::Client,
         method: Method,
         path: String,
         query: Vec<(String, String)>,
@@ -250,7 +283,7 @@ impl S3 {
             target.push_str(&signed.query);
         }
         let mut request =
-            self.http.request(method, target).header("authorization", &signed.authorization).header("host", &host);
+            http.request(method, target).header("authorization", &signed.authorization).header("host", &host);
         for (name, value) in &signed.headers {
             request = request.header(name, value);
         }
@@ -452,20 +485,27 @@ impl S3 {
         .await
     }
 
-    /// Start a streamed get; the caller reads chunks (hashing, decrypting or writing them).
+    /// Start a streamed get; the caller reads chunks (hashing, decrypting or writing them). This is
+    /// a whole-object download, so it runs on the client with no total timeout (the idle-read
+    /// timeout still applies): a large backup on a slow link must not be cut off.
     pub async fn get(&self, key: &str) -> Result<reqwest::Response, S3Error> {
         let path = self.object_path(key);
-        let sign = |path: String| async move { self.send(Method::GET, path, vec![], Bytes::new(), None, None).await };
+        let sign = |path: String| async move {
+            self.send_on(&self.http_download, Method::GET, path, vec![], Bytes::new(), None, None).await
+        };
         self.with_retry(|| sign(path.clone())).await
     }
 
-    /// The whole object (small objects only: a manifest, a test's round trip), the body read inside
-    /// the retry so a connection dropped mid-body is tried again.
+    /// The whole object (a manifest, a test's round trip), the body read inside the retry so a
+    /// connection dropped mid-body is tried again. Like [`S3::get`], a whole-object read: no total
+    /// timeout, only the idle-read one.
     pub async fn get_bytes(&self, key: &str) -> Result<Vec<u8>, S3Error> {
         let path = self.object_path(key);
         let bytes = self
             .with_retry(|| async {
-                let response = self.send(Method::GET, path.clone(), vec![], Bytes::new(), None, None).await?;
+                let response = self
+                    .send_on(&self.http_download, Method::GET, path.clone(), vec![], Bytes::new(), None, None)
+                    .await?;
                 response.bytes().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))
             })
             .await?;
