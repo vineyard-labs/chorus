@@ -196,8 +196,10 @@ rule, set by the owner.
    variables `CHORUS_S3_ACCESS_KEY_ID` and `CHORUS_S3_SECRET_ACCESS_KEY` (and
    `CHORUS_S3_SESSION_TOKEN` for temporary credentials), or a file named by
    `offsite.credentials_file`: the access key id on the first line, the secret on the second, an
-   optional session token on the third. On Linux the file must be `root:chorus 0600` - a group or
-   other readable mode is refused by name, not read; on Windows restrict its ACL to the service
+   optional session token on the third. On Linux the file must be owned by the service user and
+   readable by nobody else: `chown chorus:chorus` and `chmod 0600` (a `root`-owned 0600 file is
+   refused because the service, which runs as `chorus`, cannot read it; and a group- or
+   other-readable mode is refused by name, never read). On Windows restrict its ACL to the service
    account. An environment variable that is set wins over the file.
 
 ```toml

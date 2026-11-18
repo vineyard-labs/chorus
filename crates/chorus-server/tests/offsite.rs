@@ -256,11 +256,30 @@ fn seeded(dir: &TestPath) -> Config {
     cfg
 }
 
+/// Write a credentials file the way the owner must: 0600 where the platform has modes, because the
+/// client refuses a file a group or others can read (on Windows there are no mode bits and OPS says
+/// to restrict the ACL instead). Created with the mode, not chmod'ed afterwards, so there is no
+/// window in which it is readable.
+fn write_credentials(path: &std::path::Path, text: &str) {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file =
+            std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, text).unwrap();
+    }
+}
+
 /// A configured `[offsite]` whose credentials really reach the stand-in: a file, not the
 /// process's environment, so two tests never fight over a variable.
 fn storage_config(base: &str, recipient: &str, dir: &TestPath) -> Offsite {
     let file = dir.join("s3-credentials");
-    std::fs::write(&file, format!("{ACCESS_KEY}\n{SECRET}\n")).unwrap();
+    write_credentials(&file, &format!("{ACCESS_KEY}\n{SECRET}\n"));
     Offsite {
         endpoint: base.to_string(),
         bucket: "chorus-test".into(),
@@ -273,6 +292,18 @@ fn storage_config(base: &str, recipient: &str, dir: &TestPath) -> Offsite {
         secret_key_env: "CHORUS_TEST_OFFSITE_UNSET_SECRET".into(),
         ..Offsite::default()
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_credential_fixture_is_0600_so_the_client_reads_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = test_dir("cred-mode");
+    let offsite = storage_config("http://127.0.0.1:1", "age1testrecipient", &dir.0);
+    let path = std::path::Path::new(&offsite.credentials_file);
+    let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "a credentials fixture must be 0600; it is {mode:03o}");
+    assert!(S3::credentials(&offsite).is_ok(), "the client refuses a fixture that is not 0600");
 }
 
 fn test_dir(name: &str) -> offsite::Tree {
@@ -591,7 +622,7 @@ async fn the_last_run_reaches_metrics_and_health_without_the_secret() {
 
     // A failure (a wrong secret) is recorded, and nothing carries the secret.
     let secret_file = dir.0.join("wrong-credentials");
-    std::fs::write(&secret_file, format!("{ACCESS_KEY}\nthis-wrong-secret-91b3\n")).unwrap();
+    write_credentials(&secret_file, &format!("{ACCESS_KEY}\nthis-wrong-secret-91b3\n"));
     cfg.offsite.access_key_env = "CHORUS_TEST_OFFSITE_MISSING_A".into();
     cfg.offsite.secret_key_env = "CHORUS_TEST_OFFSITE_MISSING_B".into();
     cfg.offsite.credentials_file = secret_file.to_string_lossy().into_owned();
@@ -895,7 +926,7 @@ async fn an_echoed_secret_and_session_token_reach_no_error_state_or_health() {
     let secret = "echoed-secret-91b3";
     let token = "echoed-token-4f2c";
     let file = dir.0.join("bad-credentials");
-    std::fs::write(&file, format!("{ACCESS_KEY}\n{secret}\n{token}\n")).unwrap();
+    write_credentials(&file, &format!("{ACCESS_KEY}\n{secret}\n{token}\n"));
     cfg.offsite.credentials_file = file.to_string_lossy().into_owned();
     cfg.offsite.access_key_env = "CHORUS_TEST_OFFSITE_NONE_A".into();
     cfg.offsite.secret_key_env = "CHORUS_TEST_OFFSITE_NONE_B".into();

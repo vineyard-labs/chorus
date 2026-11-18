@@ -720,6 +720,23 @@ mod tests {
         assert_eq!(error_code(body).as_deref(), Some("AccessDenied: no"));
     }
 
+    /// A credentials file as OPS says to make it: 0600 where the platform has modes (the client
+    /// refuses a file a group or others can read).
+    fn write_credentials(path: &std::path::Path, text: &str) {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file =
+                std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(path, text).unwrap();
+        }
+    }
+
     #[test]
     fn credentials_come_from_the_named_environment_or_file() {
         let dir = std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -727,7 +744,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let tree = crate::offsite::Tree(dir.clone());
         let file = dir.join("creds");
-        std::fs::write(&file, "  access-id \n\nsecret-key\n").unwrap();
+        write_credentials(&file, "  access-id \n\nsecret-key\n");
         let offsite = Offsite {
             access_key_env: "CHORUS_TEST_OFFSITE_ABSENT_A".into(),
             secret_key_env: "CHORUS_TEST_OFFSITE_ABSENT_B".into(),
@@ -738,7 +755,7 @@ mod tests {
         assert_eq!(creds.access_key, "access-id");
         assert!(creds.session_token_text().is_none());
         // a file with only one line is refused, without echoing it
-        std::fs::write(&file, "only-an-access-key\n").unwrap();
+        write_credentials(&file, "only-an-access-key\n");
         let error = S3::credentials(&offsite).unwrap_err();
         assert!(error.to_string().contains("access key id and a secret key"), "{error}");
         // no credentials anywhere: a clear refusal
@@ -788,7 +805,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let tree = crate::offsite::Tree(dir.clone());
         let file = dir.join("creds");
-        std::fs::write(&file, "access-id\nsecret-key\n").unwrap();
+        write_credentials(&file, "access-id\nsecret-key\n");
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         let offsite = Offsite {
             access_key_env: "CHORUS_TEST_OFFSITE_ABSENT_A".into(),
