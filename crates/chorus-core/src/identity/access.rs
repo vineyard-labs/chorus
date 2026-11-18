@@ -241,10 +241,14 @@ fn chat_at(
                 answer.excluded.push(member.clone());
             }
         }
-        let internal = chat.space == SpaceKind::Internal;
-        answer.internal = internal;
-        let here = here_pool(cfg, c);
-        apply_exclusions(&mut answer, channel, &here, internal);
+        // §5.7: a thread is hard exactly as its parent is, whatever its own `space` says (a thread
+        // row may carry the default; the parent channel's space is the authority). The parent's
+        // answer already carries its `internal`, so it is kept, not recomputed.
+        if answer.determined {
+            let internal = answer.internal;
+            let here = here_pool(cfg, c);
+            apply_exclusions(&mut answer, channel, &here, internal);
+        }
         return answer;
     }
 
