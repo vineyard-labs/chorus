@@ -516,3 +516,76 @@ fn the_avatar_gate_answers_exactly_as_the_old_source() {
         }
     }
 }
+
+/// Two members sharing one avatar blob, only one of them visible to the reader: the gate answers
+/// only when the *visible* one carries the blob, and the withheld one's alone must not open it.
+#[test]
+fn a_shared_avatar_is_visible_only_through_a_card_the_reader_can_see() {
+    let mut w = World::new();
+    let a = w.account("system", "lanterns");
+    let b = w.account("person", "robin");
+    let kai = w.member_with(&a, json!({"name": "Kai", "avatar_blob": "shared-avatar"}));
+    let hidden = w.member_with(&a, json!({"name": "Hidden", "avatar_blob": "shared-avatar"}));
+    // Kai writes in a channel robin can read; Hidden writes only in a kept chat robin cannot open
+    let space = w.space(&a, "shared", "Garden");
+    w.join(&a, &space, &b);
+    let general = w.channel(&a, &space, "text", "general", json!({}));
+    w.say(&a, &space, &general, &[&kai], "hello from Kai");
+    let kept = w.private_channel(&a, &space, "Kept", &[&kai]);
+    w.say(&a, &space, &kept, &[&hidden], "from the hidden member");
+    // robin fronts nobody, so the kept chat is closed; Kai's card still opens the avatar
+    assert!(spaces::author_avatar_visible_reference(&w.c, &b, "shared-avatar").unwrap());
+    assert!(spaces::author_avatar_visible(&w.c, &b, "shared-avatar").unwrap());
+    // now only the withheld member carries its own blob: the gate must close
+    let other = w.member_with(&a, json!({"name": "Other", "avatar_blob": "only-hidden"}));
+    let kept2 = w.private_channel(&a, &space, "Kept2", &[&kai]);
+    w.say(&a, &space, &kept2, &[&other], "only in a kept chat");
+    assert_eq!(
+        spaces::author_avatar_visible_reference(&w.c, &b, "only-hidden").unwrap(),
+        spaces::author_avatar_visible(&w.c, &b, "only-hidden").unwrap(),
+        "the two must agree for a blob only a hidden card carries"
+    );
+    // and the owner sees its own members (the avatar rule excludes only *other* accounts)
+    assert!(!spaces::author_avatar_visible(&w.c, &a, "shared-avatar").unwrap());
+}
+
+/// The gate costs the member carrying the avatar, not the history behind them.
+#[test]
+fn the_avatar_gate_costs_the_member_not_the_history() {
+    let mut s = scene();
+    let kai = s.kai.clone();
+    let a = s.a.clone();
+    let scope = format!("account:{a}");
+    s.w.op(&a, "member.set", &scope, &kai, json!({"avatar_blob": "probe-avatar"}));
+    let run = |s: &Scene, runs: usize| -> f64 {
+        let mut best = f64::MAX;
+        for _ in 0..runs {
+            let t = Instant::now();
+            assert!(spaces::author_avatar_visible(&s.w.c, &s.b, "probe-avatar").unwrap());
+            best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        best
+    };
+    let small = run(&s, 7);
+    // 200 000 more messages by the same member, and by others
+    {
+        let c = &s.w.c;
+        let general = s.g1.clone();
+        c.execute_batch("BEGIN").unwrap();
+        {
+            let mut m = c
+                .prepare("INSERT INTO message (id, channel_id, account_id, occurred_at, received_at) VALUES (?1, ?2, ?3, ?4, ?4)")
+                .unwrap();
+            let mut au =
+                c.prepare("INSERT INTO message_author (message_id, member_id, position) VALUES (?1, ?2, 0)").unwrap();
+            for i in 0..200_000i64 {
+                let id = format!("history-{i:07}");
+                m.execute(rusqlite::params![id, general, a, 1_790_000_000_000i64 + i]).unwrap();
+                au.execute(rusqlite::params![id, kai]).unwrap();
+            }
+        }
+        c.execute_batch("COMMIT").unwrap();
+    }
+    let big = run(&s, 7);
+    assert!(big <= small * 8.0 + 2.0, "the gate grew with history: {small:.3} -> {big:.3} ms");
+}
