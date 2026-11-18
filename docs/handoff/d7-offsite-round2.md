@@ -98,3 +98,31 @@ in `F:\DunBuild\tmp` is D2's, not this lane's to delete; ask the orchestrator), 
 `verify.py --changed=HEAD` through the gate script, commit, and request a focused Hydrogen
 re-review of `4ba9241f..<new tip>`.
 
+### Deletion protocol for scratch (owner/orchestrator, 2026-11-18)
+
+Do **not** delete anything under `F:\DunBuild\tmp` from another lane on age, timestamps or an old
+count. The catch-up scratch inventory changed after the blocker report (from 20
+`chorus-catchup-writes-*` dirs to one, `chorus-catchup-writes-21820-1794989872288`), so no list
+from a report is authoritative. D2's owner (or the orchestrator) must leave an explicit release
+manifest at `F:\DunBuild\revisit-scratch\d2-scratch-release.txt` naming what may go; only then may
+this lane remove those exact paths, each checked to be under `F:\DunBuild\tmp`. The parent deleted
+nothing. Disk at 19:3x: F 1.70 GiB, C 2.28 GiB; builds/gates/reviewers stay stopped until there is
+room.
+
+### Repair queue (unchanged, in order)
+
+1. Rebuild in the lane env; run `cargo test -p chorus-server --test offsite` and `--lib offsite` for
+   the round-3 WIP (`da2c3db9`, untested).
+2. L-1 doc drift and L-2 test gaps: NOTES/OPS/nightly/crypto text; dedicated counters for the
+   blocking-job and health tests; `newest` in the endless-token test; a deterministic mid-stream
+   upload-interruption test; the mid-restore TOCTOU note.
+3. `verify.py --changed=HEAD` through `chorus-gate.ps1`; commit; **new** focused Hydrogen review of
+   `4ba9241f..<tip>` (never a `thread_send` to the finished reviewer).
+4. `rest_fuzz` seed `10098152358324360321`: reproduce, then assert B's row isolation across **A's**
+   requests only (B's own `POST /api/v1/spaces` may change B's rows); separate gated commit and its
+   own Hydrogen review.
+5. Failure-matrix evidence (interrupted upload, corrupt manifest/object, ownership-safe cleanup,
+   wrong key, bounded memory, large slow transfers, monthly integrity distinction) and the operator
+   runbook gaps in OPS.
+
+
