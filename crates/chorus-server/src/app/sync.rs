@@ -2185,6 +2185,46 @@ mod tests {
         serde_json::to_string(&hello).unwrap()
     }
 
+    /// The bound on a setup wait. The property each test asserts is never this wait: the hello is
+    /// how the test gets to its subject.
+    const SETUP_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+    type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+    /// Wait until the server has registered `device` as a peer, discarding the hello's frames. The
+    /// whole lib test binary runs in parallel, and a hello runs on a `spawn_blocking` thread: when
+    /// the machine (or another lane's build) starves it the frames can be late by minutes, so the
+    /// bound is generous and a timeout panics with what the server was doing - a real hang cannot
+    /// hide behind the allowance.
+    async fn wait_registered(s: &AppState, ws: &mut Ws, device: &str) {
+        use futures_util::StreamExt;
+        let deadline = tokio::time::Instant::now() + SETUP_WAIT;
+        loop {
+            if s.peers.lock().unwrap_or_else(|e| e.into_inner()).by_device.contains_key(device) {
+                return;
+            }
+            match tokio::time::timeout_at(deadline, ws.next()).await {
+                Ok(Some(Ok(_))) => {}
+                other => {
+                    let signed: Vec<usize> = s.sockets().by_account.values().map(Vec::len).collect();
+                    let queues: Vec<(usize, usize, bool)> = s
+                        .queues
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .values()
+                        .map(|q| (q.queued_bytes(), q.paged_outstanding(), q.closed()))
+                        .collect();
+                    panic!(
+                        "the hello for {device} did not register ({other:?}): peers={}, signed={signed:?}, \
+                         queues={queues:?}, spool permits={}",
+                        s.peers.lock().unwrap_or_else(|e| e.into_inner()).len(),
+                        s.spools.permits_in_use(),
+                    );
+                }
+            }
+        }
+    }
+
     /// A hello whose work is still queued for its lane when the client goes away is not run, and the
     /// dead socket is never registered as a peer: reconnect churn must not spend the one catch-up
     /// lane on sockets nobody is reading.
@@ -2279,7 +2319,7 @@ mod tests {
     /// releases only the prefix: a wait that watched `progress` alone would keep waiting forever.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_client_that_disappears_during_drain_is_torn_down() {
-        use futures_util::{SinkExt, StreamExt};
+        use futures_util::SinkExt;
         let dir = crate::app::TestDir::new("drain-close");
         let (s, base, token, device) = socket_server_with(|cfg| {
             cfg.server.data_dir = dir.path().to_path_buf();
@@ -2331,15 +2371,8 @@ mod tests {
         }
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
         ws.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
-        // Read the hello's frames until it is registered as a peer. (A generous bound: the whole
-        // lib test binary runs in parallel, and this wait is not the property under test.)
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
-        while !s.peers.lock().unwrap().by_device.contains_key(&device) {
-            match tokio::time::timeout_at(deadline, ws.next()).await {
-                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_)))) => {}
-                other => panic!("the hello did not finish: {other:?}"),
-            }
-        }
+        // Read the hello's frames until it is registered as a peer.
+        wait_registered(&s, &mut ws, &device).await;
         // A history worth many segments, inserted raw: the pull only has to read and page it.
         {
             let conn = s.db.write(Class::Ingest);
@@ -2422,18 +2455,12 @@ mod tests {
     /// lane outside its select, so the frame was still run for a socket that had gone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn typing_work_stops_when_the_client_closes_while_it_waits() {
-        use futures_util::{SinkExt, StreamExt};
+        use futures_util::SinkExt;
         let (s, base, token, device) = socket_server().await;
         test_hooks::TYPING_RAN.store(0, Relaxed);
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
         ws.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
-        while !s.peers.lock().unwrap().by_device.contains_key(&device) {
-            match tokio::time::timeout_at(deadline, ws.next()).await {
-                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_)))) => {}
-                other => panic!("the hello did not finish: {other:?}"),
-            }
-        }
+        wait_registered(&s, &mut ws, &device).await;
         // Hold every Read permit: the typing work must be waiting for one.
         let mut held = Vec::new();
         while let Ok(permit) = s.work_slots[WorkLane::Read as usize].clone().try_acquire_owned() {
@@ -2465,13 +2492,7 @@ mod tests {
         .await;
         let (mut healthy, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
         healthy.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
-        while !s.peers.lock().unwrap().by_device.contains_key(&device) {
-            match tokio::time::timeout_at(deadline, healthy.next()).await {
-                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_)))) => {}
-                other => panic!("the healthy hello did not finish: {other:?}"),
-            }
-        }
+        wait_registered(&s, &mut healthy, &device).await;
         let gate = test_hooks::Gate::new();
         *test_hooks::HOLD_HELLO.lock().unwrap_or_else(|e| e.into_inner()) = Some((token.clone(), gate.clone()));
         let (mut dying, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
@@ -2619,13 +2640,7 @@ mod tests {
         .await;
         let (mut a, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
         a.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
-        while !s.peers.lock().unwrap().by_device.contains_key(&device) {
-            match tokio::time::timeout_at(deadline, a.next()).await {
-                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_)))) => {}
-                other => panic!("the first hello did not finish: {other:?}"),
-            }
-        }
+        wait_registered(&s, &mut a, &device).await;
         // A's typing work waits for every Read permit.
         let mut held = Vec::new();
         while let Ok(permit) = s.work_slots[WorkLane::Read as usize].clone().try_acquire_owned() {
