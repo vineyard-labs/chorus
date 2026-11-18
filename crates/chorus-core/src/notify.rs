@@ -497,9 +497,12 @@ pub fn view_layered(pool: &[crate::front_system::Presence], layer_order: &[Strin
         if !c.allows_layer(&e.layer_id) {
             continue;
         }
-        let entries = by_layer.entry(e.layer_id.as_str()).or_default();
+        // §7.1: a layer appears only with at least one entry, so the layer is created when an entry
+        // is pushed — never before the visibility test (an `omit` layer whose every member is hidden
+        // must not surface as an empty SeenLayer).
         let visible = e.subject_type != SubjectType::Member || a.member_visible(&e.subject_id);
         if visible {
+            let entries = by_layer.entry(e.layer_id.as_str()).or_default();
             // One entry per subject per layer (§10.1 invariant 14).
             if entries.iter().any(|x| matches!(x, SeenEntry::Subject { subject_id, .. } if *subject_id == e.subject_id))
             {
@@ -511,10 +514,11 @@ pub fn view_layered(pool: &[crate::front_system::Presence], layer_order: &[Strin
                 is_primary: e.is_primary,
                 stuck: false,
             });
-        } else if c.hidden_subjects == HiddenSubjects::Someone
-            && !entries.iter().any(|x| matches!(x, SeenEntry::Someone))
-        {
-            entries.push(SeenEntry::Someone);
+        } else if c.hidden_subjects == HiddenSubjects::Someone {
+            let entries = by_layer.entry(e.layer_id.as_str()).or_default();
+            if !entries.iter().any(|x| matches!(x, SeenEntry::Someone)) {
+                entries.push(SeenEntry::Someone);
+            }
         }
     }
     let mut layers = Vec::with_capacity(by_layer.len());
@@ -1151,5 +1155,36 @@ mod tests {
         let a = Audience { ceiling: &c, follower_buckets: &buckets, policies: &policies };
         assert!(view_layered(&layered_pool(), &[], &a).layers.is_empty());
         assert!(view_layers(&layered_pool(), &a).is_empty(), "the flat view agrees");
+    }
+
+    #[test]
+    fn a_layered_view_does_not_name_a_layer_it_hides_completely() {
+        // §7.1/D-267: only layers with at least one entry appear; under `hidden_subjects: omit` a
+        // layer whose every member is hidden must be absent, not an empty SeenLayer (which would
+        // leak that someone is on it).
+        let c = effective_ceiling(&json!({"levels": ["front", "cocon"], "hidden_subjects": "omit"}), &[], &json!({}));
+        let buckets = BTreeSet::new();
+        let policies = BTreeMap::from([(
+            "ash".to_string(),
+            serde_json::from_value::<MemberPolicy>(json!({"announce": "nobody"})).unwrap(),
+        )]);
+        let a = Audience { ceiling: &c, follower_buckets: &buckets, policies: &policies };
+        let pool = vec![
+            crate::front_system::Presence {
+                subject_type: SubjectType::Member,
+                subject_id: "ash".into(),
+                layer_id: "front".into(),
+                is_primary: false,
+            },
+            crate::front_system::Presence {
+                subject_type: SubjectType::Member,
+                subject_id: "kai".into(),
+                layer_id: "cocon".into(),
+                is_primary: false,
+            },
+        ];
+        let view = view_layered(&pool, &[], &a);
+        assert_eq!(view.layers.len(), 1, "the fully hidden `front` layer is absent: {:?}", view.layers);
+        assert_eq!(view.layers[0].layer_id, "cocon");
     }
 }
