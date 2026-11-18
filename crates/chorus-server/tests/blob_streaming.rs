@@ -388,6 +388,97 @@ async fn an_upload_whose_part_is_already_full_can_start_again() {
     s.state.shutdown();
 }
 
+/// A crash can leave the `.part` holding every byte, with the row's `received` already at the
+/// size and no stored file (the rename or the settle never ran). A client asks HEAD first and
+/// stops when the server says the offset is the end (`web/src/lib/sync/uploads.ts`): answering 206
+/// with `upload-offset` = size told it the upload was done when the file was never promoted, and
+/// the bytes were dropped at expiry. HEAD must finish that upload and answer 200.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_part_left_by_a_crash_is_finished_by_a_head() {
+    let s = Server::new().await;
+    let client = reqwest::Client::new();
+    let bytes = content(1024 * 1024 + 11);
+    let digest = hash(&bytes);
+    let url = format!("{}/{digest}", s.base);
+    let part = s.data.join("blobs").join(&digest[..2]).join(&digest[2..4]).join(format!("{digest}.alice.part"));
+    std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+    std::fs::write(&part, &bytes).unwrap();
+    s.state
+        .db
+        .write(chorus_server::metrics::Class::Notifier)
+        .execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+             VALUES (?1,'alice',?2,?3,?2,0)",
+            rusqlite::params![digest, bytes.len() as i64, MIME],
+        )
+        .unwrap();
+
+    let head = client.head(&url).bearer_auth(ALICE_TOKEN).send().await.unwrap();
+    assert_eq!(head.status(), 200, "every byte is there: the upload is finished, not resumable");
+    assert_eq!(
+        head.headers().get("content-length").and_then(|v| v.to_str().ok()),
+        Some(bytes.len().to_string().as_str())
+    );
+    let complete: i64 = s
+        .state
+        .db
+        .write(chorus_server::metrics::Class::Notifier)
+        .query_row("SELECT is_complete FROM blob WHERE hash = ?1", [&digest], |r| r.get(0))
+        .unwrap();
+    assert_eq!(complete, 1, "the part became the stored file");
+    assert!(!part.exists(), "the part was renamed, not left beside it");
+    let got = client.get(&url).bearer_auth(ALICE_TOKEN).send().await.unwrap();
+    assert_eq!(got.status(), 200);
+    assert_eq!(got.bytes().await.unwrap().as_ref(), bytes.as_slice());
+    s.state.shutdown();
+}
+
+/// The other half of that crash: the row's `received` reached the size before the bytes were all
+/// written. HEAD answered the row's number, so the client resumed at the end and the missing tail
+/// was never asked for. It must answer what is actually on disk, and the upload then completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_head_after_a_lost_write_answers_what_is_on_disk() {
+    let s = Server::new().await;
+    let client = reqwest::Client::new();
+    let bytes = content(2 * 1024 * 1024 + 3);
+    let digest = hash(&bytes);
+    let url = format!("{}/{digest}", s.base);
+    let on_disk = 1024 * 1024;
+    let part = s.data.join("blobs").join(&digest[..2]).join(&digest[2..4]).join(format!("{digest}.alice.part"));
+    std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+    std::fs::write(&part, &bytes[..on_disk]).unwrap();
+    s.state
+        .db
+        .write(chorus_server::metrics::Class::Notifier)
+        .execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+             VALUES (?1,'alice',?2,?3,?2,0)",
+            rusqlite::params![digest, bytes.len() as i64, MIME],
+        )
+        .unwrap();
+
+    let head = client.head(&url).bearer_auth(ALICE_TOKEN).send().await.unwrap();
+    assert_eq!(head.status(), 206);
+    assert_eq!(
+        head.headers().get("upload-offset").and_then(|v| v.to_str().ok()),
+        Some(on_disk.to_string().as_str()),
+        "the bytes on disk are the truth, not the row"
+    );
+    let rest = client
+        .put(&url)
+        .bearer_auth(ALICE_TOKEN)
+        .header("content-range", format!("bytes {on_disk}-{}/{}", bytes.len() - 1, bytes.len()))
+        .header("content-type", MIME)
+        .body(bytes[on_disk..].to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rest.status(), 201, "{}", rest.text().await.unwrap());
+    let got = client.get(&url).bearer_auth(ALICE_TOKEN).send().await.unwrap();
+    assert_eq!(got.bytes().await.unwrap().as_ref(), bytes.as_slice());
+    s.state.shutdown();
+}
+
 /// The headers a whole-file read answered before G3b, in full: the type the uploader gave, the
 /// exact length, a private year-long cache, no sniffing, no scripting, and ranges. A streamed
 /// response keeps every one of them — including that it is still one Content-Length message, not

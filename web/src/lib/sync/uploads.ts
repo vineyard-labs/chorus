@@ -85,6 +85,12 @@ async function send(upload: BlobUpload, dev: DeviceRecord): Promise<void> {
   }
   let offset = head.status === 206 ? Number(head.headers.get('upload-offset')) : 0;
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > upload.blob.size) throw new Error('Invalid upload offset');
+  // An offset at the end of the file is not proof the upload finished: the server's row reaches the
+  // size when the last chunk is claimed, before it is written, hashed and promoted, and a crash
+  // between those leaves the file unfinished while HEAD answers the size. Beginning again from zero
+  // is always allowed (the server truncates the part and verifies it this time); treating the 206 as
+  // done dropped the file from the queue with nothing stored.
+  if (head.status === 206 && offset === upload.blob.size) offset = 0;
   while (offset < upload.blob.size) {
     const end = Math.min(offset + CHUNK, upload.blob.size);
     const response = await apiFetch(url, {

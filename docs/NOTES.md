@@ -666,6 +666,24 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   checked for a `reqwest::Error` whose `is_timeout` is set, and answered `Outcome::Timeout`. Test:
   `fcm::tests::a_token_request_that_times_out_is_a_timeout` - a listener that never answers the
   token endpoint, with the module's own generated service account; it fails on the previous code.
+
+- A HEAD that finds every byte of an upload on disk finishes it (interrupted-upload lead, 2026-11-18):
+  the final chunk updates `blob_upload.received` in phase 1, before the bytes are written, hashed
+  and promoted. A crash or a failed write between those moments leaves the row at the size with no
+  stored file, and `head_blob` answered `206` with `upload-offset` = size - so the web uploader's
+  `send()` (which stops when the offset reaches the file size) recorded the file as uploaded and
+  dropped it from the queue with nothing stored; expiry then deleted the part. HEAD now reads what
+  is actually on disk, heals `received` down to it, answers `206` with that offset when it is short
+  (so the client resumes the part that really exists), and - when the part is complete - hashes it
+  off the writer (`file_matches`, the same check as the final PUT) and promotes it under a claim,
+  answering `200`. A part that does not hash to its name is dropped with its row and answered `404`,
+  so the next attempt starts clean. The uploader also no longer treats a `206` whose offset is the
+  file size as done: it begins again from zero (always allowed; the server truncates and verifies).
+  Tests: `tests/blob_streaming.rs::a_full_part_left_by_a_crash_is_finished_by_a_head` and
+  `::a_head_after_a_lost_write_answers_what_is_on_disk` (both fail on the previous HEAD with the
+  `206`/size answer), and `web/src/lib/sync/uploads.test.ts` (the queue-progress test now asserts
+  the second file is actually uploaded and every answer used; a new case asserts a `206` at the end
+  offset still sends the whole file and only then finalizes).
  `tests/blobs.rs`'s partition proptest expects a duplicate of the
   every other duplicate is still `409`.
 - `welcome.read_only` (the queue's item 4; ENCRYPTION 9.1). One optional string on the welcome,

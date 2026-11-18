@@ -420,53 +420,137 @@ pub async fn head_blob(
     h: HeaderMap,
 ) -> Result<Response, BlobError> {
     path(&s, &hash)?;
-    // the access check and the promotion check are SQLite work: on a blocking lane, like every
-    // other database handler since G3b step 1
-    s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
-        let dest = path(&s, &hash)?;
-        let conn = s.db.write(crate::metrics::current_class());
-        let me = authenticate(&s, &conn, &h)?;
-        if let Some(r) = row(&conn, &hash)? {
-            if !can_read(&conn, &me.account_id, &hash, &r.uploader)? {
-                // part way through sending the bytes of someone else's file (`prove`): resume like
-                // any upload
-                let sent: Option<i64> = conn
-                    .query_row(
-                        "SELECT received FROM blob_holder WHERE hash = ?1 AND account_id = ?2 AND NOT is_complete",
-                        params![hash, me.account_id],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(internal)?;
-                return Ok(match sent {
-                    Some(n) => (StatusCode::PARTIAL_CONTENT, [("upload-offset", n.to_string())]).into_response(),
-                    None => StatusCode::NOT_FOUND.into_response(),
-                });
-            }
-            if dest.is_file() {
-                return Ok((StatusCode::OK, [(header::CONTENT_LENGTH, r.size.to_string())]).into_response());
-            }
-            return Ok(StatusCode::NOT_FOUND.into_response());
-        }
-        // no stored file yet: only this account's own upload is visible to it (finding 3)
-        let Some(u) = upload_row(&conn, &hash, &me.account_id)? else {
-            return Ok(StatusCode::NOT_FOUND.into_response());
-        };
-        if u.received == u.size
-            && !part_for(&dest, &me.account_id).exists()
-            && dest.metadata().is_ok_and(|m| m.len() == u.size)
-        {
-            // every byte was claimed and the part was renamed, but SQLite was not updated: finish it
-            promote(&conn, &hash, &me.account_id, u.size, &u.mime, now_ms())?;
-            return Ok((StatusCode::OK, [(header::CONTENT_LENGTH, u.size.to_string())]).into_response());
-        }
-        if part_for(&dest, &me.account_id).is_file() {
-            return Ok((StatusCode::PARTIAL_CONTENT, [("upload-offset", u.received.to_string())]).into_response());
-        }
-        Ok(StatusCode::NOT_FOUND.into_response())
+    // 1. writer: who asks, what the database knows, and - if every byte of this account's upload is
+    // already on disk - the claim on it, so the verification below is not racing another request
+    let first = {
+        let (hash, h) = (hash.clone(), h.clone());
+        s.db_task(crate::metrics::current_class(), WorkLane::Write, move |state| head_lookup(&state, &hash, &h))
+            .await
+            .map_err(|e| internal(format!("{e:#}")))
+    };
+    let (account, size, mime, claim) = match first?? {
+        HeadStep::Answer(response) => return Ok(response),
+        HeadStep::Verify { account, size, mime, claim } => (account, size, mime, claim),
+    };
+    // 2. no writer, no lane permit: hash the finished part, which is disk time (a HEAD that finds a
+    // crash after the last byte would otherwise hold the writer for the whole file)
+    let dest = path(&s, &hash)?;
+    let verify = {
+        let (part, hash) = (part_for(&dest, &account), hash.clone());
+        tokio::task::spawn_blocking(move || file_matches(&part, &hash)).await.map_err(|e| internal(format!("{e:#}")))?
+    };
+    // 3. writer: the verdict, still holding the claim
+    let (hash, account) = (hash.clone(), account.clone());
+    let matches = verify.map_err(internal)?;
+    s.db_task(crate::metrics::current_class(), WorkLane::Write, move |state| {
+        head_settle(&state, &hash, &account, size, &mime, matches, claim)
     })
     .await
     .map_err(|e| internal(format!("{e:#}")))?
+}
+
+/// What a HEAD found.
+enum HeadStep {
+    /// Answer now: stored (and readable), resumable at an offset, their own proof's offset, or absent.
+    Answer(Response),
+    /// Every byte of this account's upload is on disk but the upload was never settled: hash the
+    /// part off the writer and finish it ([`head_settle`]).
+    Verify { account: String, size: u64, mime: String, claim: UploadClaim },
+}
+
+/// Phase 1 of a HEAD, on the writer.
+fn head_lookup(s: &AppState, hash: &str, h: &HeaderMap) -> Result<HeadStep, BlobError> {
+    let dest = path(s, hash)?;
+    let conn = s.db.write(crate::metrics::current_class());
+    let me = authenticate(s, &conn, h)?;
+    if let Some(r) = row(&conn, hash)? {
+        if !can_read(&conn, &me.account_id, hash, &r.uploader)? {
+            // part way through sending the bytes of someone else's file (`prove`): resume like any
+            // upload, from zero when the row claims the end (its last chunk was never settled)
+            let sent: Option<i64> = conn
+                .query_row(
+                    "SELECT received FROM blob_holder WHERE hash = ?1 AND account_id = ?2 AND NOT is_complete",
+                    params![hash, me.account_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(internal)?;
+            let offset = sent.filter(|n| *n >= 0 && (*n as u64) < r.size).unwrap_or(0);
+            return Ok(HeadStep::Answer(match sent {
+                Some(_) => (StatusCode::PARTIAL_CONTENT, [("upload-offset", offset.to_string())]).into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            }));
+        }
+        if dest.is_file() {
+            return Ok(HeadStep::Answer(
+                (StatusCode::OK, [(header::CONTENT_LENGTH, r.size.to_string())]).into_response(),
+            ));
+        }
+        return Ok(HeadStep::Answer(StatusCode::NOT_FOUND.into_response()));
+    }
+    // no stored file yet: only this account's own upload is visible to it (finding 3)
+    let Some(u) = upload_row(&conn, hash, &me.account_id)? else {
+        return Ok(HeadStep::Answer(StatusCode::NOT_FOUND.into_response()));
+    };
+    let part = part_for(&dest, &me.account_id);
+    // the bytes on disk are the truth: a crash between claiming a chunk and writing it leaves the
+    // row ahead of the file, and a HEAD that repeated the row's number would skip the missing tail
+    let on_disk = part.metadata().map(|m| m.len()).unwrap_or(0).min(u.size);
+    if on_disk != u.received {
+        conn.execute(
+            "UPDATE blob_upload SET received = ?3 WHERE hash = ?1 AND account_id = ?2",
+            params![hash, me.account_id, on_disk as i64],
+        )
+        .map_err(internal)?;
+    }
+    if !part.is_file() {
+        return Ok(HeadStep::Answer(StatusCode::NOT_FOUND.into_response()));
+    }
+    if on_disk < u.size {
+        return Ok(HeadStep::Answer(
+            (StatusCode::PARTIAL_CONTENT, [("upload-offset", on_disk.to_string())]).into_response(),
+        ));
+    }
+    // every byte is on disk but nothing was promoted (a crash after the final write, before the
+    // rename or the settle). Answering 206 with the end as the offset made a client stop and drop
+    // the file; the claim keeps a concurrent restart from rewriting the part while it is hashed.
+    let Some(claim) = s.claim_upload(hash, &me.account_id) else {
+        // another request is writing it: start again, which truncates and verifies
+        return Ok(HeadStep::Answer((StatusCode::PARTIAL_CONTENT, [("upload-offset", "0")]).into_response()));
+    };
+    Ok(HeadStep::Verify { account: me.account_id.clone(), size: u.size, mime: u.mime.clone(), claim })
+}
+
+/// Phase 3 of a HEAD, on the writer with the claim held: rename the verified part into place (or
+/// drop it, when another account stored the same bytes meanwhile) and record it; a part that does
+/// not hash to its name is dropped, so the next attempt starts clean.
+fn head_settle(
+    s: &AppState,
+    hash: &str,
+    account: &str,
+    size: u64,
+    mime: &str,
+    matches: bool,
+    claim: UploadClaim,
+) -> Result<Response, BlobError> {
+    let _claim = claim;
+    let dest = path(s, hash)?;
+    let part = part_for(&dest, account);
+    let conn = s.db.write(crate::metrics::current_class());
+    if !matches {
+        let _ = fs::remove_file(&part);
+        conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+            .map_err(internal)?;
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    if dest.exists() {
+        // another account promoted the same bytes while this upload sat unfinished
+        let _ = fs::remove_file(&part);
+    } else {
+        fs::rename(&part, &dest).map_err(internal)?;
+    }
+    promote(&conn, hash, account, size, mime, now_ms())?;
+    Ok((StatusCode::OK, [(header::CONTENT_LENGTH, size.to_string())]).into_response())
 }
 
 /// One request per (blob hash, account) from its first writer phase to its last (D-167 finding 3):
@@ -662,7 +746,13 @@ fn write_chunk(
     if !complete {
         return Ok(false);
     }
-    let mut f = fs::File::open(&part).map_err(|e| e.to_string())?;
+    file_matches(&part, hash)
+}
+
+/// Whether the file at `path` hashes to `hash`, read in bounded pieces: on a blocking thread, with
+/// no writer and no lane permit (an upload's final write, and a HEAD that finishes a crashed one).
+fn file_matches(path: &std::path::Path, hash: &str) -> Result<bool, String> {
+    let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];
     loop {

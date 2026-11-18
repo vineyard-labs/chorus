@@ -13,10 +13,15 @@ interface Upload {
   blocked?: { code: string; message: string; at: number };
 }
 
+const uploaded: string[] = [];
+
 vi.mock('./persist', () => ({
   pendingBlobs: async () => store.uploads,
   queueBlob: async () => {},
-  uploadedBlob: async () => {},
+  uploadedBlob: async (hash: string) => {
+    uploaded.push(hash);
+    store.uploads = store.uploads.filter((u) => u.hash !== hash);
+  },
   blockBlob: async (hash: string, code: string, message: string, at: number) => {
     const u = store.uploads.find((x) => x.hash === hash);
     if (u) u.blocked = { code, message, at };
@@ -51,6 +56,7 @@ const refusal = (status: number, code: string, message: string) =>
 beforeEach(() => {
   store.uploads = [];
   answers.length = 0;
+  uploaded.length = 0;
 });
 
 describe('uploads the server refuses for good', () => {
@@ -68,6 +74,8 @@ describe('uploads the server refuses for good', () => {
     expect(big.blocked?.code).toBe('quota');
     expect(big.blocked?.message).toBe('over quota');
     expect(small.blocked).toBeUndefined();
+    expect(uploaded).toEqual([small.hash]); // the file behind it really went
+    expect(answers).toHaveLength(0); // and every answer it needed was used
   });
 
   it('are not sent again until the person retries them', async () => {
@@ -91,5 +99,26 @@ describe('uploads the server refuses for good', () => {
 
     await flushUploads(device);
     expect(one.blocked).toBeUndefined();
+    expect(uploaded).toEqual([]); // the 409 was not a completion
+
+    // and the queue really retries it: the next flush sends the bytes and finishes
+    answers.push(new Response(null, { status: 404 }), new Response(null, { status: 201 }));
+    await flushUploads(device);
+    expect(uploaded).toEqual([one.hash]);
+    expect(answers).toHaveLength(0);
+  });
+
+  it('is not finished while the server reports an offset at the end it never stored', async () => {
+    // the crash a HEAD can meet: the row reached the size, the part was never promoted, so 206 with
+    // the end as the offset means "start again", not "done"
+    const one = { hash: 'e'.repeat(64), blob: new Blob([new Uint8Array(8)]), mime: 'image/png', account_id: 'a' };
+    store.uploads = [one];
+    answers.push(new Response(null, { status: 206, headers: { 'upload-offset': '8' } }), new Response(null, { status: 201 }));
+
+    await flushUploads(device);
+
+    expect(uploaded).toEqual([one.hash]); // only after the whole file was sent
+    expect(answers).toHaveLength(0); // the PUT happened
+    expect(store.uploads).toHaveLength(0);
   });
 });
