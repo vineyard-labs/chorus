@@ -300,12 +300,17 @@ pub(crate) fn rechecking(o: &Op) -> bool {
 }
 
 /// Whether `o` may change which scopes an account holds, so the fan-out index must recompute it.
-/// Narrower than [`visibility_changing`] on purpose: only membership and a guest's channel
-/// override add or remove a `scope_access` row (`space.create` adds the owner's), and a permission
-/// or edit op is not worth a `scopes_of` query per connected account.
+/// Narrower than [`visibility_changing`] on purpose: only membership, a guest's channel override
+/// and the `channel.create` that can complete one add or remove a `scope_access` row
+/// (`space.create` adds the owner's), and a permission or edit op is not worth a `scopes_of` query
+/// per connected account.
 pub(crate) fn scope_changing(o: &Op) -> bool {
+    // A channel create can complete an account override that named the channel before it existed
+    // (an offline device's order): the override granted nothing while the channel was unknown
+    // (`perms::refresh_guest` joins `channel_permission` to `channel`), so a connected guest's
+    // scope list has to be recomputed once the channel arrives.
     o.scope.starts_with("space:")
-        && (o.kind.starts_with("space.") || matches!(o.kind.as_str(), "channel.set_permission"))
+        && (o.kind.starts_with("space.") || matches!(o.kind.as_str(), "channel.set_permission" | "channel.create"))
 }
 
 /// Called after insertion but BEFORE changing projections, in the same accept savepoint.

@@ -1233,13 +1233,27 @@ change which earlier ops someone can see": the eleven kinds proved not to move a
 (`space.set_sharing`, `channel.set`/`archive`/`unarchive`/`delete`/`restore`, a plain
 `message.edit`, `message.delete`/`restore`, `message.poll_close`, pins, tallies) no longer bump the
 witness or force a scope recompute; anything unrecognised in a space stays risky. `scope_changing`
-is the separate, narrower question the fan-out index asks (space-level ops and a guest's
-`channel.set_permission`), so an ordinary edit or permission change no longer costs a `scopes_of`
-query per connected account. `digests::invalidate` lists every no-drop kind explicitly and every
-unknown `channel.*`/`message.*` default is now "drop everywhere", so a kind added later is safe
-until someone proves it. The property test's generator chooses the space and the account
-independently of its flag (opposing role definitions in one space) and scrambles HLCs against
-arrival order with occasional ties.
+is the separate, narrower question the fan-out index asks (space-level ops, a guest's
+`channel.set_permission`, and now `channel.create`), so an ordinary edit or permission change no
+longer costs a `scopes_of` query per connected account. `digests::invalidate` lists every no-drop
+kind explicitly and every unknown `channel.*`/`message.*` default is now "drop everywhere", so a
+kind added later is safe until someone proves it. The property test's generator chooses the space
+and the account independently of its flag (opposing role definitions in one space) and scrambles
+HLCs against arrival order with occasional ties.
+
+**A guest's early override (Hydrogen, `76f5518a`).** An account override on a channel that does not
+exist yet granted nothing: `perms::refresh_guest` finds it only by joining `channel_permission` to
+`channel`, and the `channel.set_permission` projector calls it only when that join yields a space.
+Nothing asked again when the channel arrived, so the guest never got the space — and a connected
+guest's socket never received a `Scope` frame for it, before or after. Two changes make the late
+create complete the early override: `project_insert` refreshes the channel's account-target
+overrides after a `channel.create` projection (`refresh_channel_guests`), and `scope_changing`
+includes `channel.create`, so connected accounts' scope lists are recomputed and the fan-out index
+rebuilt. Tests: `projection::a_guest_override_before_its_channel_grants_the_scope_when_the_channel_arrives`
+(the grant appears only with the create) and
+`sync_e2e::a_guest_override_before_its_channel_streams_once_the_channel_arrives` (a live guest gets
+the `Scope` frame, the channel op and then a message; with only one of the two changes it fails at
+"the created channel grants the early override").
 #### Rule-deletion check (G3b)
 
 Two reviews found that the first version of `tests/incremental_digests.rs` proved less than it

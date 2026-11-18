@@ -56,6 +56,12 @@ fn project_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     if o.kind.starts_with("front.") && !REBUILDING.with(|r| r.get()) {
         crate::fronts::after_op(conn, o)?;
     }
+    // A channel can arrive after an account override named it (an offline device's order): the
+    // override granted nothing while the channel was unknown (`refresh_guest` needs the row), so
+    // ask each account it names again now.
+    if o.kind == "channel.create" {
+        refresh_channel_guests(conn, o.entity().unwrap_or(""))?;
+    }
     Ok(())
 }
 
@@ -861,6 +867,24 @@ fn element_set(conn: &Connection, table: &str, o: &Op) -> anyhow::Result<()> {
     upsert(conn, table, &key_cols, &names, &values)?;
     if table == "space_member" {
         space_access(conn, o, &want[1], e.is_present())?;
+    }
+    Ok(())
+}
+
+/// After a channel is created, every account-target override on it is asked whether it now makes
+/// that account a guest: `perms::refresh_guest` joins `channel_permission` to `channel`, so an
+/// override that arrived while the channel was unknown could grant nothing, and nothing else asked
+/// again.
+fn refresh_channel_guests(conn: &Connection, channel: &str) -> anyhow::Result<()> {
+    let space: Option<Option<String>> =
+        query_cached(conn, "SELECT space_id FROM channel WHERE id = ?1", [channel], |r| r.get(0)).optional()?;
+    let Some(Some(space)) = space else { return Ok(()) };
+    let accounts: Vec<String> = conn
+        .prepare_cached("SELECT target_id FROM channel_permission WHERE channel_id = ?1 AND target_type = 'account'")?
+        .query_map([channel], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for account in accounts {
+        crate::perms::refresh_guest(conn, &account, &space)?;
     }
     Ok(())
 }

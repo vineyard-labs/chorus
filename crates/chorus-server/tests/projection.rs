@@ -1371,6 +1371,62 @@ fn out_of_order_add(kind: &str, write_first: bool) -> String {
     live
 }
 
+/// Hydrogen's third finding in the 76f5518a review: an account override that arrives BEFORE its
+/// channel granted nothing (`refresh_guest` joins `channel_permission` to `channel`), and nothing
+/// asked again when the channel was created - so a guest never got the space, and never a stream
+/// of it. The create now refreshes the channel's account targets.
+#[test]
+fn a_guest_override_before_its_channel_grants_the_scope_when_the_channel_arrives() {
+    let (c, owner, _, space_scope) = setup();
+    let space = space_scope.strip_prefix("space:").unwrap().to_string();
+    let guest = new_id(1, [230; 10]);
+    let chat = new_id(1, [231; 10]);
+    c.execute("INSERT INTO account(id, kind, created_at) VALUES (?1, 'person', 0)", [&guest]).unwrap();
+    ingest::server_op(
+        &c,
+        &owner,
+        "space.create",
+        &space_scope,
+        Some(&space),
+        json!({"kind": "shared", "name": "Club"}),
+        T,
+    )
+    .unwrap();
+    accept_at(
+        &c,
+        &owner,
+        &new_id(T as u64 + 1, [5; 10]),
+        "channel.set_permission",
+        &space_scope,
+        Some(&chat),
+        json!({"target_type": "account", "target_id": guest, "allow": ["view"], "deny": []}),
+        Hlc::new((T + 1) as u64, 0, 1),
+        T + 1,
+    );
+    let granted = |c: &Connection| -> bool {
+        c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM scope_access WHERE account_id = ?1 AND scope = ?2)",
+            [&guest, &space_scope],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert!(!granted(&c), "nothing is granted while the channel is unknown");
+    accept_at(
+        &c,
+        &owner,
+        &chat,
+        "channel.create",
+        &space_scope,
+        Some(&chat),
+        json!({"space_id": space, "kind": "text", "name": "shared"}),
+        Hlc::new((T + 2) as u64, 0, 1),
+        T + 2,
+    );
+    assert!(granted(&c), "the created channel grants the override that named it");
+    assert!(ingest::can_access(&c, &guest, &space_scope).unwrap(), "and the guest can reach the space");
+}
+
 /// Astra's finding (HIGH): two writes with the SAME clock were decided by arrival order while the
 /// core fold - and so a rename's refold or a rebuild - keeps the smaller op id. A role change is a
 /// visibility input, so the wrong winner can widen access; the highlight one is the same rule.

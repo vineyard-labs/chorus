@@ -1763,6 +1763,76 @@ async fn a_pull_past_the_log_gives_up_and_leaves_the_catch_up_lane_free() {
     );
 }
 
+/// Hydrogen's third finding in the 76f5518a review, the streaming half: a guest's override that
+/// named a channel which did not exist yet must reach the guest's live socket once the channel is
+/// created - a `Scope` frame, the channel op, then the channel's messages - not only after a
+/// reconnect.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_override_before_its_channel_streams_once_the_channel_arrives() {
+    let s = start().await;
+    let owner = enrol(&s, auth::InviteKind::System, None, 51, "owner").await;
+    let mut me = Device::new(&owner, 51);
+    me.connect(&s).await;
+    me.drain(Q).await;
+    // A system account gets its internal "Home" space from the invite; sharing one channel of it
+    // with an outside account is what a guest is (perms.rs).
+    let space = me.scope("space:");
+    let space_id = space.strip_prefix("space:").unwrap().to_string();
+    let chat = new_id(1, [94; 10]);
+    let guest = enrol(&s, auth::InviteKind::Person, None, 52, "guest").await;
+    let guest_account = guest["account_id"].as_str().unwrap().to_string();
+    let mut g = Device::new(&guest, 52);
+    g.connect(&s).await;
+    g.drain(Q).await;
+    assert!(!g.store.scopes.contains(&space), "the guest is not in the space yet");
+    // The override names a channel that does not exist yet: it can grant nothing.
+    me.create(
+        "channel.set_permission",
+        &space,
+        &chat,
+        json!({"target_type": "account", "target_id": guest_account, "allow": ["view"], "deny": []}),
+    )
+    .await;
+    me.drain(Q).await;
+    g.drain(Q).await;
+    assert!(!g.store.scopes.contains(&space), "nothing is granted while the channel is unknown");
+    // The channel arrives: the guest must be told, and its ops must stream from then on.
+    me.create("channel.create", &space, &chat, json!({"space_id": space_id, "kind": "text", "name": "shared"})).await;
+    me.drain(Q).await;
+    g.drain(Q).await;
+    assert!(g.store.scopes.contains(&space), "the created channel grants the early override");
+    assert!(
+        g.store.ops.values().any(|o| o.kind == "channel.create" && o.entity_id.as_deref() == Some(chat.as_str())),
+        "the guest received the channel itself"
+    );
+    let msg = new_id(1, [95; 10]);
+    me.create("message.send", &space, &msg, json!({"channel_id": chat, "text": "hello guest", "entities": []})).await;
+    me.drain(Q).await;
+    g.drain(Q).await;
+    // The reference decides who may see it; if it says no, the stream is right and the setup wrong.
+    // (`Device::create` names the entity; the op id is the device's own.)
+    let (status, visible) = {
+        let conn = s.state.db.lock().unwrap();
+        let status: Option<String> = conn
+            .query_row("SELECT status FROM op WHERE kind = 'message.send' AND entity_id = ?1", [&msg], |r| r.get(0))
+            .ok();
+        let op = me
+            .store
+            .ops
+            .values()
+            .find(|o| o.kind == "message.send" && o.entity_id.as_deref() == Some(msg.as_str()))
+            .cloned();
+        let visible = op.map(|o| chorus_server::visibility::op_visible_to(&conn, &guest_account, &o).unwrap());
+        (status, visible)
+    };
+    assert_eq!(status.as_deref(), Some("applied"), "the server applied the message");
+    assert_eq!(visible, Some(true), "the reference lets the guest see it");
+    assert!(
+        g.store.ops.values().any(|o| o.kind == "message.send" && o.entity_id.as_deref() == Some(msg.as_str())),
+        "and a message in the shared channel keeps streaming"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_account_has_a_limited_number_of_sync_sockets() {
     let mut cfg = Config::default();
