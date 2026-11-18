@@ -64,6 +64,23 @@ pub struct Loaded {
     pub chats: access::Chats,
 }
 
+/// Stage 3's answer for one account at `at`, with the inputs stage 4 reads: `Config`, `Chats` and
+/// `Counted`. One call is one cold resolve (the loader plus `identity::resolve`, §13); sites on the
+/// send or notification path must wait for `identity_cache` (§3.3) before using it.
+pub struct Answer {
+    pub config: Config,
+    pub chats: access::Chats,
+    pub counted: chorus_core::identity::expand::Counted,
+}
+
+/// Resolve one account at `at` from today's rows. Read-only.
+pub fn answer(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Answer> {
+    let loaded = load(conn, account, at)?;
+    let moment = chorus_core::identity::Moment { at, presence: &loaded.presence, reader: None };
+    let resolution = chorus_core::identity::resolve(&loaded.config, &moment);
+    Ok(Answer { config: loaded.config, chats: loaded.chats, counted: resolution.counted.value().clone() })
+}
+
 /// Build the resolver's inputs for `account` at `at` from today's tables. Read-only.
 pub fn load(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Loaded> {
     // ── prefs ────────────────────────────────────────────────────────────────

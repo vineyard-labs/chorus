@@ -467,12 +467,14 @@ fn malformed_membership_is_the_known_difference() {
     let now = w.at();
 
     let diffs = differences_now(&w, &a, now);
-    // DIFFERENCE 1: both answers, side by side.
-    assert_eq!(perms::kept_to(&w.c, &a, &general).unwrap(), vec![kai.clone()], "today: kept to Kai");
+    // DIFFERENCE 1: the kept side is now the resolver's own answer (empty); the speaker side still
+    // differs because `private_chat` computes its list from the kept set below the resolver's
+    // `may_speak`. UI11b: malformed membership is never unrestricted.
+    assert!(perms::kept_to(&w.c, &a, &general).unwrap().is_empty(), "the switched site: kept to nobody");
     assert_only_known(&w, &a, &diffs);
     assert!(
-        diffs.iter().any(|d| d.known == Some(MALFORMED_KEPT) && d.resolver.is_empty()),
-        "kept: [] (resolver) vs [Kai] (today): {diffs:?}"
+        diffs.iter().all(|d| !d.question.starts_with("kept:")),
+        "no kept difference remains once the site answers as the resolver: {diffs:?}"
     );
     assert!(diffs.iter().any(|d| d.known == Some(MALFORMED_SPEAKER)), "{diffs:?}");
     let loaded = identity_load::load(&w.c, &a, now).unwrap();
@@ -505,8 +507,9 @@ fn an_archived_or_deleted_channel_is_the_known_difference() {
         let now = w.at();
 
         let diffs = differences_now(&w, &a, now);
-        // DIFFERENCE 2: today: still a dm chat, still kept to Kai, and Kai may still write.
-        assert_eq!(perms::kept_to(&w.c, &a, &chat).unwrap(), vec![kai.clone()], "today: kept to Kai");
+        // DIFFERENCE 2: the switched site keeps nobody for an archived or deleted chat (the resolver
+        // hides it), while `write_denied` below it still lets the speaker through.
+        assert!(perms::kept_to(&w.c, &a, &chat).unwrap().is_empty(), "the switched site: kept to nobody");
         let op = send_op(&space, &chat, &kai, now);
         assert!(perms::write_denied(&w.c, &a, &op).unwrap().is_none(), "today: Kai may still write");
         assert!(diffs.iter().any(|d| d.known == Some(GONE_SPEAKER)), "archived={archived}: {diffs:?}");

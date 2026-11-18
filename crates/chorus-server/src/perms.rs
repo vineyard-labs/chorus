@@ -482,22 +482,22 @@ fn special_denied(
 /// subsystem ([with_parts]). Empty: the account isn't limited there. Only DM spaces have private
 /// chats (D-155): a channel listing members in a shared space is an ordinary channel, and the
 /// internal space's members' DMs stay soft (D-097) and never count.
-pub fn kept_to(conn: &Connection, account: &str, channel: &str) -> rusqlite::Result<Vec<String>> {
-    let listed = listed_in(conn, account, channel)?;
-    with_parts(conn, account, listed)
-}
-
-fn listed_in(conn: &Connection, account: &str, channel: &str) -> rusqlite::Result<Vec<String>> {
-    conn.prepare_cached(
-        "SELECT x.value FROM channel c JOIN space s ON s.id = c.space_id AND s.kind = 'dm'
-         CROSS JOIN json_each(CASE WHEN json_valid(c.member_ids) THEN c.member_ids ELSE '[]' END) x
-         JOIN member mb ON mb.id = x.value AND mb.account_id = ?1
-         WHERE c.id = coalesce((SELECT pm.channel_id FROM channel t JOIN message pm ON pm.id = t.parent_message_id
-                                WHERE t.id = ?2 AND t.kind = 'thread'), ?2)
-         ORDER BY x.key",
-    )?
-    .query_map(params![account, channel], |r| r.get(0))?
-    .collect()
+///
+/// The kept set is now stage 4's (`access::chat(...).kept`, §2): the lineage-read listed ids reached
+/// back through `see`. The DM-only gate stays here because it is this call site's contract, not the
+/// resolver's — stage 4 answers internal chats too (D-097), and callers of `kept_to` mean D-098.
+pub fn kept_to(conn: &Connection, account: &str, channel: &str) -> anyhow::Result<Vec<String>> {
+    let answer = crate::identity_load::answer(conn, account, crate::now_ms())?;
+    let resolved = match answer.chats.get(channel) {
+        Some(chat) if chat.kind == chorus_core::identity::access::ChannelKind::Thread => {
+            chat.thread_parent_channel.as_ref().and_then(|parent| answer.chats.get(parent))
+        }
+        chat => chat,
+    };
+    if !resolved.is_some_and(|chat| chat.space == chorus_core::identity::access::SpaceKind::Dm) {
+        return Ok(Vec::new());
+    }
+    Ok(chorus_core::identity::access::chat(&answer.config, &answer.counted, &answer.chats, channel, None).kept)
 }
 
 /// A chat with a member who is a subsystem (D-092) includes everyone inside them, recursively
