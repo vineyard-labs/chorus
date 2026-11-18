@@ -658,6 +658,14 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   drops the family. The metadata is emitted once, before the loop, and only when at least one
   volume has a value (an unknown answer stays a missing series with no metadata). Test:
   `metrics::disk_tests::the_disk_help_lines_are_written_once`, with a synthetic two-volume report.
+
+- A timed-out token fetch is a timed-out push (D1's second review, finding 7): `Fcm::send` builds its
+  HTTP client with the push timeout, and the OAuth token request runs under it; when that request
+  timed out the error was mapped to `Outcome::Failed`, so the push was recorded as a failure of the
+  endpoint and never counted in `chorus_push_timeouts_total` (F2's promise). The error chain is
+  checked for a `reqwest::Error` whose `is_timeout` is set, and answered `Outcome::Timeout`. Test:
+  `fcm::tests::a_token_request_that_times_out_is_a_timeout` - a listener that never answers the
+  token endpoint, with the module's own generated service account; it fails on the previous code.
  `tests/blobs.rs`'s partition proptest expects a duplicate of the
   every other duplicate is still `409`.
 - `welcome.read_only` (the queue's item 4; ENCRYPTION 9.1). One optional string on the welcome,
