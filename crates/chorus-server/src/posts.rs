@@ -232,7 +232,7 @@ fn activity_reaction_rows(conn: &Connection, viewer: &str, reference: bool) -> r
          FROM reaction r JOIN post t ON t.id = r.target_id JOIN member m ON m.id = r.member_id
          WHERE r.target_type = 'post' AND r.is_present AND t.account_id = ?1 AND t.deleted_at IS NULL
            AND m.account_id <> ?1
-         ORDER BY r.added_hlc DESC";
+         ORDER BY r.added_hlc DESC, r.target_id, r.emoji, r.member_id";
     // CROSS JOIN pins the order SQLite would otherwise reverse: the reader's posts first (they are
     // few), then each post's reactions by primary key. With plain JOIN the ORDER BY on added_hlc
     // makes it drive from `reaction` again, which is the old shape.
@@ -241,7 +241,7 @@ fn activity_reaction_rows(conn: &Connection, viewer: &str, reference: bool) -> r
          CROSS JOIN reaction r ON r.target_type = 'post' AND r.target_id = t.id AND r.is_present
          CROSS JOIN member m ON m.id = r.member_id AND m.account_id <> ?1
          WHERE t.account_id = ?1 AND t.deleted_at IS NULL
-         ORDER BY r.added_hlc DESC";
+         ORDER BY r.added_hlc DESC, r.target_id, r.emoji, r.member_id";
     let mut st = conn.prepare_cached(if reference { OLD } else { NEW })?;
     st.query_map([viewer], |r| {
         Ok((

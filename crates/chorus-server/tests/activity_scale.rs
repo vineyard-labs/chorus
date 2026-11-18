@@ -206,3 +206,33 @@ fn activity_reactions_cost_the_readers_posts_not_every_post() {
          {small_old:.3} ms before, {big_old:.3} ms after"
     );
 }
+
+/// Ties: reactions added in the same instant (the same clock reading) must come back in one fixed
+/// order, the same one from the old and the new query — `target_id`, `emoji`, `member_id`.
+#[test]
+fn tied_reaction_times_have_one_order_in_both_queries() {
+    let s = scene();
+    let (post, member) = (s.posts[0].clone(), s.rob.clone());
+    // the same added_hlc for several reactions, inserted directly so the clock cannot differ
+    for (emoji, who) in [("💜", &member), ("🔥", &member), ("💜", &s.wr)] {
+        s.w.c
+            .execute(
+                "INSERT OR REPLACE INTO reaction (target_type, target_id, emoji, member_id, added_hlc) \
+             VALUES ('post', ?1, ?2, ?3, '1790000000500:0:9')",
+                rusqlite::params![post, emoji, who],
+            )
+            .unwrap();
+    }
+    for viewer in [&s.a, &s.b, &s.c] {
+        let old = posts::activity_reaction_rows_reference(&s.w.c, viewer).unwrap();
+        let new = posts::activity_reaction_rows_of(&s.w.c, viewer).unwrap();
+        assert_eq!(old, new, "tied rows for {viewer}");
+        // within one hlc the order is the tie-breaker, ascending
+        let tied: Vec<&(String, String, String, String, Option<String>)> =
+            new.iter().filter(|r| r.4.as_deref() == Some("1790000000500:0:9")).collect();
+        let keys: Vec<(&str, &str, &str)> = tied.iter().map(|r| (r.0.as_str(), r.1.as_str(), r.2.as_str())).collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted, "ties are ordered by target, emoji, member");
+    }
+}
