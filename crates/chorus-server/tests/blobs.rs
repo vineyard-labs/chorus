@@ -165,7 +165,9 @@ async fn resume_range_and_stranger_denied() {
     let bob_put = |range: &str, body: &'static [u8]| {
         client.put(&url).bearer_auth("bob-token").header("content-range", range).body(body)
     };
-    assert_eq!(bob_put("bytes 6-12/13", b" chorus").send().await.unwrap().status(), 403, "not bob's upload");
+    // Alice's upload is her own: Bob has none at offset 6, so this is a conflict, not a 403 that
+    // would tell him someone else is uploading these bytes (D1 review, finding 3)
+    assert_eq!(bob_put("bytes 6-12/13", b" chorus").send().await.unwrap().status(), 409, "not bob's upload");
     let r = put("bytes 6-12/13", b" chorus").send().await.unwrap();
     assert_eq!(r.status(), 201);
     // Someone else's file answers like a new upload, so a PUT says nothing about what the server

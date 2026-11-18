@@ -615,6 +615,21 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   duplicate unchanged; it fails on the previous code). The counter-delta tests in that file now take
   turns under one lock - the counters are process-wide and the tests run in parallel, so one
   test's traffic cannot land in another's window.
+
+- In-progress uploads are per account (D1's second review, finding 3): `blob` is shared by hash once
+  a file is complete (D-119), but two accounts may be sending the same bytes at once and each needs
+  its own row, part file, offset and reservation. A new `blob_upload(hash, account_id)` table holds
+  the unfinished ones (migration 0030 - a provisional number for the orchestrator), the part is
+  `<hash>.<account>.part`, the claim is per (hash, account), `reserved` and the 16-upload cap count
+  that table, and `head_blob` shows only the caller's own upload. Promotion writes the `blob` row
+  for the first account to finish; a later account sending the same verified bytes becomes a
+  `blob_holder` of that file instead of a second copy, so it may name the hash and is charged its
+  size (D-167 finding 1). `may_name` reads `blob`, so another account's unfinished upload is "not
+  there yet" and its ops are not held `blob_pending` on account of it. Test:
+  `tests/operator.rs::an_unfinished_upload_is_per_account` (Alice one chunk, Bob the whole file,
+  Alice finishing into a holder of it; it fails on the old shared-row code with 403 for Bob). Rows
+  left incomplete in `blob` by an upgrade are deleted by the migration: an unfinished upload is not
+  stored data, and the client re-sends it.
  `tests/blobs.rs`'s partition proptest expects a duplicate of the
   every other duplicate is still `409`.
 - `welcome.read_only` (the queue's item 4; ENCRYPTION 9.1). One optional string on the welcome,

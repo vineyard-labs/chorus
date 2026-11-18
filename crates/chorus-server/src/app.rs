@@ -168,9 +168,10 @@ pub struct Shared {
     stop: tokio::sync::watch::Sender<bool>,
     /// Export bundles building at once, server-wide (export_job.rs).
     export_slots: Arc<tokio::sync::Semaphore>,
-    /// Blob hashes with an upload in progress (blobs.rs): one request per hash between its first
-    /// writer phase and its last, so two requests cannot write the same part file (D-167 finding 3).
-    pub(crate) open_uploads: Mutex<std::collections::HashSet<String>>,
+    /// Blob uploads in progress, by `(hash, account)` (blobs.rs): one request per account's upload of
+    /// a hash between its first writer phase and its last, so two requests cannot write the same part
+    /// file (D-167 finding 3; per account since D1's second review, finding 3).
+    pub(crate) open_uploads: Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 pub type AppState = Arc<Shared>;

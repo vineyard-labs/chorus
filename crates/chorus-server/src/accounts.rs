@@ -164,13 +164,14 @@ pub fn fits(conn: &Connection, cfg: &crate::config::Config, account: &str, add: 
     Ok(used.saturating_add(add) <= limit)
 }
 
-/// The declared bytes of the account's uploads in progress (incomplete files), minus `except` when
-/// the caller is about to complete that one. They are on the disk, so they count against the quota:
-/// otherwise an account could start any number of uploads, never finish them, and fill the volume
-/// while `usage` reports nothing stored (D-167 finding 4).
+/// The declared bytes of the account's uploads in progress, minus `except` when the caller is about
+/// to complete that one. They are on the disk, so they count against the quota: otherwise an account
+/// could start any number of uploads, never finish them, and fill the volume while `usage` reports
+/// nothing stored (D-167 finding 4). Uploads in progress are per account (`blob_upload`), so one
+/// account's unfinished file of a hash does not count against another's (D1 review, finding 3).
 pub fn reserved(conn: &Connection, account: &str, except: Option<&str>) -> anyhow::Result<u64> {
     let bytes: i64 = conn.query_row(
-        "SELECT coalesce(sum(size), 0) FROM blob WHERE is_complete = 0 AND uploaded_by = ?1
+        "SELECT coalesce(sum(size), 0) FROM blob_upload WHERE account_id = ?1
          AND hash <> coalesce(?2, '')",
         params![account, except],
         |r| r.get(0),

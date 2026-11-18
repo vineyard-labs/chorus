@@ -363,15 +363,13 @@ async fn a_continuation_renews_an_uploads_expiry() {
     assert_eq!(send(0).await.status(), 202);
     let now = chorus_server::now_ms();
     let old = now - blobs::UPLOAD_TTL_MS - 1;
-    s.conn().execute("UPDATE blob SET stored_at = ?2 WHERE hash = ?1", params![name, old]).unwrap();
+    s.conn().execute("UPDATE blob_upload SET stored_at = ?2 WHERE hash = ?1", params![name, old]).unwrap();
     assert_eq!(send(step).await.status(), 202, "the second chunk arrives long after the first");
 
     let swept = blobs::expire_uploads(&s.conn(), &s.state.cfg, chorus_server::now_ms(), blobs::UPLOAD_TTL_MS).unwrap();
     assert_eq!(swept, 0, "the last chunk renewed the clock");
-    let rows: i64 = s
-        .conn()
-        .query_row("SELECT count(*) FROM blob WHERE hash = ?1 AND is_complete = 0", [&name], |r| r.get(0))
-        .unwrap();
+    let rows: i64 =
+        s.conn().query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&name], |r| r.get(0)).unwrap();
     assert_eq!(rows, 1, "still resumable");
 
     // a third chunk, the whole file: it completes rather than expiring
@@ -405,6 +403,73 @@ async fn incomplete_uploads_per_account_are_capped() {
     s.state.shutdown();
 }
 
+/// D1's second review (finding 3): an upload in progress belongs to one account. Alice's
+/// half-finished upload of a hash must not refuse Bob's upload of the same bytes, hide the file from
+/// him, or lock his request out through the per-hash claim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unfinished_upload_is_per_account() {
+    let s = Server::new(quota_config(0)).await;
+    let client = reqwest::Client::new();
+    let bytes = content(64 * 1024);
+    let name = hash(&bytes);
+    let url = format!("{}/blobs/{name}", s.base);
+    // Alice starts and stops: one chunk of a 64 KiB file, incomplete
+    let first = client
+        .put(&url)
+        .bearer_auth(ALICE_TOKEN)
+        .header("content-range", format!("bytes 0-4095/{}", bytes.len()))
+        .header("content-type", "application/octet-stream")
+        .body(bytes[..4096].to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 202);
+
+    // Bob sends the same bytes in full: her open upload is not his
+    assert_eq!(
+        upload(&client, &s.base, BOB_TOKEN, &bytes).await.status(),
+        201,
+        "Bob's upload is not blocked by Alice's"
+    );
+    let stored: i64 = s
+        .conn()
+        .query_row("SELECT count(*) FROM blob WHERE hash = ?1 AND is_complete = 1", [&name], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, 1, "the file is stored, once");
+    let alices: i64 = s
+        .conn()
+        .query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![name, ALICE], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(alices, 1, "her upload is still hers, and still unfinished");
+
+    // She finishes it: the same bytes are stored already, so she holds them rather than storing twice
+    let rest = client
+        .put(&url)
+        .bearer_auth(ALICE_TOKEN)
+        .header("content-range", format!("bytes 4096-{}/{}", bytes.len() - 1, bytes.len()))
+        .header("content-type", "application/octet-stream")
+        .body(bytes[4096..].to_vec())
+        .send()
+        .await
+        .unwrap();
+    let status = rest.status();
+    assert_eq!(status, 201, "{}", rest.text().await.unwrap());
+    let holders: i64 = s
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM blob_holder WHERE hash = ?1 AND account_id = ?2 AND is_complete = 1",
+            params![name, ALICE],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(holders, 1, "a proof of the bytes Bob stored");
+    let files: i64 = s.conn().query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&name], |r| r.get(0)).unwrap();
+    assert_eq!(files, 1, "still one stored file (D-119)");
+    s.state.shutdown();
+}
+
 /// Sol's finding 7: an abandoned `.part` that cannot be removed keeps its row (and its
 /// reservation), because expiry only walks rows - dropping it would forget the bytes on the disk.
 /// The next sweep removes both once the file can go.
@@ -415,9 +480,9 @@ async fn an_abandoned_upload_whose_part_cannot_be_removed_is_retried() {
     let total = 128 * 1024;
     assert_eq!(first_chunk(&client, &s.base, ALICE_TOKEN, total, 7).await.status(), 202);
     let name = hash(b"an unfinished file 7");
-    let part = s.state.cfg.blob_dir().join(&name[..2]).join(&name[2..4]).join(format!("{name}.part"));
+    let part = s.state.cfg.blob_dir().join(&name[..2]).join(&name[2..4]).join(format!("{name}.alice.part"));
     let old = chorus_server::now_ms() - blobs::UPLOAD_TTL_MS - 1;
-    s.conn().execute("UPDATE blob SET stored_at = ?2 WHERE hash = ?1", params![name, old]).unwrap();
+    s.conn().execute("UPDATE blob_upload SET stored_at = ?2 WHERE hash = ?1", params![name, old]).unwrap();
 
     // a part that cannot be unlinked, the way a held file cannot: the path is a non-empty directory
     std::fs::remove_file(&part).unwrap();
@@ -425,10 +490,10 @@ async fn an_abandoned_upload_whose_part_cannot_be_removed_is_retried() {
     std::fs::write(part.join("held"), b"still here").unwrap();
     let swept = blobs::expire_uploads(&s.conn(), &s.state.cfg, chorus_server::now_ms(), blobs::UPLOAD_TTL_MS).unwrap();
     assert_eq!(swept, 1, "the row was looked at");
-    let rows: i64 = s.conn().query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&name], |r| r.get(0)).unwrap();
+    let rows: i64 =
+        s.conn().query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&name], |r| r.get(0)).unwrap();
     assert_eq!(rows, 1, "the row stays while the bytes are there");
-    let reserved: i64 =
-        s.conn().query_row("SELECT coalesce(sum(size),0) FROM blob WHERE is_complete = 0", [], |r| r.get(0)).unwrap();
+    let reserved: i64 = s.conn().query_row("SELECT coalesce(sum(size),0) FROM blob_upload", [], |r| r.get(0)).unwrap();
     assert_eq!(reserved, total as i64, "and its reservation");
 
     // released: the next sweep removes the file and the row
@@ -437,7 +502,8 @@ async fn an_abandoned_upload_whose_part_cannot_be_removed_is_retried() {
     let swept = blobs::expire_uploads(&s.conn(), &s.state.cfg, chorus_server::now_ms(), blobs::UPLOAD_TTL_MS).unwrap();
     assert_eq!(swept, 1);
     assert!(!part.exists(), "the part file is gone");
-    let rows: i64 = s.conn().query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&name], |r| r.get(0)).unwrap();
+    let rows: i64 =
+        s.conn().query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&name], |r| r.get(0)).unwrap();
     assert_eq!(rows, 0, "and so is the row");
     s.state.shutdown();
 }

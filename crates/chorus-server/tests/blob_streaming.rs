@@ -151,7 +151,7 @@ async fn a_read_answers_while_a_large_upload_is_being_hashed() {
         })
     };
     // the bytes are on disk (so the upload is now hashing them), and a read still answers
-    let part = s.data.join("blobs").join(&digest[..2]).join(&digest[2..4]).join(format!("{digest}.part"));
+    let part = s.data.join("blobs").join(&digest[..2]).join(&digest[2..4]).join(format!("{digest}.alice.part"));
     let started = std::time::Instant::now();
     while part.metadata().map(|m| m.len()).unwrap_or(0) < bytes.len() as u64 {
         assert!(started.elapsed() < std::time::Duration::from_secs(60), "the bytes never reached the disk");
@@ -225,7 +225,7 @@ async fn a_write_answers_while_a_large_upload_is_being_hashed() {
         })
     };
     // the bytes are on disk, so the upload is hashing them - and a write still answers
-    let part = s.data.join("blobs").join(&digest[..2]).join(&digest[2..4]).join(format!("{digest}.part"));
+    let part = s.data.join("blobs").join(&digest[..2]).join(&digest[2..4]).join(format!("{digest}.alice.part"));
     let started = std::time::Instant::now();
     while part.metadata().map(|m| m.len()).unwrap_or(0) < bytes.len() as u64 {
         assert!(started.elapsed() < std::time::Duration::from_secs(60), "the bytes never reached the disk");
@@ -312,7 +312,7 @@ async fn two_requests_for_one_upload_do_not_interleave() {
                 .as_u16()
         })
     };
-    let part = s.data.join("blobs").join(&digest[..2]).join(&digest[2..4]).join(format!("{digest}.part"));
+    let part = s.data.join("blobs").join(&digest[..2]).join(&digest[2..4]).join(format!("{digest}.alice.part"));
     let started = std::time::Instant::now();
     while part.metadata().map(|m| m.len()).unwrap_or(0) < bytes.len() as u64 {
         assert!(started.elapsed() < std::time::Duration::from_secs(60), "the bytes never reached the disk");
@@ -361,15 +361,15 @@ async fn an_upload_whose_part_is_already_full_can_start_again() {
     let bytes = content(9 * 1024 * 1024 + 7);
     let digest = hash(&bytes);
     // what a crash between the last write and the rename leaves: every byte on disk, no completion
-    let part = s.data.join("blobs").join(&digest[..2]).join(&digest[2..4]).join(format!("{digest}.part"));
+    let part = s.data.join("blobs").join(&digest[..2]).join(&digest[2..4]).join(format!("{digest}.alice.part"));
     std::fs::create_dir_all(part.parent().unwrap()).unwrap();
     std::fs::write(&part, &bytes).unwrap();
     s.state
         .db
         .write(chorus_server::metrics::Class::Notifier)
         .execute(
-            "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
-             VALUES (?1,?2,?3,0,'alice',?2,0)",
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+             VALUES (?1,'alice',?2,?3,?2,0)",
             rusqlite::params![digest, bytes.len() as i64, MIME],
         )
         .unwrap();

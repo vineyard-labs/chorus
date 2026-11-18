@@ -234,8 +234,10 @@ chorus-server migrate                   # run pending schema migrations (also au
   (`blob(uploaded_by, is_complete)`, `blob(is_complete, stored_at)`). A chunk takes the writer twice
   - to check who may write and claim the range, and to settle the finished file - and **never**
   across the bytes, the `fsync` or the hash, so a 100 MB upload cannot hold up pushes, sends or
-  sign-ins; one request per blob hash is allowed between those two moments, and a second gets the
-  retryable `409 upload_offset_conflict`.
+  sign-ins; one request per account's upload of a blob hash is allowed between those two moments,
+  and a second gets the retryable `409 upload_offset_conflict`. In-progress uploads are per account
+  (`blob_upload`; the part is `<hash>.<account>.part`), so two accounts may send the same bytes at
+  once; the first finished upload becomes the shared file and a later one becomes a proof of it.
 
 - **Disk alarm** (D-167). `[server] disk_alarm_gb` (default 5; gibibytes; 0 turns it off) is the  free-space floor for two volumes: the one holding `data_dir` (database, blobs, export work) and
   the one holding the backups directory. `/metrics` carries `chorus_disk_free_bytes{volume="data"|
