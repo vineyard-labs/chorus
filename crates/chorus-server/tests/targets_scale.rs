@@ -75,6 +75,7 @@ fn generated_worlds_return_exactly_the_old_directory() {
         let mut w = World::new();
         let accounts: Vec<String> =
             (0..3).map(|i| w.account(if i == 0 { "system" } else { "person" }, &format!("t{i}"))).collect();
+        let mut members: Vec<Vec<String>> = Vec::new();
         for (i, a) in accounts.iter().enumerate() {
             let n = 1 + rng.below(3) as usize;
             let list: Vec<String> = (0..n).map(|m| w.member(a, &format!("m{i}{m}"))).collect();
@@ -86,11 +87,18 @@ fn generated_worlds_return_exactly_the_old_directory() {
                     3 => "friends",
                     _ => "following",
                 };
-                w.visible(a, m, json!({"mode": mode}), json!({}));
+                let parts = match rng.below(4) {
+                    0 => json!({}),
+                    1 => json!({"name": {"mode": "server"}, "pronouns": {"mode": "followers"}}),
+                    2 => json!({"banner": {"mode": "friends"}, "description": {"mode": "private"}}),
+                    _ => json!({"pronouns": {"mode": "private"}, "banner": {"mode": "following"}}),
+                };
+                w.visible(a, m, json!({"mode": mode}), parts);
                 if i == 0 && n > 1 && rng.chance(15) {
                     w.archive(a, m);
                 }
             }
+            members.push(list);
         }
         for i in 0..accounts.len() {
             for j in 0..accounts.len() {
@@ -100,9 +108,46 @@ fn generated_worlds_return_exactly_the_old_directory() {
             }
         }
         if rng.chance(60) {
-            let b = w.bucket(&accounts[0], "close", json!({}));
+            let b = w.bucket(&accounts[0], "close", json!({"levels": ["front"]}));
             let who = &accounts[1 + rng.below(accounts.len() as u64 - 1) as usize];
             w.bucket_assign(&accounts[0], &b, who);
+            // one of the owner's members is open to that bucket alone
+            if !members[0].is_empty() {
+                let m = members[0][rng.below(members[0].len() as u64) as usize].clone();
+                let o = accounts[0].clone();
+                w.visible(&o, &m, json!({"mode": "buckets", "bucket_ids": [b]}), json!({}));
+            }
+        }
+        // varied Members-list settings: pills off / first / all, sometimes a chosen role field
+        if rng.chance(50) {
+            let pills = ["off", "first", "all"][rng.below(3) as usize];
+            let mut view = json!({"pills": pills});
+            if pills != "off" && rng.chance(50) {
+                view["role_field"] = json!("role1");
+            }
+            w.pref(&accounts[0], "members.view", view);
+        }
+        // a role field with a random type and default audience, and a value for one member
+        if !members[0].is_empty() {
+            let kind = ["multi_select", "select", "text"][rng.below(3) as usize];
+            let audience =
+                ["{\"mode\":\"server\"}", "{\"mode\":\"private\"}", "{\"mode\":\"followers\"}"][rng.below(3) as usize];
+            w.c.execute(
+                "INSERT OR REPLACE INTO field_def (id, account_id, name, type, default_visibility, sort_key, clocks) \
+                 VALUES ('role1', ?1, 'Role', ?2, ?3, '', '{}')",
+                rusqlite::params![accounts[0], kind, audience],
+            )
+            .unwrap();
+            let value = match rng.below(3) {
+                0 => "[\"Admin\",\"Host\"]".to_string(),
+                1 => "\"Admin\"".to_string(),
+                _ => "\"Admin, Host\"".to_string(),
+            };
+            w.c.execute(
+                "INSERT OR REPLACE INTO field_value (member_id, field_id, value, hlc) VALUES (?1, 'role1', ?2, '1:0:1')",
+                rusqlite::params![members[0][0], value],
+            )
+            .unwrap();
         }
         if rng.chance(50) {
             w.pref(&accounts[0], "members.view", json!({"pills": if rng.chance(50) { "first" } else { "all" }}));
