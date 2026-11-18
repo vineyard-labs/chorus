@@ -436,6 +436,12 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                     break;
                 }
             }
+            // Whatever is still queued belongs to nobody now (the client went away, or a send
+            // failed). Release its counts: a socket waiting in `Drain` watches them, and without
+            // this it could wait for ever for an item no writer will ever take (Ha2/Hb4).
+            while let Ok(queued) = rx.try_recv() {
+                queued.discard(&counters);
+            }
             sink
         })
     };
@@ -690,14 +696,89 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
             Ok(SocketStep::Again) => resume = true,
             Ok(SocketStep::Drain) => {
                 // Let the writer task clear what is queued before the next segment is staged: a
-                // slow device then costs its own time and one segment of spool, nothing else.
+                // slow device then costs its own time and one segment of spool, nothing else. Wait
+                // on what can change that - a release, a frame (a close or a disconnect), an
+                // overflow, an eviction - and on the writer ending: a writer that goes away with
+                // items still queued releases them, and a wait that only watched `progress` could
+                // outlive it for ever (Ha2/Hb4).
                 let mut progress = queue.progress();
                 let bound = queue.max_bytes();
                 let room = if bound == 0 { 0 } else { bound.saturating_sub(super::paged::MEMORY_PREFIX) };
-                while queue.paged_outstanding() > 0 || queue.queued_bytes() > room {
-                    if progress.changed().await.is_err() {
+                let close = session.close.clone();
+                loop {
+                    if gone.load(Relaxed) || queue.closed() {
                         break;
                     }
+                    if queue.paged_outstanding() == 0 && queue.queued_bytes() <= room {
+                        break;
+                    }
+                    tokio::select! {
+                        changed = progress.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                        next = stream.next() => match next {
+                            Some(Ok(ref msg @ Message::Text(ref text))) => {
+                                if limits.frames_per_second > 0.0
+                                    && budget
+                                        .take(limits.frame_burst, limits.frames_per_second, std::time::Instant::now())
+                                        .is_err()
+                                {
+                                    send(
+                                        &queue,
+                                        Frame::Error {
+                                            code: "rate_limited".into(),
+                                            message: "too many frames; slow down".into(),
+                                        },
+                                    );
+                                    gone.store(true, Relaxed);
+                                    break;
+                                }
+                                buffered_bytes += text.len();
+                                buffered.push_back(msg.clone());
+                                if buffered.len() > BUFFERED_FRAMES || buffered_bytes > BUFFERED_BYTES {
+                                    send(
+                                        &queue,
+                                        Frame::Error {
+                                            code: "rate_limited".into(),
+                                            message: "too many frames sent while the socket was busy".into(),
+                                        },
+                                    );
+                                    gone.store(true, Relaxed);
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Close(_))) => {
+                                gone.store(true, Relaxed);
+                                break;
+                            }
+                            Some(Ok(_)) => {}
+                            _ => {
+                                gone.store(true, Relaxed);
+                                break;
+                            }
+                        },
+                        () = queue.overflow() => {
+                            queue.closing(Frame::Error {
+                                code: "slow_consumer".into(),
+                                message: "this device is not keeping up; reconnect and catch up".into(),
+                            });
+                            gone.store(true, Relaxed);
+                            break;
+                        }
+                        () = close.notified() => {
+                            queue.closing(Frame::Error {
+                                code: "too_many_connections".into(),
+                                message: "too many open connections for this account; closing the oldest".into(),
+                            });
+                            gone.store(true, Relaxed);
+                            break;
+                        }
+                    }
+                }
+                if gone.load(Relaxed) {
+                    break;
                 }
                 resume = true;
             }
@@ -1891,13 +1972,19 @@ mod tests {
 
     /// A real listener with the real router, one enrolled system device, and its token and id.
     async fn socket_server() -> (AppState, String, String, String) {
+        socket_server_with(|_| {}).await
+    }
+
+    async fn socket_server_with(adjust: impl FnOnce(&mut Config)) -> (AppState, String, String, String) {
         use base64::Engine as _;
         use p256::pkcs8::EncodePublicKey as _;
         let mut conn = crate::db::open_memory().unwrap();
         crate::db::migrate(&mut conn).unwrap();
         crate::db::set_meta(&conn, "instance_id", "test").unwrap();
         crate::db::set_meta(&conn, "epoch", "1").unwrap();
-        let s = Shared::new(conn, Config::default()).unwrap();
+        let mut cfg = Config::default();
+        adjust(&mut cfg);
+        let s = Shared::new(conn, cfg).unwrap();
         let (token, device) = {
             let mut conn = s.db.write(Class::Other);
             let code = crate::auth::create_invite(
@@ -2029,6 +2116,149 @@ mod tests {
         drop(held);
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(s.peers.lock().unwrap().len(), 0, "nothing of it was registered");
+        s.shutdown();
+    }
+
+    /// Ha2/Hb4: a socket waiting in `Drain` must notice that its client went away or that its
+    /// writer ended, and the writer must release what is still queued when it goes; otherwise the
+    /// wait outlives the socket and keeps its `Signed` slot for ever. Here a pull's paged segment
+    /// is blocked in the writer and a second item is queued behind it, so the writer's failure
+    /// releases only the prefix: a wait that watched `progress` alone would keep waiting forever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_disappears_during_drain_is_torn_down() {
+        use futures_util::{SinkExt, StreamExt};
+        let dir = crate::app::TestDir::new("drain-close");
+        let (s, base, token, device) = socket_server_with(|cfg| {
+            cfg.server.data_dir = dir.path().to_path_buf();
+            // room 0: any queued byte (a paged prefix is charged 64) makes `advance` drain, and
+            // one page per segment keeps the queue busy while the client reads nothing.
+            cfg.server.sync_queue_bytes = 0;
+            cfg.server.sync_catchup_pages = 1;
+        })
+        .await;
+        let account: String = {
+            let conn = s.db.read(Class::Other);
+            conn.query_row("SELECT account_id FROM device WHERE id=?1", [&device], |r| r.get(0)).unwrap()
+        };
+        // A small history, so the hello's own catch-up completes and the socket is registered.
+        {
+            let conn = s.db.write(Class::Ingest);
+            let now = now_ms();
+            ingest::grant(&conn, &account, &scope(10)).unwrap();
+            ingest::server_op(
+                &conn,
+                &account,
+                "space.create",
+                &scope(10),
+                Some(&id(10)),
+                json!({"name": "Club", "kind": "shared"}),
+                now,
+            )
+            .unwrap();
+            ingest::server_op(
+                &conn,
+                &account,
+                "channel.create",
+                &scope(10),
+                Some(&id(20)),
+                json!({"space_id": id(10), "kind": "text", "name": "chat"}),
+                now,
+            )
+            .unwrap();
+            ingest::server_op(
+                &conn,
+                &account,
+                "message.send",
+                &scope(10),
+                Some(&id(30)),
+                json!({"channel_id": id(20), "text": "hello", "entities": []}),
+                now,
+            )
+            .unwrap();
+        }
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
+        // Read the hello's frames until it is registered as a peer.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !s.peers.lock().unwrap().by_device.contains_key(&device) {
+            match tokio::time::timeout_at(deadline, ws.next()).await {
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_)))) => {}
+                other => panic!("the hello did not finish: {other:?}"),
+            }
+        }
+        // A history worth many segments, inserted raw: the pull only has to read and page it.
+        {
+            let conn = s.db.write(Class::Ingest);
+            conn.execute_batch("SAVEPOINT pull_drain").unwrap();
+            for n in 0..8000u64 {
+                let mut op = Op {
+                    id: new_id(n + 900_000, [246; 10]),
+                    kind: "message.send".into(),
+                    v: 1,
+                    scope: scope(10),
+                    entity_id: Some(new_id(n + 800_000, [247; 10])),
+                    hlc: Hlc::new(n + 10, 0, 1),
+                    device_at: (n + 10) as i64,
+                    tz_offset_min: 0,
+                    mono: None,
+                    boot_id: None,
+                    time_source: TimeSource::Auto,
+                    seen_seq: 0,
+                    member_id: None,
+                    payload: json!({"channel_id": id(20), "text": "x".repeat(1024), "entities": []}),
+                    seq: None,
+                    account_id: Some(account.clone()),
+                    device_id: Some(device.clone()),
+                    occurred_at: Some((n + 10) as i64),
+                    received_at: Some((n + 10) as i64),
+                };
+                op.seq = Some(oplog::insert(&conn, &op, false, false).unwrap());
+            }
+            conn.execute_batch("RELEASE pull_drain").unwrap();
+        }
+        // The pull: from here the client reads nothing, so the writer blocks on its first paged
+        // segment and the socket waits in `Drain`.
+        let pull = Frame::Pull { scope: scope(10), after: 0 };
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(serde_json::to_string(&pull).unwrap().into()))
+            .await
+            .unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            let stuck = s.queues.lock().unwrap().values().any(|q| q.paged_outstanding() > 0);
+            if stuck {
+                // Still in hand once the socket buffers had time to absorb what was already
+                // written: the writer is blocked on a segment, so anything queued now stays queued.
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                if s.queues.lock().unwrap().values().any(|q| q.paged_outstanding() > 0) {
+                    break;
+                }
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(15),
+                "the writer never got stuck on the pull's segment"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // One small item behind the blocked prefix. The writer's failure releases only the prefix,
+        // so a wait that watches `progress` alone keeps waiting on this one.
+        let queue =
+            s.queues.lock().unwrap().values().find(|q| q.paged_outstanding() > 0).cloned().expect("the pull's queue");
+        assert!(queue.ops(Frame::Pong { server_time: 0 }, 1, 4096), "a frame behind the prefix");
+        let signed = || -> usize { s.sockets().by_account.values().map(Vec::len).sum() };
+        assert!(signed() > 0, "the socket is signed in while it catches up");
+        drop(ws); // the client goes away without a close frame
+        let start = std::time::Instant::now();
+        loop {
+            if signed() == 0 {
+                break;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "a socket waiting in Drain was never torn down"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(s.peers.lock().unwrap().len(), 0, "nothing is left registered");
         s.shutdown();
     }
 

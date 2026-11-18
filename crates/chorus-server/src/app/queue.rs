@@ -252,6 +252,12 @@ impl Queued {
         let held = counters.clone();
         (self.item, move || Counters::release(&held, bytes, ops, paged))
     }
+
+    /// Give back what a queued item was charged without delivering it: the writer has gone and
+    /// nobody else holds these counts (`run_socket`'s drain wait watches them).
+    pub(super) fn discard(self, counters: &Arc<Counters>) {
+        Counters::release(counters, self.bytes, self.ops, self.paged);
+    }
 }
 
 impl Counters {

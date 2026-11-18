@@ -306,6 +306,19 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   additive; they shared one gate run).
 
 
+- G3b 5c.5 (N3 reviews, Ha2/Hb4): **the Drain wait sees the socket die, and the writer releases
+  what it leaves behind.** `SocketStep::Drain` awaited `progress.changed()` alone, so a client that
+  went away, a close notify, an eviction or an overflow were not seen; and a writer that exited
+  with items still queued (a failed send) simply dropped their counts, so the wait could never end
+  while `run_socket` held the `Signed` slot and the queue. The wait is now a `select!` over
+  progress, the stream (pipelined text frames are kept, bounded, exactly as the dispatch loop
+  does), overflow and the close notify, and it re-checks `gone`/`queue.closed()` at the top; the
+  writer releases every item left in its channel when it exits (`Queued::discard`), so the counts a
+  waiter watches do reach zero. Test:
+  `app::sync::tests::a_client_that_disappears_during_drain_is_torn_down` — a pull's paged segment
+  blocked in the writer, one item queued behind it, the client dropped: on the parent (`55f6fc34`,
+  with the old wait and no release) the `Signed` slot is still held after 10 s; now the socket is
+  gone in well under a second.
 - G3b 5c.4 (N3 reviews, S3/Ha3): **the spool gauges are charged and released exactly once.** The
   bytes migrated out of memory when a prefix spilled were never added to the byte gauge, and
   `Prefix::deliver`/`frames` take the file, so `Drop` (which checked `file.is_some()`) skipped both
