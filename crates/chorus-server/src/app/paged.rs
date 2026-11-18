@@ -42,6 +42,9 @@ pub(super) const MAX_DISCARDS: usize = 8;
 pub(crate) struct SpoolStats {
     slots: std::sync::Arc<tokio::sync::Semaphore>,
     permits_in_use: std::sync::atomic::AtomicUsize,
+    /// Catch-up pages currently spooled to unlinked files, and their bytes, server-wide.
+    files: AtomicU64,
+    bytes: AtomicU64,
 }
 
 impl SpoolStats {
@@ -51,6 +54,8 @@ impl SpoolStats {
         Self {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(permits)),
             permits_in_use: std::sync::atomic::AtomicUsize::new(0),
+            files: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
         }
     }
 
@@ -60,6 +65,11 @@ impl SpoolStats {
 
     pub(super) fn permits_in_use(&self) -> usize {
         self.permits_in_use.load(Relaxed)
+    }
+
+    /// (files, bytes) spooled right now.
+    pub(super) fn get(&self) -> (u64, u64) {
+        (self.files.load(Relaxed), self.bytes.load(Relaxed))
     }
 }
 
@@ -85,14 +95,7 @@ impl Drop for SpoolPermit {
     }
 }
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
-/// Catch-up bytes currently spooled to disk, and the open spool files, for `/metrics` (H-2).
-static SPOOLED_FILES: AtomicU64 = AtomicU64::new(0);
-static SPOOLED_BYTES: AtomicU64 = AtomicU64::new(0);
-
-/// What every staged or published catch-up prefix holds right now: (files, bytes).
-pub(crate) fn spooled() -> (u64, u64) {
-    (SPOOLED_FILES.load(Relaxed), SPOOLED_BYTES.load(Relaxed))
-}
+// ─── spooled prefixes ────────────────────────────────────────────────────────
 
 /// Already serialized pages. Large prefixes spill into an unlinked file rather than retaining the
 /// entire replica as typed ops. The socket drains this single FIFO item before live frames.
@@ -107,14 +110,32 @@ pub(super) struct Prefix {
     /// The server-wide spool permit this prefix holds while it has a file (taken from the catch-up
     /// when it spills; dropped with the prefix, after delivery or a drop).
     spool_permit: Option<SpoolPermit>,
+    /// The state whose spool gauges this prefix is counted in, once it has a file. Kept apart from
+    /// `file` so delivery (`file.take()`) cannot make `Drop` skip the decrement (N3 S3/Ha3).
+    spool_stats: Option<std::sync::Arc<SpoolStats>>,
 }
 
 impl Prefix {
     fn new() -> Self {
-        Self { memory: Vec::new(), file: None, bytes: 0, spooled: 0, records: 0, ops: 0, spool_permit: None }
+        Self {
+            memory: Vec::new(),
+            file: None,
+            bytes: 0,
+            spooled: 0,
+            records: 0,
+            ops: 0,
+            spool_permit: None,
+            spool_stats: None,
+        }
     }
 
-    fn push(&mut self, dir: &std::path::Path, frame: Frame, spool: &mut Option<SpoolPermit>) -> anyhow::Result<()> {
+    fn push(
+        &mut self,
+        dir: &std::path::Path,
+        frame: Frame,
+        spool: &mut Option<SpoolPermit>,
+        stats: &std::sync::Arc<SpoolStats>,
+    ) -> anyhow::Result<()> {
         let ops = match &frame {
             Frame::Ops { ops, .. } => ops.len(),
             _ => 0,
@@ -134,16 +155,22 @@ impl Prefix {
             }
             self.file = Some(file);
             self.spool_permit = spool.take();
-            SPOOLED_FILES.fetch_add(1, Relaxed);
+            self.spool_stats = Some(stats.clone());
+            stats.files.fetch_add(1, Relaxed);
             for old in self.memory.drain(..) {
                 write_record(self.file.as_mut().unwrap(), &old)?;
                 self.spooled += old.len() as u64;
+                // The records migrated from memory are spooled now too, and were never charged to
+                // the byte gauge while resident (S3/Ha3).
+                stats.bytes.fetch_add(old.len() as u64, Relaxed);
             }
         }
         if let Some(file) = &mut self.file {
             write_record(file, &text)?;
             self.spooled += text.len() as u64;
-            SPOOLED_BYTES.fetch_add(text.len() as u64, Relaxed);
+            if let Some(stats) = &self.spool_stats {
+                stats.bytes.fetch_add(text.len() as u64, Relaxed);
+            }
         } else {
             self.memory.push(text.clone());
         }
@@ -215,9 +242,13 @@ impl Prefix {
 
 impl Drop for Prefix {
     fn drop(&mut self) {
-        if self.file.is_some() {
-            SPOOLED_FILES.fetch_sub(1, Relaxed);
-            SPOOLED_BYTES.fetch_sub(self.spooled, Relaxed);
+        // Counted from the moment the file was created, and released exactly once here - however
+        // the prefix ended: delivered (`deliver`/`frames` take the file), dropped undelivered, or
+        // the socket went away. The flag is `spool_stats`, not `file`, precisely because delivery
+        // clears `file` first (S3/Ha3).
+        if let Some(stats) = &self.spool_stats {
+            stats.files.fetch_sub(1, Relaxed);
+            let _ = stats.bytes.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(self.spooled)));
         }
     }
 }
@@ -391,6 +422,7 @@ pub(super) fn stage(s: &AppState, c: &mut Catchup, pages: usize, cancel: impl Fn
                     &s.cfg.server.data_dir,
                     Frame::Ops { scope: scope.clone(), ops: visible, to: last },
                     &mut c.spool,
+                    &s.spools,
                 )?;
             }
             cursor = last;
@@ -538,6 +570,7 @@ fn handoff(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &queue::Queu
                 &s.cfg.server.data_dir,
                 Frame::Ops { scope: scope.clone(), ops: visible, to: last },
                 &mut c.spool,
+                &s.spools,
             )?;
         }
     }
@@ -547,6 +580,7 @@ fn handoff(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &queue::Queu
             &s.cfg.server.data_dir,
             Frame::Caught { scope: scope.clone(), to: *to, digest: *digest },
             &mut c.spool,
+            &s.spools,
         )?;
     }
     // A scope gained or lost since `Welcome`: the client pulls the one it gained and forgets the
@@ -555,7 +589,7 @@ fn handoff(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &queue::Queu
         let add: Vec<String> = c.access.iter().filter(|scope| !c.welcome.contains(scope)).cloned().collect();
         let remove: Vec<String> = c.welcome.iter().filter(|scope| !c.access.contains(scope)).cloned().collect();
         if !add.is_empty() || !remove.is_empty() {
-            c.segment.push(&s.cfg.server.data_dir, Frame::Scope { add, remove }, &mut c.spool)?;
+            c.segment.push(&s.cfg.server.data_dir, Frame::Scope { add, remove }, &mut c.spool, &s.spools)?;
         }
         c.welcome = c.access.clone();
     }
@@ -1326,5 +1360,36 @@ mod tests {
         assert_eq!(crate::digests::visibility_version(&conn).unwrap(), version);
         apply(&conn, 10, "message.send", id(91), json!({"channel_id":id(20),"text":"plain append"}));
         assert_eq!(crate::digests::visibility_version(&conn).unwrap(), version);
+    }
+
+    /// S3/Ha3: both spool gauges are charged when a prefix spills - the bytes migrated out of
+    /// memory too - and released exactly once however the prefix ends. Delivery takes the file
+    /// (`frames`), so a `file.is_some()` check would leak both gauges; a dropped prefix must not
+    /// subtract more than it charged. Per state, so a parallel test cannot skew the counts.
+    #[test]
+    fn spool_gauges_return_to_zero_on_delivery_and_on_drop() {
+        let fixture = Fixture::new();
+        let s = &fixture.s;
+        assert_eq!(s.spools.get(), (0, 0));
+        let mut spool = None;
+        let big = |n: usize| Frame::Error { code: "x".into(), message: format!("{}{n}", "y".repeat(40 * 1024)) };
+        // Delivered: `frames()` consumes the prefix after taking its file.
+        let mut p = Prefix::new();
+        for n in 0..3 {
+            p.push(fixture.dir.path(), big(n), &mut spool, &s.spools).unwrap();
+        }
+        assert_eq!(s.spools.get().0, 1, "one spool file is counted");
+        assert!(s.spools.get().1 > 64 * 1024, "the bytes written to it are counted, migrated ones too");
+        let frames = p.frames();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(s.spools.get(), (0, 0), "a delivered prefix releases both gauges");
+        // Dropped without delivery: a witness discard, a slow socket closed, a socket that goes.
+        let mut p = Prefix::new();
+        for n in 0..3 {
+            p.push(fixture.dir.path(), big(n), &mut spool, &s.spools).unwrap();
+        }
+        assert_eq!(s.spools.get().0, 1);
+        drop(p);
+        assert_eq!(s.spools.get(), (0, 0), "a dropped prefix releases both gauges");
     }
 }

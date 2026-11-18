@@ -822,6 +822,8 @@ async fn metrics_text(State(s): State<AppState>, headers: axum::http::HeaderMap)
                 queue_ops: sockets.iter().map(|q| q.queued_ops()).sum(),
                 snapshot_oldest_ms: s.db.oldest_snapshot_ms(),
                 spool_permits: s.spools.permits_in_use(),
+                spool_files: s.spools.get().0,
+                spool_bytes: s.spools.get().1,
                 db_bytes: size(db_path.clone()),
                 wal_bytes: size(db_path.with_extension("db-wal")),
                 op_count: crate::oplog::applied_count(&conn).map_err(ApiError::from)?,

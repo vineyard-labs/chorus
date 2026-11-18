@@ -306,6 +306,17 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   additive; they shared one gate run).
 
 
+- G3b 5c.4 (N3 reviews, S3/Ha3): **the spool gauges are charged and released exactly once.** The
+  bytes migrated out of memory when a prefix spilled were never added to the byte gauge, and
+  `Prefix::deliver`/`frames` take the file, so `Drop` (which checked `file.is_some()`) skipped both
+  decrements on every *delivered* prefix; an undelivered drop then subtracted the uncharged
+  migrated bytes (underflow). The gauges now live in `SpoolStats` (per state, beside the permit
+  semaphore), `push` charges every record written to the file (migrated ones included), and a
+  `spool_stats` field set at spill — not the file handle — drives the single decrement in `Drop`,
+  so delivery, a witness discard, a closed slow socket and a socket that goes away all return to
+  `(0, 0)`. `/metrics` reads the file/byte gauges from `Live` like the permit count. Test:
+  `app::paged::tests::spool_gauges_return_to_zero_on_delivery_and_on_drop` (with the old
+  `file.is_some()` rule it fails at `(1, 122994)` against `(0, 0)`).
 - G3b 5c.3 (N3 reviews, S2/H-2): **spooled segments hold a server-wide permit.** Each socket's
   spool outlives the catch-up lane, so many slow devices could hold one file each with nothing
   bounding the total. `Shared.spools` is a `paged::SpoolStats` (per state, not a process global):

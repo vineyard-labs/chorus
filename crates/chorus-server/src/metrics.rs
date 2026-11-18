@@ -266,6 +266,9 @@ pub struct Live {
     pub disk_free: Option<u64>,
     /// Catch-up spool permits held right now (server-wide; paged.rs).
     pub spool_permits: usize,
+    /// Catch-up pages spooled to unlinked files right now: files and bytes.
+    pub spool_files: u64,
+    pub spool_bytes: u64,
     /// Age of the oldest open bulk snapshot (a catch-up segment): while one is open the WAL
     /// cannot be checkpointed past it.
     pub snapshot_oldest_ms: Option<i64>,
@@ -410,7 +413,7 @@ pub fn render(live: &Live) -> String {
         "Size of the fan-out index: (scope, device) pairs across connected devices.",
         m.fanout_index.load(Relaxed),
     );
-    let (spool_files, spool_bytes) = crate::app::paged::spooled();
+    let (spool_files, spool_bytes) = (live.spool_files, live.spool_bytes);
     gauge(
         &mut o,
         "chorus_catchup_spooled_files",
