@@ -1955,8 +1955,10 @@ settled which side was wrong.
   checked as whole strings before a path is built, and restore unpacks into a staging directory it
   created and renames it to the target only when every check passed.
 - **A counting global allocator cannot be used here.** The workspace sets `unsafe_code = "forbid"`,
-  so the memory test samples the process's working set from `Get-Process` while the upload runs
-  (28.3 MB with an 8 MiB part, including the in-process stand-in's request body) instead.
+  so the memory tests sample the process's working set from `Get-Process` for the whole run
+  (39.8 MiB with an 8 MiB part on the 200 MB test, including the in-process stand-in's request body;
+  49.8 MiB for 100,000 blobs) instead. A measurement that returns no number fails the test on
+  Windows; on a platform with no sampler the assertion is skipped explicitly, never passed on 0.
 - **A virtual-host list signs the bucket host but must also address it.** With `path_style = false`
   the listing request went to the endpoint host while the signature named `bucket.endpoint`; the
   client now builds the wire target from `signed.path` and sends the signed `Host` in both styles.

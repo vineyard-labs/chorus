@@ -63,39 +63,38 @@ impl Set {
         (std::fs::metadata(self.directory.join("chorus.db")).map(|m| m.len()).unwrap_or(0), blobs)
     }
 
-    /// Every file in the set, as (tar name, path on disk, expected size), in a fixed order.
-    pub fn entries(&self) -> anyhow::Result<Vec<(String, PathBuf, u64)>> {
-        let mut out = vec![
-            (
-                "snapshot/manifest.json".to_string(),
-                self.directory.join("manifest.json"),
-                std::fs::metadata(self.directory.join("manifest.json"))?.len(),
-            ),
-            (
-                "snapshot/chorus.db".to_string(),
-                self.directory.join("chorus.db"),
-                std::fs::metadata(self.directory.join("chorus.db"))?.len(),
-            ),
-        ];
-        for blob in &self.manifest.blobs {
+    /// Every file in the set, as (tar name, path on disk, expected size), in a fixed order, **one at
+    /// a time**: the caller gets an iterator that builds and checks one path per step, so a
+    /// 100,000-blob set costs one entry here, not a `Vec` of 100,000 names and paths.
+    pub fn entries(&self) -> impl Iterator<Item = anyhow::Result<(String, PathBuf, u64)>> + '_ {
+        let directory = &self.directory;
+        let fixed = ["manifest.json", "chorus.db"].into_iter().map(move |name| {
+            let path = directory.join(name);
+            let size = std::fs::metadata(&path).with_context(|| format!("reading {}", path.display()))?.len();
+            Ok((format!("snapshot/{name}"), path, size))
+        });
+        let blobs = &self.blobs;
+        let listed = self.manifest.blobs.iter().map(move |blob| {
             ensure!(crate::blobs::valid_hash(&blob.hash), "invalid blob hash in the snapshot manifest");
-            let path = crate::blobs::sharded(&self.blobs, &blob.hash);
+            let path = crate::blobs::sharded(blobs, &blob.hash);
             let size = std::fs::metadata(&path)
                 .with_context(|| format!("the snapshot's manifest lists a missing blob: {}", blob.hash))?
                 .len();
             ensure!(size == blob.size, "blob {} is {} bytes, the manifest says {}", blob.hash, size, blob.size);
             // the same sharded layout `backup::restore` looks for under `<into>/blobs`
             let name = crate::blobs::sharded(Path::new("blobs"), &blob.hash).to_string_lossy().replace('\\', "/");
-            out.push((name, path, size));
-        }
-        Ok(out)
+            Ok((name, path, size))
+        });
+        fixed.chain(listed)
     }
 }
 
-/// Write the set as a tar stream; returns the number of bytes written.
+/// Write the set as a tar stream; returns the number of bytes written. Walks the set with
+/// [`Set::entries`], so one blob is opened and copied at a time.
 pub fn write_tar(set: &Set, out: &mut dyn Write) -> anyhow::Result<u64> {
     let mut written = 0u64;
-    for (name, path, size) in set.entries()? {
+    for entry in set.entries() {
+        let (name, path, size) = entry?;
         written += header(out, &name, size)?;
         let mut file = File::open(&path).with_context(|| format!("reading {}", path.display()))?;
         let copied = std::io::copy(&mut file, out)?;
@@ -439,6 +438,46 @@ mod tests {
         tar.extend_from_slice(&[7u8; 100]); // 100 bytes of a 2000-byte file
         let into = root.join("into");
         assert!(read_tar(&tar[..], &into).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The set's files are produced one at a time: a blob that disappears after the iterator is
+    /// made is seen by a later step, not by the call that made the iterator. (A `Vec` built up
+    /// front would have stat'ed - and so checked - every blob before the first entry is read, and
+    /// would hold 100k paths for a 100k-blob set.)
+    #[test]
+    fn entries_builds_one_path_at_a_time() {
+        let root = temp("lazy");
+        let snapshot = root.join("chorus-20261117-040000-00c0ffee");
+        let blobs = root.join("blobs");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("chorus.db"), b"db").unwrap();
+        let hashes = ["ab".repeat(32), "cd".repeat(32)];
+        for hash in &hashes {
+            let path = blobs.join(&hash[..2]).join(&hash[2..4]);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join(hash), b"x").unwrap();
+        }
+        std::fs::write(
+            snapshot.join("manifest.json"),
+            format!(
+                "{{\"format\":1,\"created_at_ms\":0,\"database_sha256\":\"x\",\"blobs\":[\
+                 {{\"hash\":\"{}\",\"size\":1}},{{\"hash\":\"{}\",\"size\":1}}]}}",
+                hashes[0], hashes[1]
+            ),
+        )
+        .unwrap();
+        let set = Set::open(&snapshot).unwrap();
+        let mut entries = set.entries();
+        // the two files that always come first
+        assert_eq!(entries.next().unwrap().unwrap().0, "snapshot/manifest.json");
+        assert_eq!(entries.next().unwrap().unwrap().0, "snapshot/chorus.db");
+        // remove the first blob after the iterator was made, before it is asked for it
+        std::fs::remove_file(blobs.join(&hashes[0][..2]).join(&hashes[0][2..4]).join(&hashes[0])).unwrap();
+        let rest: Vec<_> = entries.collect();
+        assert_eq!(rest.len(), 2, "one entry per blob");
+        assert!(rest[0].is_err(), "the removed blob is an error at its step: {:?}", rest[0]);
+        assert!(rest[1].is_ok(), "the next blob is unaffected");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

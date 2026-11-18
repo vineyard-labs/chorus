@@ -9,9 +9,10 @@
 //! handed to the signer as a prehashed payload, so a retry clones a handle rather than the bytes.
 //! The manifest is held in memory at about 120 bytes per blob (100,000 blobs is about 12 MB, and
 //! `set::entries` builds one path at a time). The 200 MB test samples this process's working set
-//! while uploading: 28.3 MB with an 8 MiB part, of which about 8 MB is the in-process stand-in's
-//! buffered request body and most of the rest the test harness's baseline. The manifest object
-//! beside the `.age` object records what the check and a restore need.
+//! for the whole upload: 39.8 MiB with an 8 MiB part, of which about 8 MiB is the in-process
+//! stand-in's buffered request body and most of the rest the test harness's baseline (SQLite, the
+//! runtime). A 100,000-blob set (about 51 MB of tar) peaks at 49.8 MiB, which the 100k test also
+//! asserts. The manifest object beside the `.age` object records what the check and a restore need.
 //!
 //! [`check`] is what the server can do without the private key: it downloads the object it recorded
 //! uploading (never merely the newest one), hashes the ciphertext as it streams, compares it with the

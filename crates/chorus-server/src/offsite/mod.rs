@@ -14,10 +14,11 @@
 //!
 //! **Memory bound.** The upload never holds a whole backup: the set is read, tarred and encrypted
 //! on a blocking thread into one bounded channel, and the async side keeps one multipart part in
-//! memory (`offsite.part_bytes`, 8 MiB by default) plus at most one queued 64 KiB chunk. The peak
-//! is therefore the part size times 1, plus a few hundred KiB of tar/age/HTTP buffers — never the
-//! backup's size. [`Uploaded::max_buffered`] reports the observed maximum, and the 200 MB test
-//! asserts it stays at or under the part size.
+//! memory (`offsite.part_bytes`, 8 MiB by default) plus at most one queued 64 KiB chunk. What else
+//! is held is the set's own manifest: about 120 bytes per blob (12 MB at 100,000 blobs), walked one
+//! entry at a time. The peak is therefore the part size plus the manifest plus a few hundred KiB of
+//! tar/age/HTTP buffers — never the backup's size. [`Uploaded::max_buffered`] reports the observed
+//! maximum, and the memory tests assert it stays at or under the part size.
 //!
 //! **Secrets.** Credentials come from environment variables or a file named in config; they are
 //! never logged, never in an error message and never in `/metrics` or the health answer (see

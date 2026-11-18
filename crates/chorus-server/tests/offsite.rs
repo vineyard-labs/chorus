@@ -11,23 +11,33 @@ use s3_standin::{ACCESS_KEY, SECRET, StandIn};
 /// The tests that move tens of MB hold this, so one test's peak is not another's.
 static HEAVY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Sample this process's working set while the upload runs, from one PowerShell process, and return
-/// its maximum. The workspace forbids `unsafe`, so the test cannot install a counting global
-/// allocator; the sampled working set is the process's real high-water mark during the upload, and
-/// `Uploaded::max_buffered` remains the client's own bound. A monotonic `PeakWorkingSet64` would
-/// include tests that ran earlier in the same binary, so it is sampled instead.
-fn watch_memory(seconds: u32) -> Option<std::process::Child> {
+/// Sample this process's working set while the work runs, from one PowerShell process, until `done`
+/// exists (the work finished; `stop_watching` creates it) or `max_seconds` passes (so a panicking
+/// test cannot leave a sampler running), and return the maximum. The workspace forbids `unsafe`, so
+/// the test cannot install a counting global allocator; the sampled working set is the process's
+/// real high-water mark for the whole run, and `Uploaded::max_buffered` remains the client's own
+/// bound. A monotonic `PeakWorkingSet64` would include tests that ran earlier in the same binary, so
+/// it is sampled instead.
+fn watch_memory(done: &std::path::Path, max_seconds: u32) -> Option<std::process::Child> {
     let script = format!(
-        "$p=Get-Process -Id {}; $max=0; for ($i=0; $i -lt {}; $i++) {{ $p.Refresh(); \
-         if ($p.WorkingSet64 -gt $max) {{ $max=$p.WorkingSet64 }}; Start-Sleep -Milliseconds 25 }}; $max",
+        "$p=Get-Process -Id {}; $max=0; $i=0; while (-not (Test-Path '{}') -and $i -lt {}) {{ \
+         $p.Refresh(); if ($p.WorkingSet64 -gt $max) {{ $max=$p.WorkingSet64 }}; \
+         Start-Sleep -Milliseconds 25; $i++ }}; $max",
         std::process::id(),
-        seconds * 40
+        done.display(),
+        max_seconds * 40
     );
     std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .stdout(std::process::Stdio::piped())
         .spawn()
         .ok()
+}
+
+/// Stop the sampler the work started and return its maximum over the whole run.
+fn stop_watching(done: &std::path::Path, child: Option<std::process::Child>) -> Option<u64> {
+    let _ = std::fs::write(done, b"done");
+    watched_peak(child)
 }
 
 fn watched_peak(child: Option<std::process::Child>) -> Option<u64> {
@@ -42,7 +52,7 @@ fn config(base: &str) -> Offsite {
         region: "us-east-1".into(),
         path_style: true,
         recipient: "age1testrecipient".into(),
-        part_bytes: 5 * 1024 * 1024,
+        part_bytes: 8 * 1024 * 1024,
         ..Offsite::default()
     }
 }
@@ -257,7 +267,7 @@ fn storage_config(base: &str, recipient: &str, dir: &TestPath) -> Offsite {
         region: "us-east-1".into(),
         path_style: true,
         recipient: recipient.to_string(),
-        part_bytes: 5 * 1024 * 1024,
+        part_bytes: 8 * 1024 * 1024,
         credentials_file: file.to_string_lossy().into_owned(),
         access_key_env: "CHORUS_TEST_OFFSITE_UNSET_ACCESS".into(),
         secret_key_env: "CHORUS_TEST_OFFSITE_UNSET_SECRET".into(),
@@ -332,7 +342,6 @@ async fn the_upload_holds_one_part_and_not_the_backup() {
     let dir = test_dir("large");
     let mut cfg = seeded(&dir.0);
     cfg.offsite = storage_config(&stand.base, &public, &dir.0);
-    cfg.offsite.part_bytes = 8 * 1024 * 1024;
     let size = 200u64 * 1024 * 1024;
     let hash = {
         use sha2::{Digest, Sha256};
@@ -366,14 +375,16 @@ async fn the_upload_holds_one_part_and_not_the_backup() {
     // What the process held during the upload: the client's one part, the stand-in's buffered
     // request body (same process), and small tar/age/HTTP buffers. The bound allows one part on
     // each side plus 32 MiB for the test harness (SQLite, the runtime, the stand-in's pages).
-    let watcher = watch_memory(12);
+    let watcher = watch_memory(&dir.0.join("memory-done"), 300);
     let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
-    let sampled = watched_peak(watcher).unwrap_or(0);
-    eprintln!("offsite upload: sampled working-set peak {sampled} bytes (part {part})");
-    assert!(
-        sampled <= 2 * part as u64 + 32 * 1024 * 1024,
-        "the process worked at {sampled} bytes for a {part}-byte part"
-    );
+    let sampled = measured_peak(stop_watching(&dir.0.join("memory-done"), watcher), "the 200 MB upload");
+    eprintln!("offsite upload: sampled working-set peak {sampled:?} bytes (part {part})");
+    if let Some(sampled) = sampled {
+        assert!(
+            sampled <= 2 * part as u64 + 32 * 1024 * 1024,
+            "the process worked at {sampled} bytes for a {part}-byte part"
+        );
+    }
     assert!(uploaded.max_buffered <= part, "buffered {} bytes for a {part}-byte part", uploaded.max_buffered);
     assert_eq!(uploaded.manifest.parts, (uploaded.manifest.ciphertext_bytes as usize).div_ceil(part));
     assert!(uploaded.manifest.ciphertext_bytes >= size, "the ciphertext carries the 200 MB blob");
@@ -407,6 +418,98 @@ async fn the_upload_holds_one_part_and_not_the_backup() {
     use sha2::Digest;
     assert_eq!(written, plain_len);
     assert_eq!(expected.finalize().to_vec(), plain, "and to the tar itself");
+}
+
+/// A working-set sample, or `None` where there is no measurement. On Windows a sampler that did not
+/// produce a number fails the test: silently treating it as 0 would make the memory assertion
+/// vacuous, which is exactly how the old test passed.
+fn measured_peak(peak: Option<u64>, what: &str) -> Option<u64> {
+    match peak {
+        Some(peak) => Some(peak),
+        None => {
+            #[cfg(windows)]
+            panic!("the working-set measurement failed for {what}");
+            #[cfg(not(windows))]
+            {
+                eprintln!("no working-set measurement on this platform: the memory assertion for {what} is skipped");
+                None
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_hundred_thousand_blobs_upload_one_entry_at_a_time() {
+    // The same 100,000-blob set `set::entries` documents, but through a full upload: the tar is
+    // walked one entry at a time, so the extra memory is the manifest (about 120 bytes per blob),
+    // never a second list of paths. The blobs are empty files, so the set is about 51 MB of tar and
+    // the run is short; what is asserted is memory, parts and the byte-for-byte object.
+    let _heavy = HEAVY.lock().await;
+    let stand = StandIn::start().await;
+    let (secret, public) = crypto::keygen();
+    let dir = test_dir("blobs-100k");
+    let mut cfg = seeded(&dir.0);
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let pool = cfg.backup_dir().join("blobs");
+    let snapshot = cfg.backup_dir().join("chorus-20261118-000000-0badf00d");
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::fs::copy(cfg.db_path(), snapshot.join("chorus.db")).unwrap();
+    let mut manifest = String::from("{\"format\":1,\"created_at_ms\":0,\"database_sha256\":\"x\",\"blobs\":[");
+    for i in 0..100_000u64 {
+        // an odd multiplier is a permutation of u64, so the hashes are distinct and spread across
+        // the 256 shard directories instead of all landing in one
+        let hash = format!("{:064x}", i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        if i > 0 {
+            manifest.push(',');
+        }
+        manifest.push_str(&format!("{{\"hash\":\"{hash}\",\"size\":0}}"));
+        let shard = pool.join(&hash[..2]).join(&hash[2..4]);
+        std::fs::create_dir_all(&shard).unwrap();
+        std::fs::write(shard.join(&hash), b"").unwrap();
+    }
+    manifest.push_str("]}");
+    std::fs::write(snapshot.join("manifest.json"), &manifest).unwrap();
+    drop(manifest); // the test's own copy must not count against the upload's peak
+
+    let part = cfg.offsite.part_size();
+    let done = dir.0.join("memory-done");
+    let watcher = watch_memory(&done, 300);
+    let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
+    let sampled = measured_peak(stop_watching(&done, watcher), "the 100k-blob upload");
+    eprintln!("offsite 100k upload: sampled working-set peak {sampled:?} bytes (part {part})");
+    if let Some(sampled) = sampled {
+        // one part on each side (the client and the in-process stand-in), the manifest (about 12 MB
+        // at 100k blobs), the 10 MB manifest text the set reads whole, and 32 MiB for the harness
+        assert!(
+            sampled <= 2 * part as u64 + 12 * 1024 * 1024 + 10 * 1024 * 1024 + 32 * 1024 * 1024,
+            "the process worked at {sampled} bytes for {part}-byte parts and 100,000 blobs"
+        );
+    }
+    assert!(uploaded.max_buffered <= part, "buffered {} bytes for a {part}-byte part", uploaded.max_buffered);
+    assert_eq!(uploaded.manifest.parts, (uploaded.manifest.ciphertext_bytes as usize).div_ceil(part));
+    assert_eq!(uploaded.manifest.blob_bytes, 0, "the blobs are empty, and the set counts what it lists");
+    assert_eq!(stand.object_size(&uploaded.object), Some(uploaded.manifest.ciphertext_bytes));
+    assert_eq!(
+        uploaded.manifest.ciphertext_sha256,
+        chorus_server::offsite::s3::sha256_hex(&stand.object(&uploaded.object).unwrap())
+    );
+    // Everything that was listed went into the stream: the ciphertext decrypts to the tar's length.
+    let identity = crypto::identity(&secret).unwrap();
+    let mut reader = crypto::decrypt_reader(&identity, Box::new(stand.object_file(&uploaded.object).unwrap())).unwrap();
+    let mut plain_len = 0u64;
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut reader, &mut buffer).unwrap();
+        if n == 0 {
+            break;
+        }
+        plain_len += n as u64;
+    }
+    assert_eq!(plain_len, uploaded.manifest.tar_bytes, "the object decrypts to the tar's length");
+    assert!(
+        plain_len > 100_000 * 512,
+        "a tar entry for each of the 100,000 blobs is in the stream ({plain_len} bytes)"
+    );
 }
 
 struct HashingWriter<'a>(&'a mut sha2::Sha256);
@@ -861,7 +964,6 @@ async fn the_manifest_is_written_before_the_object_is_completed() {
     let dir = test_dir("manifest-first");
     let mut cfg = seeded(&dir.0);
     cfg.offsite = storage_config(&stand.base, &public, &dir.0);
-    cfg.offsite.part_bytes = 5 * 1024 * 1024;
     let snapshot = backup::create(&cfg, None).unwrap();
     stand.fail_complete_times(3, "InternalError");
     let error = offsite::upload(&cfg, &snapshot).await.unwrap_err();
@@ -988,7 +1090,6 @@ async fn parts_are_hashed_and_the_state_file_saved_on_blocking_threads() {
     let dir = test_dir("off-worker");
     let mut cfg = seeded(&dir.0);
     cfg.offsite = storage_config(&stand.base, &public, &dir.0);
-    cfg.offsite.part_bytes = 5 * 1024 * 1024;
     let snapshot = backup::create(&cfg, None).unwrap();
 
     // The counters are process-wide and other offsite tests run beside this one, so count the
