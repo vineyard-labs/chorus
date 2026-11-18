@@ -256,11 +256,14 @@ pub async fn upload(cfg: &Config, snapshot: &Path) -> anyhow::Result<Uploaded> {
     };
     let ciphertext_sha256 = hex(&hasher.finalize());
     // The bytes that went on the wire are the bytes that were hashed and counted: a dropped or
-    // duplicated chunk is caught here, before anything is completed.
-    anyhow::ensure!(
-        sent_bytes == ciphertext_bytes && sent_sha256 == ciphertext_sha256,
-        "the upload sent {sent_bytes} bytes with SHA-256 {sent_sha256}, but produced {ciphertext_bytes} with {ciphertext_sha256}"
-    );
+    // duplicated chunk is caught here, before anything is completed, and the parts are forgotten
+    // like every other failure (an incomplete upload is never left billing or half-restorable).
+    if sent_bytes != ciphertext_bytes || sent_sha256 != ciphertext_sha256 {
+        let _ = client.abort_multipart(&object, &upload_id).await;
+        return Err(anyhow::anyhow!(
+            "the upload sent {sent_bytes} bytes with SHA-256 {sent_sha256}, but produced {ciphertext_bytes} with {ciphertext_sha256}"
+        ));
+    }
 
     let manifest = Manifest {
         format: 1,

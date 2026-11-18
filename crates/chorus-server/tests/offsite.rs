@@ -863,6 +863,89 @@ async fn a_crafted_archive_cannot_write_outside_the_restore_directory() {
 }
 
 #[tokio::test]
+async fn a_restore_destination_that_appears_mid_restore_is_refused_and_left_alone() {
+    // The target must still be absent when the unpacking is done: a directory that appeared while
+    // the restore ran (another process, a person) is never merged into or replaced.
+    let stand = StandIn::start().await;
+    let dir = test_dir("restore-appears");
+    let mut cfg = seeded(&dir.0);
+    let identity_file = dir.0.join("offsite.key");
+    let public = offsite::keygen(&identity_file).unwrap();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    // A blob big enough that unpacking takes long enough to create the target inside that window.
+    let size = 24u64 * 1024 * 1024;
+    let hash = {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        let staging = dir.0.join("staging.bin");
+        let mut file = std::fs::File::create(&staging).unwrap();
+        let chunk: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+        for _ in 0..24 {
+            std::io::Write::write_all(&mut file, &chunk).unwrap();
+            hasher.update(&chunk);
+        }
+        drop(file);
+        let hash: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let target = cfg.blob_dir().join(&hash[..2]).join(&hash[2..4]).join(&hash);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::rename(&staging, &target).unwrap();
+        let conn = db::open(&cfg.db_path()).unwrap();
+        conn.execute(
+            "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,is_complete) VALUES (?1,?2,'application/octet-stream',0,'a',1)",
+            params![hash, size as i64],
+        )
+        .unwrap();
+        hash
+    };
+    assert_eq!(hash.len(), 64);
+    let snapshot = backup::create(&cfg, None).unwrap();
+    offsite::upload(&cfg, &snapshot).await.unwrap();
+
+    let into = dir.0.join("appeared");
+    let watcher = {
+        let into = into.clone();
+        let parent = dir.0.clone();
+        std::thread::spawn(move || -> bool {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while std::time::Instant::now() < deadline {
+                let unpacking = std::fs::read_dir(&parent).is_ok_and(|entries| {
+                    entries.flatten().any(|entry| {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        name.starts_with("chorus-offsite-") && name.ends_with(".part")
+                    })
+                });
+                if unpacking {
+                    std::fs::create_dir_all(&into).unwrap();
+                    std::fs::write(into.join("keep.txt"), b"keep").unwrap();
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            false
+        })
+    };
+    let verdict = offsite::restore(&cfg, &identity_file, &into, None).await.unwrap();
+    assert!(watcher.join().unwrap(), "the test could not create the target while the restore unpacked");
+    assert!(!verdict.ok, "{}", verdict.paragraph());
+    assert!(
+        verdict.lines.iter().any(|line| line.contains("appeared while restoring")),
+        "the refusal names the reason: {:?}",
+        verdict.lines
+    );
+    assert_eq!(
+        std::fs::read(into.join("keep.txt")).unwrap(),
+        b"keep",
+        "the destination this restore did not create is left exactly as it was"
+    );
+    let leftovers = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("chorus-offsite-"))
+        .count();
+    assert_eq!(leftovers, 0, "its own staging and temporary download are removed");
+}
+
+#[tokio::test]
 async fn restore_refuses_a_parent_component_and_an_existing_destination() {
     let stand = StandIn::start().await;
     let dir = test_dir("restore-guards");
