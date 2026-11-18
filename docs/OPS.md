@@ -168,7 +168,7 @@ chorus-server migrate                   # run pending schema migrations (also au
 ### Offsite encrypted backups (D-165)
 
 The local snapshots above stay. In addition, once offsite is configured, the nightly job hands the
-finished snapshot set to an `age`-encrypted upload and a monthly job re-reads the newest object.
+finished snapshot set to an `age`-encrypted upload and a monthly job re-reads the object it uploaded.
 
 **What the server can and cannot do.** It holds only the public half (`offsite.recipient`, `age1…`):
 it cannot decrypt a backup, so it cannot itself "restore and check" one. The monthly check proves
@@ -213,7 +213,7 @@ path_style = true                          # true for MinIO and most self-hosted
 recipient = "age1…"                        # from `offsite keygen`, on your PC
 credentials_file = ""                      # or use the environment variables above
 part_bytes = 8388608                       # 8 MiB parts; at least 5 MiB and a multiple of 64 KiB
-check_days = 30                            # how often the monthly check re-reads the newest object
+check_days = 30                            # how often the monthly check re-reads the uploaded object
 ```
 
 All three of `endpoint`, `bucket` and `recipient` must be set; otherwise offsite is off and the

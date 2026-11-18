@@ -96,7 +96,7 @@ pub struct Offsite {
     pub session_token_env: String,
     /// Multipart part size in bytes (5 MiB minimum on real providers; the last part may be smaller).
     pub part_bytes: u64,
-    /// How often the monthly check re-reads the newest object (D-165), in days.
+    /// How often the monthly check re-reads the object it recorded uploading (D-165), in days.
     pub check_days: i64,
 }
 
