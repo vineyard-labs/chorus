@@ -278,12 +278,16 @@ fn chat_at(
         reach(&seeds, Effect::Act, act, Walk::Against).into_iter().map(|e| e.member).collect()
     };
 
+    // §5.7: inclusion reads `present[access]`; exclusions read recorded `here` only. An inferred
+    // access member (a D-263 present edge, for instance) can open a chat but invents no arrival,
+    // so it must not trigger an exclusion.
     let here: BTreeSet<&str> = c
         .present
         .get(&cfg.account_id)
         .and_then(|purposes| purposes.get("access"))
         .map(|pool| pool.iter().map(|e| e.member.as_str()).collect())
         .unwrap_or_default();
+    let recorded = here_pool(cfg, c);
     let excluded = exclusions(cfg, chats, channel);
     let internal = chat.space == SpaceKind::Internal;
     // The reasons of the answer: each listed member (only where the list limits), then every edge
@@ -298,7 +302,7 @@ fn chat_at(
     let mut decision: Vec<Reason> = Vec::new();
     // §5.7: an exclusion beats any inclusion — the chat is hidden while any excluded member is
     // here, whoever else is — and it is hard only outside our own space (D-264).
-    let excluded_here: Vec<&String> = excluded.iter().filter(|m| here.contains(m.as_str())).collect();
+    let excluded_here: Vec<&String> = excluded.iter().filter(|m| recorded.contains(m.as_str())).collect();
     let hard = !internal && !excluded.is_empty();
     let visible = if hard && !excluded_here.is_empty() {
         for member in &excluded_here {
@@ -354,13 +358,10 @@ fn chat_at(
     }
 }
 
-/// The recorded `here` set: recorded presence in the `access` pool (§5.7, §1.4).
-fn here_pool<'a>(cfg: &Config, c: &'a Counted) -> BTreeSet<&'a str> {
-    c.present
-        .get(&cfg.account_id)
-        .and_then(|purposes| purposes.get("access"))
-        .map(|pool| pool.iter().map(|e| e.member.as_str()).collect())
-        .unwrap_or_default()
+/// The recorded `here` set: Body's recorded `access` seeds, never the expanded `present[access]`
+/// pool (§5.7: "exclusions still use recorded `here` only").
+fn here_pool<'a>(_cfg: &Config, c: &'a Counted) -> BTreeSet<&'a str> {
+    c.here.iter().map(|e| e.member.as_str()).collect()
 }
 
 /// §5.7/D-264: an excluded member who is here hides the chat, and in a hard chat the excluded
