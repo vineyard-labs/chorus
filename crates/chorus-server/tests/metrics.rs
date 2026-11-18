@@ -216,6 +216,10 @@ struct Server {
     state: app::AppState,
 }
 
+/// The counters are process-wide and these tests run in parallel: the ones that read a counter's
+/// delta take turns, so one test's traffic cannot appear in another's window.
+static COUNTERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn start(metrics_on: bool) -> Server {
     let mut cfg = Config::default();
     cfg.server.metrics = metrics_on;
@@ -404,6 +408,7 @@ async fn counters_move_with_traffic_and_name_nobody() {
 /// in with refusals.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_held_op_is_counted_by_reason() {
+    let _turn = COUNTERS.lock().await;
     let s = start(true).await;
     let admin = enrol(&s, 3, "heldaccount").await;
     let token = admin["session"].as_str().unwrap().to_string();
@@ -464,6 +469,78 @@ async fn a_held_op_is_counted_by_reason() {
     assert!(grew("chorus_ops_held_total{reason=\"suspended\"}") >= 1.0, "counted by reason");
     assert!(grew("chorus_ops_total{result=\"held\"}") >= 1.0, "and as a held result");
     assert_eq!(grew("chorus_ops_total{result=\"rejected\"}"), 0.0, "a hold is not a refusal");
+    drop(ws);
+    s.state.shutdown();
+}
+
+/// D1's review (finding 1): a permanent refusal is a rejection, not a duplicate. An op answered an
+/// error with `retry: false` (nothing stored, not held) fell into the duplicate branch, so
+/// `ops_rejected` never counted a refusal at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_op_is_counted_as_rejected_not_as_a_duplicate() {
+    let _turn = COUNTERS.lock().await;
+    let s = start(true).await;
+    let admin = enrol(&s, 3, "refusedaccount").await;
+    let token = admin["session"].as_str().unwrap().to_string();
+    let account = admin["account_id"].as_str().unwrap().to_string();
+    let before = metrics::parse(&scrape(&s, &token).await.text().await.unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/api/v1/sync", s.base)).await.unwrap();
+    let mut store = MemStore::default();
+    let mut engine = ClientEngine::new(admin["device_id"].as_str().unwrap());
+    let mut clock = HlcClock::new(9);
+    let hello = engine.on_connect(
+        &mut store,
+        ClockReading { wall: chorus_server::now_ms(), mono: None, boot_id: None },
+        &token,
+    );
+    ws.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await.unwrap();
+    let now = chorus_server::now_ms();
+    let id = new_id(now as u64, rand::random());
+    // `member.set` may not carry `account_id`: `bad_request`, and no retry (it can never become valid)
+    store.add_local(Op {
+        id: id.clone(),
+        kind: "member.set".into(),
+        v: 1,
+        scope: format!("account:{account}"),
+        entity_id: Some(id.clone()),
+        hlc: clock.tick(now as u64),
+        device_at: now,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload: json!({"account_id": "evil"}),
+        seq: None,
+        account_id: None,
+        device_id: None,
+        occurred_at: None,
+        received_at: None,
+    });
+    let mut refusal = None;
+    while refusal.is_none() {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.expect("a frame").unwrap().unwrap();
+        let Message::Text(t) = msg else { continue };
+        let f: Frame = serde_json::from_str(&t).unwrap();
+        let ack = matches!(f, Frame::Ack { .. }).then(|| f.clone());
+        for out in engine.on_frame(&mut store, f) {
+            ws.send(Message::Text(serde_json::to_string(&out).unwrap().into())).await.unwrap();
+        }
+        if let Some(Frame::Ack { results, .. }) = ack {
+            refusal = results.into_iter().find(|r| r.id == id);
+        }
+    }
+    let refusal = refusal.expect("one result");
+    assert!(refusal.seq.is_none(), "a refused op is not stored");
+    let error = refusal.error.expect("a refusal");
+    assert!(!error.retry, "permanent: {error:?}");
+    assert!(store.rejected.contains_key(&id), "the client puts it in sync issues");
+
+    let after = metrics::parse(&scrape(&s, &token).await.text().await.unwrap());
+    let grew = |key: &str| after.get(key).copied().unwrap_or(0.0) - before.get(key).copied().unwrap_or(0.0);
+    assert!(grew("chorus_ops_total{result=\"rejected\"}") >= 1.0, "a refusal is a rejection");
+    assert_eq!(grew("chorus_ops_total{result=\"duplicate\"}"), 0.0, "it is not a duplicate");
     drop(ws);
     s.state.shutdown();
 }

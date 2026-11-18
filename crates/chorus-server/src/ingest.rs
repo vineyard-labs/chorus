@@ -88,7 +88,12 @@ pub fn accept(
         m.ops_accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     } else if let Some(e) = held {
         m.hold(&e.code);
+    } else if result.error.is_some() {
+        // a permanent refusal: nothing stored, and not a hold. Counting it as a duplicate made the
+        // rejection counter miss every refusal the server actually made (D1 review, finding 1).
+        m.ops_rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     } else {
+        // the id was already in the log: a duplicate, which is a success for the device
         m.ops_duplicate.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     Ok((result, new))

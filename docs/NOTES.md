@@ -604,6 +604,17 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   current in-flight set must reach the end too (a truncated re-check proves nothing and leaves the
   outbox as it is). Test: `sync::tests::a_scan_cut_short_by_the_bound_is_not_a_cycle` (nothing on
   the first pump, the creator on the second).
+
+- A refusal is counted as a rejection (D1's second review, finding 1): `ingest::accept` counted any
+  op it did not store and did not hold as a duplicate, so `ops_rejected` never moved for a real
+  refusal (`bad_request`, `forbidden`) while `duplicate` did - it read as if the server had simply
+  seen the op before. The order is now accepted / held (`later`) / rejected (an error without a
+  hold) / duplicate (no error: the id was already in the log). Test:
+  `tests/metrics.rs::a_refused_op_is_counted_as_rejected_not_as_a_duplicate` (a `member.set`
+  carrying `account_id` is refused `bad_request` with `retry: false` over the socket; rejected +1,
+  duplicate unchanged; it fails on the previous code). The counter-delta tests in that file now take
+  turns under one lock - the counters are process-wide and the tests run in parallel, so one
+  test's traffic cannot land in another's window.
  `tests/blobs.rs`'s partition proptest expects a duplicate of the
   every other duplicate is still `409`.
 - `welcome.read_only` (the queue's item 4; ENCRYPTION 9.1). One optional string on the welcome,
