@@ -1,8 +1,9 @@
 //! AWS Signature Version 4, for S3 (D-165): written by hand on `hmac` and `sha2`, no SDK.
 //!
 //! The canonical request, string to sign and signing key are the specification's, step for step:
-//! the URI is encoded per segment and never double-encoded, the query is sorted by encoded name
-//! then value, headers are lowercased and their values have runs of spaces collapsed, and the
+//! the URI is absolute and encoded per segment and never double-encoded, the query is sorted by
+//! encoded name then value, the host is signed trimmed and lowercased, headers are lowercased and
+//! their values have runs of spaces collapsed, no signed header may carry a line break, and the
 //! payload is either its SHA-256 or `UNSIGNED-PAYLOAD`.
 //!
 //! **What the tests check, and what they do not.** There is no published Signature Version 4 test
@@ -159,9 +160,10 @@ pub fn uri_encode(input: &str, encode_slash: bool) -> String {
     out
 }
 
-/// The canonical URI: the path split on `/`, each segment encoded (including a literal `%`).
+/// The canonical URI: the path split on `/`, each segment encoded (including a literal `%`). A path
+/// always begins with `/`, whether the caller passed one or not: SigV4's canonical URI is absolute.
 pub fn canonical_uri(path: &str) -> String {
-    let path = if path.is_empty() { "/" } else { path };
+    let path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
     let mut out = String::with_capacity(path.len() + 8);
     for (index, segment) in path.split('/').enumerate() {
         if index > 0 {
@@ -234,14 +236,18 @@ pub fn signing_key(secret: &str, date: &str, region: &str, service: &str) -> Vec
     hmac(&k_service, b"aws4_request")
 }
 
-/// Sign `input` for `region`/`service`. Nothing here returns or formats the secret.
+/// Sign `input` for `region`/`service`. Nothing here returns or formats the secret. The host is
+/// signed trimmed and lowercased (its case is not significant, and the wire `Host` header must be
+/// the same value), and no signed header may carry a line break.
 pub fn sign(input: &SignInput<'_>, creds: &Credentials, region: &str, service: &str) -> Result<Signed, SigError> {
-    if input.host.trim().is_empty() {
+    let host = input.host.trim();
+    if host.is_empty() {
         return Err(SigError::NoHost);
     }
-    if !input.host.is_ascii() {
+    if !host.is_ascii() || host.contains('\r') || host.contains('\n') {
         return Err(SigError::BadHeaderValue);
     }
+    let host = host.to_ascii_lowercase();
     if input.method.is_empty() {
         return Err(SigError::NoMethod);
     }
@@ -257,7 +263,7 @@ pub fn sign(input: &SignInput<'_>, creds: &Credentials, region: &str, service: &
 
     // Every header that is signed, lowercased and trimmed, then sorted by name.
     let mut headers: Vec<(String, String)> = vec![
-        ("host".to_string(), input.host.trim().to_string()),
+        ("host".to_string(), host),
         ("x-amz-content-sha256".to_string(), content_hash.clone()),
         ("x-amz-date".to_string(), amz_date.clone()),
     ];
@@ -268,7 +274,8 @@ pub fn sign(input: &SignInput<'_>, creds: &Credentials, region: &str, service: &
         headers.push(("x-amz-security-token".to_string(), token.to_string()));
     }
     for (name, value) in input.headers {
-        if !name.is_ascii() {
+        let name = name.as_str();
+        if name.trim().is_empty() || !name.is_ascii() || name.contains('\r') || name.contains('\n') {
             return Err(SigError::BadHeaderName);
         }
         if !value.is_ascii() || value.contains('\r') || value.contains('\n') {
@@ -469,6 +476,54 @@ mod tests {
         assert!(with.authorization.contains("x-amz-security-token"));
         assert!(with.headers.iter().any(|(name, value)| name == "x-amz-security-token" && value == "session"));
         assert_ne!(plain.signature, with.signature);
+    }
+
+    #[test]
+    fn the_canonical_uri_starts_with_a_slash() {
+        assert_eq!(canonical_uri("bucket/k"), "/bucket/k");
+        assert_eq!(canonical_uri("/bucket/k"), "/bucket/k");
+        assert_eq!(canonical_uri(""), "/");
+        assert_eq!(canonical_uri("a b"), "/a%20b");
+    }
+
+    #[test]
+    fn the_host_is_signed_lowercased_and_trimmed() {
+        let signed = sign(
+            &SignInput { host: "  S3.Example.COM:9443 ", ..simple(&[], &[], "/k", Payload::Bytes(b"")) },
+            &creds(),
+            "us-east-1",
+            "s3",
+        )
+        .unwrap();
+        assert!(signed.canonical_request.contains("\nhost:s3.example.com:9443\n"), "{}", signed.canonical_request);
+        assert!(signed.authorization.contains("host;"), "{}", signed.authorization);
+        // the same host in another case signs the same request
+        let lower = sign(
+            &SignInput { host: "s3.example.com:9443", ..simple(&[], &[], "/k", Payload::Bytes(b"")) },
+            &creds(),
+            "us-east-1",
+            "s3",
+        )
+        .unwrap();
+        assert_eq!(signed.signature, lower.signature);
+    }
+
+    #[test]
+    fn a_line_break_in_any_signed_header_is_refused() {
+        for host in ["exa\r\nmple.com", "exa\nmple.com", "exa\rmple.com"] {
+            let input = SignInput { host, ..simple(&[], &[], "/k", Payload::Bytes(b"")) };
+            assert_eq!(sign(&input, &creds(), "us-east-1", "s3").unwrap_err(), SigError::BadHeaderValue, "{host:?}");
+        }
+        for value in ["a\rb", "a\nb", "a\r\nb"] {
+            let headers = [("x-test".to_string(), value.to_string())];
+            let input = simple(&[], &headers, "/k", Payload::Bytes(b""));
+            assert_eq!(sign(&input, &creds(), "us-east-1", "s3").unwrap_err(), SigError::BadHeaderValue, "{value:?}");
+        }
+        for name in ["x\rtest", "x\ntest", "x-test\r\n", "x-test\n", " "] {
+            let headers = [(name.to_string(), "v".to_string())];
+            let input = simple(&[], &headers, "/k", Payload::Bytes(b""));
+            assert_eq!(sign(&input, &creds(), "us-east-1", "s3").unwrap_err(), SigError::BadHeaderName, "{name:?}");
+        }
     }
 
     #[test]
