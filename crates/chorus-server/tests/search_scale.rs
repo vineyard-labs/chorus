@@ -188,35 +188,68 @@ fn bulk(
 }
 
 /// The walk is only used where it can win: any channel, time or pinned filter keeps the whole-match
-/// shape, and the answer is the reference's.
+/// shape, and the answer is the reference's. Each filter here *changes* the page (so a walk that
+/// ignored it would be caught), which is why the page is also compared with the unfiltered one.
 #[test]
 fn a_filtered_query_keeps_the_whole_match_shape() {
-    let s = scene(0);
+    // more matches than the walk's estimate threshold, so "the walk is off here" is observable
+    let mut s = scene(5_000);
     let p = Principal::owner(&s.b);
-    let mut queries = vec![q("common")];
-    queries[0].channel_id = None;
-    queries.push(MessageQuery { channel_id: Some(s.general.clone()), ..q("common") });
-    queries.push(MessageQuery { before: Some(1_800_000_000_000), ..q("common") });
-    queries.push(MessageQuery { after: Some(1_700_000_000_000), ..q("common") });
-    queries.push(MessageQuery { channel: Some("general".into()), ..q("common") });
-    queries.push(MessageQuery { has: Some("file".into()), ..q("common") });
-    queries.push(q("common is:pinned"));
+    let rows: Vec<(String, i64, String)> =
+        s.w.c
+            .prepare("SELECT id, occurred_at, channel_id FROM message ORDER BY occurred_at")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+    assert!(rows.len() >= 4, "the scene needs several messages");
+    let (before, after) = (rows[rows.len() / 2].1, rows[rows.len() / 4].1);
+    let other_channel = rows.iter().map(|r| r.2.clone()).find(|ch| *ch != rows[0].2).expect("a second channel");
+    // a pinned message and a message with a file, so those filters narrow too; both must be real
+    // (the bulk rows' ids are not UUIDs, and ingest refuses them)
+    let real: Vec<&(String, i64, String)> = rows.iter().filter(|r| !r.0.starts_with("hist-")).collect();
+    assert!(!real.is_empty());
+    let pinned = real[0].0.clone();
+    let scope = format!("space:{}", s.space);
+    s.w.op(&s.a.clone(), "message.pin", &scope, &pinned, json!({"message_id": pinned}));
+    let with_file = real[real.len() - 1].0.clone();
+    s.w.c
+        .execute(
+            "INSERT INTO attachment (id, blob_hash, filename, mime, size, created_at) VALUES ('att1', 'blob1', 'f.txt', 'text/plain', 3, 0)",
+            [],
+        )
+        .unwrap();
+    s.w.c
+        .execute(
+            "INSERT INTO item_attachment (owner_type, owner_id, attachment_id, position) VALUES ('message', ?1, 'att1', 0)",
+            [&with_file],
+        )
+        .unwrap();
+    let unfiltered = search::messages(&s.w.c, &p, &q("common")).unwrap();
+    let queries = vec![
+        MessageQuery { channel_id: Some(other_channel), ..q("common") },
+        MessageQuery { before: Some(before), ..q("common") },
+        MessageQuery { after: Some(after), ..q("common") },
+        MessageQuery { has: Some("file".into()), ..q("common") },
+        q("common is:pinned"),
+        q("common in:side"),
+    ];
     for (n, query) in queries.into_iter().enumerate() {
-        let before = search::page_shapes();
-        let page = search::messages(&s.w.c, &p, &query).unwrap();
-        let after = search::page_shapes();
-        let reference = search::messages_reference(&s.w.c, &p, &query).unwrap();
-        assert_eq!(page, reference, "query {n} must answer as the reference");
-        let walked = after.0 - before.0;
-        let filtered = query.channel_id.is_some()
-            || query.channel.is_some()
-            || query.before.is_some()
-            || query.after.is_some()
-            || query.has.is_some()
-            || query.q.contains("is:pinned");
-        if filtered {
-            assert_eq!(walked, 0, "query {n} must not walk");
-        }
+        let old = search::messages_reference(&s.w.c, &p, &query).unwrap();
+        let before_shapes = search::page_shapes();
+        let new = search::messages(&s.w.c, &p, &query).unwrap();
+        let after_shapes = search::page_shapes();
+        assert_eq!(
+            after_shapes.0 - before_shapes.0,
+            0,
+            "query {n} ({}) must not walk: shapes {:?} -> {:?}",
+            query.q,
+            before_shapes,
+            after_shapes
+        );
+        assert_eq!(old, new, "query {n} ({}) differs from the reference", query.q);
+        assert_ne!(new, unfiltered, "query {n} ({}) must actually narrow the page", query.q);
     }
 }
 
