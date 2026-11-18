@@ -527,26 +527,76 @@ pub fn render(live: &Live) -> String {
         "Free space below which the disk alarm is on (0: off).",
         live.disk.threshold_bytes,
     );
-    for (name, volume) in live.disk.volumes() {
+    disk_lines(&mut o, &live.disk);
+    o
+}
+
+/// The two volumes' series (D-167). One `# HELP`/`# TYPE` per metric, before the loop: a second copy
+/// is invalid exposition and a scrape drops the whole family (D1 review, finding 6).
+fn disk_lines(o: &mut String, disk: &crate::disk::Report) {
+    let volumes = disk.volumes();
+    if volumes.iter().any(|(_, v)| v.free_bytes.is_some()) {
+        let _ = writeln!(
+            o,
+            "# HELP chorus_disk_free_bytes Free space where a volume's directory lives.\n\
+             # TYPE chorus_disk_free_bytes gauge"
+        );
+    }
+    if volumes.iter().any(|(_, v)| v.alarm.is_some()) {
+        let _ = writeln!(
+            o,
+            "# HELP chorus_disk_alarm 1 when a volume is below the disk alarm threshold.\n\
+             # TYPE chorus_disk_alarm gauge"
+        );
+    }
+    for (name, volume) in volumes {
         if let Some(free) = volume.free_bytes {
-            let _ = writeln!(
-                o,
-                "# HELP chorus_disk_free_bytes Free space where a volume's directory lives.\n\
-                 # TYPE chorus_disk_free_bytes gauge\n\
-                 chorus_disk_free_bytes{{volume=\"{name}\"}} {free}"
-            );
+            let _ = writeln!(o, "chorus_disk_free_bytes{{volume=\"{name}\"}} {free}");
         }
         if let Some(on) = volume.alarm {
-            let _ = writeln!(
-                o,
-                "# HELP chorus_disk_alarm 1 when a volume is below the disk alarm threshold.\n\
-                 # TYPE chorus_disk_alarm gauge\n\
-                 chorus_disk_alarm{{volume=\"{name}\"}} {}",
-                u8::from(on)
-            );
+            let _ = writeln!(o, "chorus_disk_alarm{{volume=\"{name}\"}} {}", u8::from(on));
         }
     }
-    o
+}
+
+#[cfg(test)]
+mod disk_tests {
+    use super::*;
+
+    /// D1's second review (finding 6): the HELP/TYPE lines were written inside the per-volume loop,
+    /// so a scrape saw each of them twice - invalid exposition. One pair, whatever the volume count.
+    #[test]
+    fn the_disk_help_lines_are_written_once() {
+        let disk = crate::disk::Report {
+            threshold_bytes: 5,
+            data: crate::disk::Volume { free_bytes: Some(100), alarm: Some(false) },
+            backups: crate::disk::Volume { free_bytes: Some(20), alarm: Some(true) },
+        };
+        let mut out = String::new();
+        disk_lines(&mut out, &disk);
+        for line in [
+            "# HELP chorus_disk_free_bytes",
+            "# TYPE chorus_disk_free_bytes",
+            "# HELP chorus_disk_alarm ",
+            "# TYPE chorus_disk_alarm ",
+        ] {
+            assert_eq!(out.matches(line).count(), 1, "{line} appears once: {out}");
+        }
+        assert!(out.contains("chorus_disk_free_bytes{volume=\"data\"} 100"), "{out}");
+        assert!(out.contains("chorus_disk_free_bytes{volume=\"backups\"} 20"), "{out}");
+        assert!(out.contains("chorus_disk_alarm{volume=\"data\"} 0"), "{out}");
+        assert!(out.contains("chorus_disk_alarm{volume=\"backups\"} 1"), "{out}");
+
+        // an unknown value is a missing series, and then no HELP/TYPE either
+        let unknown = crate::disk::Report {
+            threshold_bytes: 0,
+            data: crate::disk::Volume { free_bytes: None, alarm: None },
+            backups: crate::disk::Volume { free_bytes: None, alarm: None },
+        };
+        let mut out = String::new();
+        disk_lines(&mut out, &unknown);
+        assert!(out.is_empty(), "{out}");
+    }
 }
 
 /// Parse an exposition into `name{labels} → value` (tests and the load harness).

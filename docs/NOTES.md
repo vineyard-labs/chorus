@@ -651,6 +651,13 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   small to time without a hook inside the old phase, so this one is verified by the code path; the
   proof's semantics stay covered by `tests/blobs.rs::resume_range_and_stranger_denied` and the
   hash-mismatch cases, which pass unchanged.
+
+- The disk metrics' HELP/TYPE lines are written once (D1's second review, finding 6): they sat inside
+  the per-volume loop, so a scrape saw `# HELP chorus_disk_free_bytes` and its `# TYPE` (and the
+  alarm pair) twice - duplicate metadata for one metric, which Prometheus treats as an error and
+  drops the family. The metadata is emitted once, before the loop, and only when at least one
+  volume has a value (an unknown answer stays a missing series with no metadata). Test:
+  `metrics::disk_tests::the_disk_help_lines_are_written_once`, with a synthetic two-volume report.
  `tests/blobs.rs`'s partition proptest expects a duplicate of the
   every other duplicate is still `409`.
 - `welcome.read_only` (the queue's item 4; ENCRYPTION 9.1). One optional string on the welcome,
