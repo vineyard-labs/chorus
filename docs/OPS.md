@@ -231,15 +231,16 @@ no second full copy of the backup is written to disk; the manifest is held in me
 bytes per blob (12 MB at 100,000 blobs) and its entries are walked one at a time. Measured rather
 than claimed, with the default 8 MiB part: the 200 MB test samples the process's working set for the
 whole upload and reads 39.8 MiB, about 8 MiB of which is the in-process stand-in's buffered request
-body; the 100,000-blob test (about 51 MB of tar) peaks at 49.8 MiB. Control requests (list, start, part, complete, abort, put) time
-out after 120 s; a whole-object download has no total limit - a large backup on a slow link must
-finish - but every read that goes 60 s without data fails the request, so a dead socket still
-cannot hang a backup. A failure never touches the local snapshot: the error is logged without
-secrets, the last failure is recorded, and the next night tries again. When `check_days` has passed,
-the same run downloads the object it recorded uploading (never simply the newest object), compares
-its size and SHA-256 with the manifest beside it **and with the size and hash recorded when this
-server uploaded it**, checks the manifest's recipient and the age header's `X25519` stanza, and
-records pass or fail. An object this server never uploaded is never reported as verified.
+body; the 100,000-blob test (about 51 MB of tar) peaks at 49.8 MiB. Control requests (list, start,
+part, complete, abort, put) time out after 120 s; a whole-object download has no total limit - a
+large backup on a slow link must finish - but every read that goes 60 s without data fails the
+request, so a dead socket still cannot hang a backup. A failure never touches the local snapshot:
+the error is logged without secrets, the last failure is recorded, and the next night tries again.
+When `check_days` has passed, the same run downloads the object it recorded uploading (never simply
+the newest object), compares its size and SHA-256 with the manifest beside it **and with the size
+and hash recorded when this server uploaded it**, checks the manifest's recipient and the age
+header's `X25519` stanza, and records pass or fail. An object this server never uploaded is never
+reported as verified.
 
 Beside each object is a small JSON manifest (`<same name>.json`): backup id, server id and version,
 when the snapshot was made and uploaded, the recipient, the database and blob byte counts, the tar
