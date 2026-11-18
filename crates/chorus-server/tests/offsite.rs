@@ -431,6 +431,18 @@ async fn the_monthly_check_proves_the_object_is_intact_and_notices_a_changed_one
     cfg.offsite = storage_config(&stand.base, &public, &dir.0);
     let snapshot = backup::create(&cfg, None).unwrap();
     let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
+    // `upload` alone does not touch the state file; the nightly hook records what it sent, and the
+    // check now refuses any object this server did not record uploading.
+    let mut state = offsite::State::read(&cfg);
+    state.success(
+        chorus_server::now_ms(),
+        offsite::UploadRecord {
+            object: uploaded.object.clone(),
+            bytes: uploaded.manifest.ciphertext_bytes,
+            sha256: uploaded.manifest.ciphertext_sha256.clone(),
+        },
+    );
+    state.write(&cfg).unwrap();
 
     let found = offsite::check(&cfg, None).await.unwrap();
     assert_eq!(found.object, uploaded.object);
@@ -1105,6 +1117,67 @@ async fn no_check_before_an_upload_and_a_failed_check_is_retried_next_night() {
     assert_eq!(state.last_check_ok, Some(false));
     assert!(state.last_check_at.is_none(), "a failed check does not silence the next night");
     assert!(offsite::check_due(&cfg, chorus_server::now_ms()).await);
+}
+
+#[tokio::test]
+async fn the_check_verifies_the_recorded_object_not_a_newer_one() {
+    let stand = StandIn::start().await;
+    let dir = test_dir("check-newer");
+    let mut cfg = seeded(&dir.0);
+    let (_, public) = crypto::keygen();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let snapshot = backup::create(&cfg, None).unwrap();
+    offsite::run_nightly(&cfg, &snapshot).await;
+    let record = offsite::State::read(&cfg).last_upload.unwrap();
+
+    // A newer object appears beside the recorded one, and it is not a backup at all (its name sorts
+    // after the recorded object, so "newest" would pick it).
+    let newer = "chorus/server/2999-12-31-0badf00d.age";
+    stand.put_raw(newer, b"not an age file");
+    stand.put_raw("chorus/server/2999-12-31-0badf00d.json", b"{}");
+
+    offsite::run_check(&cfg).await;
+    let state = offsite::State::read(&cfg);
+    assert_eq!(state.last_check_ok, Some(true), "{:?}", state.last_check_note);
+    let note = state.last_check_note.clone().unwrap();
+    assert!(note.contains(&record.object), "the check read the recorded object: {note}");
+
+    // An object this server never recorded is never reported as verified, even by an explicit ask.
+    let error = offsite::check(&cfg, Some(newer)).await.unwrap_err();
+    assert!(format!("{error:#}").contains("not the object this server uploaded"), "{error:#}");
+}
+
+#[tokio::test]
+async fn a_removed_recorded_object_fails_the_check_rather_than_verifying_an_older_one() {
+    let stand = StandIn::start().await;
+    let dir = test_dir("check-removed");
+    let mut cfg = seeded(&dir.0);
+    let (_, public) = crypto::keygen();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let snapshot = backup::create(&cfg, None).unwrap();
+    offsite::run_nightly(&cfg, &snapshot).await;
+    let record = offsite::State::read(&cfg).last_upload.unwrap();
+
+    // An older, honest copy of the same bytes sits in the bucket; the recorded object goes away.
+    let manifest_key = format!("{}.json", &record.object[..record.object.len() - 4]);
+    let manifest = Manifest::from_json(&stand.object(&manifest_key).unwrap()).unwrap();
+    let older = "chorus/server/2001-01-01-0badf00d.age";
+    let mut older_manifest = manifest.clone();
+    older_manifest.object = older.to_string();
+    stand.put_raw(older, &stand.object(&record.object).unwrap());
+    stand.put_raw("chorus/server/2001-01-01-0badf00d.json", &older_manifest.to_json().unwrap());
+    assert!(stand.remove(&record.object));
+
+    offsite::run_check(&cfg).await;
+    let state = offsite::State::read(&cfg);
+    assert_eq!(
+        state.last_check_ok,
+        Some(false),
+        "an unrecorded object is not a verified backup: {:?}",
+        state.last_check_note
+    );
+    assert!(state.last_check_at.is_none(), "a failed check does not silence the next night");
+    assert!(state.last_check_note.as_deref().unwrap_or_default().contains(&record.object), "{state:?}");
 }
 
 #[tokio::test]

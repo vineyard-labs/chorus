@@ -231,9 +231,10 @@ while uploading and reads 28.3 MB with an 8 MiB part, about 8 MB of which is the
 stand-in's buffered request body. Requests time out after 120 s (60 s per read) so a dead socket
 cannot hang a backup. A failure never touches the local snapshot: the error is logged without
 secrets, the last failure is recorded, and the next night tries again. When `check_days` has passed,
-the same run downloads the newest object, compares its size and SHA-256 with the manifest beside it
-**and with the size and hash recorded when this server uploaded it**, checks the manifest's
-recipient and the age header's `X25519` stanza, and records pass or fail.
+the same run downloads the object it recorded uploading (never simply the newest object), compares
+its size and SHA-256 with the manifest beside it **and with the size and hash recorded when this
+server uploaded it**, checks the manifest's recipient and the age header's `X25519` stanza, and
+records pass or fail. An object this server never uploaded is never reported as verified.
 
 Beside each object is a small JSON manifest (`<same name>.json`): backup id, server id and version,
 when the snapshot was made and uploaded, the recipient, the database and blob byte counts, the tar

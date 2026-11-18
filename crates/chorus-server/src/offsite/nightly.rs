@@ -13,11 +13,12 @@
 //! buffered request body and most of the rest the test harness's baseline. The manifest object
 //! beside the `.age` object records what the check and a restore need.
 //!
-//! [`check`] is what the server can do without the private key: it downloads the newest object,
-//! hashes the ciphertext as it streams, compares it with the manifest, and checks the `age`
-//! header's stanza tag. It proves the bucket holds an intact copy; only the owner's identity can
-//! prove that it decrypts. (D-165 asks the server to "restore and check"; the server holds only
-//! the public half, so the second half is [`restore`], the CLI the owner runs where the key is.)
+//! [`check`] is what the server can do without the private key: it downloads the object it recorded
+//! uploading (never merely the newest one), hashes the ciphertext as it streams, compares it with the
+//! manifest and with that record, and checks the `age` header's stanza tag. It proves the bucket
+//! holds an intact copy of the backup this server made; only the owner's identity can prove that it
+//! decrypts. (D-165 asks the server to "restore and check"; the server holds only the public half, so
+//! the second half is [`restore`], the CLI the owner runs where the key is.)
 //!
 //! Secrets never appear in a message from this module: `S3Error` scrubs them, and the state file's
 //! reason is that error's text.
@@ -352,7 +353,8 @@ async fn hash_part(part: Bytes, running: Arc<Mutex<Sha256>>) -> anyhow::Result<(
     .context("hashing a part")
 }
 
-/// Read the newest object (or `object`) and prove it is the object its manifest describes.
+/// Read the recorded object (or the one named) and prove it is the object its manifest and this
+/// server's own upload record describe. An object this server never uploaded is never verified.
 pub async fn check(cfg: &Config, object: Option<&str>) -> anyhow::Result<Check> {
     let offsite = &cfg.offsite;
     ensure!(offsite.configured(), "offsite backups are not configured");
@@ -368,12 +370,21 @@ pub async fn check(cfg: &Config, object: Option<&str>) -> anyhow::Result<Check> 
         }
     };
     ensure!(key.ends_with(".age"), "not an offsite backup object: {key}");
+    // The record of what this server uploaded is required, not optional: a newer object (or one an
+    // older copy of the same bytes) can be made with the public recipient alone, so only the key,
+    // size and hash this server wrote prove the bucket still holds *its* backup.
+    let record = read_state(cfg)
+        .await
+        .last_upload
+        .with_context(|| format!("{key} is not the object this server uploaded: no upload is recorded"))?;
+    ensure!(record.object == key, "{key} is not the object this server uploaded (it recorded {})", record.object);
     let manifest_key = format!("{}.json", &key[..key.len() - ".age".len()]);
     let manifest = Manifest::from_json(&client.get_bytes(&manifest_key).await?)?;
     ensure!(manifest.object == key, "the manifest describes {}, not {key}", manifest.object);
     ensure!(manifest.recipient.trim() == offsite.recipient.trim(), "the manifest names a different recipient");
 
-    let mut response = client.get(&key).await?;
+    let mut response =
+        client.get(&key).await.with_context(|| format!("reading the recorded object {key}, which the check needs"))?;
     let mut hasher = Sha256::new();
     let mut bytes = 0u64;
     let mut head: Vec<u8> = Vec::with_capacity(4096);
@@ -394,15 +405,12 @@ pub async fn check(cfg: &Config, object: Option<&str>) -> anyhow::Result<Check> 
     );
     let sha = hex(&hasher.finalize());
     ensure!(sha == manifest.ciphertext_sha256, "the object's SHA-256 does not match its manifest");
-    // Compare with what this server recorded uploading: a replacement object and a matching
-    // manifest (both written by someone with bucket access) would otherwise pass.
-    let recorded = read_state(cfg).await.last_upload;
-    if let Some(record) = recorded.filter(|record| record.object == key) {
-        ensure!(
-            bytes == record.bytes && sha == record.sha256,
-            "the object is not the one this server uploaded (its size or SHA-256 differs from the recorded upload)"
-        );
-    }
+    // A replacement object and a matching manifest (both written by someone with bucket access)
+    // would otherwise pass; the record this server wrote is the only thing they cannot forge.
+    ensure!(
+        bytes == record.bytes && sha == record.sha256,
+        "the object is not the one this server uploaded (its size or SHA-256 differs from the recorded upload)"
+    );
     Ok(Check { object: key, ciphertext_bytes: bytes, ciphertext_sha256: sha, manifest })
 }
 
@@ -636,19 +644,20 @@ pub async fn run_nightly(cfg: &Config, snapshot: &Path) {
     write_state(cfg, state).await;
 }
 
-/// The monthly hook: check the newest object and record the result. Nothing is checked until this
-/// server has uploaded once, and a failed check does not move `last_check_at`, so the next night
-/// tries again.
+/// The monthly hook: check the object this server recorded uploading and record the result. Nothing
+/// is checked until this server has uploaded once, and a failed check does not move `last_check_at`,
+/// so the next night tries again. It never falls back to "newest": a newer object in the bucket may
+/// be someone else's.
 pub async fn run_check(cfg: &Config) {
     if !cfg.offsite.configured() {
         return;
     }
     let at = crate::now_ms();
     let mut state = read_state(cfg).await;
-    if state.last_upload.is_none() {
+    let Some(record) = state.last_upload.clone() else {
         return;
-    }
-    match check(cfg, None).await {
+    };
+    match check(cfg, Some(&record.object)).await {
         Ok(found) => {
             tracing::info!(object = %found.object, "offsite check passed: {}", found.summary());
             state.last_check_at = Some(at);

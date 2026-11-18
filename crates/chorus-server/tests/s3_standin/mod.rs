@@ -191,6 +191,18 @@ impl StandIn {
         self.inner.uploads.lock().unwrap().len()
     }
 
+    /// Remove an object, as a lifecycle rule or another client would (the removed-object test).
+    pub fn remove(&self, key: &str) -> bool {
+        let meta = self.inner.objects.lock().unwrap().remove(key);
+        match meta {
+            Some(meta) => {
+                let _ = std::fs::remove_file(meta.file);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Put an object behind the client's back (the tampered-object test).
     pub fn put_raw(&self, key: &str, bytes: &[u8]) {
         let file = self.inner.object_path(key);
