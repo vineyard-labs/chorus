@@ -295,3 +295,17 @@ fn a_composition_missing_its_policy_reads_widen_and_loosen() {
     assert_eq!(Dated::default().audience, CompositionAudience::Widen);
     assert_eq!(Dated::default().alerts, CompositionAlerts::Loosen);
 }
+
+#[test]
+fn a_null_fronting_layers_pref_reads_as_the_default() {
+    // D-260/§1.2: the pref is absent or null for an account that never set it; `[]` is refused
+    // when written, so null must not be a deserialization error.
+    let bare: Prefs = serde_json::from_str("{}").unwrap();
+    assert!(bare.fronting_layers.is_empty());
+    assert_eq!(bare.fronting_layers(), ["front", "cocon"]);
+    let null: Prefs = serde_json::from_str("{\"fronting_layers\":null}").unwrap();
+    assert!(null.fronting_layers.is_empty());
+    assert_eq!(null.fronting_layers(), ["front", "cocon"]);
+    let set: Prefs = serde_json::from_str("{\"fronting_layers\":[\"front\",\"quiet\"]}").unwrap();
+    assert_eq!(set.fronting_layers(), ["front", "quiet"]);
+}

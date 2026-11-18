@@ -267,10 +267,10 @@ pub struct Prefs {
     /// `chat.hide_private`, on unless false (§9.6, D-155). It covers internal chats only.
     #[serde(default = "default_true")]
     pub hide_private: bool,
-    /// `identity.fronting_layers` (D-260): the layers whose members count as fronting. Absent (an
-    /// empty list) means today's Fronting and Co-conscious; an explicit `[]` is refused when
-    /// written (§3.2), so an empty list here is always "unset".
-    #[serde(default)]
+    /// `identity.fronting_layers` (D-260): the layers whose members count as fronting. Absent or
+    /// null (an empty list) means today's Fronting and Co-conscious; an explicit `[]` is refused
+    /// when written (§3.2), so an empty list here is always "unset".
+    #[serde(default, deserialize_with = "pref_layers")]
     pub fronting_layers: Vec<String>,
     /// `member_subsystem:<member>` → (group id or null, winning clock, winning op id). The fallback
     /// of §5.6/§3.6; an equal clock is broken by the smaller op id.
@@ -327,6 +327,12 @@ mod pref_links {
 
 fn default_true() -> bool {
     true
+}
+
+/// A pref written as a list, or null for "never set" (D-260, §1.2). `[]` itself is refused at
+/// write time, so an empty list here is always the absent value.
+fn pref_layers<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(Option::<Vec<String>>::deserialize(d)?.unwrap_or_default())
 }
 
 impl Default for Prefs {
