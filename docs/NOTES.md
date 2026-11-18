@@ -1335,6 +1335,20 @@ drops on a revise, and the empty file list); `space.delete`/`restore`; pins; `po
 followed by a join of the same account** (a rejoin a history rule can hide messages behind), an op
 in an `account:` scope, and one in the `server` scope.
 
+The generator's ids and arms after the `76f5518a` review. `apply_in` now derives an op id from
+(author, scope, kind, entity, clock, payload) instead of the arrival `seq`: at an equal clock the
+core keeps the smallest id, so an id that grew with arrival could make the same ops answer
+differently in two arrival orders. New arms: `read.set`; a `space.set_role` for the guest (who is
+never joined in this fixture) and for a present member, with roles other than `custom`; a guest's
+`channel.set_permission` allow and its revoke on the channel ids a late `channel.create` may make
+(so "the override before its channel" happens whenever the create lands later — the step order is
+random, not forced); and, when the flag is set, an unproven `poll.cast` in a space, inserted and
+projected without `op::validate` (what an older server sees when a newer client pushes one). Still
+not expressible, and worth adding when a rule starts to depend on it: a `space.set_role` that
+arrives before a **join in the same run** (only the leave-then-join pair exists; the guest has no
+join at all), a `highlight.reorder` before its `highlight.add` (the fixture has no highlights), a
+`front.*` kind, and a message whose `attachment.create` sits in a **different** space.
+
 Each rule above was then narrowed one step further (dropped entirely, or reduced to the op
 author's own row) and `cargo test --profile gate -p chorus-server --test incremental_digests` run;
 the last column is what failed. `a_space_history_denial_hides_messages_from_before_a_rejoin` was
