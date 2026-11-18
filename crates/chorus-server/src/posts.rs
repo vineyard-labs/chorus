@@ -236,23 +236,36 @@ fn activity_reaction_rows(conn: &Connection, viewer: &str, reference: bool) -> r
     // CROSS JOIN pins the order SQLite would otherwise reverse: the reader's posts first (they are
     // few), then each post's reactions by primary key. With plain JOIN the ORDER BY on added_hlc
     // makes it drive from `reaction` again, which is the old shape.
-    const NEW: &str = "SELECT r.target_id, r.emoji, r.member_id, m.account_id, r.added_hlc
-         FROM post t
-         CROSS JOIN reaction r ON r.target_type = 'post' AND r.target_id = t.id AND r.is_present
-         CROSS JOIN member m ON m.id = r.member_id AND m.account_id <> ?1
-         WHERE t.account_id = ?1 AND t.deleted_at IS NULL
-         ORDER BY r.added_hlc DESC, r.target_id, r.emoji, r.member_id";
+    const NEW: &str = "SELECT target_id, emoji, member_id, account_id, added_hlc FROM (
+           SELECT r.target_id AS target_id, r.emoji AS emoji, r.member_id AS member_id,
+                  m.account_id AS account_id, r.added_hlc AS added_hlc
+           FROM post t
+           CROSS JOIN reaction r ON r.target_type = 'post' AND r.target_id = t.id AND r.is_present
+           CROSS JOIN member m ON m.id = r.member_id AND m.account_id <> ?1
+           WHERE t.account_id = ?1 AND t.deleted_at IS NULL)
+         ORDER BY added_hlc DESC, target_id COLLATE BINARY, emoji COLLATE BINARY, member_id COLLATE BINARY";
     let mut st = conn.prepare_cached(if reference { OLD } else { NEW })?;
-    st.query_map([viewer], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, Option<String>>(4)?,
-        ))
-    })?
-    .collect()
+    let mut rows: Vec<ActivityReaction> = st
+        .query_map([viewer], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if !reference {
+        // SQLite may satisfy only the first ORDER BY term from the plan's loop order and leave ties
+        // in insertion order (its block sort), which differs between the two shapes. Sorting here
+        // makes the documented order exact whichever plan runs; the old shape's full sort already
+        // produces it.
+        rows.sort_by(|a, b| {
+            b.4.cmp(&a.4).then_with(|| a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2))
+        });
+    }
+    Ok(rows)
 }
 
 /// [`activity_reaction_rows`] in the pre-D9 shape, kept for `tests/activity_scale.rs`. No route

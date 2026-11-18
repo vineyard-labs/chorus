@@ -207,32 +207,35 @@ fn activity_reactions_cost_the_readers_posts_not_every_post() {
     );
 }
 
-/// Ties: reactions added in the same instant (the same clock reading) must come back in one fixed
-/// order, the same one from the old and the new query — `target_id`, `emoji`, `member_id`.
+/// Ties: reactions added in the same instant must come back in one fixed order, the same from both
+/// queries — `target_id`, `emoji`, `member_id`. The tied reactions sit on *two different posts*
+/// whose ids sort the opposite way to their times, which is where the old query (reaction PK order)
+/// and the new one (post order) diverge without the tie-breaker.
 #[test]
 fn tied_reaction_times_have_one_order_in_both_queries() {
-    let s = scene();
-    let (post, member) = (s.posts[0].clone(), s.rob.clone());
-    // the same added_hlc for several reactions, inserted directly so the clock cannot differ
-    for (emoji, who) in [("💜", &member), ("🔥", &member), ("💜", &s.wr)] {
+    let mut s = scene();
+    // two posts whose ids sort against their times: the one created first (smaller id) is the
+    // later one, so the old query (reaction PK order) and the new one (post order) diverge
+    let (a, kai) = (s.a.clone(), s.kai.clone());
+    let first = s.w.post_at(&a, &[&kai], "later but created first", 1_790_000_009_000);
+    let second = s.w.post_at(&a, &[&kai], "earlier but created second", 1_790_000_008_000);
+    assert!(first < second, "the first post has the smaller id");
+    let member = s.rob.clone();
+    let hlc = "1790000000500:0:9";
+    for post in [&first, &second] {
         s.w.c
             .execute(
                 "INSERT OR REPLACE INTO reaction (target_type, target_id, emoji, member_id, added_hlc) \
-             VALUES ('post', ?1, ?2, ?3, '1790000000500:0:9')",
-                rusqlite::params![post, emoji, who],
+                 VALUES ('post', ?1, 'X', ?2, ?3)",
+                rusqlite::params![post, member, hlc],
             )
             .unwrap();
     }
-    for viewer in [&s.a, &s.b, &s.c] {
-        let old = posts::activity_reaction_rows_reference(&s.w.c, viewer).unwrap();
-        let new = posts::activity_reaction_rows_of(&s.w.c, viewer).unwrap();
-        assert_eq!(old, new, "tied rows for {viewer}");
-        // within one hlc the order is the tie-breaker, ascending
-        let tied: Vec<&(String, String, String, String, Option<String>)> =
-            new.iter().filter(|r| r.4.as_deref() == Some("1790000000500:0:9")).collect();
-        let keys: Vec<(&str, &str, &str)> = tied.iter().map(|r| (r.0.as_str(), r.1.as_str(), r.2.as_str())).collect();
-        let mut sorted = keys.clone();
-        sorted.sort();
-        assert_eq!(keys, sorted, "ties are ordered by target, emoji, member");
-    }
+    let reference = posts::activity_reaction_rows_reference(&s.w.c, &s.a).unwrap();
+    let rewritten = posts::activity_reaction_rows_of(&s.w.c, &s.a).unwrap();
+    assert_eq!(reference, rewritten, "tied rows on two posts order the same way");
+    let tied: Vec<&(String, String, String, String, Option<String>)> =
+        rewritten.iter().filter(|r| r.4.as_deref() == Some(hlc)).collect();
+    assert_eq!(tied.len(), 2);
+    assert!(tied[0].0 < tied[1].0, "the tie is broken by the target id");
 }
