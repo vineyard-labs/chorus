@@ -36,6 +36,19 @@ struct Upload {
     parts: BTreeMap<u32, PathBuf>,
 }
 
+/// How a list answer ends, for the pagination tests (S3's own answers are `Normal`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listing {
+    Normal,
+    /// `IsTruncated` with no `NextContinuationToken` at all: a page that claims more without a way
+    /// to ask for it.
+    TruncatedWithoutToken,
+    /// `IsTruncated` with the same token on every page: following it never makes progress.
+    RepeatedToken,
+    /// `IsTruncated` with a fresh token on every page: following it never reaches the end.
+    EndlessTokens,
+}
+
 struct Inner {
     root: PathBuf,
     /// `host:port` this server answers on (the path-style Host header).
@@ -50,6 +63,7 @@ struct Inner {
     fail_part_once: Mutex<Option<u32>>,
     fail_complete_once: Mutex<Option<(String, String, u32)>>,
     page_size: AtomicUsize,
+    listing: Mutex<Listing>,
     echo_next_error: Mutex<Option<String>>,
     requests: AtomicUsize,
     refused: AtomicUsize,
@@ -87,6 +101,7 @@ impl StandIn {
             fail_part_once: Mutex::new(None),
             fail_complete_once: Mutex::new(None),
             page_size: AtomicUsize::new(usize::MAX),
+            listing: Mutex::new(Listing::Normal),
             echo_next_error: Mutex::new(None),
             requests: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
@@ -138,6 +153,11 @@ impl StandIn {
     /// Return list answers in pages of this many keys (the default is everything).
     pub fn page_size(&self, size: usize) {
         self.inner.page_size.store(size, Ordering::Relaxed);
+    }
+
+    /// Answer listings in a way the pagination guards must refuse (see [`Listing`]).
+    pub fn listing(&self, mode: Listing) {
+        *self.inner.listing.lock().unwrap() = mode;
     }
 
     /// Answer the next completion with HTTP 200 and an `<Error>` body carrying `code` (as S3 does
@@ -445,6 +465,40 @@ async fn handle(
             if more {
                 xml = xml.replace("<IsTruncated>false</IsTruncated>", "<IsTruncated>true</IsTruncated>");
                 xml.push_str(&format!("<NextContinuationToken>{}</NextContinuationToken>", next.unwrap_or_default()));
+            }
+            // The hostile-to-a-client answers the pagination tests need.
+            match *inner.listing.lock().unwrap() {
+                Listing::Normal => {}
+                Listing::TruncatedWithoutToken => {
+                    xml = xml.replace("<IsTruncated>false</IsTruncated>", "<IsTruncated>true</IsTruncated>");
+                    if let Some(start) = xml.find("<NextContinuationToken>") {
+                        let end = xml.find("</NextContinuationToken>").map(|e| e + "</NextContinuationToken>".len());
+                        if let Some(end) = end {
+                            xml.replace_range(start..end, "");
+                        }
+                    }
+                }
+                Listing::RepeatedToken => {
+                    xml = xml.replace("<IsTruncated>false</IsTruncated>", "<IsTruncated>true</IsTruncated>");
+                    if let Some(start) = xml.find("<NextContinuationToken>") {
+                        let end = xml.find("</NextContinuationToken>").map(|e| e + "</NextContinuationToken>".len());
+                        if let Some(end) = end {
+                            xml.replace_range(start..end, "");
+                        }
+                    }
+                    xml.push_str("<NextContinuationToken>stuck-token</NextContinuationToken>");
+                }
+                Listing::EndlessTokens => {
+                    xml = xml.replace("<IsTruncated>false</IsTruncated>", "<IsTruncated>true</IsTruncated>");
+                    if let Some(start) = xml.find("<NextContinuationToken>") {
+                        let end = xml.find("</NextContinuationToken>").map(|e| e + "</NextContinuationToken>".len());
+                        if let Some(end) = end {
+                            xml.replace_range(start..end, "");
+                        }
+                    }
+                    let fresh = inner.next_id.fetch_add(1, Ordering::Relaxed);
+                    xml.push_str(&format!("<NextContinuationToken>page-{fresh}</NextContinuationToken>"));
+                }
             }
             xml.push_str("</ListBucketResult>");
             (StatusCode::OK, xml).into_response()

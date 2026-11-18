@@ -6,6 +6,10 @@
 //! 200 MiB backup at 1 MiB/s would otherwise always fail, but every client has a 60 s idle-read
 //! timeout, so a download that truly stalls still fails.
 //!
+//! A listing is followed page by page and never taken on trust: a truncated page without a usable
+//! continuation token is an error, a token that repeats is refused, and a traversal is bounded, so
+//! a broken service cannot silently hide objects or loop forever.
+//!
 //! Nothing here can leak a credential: [`S3Error`] carries the request's status and the service's
 //! error text (scrubbed of the secret before it is built), never the `Authorization` header, and
 //! [`Credentials`](crate::offsite::sigv4::Credentials)'s `Debug` redacts the secret.
@@ -512,7 +516,9 @@ impl S3 {
         Ok(bytes.to_vec())
     }
 
-    /// One page of objects under `prefix`, and the token for the next page when there is one.
+    /// One page of objects under `prefix`, and the token for the next page when there is one. A
+    /// truncated page without a usable token is an error: treating it as the end silently loses
+    /// objects (and a check or restore would then judge an incomplete listing).
     async fn list_page(&self, prefix: &str, token: Option<&str>) -> Result<(Vec<Object>, Option<String>), S3Error> {
         let path = self.bucket_path();
         let mut query = vec![("list-type".to_string(), "2".to_string())];
@@ -530,18 +536,53 @@ impl S3 {
             .await?;
         let objects = parse_list(&body);
         let truncated = tag_value(&body, "IsTruncated").as_deref() == Some("true");
-        let next = if truncated { tag_value(&body, "NextContinuationToken") } else { None };
+        let next = if truncated {
+            let token = tag_value(&body, "NextContinuationToken").unwrap_or_default();
+            if token.trim().is_empty() {
+                return Err(S3Error::Xml(
+                    "the listing is truncated but carries no NextContinuationToken, so the rest of it is not reachable"
+                        .into(),
+                ));
+            }
+            Some(token)
+        } else {
+            None
+        };
         Ok((objects, next))
+    }
+
+    /// The token for the page after `pages`, refusing one this traversal already followed and
+    /// bounding the number of pages at all: a broken service must fail the call, not loop forever
+    /// (and grow the listing without bound).
+    fn advance(&self, next: Option<String>, seen: &mut Vec<String>, pages: usize) -> Result<Option<String>, S3Error> {
+        let Some(next) = next else {
+            return Ok(None);
+        };
+        if pages >= MAX_PAGES {
+            return Err(S3Error::Xml(format!(
+                "the listing did not end after {MAX_PAGES} pages; refusing to follow it further"
+            )));
+        }
+        if seen.iter().any(|earlier| earlier == &next) {
+            return Err(S3Error::Xml(format!(
+                "the listing repeated a continuation token after {pages} pages; refusing to loop"
+            )));
+        }
+        seen.push(next.clone());
+        Ok(Some(next))
     }
 
     /// Objects whose key starts with `prefix`, sorted by key, every page of them.
     pub async fn list(&self, prefix: &str) -> Result<Vec<Object>, S3Error> {
         let mut objects = Vec::new();
         let mut token: Option<String> = None;
+        let mut seen: Vec<String> = Vec::new();
+        let mut pages = 0usize;
         loop {
+            pages += 1;
             let (page, next) = self.list_page(prefix, token.as_deref()).await?;
             objects.extend(page);
-            match next {
+            match self.advance(next, &mut seen, pages)? {
                 Some(next) => token = Some(next),
                 None => break,
             }
@@ -556,8 +597,11 @@ impl S3 {
     pub async fn newest(&self, prefix: &str) -> Result<Option<Object>, S3Error> {
         let mut best: Option<Object> = None;
         let mut token: Option<String> = None;
+        let mut seen: Vec<String> = Vec::new();
+        let mut pages = 0usize;
         let mut pending: Option<(String, Object)> = None;
         loop {
+            pages += 1;
             let (page, next) = self.list_page(prefix, token.as_deref()).await?;
             for object in page {
                 if let Some(stem) = object.key.strip_suffix(".age") {
@@ -570,7 +614,7 @@ impl S3 {
                     best = Some(object);
                 }
             }
-            match next {
+            match self.advance(next, &mut seen, pages)? {
                 Some(next) => token = Some(next),
                 None => break,
             }
@@ -578,6 +622,11 @@ impl S3 {
         Ok(best)
     }
 }
+
+/// The most pages one listing follows. S3 answers at most 1,000 keys a page, so this is over a
+/// million keys: far beyond any bucket this client is pointed at, and low enough that a service
+/// which never stops handing out tokens fails the call instead of running forever.
+const MAX_PAGES: usize = 1024;
 
 /// Judge a CompleteMultipartUpload answer: a `<Error>` (even under HTTP 200) is a failure; the codes
 /// AWS documents as retryable become a 5xx so `with_retry` retries them; anything else is terminal.

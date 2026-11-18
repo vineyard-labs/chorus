@@ -6,7 +6,7 @@ mod s3_standin;
 use chorus_server::config::Offsite;
 use chorus_server::offsite::s3::{S3, S3Error};
 use chorus_server::offsite::sigv4::Credentials;
-use s3_standin::{ACCESS_KEY, SECRET, StandIn};
+use s3_standin::{ACCESS_KEY, Listing, SECRET, StandIn};
 
 /// The tests that move tens of MB hold this, so one test's peak is not another's.
 static HEAVY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -1002,6 +1002,53 @@ async fn listing_follows_every_page_and_newest_stays_newest() {
 }
 
 // ─── what is signed is what is sent ─────────────────────────────────────────
+
+#[tokio::test]
+async fn a_truncated_page_without_a_token_is_refused_not_taken_as_the_end() {
+    let stand = StandIn::start().await;
+    let s3 = client(&config(&stand.base), SECRET);
+    stand.page_size(2);
+    for day in 1..=4 {
+        let key = format!("chorus/server-1/2026-11-0{day}-aaaaaaaa.age");
+        stand.put_raw(&key, b"object");
+        stand.put_raw(&format!("{}.json", &key[..key.len() - 4]), b"{}");
+    }
+    stand.listing(Listing::TruncatedWithoutToken);
+    let error = s3.list("chorus/").await.unwrap_err();
+    let text = format!("{error}");
+    assert!(text.contains("truncated"), "a truncated page is not the end: {text}");
+    assert!(text.contains("NextContinuationToken"), "and the error says what was missing: {text}");
+    let error = s3.newest("chorus/").await.unwrap_err();
+    assert!(format!("{error}").contains("truncated"), "{error}");
+}
+
+#[tokio::test]
+async fn a_listing_that_repeats_its_token_or_never_ends_is_refused() {
+    use std::time::Duration;
+    let stand = StandIn::start().await;
+    let s3 = client(&config(&stand.base), SECRET);
+    stand.page_size(2);
+    for day in 1..=3 {
+        let key = format!("chorus/server-1/2026-11-0{day}-aaaaaaaa.age");
+        stand.put_raw(&key, b"object");
+        stand.put_raw(&format!("{}.json", &key[..key.len() - 4]), b"{}");
+    }
+
+    // The same continuation token on every page: following it makes no progress.
+    stand.listing(Listing::RepeatedToken);
+    let outcome = tokio::time::timeout(Duration::from_secs(10), s3.list("chorus/")).await;
+    let error = outcome.expect("the listing must stop, not loop").unwrap_err();
+    assert!(format!("{error}").contains("repeated"), "{error}");
+    let outcome = tokio::time::timeout(Duration::from_secs(10), s3.newest("chorus/")).await;
+    let error = outcome.expect("newest must stop, not loop").unwrap_err();
+    assert!(format!("{error}").contains("repeated"), "{error}");
+
+    // A fresh token on every page: the traversal is bounded.
+    stand.listing(Listing::EndlessTokens);
+    let outcome = tokio::time::timeout(Duration::from_secs(30), s3.list("chorus/")).await;
+    let error = outcome.expect("the listing must stop, not never end").unwrap_err();
+    assert!(format!("{error}").contains("pages"), "{error}");
+}
 
 #[tokio::test]
 async fn a_key_with_reserved_characters_is_signed_as_it_is_sent() {
