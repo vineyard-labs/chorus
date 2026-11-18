@@ -640,6 +640,17 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   over the oldest rows. Test: `blobs::tests::a_stuck_head_does_not_starve_the_sweep` (200 stuck
   rows, then one abandoned upload behind them: the next sweep removes it; it fails with the cursor
   removed).
+
+- A proof's file read is off the writer (D1's second review, finding 5): `prove` ran inside the
+  writer phase, reading up to a 4 MiB chunk from the stored file while holding the database writer
+  and the Write lane. It is now a `Chunk::Prove` step like an upload: phase 1 reads only the
+  `blob_holder` row (the offset and how much has matched) and checks the quota, the bytes are
+  compared with the stored file on a blocking thread with no writer and no lane permit
+  (`compare_range`), and a second writer phase records the holder (`settle_prove`). No test fails on
+  the previous code: the window is one bounded read (about a millisecond from the page cache), too
+  small to time without a hook inside the old phase, so this one is verified by the code path; the
+  proof's semantics stay covered by `tests/blobs.rs::resume_range_and_stranger_denied` and the
+  hash-mismatch cases, which pass unchanged.
  `tests/blobs.rs`'s partition proptest expects a duplicate of the
   every other duplicate is still `409`.
 - `welcome.read_only` (the queue's item 4; ENCRYPTION 9.1). One optional string on the welcome,

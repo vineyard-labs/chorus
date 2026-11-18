@@ -359,40 +359,27 @@ pub(crate) fn may_name(conn: &rusqlite::Connection, account: &str, hash: &str) -
     can_read(conn, account, hash, &uploader).map_err(|e| anyhow::anyhow!("blob check: {}", e.1))
 }
 
-/// Someone else stored this file. Answering 200 to the first chunk told anyone who asked that the
-/// server has it (a dedup oracle), and let them name it in an op without having it. So the
-/// bytes are taken as for a new upload and compared with the stored file, and the account then
-/// holds it. The answers are the ones a new upload gets: 202 per chunk, 201 at the end, and
-/// `hash_mismatch` there if any chunk differed.
-#[allow(clippy::too_many_arguments)]
-fn prove(
-    conn: &rusqlite::Connection,
-    dest: &std::path::Path,
+/// Whether the stored file holds exactly `bytes` at `start`. Reads at most one chunk (4 MiB) on a
+/// blocking thread with no writer and no lane permit: a proof is a file read, not database work
+/// (D1 review, finding 5).
+fn compare_range(dest: &std::path::Path, start: u64, bytes: &[u8]) -> bool {
+    let Ok(mut f) = fs::File::open(dest) else { return false };
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut stored = vec![0u8; bytes.len()];
+    f.read_exact(&mut stored).is_ok() && stored == bytes
+}
+
+/// Phase 4 of a proof: record the holder row, or drop it when the completed file did not match.
+fn settle_prove(
+    s: &AppState,
     hash: &str,
     account: &str,
-    size: u64,
-    (start, end, total): (u64, u64, u64),
-    bytes: &[u8],
+    (_, end, total): (u64, u64, u64),
+    matches: bool,
 ) -> Result<Response, BlobError> {
-    let held: Option<(i64, bool)> = conn
-        .query_row(
-            "SELECT received, matches FROM blob_holder WHERE hash = ?1 AND account_id = ?2",
-            params![hash, account],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(internal)?;
-    // starting again from the beginning is always allowed, as for a new upload
-    let (received, mut matches) = held.filter(|_| start != 0).map_or((0, true), |(r, m)| (r as u64, m));
-    if start != received {
-        return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
-    }
-    matches &= total == size && {
-        let mut stored = vec![0u8; bytes.len()];
-        let mut f = fs::File::open(dest).map_err(internal)?;
-        f.seek(SeekFrom::Start(start)).map_err(internal)?;
-        f.read_exact(&mut stored).is_ok() && stored == bytes
-    };
+    let conn = s.db.write(crate::metrics::current_class());
     let done = end + 1 == total;
     if done && !matches {
         conn.execute("DELETE FROM blob_holder WHERE hash = ?1 AND account_id = ?2", params![hash, account])
@@ -517,6 +504,10 @@ enum Chunk {
     /// Write this chunk (and hash the file if it completes it), then settle it. The claim travels
     /// with it, so a cancelled request does not release it while its blocking write still runs.
     Write(UploadClaim),
+    /// A proof of an already stored file: the offset and how much matched so far come from the
+    /// holder row (phase 1); this chunk's bytes are compared with the stored file on a blocking
+    /// thread (phases 2-3), then recorded (phase 4) - no writer is held across the read (finding 5).
+    Prove { start: u64, end: u64, total: u64, matches: bool },
 }
 
 /// Phase 1, on the writer: who may write, what is on disk, and the claim on this range. Holds no
@@ -525,7 +516,6 @@ fn claim_chunk(
     s: &AppState,
     hash: &str,
     h: &HeaderMap,
-    bytes: &[u8],
     (start, end, total): (u64, u64, u64),
 ) -> Result<(String, Chunk), BlobError> {
     let dest = path(s, hash)?;
@@ -561,8 +551,22 @@ fn claim_chunk(
         {
             return Err(quota());
         }
-        let answer = prove(&conn, &dest, hash, &me.account_id, r.size, (start, end, total), bytes)?;
-        return Ok((me.account_id, Chunk::Answer(answer)));
+        // A proof of someone else's file: the offset and how much has matched so far are the
+        // holder row (database state), so the bytes themselves can be compared off the writer.
+        let held: Option<(i64, bool)> = conn
+            .query_row(
+                "SELECT received, matches FROM blob_holder WHERE hash = ?1 AND account_id = ?2",
+                params![hash, me.account_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(internal)?;
+        // starting again from the beginning is always allowed, as for a new upload
+        let (received, matches) = held.filter(|_| start != 0).map_or((0, true), |(r, m)| (r as u64, m));
+        if start != received {
+            return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
+        }
+        return Ok((me.account_id, Chunk::Prove { start, end, total, matches: matches && total == r.size }));
     }
     // No stored file: this account's own upload. Two accounts may be sending the same hash at once
     // and each has its own row, part file and reservation (D1 review, finding 3).
@@ -731,9 +735,9 @@ pub async fn put_blob(
     }
     // 1. writer: who, whether this chunk may go, and the claim on this account's upload
     let first = {
-        let (hash, h, bytes) = (hash.clone(), h.clone(), bytes.clone());
+        let (hash, h) = (hash.clone(), h.clone());
         s.db_task(crate::metrics::current_class(), WorkLane::Write, move |state| {
-            claim_chunk(&state, &hash, &h, &bytes, (start, end, total))
+            claim_chunk(&state, &hash, &h, (start, end, total))
         })
         .await
         .map_err(|e| internal(format!("{e:#}")))
@@ -742,6 +746,21 @@ pub async fn put_blob(
     let claim = match step {
         Chunk::Answer(response) => return Ok(response),
         Chunk::Write(claim) => claim,
+        Chunk::Prove { start, end, total, matches } => {
+            // the bytes are compared with the stored file with no writer and no lane permit
+            let dest = path(&s, &hash)?;
+            let bytes = bytes.clone();
+            let compared = tokio::task::spawn_blocking(move || compare_range(&dest, start, &bytes))
+                .await
+                .map_err(|e| internal(format!("{e:#}")))?;
+            let (hash, account) = (hash.clone(), account.clone());
+            return s
+                .db_task(crate::metrics::current_class(), WorkLane::Write, move |state| {
+                    settle_prove(&state, &hash, &account, (start, end, total), matches && compared)
+                })
+                .await
+                .map_err(|e| internal(format!("{e:#}")))?;
+        }
     };
     // 2 and 3. no writer, no lane permit: the bytes, the fsync and the hash. The claim rides along
     // so a cancelled request cannot release it while this thread is still writing.
