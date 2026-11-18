@@ -351,7 +351,7 @@ async function aesOpen(
 
 /**
  * A held key as the worker receives it (§4.10): the id and the two non-extractable purpose handles
- * the page put in IndexedDB — the same shape as the module's `SealKey`, which is assignable to it.
+ * the page put in IndexedDB. These stored halves differ from the module's opaque `SealKey` handles.
  */
 export interface SwHeldKey {
   readonly kid: string;

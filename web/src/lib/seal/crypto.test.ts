@@ -93,6 +93,16 @@ describe('AES-GCM key and nonce lengths', () => {
 });
 
 describe('a handle is opaque: only this module makes one', () => {
+  it('cannot change a real wrap handle into a seal handle in place', async () => {
+    const key = await importSecret(raw());
+    expect(Reflect.set(key.wrap, 'purpose', 'seal')).toBe(false);
+    expect(() => Object.defineProperty(key.wrap, 'purpose', { value: 'seal' })).toThrow(TypeError);
+    expect(key.wrap.purpose).toBe('wrap');
+    expect(await refusalOf(() => aesSeal(key.wrap as unknown as SealHandle, nonce, plain, ad))).toBe('bad_key');
+    expect(await refusalOf(() => seal({ key: { ...key, seal: key.wrap as unknown as SealHandle }, nonce, ad, value: 'x' }))).toBe('bad_key');
+    expect((await aesSeal(key.seal, nonce, plain, ad)).length).toBe(plain.length + 16);
+  });
+
   it('refuses a re-tagged copy of a real handle, and a bare key', async () => {
     const key = await importSecret(raw());
     // the shape that used to pass: the wrap half's key, re-tagged as a seal handle

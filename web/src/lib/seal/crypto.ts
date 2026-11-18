@@ -14,7 +14,7 @@
 import { b64, bytesEqual, concat, lp, lpText, sha256, u32be, utf8 } from './bytes';
 import type { Bytes } from './bytes';
 import { SealError } from './errors';
-import { isAesKey, keyOf } from './handles';
+import { isAesKey, isHandleOf, keyOf } from './handles';
 import type { ContentHandle, KeyPurpose, SealHandle, WrapHandle } from './handles';
 
 /** The labels of §4.9: no others exist, and none is a prefix of another. */
@@ -84,8 +84,7 @@ export function nonce12(raw: Bytes): Bytes {
 function handleKey(handle: unknown, purposes: readonly KeyPurpose[], usage: KeyUsage): CryptoKey {
   const key = keyOf(handle);
   if (!key) throw new SealError('bad_key');
-  const purpose = (handle as { purpose?: unknown }).purpose;
-  if (typeof purpose !== 'string' || !purposes.includes(purpose as KeyPurpose)) throw new SealError('bad_key');
+  if (!purposes.some((purpose) => isHandleOf(handle, purpose))) throw new SealError('bad_key');
   const algorithm = key.algorithm as AesKeyAlgorithm | undefined;
   if (algorithm?.name !== 'AES-GCM' || algorithm.length !== 256) throw new SealError('bad_length');
   if (!isAesKey(key, [usage])) throw new SealError('bad_key');

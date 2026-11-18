@@ -2018,3 +2018,10 @@ One caveat on the numbers: **the web numbers for a large key ring were taken bef
 and 204 `crypto.subtle` calls an open, so those rows (open with a ring of 10 and 100, `k` and `w`)
 must be measured again with `cost.bench.test.ts` as it stands now; the other web rows and every
 native and byte row are unaffected.
+
+### 2026-11-18: runtime handle purposes
+
+TypeScript readonly does not prevent JavaScript mutation. Seal handles now freeze
+the public object and retain purpose beside the CryptoKey in the private WeakMap.
+Crypto dispatch and keyring persistence validate the private purpose. Regression
+covers Reflect.set, defineProperty, wrong-purpose encryption and persistence.

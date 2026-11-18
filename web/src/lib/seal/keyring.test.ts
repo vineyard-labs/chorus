@@ -256,9 +256,9 @@ describe('a record that is not a held key is never stored or returned', () => {
     // a plain object where a handle belongs (what a store from an older build holds)
     const plain = { kid: key.kid, key: { kid: key.kid, seal: {}, wrap: {} }, role: 'root' } as never;
     expect(await codeOf(() => keyring.putKey(plain))).toBe('bad_input');
-    // a handle whose key lacks a usage a held half needs
-    const encryptOnly = await importSecret(secretA);
-    expect(keyOf(encryptOnly.seal)).toBeDefined();
+    // Runtime mutation cannot turn the real wrap half into the seal half.
+    expect(Reflect.set(key.wrap, 'purpose', 'seal')).toBe(false);
+    expect(await codeOf(() => keyring.putKey({ kid: key.kid, key: { ...key, seal: key.wrap as never }, role: 'root' }))).toBe('bad_input');
   });
 
   it('skips a corrupt record on every read, as a cache miss (§4.10)', async () => {

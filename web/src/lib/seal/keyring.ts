@@ -37,7 +37,7 @@ import { KEYRING_DB, closeKeysDb, openKeysDb, readKey, readKeys, storedKey, want
 import type { KeyringStoreName, StoredKey } from './keyring-read';
 import type { Bytes } from './bytes';
 import type { ExchangeKey, SigningKey } from './device';
-import { adoptHandle, isAesKey, keyOf } from './handles';
+import { adoptHandle, isAesKey, isHandleOf, keyOf } from './handles';
 import type { SealHandle, WrapHandle } from './handles';
 import { SealError } from './errors';
 
@@ -122,7 +122,7 @@ function storedFromRecord(record: unknown): StoredKey {
   const wrap = keyOf(key.wrap);
   if (!seal || !wrap) throw new SealError('bad_input');
   if (!isAesKey(seal, SEAL_USAGES) || !isAesKey(wrap, WRAP_USAGES)) throw new SealError('bad_input');
-  if ((key.seal as { purpose?: unknown }).purpose !== 'seal' || (key.wrap as { purpose?: unknown }).purpose !== 'wrap') {
+  if (!isHandleOf(key.seal, 'seal') || !isHandleOf(key.wrap, 'wrap')) {
     throw new SealError('bad_input');
   }
   const stored: StoredKey = {

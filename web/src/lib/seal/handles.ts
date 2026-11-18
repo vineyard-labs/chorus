@@ -40,14 +40,15 @@ export type ContentHandle = PurposeHandle<'content'>;
 export type AnyHandle = SealHandle | WrapHandle | ContentHandle;
 
 /** The keys behind the handles this module made; nothing else is ever in here. */
-const KEYS = new WeakMap<object, CryptoKey>();
+const KEYS = new WeakMap<object, Readonly<{ purpose: KeyPurpose; key: CryptoKey }>>();
 
 class Handle {
   readonly purpose: KeyPurpose;
 
   constructor(purpose: KeyPurpose, key: CryptoKey) {
     this.purpose = purpose;
-    KEYS.set(this, key);
+    KEYS.set(this, Object.freeze({ purpose, key }));
+    Object.freeze(this);
   }
 }
 
@@ -61,14 +62,13 @@ class Handle {
  */
 export function keyOf(handle: unknown): CryptoKey | undefined {
   if (typeof handle !== 'object' || handle === null) return undefined;
-  return KEYS.get(handle);
+  return KEYS.get(handle)?.key;
 }
 
 /** Whether `value` is a handle this module made, for `purpose`. */
 export function isHandleOf(value: unknown, purpose: KeyPurpose): boolean {
   if (typeof value !== 'object' || value === null) return false;
-  const handle = value as { purpose?: unknown };
-  return handle.purpose === purpose && KEYS.has(value);
+  return KEYS.get(value)?.purpose === purpose;
 }
 
 /** Whether `value` is a non-extractable AES-256-GCM key usable for all of `usages`. */
