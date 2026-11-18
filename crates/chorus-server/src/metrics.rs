@@ -264,6 +264,8 @@ pub struct Live {
     pub wal_bytes: u64,
     pub op_count: i64,
     pub disk_free: Option<u64>,
+    /// Catch-up spool permits held right now (server-wide; paged.rs).
+    pub spool_permits: usize,
     /// Age of the oldest open bulk snapshot (a catch-up segment): while one is open the WAL
     /// cannot be checkpointed past it.
     pub snapshot_oldest_ms: Option<i64>,
@@ -416,6 +418,12 @@ pub fn render(live: &Live) -> String {
         spool_files,
     );
     gauge(&mut o, "chorus_catchup_spooled_bytes", "Bytes of catch-up pages currently spooled to disk.", spool_bytes);
+    gauge(
+        &mut o,
+        "chorus_catchup_spool_permits_in_use",
+        "Catch-up spool permits held (a spooled segment, or one about to be staged), server-wide.",
+        live.spool_permits,
+    );
 
     header(
         &mut o,

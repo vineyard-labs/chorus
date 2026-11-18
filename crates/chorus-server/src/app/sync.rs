@@ -123,6 +123,9 @@ enum SocketStep {
     /// Wait for the socket's queue to drain below its bound before staging the next segment, so a
     /// slow device costs its own time and one segment of spool, nothing else.
     Drain,
+    /// Every server-wide spool permit is held by a prefix still being delivered: wait for one in
+    /// `run_socket` (no lane, no worker) before staging the next segment (N3 S2/H-2).
+    WaitSpool,
     Close,
 }
 
@@ -136,6 +139,9 @@ struct SocketSession {
     /// stops at its next page instead of running to the end for nobody.
     gone: Arc<std::sync::atomic::AtomicBool>,
     catchup: Option<super::paged::Catchup>,
+    /// A server-wide spool permit acquired while waiting (`SocketStep::WaitSpool`), handed to the
+    /// catch-up on its next `advance` (paged.rs).
+    spool: Option<super::paged::SpoolPermit>,
     /// Metrics for one hello across all its segments.
     hello_started: Option<std::time::Instant>,
     sent_before: u64,
@@ -151,6 +157,7 @@ impl SocketSession {
             close: Arc::new(tokio::sync::Notify::new()),
             gone,
             catchup: None,
+            spool: None,
             hello_started: None,
             sent_before: 0,
         }
@@ -228,6 +235,11 @@ impl SocketSession {
     /// `Again` means another segment is needed (the lane is released in between).
     fn advance(&mut self, s: &AppState, queue: &queue::Queue) -> anyhow::Result<SocketStep> {
         let Some(mut c) = self.catchup.take() else { return Ok(SocketStep::Continue) };
+        // A permit the caller waited for (`WaitSpool`) belongs to this catch-up now; one the last
+        // segment did not spend is still here.
+        if c.spool.is_none() {
+            c.spool = self.spool.take();
+        }
         let gone = self.gone.clone();
         let closed = queue.clone();
         let cancel = move || gone.load(Relaxed) || closed.closed();
@@ -235,6 +247,20 @@ impl SocketSession {
         let mut need_stage = true;
         loop {
             if need_stage {
+                // A segment may spill to disk; every spooled segment holds a server-wide permit
+                // until it is delivered or dropped (N3 S2/H-2). Take one before staging: the caller
+                // waits for it when none is free, so the catch-up lane and the worker are released
+                // in the meantime, and an idle waiter never holds the permit a running catch-up
+                // needs for its next segment.
+                if c.spool.is_none() {
+                    match s.spools.slots().try_acquire_owned() {
+                        Ok(permit) => c.spool = Some(super::paged::SpoolPermit::new(permit, s.spools.clone())),
+                        Err(_) => {
+                            self.catchup = Some(c);
+                            return Ok(SocketStep::WaitSpool);
+                        }
+                    }
+                }
                 match super::paged::stage(s, &mut c, pages, &cancel) {
                     Ok(super::paged::Staged::Gone) => {
                         self.catchup = None;
@@ -674,6 +700,86 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                     }
                 }
                 resume = true;
+            }
+            Ok(SocketStep::WaitSpool) => {
+                // Every spool permit is held by a prefix still being delivered. Wait for one here,
+                // outside the catch-up lane and the workers, and stop waiting the moment the socket
+                // stops mattering (a close, a disconnect, an overflow, an eviction) — the same
+                // watchers as the dispatch loop above.
+                let slots = s.spools.slots();
+                let mut acquire = std::pin::pin!(slots.acquire_owned());
+                let close = session.close.clone();
+                loop {
+                    tokio::select! {
+                        permit = &mut acquire => {
+                            if let Ok(permit) = permit {
+                                session.spool = Some(super::paged::SpoolPermit::new(permit, s.spools.clone()));
+                                resume = true;
+                            }
+                            break;
+                        }
+                        next = stream.next() => match next {
+                            Some(Ok(ref msg @ Message::Text(ref text))) => {
+                                if limits.frames_per_second > 0.0
+                                    && budget
+                                        .take(limits.frame_burst, limits.frames_per_second, std::time::Instant::now())
+                                        .is_err()
+                                {
+                                    send(
+                                        &queue,
+                                        Frame::Error {
+                                            code: "rate_limited".into(),
+                                            message: "too many frames; slow down".into(),
+                                        },
+                                    );
+                                    gone.store(true, Relaxed);
+                                    break;
+                                }
+                                buffered_bytes += text.len();
+                                buffered.push_back(msg.clone());
+                                if buffered.len() > BUFFERED_FRAMES || buffered_bytes > BUFFERED_BYTES {
+                                    send(
+                                        &queue,
+                                        Frame::Error {
+                                            code: "rate_limited".into(),
+                                            message: "too many frames sent while the socket was busy".into(),
+                                        },
+                                    );
+                                    gone.store(true, Relaxed);
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Close(_))) => {
+                                gone.store(true, Relaxed);
+                                break;
+                            }
+                            Some(Ok(_)) => {}
+                            _ => {
+                                gone.store(true, Relaxed);
+                                break;
+                            }
+                        },
+                        () = queue.overflow() => {
+                            queue.closing(Frame::Error {
+                                code: "slow_consumer".into(),
+                                message: "this device is not keeping up; reconnect and catch up".into(),
+                            });
+                            gone.store(true, Relaxed);
+                            break;
+                        }
+                        () = close.notified() => {
+                            queue.closing(Frame::Error {
+                                code: "too_many_connections".into(),
+                                message: "too many open connections for this account; closing the oldest".into(),
+                            });
+                            gone.store(true, Relaxed);
+                            break;
+                        }
+                    }
+                }
+                if gone.load(Relaxed) {
+                    break;
+                }
             }
             Ok(SocketStep::Close) => break,
             Err(e) => {
@@ -1724,6 +1830,7 @@ mod tests {
                 close: Arc::new(tokio::sync::Notify::new()),
                 gone: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 catchup: None,
+                spool: None,
                 hello_started: None,
                 sent_before: 0,
             };
@@ -1952,26 +2059,28 @@ mod tests {
         s.shutdown();
     }
 
-    /// S1/Ha1: a spilled segment keeps 0 resident bytes (its disk part is not charged to the
-    /// queue), so the byte bound alone let a socket that reads nothing stage segment after segment
-    /// (one unlinked 2 MiB spool file and descriptor each). The next segment may only be staged
-    /// once the previous paged item has been written or dropped.
-    #[test]
-    fn a_socket_that_reads_nothing_holds_one_spooled_segment() {
-        let dir = crate::app::TestDir::new("one-spool");
+    /// A file-backed server with one space holding 300 KiB of messages, `sync_catchup_pages = 1`
+    /// (one page per segment, so segments spill) and `sync_catchup_spools` as given. Devices 9 and
+    /// 10 are enrolled for account 1. Fields drop in order: the state (and its connections) before
+    /// the directory.
+    fn spool_server(spools: usize) -> (AppState, crate::app::TestDir) {
+        let dir = crate::app::TestDir::new("spool");
         let mut cfg = Config::default();
         cfg.server.data_dir = dir.path().to_path_buf();
         cfg.server.db_readers = 1;
         cfg.server.sync_catchup_pages = 1;
+        cfg.server.sync_catchup_spools = spools;
         let mut conn = crate::db::open(&cfg.db_path()).unwrap();
         crate::db::migrate(&mut conn).unwrap();
         conn.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'system',0)", [id(1)]).unwrap();
-        conn.execute(
-            "INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at)
-             VALUES (?1,?2,?1,?1,'cli','key',0)",
-            rusqlite::params![id(9), id(1)],
-        )
-        .unwrap();
+        for device in [9, 10] {
+            conn.execute(
+                "INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at)
+                 VALUES (?1,?2,?1,?1,'cli','key',0)",
+                rusqlite::params![id(device), id(1)],
+            )
+            .unwrap();
+        }
         {
             apply(&conn, 1, 10, "space.create", &id(10), json!({"name": "Club", "kind": "shared"}));
             apply(&conn, 1, 10, "channel.create", &id(20), json!({"space_id": id(10), "kind": "text", "name": "chat"}));
@@ -1991,7 +2100,11 @@ mod tests {
             }
             conn.execute_batch("RELEASE big_scope").unwrap();
         }
-        let s = Shared::new(conn, cfg).unwrap();
+        (Shared::new(conn, cfg).unwrap(), dir)
+    }
+
+    /// A hello-style catch-up session for account 1 on `device`, not yet advanced.
+    fn spool_session(s: &AppState, device: u8) -> SocketSession {
         let scopes = {
             let c = s.db.read(Class::Other);
             ingest::scopes_of(&c, &id(1)).unwrap()
@@ -2000,29 +2113,42 @@ mod tests {
             let c = s.db.read(Class::Other);
             s.epoch(&c)
         };
-        let (queue, mut rx) = queue::Queue::new(128 * 1024, 512);
-        let mut socket = SocketSession {
+        SocketSession {
             unsigned: None,
             signed: None,
             me: Some(ingest::Session {
                 account_id: id(1),
-                device_id: id(9),
+                device_id: id(device),
                 sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
             }),
             window: None,
             close: Arc::new(tokio::sync::Notify::new()),
             gone: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             catchup: Some(super::paged::Catchup::new(&id(1), None, None, BTreeMap::new(), scopes, &epoch)),
+            spool: None,
             hello_started: None,
             sent_before: 0,
-        };
+        }
+    }
+
+    /// S1/Ha1: a spilled segment keeps 0 resident bytes (its disk part is not charged to the
+    /// queue), so the byte bound alone let a socket that reads nothing stage segment after segment
+    /// (one unlinked 2 MiB spool file and descriptor each). The next segment may only be staged
+    /// once the previous paged item has been written or dropped.
+    #[test]
+    fn a_socket_that_reads_nothing_holds_one_spooled_segment() {
+        let fixture = spool_server(16);
+        let s = &fixture.0;
+        let (queue, mut rx) = queue::Queue::new(128 * 1024, 512);
+        let mut socket = spool_session(s, 9);
         let mut steps = 0;
         loop {
             steps += 1;
             assert!(steps < 50, "the catch-up finishes in a few segments");
-            match socket.advance(&s, &queue).unwrap() {
+            match socket.advance(s, &queue).unwrap() {
                 SocketStep::Again => {}
                 SocketStep::Drain | SocketStep::Continue => break,
+                SocketStep::WaitSpool => panic!("the default spool bound is not reached by one catch-up"),
                 SocketStep::Close => panic!("the catch-up closed instead of draining"),
             }
         }
@@ -2042,6 +2168,51 @@ mod tests {
         assert_eq!(queue.paged_outstanding(), 0, "writing the item releases its slot");
         drop(prefix);
         socket.catchup = None;
+        s.shutdown();
+    }
+
+    /// S2/H-2: a spooled segment holds one server-wide permit. A second device that cannot get one
+    /// is told to wait (`SocketStep::WaitSpool`, handled outside the catch-up lane and the workers)
+    /// and stages only once a prefix has been delivered or dropped.
+    #[test]
+    fn spooled_segments_share_a_server_wide_permit() {
+        let fixture = spool_server(1);
+        let s = &fixture.0;
+        assert_eq!(s.spools.slots().available_permits(), 1);
+        let (qa, mut rxa) = queue::Queue::new(128 * 1024, 512);
+        let mut a = spool_session(s, 9);
+        let mut steps = 0;
+        loop {
+            steps += 1;
+            assert!(steps < 10, "A drains in a few segments");
+            match a.advance(s, &qa).unwrap() {
+                SocketStep::Again => {}
+                SocketStep::Drain => break,
+                _ => panic!("A must stage a spilled segment and then drain"),
+            }
+        }
+        assert_eq!(s.spools.slots().available_permits(), 0, "A's spooled prefix holds the one permit");
+        assert_eq!(s.spools.permits_in_use(), 1);
+        let (qb, _rxb) = queue::Queue::new(128 * 1024, 512);
+        let mut b = spool_session(s, 10);
+        match b.advance(s, &qb).unwrap() {
+            SocketStep::WaitSpool => {}
+            _ => panic!("B must wait for the permit, not stage"),
+        }
+        assert!(b.catchup.is_some(), "B's catch-up is kept for after the wait");
+        assert_eq!(s.spools.permits_in_use(), 1, "B holds nothing while it waits");
+        // A's writer takes the prefix and drops it after delivery: the permit comes back.
+        let counters = qa.counters();
+        let (item, written) = rxa.try_recv().expect("A's segment is queued").take(&counters);
+        written();
+        drop(item);
+        assert_eq!(s.spools.slots().available_permits(), 1, "the permit is back");
+        assert_eq!(s.spools.permits_in_use(), 0);
+        match b.advance(s, &qb).unwrap() {
+            SocketStep::Drain | SocketStep::Again | SocketStep::Continue => {}
+            _ => panic!("B must stage once the permit is free"),
+        }
+        assert_eq!(s.spools.permits_in_use(), 1, "B now holds the permit");
         s.shutdown();
     }
 }

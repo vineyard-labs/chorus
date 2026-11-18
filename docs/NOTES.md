@@ -306,6 +306,21 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   additive; they shared one gate run).
 
 
+- G3b 5c.3 (N3 reviews, S2/H-2): **spooled segments hold a server-wide permit.** Each socket's
+  spool outlives the catch-up lane, so many slow devices could hold one file each with nothing
+  bounding the total. `Shared.spools` is a `paged::SpoolStats` (per state, not a process global):
+  a semaphore of `[server] sync_catchup_spools` (default 16; 0 = off) and the in-use count. A
+  catch-up takes a permit with `try_acquire` before staging; with none free it returns the new
+  `SocketStep::WaitSpool` and `run_socket` waits for one **outside** the lane and the workers,
+  watching the stream, the close notify, overflow and the gone flag, then hands it to the next
+  `advance`. A permit that a segment does not spend stays with the catch-up; when the segment
+  spills the permit moves into the `Prefix` and is released by its RAII guard on delivery or drop.
+  Waiting before staging (rather than inside `advance`) is what keeps an idle waiter from holding
+  the permit the running catch-up needs for its next segment. `/metrics` reports
+  `chorus_catchup_spool_permits_in_use`. Test:
+  `app::sync::tests::spooled_segments_share_a_server_wide_permit` — one permit: A's spilled prefix
+  holds it, B gets `WaitSpool`, delivering A's prefix returns it and B stages (with the acquire
+  disabled the test fails on B staging).
 - G3b 5c.2 (N3 reviews, S1/Ha1): **one paged catch-up segment per socket at a time.** A catch-up
   prefix past `MEMORY_PREFIX` is spooled to an unlinked file and its *resident* bytes are 0, so the
   queue charged it 64 bytes, `advance`'s `queued_bytes > room` never held, and a socket that read

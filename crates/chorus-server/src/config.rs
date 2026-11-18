@@ -49,6 +49,11 @@ pub struct Server {
     /// Pages one catch-up segment may stage before the lane is given back (default 64; a test sets
     /// it small to force many segments). One segment is what a device holds spooled at a time.
     pub sync_catchup_pages: usize,
+    /// Catch-up segments spooled across the whole server at once (default 16). A segment past
+    /// 64 KiB goes to an unlinked file and holds one of these until it is delivered or dropped, so
+    /// a fleet of slow devices cannot fill the disk and the descriptor table (N3 S2/H-2). 0 turns
+    /// the bound off.
+    pub sync_catchup_spools: usize,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -164,6 +169,7 @@ impl Default for Server {
             sync_queue_bytes: 128 * 1024,
             sync_queue_ops: 512,
             sync_catchup_pages: 64,
+            sync_catchup_spools: 16,
         }
     }
 }

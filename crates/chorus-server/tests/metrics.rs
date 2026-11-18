@@ -354,6 +354,7 @@ async fn counters_move_with_traffic_and_name_nobody() {
     assert_eq!(members.status(), 200);
 
     let text = scrape(&s, &token).await.text().await.unwrap();
+    assert!(text.contains("chorus_catchup_spool_permits_in_use"), "the catch-up spool permit bound is observable");
     let after = metrics::parse(&text);
     let grew = |key: &str| after.get(key).copied().unwrap_or(0.0) - before.get(key).copied().unwrap_or(0.0);
     assert!(grew("chorus_hello_seconds_count") >= 1.0, "a hello was timed");

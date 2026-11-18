@@ -35,6 +35,55 @@ const HANDOFF_OPS: usize = 2048;
 /// Segments a catch-up may throw away (a changed witness or scope list) before the device is told
 /// to reconnect. Published segments are kept, so the reconnect resumes from the cursors it has.
 pub(super) const MAX_DISCARDS: usize = 8;
+
+/// Server-wide catch-up spool accounting, owned by one `Shared`: the permit semaphore and what the
+/// spooled prefixes hold. Per state rather than a process global, so `/metrics` reports this server
+/// and a test sees only its own.
+pub(crate) struct SpoolStats {
+    slots: std::sync::Arc<tokio::sync::Semaphore>,
+    permits_in_use: std::sync::atomic::AtomicUsize,
+}
+
+impl SpoolStats {
+    /// `slots` 0 turns the bound off (the semaphore starts with its largest count).
+    pub(super) fn new(slots: usize) -> Self {
+        let permits = if slots == 0 { tokio::sync::Semaphore::MAX_PERMITS } else { slots };
+        Self {
+            slots: std::sync::Arc::new(tokio::sync::Semaphore::new(permits)),
+            permits_in_use: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    pub(super) fn slots(&self) -> std::sync::Arc<tokio::sync::Semaphore> {
+        self.slots.clone()
+    }
+
+    pub(super) fn permits_in_use(&self) -> usize {
+        self.permits_in_use.load(Relaxed)
+    }
+}
+
+/// One server-wide permit for a spooled catch-up segment: taken before a segment is staged, moved
+/// into the [`Prefix`] when it spills, and released when that prefix is delivered or dropped (N3
+/// S2/H-2). RAII, so every path - delivery, a witness discard, a socket that goes away - returns it.
+pub(super) struct SpoolPermit {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    stats: std::sync::Arc<SpoolStats>,
+}
+
+impl SpoolPermit {
+    pub(super) fn new(permit: tokio::sync::OwnedSemaphorePermit, stats: std::sync::Arc<SpoolStats>) -> Self {
+        stats.permits_in_use.fetch_add(1, Relaxed);
+        Self { permit: Some(permit), stats }
+    }
+}
+
+impl Drop for SpoolPermit {
+    fn drop(&mut self) {
+        self.permit.take();
+        self.stats.permits_in_use.fetch_sub(1, Relaxed);
+    }
+}
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 /// Catch-up bytes currently spooled to disk, and the open spool files, for `/metrics` (H-2).
 static SPOOLED_FILES: AtomicU64 = AtomicU64::new(0);
@@ -55,14 +104,17 @@ pub(super) struct Prefix {
     spooled: u64,
     records: usize,
     pub(super) ops: usize,
+    /// The server-wide spool permit this prefix holds while it has a file (taken from the catch-up
+    /// when it spills; dropped with the prefix, after delivery or a drop).
+    spool_permit: Option<SpoolPermit>,
 }
 
 impl Prefix {
     fn new() -> Self {
-        Self { memory: Vec::new(), file: None, bytes: 0, spooled: 0, records: 0, ops: 0 }
+        Self { memory: Vec::new(), file: None, bytes: 0, spooled: 0, records: 0, ops: 0, spool_permit: None }
     }
 
-    fn push(&mut self, dir: &std::path::Path, frame: Frame) -> anyhow::Result<()> {
+    fn push(&mut self, dir: &std::path::Path, frame: Frame, spool: &mut Option<SpoolPermit>) -> anyhow::Result<()> {
         let ops = match &frame {
             Frame::Ops { ops, .. } => ops.len(),
             _ => 0,
@@ -81,6 +133,7 @@ impl Prefix {
                 return Err(error.into());
             }
             self.file = Some(file);
+            self.spool_permit = spool.take();
             SPOOLED_FILES.fetch_add(1, Relaxed);
             for old in self.memory.drain(..) {
                 write_record(self.file.as_mut().unwrap(), &old)?;
@@ -207,6 +260,9 @@ pub(super) struct Catchup {
     witness: Option<String>,
     /// The pages staged for the segment being published.
     segment: Prefix,
+    /// The server-wide spool permit this catch-up holds for its next segment (moved into the
+    /// `Prefix` when the segment spills; taken from the socket on the next `advance`).
+    pub(super) spool: Option<SpoolPermit>,
     /// Whether the staged segment reached the end of the log (it then goes to the handoff).
     drained: bool,
     /// Each scope's digest as of a sequence, with the witness it was computed under: refolded
@@ -240,6 +296,7 @@ impl Catchup {
             access,
             witness: None,
             segment: Prefix::new(),
+            spool: None,
             drained: false,
             bases: BTreeMap::new(),
             discards: 0,
@@ -330,7 +387,11 @@ pub(super) fn stage(s: &AppState, c: &mut Catchup, pages: usize, cancel: impl Fn
             let Some(last) = ops.last().and_then(|op| op.seq) else { break };
             let visible = visible(&conn, &c.account, c.window, ops)?;
             if !visible.is_empty() {
-                c.segment.push(&s.cfg.server.data_dir, Frame::Ops { scope: scope.clone(), ops: visible, to: last })?;
+                c.segment.push(
+                    &s.cfg.server.data_dir,
+                    Frame::Ops { scope: scope.clone(), ops: visible, to: last },
+                    &mut c.spool,
+                )?;
             }
             cursor = last;
             c.next.insert(scope.clone(), last);
@@ -473,12 +534,20 @@ fn handoff(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &queue::Queu
         c.next.insert(scope.clone(), last);
         let visible = visible(conn, &c.account, c.window, tail)?;
         if !visible.is_empty() {
-            c.segment.push(&s.cfg.server.data_dir, Frame::Ops { scope: scope.clone(), ops: visible, to: last })?;
+            c.segment.push(
+                &s.cfg.server.data_dir,
+                Frame::Ops { scope: scope.clone(), ops: visible, to: last },
+                &mut c.spool,
+            )?;
         }
     }
     for (scope, to, digest) in &ends {
         crate::digests::remember(conn, &c.account, scope, c.window, *digest)?;
-        c.segment.push(&s.cfg.server.data_dir, Frame::Caught { scope: scope.clone(), to: *to, digest: *digest })?;
+        c.segment.push(
+            &s.cfg.server.data_dir,
+            Frame::Caught { scope: scope.clone(), to: *to, digest: *digest },
+            &mut c.spool,
+        )?;
     }
     // A scope gained or lost since `Welcome`: the client pulls the one it gained and forgets the
     // one it lost (SYNC §6.5, `Frame::Scope`). Pages for a lost scope were never published.
@@ -486,7 +555,7 @@ fn handoff(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &queue::Queu
         let add: Vec<String> = c.access.iter().filter(|scope| !c.welcome.contains(scope)).cloned().collect();
         let remove: Vec<String> = c.welcome.iter().filter(|scope| !c.access.contains(scope)).cloned().collect();
         if !add.is_empty() || !remove.is_empty() {
-            c.segment.push(&s.cfg.server.data_dir, Frame::Scope { add, remove })?;
+            c.segment.push(&s.cfg.server.data_dir, Frame::Scope { add, remove }, &mut c.spool)?;
         }
         c.welcome = c.access.clone();
     }
