@@ -695,7 +695,9 @@ pub fn refresh_guest(conn: &Connection, account: &str, space: &str) -> rusqlite:
     let guest: bool = conn
         .prepare_cached(
             "SELECT EXISTS (SELECT 1 FROM channel_permission cp JOIN channel c ON c.id = cp.channel_id
-               WHERE c.space_id = ?2 AND cp.target_type = 'account' AND cp.target_id = ?1
+               WHERE c.space_id = ?2 AND c.special IS NULL AND coalesce(c.kind,'') <> 'thread'
+                 AND c.deleted_at IS NULL
+                 AND cp.target_type = 'account' AND cp.target_id = ?1
                  AND EXISTS (SELECT 1 FROM json_each(cp.allow) WHERE value = 'view')
                  AND NOT EXISTS (SELECT 1 FROM json_each(cp.deny) WHERE value = 'view'))",
         )?

@@ -1427,6 +1427,156 @@ fn a_guest_override_before_its_channel_grants_the_scope_when_the_channel_arrives
     assert!(ingest::can_access(&c, &guest, &space_scope).unwrap(), "and the guest can reach the space");
 }
 
+/// Hydrogen's follow-up on the early override: `special_denied` refuses an override on a special
+/// channel, but a `channel.set_permission` that arrives before the channel exists cannot see what
+/// it will be. The create now asks `refresh_guest` again, and that check counts only normal, live
+/// text channels — so an override that named a future Notes (or thread) channel grants nothing.
+#[test]
+fn an_early_override_does_not_share_a_special_or_thread_channel() {
+    let (c, owner, _, _) = setup();
+    // A special channel only exists in a system's own internal space, and only its owner may make
+    // one (`perms::special_denied`).
+    let mine = new_id(1, [15; 10]);
+    let mine_scope = format!("space:{mine}");
+    // Space access before the create, as the API and enrolment do theirs.
+    ingest::grant(&c, &owner, &mine_scope).unwrap();
+    ingest::server_op(
+        &c,
+        &owner,
+        "space.create",
+        &mine_scope,
+        Some(&mine),
+        json!({"kind": "internal", "name": "Mine"}),
+        T,
+    )
+    .unwrap();
+    let guest = new_id(1, [234; 10]);
+    c.execute("INSERT INTO account(id, kind, created_at) VALUES (?1, 'person', 0)", [&guest]).unwrap();
+    let granted = |c: &Connection, at: &str| -> bool {
+        c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM scope_access WHERE account_id = ?1 AND scope = ?2)",
+            [&guest, at],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    // The Notes channel: the override arrives first, on an id nobody has seen yet.
+    let notes = new_id(1, [235; 10]);
+    accept_at(
+        &c,
+        &owner,
+        &new_id(T as u64 + 20, [7; 10]),
+        "channel.set_permission",
+        &mine_scope,
+        Some(&notes),
+        json!({"target_type": "account", "target_id": guest, "allow": ["view"], "deny": []}),
+        Hlc::new((T + 20) as u64, 0, 1),
+        T + 20,
+    );
+    accept_at(
+        &c,
+        &owner,
+        &notes,
+        "channel.create",
+        &mine_scope,
+        Some(&notes),
+        json!({"space_id": mine, "kind": "text", "name": "notes", "special": "notes"}),
+        Hlc::new((T + 21) as u64, 0, 1),
+        T + 21,
+    );
+    assert!(!granted(&c, &mine_scope), "an early override must not share a special channel");
+    // A thread channel: the same shape, the same answer (a thread's visibility is its parent's).
+    // Its parent message must exist (`write_denied` refuses a thread whose message is not here yet),
+    // so this case gets its own internal space with a normal channel and one message, and no
+    // override on that channel.
+    let room = new_id(1, [16; 10]);
+    let room_scope = format!("space:{room}");
+    ingest::grant(&c, &owner, &room_scope).unwrap();
+    let base = new_id(1, [238; 10]);
+    ingest::server_op(
+        &c,
+        &owner,
+        "space.create",
+        &room_scope,
+        Some(&room),
+        json!({"kind": "internal", "name": "Room"}),
+        T,
+    )
+    .unwrap();
+    accept_at(
+        &c,
+        &owner,
+        &base,
+        "channel.create",
+        &room_scope,
+        Some(&base),
+        json!({"space_id": room, "kind": "text", "name": "base"}),
+        Hlc::new((T + 30) as u64, 0, 1),
+        T + 30,
+    );
+    let parent = new_id(1, [239; 10]);
+    accept_at(
+        &c,
+        &owner,
+        &parent,
+        "message.send",
+        &room_scope,
+        Some(&parent),
+        json!({"channel_id": base, "text": "parent", "entities": []}),
+        Hlc::new((T + 31) as u64, 0, 1),
+        T + 31,
+    );
+    let thread = new_id(1, [240; 10]);
+    accept_at(
+        &c,
+        &owner,
+        &new_id(T as u64 + 32, [10; 10]),
+        "channel.set_permission",
+        &room_scope,
+        Some(&thread),
+        json!({"target_type": "account", "target_id": guest, "allow": ["view"], "deny": []}),
+        Hlc::new((T + 32) as u64, 0, 1),
+        T + 32,
+    );
+    accept_at(
+        &c,
+        &owner,
+        &thread,
+        "channel.create",
+        &room_scope,
+        Some(&thread),
+        json!({"space_id": room, "kind": "thread", "parent_message_id": parent, "name": "thread"}),
+        Hlc::new((T + 33) as u64, 0, 1),
+        T + 33,
+    );
+    assert!(!granted(&c, &room_scope), "nor a thread channel");
+    // And a normal one still does, in the same space and for the same account.
+    let chat = new_id(1, [237; 10]);
+    accept_at(
+        &c,
+        &owner,
+        &new_id(T as u64 + 24, [9; 10]),
+        "channel.set_permission",
+        &mine_scope,
+        Some(&chat),
+        json!({"target_type": "account", "target_id": guest, "allow": ["view"], "deny": []}),
+        Hlc::new((T + 24) as u64, 0, 1),
+        T + 24,
+    );
+    accept_at(
+        &c,
+        &owner,
+        &chat,
+        "channel.create",
+        &mine_scope,
+        Some(&chat),
+        json!({"space_id": mine, "kind": "text", "name": "shared"}),
+        Hlc::new((T + 25) as u64, 0, 1),
+        T + 25,
+    );
+    assert!(granted(&c, &mine_scope), "a normal channel still grants the guest the space");
+}
+
 /// Astra's finding (HIGH): two writes with the SAME clock were decided by arrival order while the
 /// core fold - and so a rename's refold or a rebuild - keeps the smaller op id. A role change is a
 /// visibility input, so the wrong winner can widen access; the highlight one is the same rule.

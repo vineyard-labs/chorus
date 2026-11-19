@@ -1526,7 +1526,7 @@ fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
                      VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT(space_id, account_id) DO UPDATE SET
                        role = excluded.role, role_hlc = excluded.role_hlc, role_op = excluded.role_op",
-                    params![o.entity(), p("account_id"), p("role"), o.hlc.to_string(), o.id],
+                    params![o.entity().unwrap_or(""), p("account_id"), p("role"), o.hlc.to_string(), o.id],
                 )?;
             }
             Ok(())

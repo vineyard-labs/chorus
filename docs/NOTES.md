@@ -1254,6 +1254,16 @@ rebuilt. Tests: `projection::a_guest_override_before_its_channel_grants_the_scop
 `sync_e2e::a_guest_override_before_its_channel_streams_once_the_channel_arrives` (a live guest gets
 the `Scope` frame, the channel op and then a message; with only one of the two changes it fails at
 "the created channel grants the early override").
+
+**A special channel is the one thing the early override must not reach** (Hydrogen's follow-up):
+`special_denied` refuses an override on a special channel, but an override that named the channel
+*before it existed* cannot see what it will become. `refresh_guest`'s EXISTS now counts only normal,
+live text channels (`special IS NULL`, not a thread, not deleted), mirroring `special_denied`, so a
+`channel.set_permission` that is later answered by a Notes (or Handover) channel create, or by a
+thread, grants nothing — no `scope_access`, no `Frame::Scope`, no `space.create`/`space.set` ops, no
+row in `GET /spaces`. Test:
+`projection::an_early_override_does_not_share_a_special_or_thread_channel` (the Notes channel and a
+thread grant nothing; a normal channel in the same space still grants).
 #### Rule-deletion check (G3b)
 
 Two reviews found that the first version of `tests/incremental_digests.rs` proved less than it
@@ -1335,19 +1345,23 @@ drops on a revise, and the empty file list); `space.delete`/`restore`; pins; `po
 followed by a join of the same account** (a rejoin a history rule can hide messages behind), an op
 in an `account:` scope, and one in the `server` scope.
 
-The generator's ids and arms after the `76f5518a` review. `apply_in` now derives an op id from
-(author, scope, kind, entity, clock, payload) instead of the arrival `seq`: at an equal clock the
-core keeps the smallest id, so an id that grew with arrival could make the same ops answer
-differently in two arrival orders. New arms: `read.set`; a `space.set_role` for the guest (who is
-never joined in this fixture) and for a present member, with roles other than `custom`; a guest's
-`channel.set_permission` allow and its revoke on the channel ids a late `channel.create` may make
-(so "the override before its channel" happens whenever the create lands later — the step order is
-random, not forced); and, when the flag is set, an unproven `poll.cast` in a space, inserted and
-projected without `op::validate` (what an older server sees when a newer client pushes one). Still
-not expressible, and worth adding when a rule starts to depend on it: a `space.set_role` that
-arrives before a **join in the same run** (only the leave-then-join pair exists; the guest has no
-join at all), a `highlight.reorder` before its `highlight.add` (the fixture has no highlights), a
-`front.*` kind, and a message whose `attachment.create` sits in a **different** space.
+The generator's ids and arms after the `76f5518a` review. `apply_step` derives an op id from what
+the op is **and its position in the generated sequence** (`author|scope|kind|entity|clock|step|
+payload`, 80 hash bits into `new_id`), never from the arrival `seq`: at an equal clock the core keeps
+the smallest id, so an id that grew with arrival could make the same ops answer differently in two
+arrival orders, while the step keeps two otherwise identical steps in one run from colliding on one
+id (an id that repeated would hit the `op.id` primary key). The whole steps (a rejoin, an unproven
+kind, an `account:` op, a `server` op) live on one modulus, `% 44`, disjoint from the 40 tuple arms
+on `% 40`, so no step steals a kind from them. New arms: `read.set`; a `space.set_role` for the
+guest (who is never joined in this fixture), with roles other than `custom`; a guest's
+`channel.set_permission` allow and revoke on the channel ids a late `channel.create` may make (so
+"the override before its channel" happens whenever the create lands later — the step order is
+random, not forced); and an unproven `poll.cast` in a space, inserted and projected without
+`op::validate` (what an older server sees when a newer client pushes one). Still not expressible,
+and worth adding when a rule starts to depend on it: a `space.set_role` that arrives before a
+**join in the same run** (only the leave-then-join pair exists; the guest has no join at all), a
+`highlight.reorder` before its `highlight.add` (the fixture has no highlights), a `front.*` kind,
+and a message whose `attachment.create` sits in a **different** space.
 
 Each rule above was then narrowed one step further (dropped entirely, or reduced to the op
 author's own row) and `cargo test --profile gate -p chorus-server --test incremental_digests` run;
