@@ -230,10 +230,11 @@ one queued 64 KiB chunk, parts are `bytes::Bytes` (a retry shares the buffer, ne
 no second full copy of the backup is written to disk; the manifest is held in memory at about 120
 bytes per blob (12 MB at 100,000 blobs) and its entries are walked one at a time. Measured rather
 than claimed, with the default 8 MiB part: each memory test runs its upload in a process of its own
-and samples that process from its start until the upload ends (the child marks the end; its later
-hash comparisons load the whole object). The 200 MB test reads 39.2 MiB, about 8 MiB of which is the
-in-process stand-in's buffered request body; the 100,000-blob test (about 51 MB of tar) reads
-49.5 MiB and allows 70 MiB (two parts, the 12 MB manifest, the 10 MB manifest text, 32 MiB harness).
+and samples that process only between an upload-start and an upload-done marker (the child waits for
+the sampler to stop, so setup and the later hash checks are not counted). The 200 MB test reads
+39.1 MiB, about 8 MiB of which is the in-process stand-in's buffered request body; the 100,000-blob
+test (about 51 MB of tar) reads about 50 MiB and allows 70 MiB (two parts, the 12 MB manifest, the
+10 MB manifest text, 32 MiB harness).
 `offsite.part_bytes` above 8 MiB is capped at 8 MiB, the one-part bound the uploader keeps. Control
 requests (list, start, part, complete, abort, put) time out after 120 s; a whole-object download has
 no total limit - a large backup on a slow link must finish - but it is given a deadline scaled to
@@ -291,6 +292,29 @@ lifecycle rule keeps the newest object longer than `check_days` and aborts incom
 uploads after a day. Some gateways want
 `UNSIGNED-PAYLOAD` for streamed bodies; this client hashes each part instead, which needs no
 special permission.
+
+**When the monthly check fails.** `GET /admin/health` shows `last_check_ok: false` with the reason
+and the object it tried (`last_check_note`); `/metrics` shows `chorus_offsite_check_ok 0` and the
+time of the failure. A failure is retried on the next nightly run, so one bad night heals itself.
+If it persists: (1) list the bucket under the prefix and compare with
+`offsite-state.json`'s `last_upload.object` - a lifecycle rule that expired the object the server
+recorded is the common cause; (2) if the object is gone, the nightly upload replaces it (the local
+backups are untouched), and the next check verifies the new one; (3) if the object is there but the
+size or hash differs, someone else wrote to the bucket - treat the copy as untrusted and keep the
+local snapshot; (4) `chorus-server offsite restore --object <key> --into <new dir>` on the owner's PC
+proves decryption independently of the server. The server never deletes or repairs an offsite
+object: retention is the bucket's lifecycle rule alone.
+
+**After a reinstall or a restore to a new data directory.** `offsite-state.json` lives in the data
+directory and is what the check trusts. A server restored from a snapshot made *before* an upload
+has no record of it, so the check refuses that object ("not the object this server uploaded") until
+the next nightly upload writes a new one; that is deliberate - an object this server cannot account
+for is never called verified. Copy `offsite-state.json` along with the data directory when moving a
+server, or accept one night's upload before the monthly check has something it trusts.
+
+**Space needed to restore.** A restore downloads the whole ciphertext beside the destination
+(`chorus-offsite-<id>.age`), then unpacks the staging directory next to it, then renames it into
+place: allow about twice the object's size free on that volume, plus the unpacked `snapshot/`.
 
 
 ## 6. Deploy / update

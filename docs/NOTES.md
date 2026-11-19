@@ -1959,13 +1959,15 @@ settled which side was wrong.
   created and renames it to the target only when every check passed.
 - **A counting global allocator cannot be used here.** The workspace sets `unsafe_code = "forbid"`,
   so the memory tests run each measured upload in a process of its own and sample *that* process's
-  working set from `Get-Process` from its start until the upload ends (the child writes a marker
-  file; its later hash-comparison assertions allocate the whole object and must not count). With an
-  8 MiB part the 200 MB upload reads 39.2 MiB, including the in-process stand-in's request body;
-  100,000 blobs read 49.5 MiB. Measuring the shared test binary instead made the bound depend on
-  test order (the 144 MB round-trip test leaves allocator pages behind). A measurement that returns
-  no number fails the test on Windows; on a platform with no sampler the assertion is skipped
-  explicitly, never passed on 0.
+  working set from `Get-Process` between two markers: the child writes an upload-start marker just
+  before `offsite::upload`, then a done marker when it returns and waits for the sampler to write a
+  stopped marker, so fixture setup and the post-upload hash/decrypt checks are never charged to the
+  upload. With an 8 MiB part the 200 MB upload reads 39.1 MiB, including the in-process stand-in's
+  request body; 100,000 blobs read about 50 MiB (repeated runs 49.7-50.4 MiB) and allow 70 MiB.
+  Measuring the shared test binary instead made the bound depend on test order (the 144 MB
+  round-trip test leaves allocator pages behind), and a sampler that does not stay for the whole
+  upload undercounts. A measurement that returns no number fails the test on Windows; on a platform
+  with no sampler the assertion is skipped explicitly, never passed on 0.
 - **A virtual-host list signs the bucket host but must also address it.** With `path_style = false`
   the listing request went to the endpoint host while the signature named `bucket.endpoint`; the
   client now builds the wire target from `signed.path` and sends the signed `Host` in both styles.

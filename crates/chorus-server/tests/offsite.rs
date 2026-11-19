@@ -11,20 +11,31 @@ use s3_standin::{ACCESS_KEY, Listing, SECRET, StandIn};
 /// The tests that move tens of MB hold this, so one test's peak is not another's.
 static HEAVY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Sample one process's working set while the work runs, from one PowerShell process, until `done`
-/// exists (the work finished; `stop_watching` creates it) or `max_seconds` passes (so a panicking
-/// test cannot leave a sampler running), and return the maximum. The workspace forbids `unsafe`, so
-/// the test cannot install a counting global allocator; the sampled working set is the process's
-/// real high-water mark for the whole run, and `Uploaded::max_buffered` remains the client's own
-/// bound. A monotonic `PeakWorkingSet64` would include tests that ran earlier in the same binary, so
-/// it is sampled instead.
-fn watch_memory_for(pid: u32, done: &std::path::Path, max_seconds: u32) -> Option<std::process::Child> {
+/// Sample one process's working set while the work runs, from one PowerShell process: wait for
+/// `start`, sample until `done`, then write `stopped` so the child can proceed knowing no later
+/// allocation will be counted. `max_seconds` bounds the whole sampler, so a panicking test cannot
+/// leave it running. The workspace forbids `unsafe`, so the test cannot install a counting global
+/// allocator; the sampled working set is the process's real high-water mark, and
+/// `Uploaded::max_buffered` remains the client's own bound.
+fn watch_memory_for(
+    pid: u32,
+    start: &std::path::Path,
+    done: &std::path::Path,
+    stopped: &std::path::Path,
+    max_seconds: u32,
+) -> Option<std::process::Child> {
     let script = format!(
-        "$p=Get-Process -Id {pid}; $max=0; $i=0; while (-not (Test-Path '{}') -and $i -lt {}) {{ \
-         $p.Refresh(); if ($p.WorkingSet64 -gt $max) {{ $max=$p.WorkingSet64 }}; \
-         Start-Sleep -Milliseconds 25; $i++ }}; $max",
+        "$p=Get-Process -Id {pid}; $max=0; $i=0; $n={limit}; \
+         while (-not (Test-Path '{}') -and $i -lt $n) {{ Start-Sleep -Milliseconds 25; $i++ }}; \
+         $i=0; while (-not (Test-Path '{}') -and $i -lt $n) {{ $p.Refresh(); \
+         if ($p.WorkingSet64 -gt $max) {{ $max=$p.WorkingSet64 }}; \
+         Start-Sleep -Milliseconds 25; $i++ }}; \
+         Set-Content -Path '{}' -Value 'stopped'; \
+         if ($max -gt 0) {{ $max }}",
+        start.display(),
         done.display(),
-        max_seconds * 40
+        stopped.display(),
+        limit = max_seconds * 40
     );
     std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
@@ -33,19 +44,51 @@ fn watch_memory_for(pid: u32, done: &std::path::Path, max_seconds: u32) -> Optio
         .ok()
 }
 
-/// Stop the sampler the work started and return its maximum over the whole run.
+/// Stop the sampler the work started and return its maximum over the sampled window.
 fn stop_watching(done: &std::path::Path, child: Option<std::process::Child>) -> Option<u64> {
     let _ = std::fs::write(done, b"done");
     watched_peak(child)
 }
 
-/// Tell the parent's sampler the measured upload is over, so its post-upload assertions (which load
-/// the whole object to compare hashes) are not counted against the upload's bound. No-op when the
-/// child is run by hand.
-fn measured_upload_finished() {
-    if let Some(path) = std::env::var_os("CHORUS_MEASURED_DONE") {
-        let _ = std::fs::write(path, b"upload finished");
+/// Tell the parent's sampler the measured upload is about to start (fixture setup is not charged to
+/// the upload). No-op when the child is run by hand.
+fn measured_upload_started() {
+    if let Some(path) = std::env::var_os("CHORUS_MEASURED_START") {
+        let _ = std::fs::write(path, b"upload starting");
     }
+}
+
+/// Tell the sampler the measured upload is over, and wait for it to confirm it stopped, so its
+/// post-upload checks (which hash or decrypt the object) are never counted against the upload's
+/// bound. No-op when the child is run by hand.
+fn measured_upload_finished() {
+    let Some(done) = std::env::var_os("CHORUS_MEASURED_DONE") else {
+        return;
+    };
+    let _ = std::fs::write(done, b"upload finished");
+    if let Some(stopped) = std::env::var_os("CHORUS_MEASURED_STOPPED") {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !std::path::Path::new(&stopped).exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+/// The SHA-256 of an object in the stand-in, read in 64 KiB chunks: the measured children must not
+/// load a whole ciphertext into memory for their post-upload checks.
+fn object_sha256(stand: &StandIn, key: &str) -> String {
+    use sha2::Digest;
+    let mut file = stand.object_file(key).expect("the object in the stand-in");
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buffer).unwrap();
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Run one measured test in a process of its own and sample *that* process's working set. The
@@ -56,13 +99,17 @@ fn measured_upload_finished() {
 fn measured_in_a_fresh_process(test: &str, bound: u64, what: &str) {
     let exe = std::env::current_exe().expect("the test binary's path");
     let dir = test_dir("measured");
+    let start = dir.0.join("memory-start");
     let done = dir.0.join("memory-done");
+    let stopped = dir.0.join("memory-stopped");
     let mut child = std::process::Command::new(&exe)
         .args(["--exact", test, "--ignored", "--nocapture", "--test-threads=1"])
+        .env("CHORUS_MEASURED_START", &start)
         .env("CHORUS_MEASURED_DONE", &done)
+        .env("CHORUS_MEASURED_STOPPED", &stopped)
         .spawn()
         .unwrap_or_else(|error| panic!("can't start the measured child {test}: {error}"));
-    let watcher = watch_memory_for(child.id(), &done, 300);
+    let watcher = watch_memory_for(child.id(), &start, &done, &stopped, 300);
     let status = child.wait().expect("the measured child");
     let sampled = measured_peak(stop_watching(&done, watcher), what);
     assert!(status.success(), "the measured child {test} failed ({status}); run it with --ignored --exact {test}");
@@ -438,6 +485,7 @@ async fn measured_200mb_upload_child() {
     assert!(hash.len() == 64);
 
     let part = cfg.offsite.part_size();
+    measured_upload_started();
     let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
     measured_upload_finished();
     assert!(uploaded.max_buffered <= part, "buffered {} bytes for a {part}-byte part", uploaded.max_buffered);
@@ -445,10 +493,7 @@ async fn measured_200mb_upload_child() {
     assert!(uploaded.manifest.ciphertext_bytes >= size, "the ciphertext carries the 200 MB blob");
     assert_eq!(uploaded.manifest.blob_bytes, size);
     assert_eq!(stand.object_size(&uploaded.object), Some(uploaded.manifest.ciphertext_bytes));
-    assert_eq!(
-        uploaded.manifest.ciphertext_sha256,
-        chorus_server::offsite::s3::sha256_hex(&stand.object(&uploaded.object).unwrap())
-    );
+    assert_eq!(uploaded.manifest.ciphertext_sha256, object_sha256(&stand, &uploaded.object));
     // The object is a coherent age stream of exactly the tar that was written: it decrypts (age
     // authenticates every chunk) to the same bytes as a fresh tar of the same set.
     let identity = crypto::identity(&secret).unwrap();
@@ -537,16 +582,14 @@ async fn measured_hundred_thousand_blobs_child() {
     drop(manifest); // the test's own copy must not count against the upload's peak
 
     let part = cfg.offsite.part_size();
+    measured_upload_started();
     let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
     measured_upload_finished();
     assert!(uploaded.max_buffered <= part, "buffered {} bytes for a {part}-byte part", uploaded.max_buffered);
     assert_eq!(uploaded.manifest.parts, (uploaded.manifest.ciphertext_bytes as usize).div_ceil(part));
     assert_eq!(uploaded.manifest.blob_bytes, 0, "the blobs are empty, and the set counts what it lists");
     assert_eq!(stand.object_size(&uploaded.object), Some(uploaded.manifest.ciphertext_bytes));
-    assert_eq!(
-        uploaded.manifest.ciphertext_sha256,
-        chorus_server::offsite::s3::sha256_hex(&stand.object(&uploaded.object).unwrap())
-    );
+    assert_eq!(uploaded.manifest.ciphertext_sha256, object_sha256(&stand, &uploaded.object));
     // Everything that was listed went into the stream: the ciphertext decrypts to the tar's length.
     let identity = crypto::identity(&secret).unwrap();
     let mut reader = crypto::decrypt_reader(&identity, Box::new(stand.object_file(&uploaded.object).unwrap())).unwrap();
@@ -568,6 +611,16 @@ async fn measured_hundred_thousand_blobs_child() {
 
 /// One part on each side, the manifest (12 MB at 100k blobs), the 10 MB manifest text the set reads
 /// whole, and 32 MiB for the measured process's own harness.
+#[test]
+fn a_hundred_thousand_blobs_upload_one_entry_at_a_time() {
+    let part = chorus_server::config::Offsite::default().part_size();
+    measured_in_a_fresh_process(
+        "measured_hundred_thousand_blobs_child",
+        2 * part as u64 + 12 * 1024 * 1024 + 10 * 1024 * 1024 + 32 * 1024 * 1024,
+        "the 100k-blob upload",
+    );
+}
+
 #[tokio::test]
 async fn an_upload_that_loses_a_blob_mid_stream_aborts_the_multipart() {
     // A finished local set whose second blob is gone when the tar reaches it. The first blob fills
@@ -603,16 +656,6 @@ async fn an_upload_that_loses_a_blob_mid_stream_aborts_the_multipart() {
     assert!(text.contains(&missing), "the error names the blob: {text}");
     assert_eq!(stand.open_uploads(), 0, "the interrupted upload was aborted");
     assert!(stand.keys().is_empty(), "neither an object nor its manifest was written: {:?}", stand.keys());
-}
-
-#[test]
-fn a_hundred_thousand_blobs_upload_one_entry_at_a_time() {
-    let part = chorus_server::config::Offsite::default().part_size();
-    measured_in_a_fresh_process(
-        "measured_hundred_thousand_blobs_child",
-        2 * part as u64 + 12 * 1024 * 1024 + 10 * 1024 * 1024 + 32 * 1024 * 1024,
-        "the 100k-blob upload",
-    );
 }
 
 struct HashingWriter<'a>(&'a mut sha2::Sha256);
@@ -1575,6 +1618,9 @@ async fn no_check_before_an_upload_and_a_failed_check_is_retried_next_night() {
     offsite::run_check(&cfg).await;
     assert!(offsite::State::read(&cfg).last_check_at.is_none());
     assert!(!offsite::check_due(&cfg, chorus_server::now_ms()).await);
+    // and the public check refuses without listing the bucket
+    let error = offsite::check(&cfg, None).await.unwrap_err();
+    assert!(format!("{error:#}").contains("has not uploaded"), "{error:#}");
 
     offsite::run_nightly(&cfg, &snapshot).await;
     assert!(offsite::check_due(&cfg, chorus_server::now_ms()).await, "uploaded, never checked");

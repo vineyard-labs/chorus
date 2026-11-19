@@ -9,11 +9,13 @@
 //! on a blocking thread and handed to the signer as a prehashed payload, so a retry clones a handle
 //! rather than the bytes. The manifest is held in memory at about 120 bytes per blob (100,000 blobs
 //! is about 12 MB, and `set::entries` builds one path at a time). Each memory test runs its upload
-//! in a process of its own and samples that process until the upload ends: 39.2 MiB with an 8 MiB
-//! part on the 200 MB set, about 8 MiB of which is the in-process stand-in's buffered request body;
-//! the 100,000-blob set (about 51 MB of tar) reads 49.5 MiB and allows 70 MiB (two parts, the
-//! manifest, its text and 32 MiB of harness). The manifest object beside the `.age` object records
-//! what the check and a restore need.
+//! in a process of its own and samples that process from an upload-start marker until an
+//! upload-done marker (the child waits for the sampler to confirm it stopped, so fixture setup and
+//! the post-upload hash checks are never charged): 39.1 MiB with an 8 MiB part on the 200 MB set,
+//! about 8 MiB of which is the in-process stand-in's buffered request body; the 100,000-blob set
+//! (about 51 MB of tar) reads about 50 MiB and allows 70 MiB (two parts, the manifest, its text and
+//! 32 MiB of harness). The manifest object beside the `.age` object records what the check and a
+//! restore need.
 //!
 //! [`check`] is what the server can do without the private key: it downloads the object it recorded
 //! uploading (never merely the newest one), hashes the ciphertext as it streams, compares it with the

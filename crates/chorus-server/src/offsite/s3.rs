@@ -2,9 +2,11 @@
 //! upload (create, part, complete, abort), a plain put, a streamed get and a prefix list.
 //!
 //! Two HTTP clients: control requests (everything but a download) are bounded at 120 s in total, so
-//! a dead socket cannot hang the nightly job; a whole-object GET has no total limit, because a
-//! 200 MiB backup at 1 MiB/s would otherwise always fail, but every client has a 60 s idle-read
-//! timeout, so a download that truly stalls still fails.
+//! a dead socket cannot hang the nightly job; a whole-object GET through [`S3::get`] has no total
+//! limit, because a 200 MiB backup at 1 MiB/s would otherwise always fail, and every client has a
+//! 60 s idle-read timeout, so a download that truly stalls still fails. The check and the restore do
+//! not use the unbounded form: they call [`S3::get_within`] with a deadline scaled to the object's
+//! size, so even a peer that trickles a byte at a time cannot hold the nightly loop.
 //!
 //! A listing is followed page by page and never taken on trust: a truncated page without a usable
 //! continuation token is an error, a token that repeats is refused, and a traversal is bounded, so
@@ -112,8 +114,9 @@ impl S3 {
     }
 
     /// Rebuild both HTTP clients with these timeouts; tests use short ones. `request` bounds the
-    /// control requests in total; `read` is the idle-read timeout for both clients. A download has
-    /// no total timeout either way: only its idle reads are bounded.
+    /// control requests in total; `read` is the idle-read timeout for both clients. The download
+    /// client carries no total deadline of its own: a whole-object read is bounded per call by
+    /// [`S3::get_within`] (check and restore) or not at all by [`S3::get`].
     pub fn set_timeouts(&mut self, request: Duration, read: Duration) {
         if let Ok(http) = build_client(Some(request), read) {
             self.http = http;
