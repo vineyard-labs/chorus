@@ -117,6 +117,13 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   leave the tests `UP-TO-DATE`. App-module tests calling the real core need the plain JNA jar and
   `jna.library.path`.
 - A web message-search timing test (16 ms) can fail under Gradle load; rerun before chasing it.
+- `F:\DunBuild\chorus-gate.ps1` takes the machine-wide lock (`F:\DunBuild\revisit-scratch\gate.lock`)
+  **itself** (create-new, 5 s retries, then a 25-minute stale timeout). Do not pre-create that file to
+  "reserve" a slot: the script treats an existing lock as another lane's and waits out the whole
+  timeout before deleting it, which looks exactly like a stuck gate (2026-11-20). Run the script and
+  let it queue; for any other one-off heavy `cargo`, take the same lock the same way and remove it in
+  `finally`. A `cargo fmt`/`cargo test` started outside the lock can hang on another gate's package
+  cache lock - format with the toolchain's `rustfmt.exe` directly when that happens.
 
 ## Fixtures and the shared core
 
