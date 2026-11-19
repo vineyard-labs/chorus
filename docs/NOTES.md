@@ -2617,3 +2617,22 @@ the measurements of both kept-seed shapes under the machine-wide lock.
   repeat cannot move it). The first and third fail on the previous lookup (404 instead of 204); with
   the lookup fixed but the update left blind, the first fails again (`revoked_at` moved by a
   millisecond and the wipe choice flipped), so both halves of the contract have a failing parent.
+
+- The spooled catch-up gauges follow the spool's real life (review of the D1 range, round 3,
+  finding 1; the code came in with the merge at `71b201a0`). `Prefix::push` counted a file when it
+  spilled and the frames written afterwards, but not the records it drained from memory; `deliver`
+  took the file out of the prefix, so `Drop` saw none and never gave the file or its bytes back, and
+  a spooled prefix dropped before delivery subtracted the drained bytes it had never added - a `u64`
+  underflow that turned `chorus_catchup_spooled_bytes` into ~u64::MAX. The drained records are
+  counted now, and one `release_spool` (called before the file is taken in `deliver` and the test
+  reader, and from `Drop`) gives back exactly what was added, so a delivered prefix returns the
+  gauges to baseline and a discarded one can never wrap. Test:
+  `app::paged::tests::the_spooled_gauges_are_released` (spill, deliver, then spill and drop; it
+  fails on the previous accounting with the gauges left at `(1, 40036)` after delivery).
+- A quota refusal on HEAD is read from its status, not its body (review of the D1 range, round 3,
+  finding 2). `head_settle` answers `507` after dropping the refused upload, but a HEAD carries no
+  body, so the uploader's `refused()` found nothing, threw a plain error and stalled the queue for
+  ten seconds before sending a chunk that could only be refused again. A `507` from HEAD is now
+  `UploadRefused('quota')`, so the file is set aside with its reason and the files behind it go in
+  the same pass. Test: `uploads.test.ts`'s `a quota HEAD without a body is set aside and the queue
+  moves on` (it fails on the previous code: the file is retried, not blocked).

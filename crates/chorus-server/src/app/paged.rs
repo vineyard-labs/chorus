@@ -85,6 +85,7 @@ impl Prefix {
             for old in self.memory.drain(..) {
                 write_record(self.file.as_mut().unwrap(), &old)?;
                 self.spooled += old.len() as u64;
+                SPOOLED_BYTES.fetch_add(old.len() as u64, Relaxed);
             }
         }
         if let Some(file) = &mut self.file {
@@ -98,6 +99,18 @@ impl Prefix {
         self.records += 1;
         self.ops += ops;
         Ok(())
+    }
+
+    /// Release this prefix's spool accounting: its file and exactly the bytes added for it. Called
+    /// before the file is taken (delivery and the test reader) and on drop, so a delivered prefix
+    /// gives the gauges back and a discarded one never subtracts bytes it did not add (review of the
+    /// D1 range, round 3).
+    fn release_spool(&mut self) {
+        if self.file.is_some() {
+            SPOOLED_FILES.fetch_sub(1, Relaxed);
+            SPOOLED_BYTES.fetch_sub(self.spooled, Relaxed);
+            self.spooled = 0;
+        }
     }
 
     fn rewind(&mut self) -> anyhow::Result<()> {
@@ -123,6 +136,7 @@ impl Prefix {
     {
         use futures_util::SinkExt;
         use tokio::io::AsyncReadExt;
+        self.release_spool();
         if let Some(file) = self.file.take() {
             let mut file = tokio::fs::File::from_std(file);
             for _ in 0..self.records {
@@ -143,6 +157,7 @@ impl Prefix {
     #[cfg(test)]
     fn frames(mut self) -> Vec<Frame> {
         self.rewind().unwrap();
+        self.release_spool();
         let texts = if let Some(mut file) = self.file.take() {
             (0..self.records)
                 .map(|_| {
@@ -162,10 +177,7 @@ impl Prefix {
 
 impl Drop for Prefix {
     fn drop(&mut self) {
-        if self.file.is_some() {
-            SPOOLED_FILES.fetch_sub(1, Relaxed);
-            SPOOLED_BYTES.fetch_sub(self.spooled, Relaxed);
-        }
+        self.release_spool();
     }
 }
 
@@ -530,6 +542,57 @@ mod tests {
     use super::*;
     use chorus_core::sync::{ClientEngine, MemStore};
     use chorus_core::{hlc::Hlc, id::new_id, time::TimeSource};
+
+    /// The spooled gauges follow the spool's real life (review of the D1 range, round 3): a
+    /// delivered prefix gives back its file and bytes, and dropping one before delivery never
+    /// subtracts bytes it did not add (which wrapped `chorus_catchup_spooled_bytes` to ~u64::MAX).
+    #[tokio::test]
+    async fn the_spooled_gauges_are_released() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        #[derive(Default)]
+        struct Collect(Vec<Message>);
+        impl futures_util::Sink<Message> for Collect {
+            type Error = ();
+            fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), ()> {
+                self.0.push(item);
+                Ok(())
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("chorus-spool-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // two frames past MEMORY_PREFIX (64 KiB) spill the first into the file
+        let frame = || Frame::Scope { add: vec!["x".repeat(40_000)], remove: Vec::new() };
+        let before = spooled();
+
+        let mut delivered = Prefix::new();
+        delivered.push(&dir, frame()).unwrap();
+        delivered.push(&dir, frame()).unwrap();
+        assert_eq!(spooled().0, before.0 + 1, "a prefix is spooled");
+        assert!(spooled().1 > before.1, "and its bytes are counted");
+        delivered.rewind().unwrap();
+        delivered.deliver(&mut Collect::default()).await.unwrap();
+        assert_eq!(spooled(), before, "delivery releases both gauges");
+
+        let mut discarded = Prefix::new();
+        discarded.push(&dir, frame()).unwrap();
+        discarded.push(&dir, frame()).unwrap();
+        assert_eq!(spooled().0, before.0 + 1);
+        drop(discarded);
+        assert_eq!(spooled(), before, "a discarded spool releases exactly what it added, never underflows");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn id(n: u8) -> String {
         new_id(1, [n; 10])

@@ -108,6 +108,21 @@ describe('uploads the server refuses for good', () => {
     expect(answers).toHaveLength(0);
   });
 
+  it('a quota HEAD without a body is set aside and the queue moves on', async () => {
+    const refused = file('a'.repeat(64));
+    const next = file('b'.repeat(64));
+    store.uploads = [refused, next];
+    // a HEAD carries no body: the status alone says the quota refused it, and it is already dropped
+    answers.push(new Response(null, { status: 507 }), new Response(null, { status: 404 }), new Response(null, { status: 201 }));
+
+    await flushUploads(device);
+
+    expect(refused.blocked?.code).toBe('quota');
+    expect(next.blocked).toBeUndefined();
+    expect(uploaded).toEqual([next.hash]); // the file behind it went in the same pass
+    expect(answers).toHaveLength(0);
+  });
+
   it('a refused HEAD is set aside with its reason, not counted as uploaded', async () => {
     const one = file('f'.repeat(64));
     store.uploads = [one];

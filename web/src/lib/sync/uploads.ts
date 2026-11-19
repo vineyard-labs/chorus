@@ -79,6 +79,10 @@ async function send(upload: BlobUpload, dev: DeviceRecord): Promise<void> {
   // restore (SYNC.md §7.3). A 403 is not an answer this endpoint gives any more; treating it as
   // done dropped a file the server had refused.
   if (head.status === 200) return;
+  // A HEAD carries no body, so a refusal's reason cannot be read from it: a 507 is the quota (the
+  // server has already dropped the refused upload), so set the file aside instead of stalling the
+  // queue for ten seconds and sending a chunk that can only be refused again.
+  if (head.status === 507) throw new UploadRefused('quota', 'over quota');
   if (head.status !== 404 && head.status !== 206) {
     const why = await refused(head);
     if (why) throw why;
