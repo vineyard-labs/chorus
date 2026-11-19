@@ -518,7 +518,9 @@ the apps' parser, mentioning your own members and the server's emoji), `plain` o
 ## 5. Blobs
 
 ```
-HEAD /blobs/{sha256}                  200 complete | 206 + Upload-Offset partial | 404 missing or unreadable
+HEAD /blobs/{sha256}                  200 complete | 206 + Upload-Offset partial | 404 missing or
+                                      unreadable | 507 quota when finishing a complete part would take
+                                      the account over it (D-167)
 PUT  /blobs/{sha256}                  Content-Range chunks (≤ 4 MB each); verifies hash on completion;
                                       200 if already complete and the caller uploaded or holds it;
                                       another account's finished blob answers like a new upload (202

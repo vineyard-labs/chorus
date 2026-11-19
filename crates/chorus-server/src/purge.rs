@@ -173,8 +173,17 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
         for hash in &parts {
             if crate::blobs::valid_hash(hash) {
                 let part = crate::blobs::part_for(&crate::blobs::sharded(&cfg.blob_dir(), hash), account);
-                if part.exists() {
-                    std::fs::remove_file(part)?;
+                // the rows are already committed gone: a file that will not unlink (Windows, a
+                // directory, a racing sweep) must not abort the rest of the purge, its blobs and its
+                // log (second review of the D1 range, finding 3)
+                match std::fs::remove_file(&part) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => tracing::warn!(
+                        blob = %hash,
+                        error = %e,
+                        "purge: an unfinished upload's part cannot be removed; the row is gone, the file stays"
+                    ),
                 }
             }
         }

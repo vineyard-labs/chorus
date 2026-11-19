@@ -2575,3 +2575,28 @@ the measurements of both kept-seed shapes under the machine-wide lock.
   with its reason now, and a test asserts that) and rejects a `206` without an `upload-offset`
   instead of reading it as zero. `tests/blobs.rs`'s mismatch test now checks the real part name
   (`.alice.part`); it was asserting on a path that never existed.
+
+- The second review of the D1 range found the upload paths still racy in five ways; all are closed.
+  (1) A HEAD arriving while a PUT was writing a first chunk deleted or rewound the caller's
+  `blob_upload` row (the part is not on disk yet at that moment), dropping the quota and the slot and
+  leaving a part file nothing walks. `head_lookup` now takes the upload claim before touching the
+  row: if a request owns it, HEAD answers the row's offset and changes nothing. (2) `expire_uploads`
+  filtered the open uploads out of the fetched page and then reset the cursor when the filtered page
+  was short, so a page of uploads in flight restarted the sweep every minute and starved the rows
+  behind it; the cursor is now taken from the fetched page (200 rows or the end of the pass) before
+  filtering. (3) A part file that would not unlink aborted `purge::run` after its transaction had
+  committed, leaving later parts, unreferenced blobs and the purge log undone; the part loop now
+  logs a warning and continues. (4) The stale-row branch of `claim_chunk` answered 200 to anyone who
+  could read the stored file, not only its uploader or a holder, so a 200 could be followed by a
+  refused `attachment.create`; the predicate is now uploader-or-holder, like the first branch.
+  (5) A HEAD whose part vanished between the lookup and the read answered 500 (the io kind was
+  flattened into a string) and a suspended account could still resume a proof; the read keeps its
+  kind and a missing part answers 404, and the holder branch refuses a suspended account too.
+  Tests: `blobs::tests::head_leaves_an_upload_a_request_is_writing`,
+  `::a_page_of_uploads_in_flight_does_not_reset_the_sweep`,
+  `::purging_an_account_tolerates_a_part_it_cannot_remove` and
+  `::a_suspended_account_does_not_resume_a_proof` - all four fail on the previous code (the row
+  deleted, the cursor reset, `run` returning an error, 206 instead of 404). The 500 path and the
+  uploader-or-holder predicate have no dedicated test: the first needs a part to vanish between two
+  statements in one writer phase, and the second needs a readable-but-not-held blob (a post's
+  visibility) for one request; both are one-line predicates covered by reading.

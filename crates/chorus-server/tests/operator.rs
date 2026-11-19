@@ -770,7 +770,8 @@ async fn an_upload_over_the_quota_is_refused_with_quota_and_keeps_what_is_stored
     let stored: i64 = s.conn().query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&digest], |r| r.get(0)).unwrap();
     assert_eq!(stored, 0, "no blob row for the refused upload");
     let dest = s.dir.path().join("blobs").join(&digest[..2]).join(&digest[2..4]).join(&digest);
-    assert!(!dest.exists() && !dest.with_extension("part").exists(), "no file was left behind");
+    let part = dest.with_extension("alice.part");
+    assert!(!dest.exists() && !part.exists(), "no file was left behind");
 
     // what was already stored is untouched and still readable
     let url = format!("{}/blobs/{}", s.base, hash(&first));

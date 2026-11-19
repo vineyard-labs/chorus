@@ -140,7 +140,7 @@ pub fn expire_uploads(
          WHERE stored_at < ?1 AND (?2 = 0 OR (stored_at, hash, account_id) > (?3, ?4, ?5))
          ORDER BY stored_at, hash, account_id LIMIT ?6",
     )?;
-    let stale: Vec<(String, String, i64, String, i64, i64)> = st
+    let page: Vec<(String, String, i64, String, i64, i64)> = st
         .query_map(
             params![
                 cutoff,
@@ -153,10 +153,17 @@ pub fn expire_uploads(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )?
         .collect::<Result<_, _>>()?;
+    // The cursor moves past every row fetched, open ones included. A page of uploads in flight (or
+    // of stuck rows) must not reset it to the start, or the rows behind it are never reached (second
+    // review of the D1 range, finding 2). A short page is the end of the pass.
+    let next = if page.len() < EXPIRY_MAX {
+        None
+    } else {
+        page.last().map(|(hash, account, _, _, at, _)| (*at, hash.clone(), account.clone()))
+    };
     // a request already writing one of these is finishing or dropping it itself: sweeping its part
-    // out from under the hash of a HEAD or a final PUT would earn a 500 (review of the D1 range,
-    // finding 2)
-    let stale: Vec<(String, String, i64, String, i64, i64)> = stale
+    // out from under the hash of a HEAD or a final PUT would earn a 500
+    let stale: Vec<(String, String, i64, String, i64, i64)> = page
         .into_iter()
         .filter(|(hash, account, _, _, _, _)| {
             let open = open.lock().unwrap_or_else(|e| e.into_inner());
@@ -197,13 +204,6 @@ pub fn expire_uploads(
         unremoved_gone(&key);
         conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])?;
     }
-    // a short page means the sweep reached the end: the next one starts over, and rows whose part
-    // is still held are retried then, not at the head of every page
-    let next = if stale.len() < EXPIRY_MAX {
-        None
-    } else {
-        stale.last().map(|(hash, account, _, _, at, _)| (*at, hash.clone(), account.clone()))
-    };
     *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = next;
     Ok(stale.len())
 }
@@ -489,7 +489,14 @@ pub async fn head_blob(
     };
     // 3. writer: the verdict, still holding the claim
     let (hash, account) = (hash.clone(), account.clone());
-    let matches = verify.map_err(internal)?;
+    let matches = match verify {
+        Ok(matches) => matches,
+        // a cancelled request or the sweep took the part between the lookup and the read
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        }
+        Err(e) => return Err(internal(e)),
+    };
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |state| {
         head_settle(&state, &hash, &account, size, &mime, matches, claim)
     })
@@ -521,6 +528,16 @@ fn head_lookup(s: &AppState, hash: &str, h: &HeaderMap) -> Result<HeadStep, Blob
             // sets the file aside (D-167).
             return Ok(HeadStep::Answer(StatusCode::NOT_FOUND.into_response()));
         }
+        // A request already writing this upload owns its row: a HEAD must not heal, delete or
+        // rewind it under a first chunk still being written - it would drop the quota and slot and
+        // leave a part file nothing walks (second review of the D1 range, finding 1). Answer from
+        // the row and touch nothing.
+        let Some(claim) = s.claim_upload(hash, &me.account_id) else {
+            let offset = if u.received >= u.size { 0 } else { u.received };
+            return Ok(HeadStep::Answer(
+                (StatusCode::PARTIAL_CONTENT, [("upload-offset", offset.to_string())]).into_response(),
+            ));
+        };
         let part = part_for(&dest, &me.account_id);
         // the bytes on disk are the truth: a crash between claiming a chunk and writing it leaves
         // the row ahead of the file, and a HEAD that repeated the row's number would skip the tail
@@ -534,11 +551,7 @@ fn head_lookup(s: &AppState, hash: &str, h: &HeaderMap) -> Result<HeadStep, Blob
         }
         if on_disk == u.size {
             // every byte is on disk but nothing was promoted (a crash after the final write, before
-            // the rename or the settle): hash it off the writer and finish it. The claim keeps a
-            // concurrent restart from rewriting the part while it is hashed.
-            let Some(claim) = s.claim_upload(hash, &me.account_id) else {
-                return Ok(HeadStep::Answer((StatusCode::PARTIAL_CONTENT, [("upload-offset", "0")]).into_response()));
-            };
+            // the rename or the settle): hash it off the writer and finish it, still under the claim
             return Ok(HeadStep::Verify { account: me.account_id.clone(), size: u.size, mime: u.mime.clone(), claim });
         }
         if part.is_file() && on_disk > 0 {
@@ -563,6 +576,10 @@ fn head_lookup(s: &AppState, hash: &str, h: &HeaderMap) -> Result<HeadStep, Blob
     }
     if let Some(r) = row(&conn, hash)? {
         if !can_read(&conn, &me.account_id, hash, &r.uploader)? {
+            if crate::accounts::suspended(&conn, &me.account_id).map_err(internal)? {
+                // resuming a proof is a write too; the PUT that follows carries the reason
+                return Ok(HeadStep::Answer(StatusCode::NOT_FOUND.into_response()));
+            }
             // part way through sending the bytes of someone else's file (`prove`): resume like any
             // upload, from zero when the row claims the end (its last chunk was never settled)
             let sent: Option<i64> = conn
@@ -761,7 +778,10 @@ fn claim_chunk(
                     params![hash, me.account_id],
                 )
                 .map_err(internal)?;
-                if !can_read(&conn, &me.account_id, hash, &r.uploader)? {
+                // 200 promises the caller may name the hash: only its uploader or a holder may,
+                // not anyone who can read it through a post that may be gone by the time it names
+                // it (second review of the D1 range, finding 4)
+                if r.uploader != me.account_id && !holds(&conn, hash, &me.account_id)? {
                     return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
                 }
                 return Ok((me.account_id, Chunk::Answer(StatusCode::OK.into_response())));
@@ -849,17 +869,17 @@ fn write_chunk(
     if !complete {
         return Ok(false);
     }
-    file_matches(&part, hash)
+    file_matches(&part, hash).map_err(|e| e.to_string())
 }
 
 /// Whether the file at `path` hashes to `hash`, read in bounded pieces: on a blocking thread, with
 /// no writer and no lane permit (an upload's final write, and a HEAD that finishes a crashed one).
-fn file_matches(path: &std::path::Path, hash: &str) -> Result<bool, String> {
-    let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
+fn file_matches(path: &std::path::Path, hash: &str) -> std::io::Result<bool> {
+    let mut f = fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];
     loop {
-        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        let n = f.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -1335,6 +1355,210 @@ mod tests {
                 .unwrap();
         assert!(done, "the finished proof stays finished");
         assert!(matches, "and its verdict stands");
+    }
+
+    /// A shared app over an in-memory database, with account 'a', a device and a session "t".
+    fn shared_for_a(cfg: &crate::config::Config) -> crate::app::AppState {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+        conn.execute(
+            "INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at)
+             VALUES ('a-device','a','a','a','cli','k',0)",
+            [],
+        )
+        .unwrap();
+        let now = crate::now_ms();
+        conn.execute(
+            "INSERT INTO session(token_hash,device_id,created_at,expires_at) VALUES (?1,'a-device',?2,?3)",
+            rusqlite::params![crate::auth::hash("t"), now, now + 3_600_000],
+        )
+        .unwrap();
+        crate::app::Shared::new(conn, cfg.clone()).unwrap()
+    }
+
+    fn alice_headers() -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, "Bearer t".parse().unwrap());
+        h
+    }
+
+    /// A HEAD that arrives while a request is writing a first chunk must not heal, delete or rewind
+    /// the row: it answers the row's offset and leaves the upload to its writer (second review of
+    /// the D1 range, finding 1).
+    #[test]
+    fn head_leaves_an_upload_a_request_is_writing() {
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-head-busy-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let s = shared_for_a(&cfg);
+        let hash = format!("{:064x}", 41u32);
+        s.db.write(crate::metrics::Class::Other)
+            .execute(
+                "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+                 VALUES (?1,'a',8192,'image/png',4096,0)",
+                [&hash],
+            )
+            .unwrap();
+        // the PUT writing the first chunk holds the claim; the part is not on disk yet
+        let claim = s.claim_upload(&hash, "a").unwrap();
+        match head_lookup(&s, &hash, &alice_headers()).unwrap() {
+            HeadStep::Answer(r) => {
+                assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+                assert_eq!(r.headers().get("upload-offset").and_then(|v| v.to_str().ok()), Some("4096"));
+            }
+            HeadStep::Verify { .. } => panic!("it must not hash a part a request is writing"),
+        }
+        drop(claim);
+        let rows: i64 = s
+            .db
+            .write(crate::metrics::Class::Other)
+            .query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1 AND account_id = 'a'", [&hash], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1, "the row still belongs to the request writing it");
+    }
+
+    /// A page of uploads in flight does not reset the sweep to the start: the cursor moves past
+    /// them and the row behind is reached on the next call (second review of the D1 range,
+    /// finding 2).
+    #[test]
+    fn a_page_of_uploads_in_flight_does_not_reset_the_sweep() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-expire-page-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let now = 10 * 86_400_000;
+        let old = now - UPLOAD_TTL_MS - 1;
+        let mut hashes = Vec::new();
+        for i in 0..200u32 {
+            let hash = format!("{:064x}", i + 1);
+            conn.execute(
+                "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+                 VALUES (?1,'a',8,'image/png',0,?2)",
+                rusqlite::params![hash, old],
+            )
+            .unwrap();
+            hashes.push((hash, "a".to_string()));
+        }
+        let victim = format!("{:064x}", 999u32);
+        conn.execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+             VALUES (?1,'a',8,'image/png',0,?2)",
+            rusqlite::params![victim, old],
+        )
+        .unwrap();
+        let victim_part = sharded(&cfg.blob_dir(), &victim).with_extension("a.part");
+        std::fs::create_dir_all(victim_part.parent().unwrap()).unwrap();
+        std::fs::write(&victim_part, vec![1u8; 8]).unwrap();
+        let open = std::sync::Mutex::new(std::collections::HashSet::from_iter(hashes));
+
+        assert_eq!(expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open).unwrap(), 0, "all in flight");
+        assert!(victim_part.exists());
+        assert_eq!(
+            expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open).unwrap(),
+            1,
+            "the sweep moved past the page in flight"
+        );
+        assert!(!victim_part.exists(), "and swept the row behind it");
+        *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// A suspended account does not resume a proof (second review of the D1 range, finding 5).
+    #[test]
+    fn a_suspended_account_does_not_resume_a_proof() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        for who in ["a", "b"] {
+            conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person',?1,0)", [who]).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at)
+             VALUES ('a-device','a','a','a','cli','k',0)",
+            [],
+        )
+        .unwrap();
+        let now = crate::now_ms();
+        conn.execute(
+            "INSERT INTO session(token_hash,device_id,created_at,expires_at) VALUES (?1,'a-device',?2,?3)",
+            rusqlite::params![crate::auth::hash("t"), now, now + 3_600_000],
+        )
+        .unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-head-suspended-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let hash = format!("{:064x}", 42u32);
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, vec![4u8; 4096]).unwrap();
+        conn.execute(
+            "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+             VALUES (?1,4096,'image/png',?2,'b',4096,1)",
+            rusqlite::params![hash, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blob_holder(hash,account_id,received,matches,is_complete) VALUES (?1,'a',1024,1,0)",
+            [&hash],
+        )
+        .unwrap();
+        crate::accounts::suspend(&conn, "a", "test", now).unwrap();
+        let s = crate::app::Shared::new(conn, cfg).unwrap();
+        match head_lookup(&s, &hash, &alice_headers()).unwrap() {
+            HeadStep::Answer(r) => assert_eq!(r.status(), StatusCode::NOT_FOUND, "a suspended account resumes nothing"),
+            HeadStep::Verify { .. } => panic!("nothing of hers is on disk"),
+        }
+    }
+
+    /// A part file that will not unlink does not abort the purge: the rows are already committed
+    /// gone, and the rest of the work - the other parts, the unreferenced blobs, the log - still
+    /// happens (second review of the D1 range, finding 3).
+    #[test]
+    fn purging_an_account_tolerates_a_part_it_cannot_remove() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('x','person','x',0)", []).unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-purge-stuck-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let stuck = format!("{:064x}", 1u32);
+        let ordinary = format!("{:064x}", 2u32);
+        let stored = format!("{:064x}", 3u32);
+        for hash in [&stuck, &ordinary] {
+            conn.execute(
+                "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+                 VALUES (?1,'x',8,'image/png',3,0)",
+                [hash],
+            )
+            .unwrap();
+        }
+        let stuck_part = part_for(&sharded(&cfg.blob_dir(), &stuck), "x");
+        std::fs::create_dir_all(&stuck_part).unwrap();
+        std::fs::write(stuck_part.join("held"), b"x").unwrap();
+        let ordinary_part = part_for(&sharded(&cfg.blob_dir(), &ordinary), "x");
+        std::fs::write(&ordinary_part, b"abc").unwrap();
+        let dest = sharded(&cfg.blob_dir(), &stored);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, b"stored").unwrap();
+        conn.execute(
+            "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+             VALUES (?1,6,'image/png',0,'x',6,1)",
+            [&stored],
+        )
+        .unwrap();
+
+        crate::purge::run(&cfg, &mut conn, &crate::purge::Target::Account("x".to_string()), "test").unwrap();
+        assert!(!ordinary_part.exists(), "the ordinary part is removed");
+        assert!(stuck_part.exists(), "the one that cannot be removed stays");
+        let blobs: i64 = conn.query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&stored], |r| r.get(0)).unwrap();
+        assert_eq!(blobs, 0, "an unreferenced stored blob is still dropped");
+        assert!(!dest.exists());
+        assert!(cfg.server.data_dir.join("purge.log").exists(), "and the purge is logged");
     }
 
     /// The uploads a request is writing: expiry leaves a key in this set alone.
