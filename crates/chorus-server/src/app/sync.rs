@@ -1602,6 +1602,8 @@ mod tests {
 
     /// One op a batch carries: author, space, kind, entity, payload.
     type TestOp = (u8, u8, &'static str, String, serde_json::Value);
+    /// The same with an explicit scope (an `account:`/`server` op, or a second space).
+    type ScopedOp = (u8, String, &'static str, String, serde_json::Value);
 
     struct Device {
         id: String,
@@ -1625,6 +1627,11 @@ mod tests {
             let mut fixture = Fixture { s, devices: Vec::new() };
             {
                 let conn = fixture.s.db.write(Class::Ingest);
+                // As auth does at enrolment: an account holds its own `account:` scope, so an
+                // `account:` op has a scope to be delivered in.
+                for a in accounts {
+                    ingest::grant(&conn, &id(*a), &format!("account:{}", id(*a))).unwrap();
+                }
                 for (account, device) in devices {
                     // two devices of each account, all holding the same scopes as their account
                     conn.execute(
@@ -1653,16 +1660,42 @@ mod tests {
 
         /// Apply one op and fan it out with `fan`: the reference (`true`) or the indexed version.
         fn batch(&self, reference: bool, skip: Option<&str>, ops: Vec<TestOp>) -> anyhow::Result<()> {
+            self.batch_at(
+                reference,
+                skip,
+                ops.into_iter().map(|(a, s, kind, entity, payload)| (a, scope(s), kind, entity, payload)).collect(),
+            )
+        }
+
+        /// [`Fixture::batch`] with an explicit scope per op: an `account:` or `server` op, or ops
+        /// of two spaces in one batch.
+        fn batch_at(&self, reference: bool, skip: Option<&str>, ops: Vec<ScopedOp>) -> anyhow::Result<()> {
             let conn = self.s.db.write(Class::Ingest);
             let accepted: Vec<ingest::Accepted> = ops
                 .into_iter()
-                .map(|(author, space, kind, entity, payload)| apply(&conn, author, space, kind, &entity, payload))
+                .map(|(author, at, kind, entity, payload)| apply_at(&conn, author, &at, kind, &entity, payload))
                 .collect();
             if reference {
                 fan_out_reference(&self.s, &conn, &accepted, skip)
             } else {
                 fan_out(&self.s, &conn, &accepted, skip)
             }
+        }
+
+        /// Space access as the API grants it when it creates a space (`spaces.rs`): a row only, so
+        /// it is visible to the fan-out on the next scope-changing op.
+        fn grant(&self, account: u8, at: &str) {
+            let conn = self.s.db.write(Class::Other);
+            ingest::grant(&conn, &id(account), at).unwrap();
+        }
+
+        /// One device's per-device delivery state. Neither field touches the scope index; both
+        /// fixtures of a comparison must be set the same way.
+        fn set_device(&self, device: u8, window: Option<i64>, paused: &[String]) {
+            let mut peers = self.s.peers.lock().unwrap_or_else(|e| e.into_inner());
+            let p = peers.by_device.get_mut(&id(device)).expect("a registered device");
+            p.window = window;
+            p.paused = paused.iter().cloned().collect();
         }
 
         /// Every frame each device was sent, in order.
@@ -1815,12 +1848,24 @@ mod tests {
         entity: &str,
         payload: serde_json::Value,
     ) -> ingest::Accepted {
+        apply_at(conn, author, &scope(space), kind, entity, payload)
+    }
+
+    /// [`apply`] in an explicit scope (an `account:` or `server` op, or a second space).
+    fn apply_at(
+        conn: &Connection,
+        author: u8,
+        at: &str,
+        kind: &str,
+        entity: &str,
+        payload: serde_json::Value,
+    ) -> ingest::Accepted {
         let next: i64 = conn.query_row("SELECT coalesce(max(seq),0)+1 FROM op", [], |r| r.get(0)).unwrap();
         let mut op = Op {
             id: new_id(next as u64 + 5000, [241; 10]),
             kind: kind.into(),
             v: 1,
-            scope: scope(space),
+            scope: at.into(),
             entity_id: Some(entity.to_string()),
             hlc: Hlc::new(next as u64 * 10, 0, 1),
             device_at: next * 10,
@@ -1857,12 +1902,23 @@ mod tests {
         ];
         let chat = id(20);
         let other = id(21);
+        let second = id(22);
+        // The owner's space access is the API's, not a `space.join`'s (`spaces.rs` grants it before
+        // the create), so both fixtures get it the same way before anything is fanned out.
+        for f in both.iter() {
+            for space in [10u8, 11] {
+                f.grant(1, &scope(space));
+            }
+        }
         // The two fixtures must start from identical state.
         let setup: Vec<Vec<TestOp>> = vec![vec![
             (1, 10, "space.create", id(10), json!({"name": "Club", "kind": "shared"})),
             (1, 10, "channel.create", chat.clone(), json!({"space_id": id(10), "kind": "text", "name": "chat"})),
             (1, 10, "channel.create", other.clone(), json!({"space_id": id(10), "kind": "text", "name": "other"})),
             (1, 10, "space.join", id(10), json!({"account_id": id(2)})),
+            // A second space the owner holds and account 2 does not: a batch may span both.
+            (1, 11, "space.create", id(11), json!({"name": "Studio", "kind": "shared"})),
+            (1, 11, "channel.create", second.clone(), json!({"space_id": id(11), "kind": "text", "name": "studio"})),
         ]];
         for (i, ops) in setup.into_iter().enumerate() {
             for (n, fixture) in both.iter_mut().enumerate() {
@@ -1871,7 +1927,13 @@ mod tests {
             let (a, b) = (both[0].frames(), both[1].frames());
             assert_eq!(a, b, "batch {i} differs");
         }
-        let batches: Vec<(Option<String>, Vec<TestOp>)> = vec![
+        // A windowed device (old `message.*` ops are outside its window) and a device with the
+        // first space paused: neither field touches the index, and every frame must still match.
+        for f in both.iter() {
+            f.set_device(12, Some(60), &[]);
+            f.set_device(21, None, &[scope(10)]);
+        }
+        let raw: Vec<(Option<String>, Vec<TestOp>)> = vec![
             (None, vec![(1, 10, "message.send", id(40), json!({"channel_id": chat, "text": "hello", "entities": []}))]),
             (
                 None,
@@ -1965,10 +2027,59 @@ mod tests {
                 )],
             ),
         ];
+        let mut batches: Vec<(Option<String>, Vec<ScopedOp>)> = raw
+            .into_iter()
+            .map(|(skip, ops)| {
+                (
+                    skip,
+                    ops.into_iter().map(|(a, s, kind, entity, payload)| (a, scope(s), kind, entity, payload)).collect(),
+                )
+            })
+            .collect();
+        batches.push((
+            None,
+            vec![(
+                1,
+                scope(10),
+                "channel.set_permission",
+                chat.clone(),
+                // The guest's last override: its scope list loses the space, and the index must
+                // lose the pair too (that is what the final consistency check walks).
+                json!({"target_type": "account", "target_id": id(3), "allow": [], "deny": ["view"]}),
+            )],
+        ));
+        batches.push((
+            None,
+            vec![
+                // The two scopes every device holds, neither of them a space's.
+                (1, format!("account:{}", id(1)), "member.create", id(70), json!({"name": "Kai"})),
+                (1, "server".to_string(), "emoji.create", id(71), json!({"name": "wave", "blob_hash": "a".repeat(64)})),
+            ],
+        ));
+        batches.push((
+            None,
+            vec![
+                // One batch spanning two spaces; account 2 is only in the first.
+                (
+                    1,
+                    scope(10),
+                    "message.send",
+                    id(44),
+                    json!({"channel_id": chat.clone(), "text": "in ten", "entities": []}),
+                ),
+                (
+                    1,
+                    scope(11),
+                    "message.send",
+                    id(45),
+                    json!({"channel_id": second.clone(), "text": "in eleven", "entities": []}),
+                ),
+            ],
+        ));
         for (i, (skip, ops)) in batches.into_iter().enumerate() {
             let (mut a, mut b) = (None, None);
             for (n, fixture) in both.iter_mut().enumerate() {
-                let result = fixture.batch(n == 1, skip.as_deref(), ops.clone());
+                let result = fixture.batch_at(n == 1, skip.as_deref(), ops.clone());
                 if n == 0 {
                     a = Some(result.map(|_| fixture.frames()));
                 } else {
@@ -1978,10 +2089,14 @@ mod tests {
             let (a, b) = (a.unwrap().unwrap(), b.unwrap().unwrap());
             assert_eq!(a, b, "batch {i} ({skip:?}) sent different frames");
         }
-        // And the index is in step with what the reference walked.
+        // And the index is in step with what the reference walked, guest included.
         let peers = both[0].s.peers.lock().unwrap();
         let pairs: usize = peers.by_device.values().map(|p| p.scopes.len()).sum();
         assert_eq!(peers.index_size(), pairs, "every scope of every device is indexed exactly once");
+        assert!(
+            !peers.by_device[&id(31)].scopes.contains(&scope(10)),
+            "the guest lost the space with its last override, and the index lost it too"
+        );
     }
     /// G3b step 5: a device signed out *while* its catch-up pages are being read cannot receive ops
     /// accepted after the sign-out. The pages come from a snapshot that knew nothing of the
