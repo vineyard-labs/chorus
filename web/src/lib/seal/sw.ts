@@ -408,7 +408,7 @@ async function openValue(padded: Bytes): Promise<unknown> {
 export async function openK(envelope: unknown, key: SwHeldKey, ad: Bytes): Promise<unknown> {
   const e = parseEnvelope(envelope);
   if (e.form !== 'k') throw new SwError('bad_envelope');
-  return openValue(await aesOpen(key.seal, ['seal'], e.nonce, e.ct, ad));
+  return openValue(await aesOpen(key?.seal, ['seal'], e.nonce, e.ct, ad));
 }
 
 /** Open a `w` envelope: the content key under the first held audience key that unwraps (§3.5). */

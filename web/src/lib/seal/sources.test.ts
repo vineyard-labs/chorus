@@ -44,11 +44,37 @@ describe('no production file exports a private key (§4.10)', () => {
   });
 });
 
+/** An import that reaches the seal module's internals, with or without an explicit extension. */
+const REACHES_INTERNALS = /['"][^'"]*\bseal\/(?:handles|raw)(?:\.(?:ts|js|mjs))?['"]/;
+
 describe('the handle internals stay inside the module', () => {
   // §4.10: a handle's key is reachable only by this module's own code. `keyOf` (the key behind a
   // handle) and `adoptHandle`/`aesHandle` (the constructors) live in `handles.ts`, which the
   // keyring imports; `./index` — what the app sees — must not hand any of them out.
   const index = () => readFileSync(dir + 'index.ts', 'utf8');
+
+  it('recognises an internal import with or without an extension', () => {
+    for (const specifier of [
+      '../lib/seal/handles',
+      '../lib/seal/handles.ts',
+      '../lib/seal/raw.js',
+      '../../seal/raw',
+      './seal/handles',
+    ]) {
+      expect(REACHES_INTERNALS.test(`import { x } from '${specifier}';`), specifier).toBe(true);
+    }
+    for (const specifier of [
+      // `web/src/lib/handles.ts` is the app's own UI module: never a match
+      './handles',
+      './raw',
+      '../lib/handles',
+      '../lib/seal/index',
+      '../lib/seal/sw',
+      '../lib/seal/envelope',
+    ]) {
+      expect(REACHES_INTERNALS.test(`import { x } from '${specifier}';`), specifier).toBe(false);
+    }
+  });
 
   for (const internal of ['keyOf', 'adoptHandle', 'aesHandle', 'isAesKey', 'isHandleOf', 'eciesUnwrapRaw']) {
     it(`does not export ${internal} from the module interface`, () => {
@@ -67,22 +93,26 @@ describe('the handle internals stay inside the module', () => {
     // tests may reach `handles.ts` or `raw.ts`. Nothing imports the seal module yet — this is the
     // rule the first caller will be held to, and it fails if one crosses the line.
     const src = fileURLToPath(new URL('../../', import.meta.url)); // web/src/
-    const reach = /['"][^'"]*seal\/(?:handles|raw)['"]/;
+    const sealDir = dir.replace(/[\\/]$/, '');
     const offenders: string[] = [];
+    let scanned = 0;
     const walk = (at: string): void => {
       for (const entry of readdirSync(at, { withFileTypes: true })) {
         const path = at + entry.name;
         if (entry.isDirectory()) {
-          // the module itself may import its own files
-          if (path.endsWith('seal')) continue;
+          // the module itself may import its own files: the exact directory, not a name ending in it
+          if (path.replace(/[\\/]$/, '') === sealDir) continue;
           walk(path + '/');
           continue;
         }
         if (!/\.(ts|svelte)$/.test(entry.name) || entry.name.endsWith('.test.ts')) continue;
-        if (reach.test(readFileSync(path, 'utf8'))) offenders.push(path);
+        scanned++;
+        if (REACHES_INTERNALS.test(readFileSync(path, 'utf8'))) offenders.push(path);
       }
     };
     walk(src);
     expect(offenders).toEqual([]);
+    // a mis-pathed src would otherwise pass over an empty walk
+    expect(scanned).toBeGreaterThan(0);
   });
 });

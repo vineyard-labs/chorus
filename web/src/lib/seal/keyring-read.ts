@@ -71,8 +71,10 @@ const HALF_USAGES: readonly KeyUsage[] = ['encrypt', 'decrypt'];
 function isHalf(value: unknown, purpose: 'seal' | 'wrap'): value is StoredHalf<'seal'> | StoredHalf<'wrap'> {
   if (!value || typeof value !== 'object') return false;
   const half = value as { purpose?: unknown; key?: unknown };
-  if (half.purpose !== purpose || !(half.key instanceof CryptoKey)) return false;
+  // each field once, for the same reason as `storedKey`
+  const halfPurpose = half.purpose;
   const key = half.key;
+  if (halfPurpose !== purpose || !(key instanceof CryptoKey)) return false;
   const algorithm = key.algorithm as AesKeyAlgorithm | undefined;
   // a stored key is never exportable: a clone keeps extractability, so a record with one was
   // written by something other than `importSecret`
@@ -82,31 +84,34 @@ function isHalf(value: unknown, purpose: 'seal' | 'wrap'): value is StoredHalf<'
 
 /**
  * The whitelisted record for a stored key, or `undefined` when `value` is not one. Only these five
- * fields are kept: anything else a writer put in the record is dropped, here and on the way in.
+ * fields are kept: anything else a writer put in the record is dropped, here and on the way in. Each
+ * field is read exactly once, so an object with getters cannot pass one value to the checks and hand
+ * another to the record.
  */
 export function storedKey(value: unknown): StoredKey | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const record = value as Record<string, unknown>;
-  if (typeof record.kid !== 'string' || record.kid.length !== 22) return undefined;
-  if (typeof record.role !== 'string' || record.role.length === 0) return undefined;
-  if (record.epoch !== undefined && !(typeof record.epoch === 'number' && Number.isSafeInteger(record.epoch))) {
-    return undefined;
-  }
-  if (record.scope !== undefined && typeof record.scope !== 'string') return undefined;
+  const kid = record.kid;
+  const role = record.role;
+  const epoch = record.epoch;
+  const scope = record.scope;
   const halves = record.key;
+  if (typeof kid !== 'string' || kid.length !== 22) return undefined;
+  if (typeof role !== 'string' || role.length === 0) return undefined;
+  if (epoch !== undefined && !(typeof epoch === 'number' && Number.isSafeInteger(epoch))) return undefined;
+  if (scope !== undefined && typeof scope !== 'string') return undefined;
   if (!halves || typeof halves !== 'object') return undefined;
   const halvesRecord = halves as Record<string, unknown>;
+  const halvesKid = halvesRecord.kid;
+  const seal = halvesRecord.seal;
+  const wrap = halvesRecord.wrap;
   // the store's key and the handle's id must agree, and both halves must be the halves they say
-  if (halvesRecord.kid !== record.kid) return undefined;
-  if (!isHalf(halvesRecord.seal, 'seal') || !isHalf(halvesRecord.wrap, 'wrap')) return undefined;
-  const key: StoredKeyHandle = {
-    kid: record.kid,
-    seal: halvesRecord.seal as StoredHalf<'seal'>,
-    wrap: halvesRecord.wrap as StoredHalf<'wrap'>,
-  };
-  const out: { -readonly [K in keyof StoredKey]: StoredKey[K] } = { kid: record.kid, key, role: record.role };
-  if (record.epoch !== undefined) out.epoch = record.epoch as number;
-  if (record.scope !== undefined) out.scope = record.scope as string;
+  if (halvesKid !== kid) return undefined;
+  if (!isHalf(seal, 'seal') || !isHalf(wrap, 'wrap')) return undefined;
+  const key: StoredKeyHandle = { kid, seal: seal as StoredHalf<'seal'>, wrap: wrap as StoredHalf<'wrap'> };
+  const out: { -readonly [K in keyof StoredKey]: StoredKey[K] } = { kid, key, role };
+  if (epoch !== undefined) out.epoch = epoch as number;
+  if (scope !== undefined) out.scope = scope as string;
   return out;
 }
 

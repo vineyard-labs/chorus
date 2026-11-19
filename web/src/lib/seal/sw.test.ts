@@ -8,7 +8,7 @@ import { aesSeal } from './crypto';
 import { keyOf } from './handles';
 import { importSecret, sealMulti, seal as sealValue } from './index';
 import type { SealKey } from './keys';
-import { buildAd, open, parseEnvelope, SwError } from './sw';
+import { buildAd, open, openK, parseEnvelope, SwError } from './sw';
 import type { SwHeldKey } from './sw';
 
 const utf8 = (s: string) => new TextEncoder().encode(s);
@@ -237,6 +237,9 @@ describe('a key the worker cannot use is refused before any crypto', () => {
     // the page's own handle: opaque, so `key` is not a property of it
     const pageHandle = { ...record, seal: key.seal as unknown as SwHeldKey['seal'] };
     expect(await codeOfAsync(() => open(envelope, [pageHandle], ad))).toBe('bad_key');
+
+    // openK is exported too: a missing key is `bad_key`, not a TypeError on `key.seal`
+    expect(await codeOfAsync(() => openK(envelope, undefined as unknown as SwHeldKey, ad))).toBe('bad_key');
   });
 });
 

@@ -2073,3 +2073,20 @@ The other four findings from `reviews/b2-f1-rereview2-hydrogen.md` are fixed in 
 Second-family sign-off is still pending, and the branch has no JVM seal coverage (no seal surface in
 `chorus-ffi` here; lane-e runs that suite after its binding rebuild).
 
+
+### 2026-11-19 (later): round 3 residual findings
+
+Hydrogen's focused review of `15880253..da096e21` returned MERGE with three non-blocking findings,
+all fixed here:
+
+- **test gap, `sources.test.ts`:** the walk now skips the exact `lib/seal` directory (not any name
+  ending in `seal`, so a future `unseal/` cannot hide), recognises an internal import written with an
+  explicit extension (`seal/handles.ts`, `seal/raw.js`), and fails if it scanned nothing. A pattern
+  test pins the cases, including that `web/src/lib/handles.ts` (the app's own UI module) is not one.
+- **`sw.ts` `openK`:** passes `key?.seal`, so the exported function gives `bad_key` for a missing key
+  instead of throwing a TypeError on `key.seal` (the regression fails on `da096e21`).
+- **`keyring-read.ts`:** `storedKey` and `isHalf` read every field once, so the getter-swap class is
+  closed at the store's boundary too (`indexedDbBackend().putKey` calls `storedKey` directly); the
+  regression fails on `da096e21`.
+
+
