@@ -552,10 +552,15 @@ async fn push_register(
     Json(b): Json<crate::push::Registration>,
 ) -> Result<StatusCode, ApiError> {
     let preliminary = headers.clone();
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        who(&s, &mut s.db.read(crate::metrics::current_class()), &preliminary)
-    })
-    .await??;
+    // The credential is checked before the endpoint is resolved; a due session refresh runs on the
+    // writer instead of promoting this read (D2).
+    let class = crate::metrics::current_class();
+    let _ = s
+        .db_task_lazy_write(class, move |s, writer| {
+            let mut conn = if writer { s.db.write(class) } else { s.db.read(class) };
+            who_lazy(s, &mut conn, &preliminary, writer)
+        })
+        .await?;
     if let Some(token) = b.endpoint.trim().strip_prefix("fcm:") {
         // an FCM token, sent through Google's API, never as a URL (fcm.rs)
         if crate::fcm::get().is_none() {
@@ -770,6 +775,24 @@ fn require_admin(s: &AppState, conn: &mut db::Guard<'_>, headers: &axum::http::H
     Ok(())
 }
 
+/// [require_admin] for a GET that starts on the Read lane (D2): None when the session is due for its
+/// once-a-minute refresh, so the caller asks for the writer instead of promoting its snapshot.
+fn require_admin_lazy(
+    s: &AppState,
+    conn: &mut db::Guard<'_>,
+    headers: &axum::http::HeaderMap,
+    writer: bool,
+) -> Result<Option<()>, ApiError> {
+    let Some(who) = who_lazy(s, conn, headers, writer)? else { return Ok(None) };
+    let is_admin: bool = conn
+        .query_row("SELECT is_admin FROM account WHERE id=?1", [&who.account_id], |r| r.get(0))
+        .map_err(anyhow::Error::from)?;
+    if !is_admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden", "admin account required".into()));
+    }
+    Ok(Some(()))
+}
+
 async fn admin_health(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -840,13 +863,15 @@ async fn metrics_text(State(s): State<AppState>, headers: axum::http::HeaderMap)
     // Counting a large op log belongs on the blocking pool, like the existing export reads.
     let live = s
         .clone()
-        .db_task(Class::Other, WorkLane::Read, move |_| -> Result<crate::metrics::Live, ApiError> {
+        .db_task_lazy_write(Class::Other, move |_, writer| -> Result<Option<crate::metrics::Live>, ApiError> {
             let peers = s.peers.lock().unwrap_or_else(|e| e.into_inner()).len();
-            let mut conn = s.db.read(Class::Other);
-            require_admin(&s, &mut conn, &headers)?;
+            let mut conn = if writer { s.db.write(Class::Other) } else { s.db.read(Class::Other) };
+            if require_admin_lazy(&s, &mut conn, &headers, writer)?.is_none() {
+                return Ok(None);
+            }
             let size = |p: std::path::PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
             let db_path = s.cfg.db_path();
-            Ok(crate::metrics::Live {
+            Ok(Some(crate::metrics::Live {
                 peers,
                 queue_max: sockets.iter().map(|q| q.queued_ops()).max().unwrap_or(0),
                 queue_bytes: sockets.iter().map(|q| q.queued_bytes()).sum(),
@@ -859,9 +884,9 @@ async fn metrics_text(State(s): State<AppState>, headers: axum::http::HeaderMap)
                 wal_bytes: size(db_path.with_extension("db-wal")),
                 op_count: crate::oplog::applied_count(&conn).map_err(ApiError::from)?,
                 disk_free: crate::export_job::free_space(&s.cfg.server.data_dir),
-            })
+            }))
         })
-        .await??;
+        .await?;
     let body = crate::metrics::render(&live);
     Ok(([(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], body).into_response())
 }
@@ -882,20 +907,17 @@ async fn admin_reconcile_close(
 }
 
 async fn export_ops(State(s): State<AppState>, headers: axum::http::HeaderMap) -> Result<Response, ApiError> {
-    let p = s
-        .db_task(crate::metrics::current_class(), WorkLane::Read, move |s| -> Result<_, ApiError> {
-            Ok({
-                let mut conn = s.db.read(crate::metrics::current_class());
-                let p = principal(&s, &mut conn, &headers)?;
+    let account = s
+        .db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+            lazy_repair(s, &headers, writer, |_, p| {
                 if !p.allows("export") {
                     return Err(crate::api_data::DataError::Scope("export").into());
                 }
-                p
+                Ok(p.account_id.clone())
             })
         })
-        .await??;
+        .await?;
     let path = s.cfg.db_path();
-    let account = p.account_id;
     let export_slot = s.export_slots.clone().acquire_owned().await.map_err(anyhow::Error::from)?;
     let bytes = tokio::task::spawn_blocking(move || {
         let _slot = export_slot;
@@ -919,20 +941,17 @@ async fn export_csv(
     headers: axum::http::HeaderMap,
     Path(name): Path<String>,
 ) -> Result<Response, ApiError> {
-    let p = s
-        .db_task(crate::metrics::current_class(), WorkLane::Read, move |s| -> Result<_, ApiError> {
-            Ok({
-                let mut conn = s.db.read(crate::metrics::current_class());
-                let p = principal(&s, &mut conn, &headers)?;
+    let account = s
+        .db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+            lazy_repair(s, &headers, writer, |_, p| {
                 if !p.allows("export") {
                     return Err(crate::api_data::DataError::Scope("export").into());
                 }
-                p
+                Ok(p.account_id.clone())
             })
         })
-        .await??;
+        .await?;
     let path = s.cfg.db_path();
-    let account = p.account_id;
     let csv_name = name.clone();
     let export_slot = s.export_slots.clone().acquire_owned().await.map_err(anyhow::Error::from)?;
     let bytes = tokio::task::spawn_blocking(move || {
@@ -1174,21 +1193,18 @@ async fn export_download(
 }
 
 async fn export_sqlite(State(s): State<AppState>, headers: axum::http::HeaderMap) -> Result<Response, ApiError> {
-    let p = s
-        .db_task(crate::metrics::current_class(), WorkLane::Read, move |s| -> Result<_, ApiError> {
-            Ok({
-                let mut conn = s.db.read(crate::metrics::current_class());
-                let p = principal(&s, &mut conn, &headers)?;
+    let account = s
+        .db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+            lazy_repair(s, &headers, writer, |_, p| {
                 if !p.allows("export") {
                     return Err(crate::api_data::DataError::Scope("export").into());
                 }
-                p
+                Ok(p.account_id.clone())
             })
         })
-        .await??;
+        .await?;
     let path = s.cfg.db_path();
     let work_dir = s.cfg.server.data_dir.join("export-work");
-    let account = p.account_id;
     let export_slot = s.export_slots.clone().acquire_owned().await.map_err(anyhow::Error::from)?;
     let bytes = tokio::task::spawn_blocking(move || {
         let _slot = export_slot;

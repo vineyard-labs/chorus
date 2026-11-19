@@ -361,6 +361,18 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   `F:\DunBuild\revisit-scratch\d2-handoff-D2-analysis.txt`. Test:
   `sync_e2e::a_get_whose_session_is_due_for_its_refresh_still_answers_and_moves_the_expiry` (expiry
   pushed two minutes back, GET answers 200, expiry moved forward - only the writer pass does that).
+- G3b 5c.12 (D2, fourth slice): **the last promote-on-read sites are gone.** The three streaming
+  export GETs (`export_ops`, `export_csv`, `export_sqlite`) took the Read lane only to get a
+  `Principal` and then streamed outside it; they now run `db_task_lazy_write` + `lazy_repair` and
+  take the account id, so the `export` scope is checked on whichever pass answered. `/metrics` got a
+  `require_admin_lazy` twin (`who_lazy` + the `is_admin` lookup) and runs its body through
+  `db_task_lazy_write`; the push-registration pre-check no longer authenticates with `who` on a
+  temporary reader. **D2 is now one step from done: delete the `conn.promote()` branches in
+  `Shared::authenticate` (`app.rs:234`) and `Shared::principal` (`app.rs:254`) and put a
+  `debug_assert!(!conn.is_reader())` in both** — every remaining caller passes a writer. That last
+  step is deliberately left for the next session because it changes behaviour for any site missed,
+  and the list of what to re-grep is in
+  `F:\DunBuild\revisit-scratch\d2-handoff-D2-analysis.txt`.
 - G3b 5c.11 (D2, second half): **the API-token GETs use the lazy path too.** Twenty Read-lane
   `principal(&s, …)` sites moved onto `lazy_repair`: `export_latest`, `job_get`, `tokens_list`,
   `members_list`, `search_posts`, `feeds_list`, `space_channels`, `channel_messages`,
@@ -372,14 +384,15 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   `posts_principal` GETs (`posts_list`, `posts_activity`, `post_one`, `post_revisions`) went with
   them, through a `posts_principal_lazy`/`posts_repair` pair that adds the `read:posts` scope check
   to the same two steps; `posts_list` used to rewrite its query in place, which a closure that runs
-  twice cannot do, so it builds the effective `PostQuery` instead. Still promoting, and the only
-  sites left: the three streaming export GETs (`export_ops`, `export_csv`, `export_sqlite`) that take
-  the principal and then stream outside the lane, `metrics_text`'s admin check, and finally the
-  promote branches inside `Shared::authenticate`/`Shared::principal` (see 5c.10 and
-  `F:\DunBuild\revisit-scratch\d2-handoff-D2-analysis.txt`). Existing coverage that now exercises
-  this path: `metrics::wal_rest_reads_bypass_the_writer_and_bookkeeping_still_writes` (a due session
-  refresh still writes the device touch, an API-token read still records `last_used_at`, both with
-  `worker_threads = 1`) and `metrics::refresh_due_reads_release_the_read_lane_while_they_wait`.
+  twice cannot do, so it builds the effective `PostQuery` instead. The last promote-on-read sites
+  went the same way in `G3b 5c.12` (the three streaming export GETs, `/metrics`' admin check and the
+  push-registration pre-check). What is left of D2 is **only** deleting the `conn.promote()` branches
+  in `Shared::authenticate`/`Shared::principal` (with a `debug_assert!(!conn.is_reader())`), which is
+  now safe to do - see `F:\DunBuild\revisit-scratch\d2-handoff-D2-analysis.txt`. Existing coverage
+  that exercises this path: `metrics::wal_rest_reads_bypass_the_writer_and_bookkeeping_still_writes`
+  (a due session refresh still writes the device touch, an API-token read still records
+  `last_used_at`, both with `worker_threads = 1`) and
+  `metrics::refresh_due_reads_release_the_read_lane_while_they_wait`.
 - G3b 5c.8 (N3 reviews, Ha6/Hb5): **the tests that were meant to prove the publish check now do,
   and the pending loop's three other exits have tests.** 
   `a_change_between_a_snapshot_and_its_publish_is_not_published_and_the_next_segment_sees_it`
