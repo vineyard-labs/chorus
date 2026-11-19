@@ -301,16 +301,19 @@ If it persists: (1) list the bucket under the prefix and compare with
 recorded is the common cause; (2) if the object is gone, the nightly upload replaces it (the local
 backups are untouched), and the next check verifies the new one; (3) if the object is there but the
 size or hash differs, someone else wrote to the bucket - treat the copy as untrusted and keep the
-local snapshot; (4) `chorus-server offsite restore --object <key> --into <new dir>` on the owner's PC
-proves decryption independently of the server. The server never deletes or repairs an offsite
-object: retention is the bucket's lifecycle rule alone.
+local snapshot; (4) `chorus-server offsite restore --identity offsite.key --object <key> --into
+<new dir>` on the owner's PC proves decryption independently of the server. The server never deletes
+or repairs an offsite object: retention is the bucket's lifecycle rule alone.
 
 **After a reinstall or a restore to a new data directory.** `offsite-state.json` lives in the data
-directory and is what the check trusts. A server restored from a snapshot made *before* an upload
-has no record of it, so the check refuses that object ("not the object this server uploaded") until
-the next nightly upload writes a new one; that is deliberate - an object this server cannot account
-for is never called verified. Copy `offsite-state.json` along with the data directory when moving a
-server, or accept one night's upload before the monthly check has something it trusts.
+directory and is what the check trusts (the nightly snapshot does not include it). A server restored
+from a snapshot made *before* its first offsite upload has no `last_upload`, so the nightly check
+skips - `check_due` is false until a successful upload - and the next nightly upload writes a record
+the check can verify from then on. An explicit check of an object this server has no record of is
+refused ("not the object this server uploaded"), and without a key at all the refusal is "this
+server has not uploaded an offsite backup yet". That is deliberate: an object this server cannot
+account for is never called verified. Copy `offsite-state.json` along with the data directory when
+moving a server, or accept one night's upload before the monthly check has something it trusts.
 
 **Space needed to restore.** A restore downloads the whole ciphertext beside the destination
 (`chorus-offsite-<id>.age`), then unpacks the staging directory next to it, then renames it into

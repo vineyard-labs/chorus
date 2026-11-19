@@ -26,13 +26,15 @@ fn watch_memory_for(
 ) -> Option<std::process::Child> {
     let script = format!(
         "$p=Get-Process -Id {pid}; $max=0; $i=0; $n={limit}; \
-         while (-not (Test-Path '{}') -and $i -lt $n) {{ Start-Sleep -Milliseconds 25; $i++ }}; \
+         while (-not (Test-Path '{}') -and -not (Test-Path '{}') -and $i -lt $n) {{ \
+         Start-Sleep -Milliseconds 25; $i++ }}; \
          $i=0; while (-not (Test-Path '{}') -and $i -lt $n) {{ $p.Refresh(); \
          if ($p.WorkingSet64 -gt $max) {{ $max=$p.WorkingSet64 }}; \
          Start-Sleep -Milliseconds 25; $i++ }}; \
          Set-Content -Path '{}' -Value 'stopped'; \
          if ($max -gt 0) {{ $max }}",
         start.display(),
+        done.display(),
         done.display(),
         stopped.display(),
         limit = max_seconds * 40
@@ -111,8 +113,12 @@ fn measured_in_a_fresh_process(test: &str, bound: u64, what: &str) {
         .unwrap_or_else(|error| panic!("can't start the measured child {test}: {error}"));
     let watcher = watch_memory_for(child.id(), &start, &done, &stopped, 300);
     let status = child.wait().expect("the measured child");
-    let sampled = measured_peak(stop_watching(&done, watcher), what);
+    // End the sampler before reporting: writing `done` also breaks the start loop, so a child that
+    // panicked before the upload started cannot make the sampler wait out its whole budget and
+    // hide the child's own failure.
+    let peak = stop_watching(&done, watcher);
     assert!(status.success(), "the measured child {test} failed ({status}); run it with --ignored --exact {test}");
+    let sampled = measured_peak(peak, what);
     eprintln!("offsite {what}: sampled working-set peak {sampled:?} bytes (bound {bound})");
     if let Some(sampled) = sampled {
         assert!(sampled <= bound, "{what}: the process worked at {sampled} bytes (bound {bound})");
