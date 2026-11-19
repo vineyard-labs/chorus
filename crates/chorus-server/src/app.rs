@@ -33,7 +33,7 @@ mod reads;
 mod sync;
 mod typing;
 mod work;
-pub(crate) use work::{WorkLane, release_read_lane};
+pub(crate) use work::WorkLane;
 
 pub use http::{ApiError, router};
 use jobs::run_webhooks;
@@ -218,24 +218,17 @@ impl Shared {
         }))
     }
 
-    /// Read-only session checks stay on their snapshot. A due expiry refresh takes the writer
-    /// for the rest of the handler and revalidates after releasing that snapshot.
+    /// Authenticate a session on a connection that may write. A GET must not use this on a read-only
+    /// snapshot: a due refresh writes the session's expiry and the device's touch, and promoting the
+    /// snapshot in place gives back the Read lane only to wait for the writer on the blocking thread
+    /// (D2). GETs use [`Shared::authenticate_on_read`] and re-run on the writer instead.
     pub(crate) fn authenticate(
         &self,
         conn: &mut db::Guard<'_>,
         token: &str,
         now: i64,
     ) -> Result<auth::Authed, AuthError> {
-        if conn.is_reader() {
-            let (who, touch) = auth::check_session(conn, token, now, self.session_ttl())?;
-            if !touch {
-                return Ok(who);
-            }
-            conn.promote();
-            // The writer may have been busy with catch-up: expiry is checked at acquisition,
-            // just as it was when every request took the writer before authenticating.
-            return auth::authenticate(conn, token, now_ms(), self.session_ttl());
-        }
+        debug_assert!(!conn.is_reader(), "a read-only snapshot must authenticate through authenticate_on_read (D2)");
         auth::authenticate(conn, token, now, self.session_ttl())
     }
 
@@ -247,12 +240,10 @@ impl Shared {
         now: i64,
     ) -> Result<crate::api_data::Principal, crate::api_data::DataError> {
         if token.starts_with("chorus_") {
-            let promoted = conn.is_reader();
-            if promoted {
-                crate::api_data::check_token(conn, token)?;
-            }
-            conn.promote();
-            crate::api_data::principal(conn, token, if promoted { now_ms() } else { now }, self.session_ttl())
+            // An API token records `last_used_at` on every use, so this is a write path (D2: a GET
+            // reaches it only on the writer, through [`Shared::principal_on_read`]).
+            debug_assert!(!conn.is_reader(), "a read-only snapshot must authenticate through principal_on_read (D2)");
+            crate::api_data::principal(conn, token, now, self.session_ttl())
         } else {
             let who = self.authenticate(conn, token, now).map_err(|_| crate::api_data::DataError::Unauthenticated)?;
             Ok(crate::api_data::Principal::owner(&who.account_id))

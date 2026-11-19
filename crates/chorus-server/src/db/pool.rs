@@ -208,20 +208,6 @@ impl Guard<'_> {
         matches!(self.held, Some(Held::Reader(_) | Held::MemoryReader(_)))
     }
 
-    /// Session expiry refreshes and API-token use bookkeeping are writes even on GET. Release
-    /// the read snapshot (and this task's Read-lane permit) BEFORE waiting for the writer, then the
-    /// caller revalidates credentials. No locks are nested and no stale read result is used to
-    /// authorize a write. Giving the lane back matters as much as giving the connection back:
-    /// two refreshed reads waiting for a long catch-up would otherwise occupy both Read permits and
-    /// every other read would queue behind them.
-    pub(crate) fn promote(&mut self) {
-        if self.is_reader() {
-            crate::app::release_read_lane();
-            self.release();
-            *self = self.db.write(self.class);
-        }
-    }
-
     fn release(&mut self) {
         match self.held.take() {
             Some(Held::Writer(conn)) => {
@@ -306,15 +292,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn memory_promotion_restores_writer_and_ends_snapshot() {
+    fn a_read_snapshot_is_read_only_and_a_writer_is_its_own_lease() {
         let db = Db::new(Connection::open_in_memory().unwrap(), 1).unwrap();
-        let mut reader = db.read(Class::RestRead);
+        let reader = db.read(Class::RestRead);
         assert!(reader.is_reader());
         assert!(reader.execute_batch("CREATE TABLE forbidden(n)").is_err());
-        reader.promote();
-        assert!(!reader.is_reader());
-        assert!(reader.is_autocommit());
-        reader.execute_batch("CREATE TABLE allowed(n)").unwrap();
+        drop(reader);
+        let writer = db.write(Class::RestRead);
+        assert!(!writer.is_reader());
+        assert!(writer.is_autocommit());
+        writer.execute_batch("CREATE TABLE allowed(n)").unwrap();
     }
 
     #[test]
