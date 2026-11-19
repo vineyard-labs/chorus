@@ -2057,16 +2057,23 @@ mod tests {
         // never consults this; an array the tables do not know has no id entry either
         assert!(!id_addressed("feed.set", "query_ast.args"));
         assert!(!id_addressed("message.send", "bogus"));
-        // and the classification itself agrees, for one of each: an index-named element whose `id`
-        // is `0` is still element 0, an id-named one is found by its id
+        // and the classification agrees, down to the kind of segment: a quote item is named by its
+        // position (its element carries no id at all), while an option whose id is the string "0"
+        // is named by that id — the text path looks numeric in both cases, the segments do not
         let quoted = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
             "quote":{"items":[{"message_id":"m0","authors":["m1"],"occurred_at":1,"text":"a","entities":[]}]}});
         let c = classify("message.send", &quoted).unwrap();
-        assert!(c.sealed.iter().any(|(p, _)| p == "quote.items.0.text"));
+        assert!(matches!(
+            c.segments("quote.items.0.text"),
+            Some([Segment::Key(_), Segment::Key(_), Segment::Index(0), Segment::Key(_)])
+        ));
         let polled = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
             "poll":{"question":"q","multiple":false,"options":[{"id":"0","text":"a"}]}});
         let c = classify("message.send", &polled).unwrap();
-        assert!(c.sealed.iter().any(|(p, _)| p == "poll.options.0.text"));
+        assert!(matches!(
+            c.segments("poll.options.0.text"),
+            Some([Segment::Key(_), Segment::Key(_), Segment::Id(id), Segment::Key(_)]) if id == "0"
+        ));
     }
 
     #[test]
