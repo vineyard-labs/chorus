@@ -366,7 +366,9 @@ export interface SwHeldKey {
 
 /** The symmetric unwrap of §4.9, one level: the secret a wrap carries under a held key. */
 export async function unwrap(key: Pick<SwHeldKey, 'wrap'>, wrapped: Bytes, what: string, to: string, context: Bytes): Promise<Bytes> {
-  if (wrapped.length < NONCE_LEN + TAG_LEN) throw new SwError('bad_length');
+  if (!(wrapped instanceof Uint8Array) || wrapped.length < NONCE_LEN + TAG_LEN) {
+    throw new SwError('bad_length');
+  }
   const ad = concat([utf8('chorus-wrap/1'), new Uint8Array([0]), lpText(what), lpText(to), lp(context)]);
   return aesOpen(heldWrap(key), ['wrap'], wrapped.slice(0, NONCE_LEN), wrapped.slice(NONCE_LEN), ad);
 }
@@ -419,7 +421,10 @@ export async function openW(envelope: unknown, keys: SwHeldKey[], ad: Bytes): Pr
 }
 
 async function openWraps(e: Extract<SwEnvelope, { form: 'w' }>, keys: SwHeldKey[], ad: Bytes): Promise<unknown> {
-  const held = keys.map(({ kid, wrap }) => ({ kid, wrap }));
+  // a key list that is not a list holds no key: `no_key`, never a TypeError
+  if (!Array.isArray(keys)) throw new SwError('no_key');
+  // each entry read once, before the first await; a missing entry names no kid
+  const held = keys.map((k) => ({ kid: k?.kid, wrap: k?.wrap }));
   const context = new Uint8Array(ad);
   let named = false;
   for (const wrap of e.wraps) {
@@ -452,8 +457,10 @@ export async function open(envelope: unknown, keys: SwHeldKey[], ad: Bytes): Pro
 }
 
 async function openParsed(e: SwEnvelope, keys: SwHeldKey[], ad: Bytes): Promise<unknown> {
+  // a key list that is not a list holds no key: `no_key`, never a TypeError
+  if (!Array.isArray(keys)) throw new SwError('no_key');
   if (e.form === 'k') {
-    const key = keys.find((k) => k.kid === e.kid);
+    const key = keys.find((k) => k?.kid === e.kid);
     if (!key) throw new SwError('no_key');
     return openValue(await aesOpen(key.seal, ['seal'], e.nonce, e.ct, ad));
   }

@@ -314,22 +314,33 @@ describe('a record that is not a held key is never stored or returned', () => {
 
   it('reads a record once in storedKey too, so a getter cannot swap a half', async () => {
     const key = await importSecret(secretA);
-    const good = { purpose: 'seal' as const, key: keyOf(key.seal)! };
+    const validKey = keyOf(key.seal)!;
     const junk = { purpose: 'wrap' as const, key: keyOf(key.wrap)! };
-    let reads = 0;
+    let sealReads = 0;
+    let keyReads = 0;
+    const good = {
+      purpose: 'seal' as const,
+      get key() {
+        keyReads++;
+        return keyReads === 1 ? validKey : (keyOf(key.wrap) as CryptoKey);
+      },
+      extra: 'dropped',
+    };
     const halves = {
       kid: key.kid,
       get seal() {
-        reads++;
-        return reads === 1 ? good : junk;
+        sealReads++;
+        return sealReads === 1 ? good : junk;
       },
       wrap: { purpose: 'wrap' as const, key: keyOf(key.wrap)! },
     };
     const stored = storedKey({ kid: key.kid, key: halves, role: 'root' });
     expect(stored).toBeDefined();
-    expect(reads).toBe(1);
-    // the half that was checked is the half that is kept
-    expect(stored!.key.seal).toBe(good);
+    expect(sealReads).toBe(1);
+    expect(keyReads).toBe(1);
+    // the half is rebuilt from the checked values: the key that was checked, and no extra field
+    expect(stored!.key.seal).toEqual({ purpose: 'seal', key: validKey });
+    expect(stored!.key.seal).not.toBe(good);
   });
 
   it('skips a corrupt record on every read, as a cache miss (§4.10)', async () => {

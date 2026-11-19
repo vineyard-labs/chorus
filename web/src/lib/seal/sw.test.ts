@@ -4,11 +4,12 @@
 // padded plaintext that `pad` could not have produced, and the byte order of wrap key ids.
 
 import { beforeAll, describe, expect, it } from 'vitest';
+import type { Bytes } from './bytes';
 import { aesSeal } from './crypto';
 import { keyOf } from './handles';
-import { importSecret, sealMulti, seal as sealValue } from './index';
+import { importSecret, seal as sealValue, sealMulti } from './index';
 import type { SealKey } from './keys';
-import { buildAd, open, openK, parseEnvelope, SwError } from './sw';
+import { buildAd, open, openK, openW, parseEnvelope, unwrap, SwError } from './sw';
 import type { SwHeldKey } from './sw';
 
 const utf8 = (s: string) => new TextEncoder().encode(s);
@@ -240,6 +241,21 @@ describe('a key the worker cannot use is refused before any crypto', () => {
 
     // openK is exported too: a missing key is `bad_key`, not a TypeError on `key.seal`
     expect(await codeOfAsync(() => openK(envelope, undefined as unknown as SwHeldKey, ad))).toBe('bad_key');
+
+    // a key list that is not a list, or holds nothing, is `no_key` — never a TypeError
+    expect(await codeOfAsync(() => open(envelope, undefined as unknown as SwHeldKey[], ad))).toBe('no_key');
+    expect(await codeOfAsync(() => open(envelope, [undefined as unknown as SwHeldKey], ad))).toBe('no_key');
+    const wEnvelope = await sealMulti({
+      content: new Uint8Array(32).fill(0x66),
+      nonce: new Uint8Array(12).fill(0xa1),
+      ad,
+      value: 'w',
+      audiences: [{ key, wrapNonce: new Uint8Array(12).fill(0xb2) }],
+    });
+    expect(await codeOfAsync(() => openW(wEnvelope, undefined as unknown as SwHeldKey[], ad))).toBe('no_key');
+    expect(await codeOfAsync(() => openW(wEnvelope, [undefined as unknown as SwHeldKey], ad))).toBe('no_key');
+    // and a wrap that is not bytes is a length error, not a TypeError
+    expect(await codeOfAsync(() => unwrap(record, undefined as unknown as Bytes, 'env', 'key:x', ad))).toBe('bad_length');
   });
 });
 

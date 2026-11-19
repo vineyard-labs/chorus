@@ -67,26 +67,30 @@ const HALF_USAGES: readonly KeyUsage[] = ['encrypt', 'decrypt'];
  * A half that is what its purpose says: a non-extractable AES-256-GCM key under the tag, usable for
  * both encrypt and decrypt — a seal half that cannot decrypt could never open the envelope it
  * sealed, and a wrap half that cannot encrypt could never write the wrap the keyring holds it for.
+ *
+ * It returns the checked values as a fresh `{ purpose, key }`, not the caller's object: a record must
+ * not carry extra fields, and a getter on the caller's `key` must not be read again by the store.
  */
-function isHalf(value: unknown, purpose: 'seal' | 'wrap'): value is StoredHalf<'seal'> | StoredHalf<'wrap'> {
-  if (!value || typeof value !== 'object') return false;
+function asHalf<P extends 'seal' | 'wrap'>(value: unknown, purpose: P): StoredHalf<P> | undefined {
+  if (!value || typeof value !== 'object') return undefined;
   const half = value as { purpose?: unknown; key?: unknown };
   // each field once, for the same reason as `storedKey`
   const halfPurpose = half.purpose;
   const key = half.key;
-  if (halfPurpose !== purpose || !(key instanceof CryptoKey)) return false;
+  if (halfPurpose !== purpose || !(key instanceof CryptoKey)) return undefined;
   const algorithm = key.algorithm as AesKeyAlgorithm | undefined;
   // a stored key is never exportable: a clone keeps extractability, so a record with one was
   // written by something other than `importSecret`
-  if (algorithm?.name !== 'AES-GCM' || algorithm.length !== 256 || key.extractable !== false) return false;
-  return HALF_USAGES.every((usage) => key.usages.includes(usage));
+  if (algorithm?.name !== 'AES-GCM' || algorithm.length !== 256 || key.extractable !== false) return undefined;
+  if (!HALF_USAGES.every((usage) => key.usages.includes(usage))) return undefined;
+  return { purpose, key };
 }
 
 /**
  * The whitelisted record for a stored key, or `undefined` when `value` is not one. Only these five
  * fields are kept: anything else a writer put in the record is dropped, here and on the way in. Each
- * field is read exactly once, so an object with getters cannot pass one value to the checks and hand
- * another to the record.
+ * field is read exactly once, and each half is a fresh object of the values that were checked, so an
+ * object with getters cannot pass one value to the checks and hand another to the record.
  */
 export function storedKey(value: unknown): StoredKey | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
@@ -103,12 +107,12 @@ export function storedKey(value: unknown): StoredKey | undefined {
   if (!halves || typeof halves !== 'object') return undefined;
   const halvesRecord = halves as Record<string, unknown>;
   const halvesKid = halvesRecord.kid;
-  const seal = halvesRecord.seal;
-  const wrap = halvesRecord.wrap;
   // the store's key and the handle's id must agree, and both halves must be the halves they say
   if (halvesKid !== kid) return undefined;
-  if (!isHalf(seal, 'seal') || !isHalf(wrap, 'wrap')) return undefined;
-  const key: StoredKeyHandle = { kid, seal: seal as StoredHalf<'seal'>, wrap: wrap as StoredHalf<'wrap'> };
+  const seal = asHalf(halvesRecord.seal, 'seal');
+  const wrap = asHalf(halvesRecord.wrap, 'wrap');
+  if (!seal || !wrap) return undefined;
+  const key: StoredKeyHandle = { kid, seal, wrap };
   const out: { -readonly [K in keyof StoredKey]: StoredKey[K] } = { kid, key, role };
   if (epoch !== undefined) out.epoch = epoch as number;
   if (scope !== undefined) out.scope = scope as string;

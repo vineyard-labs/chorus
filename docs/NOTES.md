@@ -2090,3 +2090,22 @@ all fixed here:
   regression fails on `da096e21`.
 
 
+### 2026-11-19 (later still): round 4 residual findings
+
+Hydrogen's narrow review of `da096e21..5058b379` returned NOT MERGE with three minor findings, all
+fixed:
+
+- **`sources.test.ts` on Windows:** the walk built child paths with `'/'` while the skip target came
+  from a `'\\'`-resolved path, so the exact seal directory was never skipped and only the test's
+  current imports (`./handles`) hid it. The walk now uses `node:path`'s `join`/`resolve` throughout,
+  and asserts the seal directory was never visited (the assertion fails on the old mixed
+  separators).
+- **`storedKey` halves:** `asHalf` rebuilds each half as a fresh `{ purpose, key }` from the values
+  it checked, so an extra field or a `key` getter cannot ride into the record or be read again by the
+  store (`indexedDbBackend().putKey`); the regression fails on `5058b379`.
+- **Worker arguments:** `open`/`openW` answer `no_key` for a nullish key list or nullish entries, and
+  `unwrap` answers `bad_length` for a wrap that is not bytes, instead of throwing a TypeError; the
+  regressions fail on `5058b379`.
+
+
+

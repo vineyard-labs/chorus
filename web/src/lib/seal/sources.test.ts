@@ -9,6 +9,7 @@
 // second file ever joins it.
 
 import { readdirSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
@@ -93,16 +94,20 @@ describe('the handle internals stay inside the module', () => {
     // tests may reach `handles.ts` or `raw.ts`. Nothing imports the seal module yet — this is the
     // rule the first caller will be held to, and it fails if one crosses the line.
     const src = fileURLToPath(new URL('../../', import.meta.url)); // web/src/
-    const sealDir = dir.replace(/[\\/]$/, '');
+    const sealDir = resolve(dir);
     const offenders: string[] = [];
+    const visited: string[] = [];
     let scanned = 0;
     const walk = (at: string): void => {
+      visited.push(resolve(at));
       for (const entry of readdirSync(at, { withFileTypes: true })) {
-        const path = at + entry.name;
+        // one path library throughout: mixing a '/'-joined walk with a '\'-resolved skip never
+        // matches on Windows, and the module's own files would be scanned after all
+        const path = join(at, entry.name);
         if (entry.isDirectory()) {
           // the module itself may import its own files: the exact directory, not a name ending in it
-          if (path.replace(/[\\/]$/, '') === sealDir) continue;
-          walk(path + '/');
+          if (path === sealDir) continue;
+          walk(path);
           continue;
         }
         if (!/\.(ts|svelte)$/.test(entry.name) || entry.name.endsWith('.test.ts')) continue;
@@ -114,5 +119,7 @@ describe('the handle internals stay inside the module', () => {
     expect(offenders).toEqual([]);
     // a mis-pathed src would otherwise pass over an empty walk
     expect(scanned).toBeGreaterThan(0);
+    // and the module directory really was skipped, whatever path separator the platform uses
+    expect(visited).not.toContain(sealDir);
   });
 });
