@@ -320,9 +320,12 @@ async fn emoji_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        s.authenticate(&mut conn, bearer(&headers)?, now_ms())?;
+    let class = crate::metrics::current_class();
+    s.db_task_lazy_write(class, move |s, writer| {
+        let mut conn = if writer { s.db.write(class) } else { s.db.read(class) };
+        if who_lazy(s, &mut conn, &headers, writer)?.is_none() {
+            return Ok(None);
+        }
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, aliases, category, blob_hash, is_animated FROM custom_emoji
@@ -344,9 +347,9 @@ async fn emoji_list(
             .map_err(anyhow::Error::from)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(anyhow::Error::from)?;
-        Ok(Json(json!({"emoji": rows})))
+        Ok(Some(Json(json!({"emoji": rows}))))
     })
-    .await?
+    .await
 }
 
 /// A one-use, 1-day invite that links another device to the caller's account (API.md §2.1).
@@ -444,16 +447,29 @@ fn who(s: &AppState, conn: &mut db::Guard<'_>, headers: &axum::http::HeaderMap) 
     Ok(s.authenticate(conn, bearer(headers)?, now_ms())?)
 }
 
+/// [who] for a GET that starts on the Read lane: None when the session is due for its once-a-minute
+/// refresh (that writes its expiry and the device's touch), so the caller asks for the writer and
+/// authenticates again there rather than promoting its snapshot in place (D2).
+fn who_lazy(
+    s: &AppState,
+    conn: &mut db::Guard<'_>,
+    headers: &axum::http::HeaderMap,
+    writer: bool,
+) -> Result<Option<auth::Authed>, ApiError> {
+    if writer {
+        return Ok(Some(who(s, conn, headers)?));
+    }
+    Ok(s.authenticate_on_read(conn, bearer(headers)?, now_ms())?)
+}
+
 async fn follows_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        Ok(Json(follows::list(&conn, &me.account_id)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| Ok(Json(follows::list(conn, &me.account_id)?)))
     })
-    .await?
+    .await
 }
 
 #[derive(Deserialize)]
@@ -503,14 +519,14 @@ async fn follow_view(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        crate::notifier::view_of_follower(&conn, &me.account_id, &id)?
-            .map(Json)
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "not one of your followers".into()))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| {
+            crate::notifier::view_of_follower(conn, &me.account_id, &id)?
+                .map(Json)
+                .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "not one of your followers".into()))
+        })
     })
-    .await?
+    .await
 }
 
 async fn follow_end(
@@ -725,6 +741,21 @@ fn lazy_repair<T>(
         Err(_) if !writer => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// The lazy shape for session-authenticated GETs (D2): read first, and when the session turns out to
+/// be due for its refresh, run the same body again on the writer. The body is a pure read, so any
+/// error it raises is the answer - unlike [lazy_repair] there is no lazy repair to retry.
+fn session_repair<T>(
+    s: &AppState,
+    headers: &axum::http::HeaderMap,
+    writer: bool,
+    body: impl FnOnce(&db::Guard<'_>, &auth::Authed) -> Result<T, ApiError>,
+) -> Result<Option<T>, ApiError> {
+    let class = crate::metrics::current_class();
+    let mut conn = if writer { s.db.write(class) } else { s.db.read(class) };
+    let Some(me) = who_lazy(s, &mut conn, headers, writer)? else { return Ok(None) };
+    body(&conn, &me).map(Some)
 }
 
 /// Admin endpoints take a signed-in device of an admin account (not API tokens).
@@ -1682,12 +1713,10 @@ async fn spaces_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        Ok(Json(crate::spaces::list(&conn, &me.account_id)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| Ok(Json(crate::spaces::list(conn, &me.account_id)?)))
     })
-    .await?
+    .await
 }
 
 async fn spaces_create(
@@ -1744,12 +1773,10 @@ async fn spaces_authors(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        Ok(Json(crate::spaces::authors(&conn, &me.account_id, &id)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| Ok(Json(crate::spaces::authors(conn, &me.account_id, &id)?)))
     })
-    .await?
+    .await
 }
 
 /// D-133: the fronting status other accounts share with this space, as revealed (space_fronts.rs).
@@ -1758,12 +1785,10 @@ async fn spaces_fronts(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        Ok(Json(crate::space_fronts::list(&conn, &me.account_id, &id)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| Ok(Json(crate::space_fronts::list(conn, &me.account_id, &id)?)))
     })
-    .await?
+    .await
 }
 
 // ─── more reads (api_reads.rs) ───────────────────────────────────────────────
@@ -1966,12 +1991,12 @@ async fn notifications(
     headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<NotificationsQ>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        Ok(Json(crate::notifier::list_for(&conn, &me.account_id, Some(&me.device_id), q.after.unwrap_or(0), 100)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| {
+            Ok(Json(crate::notifier::list_for(conn, &me.account_id, Some(&me.device_id), q.after.unwrap_or(0), 100)?))
+        })
     })
-    .await?
+    .await
 }
 
 /// A follower's view of another account: only what has been revealed (NOTIFICATIONS.md §5).
@@ -1980,14 +2005,14 @@ async fn account_view(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        crate::notifier::follower_view(&conn, &me.account_id, &id)?
-            .map(Json)
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "you don't follow this account".into()))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| {
+            crate::notifier::follower_view(conn, &me.account_id, &id)?
+                .map(Json)
+                .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "you don't follow this account".into()))
+        })
     })
-    .await?
+    .await
 }
 
 /// Friend profiles (D-101): the members of an account this one may open.
@@ -1996,24 +2021,20 @@ async fn account_members(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        Ok(Json(crate::profiles::members(&conn, &me.account_id, &id)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| Ok(Json(crate::profiles::members(conn, &me.account_id, &id)?)))
     })
-    .await?
+    .await
 }
 
 async fn relationship_targets(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        Ok(Json(crate::profiles::targets(&conn, &me.account_id)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| Ok(Json(crate::profiles::targets(conn, &me.account_id)?)))
     })
-    .await?
+    .await
 }
 
 /// One friend profile: only the parts and fields shared with this account (D-101).
@@ -2022,18 +2043,19 @@ async fn account_member(
     headers: axum::http::HeaderMap,
     Path((id, member)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        let mut profile = crate::profiles::profile(&conn, &me.account_id, &id, &member)?
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "this profile isn't shared with you".into()))?;
-        // whether this account hears about the member's posts (D-106)
-        if me.account_id != id {
-            profile["post_alerts"] = json!(crate::post_alerts::status(&conn, &me.account_id, &member)?);
-        }
-        Ok(Json(profile))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| {
+            let mut profile = crate::profiles::profile(conn, &me.account_id, &id, &member)?.ok_or_else(|| {
+                ApiError(StatusCode::NOT_FOUND, "not_found", "this profile isn't shared with you".into())
+            })?;
+            // whether this account hears about the member's posts (D-106)
+            if me.account_id != id {
+                profile["post_alerts"] = json!(crate::post_alerts::status(conn, &me.account_id, &member)?);
+            }
+            Ok(Json(profile))
+        })
     })
-    .await?
+    .await
 }
 
 // ─── post alerts (post_alerts.rs, D-106) ─────────────────────────────────────
@@ -2095,14 +2117,14 @@ async fn person_alerts(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        let member = person_member_of(&conn, &me.account_id, &id)?;
-        let status = crate::post_alerts::status(&conn, &me.account_id, &member)?;
-        Ok(Json(json!({"member_id": member, "post_alerts": status})))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| {
+            let member = person_member_of(conn, &me.account_id, &id)?;
+            let status = crate::post_alerts::status(conn, &me.account_id, &member)?;
+            Ok(Json(json!({"member_id": member, "post_alerts": status})))
+        })
     })
-    .await?
+    .await
 }
 
 /// Ask to hear about a followed person's posts (their own member).
@@ -2143,12 +2165,10 @@ async fn alerts_incoming(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        Ok(Json(crate::post_alerts::incoming(&conn, &me.account_id)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| Ok(Json(crate::post_alerts::incoming(conn, &me.account_id)?)))
     })
-    .await?
+    .await
 }
 
 /// Say yes to a request (the asker is told).

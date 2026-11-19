@@ -3958,3 +3958,30 @@ async fn a_cold_digest_handoff_holds_the_writer_within_a_bound_at_two_sizes() {
         drop(s);
     }
 }
+
+/// D2: a GET whose session is due for its once-a-minute refresh still answers, and it gets there by
+/// taking the Write lane for the refresh rather than promoting its read snapshot in place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_get_whose_session_is_due_for_its_refresh_still_answers_and_moves_the_expiry() {
+    let s = start_with(Config::default()).await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 171, "stars").await;
+    let token = sys["session"].as_str().unwrap().to_string();
+    // `check_session` asks for the refresh once the session was last moved over a minute ago.
+    let before: i64 = {
+        let c = s.state.db.lock().unwrap();
+        c.execute("UPDATE session SET expires_at = expires_at - 120000", []).unwrap();
+        c.query_row("SELECT max(expires_at) FROM session", [], |r| r.get(0)).unwrap()
+    };
+    let r = reqwest::Client::new()
+        .get(format!("http://{}/api/v1/follows", s.base))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "a GET whose session is due for its refresh still answers");
+    let after: i64 = {
+        let c = s.state.db.lock().unwrap();
+        c.query_row("SELECT max(expires_at) FROM session", [], |r| r.get(0)).unwrap()
+    };
+    assert!(after > before, "the refresh moved the session's expiry forward ({before} -> {after})");
+}

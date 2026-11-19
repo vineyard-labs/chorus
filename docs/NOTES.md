@@ -346,6 +346,21 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   expiry, bound) and `a_slow_device_waits_before_its_next_catch_up` (an overflow while a pull waits;
   the reconnect is refused with `slow_consumer` naming the wait, no `Welcome` is sent, and the
   refusal left the Catch-up lane and the spool permits free).
+- G3b 5c.10 (D2, first half): **a session-authenticated GET no longer promotes its snapshot in
+  place.** `Shared::authenticate` refreshes a due session (once a minute) through `conn.promote()`,
+  which gives back the Read lane and then waits for the writer on the blocking thread while holding
+  both, and stalls outright with `worker_threads = 1`. The pair `who_lazy` + `session_repair`
+  (`app/http.rs`) now lets such a GET answer on the Read lane and, when the session is due, run the
+  same body again on the Write lane through `db_task_lazy_write` (the permit is given back *before*
+  the writer is asked for). Twelve session GETs moved onto it (follows list, follower view, spaces
+  list, space authors, space fronts, notifications, an account's view/members/targets, one member
+  profile, a person's alert status, incoming alerts) plus `emoji_list`, which promoted by hand. The
+  body is a pure read, so an error is not retried (unlike `lazy_repair`). The API-token half
+  (`principal`, 27 Read-lane sites) and deleting the promote branches in `Shared::authenticate`/
+  `Shared::principal` are the rest; the exact list and the `worker_threads = 1` test recipe are in
+  `F:\DunBuild\revisit-scratch\d2-handoff-D2-analysis.txt`. Test:
+  `sync_e2e::a_get_whose_session_is_due_for_its_refresh_still_answers_and_moves_the_expiry` (expiry
+  pushed two minutes back, GET answers 200, expiry moved forward - only the writer pass does that).
 - G3b 5c.8 (N3 reviews, Ha6/Hb5): **the tests that were meant to prove the publish check now do,
   and the pending loop's three other exits have tests.** 
   `a_change_between_a_snapshot_and_its_publish_is_not_published_and_the_next_segment_sees_it`
