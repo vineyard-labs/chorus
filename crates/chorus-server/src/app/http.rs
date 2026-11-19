@@ -1025,18 +1025,18 @@ async fn export_start(
 
 /// The account's latest export job (the web page picks up where it was), or 204.
 async fn export_latest(State(s): State<AppState>, headers: axum::http::HeaderMap) -> Result<Response, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        if !p.allows("export") {
-            return Err(crate::api_data::DataError::Scope("export").into());
-        }
-        Ok(match crate::export_job::latest(&conn, &p.account_id)? {
-            Some(v) => Json(v).into_response(),
-            None => StatusCode::NO_CONTENT.into_response(),
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            if !p.allows("export") {
+                return Err(crate::api_data::DataError::Scope("export").into());
+            }
+            Ok(match crate::export_job::latest(conn, &p.account_id)? {
+                Some(v) => Json(v).into_response(),
+                None => StatusCode::NO_CONTENT.into_response(),
+            })
         })
     })
-    .await?
+    .await
 }
 
 async fn job_get(
@@ -1044,17 +1044,17 @@ async fn job_get(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        if !p.allows("export") {
-            return Err(crate::api_data::DataError::Scope("export").into());
-        }
-        crate::export_job::view(&conn, &p.account_id, &id)?
-            .map(Json)
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "no such job".into()))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            if !p.allows("export") {
+                return Err(crate::api_data::DataError::Scope("export").into());
+            }
+            crate::export_job::view(conn, &p.account_id, &id)?
+                .map(Json)
+                .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "no such job".into()))
+        })
     })
-    .await?
+    .await
 }
 
 /// Cancel a job, or delete its finished file now.
@@ -1231,12 +1231,10 @@ async fn tokens_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::api_data::list_tokens(&conn, &p)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::api_data::list_tokens(conn, p)?)))
     })
-    .await?
+    .await
 }
 
 async fn tokens_revoke(
@@ -1300,12 +1298,10 @@ async fn members_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::api_data::members(&conn, &p)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::api_data::members(conn, p)?)))
     })
-    .await?
+    .await
 }
 
 async fn search_messages(
@@ -1324,12 +1320,10 @@ async fn search_posts(
     headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<crate::posts::PostSearch>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::posts::search(&conn, &p, &q)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::posts::search(conn, p, &q)?)))
     })
-    .await?
+    .await
 }
 
 /// Your feeds and the ones shared with you (feeds.rs, SPEC §6.4).
@@ -1337,12 +1331,10 @@ async fn feeds_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::feeds::list(&conn, &p)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::feeds::list(conn, p)?)))
     })
-    .await?
+    .await
 }
 
 async fn feed_items(
@@ -1384,12 +1376,12 @@ async fn space_channels(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::messages::channels(&conn, &p, &id)?.ok_or_else(|| not_found("space"))?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            Ok(Json(crate::messages::channels(conn, p, &id)?.ok_or_else(|| not_found("space"))?))
+        })
     })
-    .await?
+    .await
 }
 
 async fn channel_messages(
@@ -1398,12 +1390,12 @@ async fn channel_messages(
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<crate::messages::Page>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::messages::list(&conn, &p, &id, &q)?.ok_or_else(|| not_found("channel"))?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            Ok(Json(crate::messages::list(conn, p, &id, &q)?.ok_or_else(|| not_found("channel"))?))
+        })
     })
-    .await?
+    .await
 }
 
 /// Other accounts' reads of our messages (D-131): only when both accounts opted in, never cached.
@@ -1412,13 +1404,13 @@ async fn channel_reads(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        let body = crate::receipts::reads(&conn, &p, &id)?.ok_or_else(|| not_found("channel"))?;
-        Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            let body = crate::receipts::reads(conn, p, &id)?.ok_or_else(|| not_found("channel"))?;
+            Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
+        })
     })
-    .await?
+    .await
 }
 
 async fn message_thread(
@@ -1427,12 +1419,12 @@ async fn message_thread(
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<crate::messages::Page>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::messages::thread(&conn, &p, &id, &q)?.ok_or_else(|| not_found("message"))?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            Ok(Json(crate::messages::thread(conn, p, &id, &q)?.ok_or_else(|| not_found("message"))?))
+        })
     })
-    .await?
+    .await
 }
 
 async fn message_revisions(
@@ -1440,12 +1432,12 @@ async fn message_revisions(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::messages::revisions(&conn, &p, &id)?.ok_or_else(|| not_found("message"))?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            Ok(Json(crate::messages::revisions(conn, p, &id)?.ok_or_else(|| not_found("message"))?))
+        })
     })
-    .await?
+    .await
 }
 
 async fn channel_send(
@@ -1628,24 +1620,22 @@ async fn profile_one(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        crate::api_journal::profile(&conn, &p, &id)?.map(Json).ok_or_else(|| not_found("member"))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            crate::api_journal::profile(conn, p, &id)?.map(Json).ok_or_else(|| not_found("member"))
+        })
     })
-    .await?
+    .await
 }
 
 async fn lists_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::api_journal::lists(&conn, &p)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::api_journal::lists(conn, p)?)))
     })
-    .await?
+    .await
 }
 
 async fn list_timeline(
@@ -1654,12 +1644,12 @@ async fn list_timeline(
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<crate::api_journal::TimelineQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        crate::api_journal::list_timeline(&conn, &p, &id, &q)?.map(Json).ok_or_else(|| not_found("list"))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            crate::api_journal::list_timeline(conn, p, &id, &q)?.map(Json).ok_or_else(|| not_found("list"))
+        })
     })
-    .await?
+    .await
 }
 
 /// Log a switch from a script, NFC tag or Tasker (`write:front`, api_writes.rs).
@@ -1794,12 +1784,10 @@ async fn spaces_fronts(
 // ─── more reads (api_reads.rs) ───────────────────────────────────────────────
 
 async fn me(State(s): State<AppState>, headers: axum::http::HeaderMap) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::api_reads::me(&conn, &p)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::api_reads::me(conn, p)?)))
     })
-    .await?
+    .await
 }
 
 async fn member_one(
@@ -1807,50 +1795,44 @@ async fn member_one(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        crate::api_reads::member(&conn, &p, &id)?
-            .map(Json)
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "no such member".into()))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            crate::api_reads::member(conn, p, &id)?
+                .map(Json)
+                .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "no such member".into()))
+        })
     })
-    .await?
+    .await
 }
 
 async fn groups_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::api_reads::groups(&conn, &p)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::api_reads::groups(conn, p)?)))
     })
-    .await?
+    .await
 }
 
 async fn fields_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::api_reads::fields(&conn, &p)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::api_reads::fields(conn, p)?)))
     })
-    .await?
+    .await
 }
 
 async fn states_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::api_reads::states(&conn, &p)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::api_reads::states(conn, p)?)))
     })
-    .await?
+    .await
 }
 
 async fn front_daily(
@@ -2219,12 +2201,10 @@ async fn webhooks_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::webhooks::list(&conn, &p)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::webhooks::list(conn, p)?)))
     })
-    .await?
+    .await
 }
 
 async fn webhooks_create(

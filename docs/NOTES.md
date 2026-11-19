@@ -361,6 +361,22 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   `F:\DunBuild\revisit-scratch\d2-handoff-D2-analysis.txt`. Test:
   `sync_e2e::a_get_whose_session_is_due_for_its_refresh_still_answers_and_moves_the_expiry` (expiry
   pushed two minutes back, GET answers 200, expiry moved forward - only the writer pass does that).
+- G3b 5c.11 (D2, second half): **the API-token GETs use the lazy path too.** Twenty Read-lane
+  `principal(&s, …)` sites moved onto `lazy_repair`: `export_latest`, `job_get`, `tokens_list`,
+  `members_list`, `search_posts`, `feeds_list`, `space_channels`, `channel_messages`,
+  `channel_reads`, `message_thread`, `message_revisions`, `profile_one`, `lists_list`,
+  `list_timeline`, `me`, `member_one`, `groups_list`, `fields_list`, `states_list`, `webhooks_list`.
+  `lazy_repair` already did the right thing for a token: `principal_on_read` answers `None` for one
+  (a token records `last_used_at` on every use), so the body runs once, on the writer, and a session
+  principal that is not due answers on the Read lane without ever asking for the writer. The four
+  `posts_principal` GETs (`posts_list`, `posts_activity`, `post_one`, `post_revisions`) need the
+  same treatment with a `posts_principal_lazy`/`posts_repair` pair and are **not** converted yet -
+  they are the remaining promote-on-read sites together with `metrics_text`'s admin check and the
+  promote branches inside `Shared::authenticate`/`Shared::principal`, which go last (see 5c.10 and
+  `F:\DunBuild\revisit-scratch\d2-handoff-D2-analysis.txt`). Existing coverage that now exercises
+  this path: `metrics::wal_rest_reads_bypass_the_writer_and_bookkeeping_still_writes` (a due session
+  refresh still writes the device touch, an API-token read still records `last_used_at`, both with
+  `worker_threads = 1`) and `metrics::refresh_due_reads_release_the_read_lane_while_they_wait`.
 - G3b 5c.8 (N3 reviews, Ha6/Hb5): **the tests that were meant to prove the publish check now do,
   and the pending loop's three other exits have tests.** 
   `a_change_between_a_snapshot_and_its_publish_is_not_published_and_the_next_segment_sees_it`
