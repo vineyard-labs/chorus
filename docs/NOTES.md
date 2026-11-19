@@ -321,6 +321,24 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   additive; they shared one gate run).
 
 
+- G3b 5c.9 (Hydrogen A5): **a device closed for not keeping up waits before its next catch-up.**
+  The queue bound closes a slow socket (`slow_consumer`), and nothing stopped that device from
+  reconnecting at once: a persistently slow one looped close -> reconnect -> catch-up -> overflow,
+  taking the one Catch-up lane and the writer twice per round. `Shared.cooldowns` now keeps a
+  per-device wait: every `slow_consumer` close records a strike and the next hello, pull or push is
+  refused for `[server] sync_cooldown_ms << (strikes - 1)`, capped at 60 s (`sync_cooldown_ms`
+  default 5 000, 0 turns it off). A hello or pull is refused with `Frame::Error { code:
+  "slow_consumer", message: "… retry after N ms" }` **before** any scope, digest or page work (the
+  frame's work still takes its lane, as every frame's does, and returns at once), through a new
+  `HelloStart::Refused`, so no session exists and nothing registers; a push
+  is answered with the existing retryable `rate_limited` + `retry_after_ms` per op (`AckResult::later`),
+  so the device's own outbox waits instead of paying the writer. Entries are pruned after
+  `COOLDOWN_HOLD_MS` (5 min) so a device that stops being slow starts over, and the map keeps at most
+  1 024 devices, dropping the soonest to expire. Healthy devices never enter it. Tests:
+  `app::sync::tests::a_slow_device_waits_longer_each_time_and_the_map_is_bounded` (growth, cap, off,
+  expiry, bound) and `a_slow_device_waits_before_its_next_catch_up` (an overflow while a pull waits;
+  the reconnect is refused with `slow_consumer` naming the wait, no `Welcome` is sent, and the
+  refusal left the Catch-up lane and the spool permits free).
 - G3b 5c.8 (N3 reviews, Ha6/Hb5): **the tests that were meant to prove the publish check now do,
   and the pending loop's three other exits have tests.** 
   `a_change_between_a_snapshot_and_its_publish_is_not_published_and_the_next_segment_sees_it`

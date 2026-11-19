@@ -68,6 +68,8 @@ listen = "127.0.0.1:5250"
 # db_readers = 2                          # read-only WAL pool, 1..16; 2 MiB page cache per reader
 # sync_queue_bytes = 131072               # bound on one device's queued outgoing data (§7, SYNC.md §6.6); 0 = off
 # sync_queue_ops = 512                    # … and on its queued ops; past either it is closed with slow_consumer
+# sync_cooldown_ms = 5000                 # a device closed as slow_consumer waits this long (doubling, max 60 s)
+#                                         # before its next hello, pull or push; 0 = off
 public_url = "https://chorus.vayne.garden"
 data_dir = "C:/Users/pcuser/selfhost/chorus/data"
 

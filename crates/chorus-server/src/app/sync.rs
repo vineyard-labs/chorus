@@ -171,6 +171,89 @@ enum SocketStep {
     Close,
 }
 
+/// Per-device cooldowns after a socket was closed for not keeping up (A5). A persistently slow
+/// device would otherwise loop close, reconnect, catch up and overflow, taking the one Catch-up lane
+/// and the writer twice per round. Each slow close makes the device's next hello, pull or push wait
+/// twice as long (up to [`COOLDOWN_MAX_MS`]), and a device that stops being slow is forgotten after
+/// [`COOLDOWN_HOLD_MS`]. Bounded in memory: expired entries are pruned and the map keeps at most
+/// [`COOLDOWN_ENTRIES`] devices, dropping the soonest to expire first.
+pub(crate) struct Cooldowns {
+    base_ms: i64,
+    map: std::sync::Mutex<HashMap<String, Wait>>,
+}
+
+struct Wait {
+    until: i64,
+    strikes: u32,
+}
+
+const COOLDOWN_MAX_MS: i64 = 60_000;
+const COOLDOWN_HOLD_MS: i64 = 300_000;
+const COOLDOWN_ENTRIES: usize = 1_024;
+
+#[allow(clippy::new_without_default)] // built with the configured base, never a default one
+impl Cooldowns {
+    pub(crate) fn new(base_ms: i64) -> Self {
+        Self { base_ms, map: std::sync::Mutex::new(HashMap::new()) }
+    }
+
+    /// Record one slow-consumer close; returns how long the device must now wait.
+    pub(crate) fn strike(&self, device: &str) -> i64 {
+        if self.base_ms <= 0 {
+            return 0;
+        }
+        let now = now_ms();
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, w| w.until.saturating_add(COOLDOWN_HOLD_MS) > now);
+        let entry = map.entry(device.to_string()).or_insert(Wait { until: 0, strikes: 0 });
+        entry.strikes = (entry.strikes + 1).min(20);
+        let delay = self.base_ms.saturating_mul(1i64 << (entry.strikes - 1).min(20)).min(COOLDOWN_MAX_MS);
+        entry.until = now.saturating_add(delay);
+        while map.len() > COOLDOWN_ENTRIES {
+            let Some(key) = map.iter().min_by_key(|(_, w)| w.until).map(|(k, _)| k.clone()) else { break };
+            map.remove(&key);
+        }
+        delay
+    }
+
+    /// Milliseconds left before `device` may be admitted again (0: not cooling down).
+    pub(crate) fn left(&self, device: &str) -> i64 {
+        if self.base_ms <= 0 {
+            return 0;
+        }
+        let now = now_ms();
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, w| w.until.saturating_add(COOLDOWN_HOLD_MS) > now);
+        map.get(device).map_or(0, |w| w.until.saturating_sub(now).max(0))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+/// Close a socket that went past a queue bound, and put its device on a cooldown (A5). Called from
+/// every `slow_consumer` arm in `run_socket`; before the hello there is no device yet, and nothing to
+/// cool down.
+fn close_slow(s: &AppState, device: Option<&str>, queue: &queue::Queue) {
+    if let Some(device) = device {
+        s.cooldowns.strike(device);
+    }
+    let message = "this device is not keeping up; reconnect and catch up".into();
+    queue.closing(Frame::Error { code: "slow_consumer".into(), message });
+}
+
+/// Milliseconds a device still has to wait, if any.
+fn cooldown_left(s: &AppState, device: &str) -> Option<i64> {
+    let left = s.cooldowns.left(device);
+    (left > 0).then_some(left)
+}
+
+fn cooldown_message(left: i64) -> String {
+    format!("this device is not keeping up; retry after {left} ms")
+}
+
 struct SocketSession {
     unsigned: Option<Unsigned>,
     signed: Option<Signed>,
@@ -225,7 +308,7 @@ impl SocketSession {
                 self.window = window;
                 let h = HelloIn { epoch, cursors, clock, outbox, window };
                 match hello_start(s, queue, &token, &h, &self.gone) {
-                    Ok((session, catchup)) => {
+                    Ok(HelloStart::Ready(session, catchup)) => {
                         if self.gone.load(Acquire) {
                             // The client went while authentication and `Welcome` ran on the blocking
                             // thread: taking a `Signed` slot now can evict a healthy socket of the
@@ -244,6 +327,10 @@ impl SocketSession {
                             Ok(SocketStep::Continue)
                         }
                     }
+                    Ok(HelloStart::Refused { code, message }) => {
+                        send(queue, Frame::Error { code: code.into(), message });
+                        Ok(SocketStep::Close)
+                    }
                     Err(e) => {
                         let code = if matches!(e, AuthError::Internal(_)) { "internal" } else { "unauthenticated" };
                         send(queue, Frame::Error { code: code.into(), message: e.to_string() });
@@ -260,6 +347,12 @@ impl SocketSession {
                 Ok(SocketStep::Continue)
             }
             (Some(sess), Frame::Pull { scope, after }) => {
+                // A device still cooling down after a slow-consumer close is refused before the
+                // catch-up lane is touched (A5).
+                if let Some(left) = cooldown_left(s, &sess.device_id) {
+                    send(queue, Frame::Error { code: "slow_consumer".into(), message: cooldown_message(left) });
+                    return Ok(SocketStep::Close);
+                }
                 // Frames are handled in order, so no second catch-up can start before this one
                 // finishes; a repeated pull for the same scope waits in the socket's buffer.
                 match pull_start(s, queue, sess, &scope, after, self.window)? {
@@ -543,8 +636,7 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                     }
                     // too far behind to catch up live: say so, close, and let the paged path do it
                     () = queue.overflow() => {
-                        let message = "this device is not keeping up; reconnect and catch up".into();
-                        queue.closing(Frame::Error { code: "slow_consumer".into(), message });
+                        close_slow(&s, session.me.as_ref().map(|m| m.device_id.as_str()), &queue);
                         tracing::info!("closing a sync socket that went past its queue bound");
                         break;
                     }
@@ -665,10 +757,7 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                                 }
                             },
                             () = watcher.overflow() => {
-                                watcher.closing(Frame::Error {
-                                    code: "slow_consumer".into(),
-                                    message: "this device is not keeping up; reconnect and catch up".into(),
-                                });
+                                close_slow(&s, session.me.as_ref().map(|m| m.device_id.as_str()), &watcher);
                                 gone.store(true, Relaxed);
                                 task.abort();
                                 break;
@@ -706,6 +795,9 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
         let sender = queue.clone();
         // Cloned before the session moves into the work task below: the pending loop watches it.
         let close = session.close.clone();
+        // The device's id, cloned before the session moves: an overflow while the work waits must
+        // cool the device down (A5).
+        let device = session.me.as_ref().map(|m| m.device_id.clone());
         // The work may wait for a lane here; a client that goes away meanwhile must not be caught
         // up for and registered afterwards. The socket stays readable while the task is queued, so
         // a close (or a dead connection) cancels it, and the task itself checks that it is still
@@ -796,10 +888,7 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                         }
                     },
                     () = watcher.overflow() => {
-                        watcher.closing(Frame::Error {
-                            code: "slow_consumer".into(),
-                            message: "this device is not keeping up; reconnect and catch up".into(),
-                        });
+                        close_slow(&s, device.as_deref(), &watcher);
                         gone.store(true, Relaxed);
                         task.abort();
                         break;
@@ -902,10 +991,7 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                             }
                         },
                         () = queue.overflow() => {
-                            queue.closing(Frame::Error {
-                                code: "slow_consumer".into(),
-                                message: "this device is not keeping up; reconnect and catch up".into(),
-                            });
+                            close_slow(&s, session.me.as_ref().map(|m| m.device_id.as_str()), &queue);
                             gone.store(true, Relaxed);
                             break;
                         }
@@ -983,10 +1069,7 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
                             }
                         },
                         () = queue.overflow() => {
-                            queue.closing(Frame::Error {
-                                code: "slow_consumer".into(),
-                                message: "this device is not keeping up; reconnect and catch up".into(),
-                            });
+                            close_slow(&s, session.me.as_ref().map(|m| m.device_id.as_str()), &queue);
                             gone.store(true, Relaxed);
                             break;
                         }
@@ -1065,12 +1148,19 @@ fn hello_start(
     token: &str,
     h: &HelloIn,
     gone: &std::sync::atomic::AtomicBool,
-) -> Result<(ingest::Session, Option<super::paged::Catchup>), AuthError> {
+) -> Result<HelloStart, AuthError> {
     let started = std::time::Instant::now();
     let now = now_ms();
     let offset = now - h.clock.wall;
     let conn = s.db.write(Class::Catchup);
     let who = auth::authenticate(&conn, token, now, s.session_ttl())?;
+    // A device closed for not keeping up waits its cooldown out before another catch-up is
+    // admitted (A5): its reconnect must not take the one Catch-up lane straight away. The check is
+    // here, before the scopes, the digest and any session, and it costs only the authentication.
+    if let Some(left) = cooldown_left(s, &who.device_id) {
+        drop(conn);
+        return Ok(HelloStart::Refused { code: "slow_consumer", message: cooldown_message(left) });
+    }
     conn.execute("UPDATE device SET clock_offset_ms = ?2 WHERE id = ?1", rusqlite::params![who.device_id, offset])?;
     let scopes = ingest::scopes_of(&conn, &who.account_id)?;
     let max_seq: BTreeMap<String, i64> =
@@ -1095,7 +1185,7 @@ fn hello_start(
     // `Signed` slot: a slot here can evict a healthy socket of the same account (Hb3). The caller
     // checks the same flag again before taking the slot.
     if gone.load(Acquire) {
-        return Ok((session, None));
+        return Ok(HelloStart::Ready(session, None));
     }
     // A restore hello (the epoch moved), or cursors past what the log has, only asks for
     // reconciliation: its subsequent Pulls carry the history. Only scopes the account still holds
@@ -1121,7 +1211,7 @@ fn hello_start(
         let m = crate::metrics::get();
         m.hello_seconds.since(started);
         m.hello_ops.observe(0);
-        return Ok((session, None));
+        return Ok(HelloStart::Ready(session, None));
     }
     // `Welcome` goes first, before any page: the client's epoch and scope handling runs, and the
     // device is not a peer until the handoff, so no live frame can interleave with its pages.
@@ -1143,8 +1233,16 @@ fn hello_start(
     }
     drop(conn);
     let catchup = super::paged::Catchup::new(&who.account_id, h.window, None, h.cursors.clone(), scopes, &server_epoch);
-    Ok((session, Some(catchup)))
+    Ok(HelloStart::Ready(session, Some(catchup)))
 }
+/// What `hello_start` decided: sign the socket in with its catch-up, or refuse it before any
+/// session exists - a device still cooling down after a slow-consumer close (A5).
+#[allow(clippy::large_enum_variant)] // one value per hello; boxing the catch-up would only add indirection
+enum HelloStart {
+    Ready(ingest::Session, Option<super::paged::Catchup>),
+    Refused { code: &'static str, message: String },
+}
+
 #[allow(clippy::too_many_arguments)] // the registration is exactly this: socket, device, scopes
 pub(super) fn register(
     s: &AppState,
@@ -1234,6 +1332,17 @@ fn push(
     ops: Vec<Op>,
     restore: bool,
 ) -> anyhow::Result<()> {
+    // A device still cooling down after a slow-consumer close has its pushes held with the existing
+    // retryable answer instead of paying the writer for an outbox it cannot use yet (A5).
+    if let Some(left) = cooldown_left(s, &sess.device_id) {
+        let message = cooldown_message(left);
+        let results = ops
+            .iter()
+            .map(|o| chorus_core::sync::AckResult::later(o.id.clone(), "rate_limited", message.clone(), left))
+            .collect();
+        send(queue, Frame::Ack { batch, results });
+        return Ok(());
+    }
     let now = now_ms();
     let mut conn = s.db.write(Class::Ingest);
     if !auth::device_active(&conn, &sess.device_id) {
@@ -2965,6 +3074,131 @@ mod tests {
             _ => panic!("B must stage once the permit is free"),
         }
         assert_eq!(s.spools.permits_in_use(), 1, "B now holds the permit");
+        s.shutdown();
+    }
+
+    /// A5: a device closed for not keeping up waits longer each time, the delay stops at the cap,
+    /// 0 turns the cooldown off, and the map is bounded in memory.
+    #[test]
+    fn a_slow_device_waits_longer_each_time_and_the_map_is_bounded() {
+        let c = Cooldowns::new(100);
+        assert_eq!(c.strike("d"), 100);
+        assert_eq!(c.strike("d"), 200);
+        assert_eq!(c.strike("d"), 400);
+        assert_eq!(c.strike("d"), 800);
+        assert_eq!(c.strike("d"), 1_600);
+        assert_eq!(c.strike("d"), 3_200);
+        let left = c.left("d");
+        assert!((1..=3_200).contains(&left), "a wait is in force: {left}");
+        assert_eq!(c.left("other"), 0, "only the device that was slow waits");
+        for i in 0..2_000u32 {
+            c.strike(&format!("d{i}"));
+        }
+        assert!(c.len() <= COOLDOWN_ENTRIES, "the map is bounded: {}", c.len());
+        let off = Cooldowns::new(0);
+        assert_eq!(off.strike("d"), 0);
+        assert_eq!(off.left("d"), 0, "0 turns the cooldown off");
+        let capped = Cooldowns::new(5_000);
+        let mut last = 0;
+        for _ in 0..10 {
+            last = capped.strike("d");
+        }
+        assert_eq!(last, COOLDOWN_MAX_MS, "the delay stops at the cap");
+        // And it expires: a device that stops being slow is admitted again.
+        let short = Cooldowns::new(20);
+        assert_eq!(short.strike("d"), 20);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(short.left("d"), 0, "an expired wait admits the device");
+    }
+
+    /// A5: a device closed for not keeping up is held off before its next catch-up, so a persistent
+    /// close/reconnect/catch-up loop costs neither the one Catch-up lane nor a spool permit. The
+    /// reconnect is refused with the existing `slow_consumer` error, whose message names the wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_device_waits_before_its_next_catch_up() {
+        use futures_util::{SinkExt, StreamExt};
+        let (s, base, token, device) = socket_server_with(|cfg| {
+            cfg.server.sync_cooldown_ms = 60_000;
+        })
+        .await;
+        let account: String = {
+            let conn = s.db.read(Class::Other);
+            conn.query_row("SELECT account_id FROM device WHERE id=?1", [&device], |r| r.get(0)).unwrap()
+        };
+        let space = {
+            let conn = s.db.read(Class::Other);
+            ingest::scopes_of(&conn, &account)
+                .unwrap()
+                .into_iter()
+                .find(|sc| sc.starts_with("space:"))
+                .expect("the system invite's internal space")
+        };
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
+        wait_registered(&s, &mut ws, &device).await;
+        // A pull whose work waits for the Catch-up lane: the socket sits in its select, where the
+        // queue's overflow is watched.
+        let held = s.work_slots[WorkLane::Catchup as usize].clone().acquire_owned().await.unwrap();
+        let pull = Frame::Pull { scope: space, after: 0 };
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(serde_json::to_string(&pull).unwrap().into()))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let queue = s.queues.lock().unwrap().values().next().cloned().expect("the socket's queue");
+        // Fill the queue past its bound from its own sender, as a fan-out would. One frame is
+        // always admitted into an empty queue, so keep pushing until one is refused.
+        let mut refused_push = false;
+        for _ in 0..8 {
+            if !queue.ops(Frame::Pong { server_time: 0 }, 1, 200_000) {
+                refused_push = true;
+                break;
+            }
+        }
+        assert!(refused_push, "the queue's bound refuses a frame");
+        let mut answer = None;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while answer.is_none() {
+            match tokio::time::timeout_at(deadline, ws.next()).await {
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))) => {
+                    if let Frame::Error { code, message } = serde_json::from_str::<Frame>(&text).unwrap() {
+                        answer = Some((code, message));
+                    }
+                }
+                Ok(Some(Ok(_))) => {}
+                _ => break,
+            }
+        }
+        drop(held);
+        let (code, message) = answer.expect("the overflow closes the socket with slow_consumer");
+        assert_eq!(code, "slow_consumer");
+        assert!(message.contains("reconnect"), "the close message is unchanged: {message}");
+        // The reconnect inside the cooldown is refused before the lane, with the wait in the message.
+        let (mut again, _) = tokio_tungstenite::connect_async(format!("ws://{base}/api/v1/sync")).await.unwrap();
+        again.send(tokio_tungstenite::tungstenite::Message::Text(hello_frame(&device, &token).into())).await.unwrap();
+        let mut refused = None;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while refused.is_none() {
+            match tokio::time::timeout_at(deadline, again.next()).await {
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))) => {
+                    let f: Frame = serde_json::from_str(&text).unwrap();
+                    if let Frame::Error { code, message } = f {
+                        refused = Some((code, message));
+                    } else if matches!(f, Frame::Welcome { .. }) {
+                        panic!("the cooldown let the hello through");
+                    }
+                }
+                Ok(Some(Ok(_))) => {}
+                _ => break,
+            }
+        }
+        let (code, message) = refused.expect("the reconnect is refused inside the cooldown");
+        assert_eq!(code, "slow_consumer");
+        assert!(message.contains("retry after"), "the wait is in the message: {message}");
+        assert!(
+            s.work_slots[WorkLane::Catchup as usize].clone().try_acquire_owned().is_ok(),
+            "the refusal took no Catch-up lane permit"
+        );
+        assert!(s.spools.slots().try_acquire_owned().is_ok(), "and no spool permit");
         s.shutdown();
     }
 }

@@ -3179,6 +3179,9 @@ async fn a_stalled_device_is_closed_at_its_queue_bound_and_catches_up_in_order()
     cfg.server.metrics = true;
     cfg.server.sync_queue_bytes = 96 * 1024;
     cfg.server.sync_queue_ops = 128;
+    // This test is about the queue bound and the catch-up order, not the A5 cooldown: it reconnects
+    // the stalled device immediately, which the cooldown would refuse.
+    cfg.server.sync_cooldown_ms = 0;
     let s = start_with(cfg).await;
     let sys = enrol(&s, auth::InviteKind::System, None, 161, "stars").await;
     let acct = sys["account_id"].as_str().unwrap().to_string();

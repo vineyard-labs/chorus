@@ -54,6 +54,12 @@ pub struct Server {
     /// a fleet of slow devices cannot fill the disk and the descriptor table (N3 S2/H-2). 0 turns
     /// the bound off.
     pub sync_catchup_spools: usize,
+    /// After a socket is closed for not keeping up, its device waits this long before its next
+    /// hello, pull or push is admitted; each further slow close doubles it, up to 60 s (default
+    /// 5 000). 0 turns the cooldown off. The queue bound closes the socket (SYNC.md 6.3a); this is
+    /// what stops a persistently slow device from looping close/reconnect/catch-up through the one
+    /// Catch-up lane (A5).
+    pub sync_cooldown_ms: i64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -170,6 +176,7 @@ impl Default for Server {
             sync_queue_ops: 512,
             sync_catchup_pages: 64,
             sync_catchup_spools: 16,
+            sync_cooldown_ms: 5_000,
         }
     }
 }

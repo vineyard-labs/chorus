@@ -170,6 +170,8 @@ pub struct Shared {
     export_slots: Arc<tokio::sync::Semaphore>,
     /// Catch-up spool accounting and its server-wide permit bound (paged.rs, N3 S2/H-2).
     pub(crate) spools: Arc<paged::SpoolStats>,
+    /// Per-device wait after a slow-consumer close (A5, sync.rs).
+    pub(crate) cooldowns: sync::Cooldowns,
 }
 
 pub type AppState = Arc<Shared>;
@@ -185,6 +187,7 @@ impl Shared {
         let (hooks, hook_rx) = mpsc::unbounded_channel();
         let (burst, per_second) = cfg.security.rate();
         let spools = Arc::new(paged::SpoolStats::new(cfg.server.sync_catchup_spools));
+        let cooldowns = sync::Cooldowns::new(cfg.server.sync_cooldown_ms);
         // export jobs that were running when the server stopped won't finish now
         crate::export_job::fail_interrupted(&conn, &cfg, now_ms())?;
         // the applied-op count `/metrics` and `/admin/health` report is maintained, not counted;
@@ -211,6 +214,7 @@ impl Shared {
             stop: tokio::sync::watch::channel(false).0,
             export_slots: Arc::new(tokio::sync::Semaphore::new(crate::export_job::SLOTS)),
             spools,
+            cooldowns,
         }))
     }
 
