@@ -2108,4 +2108,19 @@ fixed:
   regressions fail on `5058b379`.
 
 
+### 2026-11-19 (final): round 5 clean
+
+Hydrogen's narrow review of `5058b379..f6a7a5b5` returned **MERGE with no findings in the delta**: the
+three round-4 fixes PASS and the F2/F1 spot-check is clean (condensed in the scratch at
+`reviews/b2-f1-rereview5-hydrogen.md`). Two informational, pre-existing shape-trust notes in `sw.ts`
+are accepted as limits: `buildAd` expects an `SwAdInput`, and the worker's `ad`/`context` bytes always
+come from `buildAd`/`concat`; a future untrusted caller should guard them with `SwError`.
+
+Review chain: F1 range `06186fe4..15880253` MERGE (5 findings) → `15880253..da096e21` MERGE (3
+findings) → `da096e21..5058b379` NOT MERGE (3 findings) → `5058b379..f6a7a5b5` MERGE, no findings.
+Every fix landed with a regression that fails on the previous tip, and every commit since `15880253`
+is gate-verified against that immutable base (web stages: the delta is web-only).
+
+
+
 
