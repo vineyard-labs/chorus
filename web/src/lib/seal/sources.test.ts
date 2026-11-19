@@ -61,4 +61,28 @@ describe('the handle internals stay inside the module', () => {
       expect(readFileSync(dir + file, 'utf8'), file).not.toMatch(/aes(Seal|Open)Raw|importAesKey/);
     }
   });
+
+  it('is imported by nothing outside the seal module', () => {
+    // app code (screens, sync, http) sees `lib/seal/index.ts`; only the module's own files and its
+    // tests may reach `handles.ts` or `raw.ts`. Nothing imports the seal module yet — this is the
+    // rule the first caller will be held to, and it fails if one crosses the line.
+    const src = fileURLToPath(new URL('../../', import.meta.url)); // web/src/
+    const reach = /['"][^'"]*seal\/(?:handles|raw)['"]/;
+    const offenders: string[] = [];
+    const walk = (at: string): void => {
+      for (const entry of readdirSync(at, { withFileTypes: true })) {
+        const path = at + entry.name;
+        if (entry.isDirectory()) {
+          // the module itself may import its own files
+          if (path.endsWith('seal')) continue;
+          walk(path + '/');
+          continue;
+        }
+        if (!/\.(ts|svelte)$/.test(entry.name) || entry.name.endsWith('.test.ts')) continue;
+        if (reach.test(readFileSync(path, 'utf8'))) offenders.push(path);
+      }
+    };
+    walk(src);
+    expect(offenders).toEqual([]);
+  });
 });

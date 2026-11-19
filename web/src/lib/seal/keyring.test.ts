@@ -13,7 +13,7 @@ import { SealError } from './errors';
 import type { DeviceRecords, StoredKey, KeyringBackend } from './keyring';
 import { deviceRecords, indexedDbBackend, openKeyring, readKeys } from './keyring';
 import { closeKeysDb, storedKey } from './keyring-read';
-import { keyOf } from './handles';
+import { adoptHandle, keyOf } from './handles';
 
 vi.mock('idb', () => ({ openDB: vi.fn() }));
 
@@ -259,6 +259,57 @@ describe('a record that is not a held key is never stored or returned', () => {
     // Runtime mutation cannot turn the real wrap half into the seal half.
     expect(Reflect.set(key.wrap, 'purpose', 'seal')).toBe(false);
     expect(await codeOf(() => keyring.putKey({ kid: key.kid, key: { ...key, seal: key.wrap as never }, role: 'root' }))).toBe('bad_input');
+    // a real handle whose key carries only one of the usages a held half needs is refused too
+    const encryptOnly = await crypto.subtle.importKey('raw', new Uint8Array(32).fill(0x55), 'AES-GCM', false, ['encrypt']);
+    const sealHalf = adoptHandle('seal', encryptOnly, ['encrypt']);
+    expect(
+      await codeOf(() => keyring.putKey({ kid: key.kid, key: { kid: key.kid, seal: sealHalf, wrap: key.wrap }, role: 'root' })),
+    ).toBe('bad_input');
+  });
+
+  it('reads each field of a record once, so a getter cannot swap a half', async () => {
+    const keyring = await openKeyring(memoryBackend());
+    const key = await importSecret(secretA);
+    let sealReads = 0;
+    const record = {
+      kid: key.kid,
+      role: 'root',
+      key: {
+        kid: key.kid,
+        get seal() {
+          sealReads++;
+          // a caller that hands the seal slot one handle to the check and another to the record
+          return sealReads === 1 ? key.seal : key.wrap;
+        },
+        wrap: key.wrap,
+      },
+    };
+    await keyring.putKey(record as never);
+    expect(sealReads).toBe(1);
+    const stored = await keyring.getKey(key.kid);
+    expect(stored).toBeDefined();
+    // what was stored is the half that was checked, and it still seals and opens
+    const envelope = await seal({ key: stored!.key, nonce, ad, value: 'one read' });
+    expect(await open({ envelope, keys: [stored!.key], ad })).toBe('one read');
+  });
+
+  it('reads a device record once, so a getter cannot swap the SPKI after it is checked', async () => {
+    const keyring = await openKeyring(memoryBackend());
+    const real = { exchange: await generateExchangeKey(), signing: await generateSigningKey() };
+    const zeros = new Uint8Array(91);
+    let spkiReads = 0;
+    const exchange: Record<string, unknown> = { ...real.exchange };
+    Object.defineProperty(exchange, 'spki', {
+      enumerable: true,
+      get() {
+        spkiReads++;
+        return spkiReads === 1 ? real.exchange.spki : zeros;
+      },
+    });
+    await keyring.putDevice({ exchange, signing: real.signing } as unknown as DeviceRecords);
+    expect(spkiReads).toBe(1);
+    const stored = await keyring.getDevice();
+    expect(stored?.exchange.spki).toEqual(real.exchange.spki);
   });
 
   it('skips a corrupt record on every read, as a cache miss (§4.10)', async () => {

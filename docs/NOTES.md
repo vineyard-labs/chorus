@@ -2046,3 +2046,30 @@ F: is back above the 8 GiB rule; no other lane's process or artifact was touched
 `F:\DunBuild\tmp\chorus-catchup-writes-*` test temp and one idle antigravity run folder were
 removed). Next: gate this commit alone, fix the remaining four findings with regression tests,
 gate, then commission a focused re-review.
+
+
+### 2026-11-19: b2 F2 fixes, and the gate base they were verified against
+
+`5791f245` (the constructor fix) is gated: the follow-up gate uses the **immutable base
+`15880253`**, not `HEAD` (which would omit a committed WIP) and not the moving
+`t3/decisions-revisit-rearchitecture` ref (which selected 198 unrelated files and ran
+rust+wasm+android).
+
+The other four findings from `reviews/b2-f1-rereview2-hydrogen.md` are fixed in the same round:
+
+- **F2-2:** the worker's `aesKey` requires a real `CryptoKey` (`bad_key`), so a lookalike object or
+  a page-side opaque handle is refused before any crypto instead of reaching WebCrypto
+  (`open_failed`) or being reported as `bad_length`. Regression in `sw.test.ts`; it fails on the
+  pre-fix code.
+- **F2-3:** `storedFromRecord`, `deviceRecords` and `halvesBelong` read each record field exactly
+  once, so a getter cannot hand one value to the checks and another to the record; the IndexedDB
+  backend is a store again (a device record is validated once, in `openKeyring`). Two regressions in
+  `keyring.test.ts` (both fail before).
+- **F2-4:** the persistence comments in `sw.ts` and `index.ts` say what the code does: the keyring
+  keeps each half's key beside its purpose and rebuilds the handle on read; a handle is never stored.
+- **F2-5:** `sources.test.ts` fails if any file outside `lib/seal/` imports `seal/handles` or
+  `seal/raw`, and `keyring.test.ts` refuses a one-usage handle on `putKey`.
+
+Second-family sign-off is still pending, and the branch has no JVM seal coverage (no seal surface in
+`chorus-ffi` here; lane-e runs that suite after its binding rebuild).
+

@@ -110,27 +110,35 @@ export interface Keyring {
 /**
  * The record to store, or `bad_input`: both halves must be handles this module made, of the right
  * purpose, over non-extractable AES-256-GCM keys with the usages a held key needs, under the kid
- * the record names. Only the documented fields are kept.
+ * the record names. Only the documented fields are kept, and each field is read exactly once — a
+ * caller's getter cannot hand one value to the checks and another to the record.
  */
 function storedFromRecord(record: unknown): StoredKey {
   if (!record || typeof record !== 'object' || Array.isArray(record)) throw new SealError('bad_input');
   const r = record as Record<string, unknown>;
   const key = r.key as { kid?: unknown; seal?: unknown; wrap?: unknown } | undefined;
   if (!key || typeof key !== 'object') throw new SealError('bad_input');
-  if (typeof r.kid !== 'string' || r.kid.length !== 22 || key.kid !== r.kid) throw new SealError('bad_input');
-  const seal = keyOf(key.seal);
-  const wrap = keyOf(key.wrap);
+  const kid = r.kid;
+  const role = r.role;
+  const epoch = r.epoch;
+  const scope = r.scope;
+  const keyKid = key.kid;
+  const sealHandle = key.seal;
+  const wrapHandle = key.wrap;
+  if (typeof kid !== 'string' || kid.length !== 22 || keyKid !== kid) throw new SealError('bad_input');
+  const seal = keyOf(sealHandle);
+  const wrap = keyOf(wrapHandle);
   if (!seal || !wrap) throw new SealError('bad_input');
   if (!isAesKey(seal, SEAL_USAGES) || !isAesKey(wrap, WRAP_USAGES)) throw new SealError('bad_input');
-  if (!isHandleOf(key.seal, 'seal') || !isHandleOf(key.wrap, 'wrap')) {
+  if (!isHandleOf(sealHandle, 'seal') || !isHandleOf(wrapHandle, 'wrap')) {
     throw new SealError('bad_input');
   }
   const stored: StoredKey = {
-    kid: r.kid,
-    key: { kid: r.kid, seal: { purpose: 'seal', key: seal }, wrap: { purpose: 'wrap', key: wrap } },
-    role: r.role as string,
+    kid,
+    key: { kid, seal: { purpose: 'seal', key: seal }, wrap: { purpose: 'wrap', key: wrap } },
+    role: role as string,
   };
-  const checked = storedKey({ ...stored, epoch: r.epoch, scope: r.scope });
+  const checked = storedKey({ ...stored, epoch, scope });
   if (!checked) throw new SealError('bad_input');
   return checked;
 }
@@ -186,19 +194,23 @@ export async function deviceRecords(value: unknown): Promise<DeviceRecords | und
   const exchange = record.exchange as Record<string, unknown> | undefined;
   const signing = record.signing as Record<string, unknown> | undefined;
   if (!exchange || typeof exchange !== 'object' || !signing || typeof signing !== 'object') return undefined;
-  if (!isPrivateKey(exchange.privateKey, 'ECDH', 'deriveBits')) return undefined;
-  if (!isBytes(exchange.publicPoint, 65, 0x04)) return undefined;
-  if (!isBytes(exchange.spki, 91)) return undefined;
-  if (!isPrivateKey(signing.privateKey, 'ECDSA', 'sign')) return undefined;
-  if (!isBytes(signing.spki, 91)) return undefined;
-  if (!(await halvesBelong(exchange, signing))) return undefined;
+  // each field once: a getter cannot hand one value to the checks and another to the record
+  const exchangePrivate = exchange.privateKey;
+  const exchangePoint = exchange.publicPoint;
+  const exchangeSpki = exchange.spki;
+  const signingPrivate = signing.privateKey;
+  const signingSpki = signing.spki;
+  if (!isPrivateKey(exchangePrivate, 'ECDH', 'deriveBits')) return undefined;
+  if (!isBytes(exchangePoint, 65, 0x04)) return undefined;
+  if (!isBytes(exchangeSpki, 91)) return undefined;
+  if (!isPrivateKey(signingPrivate, 'ECDSA', 'sign')) return undefined;
+  if (!isBytes(signingSpki, 91)) return undefined;
+  if (!(await halvesBelong(exchangePrivate, exchangePoint, exchangeSpki, signingPrivate, signingSpki))) {
+    return undefined;
+  }
   return {
-    exchange: {
-      privateKey: exchange.privateKey,
-      publicPoint: exchange.publicPoint,
-      spki: exchange.spki,
-    },
-    signing: { privateKey: signing.privateKey, spki: signing.spki },
+    exchange: { privateKey: exchangePrivate, publicPoint: exchangePoint, spki: exchangeSpki },
+    signing: { privateKey: signingPrivate, spki: signingSpki },
   };
 }
 
@@ -208,25 +220,32 @@ const DEVICE_PROOF = new TextEncoder().encode('chorus-device-key/1');
 /**
  * Whether each public half is a canonical SPKI on P-256 and belongs to the private half beside it.
  * Nothing here reads a private key: the exchange halves are matched by ECDH (both sides of a fresh
- * pair must agree) and the signing halves by a signature that must verify.
+ * pair must agree) and the signing halves by a signature that must verify. The values are the ones
+ * `deviceRecords` already read once, not the caller's object.
  */
-async function halvesBelong(exchange: Record<string, unknown>, signing: Record<string, unknown>): Promise<boolean> {
+async function halvesBelong(
+  exchangePrivate: CryptoKey,
+  exchangePoint: Bytes,
+  exchangeSpki: Bytes,
+  signingPrivate: CryptoKey,
+  signingSpki: Bytes,
+): Promise<boolean> {
   try {
     // the one canonical encoding, then the point: WebCrypto refuses an off-curve or malformed one
-    const exchangePublic = await importExchangePublic(canonicalSpki(exchange.spki as Bytes));
-    if (!bytesEqual(await pointOfPublic(exchangePublic), exchange.publicPoint as Bytes)) return false;
+    const exchangePublic = await importExchangePublic(canonicalSpki(exchangeSpki));
+    if (!bytesEqual(await pointOfPublic(exchangePublic), exchangePoint)) return false;
     // d·E must equal e·Q: true only when Q is d·G, so the private half belongs to the public one
     const ephemeral = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, [
       'deriveBits',
     ])) as CryptoKeyPair;
     const [left, right] = await Promise.all([
-      ecdhX(exchange.privateKey as CryptoKey, ephemeral.publicKey),
+      ecdhX(exchangePrivate, ephemeral.publicKey),
       ecdhX(ephemeral.privateKey, exchangePublic),
     ]);
     if (!bytesEqual(left, right)) return false;
     // the signing half: a statement signed with the private key must verify under the SPKI
-    const signingPublic = await importSigningPublic(canonicalSpki(signing.spki as Bytes));
-    const signature = await signWith(signing.privateKey as CryptoKey, DEVICE_PROOF);
+    const signingPublic = await importSigningPublic(canonicalSpki(signingSpki));
+    const signature = await signWith(signingPrivate, DEVICE_PROOF);
     return verifyWith(signingPublic, DEVICE_PROOF, signature);
   } catch {
     // not a canonical point, not a key of that curve, not the pair it says: a corrupt cache record
@@ -244,6 +263,10 @@ async function checkedDevice(records: unknown): Promise<DeviceRecords> {
 /**
  * The IndexedDB backend. Each call opens (once) the shared `chorus-keys` connection; reads go
  * through `keyring-read.ts`, so the page and the service worker agree on the records.
+ *
+ * The backend is the *store*: it writes what the keyring validated and returns what is on disk.
+ * `deviceRecords` (a P-256 key agreement and a signature) runs once in `openKeyring`, not again
+ * here; a record read back is validated there, so a corrupt one is still a miss.
  */
 export function indexedDbBackend(): KeyringBackend {
   return {
@@ -264,18 +287,18 @@ export function indexedDbBackend(): KeyringBackend {
       });
     },
     async putDevice(records) {
-      // copied (bytes included) before the first await, then checked on that copy
-      let snapshot: unknown;
+      // a store again: `openKeyring` checks the record; this copies it (bytes included) before the
+      // first await, so a caller's later change cannot reach the stored record
+      let snapshot: DeviceRecords;
       try {
         snapshot = structuredClone(records);
       } catch {
         throw new SealError('bad_input');
       }
-      const checked = await checkedDevice(snapshot);
-      await (await openKeysDb()).put('device', checked, 'device');
+      await (await openKeysDb()).put('device', snapshot, 'device');
     },
     async getDevice() {
-      return await deviceRecords(await (await openKeysDb()).get('device', 'device'));
+      return (await (await openKeysDb()).get('device', 'device')) as DeviceRecords | undefined;
     },
     async putPin(account, pin) {
       const snapshot = structuredClone(pin);

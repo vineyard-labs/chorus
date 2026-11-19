@@ -11,9 +11,10 @@
 // A refusal is a `SealError` whose `code` is the stable text the vectors use (`bad_envelope`,
 // `open_failed`, `no_key`, `bad_length`, …), the same codes core reports for the same input.
 //
-// To keep a key across a reload: `structuredClone` the handle into IndexedDB — a `CryptoKey` clones
-// and stays non-extractable, and the purpose travels with it — and read it back on start (§4.10's
-// `keys` store).
+// To keep a key across a reload: store it through the keyring (`keyring.ts`, §4.10's `keys` store),
+// which keeps each half's `CryptoKey` beside the purpose it was derived for and rebuilds the handle
+// on every read. A structured clone of a handle is not a handle — its purpose has no provenance —
+// so a handle is never what is stored.
 
 import { unwrapWith, wrapWith } from './crypto';
 import { importSecret } from './keys';

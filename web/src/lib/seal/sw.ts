@@ -301,27 +301,32 @@ async function hkdfLabel(input: Bytes, label: string): Promise<Bytes> {
   return new Uint8Array(bits);
 }
 
-/** A purpose handle the worker knows: the page's `SealKey` has this shape (§4.10). */
+/**
+ * A stored half as §4.10 keeps it — the keyring's `StoredHalf`: the key beside the purpose it was
+ * derived for. The page's `SealKey` handles are opaque objects (their key is not a property), so they
+ * are not this shape; a worker record is what the keyring wrote.
+ */
 interface SwHandle<P extends 'seal' | 'wrap' | 'content'> {
   readonly purpose: P;
   readonly key: CryptoKey;
 }
 
 /**
- * A key handle the worker may use: the purpose this call needs, AES-256-GCM, non-extractable and
- * `decrypt`. A handle that is not one — a 16-byte key the page somehow stored, an AES-128 import, a
- * `wrap` handle where a `seal` one belongs — is `bad_length` (the size) or `bad_key` (the rest),
- * refused before anything is decrypted with it.
+ * A key the worker may use: a real `CryptoKey`, the purpose this call needs, AES-256-GCM,
+ * non-extractable and `decrypt`. A handle that is not one — a page-side opaque handle (no key), an
+ * object that only looks like a key, an AES-128 import, a `wrap` half where a `seal` one belongs —
+ * is `bad_key`; only a wrong-size real key is `bad_length`, as core's api gives it.
  */
 function aesKey(handle: { purpose?: unknown; key?: unknown } | null | undefined, purposes: readonly string[]): CryptoKey {
   if (!handle || typeof handle !== 'object') throw new SwError('bad_key');
   if (typeof handle.purpose !== 'string' || !purposes.includes(handle.purpose)) throw new SwError('bad_key');
-  const key = handle.key as CryptoKey | undefined;
-  const algorithm = key?.algorithm as AesKeyAlgorithm | undefined;
+  const key = handle.key;
+  if (!(key instanceof CryptoKey)) throw new SwError('bad_key');
+  const algorithm = key.algorithm as AesKeyAlgorithm | undefined;
   if (algorithm?.name !== 'AES-GCM' || algorithm.length !== 256) throw new SwError('bad_length');
-  if (key!.extractable) throw new SwError('bad_key');
-  if (!key!.usages.includes('decrypt')) throw new SwError('bad_key');
-  return key!;
+  if (key.extractable) throw new SwError('bad_key');
+  if (!key.usages.includes('decrypt')) throw new SwError('bad_key');
+  return key;
 }
 
 /** An AES-GCM handle from its 32 derived bytes; the worker only ever decrypts. */

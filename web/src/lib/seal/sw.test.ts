@@ -6,7 +6,7 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { aesSeal } from './crypto';
 import { keyOf } from './handles';
-import { importSecret, sealMulti } from './index';
+import { importSecret, sealMulti, seal as sealValue } from './index';
 import type { SealKey } from './keys';
 import { buildAd, open, parseEnvelope, SwError } from './sw';
 import type { SwHeldKey } from './sw';
@@ -209,3 +209,34 @@ it('opens a w envelope using the keys and associated data present at call time',
   ad.fill(0);
   await expect(pending).resolves.toBe('shared');
 });
+
+describe('a key the worker cannot use is refused before any crypto', () => {
+  // The worker is given the keyring's stored halves. Anything else — a lookalike object, or a
+  // page-side opaque handle whose key is not a property — is `bad_key`, never `open_failed` (a
+  // TypeError from WebCrypto) or `bad_length` (a size it never had).
+  const ad = new Uint8Array(0);
+  const lookalike = {
+    algorithm: { name: 'AES-GCM', length: 256 },
+    extractable: false,
+    usages: ['decrypt'],
+  } as unknown as CryptoKey;
+
+  it('refuses a lookalike key object and a page handle as bad_key', async () => {
+    const key = await importSecret(new Uint8Array(32).fill(0x11));
+    const envelope = await sealValue({ key, nonce: new Uint8Array(12).fill(0xa1), ad, value: 'x' });
+    const record: SwHeldKey = {
+      kid: key.kid,
+      seal: { purpose: 'seal', key: keyOf(key.seal)! },
+      wrap: { purpose: 'wrap', key: keyOf(key.wrap)! },
+    };
+    expect(await open(envelope, [record], ad)).toBe('x');
+
+    const forged: SwHeldKey = { ...record, seal: { purpose: 'seal', key: lookalike } };
+    expect(await codeOfAsync(() => open(envelope, [forged], ad))).toBe('bad_key');
+
+    // the page's own handle: opaque, so `key` is not a property of it
+    const pageHandle = { ...record, seal: key.seal as unknown as SwHeldKey['seal'] };
+    expect(await codeOfAsync(() => open(envelope, [pageHandle], ad))).toBe('bad_key');
+  });
+});
+
