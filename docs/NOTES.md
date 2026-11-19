@@ -2546,3 +2546,32 @@ the measurements of both kept-seed shapes under the machine-wide lock.
   `::head_does_not_promote_a_full_part_over_quota` (507, nothing stored, part and row dropped) and
   `blobs::tests::expiry_leaves_an_upload_a_request_is_writing`; the first three fail on the previous
   HEAD (404, row kept, 200).
+
+- A proof takes the upload claim and owes the quota at the end (review of the D1 range, finding 3).
+  Phase 1 checked `fits_uploading` and released the writer; `settle_prove` then inserted the holder
+  with no second check and no claim, so two proofs of different hashes that both started under one
+  limit could both land (1.2 MiB stored on a 1 MiB quota), and two requests for one hash could
+  overwrite each other's holder row - a late, mismatching chunk could turn a finished proof back
+  into an unfinished one. A prove step now carries an `UploadClaim` like an upload, `settle_prove`
+  re-checks `fits_uploading` for the final chunk (and drops the holder on refusal), and its upsert
+  is guarded with `WHERE NOT blob_holder.is_complete` so a finished proof is never reopened. Tests:
+  `blobs::tests::a_proof_cannot_settle_over_the_quota` (two 600 KiB proofs on a 1 MiB quota: the
+  second is 507 and no holder is left) and `::a_finished_proof_is_not_reopened` (a late chunk keeps
+  `is_complete` and `matches`); they are white-box and cannot compile against the previous
+  signature, and the quota test fails against the previous settle logic (both proofs settle).
+- The upload table has the index its sweep walks, and a purge takes unfinished uploads with it
+  (review of the D1 range, finding 4). `expire_uploads` runs every minute with a keyset range and an
+  order on `(stored_at, hash, account_id)`, which without an index was a full scan plus a temporary
+  sort; `0031_blob_upload_sweep_index.sql` adds it, and OPS names it. `purge::drop_account_rows`
+  deleted `blob_holder` but not `blob_upload`, so a purged account's unfinished rows and part files
+  survived until expiry; the purge now deletes the rows in its transaction and removes the
+  `<hash>.<account>.part` files after it. Tests:
+  `blobs::tests::the_sweep_has_an_index_for_its_range` (the query plan names `blob_upload_sweep`)
+  and `::purging_an_account_takes_its_unfinished_upload`; both fail on the previous schema/code.
+- Docs and client match the per-account uploads (review of the D1 range, findings 5 and 6):
+  API §5 no longer promises `403 into another account's unfinished upload` (it is a `409
+  upload_offset_conflict`, and the other account's upload is never visible), DATA_MODEL shows
+  `blob_upload`, and the uploader stops treating a `HEAD 403` as "already stored" (it is set aside
+  with its reason now, and a test asserts that) and rejects a `206` without an `upload-offset`
+  instead of reading it as zero. `tests/blobs.rs`'s mismatch test now checks the real part name
+  (`.alice.part`); it was asserting on a path that never existed.

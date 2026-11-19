@@ -523,10 +523,12 @@ PUT  /blobs/{sha256}                  Content-Range chunks (≤ 4 MB each); veri
                                       200 if already complete and the caller uploaded or holds it;
                                       another account's finished blob answers like a new upload (202
                                       per chunk, 201, or 400 hash_mismatch at the end), comparing the
-                                      bytes, and the caller then holds it (D-119); 403 into another
-                                      account's unfinished upload; 507 quota when the file would take
-                                      the account over its stored-file quota (D-167, §1); 403
-                                      suspended for a suspended account
+                                      bytes, and the caller then holds it (D-119); 409
+                                      upload_offset_conflict for a chunk whose offset is not this
+                                      account's (another account's unfinished upload is its own and
+                                      never visible, D1 review finding 3); 507 quota when the file
+                                      would take the account over its stored-file quota (D-167,
+                                      §1); 403 suspended for a suspended account
 GET  /blobs/{sha256}                  supports Range; Cache-Control immutable
 GET  /blobs/{sha256}?thumb=480        server-side fallback thumbnail if client didn't upload one
 ```

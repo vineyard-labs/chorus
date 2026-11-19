@@ -125,6 +125,7 @@ fn drop_account_rows(conn: &Connection, account: &str) -> anyhow::Result<()> {
            OR scope IN (SELECT 'space:' || id FROM space WHERE owner_account_id = ?1)"
             .into(),
         "DELETE FROM blob_holder WHERE account_id = ?1".into(),
+        "DELETE FROM blob_upload WHERE account_id = ?1".into(),
         "DELETE FROM device WHERE account_id = ?1".into(),
         "DELETE FROM account WHERE id = ?1".into(),
     ] {
@@ -139,9 +140,14 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
     check(conn, target)?;
     let ids = ops_for(conn, target)?;
     let mut blobs = blobs_of(conn, &ids)?;
+    // an unfinished upload's part file is removed with its row below (review of the D1 range,
+    // finding 4): it is not a stored blob, so nothing in `blobs` names it
+    let mut parts: Vec<String> = Vec::new();
     if let Target::Account(account) = target {
         let mut st = conn.prepare("SELECT hash FROM blob WHERE uploaded_by = ?1")?;
         blobs.extend(st.query_map([account], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?);
+        let mut st = conn.prepare("SELECT hash FROM blob_upload WHERE account_id = ?1")?;
+        parts = st.query_map([account], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
     } else if ids.is_empty() {
         return Ok(ids);
     }
@@ -163,6 +169,16 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
         tx.commit()?;
     }
     project::rebuild(conn)?;
+    if let Target::Account(account) = target {
+        for hash in &parts {
+            if crate::blobs::valid_hash(hash) {
+                let part = crate::blobs::part_for(&crate::blobs::sharded(&cfg.blob_dir(), hash), account);
+                if part.exists() {
+                    std::fs::remove_file(part)?;
+                }
+            }
+        }
+    }
     let mut files = Vec::new();
     for h in &blobs {
         if drop_unused_blob(cfg, conn, h)? {

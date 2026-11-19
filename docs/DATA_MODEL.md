@@ -662,6 +662,18 @@ CREATE TABLE blob_holder (                        -- sent a stored blob's bytes 
   PRIMARY KEY (hash, account_id)
 );
 
+-- In-progress uploads belong to one account (migration 0030; D1 review finding 3): `blob` is shared
+-- by hash once a file is complete (D-119), but two accounts may be sending the same bytes at once,
+-- each with its own offset, part file (`<hash>.<account>.part`) and quota reservation. The first
+-- finished upload becomes the `blob` row; a later one becomes a `blob_holder` of it.
+CREATE TABLE blob_upload (
+  hash TEXT NOT NULL, account_id TEXT NOT NULL,
+  size INTEGER NOT NULL, mime TEXT NOT NULL,
+  received INTEGER NOT NULL DEFAULT 0,
+  stored_at INTEGER NOT NULL,                     -- last chunk received; expiry counts from it
+  PRIMARY KEY (hash, account_id)
+);
+
 CREATE TABLE attachment (
   id TEXT PRIMARY KEY, account_id TEXT NOT NULL,
   blob_hash TEXT NOT NULL, filename TEXT, mime TEXT NOT NULL, size INTEGER NOT NULL,

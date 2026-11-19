@@ -210,7 +210,7 @@ pub fn expire_uploads(
 
 /// Where an account's unfinished upload of `hash` lives: `<hash>.<account>.part` beside the file.
 /// Per account, because two accounts may be sending the same bytes at once (D1 review, finding 3).
-fn part_for(dest: &std::path::Path, account: &str) -> PathBuf {
+pub(crate) fn part_for(dest: &std::path::Path, account: &str) -> PathBuf {
     dest.with_extension(format!("{account}.part"))
 }
 
@@ -400,7 +400,9 @@ fn settle_prove(
     account: &str,
     (_, end, total): (u64, u64, u64),
     matches: bool,
+    claim: UploadClaim,
 ) -> Result<Response, BlobError> {
+    let _claim = claim;
     let conn = s.db.write(crate::metrics::current_class());
     let done = end + 1 == total;
     if done && !matches {
@@ -408,9 +410,33 @@ fn settle_prove(
             .map_err(internal)?;
         return Err(bad("hash_mismatch"));
     }
+    if done {
+        // a repeat of the last chunk changes nothing once the proof is complete
+        let complete: Option<bool> = conn
+            .query_row(
+                "SELECT is_complete FROM blob_holder WHERE hash = ?1 AND account_id = ?2",
+                params![hash, account],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?;
+        if complete == Some(true) {
+            return Ok(StatusCode::CREATED.into_response());
+        }
+        // the same final quota check as an upload (D-167): two proofs may have started under the
+        // limit, and a quota may have been lowered while this one ran (review of the D1 range,
+        // finding 3)
+        if !crate::accounts::fits_uploading(&conn, &s.cfg, account, total, None).map_err(internal)? {
+            conn.execute("DELETE FROM blob_holder WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+                .map_err(internal)?;
+            return Err(quota());
+        }
+    }
+    // `WHERE NOT is_complete`: a slower request cannot reopen a proof that has already finished
     conn.execute(
         "INSERT INTO blob_holder(hash, account_id, received, matches, is_complete) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(hash, account_id) DO UPDATE SET received = ?3, matches = ?4, is_complete = ?5",
+         ON CONFLICT(hash, account_id) DO UPDATE SET received = ?3, matches = ?4, is_complete = ?5
+         WHERE NOT blob_holder.is_complete",
         params![hash, account, (end + 1) as i64, matches, done],
     )
     .map_err(internal)?;
@@ -648,7 +674,9 @@ enum Chunk {
     /// A proof of an already stored file: the offset and how much matched so far come from the
     /// holder row (phase 1); this chunk's bytes are compared with the stored file on a blocking
     /// thread (phases 2-3), then recorded (phase 4) - no writer is held across the read (finding 5).
-    Prove { start: u64, end: u64, total: u64, matches: bool },
+    /// The claim travels with it, so two proofs of one hash cannot settle over each other (review of
+    /// the D1 range, finding 3).
+    Prove { start: u64, end: u64, total: u64, matches: bool, claim: UploadClaim },
 }
 
 /// Phase 1, on the writer: who may write, what is on disk, and the claim on this range. Holds no
@@ -684,12 +712,9 @@ fn claim_chunk(
         // that proof completes. The size is added on top of every upload still in progress: a
         // reservation is bytes this account will store, so a proof must not spend them twice
         // (D-167 finding 1).
+        // a proof makes these bytes the caller's stored copy, so it is charged at the stored size;
+        // the final settle checks it again, because two proofs may start under the same limit
         if !crate::accounts::fits_uploading(&conn, &s.cfg, &me.account_id, r.size, None).map_err(internal)? {
-            return Err(quota());
-        }
-        if end + 1 == total
-            && !crate::accounts::fits_uploading(&conn, &s.cfg, &me.account_id, r.size, None).map_err(internal)?
-        {
             return Err(quota());
         }
         // A proof of someone else's file: the offset and how much has matched so far are the
@@ -707,7 +732,12 @@ fn claim_chunk(
         if start != received {
             return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
         }
-        return Ok((me.account_id, Chunk::Prove { start, end, total, matches: matches && total == r.size }));
+        // one request per (hash, account) from here to the settle: two proofs writing the one holder
+        // row would race (review of the D1 range, finding 3)
+        let Some(claim) = s.claim_upload(hash, &me.account_id) else {
+            return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
+        };
+        return Ok((me.account_id, Chunk::Prove { start, end, total, matches: matches && total == r.size, claim }));
     }
     // No stored file: this account's own upload. Two accounts may be sending the same hash at once
     // and each has its own row, part file and reservation (D1 review, finding 3).
@@ -909,7 +939,7 @@ pub async fn put_blob(
     let claim = match step {
         Chunk::Answer(response) => return Ok(response),
         Chunk::Write(claim) => claim,
-        Chunk::Prove { start, end, total, matches } => {
+        Chunk::Prove { start, end, total, matches, claim } => {
             // the bytes are compared with the stored file with no writer and no lane permit
             let dest = path(&s, &hash)?;
             let bytes = bytes.clone();
@@ -919,7 +949,7 @@ pub async fn put_blob(
             let (hash, account) = (hash.clone(), account.clone());
             return s
                 .db_task(crate::metrics::current_class(), WorkLane::Write, move |state| {
-                    settle_prove(&state, &hash, &account, (start, end, total), matches && compared)
+                    settle_prove(&state, &hash, &account, (start, end, total), matches && compared, claim)
                 })
                 .await
                 .map_err(|e| internal(format!("{e:#}")))?;
@@ -1153,6 +1183,158 @@ mod tests {
         assert_eq!(upload(&fresh), Some(1024), "an upload still in progress is left alone");
         assert_eq!(file(&renamed), Some((4096, true)), "a file that was renamed is promoted, not dropped");
         assert!(done.exists(), "and its bytes stay");
+    }
+
+    /// The expiry sweep runs every minute with a keyset range and an order on (stored_at, hash,
+    /// account_id): without an index it scans the whole table and sorts it every time (review of the
+    /// D1 range, finding 4). The index's columns are the query's order, which is what lets SQLite
+    /// answer it with one range scan.
+    #[test]
+    fn the_sweep_has_an_index_for_its_range() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let columns: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_index_info('blob_upload_sweep') ORDER BY seqno")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            columns,
+            ["stored_at", "hash", "account_id"],
+            "the sweep's keyset order, not a scan and a temporary sort"
+        );
+    }
+
+    /// Purging an account takes its unfinished upload with it: the row and the part file are gone,
+    /// not left for the seven-day expiry (review of the D1 range, finding 4).
+    #[test]
+    fn purging_an_account_takes_its_unfinished_upload() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('x','person','x',0)", []).unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-purge-upload-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let hash = format!("{:064x}", 21u32);
+        conn.execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+             VALUES (?1,'x',8,'image/png',3,0)",
+            [&hash],
+        )
+        .unwrap();
+        let part = part_for(&sharded(&cfg.blob_dir(), &hash), "x");
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::fs::write(&part, b"abc").unwrap();
+
+        crate::purge::run(&cfg, &mut conn, &crate::purge::Target::Account("x".to_string()), "test").unwrap();
+        let rows: i64 =
+            conn.query_row("SELECT count(*) FROM blob_upload WHERE account_id = 'x'", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "the row is gone");
+        assert!(!part.exists(), "and the bytes it held");
+    }
+
+    /// A proof makes the bytes the account's stored copy, so the final settle owes the same quota
+    /// check as an upload: two proofs that both passed phase 1 under one limit cannot both land
+    /// (review of the D1 range, finding 3).
+    #[test]
+    fn a_proof_cannot_settle_over_the_quota() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        for who in ["a", "b"] {
+            conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person',?1,0)", [who]).unwrap();
+        }
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-prove-quota-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let now = 1_790_000_000_000i64;
+        let s = crate::app::Shared::new(conn, cfg.clone()).unwrap();
+        let mut proofs = Vec::new();
+        {
+            let conn = s.db.write(crate::metrics::Class::Other);
+            crate::accounts::set_quota(&conn, "a", Some(1024 * 1024), now).unwrap();
+            for n in 0..2u32 {
+                let hash = format!("{:064x}", 500 + n);
+                let bytes = vec![n as u8; 600 * 1024];
+                let dest = sharded(&cfg.blob_dir(), &hash);
+                std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                std::fs::write(&dest, &bytes).unwrap();
+                conn.execute(
+                    "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+                     VALUES (?1,?2,'image/png',?3,'b',?2,1)",
+                    rusqlite::params![hash, bytes.len() as i64, now],
+                )
+                .unwrap();
+                proofs.push((hash, bytes.len() as u64));
+            }
+        }
+        // both requests passed phase 1 before either settled
+        let (h1, n1) = &proofs[0];
+        let c1 = s.claim_upload(h1, "a").unwrap();
+        assert!(settle_prove(&s, h1, "a", (0, n1 - 1, *n1), true, c1).is_ok());
+        let (h2, n2) = &proofs[1];
+        let c2 = s.claim_upload(h2, "a").unwrap();
+        match settle_prove(&s, h2, "a", (0, n2 - 1, *n2), true, c2) {
+            Err(e) => assert_eq!((e.0.as_u16(), e.1), (507, "quota")),
+            Ok(_) => panic!("the second proof must not fit"),
+        }
+        let conn = s.db.write(crate::metrics::Class::Other);
+        let (used, _) = crate::accounts::usage(&conn, "a").unwrap();
+        assert!(used <= 1024 * 1024, "stored {used} on a 1 MiB quota");
+        let refused: i64 = conn
+            .query_row("SELECT count(*) FROM blob_holder WHERE account_id = 'a' AND hash = ?1", [h2], |r| r.get(0))
+            .unwrap();
+        assert_eq!(refused, 0, "and the refused proof leaves no holder behind");
+    }
+
+    /// A finished proof is not reopened by a late chunk of the same upload (review of the D1 range,
+    /// finding 3): the row keeps `is_complete` and `matches`.
+    #[test]
+    fn a_finished_proof_is_not_reopened() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        for who in ["a", "b"] {
+            conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person',?1,0)", [who]).unwrap();
+        }
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-prove-reopen-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let now = 1_790_000_000_000i64;
+        let s = crate::app::Shared::new(conn, cfg.clone()).unwrap();
+        let hash = format!("{:064x}", 700u32);
+        let bytes = vec![3u8; 64 * 1024];
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, &bytes).unwrap();
+        {
+            let conn = s.db.write(crate::metrics::Class::Other);
+            conn.execute(
+                "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+                 VALUES (?1,?2,'image/png',?3,'b',?2,1)",
+                rusqlite::params![hash, bytes.len() as i64, now],
+            )
+            .unwrap();
+        }
+        let n = bytes.len() as u64;
+        let claim = s.claim_upload(&hash, "a").unwrap();
+        settle_prove(&s, &hash, "a", (0, n - 1, n), true, claim).unwrap();
+        // a slower request for an earlier chunk, whose bytes no longer match
+        let late = s.claim_upload(&hash, "a").unwrap();
+        settle_prove(&s, &hash, "a", (0, n / 2, n), false, late).unwrap();
+        let (done, matches): (bool, bool) =
+            s.db.write(crate::metrics::Class::Other)
+                .query_row(
+                    "SELECT is_complete, matches FROM blob_holder WHERE hash = ?1 AND account_id = 'a'",
+                    [&hash],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+        assert!(done, "the finished proof stays finished");
+        assert!(matches, "and its verdict stands");
     }
 
     /// The uploads a request is writing: expiry leaves a key in this set alone.

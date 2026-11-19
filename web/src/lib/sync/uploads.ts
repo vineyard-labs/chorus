@@ -75,15 +75,18 @@ async function send(upload: BlobUpload, dev: DeviceRecord): Promise<void> {
   const url = `${apiBase()}/blobs/${upload.hash}`;
   const auth = { authorization: `Bearer ${dev.session}` };
   const head = await apiFetch(url, { method: 'HEAD', headers: auth });
-  // 403: the server has it from another account (e.g. re-sent after a restore, SYNC.md §7.3);
-  // an error here would stall this upload and every one queued after it
-  if (head.status === 200 || head.status === 403) return;
+  // 200: stored and readable - the caller uploaded it or holds it, including a re-send after a
+  // restore (SYNC.md §7.3). A 403 is not an answer this endpoint gives any more; treating it as
+  // done dropped a file the server had refused.
+  if (head.status === 200) return;
   if (head.status !== 404 && head.status !== 206) {
     const why = await refused(head);
     if (why) throw why;
     throw new Error(`Blob HEAD: ${head.status}`);
   }
-  let offset = head.status === 206 ? Number(head.headers.get('upload-offset')) : 0;
+  const resume = head.status === 206 ? head.headers.get('upload-offset') : '0';
+  if (resume === null) throw new Error('Blob HEAD: no upload offset');
+  let offset = Number(resume);
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > upload.blob.size) throw new Error('Invalid upload offset');
   // An offset at the end of the file is not proof the upload finished: the server's row reaches the
   // size when the last chunk is claimed, before it is written, hashed and promoted, and a crash

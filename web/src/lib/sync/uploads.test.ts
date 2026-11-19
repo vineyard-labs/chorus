@@ -108,6 +108,18 @@ describe('uploads the server refuses for good', () => {
     expect(answers).toHaveLength(0);
   });
 
+  it('a refused HEAD is set aside with its reason, not counted as uploaded', async () => {
+    const one = file('f'.repeat(64));
+    store.uploads = [one];
+    answers.push(refusal(403, 'suspended', 'suspended'));
+
+    await flushUploads(device);
+
+    expect(one.blocked?.code).toBe('suspended');
+    expect(uploaded).toEqual([]); // nothing was finalized
+    expect(answers).toHaveLength(0);
+  });
+
   it('is not finished while the server reports an offset at the end it never stored', async () => {
     // the crash a HEAD can meet: the row reached the size, the part was never promoted, so 206 with
     // the end as the offset means "start again", not "done"

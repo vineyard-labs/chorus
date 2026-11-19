@@ -361,7 +361,7 @@ async fn mismatch_discards_only_partial_and_limit_is_enforced() {
         .unwrap();
     assert_eq!(r.status(), 400);
     assert_eq!(client.head(&url).bearer_auth("alice-token").send().await.unwrap().status(), 404);
-    assert!(!s.data.join("blobs").join(&good[..2]).join(&good[2..4]).join(format!("{good}.part")).exists());
+    assert!(!s.data.join("blobs").join(&good[..2]).join(&good[2..4]).join(format!("{good}.alice.part")).exists());
     let r = client
         .put(&url)
         .bearer_auth("alice-token")

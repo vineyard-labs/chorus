@@ -40,6 +40,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0028_lww_winner_keys", include_str!("../migrations/0028_lww_winner_keys.sql")),
     ("0029_operator_powers", include_str!("../migrations/0029_operator_powers.sql")),
     ("0030_upload_per_account", include_str!("../migrations/0030_upload_per_account.sql")),
+    ("0031_blob_upload_sweep_index", include_str!("../migrations/0031_blob_upload_sweep_index.sql")),
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {

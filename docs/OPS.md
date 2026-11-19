@@ -230,8 +230,9 @@ chorus-server migrate                   # run pending schema migrations (also au
   the clock - and the sweep drops uploads untouched for a week (`UPLOAD_TTL_MS`), removing the row
   and its `.part`. If a `.part` cannot be removed (another process holds it), the row stays, with
   its reservation, so the next sweep retries; the failure is logged once per file, not every sweep.
-  The two indexes those queries seek with are in `0029_operator_powers.sql`
-  (`blob(uploaded_by, is_complete)`, `blob(is_complete, stored_at)`). A chunk takes the writer twice
+  The indexes those queries seek with are in `0029_operator_powers.sql`
+  (`blob(uploaded_by, is_complete)`, `blob(is_complete, stored_at)`) and `0031_blob_upload_sweep_index.sql`
+  (`blob_upload(stored_at, hash, account_id)`, the expiry sweep's keyset order). A chunk takes the writer twice
   - to check who may write and claim the range, and to settle the finished file - and **never**
   across the bytes, the `fsync` or the hash, so a 100 MB upload cannot hold up pushes, sends or
   sign-ins; one request per account's upload of a blob hash is allowed between those two moments,
