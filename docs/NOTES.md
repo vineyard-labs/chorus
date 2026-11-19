@@ -360,7 +360,17 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   `Shared::principal` are the rest; the exact list and the `worker_threads = 1` test recipe are in
   `F:\DunBuild\revisit-scratch\d2-handoff-D2-analysis.txt`. Test:
   `sync_e2e::a_get_whose_session_is_due_for_its_refresh_still_answers_and_moves_the_expiry` (expiry
-  pushed two minutes back, GET answers 200, expiry moved forward - only the writer pass does that).
+  pushed two minutes back, GET answers 200, expiry moved forward - only the writer pass does that).- G3b 5c.13 (D2, final step): **a read-only snapshot can no longer authenticate in place.** With
+  every GET on the lazy path (`5c.10`-`5c.12`), `Shared::authenticate` and `Shared::principal` are
+  writer-only: the `conn.promote()` branch is gone, each starts with
+  `debug_assert!(!conn.is_reader())`, and `Guard::promote` is deleted (nothing else used it). `D2` is
+  done. A new Read-lane handler that authenticates with `authenticate` instead of
+  `authenticate_on_read` now fails loudly in tests (`db_task_lazy_write` + `*_on_read` is the pattern,
+  `lazy_repair` for a `Principal`). The pool's unit test that exercised `promote` became
+  `a_read_snapshot_is_read_only_and_a_writer_is_its_own_lease`. Verified by gate `d2j` on `ba658975`,
+  including `metrics::wal_rest_reads_bypass_the_writer_and_bookkeeping_still_writes` (a due session
+  refresh still writes the device touch; an API-token read still records `last_used_at`; both with
+  `worker_threads = 1`).
 - G3b 5c.12 (D2, fourth slice): **the last promote-on-read sites are gone.** The three streaming
   export GETs (`export_ops`, `export_csv`, `export_sqlite`) took the Read lane only to get a
   `Principal` and then streamed outside it; they now run `db_task_lazy_write` + `lazy_repair` and
