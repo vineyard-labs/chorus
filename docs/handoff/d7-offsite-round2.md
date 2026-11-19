@@ -127,7 +127,7 @@ room.
 
 ## Round 4/5 — final state (2026-11-20 05:50)
 
-**HEAD `5f5a0354`, tree clean.** Hydrogen's focused re-reviews after round 2:
+**Gated code tip `5f5a0354`; docs-only commits above it (this note included) change no code.** Tree clean. Hydrogen's focused re-reviews after round 2:
 
 - Round 3 (`090203cd`) = **not merge**: the 100k memory test read 80.4 MiB against 70 because the
   sampler's 25 ms poll could miss the done marker while the child loaded the whole ciphertext, and
