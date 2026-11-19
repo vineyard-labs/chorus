@@ -95,6 +95,9 @@ pub struct Offsite {
     pub secret_key_env: String,
     pub session_token_env: String,
     /// Multipart part size in bytes (5 MiB minimum on real providers; the last part may be smaller).
+    /// Config validation refuses a value below 5 MiB or not a multiple of 64 KiB; the uploader caps
+    /// the part it holds at `offsite::nightly::MAX_BUFFERED` (8 MiB), and the health answer reports
+    /// that effective size.
     pub part_bytes: u64,
     /// How often the monthly check re-reads the object it recorded uploading (D-165), in days.
     pub check_days: i64,

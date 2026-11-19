@@ -31,8 +31,8 @@ pub mod set;
 pub mod sigv4;
 
 pub use nightly::{
-    Check, MAX_BUFFERED, Verdict, blocking_jobs, check, check_due, hash_jobs, keygen, reset_blocking_jobs, restore,
-    restore_named, run_check, run_nightly, upload,
+    Check, MAX_BUFFERED, Verdict, blocking_jobs, check, check_due, hash_jobs, health_jobs, keygen, reset_blocking_jobs,
+    restore, restore_named, run_check, run_nightly, state_jobs, upload,
 };
 
 use std::io::Write;
@@ -121,7 +121,7 @@ impl State {
 pub async fn health(cfg: &Config) -> serde_json::Value {
     let for_read = cfg.clone();
     let state = tokio::task::spawn_blocking(move || {
-        nightly::note_blocking_job();
+        nightly::note_health_job();
         State::read(&for_read)
     })
     .await
@@ -139,7 +139,7 @@ pub fn health_from(cfg: &Config, state: &State) -> serde_json::Value {
         "prefix": o.prefix.trim_matches('/'),
         "recipient": if o.configured() { Some(o.recipient.trim()) } else { None },
         "path_style": o.path_style,
-        "part_bytes": o.part_size(),
+        "part_bytes": o.part_size().min(nightly::MAX_BUFFERED),
         "last_success_at": state.last_success.as_ref().map(|r| r.at),
         "last_success_object": state.last_success.as_ref().and_then(|r| r.object.clone()),
         "last_failure_at": state.last_failure.as_ref().map(|r| r.at),

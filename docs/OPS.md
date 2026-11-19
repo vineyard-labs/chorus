@@ -229,13 +229,18 @@ stream. Nothing holds the whole backup: the uploader keeps one part (8 MiB by de
 one queued 64 KiB chunk, parts are `bytes::Bytes` (a retry shares the buffer, never copies it), and
 no second full copy of the backup is written to disk; the manifest is held in memory at about 120
 bytes per blob (12 MB at 100,000 blobs) and its entries are walked one at a time. Measured rather
-than claimed, with the default 8 MiB part: the 200 MB test samples the process's working set for the
-whole upload and reads 39.8 MiB, about 8 MiB of which is the in-process stand-in's buffered request
-body; the 100,000-blob test (about 51 MB of tar) peaks at 49.8 MiB. Control requests (list, start,
-part, complete, abort, put) time out after 120 s; a whole-object download has no total limit - a
-large backup on a slow link must finish - but every read that goes 60 s without data fails the
-request, so a dead socket still cannot hang a backup. A failure never touches the local snapshot:
-the error is logged without secrets, the last failure is recorded, and the next night tries again.
+than claimed, with the default 8 MiB part: each memory test runs its upload in a process of its own
+and samples that process from its start until the upload ends (the child marks the end; its later
+hash comparisons load the whole object). The 200 MB test reads 39.2 MiB, about 8 MiB of which is the
+in-process stand-in's buffered request body; the 100,000-blob test (about 51 MB of tar) reads
+49.5 MiB and allows 70 MiB (two parts, the 12 MB manifest, the 10 MB manifest text, 32 MiB harness).
+`offsite.part_bytes` above 8 MiB is capped at 8 MiB, the one-part bound the uploader keeps. Control
+requests (list, start, part, complete, abort, put) time out after 120 s; a whole-object download has
+no total limit - a large backup on a slow link must finish - but it is given a deadline scaled to
+its size (10 min + bytes / 32 KiB/s) and every read that goes 60 s without data fails the request,
+so neither a slow link nor a dead socket can hang a backup. A failure never touches the local
+snapshot: the error is logged without secrets, the last failure is recorded, and the next night
+tries again.
 When `check_days` has passed, the same run downloads the object it recorded uploading (never simply
 the newest object), compares its size and SHA-256 with the manifest beside it **and with the size
 and hash recorded when this server uploaded it**, checks the manifest's recipient and the age
@@ -255,9 +260,11 @@ failed, −1 not run yet). `GET /admin/health` has an `offsite` object with whet
 the endpoint, bucket, prefix and recipient, and the last success, failure and check with their
 reasons. The same record lives in `<data_dir>/offsite-state.json`, so a restart does not forget it.
 Nothing in either carries a credential; test `the_last_run_reaches_metrics_and_health_without_the_secret`
-holds that. The check runs only after this server has uploaded once, and a failed check is marked
-(`chorus_offsite_check_ok` 0) but does not move the last-completed time, so the next night tries
-again; `chorus_offsite_check_ok` stays −1 until the first completed check.
+holds that. The check runs only after this server has uploaded once. A failed check sets
+`chorus_offsite_check_ok` to 0 and advances `chorus_offsite_check_timestamp` (so a failure is
+visible when it happened), but leaves the state file's last-*completed* check time unset, so the
+next night tries again; before there has ever been a check, `chorus_offsite_check_ok` is -1 and the
+timestamp is 0.
 
 **Restoring.** On the owner's PC, with the private key:
 `chorus-server offsite list` prints every `.age` object and its size;
@@ -265,8 +272,11 @@ again; `chorus_offsite_check_ok` stays −1 until the first completed check.
 `--object <key>`) downloads the newest (or named) object, verifies its hash against the manifest,
 decrypts, unpacks, opens the database read-only, runs `PRAGMA integrity_check`, compares `max(seq)`
 and the op count with the manifest, and prints a one-paragraph verdict. It refuses an existing
-directory and the server's data directory, and removes everything it wrote if any check fails.
-The unpacked `snapshot/` is then a normal snapshot: `chorus-server restore --from
+directory and the server's data directory, and removes everything it wrote if any check fails. It
+downloads with a deadline scaled to the object's size; if the destination appears while the restore
+is unpacking it refuses and leaves that directory untouched (the only residual window is a
+directory created in the instant between that check and the final rename - its contents are never
+merged). The unpacked `snapshot/` is then a normal snapshot: `chorus-server restore --from
 <that>/snapshot --into <new data dir>` applies it with the usual checks and epoch bump (§5). With
 the `age` tool alone, the same recovery is `age -d -i offsite.key -o set.tar <object>.age` then
 `tar -xf set.tar`; the tar holds `snapshot/` and `blobs/` so no Chorus build is needed to get the

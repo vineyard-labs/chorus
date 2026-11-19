@@ -3,16 +3,17 @@
 //! [`upload`] streams a finished local snapshot (`set::Set`) through `age` into a multipart S3
 //! upload: the tar and the encryption run on a blocking thread and hand ciphertext to the async
 //! side through a one-slot channel. Nothing holds the backup: the async side keeps one part
-//! (`offsite.part_bytes`, 8 MiB by default, at least 5 MiB and a multiple of 64 KiB) as
-//! `bytes::Bytes` plus at most one queued 64 KiB chunk; a chunk is split at the part boundary, so
-//! the buffer never grows past a part, and each part is hashed once on a blocking thread and
-//! handed to the signer as a prehashed payload, so a retry clones a handle rather than the bytes.
-//! The manifest is held in memory at about 120 bytes per blob (100,000 blobs is about 12 MB, and
-//! `set::entries` builds one path at a time). The 200 MB test samples this process's working set
-//! for the whole upload: 39.8 MiB with an 8 MiB part, of which about 8 MiB is the in-process
-//! stand-in's buffered request body and most of the rest the test harness's baseline (SQLite, the
-//! runtime). A 100,000-blob set (about 51 MB of tar) peaks at 49.8 MiB, which the 100k test also
-//! asserts. The manifest object beside the `.age` object records what the check and a restore need.
+//! (`offsite.part_bytes`, 8 MiB by default, at least 5 MiB and a multiple of 64 KiB; a larger value
+//! is capped at [`MAX_BUFFERED`]) as `bytes::Bytes` plus at most one queued 64 KiB chunk; a chunk is
+//! split at the part boundary, so the buffer never grows past a part, and each part is hashed once
+//! on a blocking thread and handed to the signer as a prehashed payload, so a retry clones a handle
+//! rather than the bytes. The manifest is held in memory at about 120 bytes per blob (100,000 blobs
+//! is about 12 MB, and `set::entries` builds one path at a time). Each memory test runs its upload
+//! in a process of its own and samples that process until the upload ends: 39.2 MiB with an 8 MiB
+//! part on the 200 MB set, about 8 MiB of which is the in-process stand-in's buffered request body;
+//! the 100,000-blob set (about 51 MB of tar) reads 49.5 MiB and allows 70 MiB (two parts, the
+//! manifest, its text and 32 MiB of harness). The manifest object beside the `.age` object records
+//! what the check and a restore need.
 //!
 //! [`check`] is what the server can do without the private key: it downloads the object it recorded
 //! uploading (never merely the newest one), hashes the ciphertext as it streams, compares it with the
@@ -41,10 +42,16 @@ use crate::offsite::s3::{S3, hex};
 use crate::offsite::{Manifest, State, UploadRecord, Uploaded, crypto, object_keys, set};
 
 /// How many jobs have been moved off the async worker (a credential file read, a state read or
-/// write, a part hash). Tests assert they rise; production only pays the atomic.
+/// write, a part hash, a health state read). Tests assert they rise; production only pays the
+/// atomic.
 static BLOCKING_JOBS: AtomicUsize = AtomicUsize::new(0);
 /// The part hashes computed off the async worker.
 static HASH_JOBS: AtomicUsize = AtomicUsize::new(0);
+/// The state-file reads and writes that ran off the async worker (the nightly hook's own: a test
+/// that only checks these is not satisfied by another test's part hash).
+static STATE_JOBS: AtomicUsize = AtomicUsize::new(0);
+/// The health answers whose state read ran off the async worker.
+static HEALTH_JOBS: AtomicUsize = AtomicUsize::new(0);
 
 /// For tests: how many blocking jobs have run, and reset the counters.
 pub fn blocking_jobs() -> usize {
@@ -55,14 +62,35 @@ pub fn hash_jobs() -> usize {
     HASH_JOBS.load(Ordering::Relaxed)
 }
 
+pub fn state_jobs() -> usize {
+    STATE_JOBS.load(Ordering::Relaxed)
+}
+
+pub fn health_jobs() -> usize {
+    HEALTH_JOBS.load(Ordering::Relaxed)
+}
+
 pub fn reset_blocking_jobs() {
     BLOCKING_JOBS.store(0, Ordering::Relaxed);
     HASH_JOBS.store(0, Ordering::Relaxed);
+    STATE_JOBS.store(0, Ordering::Relaxed);
+    HEALTH_JOBS.store(0, Ordering::Relaxed);
 }
 
-/// Note one job moved off the async worker (the health answer's state read uses this too, so it is
-/// counted with the credential reads, state writes and part hashes).
+/// Note one job moved off the async worker that is not a state read/write or a health read.
 pub(crate) fn note_blocking_job() {
+    BLOCKING_JOBS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Note a state-file read or write that ran off the async worker.
+pub(crate) fn note_state_job() {
+    STATE_JOBS.fetch_add(1, Ordering::Relaxed);
+    BLOCKING_JOBS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Note a health answer whose state read ran off the async worker.
+pub(crate) fn note_health_job() {
+    HEALTH_JOBS.fetch_add(1, Ordering::Relaxed);
     BLOCKING_JOBS.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -71,7 +99,7 @@ pub(crate) fn note_blocking_job() {
 async fn credentials(offsite: &crate::config::Offsite) -> anyhow::Result<crate::offsite::sigv4::Credentials> {
     let offsite = offsite.clone();
     Ok(tokio::task::spawn_blocking(move || {
-        BLOCKING_JOBS.fetch_add(1, Ordering::Relaxed);
+        note_blocking_job();
         S3::credentials(&offsite)
     })
     .await
@@ -82,7 +110,7 @@ async fn credentials(offsite: &crate::config::Offsite) -> anyhow::Result<crate::
 async fn read_state(cfg: &Config) -> State {
     let cfg = cfg.clone();
     tokio::task::spawn_blocking(move || {
-        BLOCKING_JOBS.fetch_add(1, Ordering::Relaxed);
+        note_state_job();
         State::read(&cfg)
     })
     .await
@@ -93,7 +121,7 @@ async fn read_state(cfg: &Config) -> State {
 async fn write_state(cfg: &Config, state: State) {
     let cfg = cfg.clone();
     match tokio::task::spawn_blocking(move || {
-        BLOCKING_JOBS.fetch_add(1, Ordering::Relaxed);
+        note_state_job();
         state.write(&cfg)
     })
     .await
@@ -104,7 +132,8 @@ async fn write_state(cfg: &Config, state: State) {
     }
 }
 
-/// The most bytes the uploader holds at once: one part. The memory test asserts this.
+/// The most bytes the uploader holds at once: one part. A configured `part_bytes` above this is
+/// capped here, and the health answer reports the effective size; the memory tests assert it.
 pub const MAX_BUFFERED: usize = 8 * 1024 * 1024;
 
 /// What a check found.
@@ -423,7 +452,10 @@ pub async fn check(cfg: &Config, object: Option<&str>) -> anyhow::Result<Check> 
 
 /// The owner's restore: download, verify, decrypt, unpack into a fresh staging directory, and only
 /// then rename it to `into`. A failure leaves `into` (which must not exist) alone: only the staging
-/// directory this run created is removed.
+/// directory this run created is removed. A destination that appears while the unpacking runs is
+/// refused; the only residual window is a directory created in the instant between that check and
+/// the rename, whose contents could never be merged into (only an empty directory could be
+/// replaced), and the download is bounded by [`download_deadline`].
 pub async fn restore(cfg: &Config, identity_file: &Path, into: &Path, object: Option<&str>) -> anyhow::Result<Verdict> {
     restore_named(cfg, identity_file, into, object, None).await
 }

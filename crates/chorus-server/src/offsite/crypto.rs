@@ -150,7 +150,7 @@ mod tests {
         let n = decrypt(&identity, &mut &ciphertext[..], &mut decrypted).unwrap();
         assert_eq!(n as usize, plaintext.len());
         assert_eq!(decrypted, plaintext);
-        // the payload is compressed by age, so it is not literally present
+        // age encrypts but does not compress, so the payload is not literally present
         assert!(!ciphertext.windows(16).any(|w| w == &plaintext[..16]));
     }
 

@@ -39,6 +39,15 @@ fn stop_watching(done: &std::path::Path, child: Option<std::process::Child>) -> 
     watched_peak(child)
 }
 
+/// Tell the parent's sampler the measured upload is over, so its post-upload assertions (which load
+/// the whole object to compare hashes) are not counted against the upload's bound. No-op when the
+/// child is run by hand.
+fn measured_upload_finished() {
+    if let Some(path) = std::env::var_os("CHORUS_MEASURED_DONE") {
+        let _ = std::fs::write(path, b"upload finished");
+    }
+}
+
 /// Run one measured test in a process of its own and sample *that* process's working set. The
 /// shared test binary's allocator pages from earlier tests (the 144 MB round-trip test sorts before
 /// the 200 MB upload) must not count against an upload's bound: measuring them made the assertion
@@ -50,6 +59,7 @@ fn measured_in_a_fresh_process(test: &str, bound: u64, what: &str) {
     let done = dir.0.join("memory-done");
     let mut child = std::process::Command::new(&exe)
         .args(["--exact", test, "--ignored", "--nocapture", "--test-threads=1"])
+        .env("CHORUS_MEASURED_DONE", &done)
         .spawn()
         .unwrap_or_else(|error| panic!("can't start the measured child {test}: {error}"));
     let watcher = watch_memory_for(child.id(), &done, 300);
@@ -429,6 +439,7 @@ async fn measured_200mb_upload_child() {
 
     let part = cfg.offsite.part_size();
     let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
+    measured_upload_finished();
     assert!(uploaded.max_buffered <= part, "buffered {} bytes for a {part}-byte part", uploaded.max_buffered);
     assert_eq!(uploaded.manifest.parts, (uploaded.manifest.ciphertext_bytes as usize).div_ceil(part));
     assert!(uploaded.manifest.ciphertext_bytes >= size, "the ciphertext carries the 200 MB blob");
@@ -527,6 +538,7 @@ async fn measured_hundred_thousand_blobs_child() {
 
     let part = cfg.offsite.part_size();
     let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
+    measured_upload_finished();
     assert!(uploaded.max_buffered <= part, "buffered {} bytes for a {part}-byte part", uploaded.max_buffered);
     assert_eq!(uploaded.manifest.parts, (uploaded.manifest.ciphertext_bytes as usize).div_ceil(part));
     assert_eq!(uploaded.manifest.blob_bytes, 0, "the blobs are empty, and the set counts what it lists");
@@ -556,6 +568,43 @@ async fn measured_hundred_thousand_blobs_child() {
 
 /// One part on each side, the manifest (12 MB at 100k blobs), the 10 MB manifest text the set reads
 /// whole, and 32 MiB for the measured process's own harness.
+#[tokio::test]
+async fn an_upload_that_loses_a_blob_mid_stream_aborts_the_multipart() {
+    // A finished local set whose second blob is gone when the tar reaches it. The first blob fills
+    // more than one part, so the upload has already started: the failure must abort the multipart
+    // and complete nothing, not leave parts or a half-written object behind.
+    let stand = StandIn::start().await;
+    let dir = test_dir("interrupted");
+    let mut cfg = seeded(&dir.0);
+    let (_, public) = crypto::keygen();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let pool = cfg.backup_dir().join("blobs");
+    let snapshot = cfg.backup_dir().join("chorus-20261119-000000-0badf00d");
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::fs::copy(cfg.db_path(), snapshot.join("chorus.db")).unwrap();
+    let size = 10u64 * 1024 * 1024;
+    let big = "aa".repeat(32);
+    let big_path = pool.join(&big[..2]).join(&big[2..4]).join(&big);
+    std::fs::create_dir_all(big_path.parent().unwrap()).unwrap();
+    std::fs::write(&big_path, vec![7u8; size as usize]).unwrap();
+    let missing = "bb".repeat(32);
+    std::fs::write(
+        snapshot.join("manifest.json"),
+        format!(
+            "{{\"format\":1,\"created_at_ms\":0,\"database_sha256\":\"x\",\"blobs\":[\
+             {{\"hash\":\"{big}\",\"size\":{size}}},{{\"hash\":\"{missing}\",\"size\":1}}]}}"
+        ),
+    )
+    .unwrap();
+
+    let error = offsite::upload(&cfg, &snapshot).await.unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("missing blob"), "{text}");
+    assert!(text.contains(&missing), "the error names the blob: {text}");
+    assert_eq!(stand.open_uploads(), 0, "the interrupted upload was aborted");
+    assert!(stand.keys().is_empty(), "neither an object nor its manifest was written: {:?}", stand.keys());
+}
+
 #[test]
 fn a_hundred_thousand_blobs_upload_one_entry_at_a_time() {
     let part = chorus_server::config::Offsite::default().part_size();
@@ -888,7 +937,11 @@ async fn a_crafted_archive_cannot_write_outside_the_restore_directory() {
 #[tokio::test]
 async fn a_restore_destination_that_appears_mid_restore_is_refused_and_left_alone() {
     // The target must still be absent when the unpacking is done: a directory that appeared while
-    // the restore ran (another process, a person) is never merged into or replaced.
+    // the restore ran (another process, a person) is never merged into. The test waits for the
+    // staging directory (so the window is the whole unpacking, not a guess), and fails loudly if it
+    // could not create the target in time instead of passing without exercising the check. The only
+    // residual race is a directory created in the instant between the target check and the rename;
+    // its contents are never merged (only an empty directory could be replaced).
     let stand = StandIn::start().await;
     let dir = test_dir("restore-appears");
     let mut cfg = seeded(&dir.0);
@@ -1185,6 +1238,10 @@ async fn a_listing_that_repeats_its_token_or_never_ends_is_refused() {
     let outcome = tokio::time::timeout(Duration::from_secs(30), s3.list("chorus/")).await;
     let error = outcome.expect("the listing must stop, not never end").unwrap_err();
     assert!(format!("{error}").contains("pages"), "{error}");
+    // newest follows the same pages through the same guard
+    let outcome = tokio::time::timeout(Duration::from_secs(30), s3.newest("chorus/")).await;
+    let error = outcome.expect("newest must stop, not never end").unwrap_err();
+    assert!(format!("{error}").contains("pages"), "{error}");
 }
 
 #[tokio::test]
@@ -1303,14 +1360,16 @@ async fn parts_are_hashed_and_the_state_file_saved_on_blocking_threads() {
         uploaded.manifest.parts
     );
 
-    let jobs_before = offsite::blocking_jobs();
+    let jobs_before = offsite::state_jobs();
     let hashes_before = offsite::hash_jobs();
     offsite::run_nightly(&cfg, &snapshot).await;
     assert!(offsite::hash_jobs() > hashes_before, "the run hashed its parts");
+    // A dedicated counter: another test's part hash or health read cannot make this pass, and the
+    // run reads the state and writes it back.
     assert!(
-        offsite::blocking_jobs() >= jobs_before + 3,
-        "credentials, the state read and the state write all ran off the worker ({} jobs)",
-        offsite::blocking_jobs() - jobs_before
+        offsite::state_jobs() >= jobs_before + 2,
+        "the state read and the state write ran off the worker ({} state jobs)",
+        offsite::state_jobs() - jobs_before
     );
     assert!(offsite::State::read(&cfg).last_success.is_some());
 }
@@ -1706,16 +1765,18 @@ async fn the_admin_health_answer_reads_the_offsite_state_off_the_async_worker() 
     let url = format!("http://{}/api/v1/admin/health", listener.local_addr().unwrap());
     let running = shared.clone();
     let server = tokio::spawn(async move { axum::serve(listener, chorus_server::app::router(running)).await.unwrap() });
-    let before = offsite::blocking_jobs();
+    let before = offsite::health_jobs();
     let response = reqwest::Client::new().get(&url).bearer_auth(token).send().await.unwrap();
     let status = response.status();
     let body: serde_json::Value = response.json().await.unwrap();
     server.abort();
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["offsite"]["last_check_note"], "read from the state file", "the answer read the state: {body}");
+    // A dedicated counter: only an offsite health answer bumps it, so a concurrent nightly run
+    // cannot make this pass.
     assert!(
-        offsite::blocking_jobs() > before,
-        "the offsite state read ran off the async worker ({} jobs)",
-        offsite::blocking_jobs() - before
+        offsite::health_jobs() > before,
+        "the offsite state read ran off the async worker ({} health jobs)",
+        offsite::health_jobs() - before
     );
 }

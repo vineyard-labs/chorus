@@ -1888,15 +1888,18 @@ is exercised by a test; the first real upload is the first external check):
   signed payload hash needs `UNSIGNED-PAYLOAD` in `sigv4`'s `Payload` (already implemented, not
   wired to the client).
 - **Part size.** A real provider requires every part but the last to be at least 5 MiB; the
-  stand-in does not care. `offsite.part_bytes` defaults to 8 MiB and is clamped to at least 64 KiB,
-  so the default is safe but a small value is not.
+  stand-in does not care. `offsite.part_bytes` defaults to 8 MiB and config validation refuses a
+  value below 5 MiB; the uploader also caps the part it holds at 8 MiB (`MAX_BUFFERED`), so a
+  larger configured value is accepted but the object is written in 8 MiB parts (the health answer
+  reports the effective size).
 - **`ETag` quotes.** A part's ETag comes back quoted (`"…"`) and may not be a plain MD5 for
   multipart or SSE-KMS objects; the client passes it back verbatim in the completion body, which is
   what the protocol wants.
 - **Clock.** SigV4 refuses a request whose `x-amz-date` is more than 15 minutes off; the server's
   clock must be NTP-synced.
 - **Consistency.** A list right after an upload may not show it on some providers; the monthly
-  check reads the object the *state file* last wrote, and only falls back to the newest listing.
+  check therefore never trusts the listing: it reads the object the *state file* recorded uploading,
+  and an object this server did not upload is never reported as verified.
 
 **The age header does not name the recipient.** An `age` X25519 stanza carries an ephemeral share,
 not the recipient's public key, so the server cannot prove from the ciphertext alone that it was
@@ -1955,10 +1958,14 @@ settled which side was wrong.
   checked as whole strings before a path is built, and restore unpacks into a staging directory it
   created and renames it to the target only when every check passed.
 - **A counting global allocator cannot be used here.** The workspace sets `unsafe_code = "forbid"`,
-  so the memory tests sample the process's working set from `Get-Process` for the whole run
-  (39.8 MiB with an 8 MiB part on the 200 MB test, including the in-process stand-in's request body;
-  49.8 MiB for 100,000 blobs) instead. A measurement that returns no number fails the test on
-  Windows; on a platform with no sampler the assertion is skipped explicitly, never passed on 0.
+  so the memory tests run each measured upload in a process of its own and sample *that* process's
+  working set from `Get-Process` from its start until the upload ends (the child writes a marker
+  file; its later hash-comparison assertions allocate the whole object and must not count). With an
+  8 MiB part the 200 MB upload reads 39.2 MiB, including the in-process stand-in's request body;
+  100,000 blobs read 49.5 MiB. Measuring the shared test binary instead made the bound depend on
+  test order (the 144 MB round-trip test leaves allocator pages behind). A measurement that returns
+  no number fails the test on Windows; on a platform with no sampler the assertion is skipped
+  explicitly, never passed on 0.
 - **A virtual-host list signs the bucket host but must also address it.** With `path_style = false`
   the listing request went to the endpoint host while the signature named `bucket.endpoint`; the
   client now builds the wire target from `signed.path` and sends the signed `Host` in both styles.
