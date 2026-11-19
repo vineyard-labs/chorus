@@ -1458,38 +1458,63 @@ async fn channel_send(
     .await?
 }
 
-/// Posts are account-scoped data with an explicit audience. Only signed-in devices can use the
-/// cross-account view; API tokens remain limited to their own-account data APIs.
-/// Posts a device can read, or (API tokens with `read:posts`) the token's own account's.
-fn posts_principal(
+/// Posts are account-scoped data with an explicit audience: a device can read the cross-account
+/// view, an API token (with `read:posts`) only its own account's. This is [principal_lazy] for those
+/// GETs - None when the request needs the writer (a due session refresh, or an API token, which
+/// records its use on every call - D2) - and the scope is checked on whichever pass answered.
+fn posts_principal_lazy(
     s: &AppState,
     conn: &mut db::Guard<'_>,
     headers: &axum::http::HeaderMap,
-) -> Result<crate::api_data::Principal, ApiError> {
-    let p = principal(s, conn, headers)?;
+    writer: bool,
+) -> Result<Option<crate::api_data::Principal>, ApiError> {
+    let Some(p) = principal_lazy(s, conn, headers, writer)? else { return Ok(None) };
     if !p.allows("read:posts") {
         return Err(crate::api_data::DataError::Scope("read:posts").into());
     }
-    Ok(p)
+    Ok(Some(p))
+}
+
+/// [lazy_repair] for the posts GETs, whose principal also carries the `read:posts` scope.
+fn posts_repair<T>(
+    s: &AppState,
+    headers: &axum::http::HeaderMap,
+    writer: bool,
+    body: impl FnOnce(&db::Guard<'_>, &crate::api_data::Principal) -> Result<T, ApiError>,
+) -> Result<Option<T>, ApiError> {
+    let class = crate::metrics::current_class();
+    let mut conn = if writer { s.db.write(class) } else { s.db.read(class) };
+    let Some(p) = posts_principal_lazy(s, &mut conn, headers, writer)? else { return Ok(None) };
+    match body(&conn, &p) {
+        Ok(value) => Ok(Some(value)),
+        // a read that needs the writer (a projection repair) runs again where writing is allowed
+        Err(_) if !writer => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 async fn posts_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
-    axum::extract::Query(mut q): axum::extract::Query<crate::posts::PostQuery>,
+    axum::extract::Query(q): axum::extract::Query<crate::posts::PostQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = posts_principal(&s, &mut conn, &headers)?;
-        if !p.is_device() {
-            if q.account.as_deref().is_some_and(|a| a != p.account_id) {
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        posts_repair(s, &headers, writer, |conn, p| {
+            if !p.is_device() && q.account.as_deref().is_some_and(|a| a != p.account_id) {
                 return Ok(Json(json!({"items": []})));
             }
-            q.account = Some(p.account_id.clone());
-        }
-        Ok(Json(crate::posts::list(&conn, &p.account_id, &q)?))
+            // The token's own account is the only one it may list; a device keeps the query as sent.
+            let q = crate::posts::PostQuery {
+                author: q.author.clone(),
+                kind: q.kind.clone(),
+                before: q.before,
+                limit: q.limit,
+                account: if p.is_device() { q.account.clone() } else { Some(p.account_id.clone()) },
+            };
+            Ok(Json(crate::posts::list(conn, &p.account_id, &q)?))
+        })
     })
-    .await?
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1505,15 +1530,15 @@ async fn posts_activity(
     headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<ActivityQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = posts_principal(&s, &mut conn, &headers)?;
-        if !p.is_device() {
-            return Ok(Json(json!({"items": [], "reply_counts": {}, "reactions": {}})));
-        }
-        Ok(Json(crate::posts::activity(&conn, &p.account_id, q.before, q.limit.unwrap_or(50))?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        posts_repair(s, &headers, writer, |conn, p| {
+            if !p.is_device() {
+                return Ok(Json(json!({"items": [], "reply_counts": {}, "reactions": {}})));
+            }
+            Ok(Json(crate::posts::activity(conn, &p.account_id, q.before, q.limit.unwrap_or(50))?))
+        })
     })
-    .await?
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1527,52 +1552,52 @@ async fn post_one(
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<PostDetailQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = posts_principal(&s, &mut conn, &headers)?;
-        let own_only = !p.is_device();
-        let mut item = crate::posts::one(&conn, &p.account_id, &id)?
-            .filter(|item| !own_only || item["account_id"].as_str() == Some(p.account_id.as_str()))
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "post unavailable".into()))?;
-        let mut replies = crate::posts::replies(&conn, &p.account_id, &id, q.depth.unwrap_or(1).min(3))?;
-        if own_only {
-            own_replies(&mut replies, &p.account_id);
-        }
-        // the thread view's context above a reply, under the same read rule (API.md §3)
-        let mut ancestors = crate::posts::ancestors(&conn, &p.account_id, &item)?;
-        if own_only {
-            // the chain ends at the first parent from another account, as own replies do
-            let own = |a: &serde_json::Value| a["account_id"].as_str() == Some(p.account_id.as_str());
-            let keep = ancestors.iter().rev().take_while(|a| own(a)).count();
-            ancestors.drain(..ancestors.len() - keep);
-            set_own_counts(&mut replies);
-            item["reply_count"] = json!(replies.len());
-        } else {
-            item["reply_count"] = json!(crate::posts::reply_count(&conn, &p.account_id, &id)?);
-        }
-        let mut quotes = crate::posts::quotes(&conn, &p.account_id, &id)?;
-        if own_only {
-            quotes.retain(|q| q["account_id"].as_str() == Some(p.account_id.as_str()));
-        }
-        // every post the thread shows brings what it quotes, under the same read rule
-        let viewer = p.account_id.as_str();
-        let quoted = |post: &mut serde_json::Value| -> anyhow::Result<()> {
-            crate::posts::attach_quoted(&conn, viewer, post)?;
-            if own_only && post["quoted"]["account_id"].as_str().is_some_and(|a| a != viewer) {
-                post.as_object_mut().map(|o| o.remove("quoted"));
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        posts_repair(s, &headers, writer, |conn, p| {
+            let own_only = !p.is_device();
+            let mut item = crate::posts::one(conn, &p.account_id, &id)?
+                .filter(|item| !own_only || item["account_id"].as_str() == Some(p.account_id.as_str()))
+                .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "post unavailable".into()))?;
+            let mut replies = crate::posts::replies(conn, &p.account_id, &id, q.depth.unwrap_or(1).min(3))?;
+            if own_only {
+                own_replies(&mut replies, &p.account_id);
             }
-            Ok(())
-        };
-        quoted(&mut item)?;
-        for post in ancestors.iter_mut().chain(replies.iter_mut()).chain(quotes.iter_mut()) {
-            quoted(post)?;
-        }
-        item["replies"] = json!(replies);
-        item["ancestors"] = json!(ancestors);
-        item["quotes"] = json!(quotes);
-        Ok(Json(item))
+            // the thread view's context above a reply, under the same read rule (API.md §3)
+            let mut ancestors = crate::posts::ancestors(conn, &p.account_id, &item)?;
+            if own_only {
+                // the chain ends at the first parent from another account, as own replies do
+                let own = |a: &serde_json::Value| a["account_id"].as_str() == Some(p.account_id.as_str());
+                let keep = ancestors.iter().rev().take_while(|a| own(a)).count();
+                ancestors.drain(..ancestors.len() - keep);
+                set_own_counts(&mut replies);
+                item["reply_count"] = json!(replies.len());
+            } else {
+                item["reply_count"] = json!(crate::posts::reply_count(conn, &p.account_id, &id)?);
+            }
+            let mut quotes = crate::posts::quotes(conn, &p.account_id, &id)?;
+            if own_only {
+                quotes.retain(|q| q["account_id"].as_str() == Some(p.account_id.as_str()));
+            }
+            // every post the thread shows brings what it quotes, under the same read rule
+            let viewer = p.account_id.as_str();
+            let quoted = |post: &mut serde_json::Value| -> anyhow::Result<()> {
+                crate::posts::attach_quoted(conn, viewer, post)?;
+                if own_only && post["quoted"]["account_id"].as_str().is_some_and(|a| a != viewer) {
+                    post.as_object_mut().map(|o| o.remove("quoted"));
+                }
+                Ok(())
+            };
+            quoted(&mut item)?;
+            for post in ancestors.iter_mut().chain(replies.iter_mut()).chain(quotes.iter_mut()) {
+                quoted(post)?;
+            }
+            item["replies"] = json!(replies);
+            item["ancestors"] = json!(ancestors);
+            item["quotes"] = json!(quotes);
+            Ok(Json(item))
+        })
     })
-    .await?
+    .await
 }
 
 /// `GET /posts/{id}/revisions`: an edited post's earlier versions, same read rule as the post.
@@ -1581,16 +1606,16 @@ async fn post_revisions(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = posts_principal(&s, &mut conn, &headers)?;
-        let own_only = !p.is_device();
-        let item = crate::posts::one(&conn, &p.account_id, &id)?
-            .filter(|item| !own_only || item["account_id"].as_str() == Some(p.account_id.as_str()))
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "post unavailable".into()))?;
-        Ok(Json(crate::messages::post_revisions(&conn, &item)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        posts_repair(s, &headers, writer, |conn, p| {
+            let own_only = !p.is_device();
+            let item = crate::posts::one(conn, &p.account_id, &id)?
+                .filter(|item| !own_only || item["account_id"].as_str() == Some(p.account_id.as_str()))
+                .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "post unavailable".into()))?;
+            Ok(Json(crate::messages::post_revisions(conn, &item)?))
+        })
     })
-    .await?
+    .await
 }
 
 /// API tokens read only their own account's posts: drop other accounts' replies (and theirs).

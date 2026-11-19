@@ -369,10 +369,13 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   `lazy_repair` already did the right thing for a token: `principal_on_read` answers `None` for one
   (a token records `last_used_at` on every use), so the body runs once, on the writer, and a session
   principal that is not due answers on the Read lane without ever asking for the writer. The four
-  `posts_principal` GETs (`posts_list`, `posts_activity`, `post_one`, `post_revisions`) need the
-  same treatment with a `posts_principal_lazy`/`posts_repair` pair and are **not** converted yet -
-  they are the remaining promote-on-read sites together with `metrics_text`'s admin check and the
-  promote branches inside `Shared::authenticate`/`Shared::principal`, which go last (see 5c.10 and
+  `posts_principal` GETs (`posts_list`, `posts_activity`, `post_one`, `post_revisions`) went with
+  them, through a `posts_principal_lazy`/`posts_repair` pair that adds the `read:posts` scope check
+  to the same two steps; `posts_list` used to rewrite its query in place, which a closure that runs
+  twice cannot do, so it builds the effective `PostQuery` instead. Still promoting, and the only
+  sites left: the three streaming export GETs (`export_ops`, `export_csv`, `export_sqlite`) that take
+  the principal and then stream outside the lane, `metrics_text`'s admin check, and finally the
+  promote branches inside `Shared::authenticate`/`Shared::principal` (see 5c.10 and
   `F:\DunBuild\revisit-scratch\d2-handoff-D2-analysis.txt`). Existing coverage that now exercises
   this path: `metrics::wal_rest_reads_bypass_the_writer_and_bookkeeping_still_writes` (a due session
   refresh still writes the device touch, an API-token read still records `last_used_at`, both with
