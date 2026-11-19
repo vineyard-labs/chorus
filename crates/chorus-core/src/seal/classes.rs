@@ -2025,6 +2025,50 @@ mod tests {
         );
     }
 
+    /// Which arrays §2.1 names by index and which by id is derived from the tables (`id_addressed`:
+    /// an array is id-addressed iff the tables list a `…*.id` entry for it), so a table edit could
+    /// silently switch one and change the AD paths. This pins the set the code relies on.
+    #[test]
+    fn the_array_addressing_set_is_pinned() {
+        // elements named by their `id`
+        for (kind, array) in [
+            ("message.send", "poll.options"),
+            ("message.send", "handover.checklist"),
+            ("message.send", "quote.items.0.attachments"),
+            ("message.forward", "poll.options"),
+            ("message.forward", "quote.items.0.attachments"),
+            ("message.forward", "forward_snapshot.0.attachments"),
+            ("post.create", "poll.options"),
+            ("space.set_roles", "roles"),
+            ("space.create", "roles"),
+            ("space.set", "roles"),
+        ] {
+            assert!(id_addressed(kind, array), "{kind} {array} must be named by id");
+        }
+        // elements named by their position (3.3's `.<i>.`)
+        for (kind, array) in [
+            ("message.send", "quote.items"),
+            ("message.forward", "quote.items"),
+            ("message.forward", "forward_snapshot"),
+        ] {
+            assert!(!id_addressed(kind, array), "{kind} {array} must be named by index");
+        }
+        // a feed's `args` is walked by `walk_query_node`, which names its elements by position and
+        // never consults this; an array the tables do not know has no id entry either
+        assert!(!id_addressed("feed.set", "query_ast.args"));
+        assert!(!id_addressed("message.send", "bogus"));
+        // and the classification itself agrees, for one of each: an index-named element whose `id`
+        // is `0` is still element 0, an id-named one is found by its id
+        let quoted = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+            "quote":{"items":[{"message_id":"m0","authors":["m1"],"occurred_at":1,"text":"a","entities":[]}]}});
+        let c = classify("message.send", &quoted).unwrap();
+        assert!(c.sealed.iter().any(|(p, _)| p == "quote.items.0.text"));
+        let polled = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+            "poll":{"question":"q","multiple":false,"options":[{"id":"0","text":"a"}]}});
+        let c = classify("message.send", &polled).unwrap();
+        assert!(c.sealed.iter().any(|(p, _)| p == "poll.options.0.text"));
+    }
+
     #[test]
     fn a_message_quote_classifies_its_parts_apart() {
         let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"look","entities":[],
