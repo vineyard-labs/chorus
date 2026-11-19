@@ -125,4 +125,53 @@ room.
    wrong key, bounded memory, large slow transfers, monthly integrity distinction) and the operator
    runbook gaps in OPS.
 
+## Round 4/5 — final state (2026-11-20 05:50)
+
+**HEAD `5f5a0354`, tree clean.** Hydrogen's focused re-reviews after round 2:
+
+- Round 3 (`090203cd`) = **not merge**: the 100k memory test read 80.4 MiB against 70 because the
+  sampler's 25 ms poll could miss the done marker while the child loaded the whole ciphertext, and
+  fixture setup was inside the sampled window. Fixed in `6764ca68` with a start/done/stopped
+  handshake, streamed object hashing in the measured children, and a failure (not a 0) when nothing
+  was sampled. Repeats: 49.57-50.50 MiB (100k), 39.02-41.23 MiB (200 MB).
+- Round 4 (`6764ca68`) = **no blocking findings**, two Low: the sampler could wait 300 s and mask a
+  pre-upload child panic; two OPS slips (restore `--identity`, what happens without a record).
+  Both fixed in `5f5a0354`.
+
+Gates (all through `chorus-gate.ps1`, lane env `-e`; `verify.py --changed=HEAD`):
+`d7d-round3-gate.log` (exit 0), `d7d-round4-gate.log` (exit 0), `d7d-round5-gate.log` (exit 0).
+Round 2's full gate with `--android` is `d7d-offsite-final-gate.log` (exit 0). Attempt logs named
+`-attempt1` are kept where a transient crash preceded a green run.
+
+Test counts on HEAD: `--lib offsite` 35 passed; `--test offsite` 49 passed, 2 ignored (the measured
+children, run by their parents).
+
+**Local failure matrix** (full table with commands in
+`F:\DunBuild\revisit-scratch\d7-failure-matrix.md`; all local stand-in, no bucket):
+
+| Failure mode | Tests |
+| --- | --- |
+| Interrupted upload (part retry, abort, producer dies mid-stream, 200 `<Error>`, manifest before object) | `a_part_that_fails_once_is_retried`, `an_aborted_upload_leaves_nothing`, `an_upload_that_loses_a_blob_mid_stream_aborts_the_multipart`, `a_200_with_an_error_body_is_not_a_completed_upload`, `a_completion_error_that_is_retryable_is_retried`, `a_completion_without_a_result_is_a_failure`, `the_manifest_is_written_before_the_object_is_completed` |
+| Corrupt manifest/object, replacement, newer, removed | `the_monthly_check_proves_the_object_is_intact_and_notices_a_changed_one`, `the_check_catches_a_consistent_replacement_of_object_and_manifest`, `the_check_verifies_the_recorded_object_not_a_newer_one`, `a_removed_recorded_object_fails_the_check_rather_than_verifying_an_older_one`, `restore_validates_the_object_key_and_its_manifest`, `a_crafted_archive_cannot_write_outside_the_restore_directory` |
+| Ownership-safe cleanup | `a_preexisting_staging_or_temp_name_is_never_reused_or_removed`, `a_restore_destination_that_appears_mid_restore_is_refused_and_left_alone`, `restore_refuses_a_parent_component_and_an_existing_destination` |
+| Wrong key | `a_wrong_identity_and_a_changed_manifest_leave_nothing_behind`, `crypto::tests::another_identity_cannot_open_it` |
+| Bounded memory | `the_upload_holds_one_part_and_not_the_backup`, `a_hundred_thousand_blobs_upload_one_entry_at_a_time`, `ten_eight_mib_parts_read_back_byte_for_byte` |
+| Large/slow/dead transfers | `a_whole_object_download_is_not_cut_by_the_control_request_timeout`, `a_stalled_download_still_times_out_on_an_idle_read`, `a_download_with_a_size_scaled_deadline_is_cut_when_the_peer_trickles`, `a_small_object_read_keeps_the_control_deadline` |
+| Secrets, modes, scheduling, health | `a_wrong_secret_is_refused_without_appearing_in_the_error`, `the_last_run_reaches_metrics_and_health_without_the_secret`, `an_echoed_secret_and_session_token_reach_no_error_state_or_health`, `a_completion_error_that_echoes_credentials_is_scrubbed`, the two `#[cfg(unix)]` mode tests, `no_check_before_an_upload_and_a_failed_check_is_retried_next_night`, `the_admin_health_answer_reads_the_offsite_state_off_the_async_worker` |
+
+Runbook gaps found while assembling it are in `docs/OPS.md` (failed-check triage; reinstall and the
+state file; restore space).
+
+**Not done, and the order to do it in:**
+
+1. `rest_fuzz` seed `10098152358324360321` (pre-existing, reproduced at `5ea28299`): account B's own
+   `POST /api/v1/spaces` adds `space:<new>` to B's `scope_access`, and `b_rows` is compared once
+   across the whole mixed run. Fix: check B's rows around **A's** requests only (B's own requests
+   refresh the baseline), keep `leaks`/`b_ids`/the world as they are; separate gated commit and its
+   own Hydrogen review. Not started (time).
+2. A second review family for the offsite work is still owed before integration (Hydrogen alone does
+   not authorise it).
+3. Merge order and the D-165/§Versions entries remain the orchestrator's job.
+
+
 
