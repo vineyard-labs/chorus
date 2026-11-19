@@ -140,8 +140,7 @@ fn patterns(kind: &str) -> Vec<String> {
         // the catalogue's allowlist, minus a field only a create may carry when this kind is a set
         // (the classes test's `accepted_fields` applies the same rule)
         for field in spec.fields {
-            let create_only_on_a_set =
-                matches!(spec.action, op::Action::Set) && spec.create_only.contains(field);
+            let create_only_on_a_set = matches!(spec.action, op::Action::Set) && spec.create_only.contains(field);
             if !create_only_on_a_set {
                 out.push((*field).to_string());
             }
@@ -477,63 +476,57 @@ proptest! {
     }
 }
 
-    /// §2.1's structural rules at the op entry points: a key that would alias a path, the wildcard,
-    /// an empty key, a unicode look-alike of a real field and a key with no class are refused at
-    /// every structural position (top level, inside a container, inside a quoted attachment), while
-    /// a `$s`-shaped object on a plain path is `bad_envelope` from `check` and `open`.
-    #[test]
-    fn an_adversarial_key_at_any_structural_position_is_refused() {
-        let base = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+/// §2.1's structural rules at the op entry points: a key that would alias a path, the wildcard,
+/// an empty key, a unicode look-alike of a real field and a key with no class are refused at
+/// every structural position (top level, inside a container, inside a quoted attachment), while
+/// a `$s`-shaped object on a plain path is `bad_envelope` from `check` and `open`.
+#[test]
+fn an_adversarial_key_at_any_structural_position_is_refused() {
+    let base = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
             "poll":{"question":"q","multiple":false,"options":[{"id":"a","text":"Yes"}]},
             "quote":{"message_id":"m0","offset":0,"length":1,"text":"o","entities":[],
                 "items":[{"message_id":"m1","authors":["m1"],"occurred_at":1,"text":"q","entities":[],
                     "attachments":[{"id":"a1","blob_hash":"h","filename":"f","mime":"m","size":1,
                         "alt_text":"","is_spoiler":false}]}]}});
-        // a key that aliases a real sealed path, the wildcard, an empty key, a look-alike (Cyrillic
-        // е), a case variant, a path-looking key and a key that is simply unknown
-        let keys = ["text.x", "*", "", "t\u{0435}xt", "TEXT", "quote.text", "id.0", "nope"];
-        let parents: [&[&str]; 5] = [
-            &[],
-            &["poll"],
-            &["poll", "options"],
-            &["quote"],
-            &["quote", "items", "attachments"],
-        ];
-        for parent in parents {
-            for key in keys {
-                let mut payload = base.clone();
-                let mut target = &mut payload;
-                for step in parent {
-                    target = match target {
-                        Value::Object(map) => map.get_mut(*step).expect("the base carries it"),
-                        Value::Array(items) if *step == "options" || *step == "items" || *step == "attachments" => {
-                            &mut items[0]
-                        }
-                        _ => panic!("bad parent {parent:?}"),
-                    };
-                }
-                match target {
-                    Value::Object(map) => {
-                        map.insert(key.to_string(), json!("x"));
+    // a key that aliases a real sealed path, the wildcard, an empty key, a look-alike (Cyrillic
+    // е), a case variant, a path-looking key and a key that is simply unknown
+    let keys = ["text.x", "*", "", "t\u{0435}xt", "TEXT", "quote.text", "id.0", "nope"];
+    let parents: [&[&str]; 5] = [&[], &["poll"], &["poll", "options"], &["quote"], &["quote", "items", "attachments"]];
+    for parent in parents {
+        for key in keys {
+            let mut payload = base.clone();
+            let mut target = &mut payload;
+            for step in parent {
+                target = match target {
+                    Value::Object(map) => map.get_mut(*step).expect("the base carries it"),
+                    Value::Array(items) if *step == "options" || *step == "items" || *step == "attachments" => {
+                        &mut items[0]
                     }
-                    Value::Array(items) => {
-                        // a key on the array itself is not a thing; put it on its first element
-                        items[0][key] = json!("x");
-                    }
-                    _ => panic!("parent is not a container"),
-                }
-                let refused = plan(parts_of("message.send", &payload), None).is_err();
-                assert!(refused, "{parent:?} + {key:?} was accepted: {payload}");
-                assert_eq!(check("message.send", &payload), vec![(String::new(), "bad_input")]);
+                    _ => panic!("bad parent {parent:?}"),
+                };
             }
+            match target {
+                Value::Object(map) => {
+                    map.insert(key.to_string(), json!("x"));
+                }
+                Value::Array(items) => {
+                    // a key on the array itself is not a thing; put it on its first element
+                    items[0][key] = json!("x");
+                }
+                _ => panic!("parent is not a container"),
+            }
+            let refused = plan(parts_of("message.send", &payload), None).is_err();
+            assert!(refused, "{parent:?} + {key:?} was accepted: {payload}");
+            assert_eq!(check("message.send", &payload), vec![(String::new(), "bad_input")]);
         }
-        // an envelope where a plain value belongs: refused at ingest and when opening
-        let mut spoofed = base;
-        spoofed["channel_id"] = json!({"$s":1,"c":"AA","k":"AA","n":"AA"});
-        let failures = check("message.send", &spoofed);
-        assert!(failures.contains(&("channel_id".into(), "bad_envelope")), "{failures:?}");
-        assert!(open(parts_of("message.send", &spoofed), None, |r, _, _| vec![key(r)]).is_err());;
     }
+    // an envelope where a plain value belongs: refused at ingest and when opening
+    let mut spoofed = base;
+    spoofed["channel_id"] = json!({"$s":1,"c":"AA","k":"AA","n":"AA"});
+    let failures = check("message.send", &spoofed);
+    assert!(failures.contains(&("channel_id".into(), "bad_envelope")), "{failures:?}");
+    assert!(open(parts_of("message.send", &spoofed), None, |r, _, _| vec![key(r)]).is_err());
+}
 
 /// A sealed feed's tree is a tree of envelopes, and `check` and `open` read it back (§6.7):
 /// `text`, `in` and `from` leaves under `and`/`or`/`not`, three levels down. Before `af28d035`'s
