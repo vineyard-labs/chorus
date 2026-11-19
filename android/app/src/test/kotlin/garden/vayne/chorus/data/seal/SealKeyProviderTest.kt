@@ -64,6 +64,15 @@ class SealKeyProviderTest {
         }
     }
 
+    /** A [WrappingKey] whose Keystore key is gone: `getKey(alias, null) == null` on a device. */
+    private class MissingWrapper : WrappingKey {
+        override fun seal(plain: ByteArray): ByteArray = throw IllegalStateException("no wrapping key to seal with")
+
+        override fun open(ivAndCiphertext: ByteArray): ByteArray = throw SealKeyLostException(AndroidWrappingKey.LOST)
+
+        override fun erase() {}
+    }
+
     private class Generated {
         var count = 0
             private set
@@ -128,7 +137,7 @@ class SealKeyProviderTest {
         }
     }
 
-    @Test fun aMissingOrInvalidWrappingKeyIsTypedAndNeverMakesANewKey() {
+    @Test fun aChangedWrappingKeyIsTypedAndNeverMakesANewKey() {
         val directory = directory()
         val generated = Generated()
         val first = SealKeyProvider(File(directory, "chorus-seal-key-v1"), { FakeWrapper() }, generated::next)
@@ -137,9 +146,27 @@ class SealKeyProviderTest {
         val file = File(directory, "chorus-seal-key-v1")
         val saved = file.readBytes()
 
-        // the Keystore alias was reset and made again: the file cannot be opened under the new key,
-        // and nothing is written or regenerated
+        // the Keystore alias was reset and made again: the file cannot be opened under the new key
+        // (the GCM tag fails, which is what AndroidWrappingKey maps to SealKeyLostException), and
+        // nothing is written or regenerated
         val after = SealKeyProvider(File(directory, "chorus-seal-key-v1"), { FakeWrapper() }, generated::next)
+        val lost = assertThrows(SealKeyLostException::class.java) { after.material() }
+        assertTrue(lost.message!!.contains("approved again"))
+        assertEquals(1, generated.count)
+        assertArrayEquals(saved, file.readBytes())
+    }
+
+    @Test fun aMissingWrappingKeyIsTypedAndNeverMakesANewKey() {
+        val directory = directory()
+        val generated = Generated()
+        val first = SealKeyProvider(File(directory, "chorus-seal-key-v1"), { FakeWrapper() }, generated::next)
+        first.material()
+        val file = File(directory, "chorus-seal-key-v1")
+        val saved = file.readBytes()
+
+        // the wrapped file is still there but the Keystore has no key under the alias (a restored
+        // app-private copy without the Keystore, or a hardware reset): typed, never a new pair
+        val after = SealKeyProvider(File(directory, "chorus-seal-key-v1"), { MissingWrapper() }, generated::next)
         val lost = assertThrows(SealKeyLostException::class.java) { after.material() }
         assertTrue(lost.message!!.contains("approved again"))
         assertEquals(1, generated.count)

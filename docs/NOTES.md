@@ -1573,11 +1573,20 @@ pad once.
 
 Android, the seal key (ENCRYPTION 4.1, 4.10): `SealKeyProvider` holds the file, one process-wide
 lock and the typed failure. `SealKeyLostException` is thrown for exactly one meaning — a key that
-exists and cannot be unwrapped (missing or invalidated Keystore key, a file this key did not wrap, a
-damaged file) — and never comes with a new key: a fresh pair would strand every wrap addressed to
-the old SPKI. Callers should send the person through approving a new seal key (5.2). The JVM tests
-cover the file, the lock and the loss with a plain JCA AES-GCM `WrappingKey`; `AndroidKeyStore`
-itself (invalidation after a reset or a new enrolment) still needs a device.
+exists and cannot be unwrapped (a Keystore key that is missing, was invalidated or will not unwrap
+the file, or a damaged file) — and never comes with a new key: a fresh pair would strand every wrap
+addressed to the old SPKI. Callers should send the person through approving a new seal key (5.2).
+
+What the JVM tests do and do not prove: `SealKeyProviderTest` runs the file, the one-time creation
+under the shared lock, the unique temporary name, the typed loss for a *changed* wrapping key (the
+GCM tag fails) and for a *missing* one (the wrapper has no key, as `getKey` returning null does),
+erase, and the "never regenerate" rule; the wrapper is a plain JCA AES-256-GCM key.
+`KeyringTest` covers the chunking against a fake DAO. `SealBackupExclusionsTest` pins the manifest's
+`allowBackup="false"` and the source's `noBackupFilesDir`, not a real backup. **Not executed
+anywhere**: `AndroidKeyStore` itself (key generation, a `KeyPermanentlyInvalidatedException` after a
+Keystore reset or a new enrolment, `UnrecoverableKeyException`), a Room migration of a populated v1
+SQLCipher database to `seal_keys`, and `SealKeyDao`'s SQL against real SQLite/SQLCipher. Those need
+an instrumented/emulator run and are not claimed.
 
 Then next: `crates/chorus-server` reads sealed ops (`seal::op::check` at ingest) and the keyring
 wire-up (E3), in lane E.

@@ -14,8 +14,8 @@ import org.junit.Test
  * the wrapped seal key file in `noBackupFilesDir`. The manifest sets `android:allowBackup="false"`,
  * which turns off Auto Backup, device-to-device transfer and `adb backup` for the whole app, so the
  * database (and every file in it) is out; `noBackupFilesDir` is excluded from backup by the platform
- * even if backup were on. This test pins the attribute so a later change that re-enables backup
- * fails here rather than on a device.
+ * even if backup were on. This test pins the manifest attribute and the source's use of
+ * `noBackupFilesDir` — it does not run a backup, so a runtime proof still needs a device.
  */
 class SealBackupExclusionsTest {
     private fun manifest(): String {
