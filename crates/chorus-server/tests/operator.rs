@@ -470,6 +470,50 @@ async fn an_unfinished_upload_is_per_account() {
     s.state.shutdown();
 }
 
+/// A stale `blob_upload` row of one account must not finish a file another account stored: the bytes
+/// on disk are not the retryer's, and the old crash-completion branch promoted her without hashing
+/// them (review of the D1 range, finding 1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_upload_row_cannot_finish_a_strangers_file() {
+    let s = Server::new(quota_config(0)).await;
+    let client = reqwest::Client::new();
+    let bytes = content(4096);
+    let name = hash(&bytes);
+    let url = format!("{}/blobs/{name}", s.base);
+    assert_eq!(upload(&client, &s.base, BOB_TOKEN, &bytes).await.status(), 201, "Bob's file is stored");
+    // what a crash after claiming the final chunk leaves: the row says every byte, no part on disk
+    s.conn()
+        .execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+             VALUES (?1,'alice',?2,'application/octet-stream',?2,0)",
+            params![name, bytes.len() as i64],
+        )
+        .unwrap();
+    // Alice retries with garbage of the right length: nothing of hers is left to settle
+    let retry = client
+        .put(&url)
+        .bearer_auth(ALICE_TOKEN)
+        .header("content-range", format!("bytes 0-{}/{}", bytes.len() - 1, bytes.len()))
+        .body(vec![0xAAu8; bytes.len()])
+        .send()
+        .await
+        .unwrap();
+    let status = retry.status();
+    assert_eq!(status, 409, "{}", retry.text().await.unwrap());
+    let holders: i64 = s
+        .conn()
+        .query_row("SELECT count(*) FROM blob_holder WHERE hash = ?1 AND account_id = 'alice'", [&name], |r| r.get(0))
+        .unwrap();
+    assert_eq!(holders, 0, "she gained no access to Bob's bytes");
+    assert_eq!(
+        client.get(&url).bearer_auth(ALICE_TOKEN).send().await.unwrap().status(),
+        404,
+        "and cannot read the file"
+    );
+    assert_eq!(client.get(&url).bearer_auth(BOB_TOKEN).send().await.unwrap().status(), 200, "Bob still can");
+    s.state.shutdown();
+}
+
 /// Sol's finding 7: an abandoned `.part` that cannot be removed keeps its row (and its
 /// reservation), because expiry only walks rows - dropping it would forget the bytes on the disk.
 /// The next sweep removes both once the file can go.

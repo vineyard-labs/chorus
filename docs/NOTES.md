@@ -684,6 +684,24 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   `206`/size answer), and `web/src/lib/sync/uploads.test.ts` (the queue-progress test now asserts
   the second file is actually uploaded and every answer used; a new case asserts a `206` at the end
   offset still sends the whole file and only then finalizes).
+
+- A stale upload cannot finish a file someone else stored (review of the D1 range, 2026-11-19,
+  finding 1). Moving unfinished uploads to `blob_upload` kept the stored file shared by hash, and
+  two recovery paths still treated "the bytes are on disk at the declared size" as "this upload's
+  last write landed": expiry promoted any stale row whose `dest` matched the size, and `claim_chunk`
+  promoted a row with `received == size` and no part. Either way an account that had claimed the
+  final chunk (which sets `received` before the bytes are written) of a hash another account later
+  stored got a `blob_holder` and could read a private file it never sent: expiry checked only the
+  length, and the claim path never hashed. Both now require that no `blob` row exists - an account's
+  own rename that crashed before the SQLite update leaves none, while a file another account
+  promoted does - expiry also requires every byte claimed and the part gone, and the claim path
+  drops the stale row and answers the retryable `409 upload_offset_conflict` (or `200` when the
+  caller can already read that file). Tests:
+  `blobs::tests::expiry_does_not_promote_a_strangers_file` (one byte claimed, Bob's file complete:
+  no holder, row swept) and
+  `tests/operator.rs::a_stale_upload_row_cannot_finish_a_strangers_file` (full-length garbage after
+  a claimed final chunk: 409, no holder, 404 on the read, Bob's file intact); both fail on the
+  previous code.
  `tests/blobs.rs`'s partition proptest expects a duplicate of the
   every other duplicate is still `409`.
 - `welcome.read_only` (the queue's item 4; ENCRYPTION 9.1). One optional string on the welcome,

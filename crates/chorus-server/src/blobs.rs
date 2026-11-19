@@ -135,11 +135,11 @@ pub fn expire_uploads(
     let cutoff = now.saturating_sub(max_age_ms);
     let after = EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut st = conn.prepare_cached(
-        "SELECT hash, account_id, size, mime, stored_at FROM blob_upload
+        "SELECT hash, account_id, size, mime, stored_at, received FROM blob_upload
          WHERE stored_at < ?1 AND (?2 = 0 OR (stored_at, hash, account_id) > (?3, ?4, ?5))
          ORDER BY stored_at, hash, account_id LIMIT ?6",
     )?;
-    let stale: Vec<(String, String, i64, String, i64)> = st
+    let stale: Vec<(String, String, i64, String, i64, i64)> = st
         .query_map(
             params![
                 cutoff,
@@ -149,12 +149,23 @@ pub fn expire_uploads(
                 after.as_ref().map(|a| a.2.clone()).unwrap_or_default(),
                 EXPIRY_MAX as i64
             ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )?
         .collect::<Result<_, _>>()?;
-    for (hash, account, size, mime, _) in &stale {
+    for (hash, account, size, mime, _, received) in &stale {
         let dest = sharded(&cfg.blob_dir(), hash);
-        if dest.metadata().is_ok_and(|m| m.len() == (*size).max(0) as u64) {
+        let part = part_for(&dest, account);
+        // A complete `dest` is this account's own renamed part only when every byte was claimed, the
+        // part is gone, and no other account stored the hash. The last is what separates a crash
+        // after this account's rename from a file someone else promoted while this upload sat
+        // unfinished: promoting then would hand over a stranger's bytes that were never sent (review
+        // of the D1 range, finding 1).
+        let stored: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get(0))?;
+        if !stored
+            && !part.exists()
+            && *received == *size
+            && dest.metadata().is_ok_and(|m| m.len() == (*size).max(0) as u64)
+        {
             // the bytes are the stored file: a crash after the rename, not an abandoned upload
             promote(conn, hash, account, *size as u64, mime, now)
                 .map_err(|e| anyhow::anyhow!("blob expiry: {}", e.1))?;
@@ -180,7 +191,7 @@ pub fn expire_uploads(
     let next = if stale.len() < EXPIRY_MAX {
         None
     } else {
-        stale.last().map(|(hash, account, _, _, at)| (*at, hash.clone(), account.clone()))
+        stale.last().map(|(hash, account, _, _, at, _)| (*at, hash.clone(), account.clone()))
     };
     *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = next;
     Ok(stale.len())
@@ -663,6 +674,22 @@ fn claim_chunk(
             return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
         }
         if u.received == u.size && !part.exists() && dest.metadata().is_ok_and(|m| m.len() == u.size) {
+            // The part was renamed by this account - unless another account stored these bytes while
+            // this upload sat unfinished. Then nothing of this upload is left to settle, and
+            // promoting would hand over a file whose bytes were never sent (review of the D1 range,
+            // finding 1). Drop the stale row; the client re-reads and either has the file or proves
+            // it.
+            if let Some(r) = row(&conn, hash)? {
+                conn.execute(
+                    "DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2",
+                    params![hash, me.account_id],
+                )
+                .map_err(internal)?;
+                if !can_read(&conn, &me.account_id, hash, &r.uploader)? {
+                    return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
+                }
+                return Ok((me.account_id, Chunk::Answer(StatusCode::OK.into_response())));
+            }
             // every byte was claimed and the part was renamed, but SQLite was not updated: settle it
             promote(&conn, hash, &me.account_id, u.size, &u.mime, now_ms())?;
             return Ok((me.account_id, Chunk::Answer(StatusCode::OK.into_response())));
@@ -1080,6 +1107,56 @@ mod tests {
         assert_eq!(upload(&fresh), Some(1024), "an upload still in progress is left alone");
         assert_eq!(file(&renamed), Some((4096, true)), "a file that was renamed is promoted, not dropped");
         assert!(done.exists(), "and its bytes stay");
+    }
+
+    /// A stale upload of a hash another account has since stored is not that account's renamed
+    /// part: expiry drops it, and nobody gains access to the stored file (review of the D1 range,
+    /// finding 1).
+    #[test]
+    fn expiry_does_not_promote_a_strangers_file() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        for who in ["a", "b"] {
+            conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person',?1,0)", [who]).unwrap();
+        }
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-expire-stranger-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let now = 10 * 86_400_000;
+        let old = now - UPLOAD_TTL_MS - 1;
+        let hash = format!("{:064x}", 7u32);
+        let size = 4096u64;
+        // Alice claimed one byte of Bob's target a week ago, and nothing of hers is on disk
+        conn.execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+             VALUES (?1,'a',?2,'image/png',1,?3)",
+            rusqlite::params![hash, size as i64, old],
+        )
+        .unwrap();
+        // Bob finished it in the meantime
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, vec![9u8; size as usize]).unwrap();
+        conn.execute(
+            "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+             VALUES (?1,?2,'image/png',?3,'b',?2,1)",
+            rusqlite::params![hash, size as i64, now],
+        )
+        .unwrap();
+
+        assert_eq!(expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS).unwrap(), 1);
+        let holders: i64 = conn
+            .query_row("SELECT count(*) FROM blob_holder WHERE hash = ?1 AND account_id = 'a'", [&hash], |r| r.get(0))
+            .unwrap();
+        assert_eq!(holders, 0, "a stale row cannot prove bytes that were never sent");
+        let uploads: i64 =
+            conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!(uploads, 0, "the stale row is swept");
+        assert!(dest.exists(), "and Bob's file stays");
+        let donor: String =
+            conn.query_row("SELECT uploaded_by FROM blob WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!(donor, "b");
     }
 
     /// D1's second review (finding 4): a row whose part cannot be removed used to sit at the head of
