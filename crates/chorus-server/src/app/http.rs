@@ -417,8 +417,10 @@ async fn device_revoke(
         if id == me.device_id {
             return Err(ApiError(StatusCode::BAD_REQUEST, "bad_request", "this is the device you're using".into()));
         }
+        // ownership of a signed-out device is ownership too (D-352): its account's repeat must be
+        // answered 204, while a stranger gets the same 404 whether the device is active or revoked
         let owner: Option<String> = rusqlite::OptionalExtension::optional(conn.query_row(
-            "SELECT account_id FROM device WHERE id = ?1 AND revoked_at IS NULL",
+            "SELECT account_id FROM device WHERE id = ?1",
             [&id],
             |r| r.get(0),
         ))
@@ -426,7 +428,12 @@ async fn device_revoke(
         if owner.as_deref() != Some(me.account_id.as_str()) {
             return Err(ApiError(StatusCode::NOT_FOUND, "not_found", "no such device".into()));
         }
-        auth::revoke_device(&conn, &id, now_ms(), wipe)?;
+        // The first successful request fixes the revocation time and the wipe choice, and the
+        // session invalidation happens with them in one transaction; a repeat - a lost reply retried
+        // with either choice - commits nothing that changes either (D-352).
+        let t = conn.transaction()?;
+        auth::revoke_device(&t, &id, now_ms(), wipe)?;
+        t.commit()?;
         let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
         typing::disconnect(&conn, &mut peers.by_device, &id, now_ms());
         peers.remove(&id);

@@ -2600,3 +2600,20 @@ the measurements of both kept-seed shapes under the machine-wide lock.
   uploader-or-holder predicate have no dedicated test: the first needs a part to vanish between two
   statements in one writer phase, and the second needs a readable-but-not-held blob (a post's
   visibility) for one request; both are one-line predicates covered by reading.
+
+- Revoking a device is idempotent (D-352, API 2.1). The handler looked the device up with
+  `revoked_at IS NULL`, so a caller that lost the 204 and retried got 404 for its own device, and
+  `auth::revoke_device` overwrote `revoked_at` and `wipe_on_signout` unconditionally. Ownership is
+  now checked without the filter (an unknown id and another account's device - active or revoked -
+  still get one identical `404 not_found`), and the first revocation is decided and committed under
+  the writer in one transaction: `revoke_device` updates only `WHERE revoked_at IS NULL` and returns
+  whether it applied, so a repeat preserves the original `at`, `wipe_at` and wipe choice and still
+  deletes any session (a no-op). Self-revoke and a malformed body stay `400`. Tests in
+  `tests/operator.rs`: `a_lost_revoke_reply_is_retried_without_moving_the_first_choice` (both wipe
+  choices, retried with the opposite, with the renewal's `signed_out.at`/`wipe_at` checked),
+  `a_stranger_gets_the_same_404_whether_or_not_the_device_is_signed_out` (unknown, other account's
+  active and revoked: identical body; a refused probe revokes nothing; self and bad JSON 400) and
+  `concurrent_revokes_settle_on_one_revocation` (eight first requests at once, one verdict, a later
+  repeat cannot move it). The first and third fail on the previous lookup (404 instead of 204); with
+  the lookup fixed but the update left blind, the first fails again (`revoked_at` moved by a
+  millisecond and the wipe choice flipped), so both halves of the contract have a failing parent.

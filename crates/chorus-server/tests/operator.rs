@@ -931,6 +931,157 @@ async fn a_suspended_account_reads_and_exports_but_writes_nothing() {
     s.state.shutdown();
 }
 
+/// D-352: the first successful revoke fixes when the device was signed out and whether it erases at
+/// once. A caller that loses the reply can ask again - even for the other choice - and neither the
+/// time nor the choice moves, including what the device itself learns when it next renews.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_revoke_reply_is_retried_without_moving_the_first_choice() {
+    let s = Server::new(Config::default()).await;
+    let client = reqwest::Client::new();
+    let kept_key = add_device(&s, "alice-kept", ALICE, 91);
+    let wiped_key = add_device(&s, "alice-wiped", ALICE, 92);
+    let revoke = |id: &'static str, wipe: Option<bool>| {
+        let (client, url, token) = (client.clone(), format!("{}/devices/{id}/revoke", s.base), ALICE_TOKEN.to_string());
+        async move {
+            let request = client.post(url).bearer_auth(token);
+            let request = match wipe {
+                Some(w) => request.json(&json!({"wipe": w})),
+                None => request,
+            };
+            let response = request.send().await.unwrap();
+            (response.status().as_u16(), response.text().await.unwrap())
+        }
+    };
+    let state = |id: &str| -> (i64, bool) {
+        s.conn()
+            .query_row("SELECT revoked_at, wipe_on_signout FROM device WHERE id = ?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+    };
+
+    // keep for two days; the reply is lost; the caller restarts and retries asking to wipe at once
+    assert_eq!(revoke("alice-kept", Some(false)).await.0, 204);
+    let (at, wipe) = state("alice-kept");
+    assert!(!wipe);
+    let (code, body) = revoke("alice-kept", Some(true)).await;
+    assert_eq!(code, 204, "{body}");
+    assert_eq!(state("alice-kept"), (at, false), "the first time and choice stand");
+    let (code, body) = signed_in(&client, &s, "alice-kept", &kept_key).await;
+    assert_eq!(code, 403, "{body}");
+    assert_eq!(body["signed_out"], json!({"at": at, "wipe_at": at + 2 * 24 * 3_600_000}));
+
+    // wipe at once; a repeat that asks to keep changes nothing either
+    assert_eq!(revoke("alice-wiped", Some(true)).await.0, 204);
+    let (at, wipe) = state("alice-wiped");
+    assert!(wipe);
+    let (code, body) = revoke("alice-wiped", None).await;
+    assert_eq!(code, 204, "{body}");
+    assert_eq!(state("alice-wiped"), (at, true), "the first choice stands");
+    let (code, body) = signed_in(&client, &s, "alice-wiped", &wiped_key).await;
+    assert_eq!(code, 403, "{body}");
+    assert_eq!(body["signed_out"], json!({"at": at, "wipe_at": at}));
+    s.state.shutdown();
+}
+
+/// D-352 privacy: an unknown id and another account's device - active or already signed out - are
+/// answered identically, so the endpoint cannot be used to probe whether a device exists or has
+/// been revoked. Self-revoke and a malformed body stay 400, and neither probe revokes anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stranger_gets_the_same_404_whether_or_not_the_device_is_signed_out() {
+    let s = Server::new(Config::default()).await;
+    let client = reqwest::Client::new();
+    add_device(&s, "alice-active", ALICE, 93);
+    add_device(&s, "alice-gone", ALICE, 94);
+    add_device(&s, "bob-gone", BOB, 95);
+    let revoke = |token: &'static str, id: &'static str, wipe: Option<bool>| {
+        let (client, url, token) = (client.clone(), format!("{}/devices/{id}/revoke", s.base), token.to_string());
+        async move {
+            let request = client.post(url).bearer_auth(token);
+            let request = match wipe {
+                Some(w) => request.json(&json!({"wipe": w})),
+                None => request,
+            };
+            let response = request.send().await.unwrap();
+            (response.status().as_u16(), response.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    assert_eq!(revoke(BOB_TOKEN, "bob-gone", None).await.0, 204);
+    assert_eq!(revoke(ALICE_TOKEN, "alice-gone", None).await.0, 204);
+
+    let not_found = json!({"error": {"code": "not_found", "message": "no such device", "retry": false}});
+    for probe in [
+        revoke(BOB_TOKEN, "alice-active", Some(true)).await, // another account, still active
+        revoke(BOB_TOKEN, "alice-gone", None).await,         // another account, signed out
+        revoke(BOB_TOKEN, "no-such-device", None).await,     // unknown
+    ] {
+        assert_eq!(probe, (404, not_found.clone()), "every stranger gets the same answer");
+    }
+    let active: Option<i64> =
+        s.conn().query_row("SELECT revoked_at FROM device WHERE id = 'alice-active'", [], |r| r.get(0)).unwrap();
+    assert!(active.is_none(), "a refused probe revokes nothing");
+
+    assert_eq!(revoke(ALICE_TOKEN, "alice-device", None).await.0, 400, "not the device you're on");
+    let malformed = client
+        .post(format!("{}/devices/alice-active/revoke", s.base))
+        .bearer_auth(ALICE_TOKEN)
+        .header("content-type", "application/json")
+        .body("{")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), 400, "a bad body is still a bad request");
+    s.state.shutdown();
+}
+
+/// D-352 under the writer: eight first requests at once - the choice alternating - all answer 204,
+/// agree on one revocation, and a later repeat cannot move it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_revokes_settle_on_one_revocation() {
+    let s = Server::new(Config::default()).await;
+    let client = reqwest::Client::new();
+    let key = add_device(&s, "alice-slow", ALICE, 96);
+    let mut tasks = Vec::new();
+    for n in 0..8 {
+        let (client, url, token) =
+            (client.clone(), format!("{}/devices/alice-slow/revoke", s.base), ALICE_TOKEN.to_string());
+        tasks.push(tokio::spawn(async move {
+            let response = client.post(url).bearer_auth(token).json(&json!({"wipe": n % 2 == 1})).send().await.unwrap();
+            response.status().as_u16()
+        }));
+    }
+    for task in tasks {
+        assert_eq!(task.await.unwrap(), 204, "every request succeeds, whichever won");
+    }
+    let (at, wipe) = s
+        .conn()
+        .query_row("SELECT revoked_at, wipe_on_signout FROM device WHERE id = 'alice-slow'", [], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?))
+        })
+        .unwrap();
+    let opposite = json!({"wipe": !wipe});
+    let again = client
+        .post(format!("{}/devices/alice-slow/revoke", s.base))
+        .bearer_auth(ALICE_TOKEN)
+        .json(&opposite)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 204);
+    let settled: (i64, bool) = s
+        .conn()
+        .query_row("SELECT revoked_at, wipe_on_signout FROM device WHERE id = 'alice-slow'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(settled, (at, wipe), "one time and one choice, for good");
+    let (code, body) = signed_in(&client, &s, "alice-slow", &key).await;
+    assert_eq!(code, 403, "{body}");
+    let keep = 2 * 24 * 3_600_000;
+    assert_eq!(body["signed_out"], json!({"at": at, "wipe_at": if wipe { at } else { at + keep }}));
+    s.state.shutdown();
+}
+
 /// G3 (the reviewer's finding 1): an unauthenticated sign-in reveals nothing about the account —
 /// not whether it is suspended, and not whether it is quiet. A caller who holds neither the
 /// device's key nor its nonce is answered exactly as one probing a quiet account, and neither

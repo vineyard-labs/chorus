@@ -488,14 +488,16 @@ pub fn device_active(conn: &Connection, device_id: &str) -> bool {
 }
 
 /// Sign a device out; `wipe` asks it to erase its copy at once rather than after
-/// [`SIGNED_OUT_KEEP_MS`] (D-152).
-pub fn revoke_device(conn: &Connection, device_id: &str, now: i64, wipe: bool) -> anyhow::Result<()> {
-    conn.execute(
-        "UPDATE device SET revoked_at = ?2, wipe_on_signout = ?3 WHERE id = ?1",
+/// [`SIGNED_OUT_KEEP_MS`] (D-152). Only the first call fixes the time and the choice: a repeat
+/// leaves both as they were and answers `false` (D-352), so a retried request cannot move the
+/// moment a device was signed out or rewrite what it is told to do when it renews.
+pub fn revoke_device(conn: &Connection, device_id: &str, now: i64, wipe: bool) -> anyhow::Result<bool> {
+    let first = conn.execute(
+        "UPDATE device SET revoked_at = ?2, wipe_on_signout = ?3 WHERE id = ?1 AND revoked_at IS NULL",
         params![device_id, now, wipe],
     )?;
     conn.execute("DELETE FROM session WHERE device_id = ?1", [device_id])?;
-    Ok(())
+    Ok(first > 0)
 }
 
 #[cfg(test)]
