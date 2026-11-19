@@ -2528,3 +2528,21 @@ the reference (the differential test compares its frames too).
 
 Next numbered step: narrowing the digest invalidation, then the reviews left over from step 2 and
 the measurements of both kept-seed shapes under the machine-wide lock.
+
+- HEAD reads this account's own upload first, and owes the same checks as the last PUT (review of the
+  D1 range, finding 2). `head_lookup` looked at the stored `blob` before the caller's `blob_upload`,
+  unlike `claim_chunk`: when another account promoted the same hash while this upload ran, a readable
+  file made HEAD answer 200 and the client dropped the upload, leaving her row and part holding
+  quota and one of the 16 open-upload slots until expiry; an unreadable one answered 404 and hid the
+  bytes she still had on disk. HEAD now resumes her own part first (206 with the on-disk offset),
+  and when nothing is on disk it drops the dead row and answers 200 if she may read the stored file,
+  else 404. Promoting a complete part also owes `fits_uploading` (`Some(hash)`, as `settle_chunk`
+  does) and refuses a suspended account's resume (404, so the PUT that follows gives the reason and
+  the client sets the file aside). A rename whose part vanished meanwhile answers 404, not 500. The
+  expiry sweep now takes the open-upload set and skips any row a request is writing, so a HEAD or a
+  final PUT cannot have its part removed mid-hash. Tests:
+  `tests/operator.rs::head_resumes_the_callers_own_upload_over_another_accounts_file` (206 at her two
+  bytes, not 404), `::a_stale_upload_row_with_no_part_is_cleared_on_head` (row gone),
+  `::head_does_not_promote_a_full_part_over_quota` (507, nothing stored, part and row dropped) and
+  `blobs::tests::expiry_leaves_an_upload_a_request_is_writing`; the first three fail on the previous
+  HEAD (404, row kept, 200).

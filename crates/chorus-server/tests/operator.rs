@@ -366,7 +366,14 @@ async fn a_continuation_renews_an_uploads_expiry() {
     s.conn().execute("UPDATE blob_upload SET stored_at = ?2 WHERE hash = ?1", params![name, old]).unwrap();
     assert_eq!(send(step).await.status(), 202, "the second chunk arrives long after the first");
 
-    let swept = blobs::expire_uploads(&s.conn(), &s.state.cfg, chorus_server::now_ms(), blobs::UPLOAD_TTL_MS).unwrap();
+    let swept = blobs::expire_uploads(
+        &s.conn(),
+        &s.state.cfg,
+        chorus_server::now_ms(),
+        blobs::UPLOAD_TTL_MS,
+        &std::sync::Mutex::new(std::collections::HashSet::new()),
+    )
+    .unwrap();
     assert_eq!(swept, 0, "the last chunk renewed the clock");
     let rows: i64 =
         s.conn().query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&name], |r| r.get(0)).unwrap();
@@ -470,6 +477,100 @@ async fn an_unfinished_upload_is_per_account() {
     s.state.shutdown();
 }
 
+/// A file another account stored while this upload ran does not hide the uploader's own bytes: HEAD
+/// resumes her part, which `claim_chunk` would also do, instead of answering 404 and stranding the
+/// row and part as a reservation (review of the D1 range, finding 2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn head_resumes_the_callers_own_upload_over_another_accounts_file() {
+    let s = Server::new(quota_config(0)).await;
+    let client = reqwest::Client::new();
+    let bytes = content(8192);
+    let name = hash(&bytes);
+    assert_eq!(upload(&client, &s.base, BOB_TOKEN, &bytes).await.status(), 201, "Bob has the file");
+    let part = s.state.cfg.blob_dir().join(&name[..2]).join(&name[2..4]).join(format!("{name}.alice.part"));
+    std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+    std::fs::write(&part, &bytes[..2]).unwrap();
+    s.conn()
+        .execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+             VALUES (?1,'alice',?2,'application/octet-stream',2,0)",
+            params![name, bytes.len() as i64],
+        )
+        .unwrap();
+
+    let head = client.head(format!("{}/blobs/{name}", s.base)).bearer_auth(ALICE_TOKEN).send().await.unwrap();
+    assert_eq!(head.status(), 206, "her own upload is what she resumes");
+    assert_eq!(
+        head.headers().get("upload-offset").and_then(|v| v.to_str().ok()),
+        Some("2"),
+        "the two bytes that are on disk, not 0 and not the end"
+    );
+    let rows: i64 = s
+        .conn()
+        .query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1 AND account_id = 'alice'", [&name], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1, "her upload is still hers to finish");
+    s.state.shutdown();
+}
+
+/// A row with nothing on disk cannot be resumed. HEAD drops it - it holds quota and an open-upload
+/// slot - and answers 404, so the client starts again (review of the D1 range, finding 2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_upload_row_with_no_part_is_cleared_on_head() {
+    let s = Server::new(quota_config(0)).await;
+    let client = reqwest::Client::new();
+    let bytes = content(4096);
+    let name = hash(&bytes);
+    assert_eq!(upload(&client, &s.base, BOB_TOKEN, &bytes).await.status(), 201);
+    // what a crash after claiming the final chunk leaves, with no part at all
+    s.conn()
+        .execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+             VALUES (?1,'alice',?2,'application/octet-stream',?2,0)",
+            params![name, bytes.len() as i64],
+        )
+        .unwrap();
+
+    let head = client.head(format!("{}/blobs/{name}", s.base)).bearer_auth(ALICE_TOKEN).send().await.unwrap();
+    assert_eq!(head.status(), 404, "nothing of hers to resume, and she cannot read Bob's file");
+    let rows: i64 =
+        s.conn().query_row("SELECT count(*) FROM blob_upload WHERE account_id = 'alice'", [], |r| r.get(0)).unwrap();
+    assert_eq!(rows, 0, "the dead row no longer holds quota or a slot");
+    s.state.shutdown();
+}
+
+/// HEAD promotes a complete part, so it owes the same final quota check as the last PUT: a quota
+/// lowered while the upload ran must refuse it, not store it over the limit (review of the D1
+/// range, finding 2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn head_does_not_promote_a_full_part_over_quota() {
+    let s = Server::new(quota_config(0)).await;
+    let client = reqwest::Client::new();
+    let bytes = content(8192);
+    let name = hash(&bytes);
+    let part = s.state.cfg.blob_dir().join(&name[..2]).join(&name[2..4]).join(format!("{name}.alice.part"));
+    std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+    std::fs::write(&part, &bytes).unwrap();
+    s.conn()
+        .execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+             VALUES (?1,'alice',?2,'application/octet-stream',?2,0)",
+            params![name, bytes.len() as i64],
+        )
+        .unwrap();
+    accounts::set_quota(&s.conn(), ALICE, Some(4096), chorus_server::now_ms()).unwrap();
+
+    let head = client.head(format!("{}/blobs/{name}", s.base)).bearer_auth(ALICE_TOKEN).send().await.unwrap();
+    assert_eq!(head.status(), 507, "over the limit now");
+    let stored: i64 = s.conn().query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&name], |r| r.get(0)).unwrap();
+    assert_eq!(stored, 0, "nothing was promoted");
+    let rows: i64 =
+        s.conn().query_row("SELECT count(*) FROM blob_upload WHERE account_id = 'alice'", [], |r| r.get(0)).unwrap();
+    assert_eq!(rows, 0, "and the refused upload is dropped, as the last PUT does");
+    assert!(!part.exists(), "its bytes with it");
+    s.state.shutdown();
+}
+
 /// A stale `blob_upload` row of one account must not finish a file another account stored: the bytes
 /// on disk are not the retryer's, and the old crash-completion branch promoted her without hashing
 /// them (review of the D1 range, finding 1).
@@ -532,7 +633,14 @@ async fn an_abandoned_upload_whose_part_cannot_be_removed_is_retried() {
     std::fs::remove_file(&part).unwrap();
     std::fs::create_dir(&part).unwrap();
     std::fs::write(part.join("held"), b"still here").unwrap();
-    let swept = blobs::expire_uploads(&s.conn(), &s.state.cfg, chorus_server::now_ms(), blobs::UPLOAD_TTL_MS).unwrap();
+    let swept = blobs::expire_uploads(
+        &s.conn(),
+        &s.state.cfg,
+        chorus_server::now_ms(),
+        blobs::UPLOAD_TTL_MS,
+        &std::sync::Mutex::new(std::collections::HashSet::new()),
+    )
+    .unwrap();
     assert_eq!(swept, 1, "the row was looked at");
     let rows: i64 =
         s.conn().query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&name], |r| r.get(0)).unwrap();
@@ -543,7 +651,14 @@ async fn an_abandoned_upload_whose_part_cannot_be_removed_is_retried() {
     // released: the next sweep removes the file and the row
     std::fs::remove_dir_all(&part).unwrap();
     std::fs::write(&part, content(4096)).unwrap();
-    let swept = blobs::expire_uploads(&s.conn(), &s.state.cfg, chorus_server::now_ms(), blobs::UPLOAD_TTL_MS).unwrap();
+    let swept = blobs::expire_uploads(
+        &s.conn(),
+        &s.state.cfg,
+        chorus_server::now_ms(),
+        blobs::UPLOAD_TTL_MS,
+        &std::sync::Mutex::new(std::collections::HashSet::new()),
+    )
+    .unwrap();
     assert_eq!(swept, 1);
     assert!(!part.exists(), "the part file is gone");
     let rows: i64 =

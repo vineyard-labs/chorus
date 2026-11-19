@@ -83,9 +83,13 @@ fn run_notifier(state: AppState) {
                     use std::sync::atomic::Ordering;
                     if now / 60_000 != LAST_SWEEP.load(Ordering::Relaxed) / 60_000 {
                         LAST_SWEEP.store(now, Ordering::Relaxed);
-                        if let Err(e) =
-                            crate::blobs::expire_uploads(&conn, &state.cfg, now, crate::blobs::UPLOAD_TTL_MS)
-                        {
+                        if let Err(e) = crate::blobs::expire_uploads(
+                            &conn,
+                            &state.cfg,
+                            now,
+                            crate::blobs::UPLOAD_TTL_MS,
+                            &state.open_uploads,
+                        ) {
                             tracing::error!(error = %e, "upload expiry failed");
                         }
                     }

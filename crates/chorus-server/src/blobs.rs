@@ -130,6 +130,7 @@ pub fn expire_uploads(
     cfg: &crate::config::Config,
     now: i64,
     max_age_ms: i64,
+    open: &std::sync::Mutex<std::collections::HashSet<(String, String)>>,
 ) -> anyhow::Result<usize> {
     const EXPIRY_MAX: usize = 200;
     let cutoff = now.saturating_sub(max_age_ms);
@@ -152,6 +153,16 @@ pub fn expire_uploads(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )?
         .collect::<Result<_, _>>()?;
+    // a request already writing one of these is finishing or dropping it itself: sweeping its part
+    // out from under the hash of a HEAD or a final PUT would earn a 500 (review of the D1 range,
+    // finding 2)
+    let stale: Vec<(String, String, i64, String, i64, i64)> = stale
+        .into_iter()
+        .filter(|(hash, account, _, _, _, _)| {
+            let open = open.lock().unwrap_or_else(|e| e.into_inner());
+            !open.contains(&(hash.clone(), account.clone()))
+        })
+        .collect();
     for (hash, account, size, mime, _, received) in &stale {
         let dest = sharded(&cfg.blob_dir(), hash);
         let part = part_for(&dest, account);
@@ -474,6 +485,56 @@ fn head_lookup(s: &AppState, hash: &str, h: &HeaderMap) -> Result<HeadStep, Blob
     let dest = path(s, hash)?;
     let conn = s.db.write(crate::metrics::current_class());
     let me = authenticate(s, &conn, h)?;
+    // This account's own upload comes first, as in `claim_chunk`: a file another account promoted
+    // while it ran must not hide the bytes this account still has on disk, nor leave its row and
+    // part behind as a reservation nothing resumes (review of the D1 range, finding 2).
+    if let Some(u) = upload_row(&conn, hash, &me.account_id)? {
+        if crate::accounts::suspended(&conn, &me.account_id).map_err(internal)? {
+            // a suspended account writes nothing, and resuming an upload is a write. Answer as if
+            // there were nothing to resume; the PUT that follows carries the reason and the client
+            // sets the file aside (D-167).
+            return Ok(HeadStep::Answer(StatusCode::NOT_FOUND.into_response()));
+        }
+        let part = part_for(&dest, &me.account_id);
+        // the bytes on disk are the truth: a crash between claiming a chunk and writing it leaves
+        // the row ahead of the file, and a HEAD that repeated the row's number would skip the tail
+        let on_disk = part.metadata().map(|m| m.len()).unwrap_or(0).min(u.size);
+        if on_disk != u.received {
+            conn.execute(
+                "UPDATE blob_upload SET received = ?3 WHERE hash = ?1 AND account_id = ?2",
+                params![hash, me.account_id, on_disk as i64],
+            )
+            .map_err(internal)?;
+        }
+        if on_disk == u.size {
+            // every byte is on disk but nothing was promoted (a crash after the final write, before
+            // the rename or the settle): hash it off the writer and finish it. The claim keeps a
+            // concurrent restart from rewriting the part while it is hashed.
+            let Some(claim) = s.claim_upload(hash, &me.account_id) else {
+                return Ok(HeadStep::Answer((StatusCode::PARTIAL_CONTENT, [("upload-offset", "0")]).into_response()));
+            };
+            return Ok(HeadStep::Verify { account: me.account_id.clone(), size: u.size, mime: u.mime.clone(), claim });
+        }
+        if part.is_file() && on_disk > 0 {
+            return Ok(HeadStep::Answer(
+                (StatusCode::PARTIAL_CONTENT, [("upload-offset", on_disk.to_string())]).into_response(),
+            ));
+        }
+        // nothing on disk to resume: the row is stale (its part was never written, or somebody
+        // removed it). Drop it - it holds quota and one of the account's open-upload slots - and
+        // answer with the stored file when this account may read it, else let the client start over.
+        conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, me.account_id])
+            .map_err(internal)?;
+        if let Some(r) = row(&conn, hash)?
+            && can_read(&conn, &me.account_id, hash, &r.uploader)?
+            && dest.is_file()
+        {
+            return Ok(HeadStep::Answer(
+                (StatusCode::OK, [(header::CONTENT_LENGTH, r.size.to_string())]).into_response(),
+            ));
+        }
+        return Ok(HeadStep::Answer(StatusCode::NOT_FOUND.into_response()));
+    }
     if let Some(r) = row(&conn, hash)? {
         if !can_read(&conn, &me.account_id, hash, &r.uploader)? {
             // part way through sending the bytes of someone else's file (`prove`): resume like any
@@ -499,37 +560,7 @@ fn head_lookup(s: &AppState, hash: &str, h: &HeaderMap) -> Result<HeadStep, Blob
         }
         return Ok(HeadStep::Answer(StatusCode::NOT_FOUND.into_response()));
     }
-    // no stored file yet: only this account's own upload is visible to it (finding 3)
-    let Some(u) = upload_row(&conn, hash, &me.account_id)? else {
-        return Ok(HeadStep::Answer(StatusCode::NOT_FOUND.into_response()));
-    };
-    let part = part_for(&dest, &me.account_id);
-    // the bytes on disk are the truth: a crash between claiming a chunk and writing it leaves the
-    // row ahead of the file, and a HEAD that repeated the row's number would skip the missing tail
-    let on_disk = part.metadata().map(|m| m.len()).unwrap_or(0).min(u.size);
-    if on_disk != u.received {
-        conn.execute(
-            "UPDATE blob_upload SET received = ?3 WHERE hash = ?1 AND account_id = ?2",
-            params![hash, me.account_id, on_disk as i64],
-        )
-        .map_err(internal)?;
-    }
-    if !part.is_file() {
-        return Ok(HeadStep::Answer(StatusCode::NOT_FOUND.into_response()));
-    }
-    if on_disk < u.size {
-        return Ok(HeadStep::Answer(
-            (StatusCode::PARTIAL_CONTENT, [("upload-offset", on_disk.to_string())]).into_response(),
-        ));
-    }
-    // every byte is on disk but nothing was promoted (a crash after the final write, before the
-    // rename or the settle). Answering 206 with the end as the offset made a client stop and drop
-    // the file; the claim keeps a concurrent restart from rewriting the part while it is hashed.
-    let Some(claim) = s.claim_upload(hash, &me.account_id) else {
-        // another request is writing it: start again, which truncates and verifies
-        return Ok(HeadStep::Answer((StatusCode::PARTIAL_CONTENT, [("upload-offset", "0")]).into_response()));
-    };
-    Ok(HeadStep::Verify { account: me.account_id.clone(), size: u.size, mime: u.mime.clone(), claim })
+    Ok(HeadStep::Answer(StatusCode::NOT_FOUND.into_response()))
 }
 
 /// Phase 3 of a HEAD, on the writer with the claim held: rename the verified part into place (or
@@ -554,11 +585,26 @@ fn head_settle(
             .map_err(internal)?;
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
+    // the same final check as the last PUT (D-167): a quota lowered while this upload ran, or
+    // another upload that finished first, must not be exceeded by a HEAD (review of the D1 range,
+    // finding 2)
+    if !crate::accounts::fits_uploading(&conn, &s.cfg, account, size, Some(hash)).map_err(internal)? {
+        let _ = fs::remove_file(&part);
+        conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+            .map_err(internal)?;
+        return Err(quota());
+    }
     if dest.exists() {
         // another account promoted the same bytes while this upload sat unfinished
         let _ = fs::remove_file(&part);
-    } else {
-        fs::rename(&part, &dest).map_err(internal)?;
+    } else if let Err(e) = fs::rename(&part, &dest) {
+        conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+            .map_err(internal)?;
+        if e.kind() == std::io::ErrorKind::NotFound {
+            // a cancelled request or the sweep took it: the next request starts again
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        }
+        return Err(internal(e));
     }
     promote(&conn, hash, account, size, mime, now_ms())?;
     Ok((StatusCode::OK, [(header::CONTENT_LENGTH, size.to_string())]).into_response())
@@ -1086,7 +1132,7 @@ mod tests {
         std::fs::create_dir_all(done.parent().unwrap()).unwrap();
         std::fs::write(&done, vec![9u8; 4096]).unwrap();
 
-        let dropped = expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS).unwrap();
+        let dropped = expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
         assert_eq!(dropped, 2, "the stale one and the renamed one");
         let upload = |hash: &str| -> Option<u64> {
             conn.query_row("SELECT received FROM blob_upload WHERE hash = ?1", [hash], |r| {
@@ -1107,6 +1153,47 @@ mod tests {
         assert_eq!(upload(&fresh), Some(1024), "an upload still in progress is left alone");
         assert_eq!(file(&renamed), Some((4096, true)), "a file that was renamed is promoted, not dropped");
         assert!(done.exists(), "and its bytes stay");
+    }
+
+    /// The uploads a request is writing: expiry leaves a key in this set alone.
+    fn open_set() -> std::sync::Mutex<std::collections::HashSet<(String, String)>> {
+        std::sync::Mutex::new(std::collections::HashSet::new())
+    }
+
+    /// An upload a request is writing is not swept out from under it (review of the D1 range,
+    /// finding 2): its part may be mid-hash, and removing it would answer 500.
+    #[test]
+    fn expiry_leaves_an_upload_a_request_is_writing() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-expire-open-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let now = 10 * 86_400_000;
+        let old = now - UPLOAD_TTL_MS - 1;
+        let hash = format!("{:064x}", 11u32);
+        conn.execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+             VALUES (?1,'a',8,'image/png',8,?2)",
+            rusqlite::params![hash, old],
+        )
+        .unwrap();
+        let part = sharded(&cfg.blob_dir(), &hash).with_extension("a.part");
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::fs::write(&part, vec![1u8; 8]).unwrap();
+
+        let open = std::sync::Mutex::new(std::collections::HashSet::from([(hash.clone(), "a".to_string())]));
+        assert_eq!(expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open).unwrap(), 0, "in flight: left alone");
+        let rows: i64 =
+            conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1);
+        assert!(part.exists(), "the part a request is writing stays");
+        // once nothing claims it, the next sweep takes it
+        assert_eq!(expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap(), 1);
+        assert!(!part.exists());
+        *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// A stale upload of a hash another account has since stored is not that account's renamed
@@ -1145,7 +1232,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS).unwrap(), 1);
+        assert_eq!(expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap(), 1);
         let holders: i64 = conn
             .query_row("SELECT count(*) FROM blob_holder WHERE hash = ?1 AND account_id = 'a'", [&hash], |r| r.get(0))
             .unwrap();
@@ -1195,10 +1282,18 @@ mod tests {
         let victim_part = sharded(&cfg.blob_dir(), &victim).with_extension("a.part");
         std::fs::write(&victim_part, vec![1u8; 8]).unwrap();
 
-        assert_eq!(expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS).unwrap(), 200, "the stuck head");
-        assert_eq!(expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS).unwrap(), 1, "the row behind them is reached");
+        assert_eq!(expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap(), 200, "the stuck head");
+        assert_eq!(
+            expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap(),
+            1,
+            "the row behind them is reached"
+        );
         assert!(!victim_part.exists(), "and swept");
-        assert_eq!(expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS).unwrap(), 200, "the pass after it starts over");
+        assert_eq!(
+            expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap(),
+            200,
+            "the pass after it starts over"
+        );
         // leave the process-wide cursor clean for the other tests in this binary
         *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
