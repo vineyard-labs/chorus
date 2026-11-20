@@ -353,7 +353,14 @@ mod tests {
     const KEY: [u8; 32] = [0x11; 32];
 
     fn parts<'a>(kind: &'a str, scope: &'a str, entity: Option<&'a str>, payload: &'a Value) -> OpParts<'a> {
-        OpParts { kind, scope: Some(scope), entity_id: entity, account_id: Some("acc"), payload }
+        OpParts {
+            kind,
+            scope: Some(scope),
+            entity_id: entity,
+            account_id: Some("acc"),
+            event_id: Some("op_1"),
+            payload,
+        }
     }
 
     /// Seal every slot under one key, with nonces derived from the slot's position (§3.2: the
@@ -656,6 +663,7 @@ mod tests {
                 scope: Some("space:s1"),
                 entity_id: Some("m1"),
                 account_id: account,
+                event_id: Some("op_1"),
                 payload: &payload,
             };
             let err = plan(op, None).unwrap_err();
@@ -668,6 +676,7 @@ mod tests {
             scope: Some("space:s1"),
             entity_id: Some("m1"),
             account_id: Some("acc"),
+            event_id: Some("op_1"),
             payload: &payload,
         };
         let slots = plan(op, None).unwrap();
@@ -680,6 +689,7 @@ mod tests {
                 scope: Some("space:s1"),
                 entity_id: Some("m1"),
                 account_id: Some("acc"),
+                event_id: Some("op_1"),
                 payload: &sealed,
             },
             None,

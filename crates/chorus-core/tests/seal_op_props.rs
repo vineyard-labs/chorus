@@ -433,7 +433,14 @@ fn created_for(kind: &str) -> Option<Value> {
 }
 
 fn round_trip(kind: &str, payload: &Value) {
-    let parts = OpParts { kind, scope: Some("space:s1"), entity_id: Some("ent1"), account_id: Some("acc"), payload };
+    let parts = OpParts {
+        kind,
+        scope: Some("space:s1"),
+        entity_id: Some("ent1"),
+        account_id: Some("acc"),
+        event_id: Some("op_1"),
+        payload,
+    };
     // an edit binds the creating op's values and account, not its own (§3.3)
     let created = created_for(kind);
     let creator = created.as_ref().map(|c| Created { account_id: "acc_creator", payload: c });
@@ -443,7 +450,14 @@ fn round_trip(kind: &str, payload: &Value) {
     assert!(failures.is_empty(), "{kind}: check: {failures:?}\n{sealed}");
     // the sealed op classifies to the same paths (nothing dropped, nothing new)
     let again = plan(
-        OpParts { kind, scope: Some("space:s1"), entity_id: Some("ent1"), account_id: Some("acc"), payload: &sealed },
+        OpParts {
+            kind,
+            scope: Some("space:s1"),
+            entity_id: Some("ent1"),
+            account_id: Some("acc"),
+            event_id: Some("op_1"),
+            payload: &sealed,
+        },
         creator,
     )
     .unwrap_or_else(|e| panic!("{kind}: plan of the sealed op: {e}"));
@@ -453,7 +467,14 @@ fn round_trip(kind: &str, payload: &Value) {
     // every value opens with the key its rule names
     let resolve = |rule: KeyRule, _field: Option<&'static str>, _kids: &[[u8; 16]]| vec![key(rule)];
     let opened = open(
-        OpParts { kind, scope: Some("space:s1"), entity_id: Some("ent1"), account_id: Some("acc"), payload: &sealed },
+        OpParts {
+            kind,
+            scope: Some("space:s1"),
+            entity_id: Some("ent1"),
+            account_id: Some("acc"),
+            event_id: Some("op_1"),
+            payload: &sealed,
+        },
         creator,
         resolve,
     )
@@ -573,7 +594,14 @@ fn a_sealed_feed_tree_opens_at_any_depth() {
 /// The op that plans or opens an op needs only the identity parts; the property test uses the same
 /// helper for one-off payloads.
 fn parts_of<'a>(kind: &'a str, payload: &'a Value) -> OpParts<'a> {
-    OpParts { kind, scope: Some("space:s1"), entity_id: Some("ent1"), account_id: Some("acc"), payload }
+    OpParts {
+        kind,
+        scope: Some("space:s1"),
+        entity_id: Some("ent1"),
+        account_id: Some("acc"),
+        event_id: Some("op_1"),
+        payload,
+    }
 }
 
 /// Astra b3-1 through the JSON entry point: a local op has no account until ingest stamps one, so
@@ -668,6 +696,7 @@ fn the_generator_produces_sealed_paths() {
         scope: Some("space:s1"),
         entity_id: Some("m1"),
         account_id: Some("a"),
+        event_id: Some("op_1"),
         payload: &payload,
     };
     let slots = plan(parts, None).unwrap();

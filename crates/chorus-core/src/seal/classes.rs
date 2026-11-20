@@ -1212,13 +1212,16 @@ impl OwnedCoordinates {
 }
 
 /// The identity parts of an op that decide where a sealed value lives. The HLC, device and times
-/// do not, so a caller may leave them out.
+/// do not, so a caller may leave them out; the op's own id does matter for a front note, which
+/// lives in the history entry the op writes (§3.3, `front_history.rs`).
 #[derive(Clone, Copy, Debug)]
 pub struct OpParts<'a> {
     pub kind: &'a str,
     pub scope: Option<&'a str>,
     pub entity_id: Option<&'a str>,
     pub account_id: Option<&'a str>,
+    /// The op's own id: the history entry id for a front's note, and nothing else here.
+    pub event_id: Option<&'a str>,
     pub payload: &'a Value,
 }
 
@@ -1242,6 +1245,20 @@ pub fn coordinates(op: OpParts<'_>, path: &str) -> Result<OwnedCoordinates, Stri
 
     // §3.3's special rows, then the catalogue's table keyed by the entity id (what model.rs does)
     let (table, row): (&'static str, String) = match op.kind {
+        // §3.3, `front_history.rs`: a front's note lives in the folded history entry, keyed by the
+        // op that wrote it. Two switches on one named front share the front id but are different
+        // entries, and an amendment belongs to the entry it amends.
+        "front.switch" | "front.add" | "front.remove" | "front.update" | "front.change" | "front.amend"
+            if path == "note" =>
+        {
+            let amends = op.kind == "front.amend" || field("action").as_deref() == Some("amend");
+            let row = if amends {
+                required("target_op_id")?
+            } else {
+                op.event_id.map(str::to_string).ok_or_else(|| format!("{}: a note binds the op's own id", op.kind))?
+            };
+            ("front_history", row)
+        }
         // §4.5: one card per (space or none, subject)
         "card.set" => (
             "card",
@@ -2253,6 +2270,88 @@ mod tests {
         assert_eq!(without, with);
     }
 
+    /// Astra b3-6: a front's note lives in the folded history entry, which is keyed by the op that
+    /// wrote it (`front_history.rs`: `HistoryRow.id = e.id`). Two switches on one named front share
+    /// the front id, so binding the entity made their notes authenticate each other; an amendment
+    /// belongs to the entry it amends.
+    #[test]
+    fn front_notes_bind_the_history_entry() {
+        let change = |id: &'static str, note: &str| {
+            let payload = json!({"action":"switch","entries":[{"subject_type":"member","subject_id":"m1","level":1,"is_primary":true,"position":0}],"note":note});
+            (id, payload)
+        };
+        let (id1, payload1) = change("chg_1", "first");
+        let (id2, payload2) = change("chg_2", "second");
+        let coords = |id: &str, payload: &Value| {
+            coordinates(
+                OpParts {
+                    kind: "front.change",
+                    scope: Some("account:acc"),
+                    entity_id: Some("frt_named"),
+                    account_id: Some("acc"),
+                    event_id: Some(id),
+                    payload,
+                },
+                "note",
+            )
+            .unwrap()
+        };
+        let one = coords(id1, &payload1);
+        let two = coords(id2, &payload2);
+        assert_eq!(one.table, "front_history");
+        assert_eq!(one.row, "chg_1");
+        assert_eq!(two.row, "chg_2");
+        let ad = |c: &OwnedCoordinates| ad::ad::<&str, &str>(&c.borrow(), &[]).unwrap();
+        assert_ne!(ad(&one), ad(&two), "two entries on one front must not share associated data");
+        // an amendment binds the entry it amends, so its AD is the amended entry's
+        let amend = json!({"action":"amend","target_op_id":"chg_1","note":"fixed"});
+        let amended = coords("chg_3", &amend);
+        assert_eq!(amended.row, "chg_1");
+        assert_eq!(ad(&amended), ad(&one));
+        // the legacy switch/amend pair: the writer's entity id is not the op id
+        let switch_payload = json!({"entries":[{"subject_type":"member","subject_id":"m1","level":1,"is_primary":true,"position":0}],"note":"first"});
+        let legacy = coordinates(
+            OpParts {
+                kind: "front.switch",
+                scope: Some("account:acc"),
+                entity_id: Some("sw_entity"),
+                account_id: Some("acc"),
+                event_id: Some("sw_op"),
+                payload: &switch_payload,
+            },
+            "note",
+        )
+        .unwrap();
+        assert_eq!(legacy.row, "sw_op");
+        let legacy_amend = coordinates(
+            OpParts {
+                kind: "front.amend",
+                scope: Some("account:acc"),
+                entity_id: Some("sw_entity"),
+                account_id: Some("acc"),
+                event_id: Some("am_op"),
+                payload: &json!({"target_op_id":"sw_op","note":"fixed"}),
+            },
+            "note",
+        )
+        .unwrap();
+        assert_eq!(legacy_amend.row, "sw_op");
+        assert_eq!(ad(&legacy_amend), ad(&legacy));
+        // an op that does not know its own id cannot plan a note
+        let no_id = coordinates(
+            OpParts {
+                kind: "front.change",
+                scope: Some("account:acc"),
+                entity_id: Some("frt_named"),
+                account_id: Some("acc"),
+                event_id: None,
+                payload: &payload1,
+            },
+            "note",
+        );
+        assert!(no_id.is_err());
+    }
+
     #[test]
     fn a_message_quote_classifies_its_parts_apart() {
         let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"look","entities":[],
@@ -2814,7 +2913,14 @@ mod tests {
         account: &'a str,
         payload: &'a Value,
     ) -> OpParts<'a> {
-        OpParts { kind, scope: Some(scope), entity_id: entity, account_id: Some(account), payload }
+        OpParts {
+            kind,
+            scope: Some(scope),
+            entity_id: entity,
+            account_id: Some(account),
+            event_id: Some("op_1"),
+            payload,
+        }
     }
 
     /// §3.3: the table is the projection's, the row key is `model`'s, and the special rows are the
@@ -2855,10 +2961,10 @@ mod tests {
         let here = coordinates(parts("front.layer", "account:acc", None, "acc", &layer), "name").unwrap();
         assert_eq!((here.table, here.row.as_str()), ("front_layer", "quiet"));
 
-        // a legacy amend's note lands on the switch it amends
+        // a legacy amend's note lands on the history entry it amends
         let amend = json!({"target_op_id":"op_5","note":"fixed"});
         let here = coordinates(parts("front.amend", "account:acc", Some("op_new"), "acc", &amend), "note").unwrap();
-        assert_eq!((here.table, here.row.as_str()), ("switch", "op_5"));
+        assert_eq!((here.table, here.row.as_str()), ("front_history", "op_5"));
     }
 
     #[test]

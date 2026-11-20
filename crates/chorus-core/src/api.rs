@@ -826,6 +826,7 @@ pub fn seal_op_plan(op_json: &str, created_json: &str) -> Result<String, String>
         scope: o.get("scope").and_then(Value::as_str),
         entity_id: o.get("entity_id").and_then(Value::as_str),
         account_id: o.get("account_id").and_then(Value::as_str),
+        event_id: o.get("id").and_then(Value::as_str),
         payload: &payload,
     };
     let slots = crate::seal::op::plan(parts, creator).map_err(|_| bad_input())?;
@@ -879,6 +880,7 @@ pub fn seal_op_open(op_json: &str, created_json: &str, keys_json: &str) -> Resul
         scope: o.get("scope").and_then(Value::as_str),
         entity_id: o.get("entity_id").and_then(Value::as_str),
         account_id: o.get("account_id").and_then(Value::as_str),
+        event_id: o.get("id").and_then(Value::as_str),
         payload: &payload,
     };
     let resolve = |rule: crate::seal::classes::KeyRule, field: Option<&'static str>, _kids: &[[u8; 16]]| {
@@ -968,6 +970,7 @@ pub fn seal_coordinates(op_json: &str, path: &str) -> Result<String, String> {
         scope: Some(scope),
         entity_id: o.get("entity_id").and_then(Value::as_str),
         account_id: o.get("account_id").and_then(Value::as_str),
+        event_id: o.get("id").and_then(Value::as_str),
         payload: &payload,
     };
     let at = crate::seal::classes::coordinates(parts, path).map_err(|_| bad_input())?;
