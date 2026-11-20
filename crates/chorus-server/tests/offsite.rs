@@ -1597,6 +1597,34 @@ async fn big_body_listener(total: usize, chunked: bool) -> String {
 }
 
 #[tokio::test]
+async fn listing_pages_are_handed_over_as_they_arrive() {
+    // The CLI must print a page while the next is still being fetched, and never hold the whole
+    // listing: `for_each_page` visits one page at a time.
+    let stand = StandIn::start().await;
+    let s3 = client(&config(&stand.base), SECRET);
+    stand.page_size(2);
+    for day in 1..=5 {
+        let key = format!("chorus/server-1/2026-11-0{day}-aaaaaaaa.age");
+        stand.put_raw(&key, b"object");
+        stand.put_raw(&format!("{}.json", &key[..key.len() - 4]), b"{}");
+    }
+    let mut pages: Vec<Vec<String>> = Vec::new();
+    let mut requests_at_first_page = None;
+    s3.for_each_page("chorus/", |page| {
+        if requests_at_first_page.is_none() {
+            requests_at_first_page = Some(stand.requests());
+        }
+        pages.push(page.iter().map(|object| object.key.clone()).collect());
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(pages.len() > 1, "the listing has several pages: {pages:?}");
+    assert_eq!(requests_at_first_page, Some(1), "the first page was handed over before the second page was fetched");
+    assert_eq!(pages.iter().map(Vec::len).sum::<usize>(), 10, "every object was visited once");
+}
+
+#[tokio::test]
 async fn a_control_response_is_cut_at_its_byte_limit_with_or_without_content_length() {
     // A misplaced large object at a manifest key must not become an allocation of its whole size:
     // the reader stops as soon as the cap is crossed, whether the body is length-delimited or

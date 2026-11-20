@@ -624,20 +624,35 @@ impl S3 {
     /// Objects whose key starts with `prefix`, sorted by key, every page of them.
     pub async fn list(&self, prefix: &str) -> Result<Vec<Object>, S3Error> {
         let mut objects = Vec::new();
+        self.for_each_page(prefix, |page| {
+            objects.extend_from_slice(page);
+            Ok(())
+        })
+        .await?;
+        objects.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(objects)
+    }
+
+    /// Walk every page under `prefix`, handing each page to `visit` as it arrives: the caller holds
+    /// one page, never the whole listing. The missing/repeated/endless-token guards are the same as
+    /// [`S3::list`]'s, because this is what `list` is built on.
+    pub async fn for_each_page<F>(&self, prefix: &str, mut visit: F) -> Result<(), S3Error>
+    where
+        F: FnMut(&[Object]) -> Result<(), S3Error>,
+    {
         let mut token: Option<String> = None;
         let mut seen: Vec<String> = Vec::new();
         let mut pages = 0usize;
         loop {
             pages += 1;
             let (page, next) = self.list_page(prefix, token.as_deref()).await?;
-            objects.extend(page);
+            visit(&page)?;
             match self.advance(next, &mut seen, pages)? {
                 Some(next) => token = Some(next),
                 None => break,
             }
         }
-        objects.sort_by(|a, b| a.key.cmp(&b.key));
-        Ok(objects)
+        Ok(())
     }
 
     /// The newest object under `prefix` that has its manifest beside it: a completed `.age` whose

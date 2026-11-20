@@ -322,16 +322,21 @@ fn main() -> anyhow::Result<()> {
             }
             OffsiteCmd::List => {
                 anyhow::ensure!(cfg.offsite.configured(), "offsite backups are not configured");
-                let objects = cfg.server.runtime()?.block_on(async {
+                cfg.server.runtime()?.block_on(async {
                     let client = chorus_server::offsite::s3::S3::new(
                         &cfg.offsite,
                         chorus_server::offsite::s3::S3::credentials(&cfg.offsite)?,
                     )?;
-                    client.list(cfg.offsite.prefix.trim_matches('/')).await
+                    // Print each page as it arrives: a large bucket is never held in memory first.
+                    client
+                        .for_each_page(cfg.offsite.prefix.trim_matches('/'), |page| {
+                            for object in page.iter().filter(|object| object.key.ends_with(".age")) {
+                                println!("{}\t{} bytes", object.key, object.size);
+                            }
+                            Ok(())
+                        })
+                        .await
                 })?;
-                for object in objects.iter().filter(|o| o.key.ends_with(".age")) {
-                    println!("{}\t{} bytes", object.key, object.size);
-                }
             }
             OffsiteCmd::Restore { identity, into, object } => {
                 let verdict = cfg.server.runtime()?.block_on(chorus_server::offsite::restore(
