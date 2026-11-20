@@ -226,7 +226,11 @@ mod tests {
         let s = SealSig { device_id: "dev_abc", seal_spki: &key };
         let sig = s.sign(&crate::keys::crypto::pkcs8(&g)).unwrap();
         assert_eq!(sig.len(), 86);
-        assert!(s.verifies(&g_spki, &sig).unwrap());
-        assert!(!SealSig { device_id: "dev_abd", seal_spki: &key2 }.verifies(&g_spki, &sig).unwrap());
+        assert!(s.verifies(&crate::seal::enc::b64(&g_spki), &sig).unwrap());
+        assert!(
+            !SealSig { device_id: "dev_abd", seal_spki: &key2 }
+                .verifies(&crate::seal::enc::b64(&g_spki), &sig)
+                .unwrap()
+        );
     }
 }

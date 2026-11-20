@@ -444,9 +444,10 @@ mod tests {
 
         let sig = r.sign(Signer::SelfKey, &crate::keys::crypto::pkcs8(&g)).unwrap();
         assert_eq!(sig.len(), 86);
-        assert!(r.sig_verifies(Signer::SelfKey, &g_spki, &sig).unwrap());
+        let g_spki_b64 = crate::seal::enc::b64(&g_spki);
+        assert!(r.sig_verifies(Signer::SelfKey, &g_spki_b64, &sig).unwrap());
         // the same signature is not the chain's
-        assert!(!r.sig_verifies(Signer::Previous, &g_spki, &sig).unwrap());
+        assert!(!r.sig_verifies(Signer::Previous, &g_spki_b64, &sig).unwrap());
 
         // a valid signature by another key is not this root's `self` (§4.7): the statement is the
         // same, the signer is not the key the record names
@@ -459,6 +460,6 @@ mod tests {
             &r.sig_statement_for(Signer::SelfKey).unwrap(),
             &crate::keys::crypto::signature(&crate::seal::enc::unb64(&other_sig, "sig").unwrap()).unwrap()
         ));
-        assert!(!r.sig_verifies(Signer::SelfKey, &other_spki, &other_sig).unwrap());
+        assert!(!r.sig_verifies(Signer::SelfKey, &crate::seal::enc::b64(&other_spki), &other_sig).unwrap());
     }
 }
