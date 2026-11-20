@@ -1417,12 +1417,19 @@ pub fn bound_values_opt(
                 bound.push((key.into(), bound_text(source, key)));
             }
         }
-        // §3.3: a member's avatar or banner key binds the blob it came with
-        "member" => {
-            let blob = if path == "banner_key" { "banner_blob" } else { "avatar_blob" };
-            bound.push((blob.into(), bound_text(source, blob)));
+        // §3.3 binds the blob only for the key field that came with it: a name set in an op without
+        // the avatar must not bind it, or a later avatar change (or the projected row's unchanged
+        // hash) would make the name unopenable
+        "member" => match path {
+            "avatar_key" => bound.push(("avatar_blob".into(), bound_text(source, "avatar_blob"))),
+            "banner_key" => bound.push(("banner_blob".into(), bound_text(source, "banner_blob"))),
+            _ => {}
+        },
+        "member_group" | "channel" => {
+            if path == "avatar_key" {
+                bound.push(("avatar_blob".into(), bound_text(source, "avatar_blob")));
+            }
         }
-        "member_group" | "channel" => bound.push(("avatar_blob".into(), bound_text(source, "avatar_blob"))),
         "card" => bound.push(("avatar_blob".into(), bound_text(source, "avatar_blob"))),
         _ => {}
     }
@@ -2201,6 +2208,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Astra b3-5: §3.3 binds a blob only for the key field that came with it. A name set in an op
+    /// that omitted the avatar used to bind `avatar_blob: null`, while the projected row supplies
+    /// the unchanged hash, so opening the name failed after any avatar change. A name must bind no
+    /// blob, and the key field still binds the one it came with.
+    #[test]
+    fn projected_name_survives_avatar_change() {
+        let profile = json!({"name":"Kai","display_name":"Kai","description":"bio","pronouns":"they/them","birthday":"2000-01-01"});
+        for (kind, path) in [
+            ("member.create", "name"),
+            ("member.set", "name"),
+            ("member.set", "display_name"),
+            ("member.create", "pronouns"),
+            ("member.set", "description"),
+        ] {
+            let bound = bound_values(kind, Some("acc"), &profile, path).unwrap();
+            assert!(bound.is_empty(), "{kind} {path} binds {bound:?}");
+        }
+        // the key fields still bind the blob they came with
+        let avatar = json!({"avatar_key":"k","avatar_blob":"h","name":"Kai"});
+        assert_eq!(
+            bound_values("member.set", Some("acc"), &avatar, "avatar_key").unwrap(),
+            vec![("avatar_blob".to_string(), "\"h\"".to_string())]
+        );
+        let banner = json!({"banner_key":"k","banner_blob":"h"});
+        assert_eq!(
+            bound_values("member.set", Some("acc"), &banner, "banner_key").unwrap(),
+            vec![("banner_blob".to_string(), "\"h\"".to_string())]
+        );
+        // a group and a channel: only the avatar key binds the blob
+        for kind in ["group.set", "channel.set"] {
+            assert_eq!(
+                bound_values(kind, Some("acc"), &avatar, "avatar_key").unwrap(),
+                vec![("avatar_blob".to_string(), "\"h\"".to_string())],
+                "{kind}"
+            );
+            assert!(bound_values(kind, Some("acc"), &avatar, "name").unwrap().is_empty(), "{kind} name");
+        }
+        // the projected-row shape: the name's AD is the same whether the op carried the avatar or not
+        let without = bound_values("member.set", Some("acc"), &json!({"name":"Kai"}), "name").unwrap();
+        let with = bound_values("member.set", Some("acc"), &json!({"name":"Kai","avatar_blob":"h"}), "name").unwrap();
+        assert_eq!(without, with);
     }
 
     #[test]
