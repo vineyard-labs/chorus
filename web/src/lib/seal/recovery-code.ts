@@ -28,17 +28,24 @@ const INDEX = new Map<string, number>(WORDS.map((word, index) => [word, index]))
  */
 export async function recoveryCode(secret: Bytes): Promise<string> {
   if (secret.length !== 16) throw new SealError('bad_input');
-  const digest = await sha256(secret);
-  const bits: number[] = [];
-  for (const byte of secret) for (let i = 7; i >= 0; i--) bits.push((byte >> i) & 1);
-  for (let i = 7; i >= 4; i--) bits.push((digest[0] >> i) & 1);
-  const words: string[] = [];
-  for (let w = 0; w < RECOVERY_WORDS; w++) {
-    let index = 0;
-    for (let b = 0; b < 11; b++) index = (index << 1) | bits[w * 11 + b];
-    words.push(WORDS[index]);
+  // the caller's array belongs to the caller: take one copy and describe those 16 bytes with both
+  // the digest and the words, even if the caller clears or reuses its buffer while hashing
+  const snapshot = new Uint8Array(secret);
+  try {
+    const digest = await sha256(snapshot);
+    const bits: number[] = [];
+    for (const byte of snapshot) for (let i = 7; i >= 0; i--) bits.push((byte >> i) & 1);
+    for (let i = 7; i >= 4; i--) bits.push((digest[0] >> i) & 1);
+    const words: string[] = [];
+    for (let w = 0; w < RECOVERY_WORDS; w++) {
+      let index = 0;
+      for (let b = 0; b < 11; b++) index = (index << 1) | bits[w * 11 + b];
+      words.push(WORDS[index]);
+    }
+    return words.join(' ');
+  } finally {
+    snapshot.fill(0); // the copy is a secret too: nothing here keeps it after the answer
   }
-  return words.join(' ');
 }
 
 /**

@@ -103,3 +103,19 @@ describe('a recovery code', () => {
     expect(await codeOf(() => decodeRecoveryCode(broken))).toBe('typo');
   });
 });
+
+/**
+ * The caller's buffer belongs to the caller: the digest and the words must describe the same 16
+ * bytes, so the bytes are snapshotted before the hash is awaited (F3 A2). A setup screen that
+ * clears its entropy buffer while the digest is pending must still show the code for those bytes.
+ */
+describe('the encoder uses the bytes it was called with', () => {
+  it('keeps its own copy of the secret while the digest is pending', async () => {
+    const secret = new Uint8Array(16).fill(0xff);
+    const pending = recoveryCode(secret);
+    secret.fill(0); // the caller clears its buffer
+    const code = await pending;
+    expect(code).toBe('zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong');
+    expect(await decodeRecoveryCode(code)).toEqual(new Uint8Array(16).fill(0xff));
+  });
+});
