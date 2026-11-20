@@ -511,3 +511,34 @@ fn kept_dm_notifications_hide_while_no_kept_member_fronts() {
     c.w.legacy_switch(&c.a, json!([entry("front", &kai)]));
     assert!(listed(&c, &c.a).contains(&message), "fronting Kai lists it again");
 }
+
+/// D9 r2 (item 4): a reply elsewhere names its original only for a reader who can read it. A reply
+/// in an ordinary DM channel pointing at a message in a chat kept to Kai is a plain message once
+/// June fronts: `reply_to` is null and no `reply_to_channel_id` is set, exactly as
+/// `CurrentView::card` already answers for search cards.
+#[test]
+fn a_kept_chat_reply_link_is_stripped_over_rest_when_no_kept_member_fronts() {
+    let mut c = chat();
+    let page = chorus_server::messages::Page::default();
+    let space: String = c.w.c.query_row("SELECT space_id FROM channel WHERE id=?1", [&c.chat], |r| r.get(0)).unwrap();
+    let open = c.w.channel(&c.a, &space, "text", "open", json!({}));
+    // Kai fronts while the reply is written, so a reader who can read both sees the link
+    c.w.legacy_switch(&c.a, json!([entry("front", &c.kai)]));
+    let at = c.w.at();
+    let reply =
+        c.w.say_at(&c.a, &space, &open, &[&c.kai], "answering the kept chat", at, json!({"reply_to": c.message}));
+    let p = Principal::owner(&c.a);
+    let linked = chorus_server::messages::list(&c.w.c, &p, &open, &page).unwrap().unwrap();
+    let item = &linked["items"].as_array().unwrap()[0];
+    assert_eq!(item["reply_to"], json!(c.message), "a visible original is named");
+    assert_eq!(item["reply_to_channel_id"], json!(c.chat), "and its channel");
+    // June fronts: the kept chat is hidden, so the reply carries no trace of it
+    c.w.legacy_switch(&c.a, json!([entry("front", &c.june)]));
+    let plain = chorus_server::messages::list(&c.w.c, &p, &open, &page).unwrap().unwrap();
+    let item = &plain["items"].as_array().unwrap()[0];
+    assert!(item["reply_to"].is_null(), "the hidden original is not named");
+    assert!(item.get("reply_to_channel_id").is_none(), "nor its channel");
+    let one = chorus_server::messages::one(&c.w.c, &p, &reply).unwrap().unwrap();
+    assert!(one["reply_to"].is_null(), "the one-message read strips it too");
+    assert!(one.get("reply_to_channel_id").is_none());
+}

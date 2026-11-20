@@ -235,13 +235,26 @@ fn link_replies(conn: &Connection, p: &Principal, items: &mut [Value]) -> Result
         readable()
     );
     let mut st = conn.prepare_cached(&sql)?;
+    // One view for the page: the reader's front is computed once and a distinct original channel is
+    // asked once. A visible original must also pass the D-098 kept-chat rule, as `one` has since
+    // 9c1366a4 and `CurrentView::card` always did.
+    let mut view = crate::search_view::CurrentView::new(conn, p)?;
     for item in items {
         let Some(original) = item["reply_to"].as_str().map(str::to_string) else { continue };
         let channel: Option<String> =
             st.query_row(params![original, p.account_id, !p.is_device()], |r| r.get(0)).optional()?;
+        let channel = match channel {
+            Some(c) if view.kept_chat_visible(&c)? => Some(c),
+            _ => None,
+        };
         match channel {
             Some(c) => item["reply_to_channel_id"] = json!(c),
-            None => item["reply_to"] = Value::Null,
+            None => {
+                item["reply_to"] = Value::Null;
+                if let Some(o) = item.as_object_mut() {
+                    o.remove("reply_to_channel_id");
+                }
+            }
         }
     }
     Ok(())
