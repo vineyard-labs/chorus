@@ -899,6 +899,9 @@ fn pref_class(kind: &str, payload: &Map<String, Value>) -> PrefClass {
 /// the whole payload: the contents of a leaf value are one opaque value — a stage's `definition`, a
 /// preference's `value`, an account's `settings` — and its own keys are ordinary data, not paths.
 fn structural_key(key: &str) -> Result<(), String> {
+    if key.is_empty() {
+        return Err("a payload key must not be empty".to_string());
+    }
     if key.contains('.') || key.contains('*') {
         return Err(format!("a payload key must not contain '.' or '*': {key:?}"));
     }
@@ -941,6 +944,40 @@ fn extends(kind: &str, pattern: &str, path: &str) -> bool {
     }
 }
 
+/// The shape the tables give the children of `path`: an array where the next segment of an
+/// extending entry is the element wildcard (`poll.options` → `poll.options.*.text`), an object where
+/// it is a key (`poll` → `poll.question`). `None` when no entry extends the path (an unknown path,
+/// or a leaf), or when the tables disagree (no path does today; a test pins that).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    Object,
+    Array,
+}
+
+fn child_shape(kind: &str, path: &str) -> Option<Shape> {
+    let depth = if path.is_empty() { 0 } else { path.split('.').count() };
+    let mut found: Option<Shape> = None;
+    for (_, pattern) in SEALED
+        .iter()
+        .map(|(k, pattern, _)| (*k, *pattern))
+        .chain(SEALED_AHEAD.iter().map(|(k, pattern, _)| (*k, *pattern)))
+        .chain(PLAIN_PATHS.iter().copied())
+        .filter(|(k, _)| *k == kind)
+    {
+        if !extends(kind, pattern, path) {
+            continue;
+        }
+        let Some(next) = pattern.split('.').nth(depth) else { continue };
+        let shape = if next == "*" { Shape::Array } else { Shape::Object };
+        match found {
+            None => found = Some(shape),
+            Some(seen) if seen == shape => {}
+            Some(_) => return None,
+        }
+    }
+    found
+}
+
 /// The sealed and plain paths of one op's payload (ENCRYPTION §2.2). An unclassified path is an
 /// error naming it: the tables and the completeness test keep that from happening for a kind this
 /// core knows.
@@ -979,6 +1016,18 @@ fn walk(kind: &str, path: &Path, value: &Value, prefs: PrefClass, out: &mut Clas
     }
     if kind == "feed.set" && path.text() == "query_ast" {
         return walk_query_node(kind, path, value, out);
+    }
+    // §2.1's paths have one wire shape: where the tables name array elements the payload must be an
+    // array, and where they name keys it must be an object. Without this, a map keyed by an option
+    // id classifies to the same dotted text as the real options array, and two different payloads
+    // authenticate as one field. A leaf's contents are never looked at (the sealed/plain return
+    // above), so opaque values keep their freedom.
+    let shape = child_shape(kind, path.text());
+    if value.is_object() && shape == Some(Shape::Array) {
+        return Err(format!("{kind}: {} is an array in the tables, not an object", path.text()));
+    }
+    if value.is_array() && shape == Some(Shape::Object) {
+        return Err(format!("{kind}: {} is an object in the tables, not an array", path.text()));
     }
     // an empty object or array with no class is an unknown field that would slip through every
     // check; only a listed container may be empty (`poll: {}` is a poll with nothing in it)
@@ -2090,6 +2139,68 @@ mod tests {
             c.segments("poll.options.0.text"),
             Some([Segment::Key(_), Segment::Key(_), Segment::Id(id), Segment::Key(_)]) if id == "0"
         ));
+    }
+
+    /// Astra b3-3: a path has one wire shape. An empty root key used to vanish into the next join,
+    /// and an object in an array's position classified to the same dotted text as the real array
+    /// (a map keyed by an option id), so two different payloads authenticated as one field.
+    #[test]
+    fn structural_paths_have_one_wire_shape() {
+        // the sibling references: a normal text field and a normal poll classify as before
+        let normal = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+            "poll":{"question":"q","multiple":false,"options":[{"id":"a","text":"Yes"}]}});
+        let c = classify("message.send", &normal).unwrap();
+        assert!(c.sealed.iter().any(|(p, _)| p == "text"));
+        assert!(c.sealed.iter().any(|(p, _)| p == "poll.options.a.text"));
+        // an empty structural key no longer disappears into the root
+        assert!(classify("message.send", &json!({"": "x", "text":"hi"})).is_err());
+        assert!(classify("message.send", &json!({"poll": {"": {"text":"x"}}})).is_err());
+        // a map where the tables name array elements, and an array where they name keys
+        let malformed = [
+            json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+                "poll":{"question":"q","multiple":false,"options":{"a":{"text":"Yes"}}}}),
+            json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+                "quote":{"items":{"0":{"text":"x"}}}}),
+            json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+                "handover":[{"deliver":true}]}),
+        ];
+        for payload in malformed {
+            let err = classify("message.send", &payload).unwrap_err();
+            assert!(err.contains("in the tables"), "{err}");
+            assert!(
+                crate::seal::op::plan(parts("message.send", "space:s1", Some("m1"), "acc", &payload), None).is_err()
+            );
+            assert_eq!(crate::seal::op::check("message.send", &payload), vec![(String::new(), "bad_input")]);
+            assert_eq!(
+                crate::seal::op::open(
+                    parts("message.send", "space:s1", Some("m1"), "acc", &payload),
+                    None,
+                    |_r, _, _| vec![[1; 32]],
+                )
+                .unwrap_err(),
+                vec![(String::new(), "bad_input")]
+            );
+        }
+        // the object form cannot borrow the array form's path: it is refused, not sealed as
+        // `poll.options.a.text`
+        let aliased = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+            "poll":{"question":"q","multiple":false,"options":{"a":{"text":"Yes"}}}});
+        assert!(classify("message.send", &aliased).is_err());
+        // every container the tables walk has one shape (no path mixes keys and elements); a feed's
+        // query_ast is a tree walked by walk_query_node, which checks its own shape
+        for (kind, pattern, _) in SEALED.iter().chain(SEALED_AHEAD).filter(|(kind, _, _)| *kind != "feed.set") {
+            let mut segments = pattern.split('.');
+            let mut path = String::new();
+            for segment in segments.by_ref() {
+                if segment == "*" {
+                    break;
+                }
+                path = if path.is_empty() { segment.to_string() } else { format!("{path}.{segment}") };
+                if container(kind, &path) {
+                    assert!(child_shape(kind, &path).is_some(), "{kind} {path} has no single shape");
+                }
+            }
+        }
     }
 
     #[test]
