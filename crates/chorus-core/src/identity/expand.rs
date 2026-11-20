@@ -125,8 +125,7 @@ pub struct Counted {
 /// Stage 3 (§1.3). I1 never iterates, so the result is always `Settled` with 0 rounds; a
 /// containment cycle is monotone and reported as a closed cycle, never as an error (§1.6, §5.6).
 pub fn counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
-    let Graph { effects: edges, present: present_edges, set_aside: exclusive_set_aside, inseparable } =
-        edges(cfg, at);
+    let Graph { effects: edges, present: present_edges, set_aside: exclusive_set_aside, inseparable } = edges(cfg, at);
     let body = cfg.account_id.as_str();
     let front = fronts.fronts.get(body).filter(|f| !f.deleted);
     let _ = front;
@@ -466,7 +465,14 @@ fn edges(cfg: &Config, at: i64) -> Graph {
     let mut claims: Vec<Claim> = Vec::new();
     let mut present_claims: BTreeMap<String, Vec<Claim>> = BTreeMap::new();
     let mut inseparable_pairs: Vec<(String, String)> = Vec::new();
+    // §5.3 step 2/3: a `reciprocal` type keeps a pair only when a row gives it both ways. No I1
+    // template is reciprocal, but a row can be written for one, and a one-way row must grant
+    // nothing (it used to grant its forward effects, which widened an audience with `see_messages`).
+    let reciprocal = reciprocal_kept(cfg, at, &rows);
     for row in &rows {
+        if cfg.types.get(&row.type_id).is_some_and(|t| t.reciprocal) && !reciprocal.contains(&row.id) {
+            continue;
+        }
         let expanded = expand_ends(cfg, row, at);
         // §5.3: "Empty expanded ends make the row inactive but do not restart exclusivity
         // selection." The row grants nothing — no direct effect, no `present` — while the claim it
@@ -545,6 +551,59 @@ fn edges(cfg: &Config, at: i64) -> Graph {
         }
     }
     Graph { effects, present, set_aside: aside, inseparable: inseparable_classes(&inseparable_pairs) }
+}
+
+/// §5.3 step 2/3's reciprocity: the ids of the reciprocal rows that are part of a complete unit.
+/// Rows are grouped by their type and unexpanded endpoint keys; a directional row is kept only when
+/// every ordered pair it gives is given reversed by another row of the same unit. A symmetric
+/// (`peer`) row contains both directions itself and is always kept. A one-way row claims nothing.
+fn reciprocal_kept(cfg: &Config, at: i64, rows: &[Row]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    /// A reciprocal unit: the type and unexpanded endpoint keys, then each row with the directed
+    /// pairs it gives.
+    type Units<'a> = BTreeMap<(&'a str, Vec<(EndKind, Vec<String>)>), Vec<(&'a Row, BTreeSet<(String, String)>)>>;
+    let mut units: Units = BTreeMap::new();
+    let reciprocal = |r: &&Row| cfg.types.get(&r.type_id).is_some_and(|t| t.reciprocal);
+    for row in rows.iter().filter(reciprocal) {
+        let mut keys = end_keys(cfg, &row.ends, at);
+        keys.sort();
+        let expanded = expand_ends(cfg, row, at);
+        let (froms, tos, peers) = roles(row, &expanded);
+        let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
+        if row.directional && !row.symmetric {
+            for x in &froms {
+                for y in &tos {
+                    if x != y {
+                        pairs.insert((x.clone(), y.clone()));
+                    }
+                }
+            }
+        } else {
+            for x in &peers {
+                for y in &peers {
+                    if x != y {
+                        pairs.insert((x.clone(), y.clone()));
+                    }
+                }
+            }
+        }
+        units.entry((row.type_id.as_str(), keys)).or_default().push((row, pairs));
+    }
+    for unit in units.values() {
+        for (row, pairs) in unit {
+            if row.symmetric {
+                out.insert(row.id.clone());
+                continue;
+            }
+            let complete = pairs.iter().all(|(x, y)| {
+                unit.iter().any(|(other, theirs)| other.id != row.id && theirs.contains(&(y.clone(), x.clone())))
+            });
+            if complete {
+                out.insert(row.id.clone());
+            }
+        }
+    }
+    out
 }
 
 /// §5.3 step 5: `inseparable` is the undirected closure of the rows that set it, per connected

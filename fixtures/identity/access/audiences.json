@@ -223,6 +223,231 @@
           }
         ]
       }
+    },
+    {
+      "name": "a reciprocal row without its reverse grants nothing",
+      "why": "§5.3 step 2/3: a reciprocal type keeps a pair only when rows give it both ways; the one-way row is set aside, so a does not read messages kept to b (before the fix the forward see_messages edge widened the audience)",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "confidant": {
+            "id": "confidant",
+            "directional": true,
+            "reciprocal": true,
+            "priority": 10,
+            "effects": {
+              "see_messages": "forward"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "confidant",
+            "ends": [
+              {
+                "role": "from",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "to",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "created_seq": 1
+          }
+        ]
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {}
+      },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "shown": [],
+          "present": {
+            "acct": {
+              "access": [],
+              "authorship": [],
+              "chat_alerts": [],
+              "mentions": [],
+              "reading": []
+            }
+          }
+        },
+        "queries": [
+          {
+            "call": "audience",
+            "listed": [
+              "b"
+            ],
+            "expect": {
+              "only": [
+                "b"
+              ]
+            }
+          },
+          {
+            "call": "audience",
+            "listed": [
+              "a"
+            ],
+            "expect": {
+              "only": [
+                "a"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a reciprocal pair with both rows widens",
+      "why": "§5.3 step 2/3: with the reverse row the unit is complete, so both directions stand: a reads messages kept to b and b reads messages kept to a",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        },
+        "types": {
+          "confidant": {
+            "id": "confidant",
+            "directional": true,
+            "reciprocal": true,
+            "priority": 10,
+            "effects": {
+              "see_messages": "forward"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "confidant",
+            "ends": [
+              {
+                "role": "from",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "to",
+                "kind": "member",
+                "id": "b"
+              }
+            ],
+            "created_seq": 1
+          },
+          {
+            "id": "r2",
+            "type_id": "confidant",
+            "ends": [
+              {
+                "role": "from",
+                "kind": "member",
+                "id": "b"
+              },
+              {
+                "role": "to",
+                "kind": "member",
+                "id": "a"
+              }
+            ],
+            "created_seq": 2
+          }
+        ]
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {}
+      },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "edges": {
+            "see_messages": [
+              {
+                "from": "b",
+                "to": "a",
+                "relation": "r2",
+                "reltype": "confidant",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "confidant",
+                "kind": "direct",
+                "transitive": false
+              }
+            ]
+          },
+          "here": [],
+          "shown": [],
+          "present": {
+            "acct": {
+              "access": [],
+              "authorship": [],
+              "chat_alerts": [],
+              "mentions": [],
+              "reading": []
+            }
+          }
+        },
+        "queries": [
+          {
+            "call": "audience",
+            "listed": [
+              "b"
+            ],
+            "expect": {
+              "only": [
+                "b",
+                "a"
+              ]
+            }
+          },
+          {
+            "call": "audience",
+            "listed": [
+              "a"
+            ],
+            "expect": {
+              "only": [
+                "a",
+                "b"
+              ]
+            }
+          }
+        ],
+        "closed": [
+          [
+            "a",
+            "b"
+          ]
+        ]
+      }
     }
   ]
 }
