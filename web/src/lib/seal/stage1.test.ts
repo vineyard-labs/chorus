@@ -18,7 +18,9 @@ import {
   sealFingerprint,
   sealLinkedStatement,
   sealRootSigCheck,
+  sealRecoveryMac,
   sealSealSigCheck,
+  sealTokenMac,
   sealSealSigInput,
 } from './stage1';
 import type { RootInput } from './stage1';
@@ -412,5 +414,29 @@ describe('the mac of the root below', () => {
     expect(() => rootMacStatement({ ...ROOT, epoch: 1, reason: 'setup' }, [], [])).not.toThrow();
     expect(codeOf(() => rootMacStatement({ ...ROOT, epoch: 1, reason: 'setup' }, [], [], mac))).toBe('bad_input');
     expect(() => rootMacStatement({ ...ROOT, epoch: 9, reason: 'reset' }, [], [])).not.toThrow();
+  });
+});
+
+/** The MAC writers build the statement before they read the key, as Rust's entry points do (F3 A6). */
+describe('the MAC writers refuse the statement before the secret', () => {
+  it('a token id past the length prefix is too_long, not the Kmac\'s bad_length', async () => {
+    const overlong = 'x'.repeat(65536);
+    expect(
+      await codeOfAsync(() => sealTokenMac({ account: 'acc_vayne', token_id: overlong, root: 'RK5', ring: 'QUJD', revoked: false, kmac: b64(new Uint8Array(3)) })),
+    ).toBe('too_long');
+  });
+
+  it('a recovery record that breaks its kind rule is bad_input, not the Kmac\'s bad_length', async () => {
+    expect(
+      await codeOfAsync(() =>
+        sealRecoveryMac({
+          ...shares,
+          kind: 'code',
+          threshold: 2,
+          holders: [],
+          kmac: b64(new Uint8Array(3)),
+        } as never),
+      ),
+    ).toBe('bad_input');
   });
 });

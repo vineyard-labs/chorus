@@ -468,7 +468,9 @@ export async function sealTokenMac(o: {
   revoked: boolean;
   kmac: string;
 }): Promise<string> {
-  return tagOf(kmacOf(o.kmac), tokenMacStatement(o));
+  // the statement before the secret, as Rust's `seal_token_mac` has it (F3 A6)
+  const statement = tokenMacStatement(o);
+  return tagOf(kmacOf(o.kmac), statement);
 }
 
 /** `seal_token_mac_check`: whether a tag is this record's MAC. */
@@ -534,7 +536,9 @@ export async function sealRecoveryMac(o: {
   holders?: string[] | null;
   kmac: string;
 }): Promise<string> {
-  return tagOf(kmacOf(o.kmac), recoveryMacStatement(o));
+  // the statement before the secret, as Rust's `seal_recovery_mac` has it (F3 A6)
+  const statement = recoveryMacStatement(o);
+  return tagOf(kmacOf(o.kmac), statement);
 }
 
 /** `seal_recovery_mac_check`: whether a tag is this record's MAC. */

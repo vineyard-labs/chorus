@@ -582,6 +582,11 @@ def build():
     put("recovery_mac_check_short_tag.json", "seal_recovery_mac_check",
         [js(dict(RECOVERY, kmac=b64(KMAC), tag=SHORT))], LENGTH, error("bad_length"))
     # a threshold is one byte: 258 is refused, not written as 2 (ENCRYPTION 4.9's u8)
+    # the writer builds the statement before it reads the Kmac (F3 A6), so a bad record is the
+    # statement's code, not the secret's
+    put("recovery_mac_rule_short_kmac.json", "seal_recovery_mac",
+        [js(dict(RECOVERY, threshold=2, kmac=SHORT))],
+        "a code with a threshold is bad_input before the Kmac is read (ENCRYPTION 4.8)", error("bad_input"))
     put("recovery_mac_threshold_over_255.json", "seal_recovery_mac",
         [js(dict(RECOVERY_SHARES, threshold=258, kmac=b64(KMAC)))],
         "a recovery threshold above 255 is refused, not truncated to a byte (ENCRYPTION 4.9)",
