@@ -257,10 +257,9 @@ fn activity_reaction_rows(conn: &Connection, viewer: &str, reference: bool) -> r
         })?
         .collect::<rusqlite::Result<_>>()?;
     if !reference {
-        // SQLite may satisfy only the first ORDER BY term from the plan's loop order and leave ties
-        // in insertion order (its block sort), which differs between the two shapes. Sorting here
-        // makes the documented order exact whichever plan runs; the old shape's full sort already
-        // produces it.
+        // The order is re-asserted in Rust as a guard: it is the documented total order (all four
+        // terms BINARY), and holding it here keeps the two shapes' rows ordered identically
+        // whichever plan SQLite picks for each statement.
         rows.sort_by(|a, b| {
             b.4.cmp(&a.4).then_with(|| a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2))
         });

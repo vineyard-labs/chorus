@@ -9,6 +9,8 @@ pub struct CurrentView<'a> {
     p: &'a Principal,
     front: HashSet<String>,
     channels: HashMap<String, bool>,
+    /// The D-098 verdict per channel, cached for this request (the front cannot change inside one).
+    kept: HashMap<String, bool>,
     selection: Option<(String, String, String)>,
     neighbors: HashMap<(String, bool), Option<String>>,
     audiences: HashMap<String, (bool, bool)>,
@@ -30,6 +32,7 @@ impl<'a> CurrentView<'a> {
             p,
             front,
             channels: HashMap::new(),
+            kept: HashMap::new(),
             selection: None,
             neighbors: HashMap::new(),
             audiences: HashMap::new(),
@@ -149,8 +152,17 @@ impl<'a> CurrentView<'a> {
     }
     /// The D-098 kept-chat rule alone, for a REST read that has already applied the channel's
     /// permissions: a chat kept to some members is visible only while one of them fronts. The same
-    /// predicate [`CurrentView::channel`] applies.
+    /// predicate [`CurrentView::channel`] applies. A verdict is asked once per channel per request:
+    /// a channel list or a page of thread replies would otherwise repeat the row and its parent's.
     pub fn kept_chat_visible(&mut self, channel: &str) -> Result<bool, DataError> {
+        if let Some(ok) = self.kept.get(channel) {
+            return Ok(*ok);
+        }
+        let ok = self.kept_chat_uncached(channel)?;
+        self.kept.insert(channel.to_string(), ok);
+        Ok(ok)
+    }
+    fn kept_chat_uncached(&mut self, channel: &str) -> Result<bool, DataError> {
         let mut channel = channel.to_string();
         for _ in 0..8 {
             let Some((kind, parent, listed, space_kind)) = self

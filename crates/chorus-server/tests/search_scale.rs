@@ -461,3 +461,36 @@ fn a_multi_word_query_keeps_the_whole_match_shape_at_any_size() {
         assert_eq!(&reference, page, "a multi-word query answers as the reference");
     }
 }
+
+/// D9 r2 (Hydrogen 5): the walk scans a bounded window of the newest messages before it applies the
+/// reader's channels, so a quiet reader's older matches are answered by the whole-match query, not
+/// by a scan that first walks a foreign account's newer history looking for `CANDIDATES` rows. The
+/// answer is the reference's either way; the shape is what this pins.
+#[test]
+fn a_quiet_reader_answers_exactly_when_the_scan_window_is_foreign() {
+    let mut w = World::new();
+    let a = w.account("system", "lanterns");
+    let b = w.account("person", "robin");
+    let kai = w.member(&a, "Kai");
+    let rob = w.member(&b, "Rob");
+    let own = w.space(&a, "shared", "Garden");
+    w.join(&a, &own, &b);
+    let general = w.channel(&a, &own, "text", "general", json!({}));
+    // the reader's own matches: older than the walk's scan window, and more than one page
+    bulk(&w, &general, &b, &rob, "mine", 30, 1_700_000_000_000, None);
+    // a space the reader is not in, newer, with the same word: what the unbounded walk would scan
+    let elsewhere = w.space(&a, "shared", "Elsewhere");
+    let quiet = w.channel(&a, &elsewhere, "text", "quiet", json!({}));
+    bulk(&w, &quiet, &a, &kai, "far", 5_000, 1_800_000_000_000, None);
+    let p = Principal::owner(&b);
+    let query = q("common");
+    let before = search::page_shapes();
+    let page = search::messages(&w.c, &p, &query).unwrap();
+    let after = search::page_shapes();
+    assert_eq!(after.0, before.0, "the bounded window holds none of the reader's channels");
+    assert_eq!(after.1, before.1 + 1, "the whole-match query answers");
+    assert_eq!(page, search::messages_reference(&w.c, &p, &query).unwrap());
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 20, "the reader's own older matches still fill a page");
+    assert!(items.iter().all(|i| i["account_id"] == json!(b)));
+}

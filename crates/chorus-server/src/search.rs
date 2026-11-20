@@ -229,12 +229,13 @@ fn messages_with(
         &front,
         &cutoffs,
     ];
-    // The walk: the newest messages of the reader's own channels, through `message_time`, each
-    // tested against the full-text index by rowid; the expensive visibility predicate then runs on
-    // the window. FTS5 cannot seek by rowid for a prefix term (D9 measured 55 ms per candidate for
-    // `"people"*` against 0.06 ms for `"people"`), so when the query is one prefix term its plain
-    // form is tried first: a plain match implies the prefix match, so `plain OR exact` is exactly
-    // the exact query and the exact test only runs for candidates the plain one does not admit.
+    // The walk: the newest messages of the server, through `message_time`, bounded to `SCANNED`
+    // rows before the reader's channels are applied, each candidate tested against the full-text
+    // index by rowid; the expensive visibility predicate then runs on the window. FTS5 cannot seek
+    // by rowid for a prefix term (D9 measured 55 ms per candidate for `"people"*` against 0.06 ms
+    // for `"people"`), so when the query is one prefix term its plain form is tried first: a plain
+    // match implies the prefix match, so `plain OR exact` is exactly the exact query and the exact
+    // test only runs for candidates the plain one does not admit.
     let plain = plain_term(&fts);
     let exact_src = "EXISTS (SELECT 1 FROM message_fts WHERE message_fts MATCH ?1 AND message_fts.rowid = src.rid)";
     let match_cond = match &plain {
@@ -245,14 +246,17 @@ fn messages_with(
     };
     let bound = page + 32;
     let walk_sql = format!(
-        "WITH src AS (
+        "WITH scanned AS (
            SELECT m.rowid AS rid, m.id AS mid, m.occurred_at AS at, m.channel_id AS ch
            FROM message m INDEXED BY message_time
            WHERE m.deleted_at IS NULL
-             AND m.channel_id IN (SELECT value FROM json_each(?14))
              AND (?9 IS NULL OR 0.0 > ?9 OR (0.0 = ?9 AND
                    (m.occurred_at < ?10 OR (m.occurred_at = ?10 AND m.id < ?11))))
-           ORDER BY m.occurred_at DESC, m.id DESC LIMIT {candidates}),
+           ORDER BY m.occurred_at DESC, m.id DESC LIMIT {scanned}),
+         src AS (
+           SELECT rid, mid, at, ch FROM scanned
+           WHERE ch IN (SELECT value FROM json_each(?14))
+           ORDER BY at DESC, mid DESC LIMIT {candidates}),
          cheap AS (
            SELECT src.rid, src.mid, src.at FROM src JOIN channel c ON c.id = src.ch
            WHERE c.deleted_at IS NULL AND {match_cond}
@@ -265,6 +269,7 @@ fn messages_with(
                      WHERE ma.member_id IN (SELECT value FROM json_each(?4)))){has}
          ORDER BY ch.at DESC, ch.mid DESC LIMIT ?12",
         candidates = CANDIDATES,
+        scanned = SCANNED,
     );
     let mut walk_args = args.clone();
     if plain.is_some() {
@@ -338,33 +343,45 @@ fn plain_term(fts: &Option<String>) -> Option<String> {
 /// the order is `occurred_at DESC, id DESC` whichever shape runs.
 fn run_page(conn: &Connection, sql: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<(Value, f64)>, DataError> {
     let mut stmt = conn.prepare(sql)?;
-    let rows =
-        stmt.query_map(args, |r| Ok((json!({"id": r.get::<_, String>(0)?, "occurred_at": r.get::<_, i64>(1)?}), 0.0)));
-    let rows = match rows {
-        Ok(rows) => rows,
-        Err(rusqlite::Error::SqliteFailure(_, _)) => return Err(DataError::Bad("invalid search query".into())),
-        Err(error) => return Err(error.into()),
-    };
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    let rows = stmt
+        .query_map(args, |r| Ok((json!({"id": r.get::<_, String>(0)?, "occurred_at": r.get::<_, i64>(1)?}), 0.0)))
+        .map_err(fts_error)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(fts_error)
+}
+
+/// A full-text expression FTS5 rejects is the caller's bad query (400): it arrives as a plain
+/// `SQLITE_ERROR` ("unterminated string", "fts5: syntax error near ..."). Busy, locked, interrupted
+/// and corrupt have their own error codes and stay the server's (500). `query_map` only binds, so
+/// the probe used to call every `SqliteFailure` a bad query while `run_page` caught none of the
+/// ones raised on the first step.
+fn fts_error(error: rusqlite::Error) -> DataError {
+    let syntax = matches!(
+        &error,
+        rusqlite::Error::SqliteFailure(err, _) if err.code == rusqlite::ErrorCode::Unknown
+    );
+    if syntax { DataError::Bad("invalid search query".into()) } else { DataError::Internal(error.into()) }
 }
 
 /// Do at least `n` messages match `fts`? A bounded probe (at most `n + 1` rowids). A malformed
 /// full-text expression is the caller's bad query (400), the same answer [`run_page`] gives, not a
-/// 500.
+/// 500; any other SQLite failure stays a 500 (`fts_error`).
 fn fts_matches_at_least(conn: &Connection, fts: &str, n: i64) -> Result<bool, DataError> {
-    let probe = conn
-        .prepare_cached("SELECT count(*) FROM (SELECT rowid FROM message_fts WHERE message_fts MATCH ?1 LIMIT ?2)")
-        .and_then(|mut st| st.query_row(params![fts, n + 1], |r| r.get::<_, i64>(0)));
-    match probe {
-        Ok(count) => Ok(count > n),
-        Err(rusqlite::Error::SqliteFailure(_, _)) => Err(DataError::Bad("invalid search query".into())),
-        Err(error) => Err(error.into()),
-    }
+    conn.prepare_cached("SELECT count(*) FROM (SELECT rowid FROM message_fts WHERE message_fts MATCH ?1 LIMIT ?2)")
+        .and_then(|mut st| st.query_row(params![fts, n + 1], |r| r.get::<_, i64>(0)))
+        .map(|count| count > n)
+        .map_err(fts_error)
 }
 
 /// How many of the newest messages the walk looks at before it gives up and the whole-match query
 /// answers (its candidate window).
 const CANDIDATES: i64 = 500;
+
+/// How many of the newest messages the walk scans from `message_time` before it applies the
+/// reader's channels. The bound is what keeps a reader whose channels are quiet from making SQLite
+/// walk the whole index looking for `CANDIDATES` channel rows (and then run the whole-match query
+/// anyway); `CANDIDATES * 8` leaves the walk useful while one account's share of the newest traffic
+/// is at least one in eight.
+const SCANNED: i64 = CANDIDATES * 8;
 
 // Pages answered by each shape, per thread (test observability only; the route never reads them).
 thread_local! {
@@ -426,5 +443,34 @@ mod tests {
         crate::db::migrate(&mut c).unwrap();
         let error = fts_matches_at_least(&c, "\"", 1).unwrap_err();
         assert!(matches!(error, DataError::Bad(_)), "expected a bad request, got {error:?}");
+    }
+
+    /// The page shape raises the same syntax error on its first step (inside `collect`, not
+    /// `query_map`), so it has to map it the same way.
+    #[test]
+    fn a_bad_full_text_page_is_a_bad_request() {
+        let mut c = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut c).unwrap();
+        let sql = "SELECT CAST(rowid AS TEXT), 0 FROM message_fts WHERE message_fts MATCH ?1";
+        let error = run_page(&c, sql, &[&"\""]).unwrap_err();
+        assert!(matches!(error, DataError::Bad(_)), "expected a bad request, got {error:?}");
+    }
+
+    /// A busy, locked or corrupt database is the server's failure, not the caller's query.
+    #[test]
+    fn only_a_full_text_syntax_error_is_a_bad_request() {
+        let syntax = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error { code: rusqlite::ErrorCode::Unknown, extended_code: 1 },
+            Some("unterminated string".into()),
+        );
+        assert!(matches!(fts_error(syntax), DataError::Bad(_)));
+        for code in [
+            rusqlite::ErrorCode::DatabaseBusy,
+            rusqlite::ErrorCode::DatabaseLocked,
+            rusqlite::ErrorCode::DatabaseCorrupt,
+        ] {
+            let error = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error { code, extended_code: 1 }, None);
+            assert!(matches!(fts_error(error), DataError::Internal(_)), "{code:?} must stay a 500");
+        }
     }
 }

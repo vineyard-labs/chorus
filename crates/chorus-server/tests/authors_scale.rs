@@ -526,24 +526,41 @@ fn a_shared_avatar_is_visible_only_through_a_card_the_reader_can_see() {
     let b = w.account("person", "robin");
     let kai = w.member_with(&a, json!({"name": "Kai", "avatar_blob": "shared-avatar"}));
     let hidden = w.member_with(&a, json!({"name": "Hidden", "avatar_blob": "shared-avatar"}));
-    // Kai writes in a channel robin can read; Hidden writes only in a kept chat robin cannot open
+    // Kai writes in a channel robin can read; Hidden writes only in kept chats robin cannot open.
+    // A shared space's `member_ids` does not restrict reading (D-155), so the chats are closed by a
+    // channel deny for robin: without it the "hidden" cards were readable and the gate never closed.
     let space = w.space(&a, "shared", "Garden");
     w.join(&a, &space, &b);
+    let scope = format!("space:{space}");
+    let deny_view = |w: &mut World, channel: &str| {
+        w.op(
+            &a,
+            "channel.set_permission",
+            &scope,
+            channel,
+            json!({"target_type": "account", "target_id": b, "allow": [], "deny": ["view"]}),
+        );
+    };
     let general = w.channel(&a, &space, "text", "general", json!({}));
     w.say(&a, &space, &general, &[&kai], "hello from Kai");
     let kept = w.private_channel(&a, &space, "Kept", &[&kai]);
     w.say(&a, &space, &kept, &[&hidden], "from the hidden member");
-    // robin fronts nobody, so the kept chat is closed; Kai's card still opens the avatar
+    deny_view(&mut w, &kept);
+    // Kai's card is readable, so the shared blob opens
     assert!(spaces::author_avatar_visible_reference(&w.c, &b, "shared-avatar").unwrap());
     assert!(spaces::author_avatar_visible(&w.c, &b, "shared-avatar").unwrap());
     // now only the withheld member carries its own blob: the gate must close
     let other = w.member_with(&a, json!({"name": "Other", "avatar_blob": "only-hidden"}));
     let kept2 = w.private_channel(&a, &space, "Kept2", &[&kai]);
     w.say(&a, &space, &kept2, &[&other], "only in a kept chat");
-    assert_eq!(
-        spaces::author_avatar_visible_reference(&w.c, &b, "only-hidden").unwrap(),
-        spaces::author_avatar_visible(&w.c, &b, "only-hidden").unwrap(),
-        "the two must agree for a blob only a hidden card carries"
+    deny_view(&mut w, &kept2);
+    assert!(
+        !spaces::author_avatar_visible_reference(&w.c, &b, "only-hidden").unwrap(),
+        "the reference must not open a blob only a card robin cannot see carries"
+    );
+    assert!(
+        !spaces::author_avatar_visible(&w.c, &b, "only-hidden").unwrap(),
+        "the gate must close for a blob only a card robin cannot see carries"
     );
     // and the owner sees its own members (the avatar rule excludes only *other* accounts)
     assert!(!spaces::author_avatar_visible(&w.c, &a, "shared-avatar").unwrap());

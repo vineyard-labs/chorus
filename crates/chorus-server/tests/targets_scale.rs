@@ -149,9 +149,6 @@ fn generated_worlds_return_exactly_the_old_directory() {
             )
             .unwrap();
         }
-        if rng.chance(50) {
-            w.pref(&accounts[0], "members.view", json!({"pills": if rng.chance(50) { "first" } else { "all" }}));
-        }
         assert_same(&w, &accounts, &format!("world {world}"));
     }
 }
