@@ -82,11 +82,13 @@ describe('a recovery code', () => {
     for (const space of ['\u00a0', '\u0085', '\ufeff', '\u3000']) {
       expect(await codeOf(() => decodeRecoveryCode(`${words[0]}${space}${rest}`))).toBe('typo');
     }
-    // the Kelvin sign (U+212A) lowercases to "k" under Unicode folding: "kidney" with it as its
-    // first letter is not "kidney" here, so the token is not a word of the list
-    expect(words).toContain('kidney');
-    const kelvin = words.map((w) => (w === 'kidney' ? '\u212aidey' : w)).join(' ');
+        // the Kelvin sign (U+212A) lowercases to "k" under Unicode folding. This is the valid phrase
+    // for 0x4f repeated with only the first letter of "kidney" replaced, so a decoder that folded
+    // Unicode case would accept it and return the bytes; it must be a typo here
+    const kelvin = words.map((w) => (w === 'kidney' ? '\u212Aidney' : w)).join(' ');
     expect(await codeOf(() => decodeRecoveryCode(kelvin))).toBe('typo');
+    // restoring the ASCII k is the phrase that decodes to those bytes
+    expect(await decodeRecoveryCode(kelvin.split('\u212A').join('k'))).toEqual(s);
     // a full-width letter is not its ASCII letter
     const wide = words.map((w) => (w === 'stable' ? 'st\uff41ble' : w)).join(' ');
     expect(wide).not.toBe(words.join(' '));

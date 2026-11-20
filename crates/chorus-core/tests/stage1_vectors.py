@@ -727,7 +727,7 @@ def build():
              recovery_code(bytes([0x4F] * 16)).replace("stable", "st\uff41ble", 1),
              "a full-width letter is not its ASCII letter: no NFKD, no case folding"),
             ("recovery_code_decode_kelvin",
-             recovery_code(bytes([0x4F] * 16)).replace("kidney", "\u212aidey", 1),
+             recovery_code(bytes([0x4F] * 16)).replace("kidney", "\u212aidney", 1),
              "the Kelvin sign lowercases to k under Unicode folding; it is not k here")]:
         assert_typo(typed)
         put(name + ".json", "seal_recovery_code_decode", [typed], why, error("typo"))

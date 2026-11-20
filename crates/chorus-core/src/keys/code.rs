@@ -255,13 +255,22 @@ mod tests {
     fn decoding_normalises_nothing_but_ascii_case() {
         // §4.9: any other code point is part of a token, so that token is not a word of the list.
         // Each of these differs from a real code in a way Unicode normalisation would hide.
-        let s: [u8; 16] = core::array::from_fn(|i| (i * 17) as u8);
+        let s = [0x4Fu8; 16];
         let code = recovery_code(&s);
         let words: Vec<&str> = code.split(' ').collect();
+        assert_eq!(words[1], "kidney");
         let rest = words[1..].join(" ");
-        // U+212A (the Kelvin sign) lowercases to "k" under Unicode folding; "kite" with it as its
-        // first letter is not "kite" here, so the token is not a word
-        assert_eq!(decode_recovery_code(&format!("\u{212A}ite {rest}")).unwrap_err(), Error::Typo);
+        // U+212A (the Kelvin sign) lowercases to "k" under Unicode folding. This is the *valid*
+        // phrase for 0x4f repeated, with only the first letter of "kidney" replaced, so a decoder
+        // that folded Unicode case would accept it and return `s` — it must be a typo here.
+        let kelvin: String = words
+            .iter()
+            .map(|word| if *word == "kidney" { "\u{212A}idney" } else { word })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(decode_recovery_code(&kelvin).unwrap_err(), Error::Typo);
+        // and restoring the ASCII k gives the phrase that decodes to those bytes
+        assert_eq!(decode_recovery_code(&kelvin.replace('\u{212A}', "k")).unwrap(), s);
         // a no-break space, U+0085, U+FEFF and an ideographic space are not the separators §4.9
         // names, so they stay inside a token
         for space in ['\u{a0}', '\u{85}', '\u{feff}', '\u{3000}'] {
