@@ -133,7 +133,15 @@ def main():
     quick = '--quick' in sys.argv
     android = '--android' in sys.argv
     stages = set(EVERYTHING)
-    changed = next((a for a in sys.argv if a == '--changed' or a.startswith('--changed=')), None)
+    # `--changed REF` and `--changed=REF` are the same thing; the space form used to fall back to
+    # `main` because only the `=` form was read
+    changed = None
+    if '--changed' in sys.argv:
+        at = sys.argv.index('--changed')
+        if at + 1 < len(sys.argv):
+            changed = '--changed=' + sys.argv[at + 1]
+    if changed is None:
+        changed = next((a for a in sys.argv if a.startswith('--changed=')), None)
     if changed:
         base = changed.partition('=')[2] or 'main'
         paths = changed_paths(base)
