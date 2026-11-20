@@ -154,11 +154,12 @@ fn applicable(r: &Remap, written_at: i64, at: i64, reading: Reading) -> bool {
     live || bounded
 }
 
-/// §4.1's table: what a `from` id reads as now, by mode.
-fn heirs(e: &RemapEntry) -> Vec<String> {
+/// §4.1's table: what the matched id `x` reads as now, by mode. Dormant and unknown keep **each
+/// member's own identity** — a grouped entry (two `from` ids, no `to`) must not make A read as B —
+/// so they return `x`, never the whole `from` group.
+fn heirs(e: &RemapEntry, x: &str) -> Vec<String> {
     match e.mode {
-        // Dormant and unknown keep their own lineage; an ended one reaches nobody.
-        RemapMode::Dormant | RemapMode::Unknown => e.from.clone(),
+        RemapMode::Dormant | RemapMode::Unknown => vec![x.to_string()],
         RemapMode::Recreated | RemapMode::Replaced => e.to.clone(),
         // Shared: the lineage is convergent, so both read as each other.
         RemapMode::Shared => e.from.iter().chain(e.to.iter()).cloned().collect(),
@@ -187,14 +188,14 @@ pub fn resolve(l: &Lineage, id: &str, written_at: i64, at: i64, reading: Reading
             if reading == Reading::Record && written_at < r.effective_at {
                 match e.past {
                     Past::Keep => next.push(x.clone()),
-                    Past::Heirs => next.extend(heirs(e)),
+                    Past::Heirs => next.extend(heirs(e, x)),
                     Past::Both => {
                         next.push(x.clone());
-                        next.extend(heirs(e));
+                        next.extend(heirs(e, x));
                     }
                 }
             } else {
-                next.extend(heirs(e));
+                next.extend(heirs(e, x));
             }
         }
         // One remap's entries replace all at once; repeats keep their first position.
@@ -333,5 +334,28 @@ mod tests {
         assert!(!h.ended);
         assert!(h.why.is_empty());
         assert_eq!(resolve(&l, "moss", 10, 20, Reading::Record), h);
+    }
+
+    #[test]
+    fn a_grouped_dormant_or_unknown_entry_keeps_each_members_own_identity() {
+        // Astra 6: `from: [a, b], to: []` in a dormant or unknown entry keeps each member as
+        // itself; it must not make a read as b (or both).
+        for mode in [RemapMode::Dormant, RemapMode::Unknown] {
+            let l = Lineage {
+                remaps: vec![Remap {
+                    entries: vec![entry("e1", &["a", "b"], &[], mode, Past::Heirs)],
+                    ..remap("r1", 100, None, 1)
+                }],
+            };
+            for at in [50, 150] {
+                assert_eq!(resolve(&l, "a", 0, at, Reading::Current).ids, ["a"], "{mode:?} at {at}");
+                assert_eq!(resolve(&l, "b", 0, at, Reading::Current).ids, ["b"], "{mode:?} at {at}");
+            }
+            // Record, in the period and before it (the default `past` applies to records written
+            // before the remap; for these modes the heir is the member itself either way).
+            assert_eq!(resolve(&l, "a", 50, 150, Reading::Record).ids, ["a"], "{mode:?}");
+            assert_eq!(resolve(&l, "b", 50, 150, Reading::Record).ids, ["b"], "{mode:?}");
+            assert_eq!(resolve(&l, "a", 150, 150, Reading::Record).ids, ["a"], "{mode:?}");
+        }
     }
 }
