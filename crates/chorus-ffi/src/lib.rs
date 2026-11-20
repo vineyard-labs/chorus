@@ -293,13 +293,13 @@ pub fn seal_kid_public(spki_b64: String) -> Result<String, CoreError> {
     wrap(api::seal_kid_public(&spki_b64))
 }
 
-/// The recovery code for its 16 secret bytes, `XXXX-XXXX-…` (§4.9).
+/// The recovery code for its 16 secret bytes: twelve BIP-39 English words (§4.9, D-342).
 #[uniffi::export]
 pub fn seal_recovery_code(secret_b64: String) -> Result<String, CoreError> {
     wrap(api::seal_recovery_code(&secret_b64))
 }
 
-/// A typed recovery code back to its 16 secret bytes (`typo`/`bad_code` when it isn't one).
+/// A typed recovery code back to its 16 secret bytes: `typo` when it is not one (§4.9).
 #[uniffi::export]
 pub fn seal_recovery_code_decode(typed: String) -> Result<String, CoreError> {
     wrap(api::seal_recovery_code_decode(&typed))

@@ -278,6 +278,8 @@ interface RootCase extends seal.RootInput {
   kmac?: string;
   roster?: seal.Roster;
   revoked?: string[];
+  /** The `mac` of the root below: absent (or empty) at epoch 1 and at a reset (§4.9). */
+  below?: string | null;
   tag?: string;
   signer?: seal.Signer;
   signing_pkcs8?: string;

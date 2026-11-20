@@ -41,8 +41,8 @@ implementation can rebuild the same public keys and signatures; core signs deter
 | `seal_mac_statement` | `purpose`, `account`, `fields_b64` | `"chorus-mac/1" 0x00 lp(purpose) lp(account) ‖ fields` |
 | `seal_sig_statement` | `purpose`, `account`, `e`, `fields_b64` | `"chorus-sig/1" 0x00 lp(purpose) lp(account) u32be(e) ‖ fields` |
 | `seal_kid_public` | `spki_b64` | `kid(Q)` = the first 16 bytes of SHA-256(SPKI), base64url (22 characters) |
-| `seal_recovery_code` | `secret_b64` (16 bytes) | The recovery code, `XXXX-XXXX-…` |
-| `seal_recovery_code_decode` | `typed` | The 16 secret bytes; `typo` when the check bytes differ, `bad_code` when it is not 32 symbols |
+| `seal_recovery_code` | `secret_b64` (16 bytes) | The recovery code: twelve BIP-39 English words, one space between them (4.9, D-342) |
+| `seal_recovery_code_decode` | `typed` | The 16 secret bytes; `typo` for anything that is not twelve words of the list with the right four checksum bits |
 | `seal_shamir_split` | `secret_b64` (32 bytes), `t`, `n`, `random_b64` (32·(t − 1) bytes) | The `n` shares in x order, each `u8(x) ‖ y` (33 bytes) |
 | `seal_shamir_combine` | shares (JSON array of base64url) | The secret, over exactly the shares given; `not_enough` when the list is empty |
 | `seal_file_plan` | `len`, `prefix_b64` (7 bytes) | `{padded_len, blob_len, chunks: [{index, last, nonce, plain: [start, end], blob: [start, end]}]}` |
@@ -78,7 +78,7 @@ object is `{account, epoch, kid, p, exchange_spki, sign_spki, reason, at}`; a MA
 | `fn` | Arguments | Result |
 | --- | --- | --- |
 | `seal_root_fields` | root object (JSON text) | The root fields of §4.9: `u32be(epoch) lp(kid) lp(p) lp(SPKI(Xₑ)) lp(SPKI(Gₑ)) lp(reason) lp(at)` |
-| `seal_root_mac` | root object + `kmac`, `roster: [[to, kid], …]` in the record's order, `revoked` | The `root` MAC over the fields, the roster and `ls(revoked)`, sorted; 43 characters |
+| `seal_root_mac` | root object + `kmac`, `roster: [[to, kid], …]`, `revoked` (both in the record's own order), `below` (the mac of the root below as its 43-character text; absent at epoch 1 and at a reset) | The `root` MAC over the fields, the roster, `revoked` and `lp(below)`; 43 characters |
 | `seal_root_mac_check` | the same + `tag` | `true` when the tag is this record's MAC |
 | `seal_root_sig` | root object + `signer` (`self` or `chain`), `signing_pkcs8` | `{statement, sig}`: `root-self` with `e` = the epoch, or `root` with `e` one below (none at epoch 1: `bad_input`) |
 | `seal_root_sig_check` | root object + `signer`, `signing_spki`, `sig` | `true` when the signature verifies under that key |
