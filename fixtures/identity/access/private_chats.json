@@ -6,8 +6,23 @@
       "why": "D-110 never upward: Garden fronting does not open a chat kept to Moss, in the internal space or a DM",
       "config": {
         "account_id": "acct",
-        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
-        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] } },
+        "members": {
+          "garden": {
+            "id": "garden"
+          },
+          "moss": {
+            "id": "moss"
+          }
+        },
+        "groups": {
+          "gA": {
+            "id": "gA",
+            "kind": "subsystem",
+            "members": [
+              "moss"
+            ]
+          }
+        },
         "types": {
           "contains": {
             "id": "contains",
@@ -15,7 +30,13 @@
             "transitive": true,
             "exclusive": true,
             "priority": 0,
-            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+            "effects": {
+              "see": "back",
+              "act": "back",
+              "one_shown": "off",
+              "side": "back",
+              "posts": "forward"
+            }
           }
         },
         "relations": [
@@ -23,8 +44,16 @@
             "id": "r-garden",
             "type_id": "contains",
             "ends": [
-              { "role": "from", "kind": "member", "id": "garden" },
-              { "role": "to", "kind": "group", "id": "gA" }
+              {
+                "role": "from",
+                "kind": "member",
+                "id": "garden"
+              },
+              {
+                "role": "to",
+                "kind": "group",
+                "id": "gA"
+              }
             ],
             "created_seq": 1,
             "link_clock": "000000000001-0000-00000001"
@@ -38,15 +67,36 @@
           "acct": {
             "id": "acct",
             "name": "Body",
-            "own": [{ "subject_type": "member", "subject_id": "garden", "layer_id": "front", "is_primary": false }],
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "garden",
+                "layer_id": "front",
+                "is_primary": false
+              }
+            ],
             "authorship_layers": null,
             "notification_layers": null
           }
         }
       },
       "chats": {
-        "pm": { "id": "pm", "kind": "member_dm", "space": "internal", "listed": ["moss"] },
-        "dm": { "id": "dm", "kind": "member_dm", "space": "dm", "listed": ["moss"] }
+        "pm": {
+          "id": "pm",
+          "kind": "member_dm",
+          "space": "internal",
+          "listed": [
+            "moss"
+          ]
+        },
+        "dm": {
+          "id": "dm",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "moss"
+          ]
+        }
       },
       "expect": {
         "counted": {
@@ -68,24 +118,181 @@
               ]
             }
           ],
-          "here": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+          "here": [
+            {
+              "member": "garden",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "edges": {
-            "act": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
-            "posts": [{ "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
-            "see": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
-            "side": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }]
+            "act": [
+              {
+                "from": "moss",
+                "to": "garden",
+                "relation": "r-garden",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ],
+            "posts": [
+              {
+                "from": "garden",
+                "to": "moss",
+                "relation": "r-garden",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ],
+            "see": [
+              {
+                "from": "moss",
+                "to": "garden",
+                "relation": "r-garden",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ],
+            "side": [
+              {
+                "from": "moss",
+                "to": "garden",
+                "relation": "r-garden",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ]
           },
-          "shown": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+          "shown": [
+            {
+              "member": "garden",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "present": {
             "acct": {
-              "access": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
-              "authorship": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
-              "chat_alerts": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
-              "mentions": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
-              "reading": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }]
+              "access": [
+                {
+                  "member": "garden",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "garden",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "garden",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "garden",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "garden",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
             }
           },
-          "authorship_layers_unset": ["acct"]
+          "authorship_layers_unset": [
+            "acct"
+          ]
         },
         "queries": [
           {
@@ -93,10 +300,24 @@
             "channel": "pm",
             "expect": {
               "visible": false,
-              "kept": ["moss"],
+              "kept": [
+                "moss"
+              ],
               "speakers": [],
               "closed_for_us": false,
-              "why": [{ "listed": { "chat": "pm", "member": "moss" } }, { "default": { "rule": "hide_private" } }]
+              "why": [
+                {
+                  "listed": {
+                    "chat": "pm",
+                    "member": "moss"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "hide_private"
+                  }
+                }
+              ]
             }
           },
           {
@@ -104,13 +325,29 @@
             "channel": "dm",
             "expect": {
               "visible": false,
-              "kept": ["moss"],
-              "speakers": ["moss"],
+              "kept": [
+                "moss"
+              ],
+              "speakers": [
+                "moss"
+              ],
               "closed_for_us": false,
-              "why": [{ "listed": { "chat": "dm", "member": "moss" } }]
+              "why": [
+                {
+                  "listed": {
+                    "chat": "dm",
+                    "member": "moss"
+                  }
+                }
+              ]
             }
           },
-          { "call": "may_speak", "channel": "dm", "member": "garden", "expect": false }
+          {
+            "call": "may_speak",
+            "channel": "dm",
+            "member": "garden",
+            "expect": false
+          }
         ]
       }
     },
@@ -119,8 +356,23 @@
       "why": "D-110: a chat kept to Garden is everyone's inside it, so Moss fronting shows it",
       "config": {
         "account_id": "acct",
-        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
-        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] } },
+        "members": {
+          "garden": {
+            "id": "garden"
+          },
+          "moss": {
+            "id": "moss"
+          }
+        },
+        "groups": {
+          "gA": {
+            "id": "gA",
+            "kind": "subsystem",
+            "members": [
+              "moss"
+            ]
+          }
+        },
         "types": {
           "contains": {
             "id": "contains",
@@ -128,7 +380,13 @@
             "transitive": true,
             "exclusive": true,
             "priority": 0,
-            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+            "effects": {
+              "see": "back",
+              "act": "back",
+              "one_shown": "off",
+              "side": "back",
+              "posts": "forward"
+            }
           }
         },
         "relations": [
@@ -136,8 +394,16 @@
             "id": "r-garden",
             "type_id": "contains",
             "ends": [
-              { "role": "from", "kind": "member", "id": "garden" },
-              { "role": "to", "kind": "group", "id": "gA" }
+              {
+                "role": "from",
+                "kind": "member",
+                "id": "garden"
+              },
+              {
+                "role": "to",
+                "kind": "group",
+                "id": "gA"
+              }
             ],
             "created_seq": 1,
             "link_clock": "000000000001-0000-00000001"
@@ -151,15 +417,36 @@
           "acct": {
             "id": "acct",
             "name": "Body",
-            "own": [{ "subject_type": "member", "subject_id": "moss", "layer_id": "cocon", "is_primary": false }],
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "moss",
+                "layer_id": "cocon",
+                "is_primary": false
+              }
+            ],
             "authorship_layers": null,
             "notification_layers": null
           }
         }
       },
       "chats": {
-        "pg": { "id": "pg", "kind": "member_dm", "space": "internal", "listed": ["garden"] },
-        "dp": { "id": "dp", "kind": "member_dm", "space": "dm", "listed": ["garden"] }
+        "pg": {
+          "id": "pg",
+          "kind": "member_dm",
+          "space": "internal",
+          "listed": [
+            "garden"
+          ]
+        },
+        "dp": {
+          "id": "dp",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "garden"
+          ]
+        }
       },
       "expect": {
         "counted": {
@@ -181,24 +468,181 @@
               ]
             }
           ],
-          "here": [{ "member": "moss", "layers": ["cocon"], "why": [{ "here": { "front": "acct", "layers": ["cocon"] } }] }],
+          "here": [
+            {
+              "member": "moss",
+              "layers": [
+                "cocon"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "cocon"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "edges": {
-            "act": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
-            "posts": [{ "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
-            "see": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
-            "side": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }]
+            "act": [
+              {
+                "from": "moss",
+                "to": "garden",
+                "relation": "r-garden",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ],
+            "posts": [
+              {
+                "from": "garden",
+                "to": "moss",
+                "relation": "r-garden",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ],
+            "see": [
+              {
+                "from": "moss",
+                "to": "garden",
+                "relation": "r-garden",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ],
+            "side": [
+              {
+                "from": "moss",
+                "to": "garden",
+                "relation": "r-garden",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ]
           },
-          "shown": [{ "member": "moss", "layers": ["cocon"], "why": [{ "here": { "front": "acct", "layers": ["cocon"] } }] }],
+          "shown": [
+            {
+              "member": "moss",
+              "layers": [
+                "cocon"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "cocon"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "present": {
             "acct": {
-              "access": [{ "member": "moss", "layers": ["cocon"], "why": [{ "here": { "front": "acct", "layers": ["cocon"] } }] }],
-              "authorship": [{ "member": "moss", "layers": ["cocon"], "why": [{ "here": { "front": "acct", "layers": ["cocon"] } }] }],
-              "chat_alerts": [{ "member": "moss", "layers": ["cocon"], "why": [{ "here": { "front": "acct", "layers": ["cocon"] } }] }],
-              "mentions": [{ "member": "moss", "layers": ["cocon"], "why": [{ "here": { "front": "acct", "layers": ["cocon"] } }] }],
-              "reading": [{ "member": "moss", "layers": ["cocon"], "why": [{ "here": { "front": "acct", "layers": ["cocon"] } }] }]
+              "access": [
+                {
+                  "member": "moss",
+                  "layers": [
+                    "cocon"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "cocon"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "moss",
+                  "layers": [
+                    "cocon"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "cocon"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "moss",
+                  "layers": [
+                    "cocon"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "cocon"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "moss",
+                  "layers": [
+                    "cocon"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "cocon"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "moss",
+                  "layers": [
+                    "cocon"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "cocon"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
             }
           },
-          "authorship_layers_unset": ["acct"]
+          "authorship_layers_unset": [
+            "acct"
+          ]
         },
         "queries": [
           {
@@ -206,12 +650,28 @@
             "channel": "pg",
             "expect": {
               "visible": true,
-              "kept": ["garden", "moss"],
+              "kept": [
+                "garden",
+                "moss"
+              ],
               "speakers": [],
               "closed_for_us": false,
               "why": [
-                { "listed": { "chat": "pg", "member": "garden" } },
-                { "edge": { "relation": "r-garden", "reltype": "contains", "effect": "see", "from": "moss", "to": "garden" } }
+                {
+                  "listed": {
+                    "chat": "pg",
+                    "member": "garden"
+                  }
+                },
+                {
+                  "edge": {
+                    "relation": "r-garden",
+                    "reltype": "contains",
+                    "effect": "see",
+                    "from": "moss",
+                    "to": "garden"
+                  }
+                }
               ]
             }
           },
@@ -220,12 +680,31 @@
             "channel": "dp",
             "expect": {
               "visible": true,
-              "kept": ["garden", "moss"],
-              "speakers": ["garden", "moss"],
+              "kept": [
+                "garden",
+                "moss"
+              ],
+              "speakers": [
+                "garden",
+                "moss"
+              ],
               "closed_for_us": false,
               "why": [
-                { "listed": { "chat": "dp", "member": "garden" } },
-                { "edge": { "relation": "r-garden", "reltype": "contains", "effect": "see", "from": "moss", "to": "garden" } }
+                {
+                  "listed": {
+                    "chat": "dp",
+                    "member": "garden"
+                  }
+                },
+                {
+                  "edge": {
+                    "relation": "r-garden",
+                    "reltype": "contains",
+                    "effect": "see",
+                    "from": "moss",
+                    "to": "garden"
+                  }
+                }
               ]
             }
           }
@@ -237,29 +716,80 @@
       "why": "D-097 by the front as switched and Read as; D-155/D-098: Read as never opens a private chat in a DM",
       "config": {
         "account_id": "acct",
-        "members": { "kai": { "id": "kai" }, "rin": { "id": "rin" } }
+        "members": {
+          "kai": {
+            "id": "kai"
+          },
+          "rin": {
+            "id": "rin"
+          }
+        }
       },
       "at": 100,
-      "presence": { "layers": {}, "fronts": {} },
+      "presence": {
+        "layers": {},
+        "fronts": {}
+      },
       "reader": "kai",
       "chats": {
-        "ci": { "id": "ci", "kind": "member_dm", "space": "internal", "listed": ["kai", "rin"] },
-        "cd": { "id": "cd", "kind": "member_dm", "space": "dm", "listed": ["kai", "rin"] }
+        "ci": {
+          "id": "ci",
+          "kind": "member_dm",
+          "space": "internal",
+          "listed": [
+            "kai",
+            "rin"
+          ]
+        },
+        "cd": {
+          "id": "cd",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "kai",
+            "rin"
+          ]
+        }
       },
       "expect": {
-        "counted": { "here": [], "shown": [], "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } } },
+        "counted": {
+          "here": [],
+          "shown": [],
+          "present": {
+            "acct": {
+              "access": [],
+              "authorship": [],
+              "chat_alerts": [],
+              "mentions": [],
+              "reading": []
+            }
+          }
+        },
         "queries": [
           {
             "call": "chat",
             "channel": "ci",
             "expect": {
               "visible": true,
-              "kept": ["kai", "rin"],
+              "kept": [
+                "kai",
+                "rin"
+              ],
               "speakers": [],
               "closed_for_us": false,
               "why": [
-                { "listed": { "chat": "ci", "member": "kai" } },
-                { "listed": { "chat": "ci", "member": "rin" } },
+                {
+                  "listed": {
+                    "chat": "ci",
+                    "member": "kai"
+                  }
+                },
+                {
+                  "listed": {
+                    "chat": "ci",
+                    "member": "rin"
+                  }
+                },
                 "read_as"
               ]
             }
@@ -269,12 +799,28 @@
             "channel": "cd",
             "expect": {
               "visible": false,
-              "kept": ["kai", "rin"],
-              "speakers": ["kai", "rin"],
+              "kept": [
+                "kai",
+                "rin"
+              ],
+              "speakers": [
+                "kai",
+                "rin"
+              ],
               "closed_for_us": false,
               "why": [
-                { "listed": { "chat": "cd", "member": "kai" } },
-                { "listed": { "chat": "cd", "member": "rin" } }
+                {
+                  "listed": {
+                    "chat": "cd",
+                    "member": "kai"
+                  }
+                },
+                {
+                  "listed": {
+                    "chat": "cd",
+                    "member": "rin"
+                  }
+                }
               ]
             }
           }
@@ -286,8 +832,23 @@
       "why": "§9.6/hide_private covers internal chats only; UI11b: malformed membership is never unrestricted; D-155: a shared space never limits; §1.2: a thread is as private as its parent's channel",
       "config": {
         "account_id": "acct",
-        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
-        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] } },
+        "members": {
+          "garden": {
+            "id": "garden"
+          },
+          "moss": {
+            "id": "moss"
+          }
+        },
+        "groups": {
+          "gA": {
+            "id": "gA",
+            "kind": "subsystem",
+            "members": [
+              "moss"
+            ]
+          }
+        },
         "types": {
           "contains": {
             "id": "contains",
@@ -295,7 +856,13 @@
             "transitive": true,
             "exclusive": true,
             "priority": 0,
-            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+            "effects": {
+              "see": "back",
+              "act": "back",
+              "one_shown": "off",
+              "side": "back",
+              "posts": "forward"
+            }
           }
         },
         "relations": [
@@ -303,14 +870,24 @@
             "id": "r-garden",
             "type_id": "contains",
             "ends": [
-              { "role": "from", "kind": "member", "id": "garden" },
-              { "role": "to", "kind": "group", "id": "gA" }
+              {
+                "role": "from",
+                "kind": "member",
+                "id": "garden"
+              },
+              {
+                "role": "to",
+                "kind": "group",
+                "id": "gA"
+              }
             ],
             "created_seq": 1,
             "link_clock": "000000000001-0000-00000001"
           }
         ],
-        "prefs": { "hide_private": false }
+        "prefs": {
+          "hide_private": false
+        }
       },
       "at": 100,
       "presence": {
@@ -319,22 +896,81 @@
           "acct": {
             "id": "acct",
             "name": "Body",
-            "own": [{ "subject_type": "member", "subject_id": "garden", "layer_id": "front", "is_primary": false }],
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "garden",
+                "layer_id": "front",
+                "is_primary": false
+              }
+            ],
             "authorship_layers": null,
             "notification_layers": null
           }
         }
       },
       "chats": {
-        "hm": { "id": "hm", "kind": "member_dm", "space": "internal", "listed": ["moss"] },
-        "mm": { "id": "mm", "kind": "member_dm", "space": "internal", "listed": 42 },
-        "md": { "id": "md", "kind": "member_dm", "space": "dm", "listed": 42 },
-        "sm": { "id": "sm", "kind": "text", "space": "shared", "listed": ["moss"] },
-        "open": { "id": "open", "kind": "text", "space": "dm", "listed": [] },
-        "t": { "id": "t", "kind": "thread", "space": "dm", "listed": [], "thread_parent_channel": "open" },
-        "orphan": { "id": "orphan", "kind": "thread", "space": "dm", "listed": [] },
-        "tc1": { "id": "tc1", "kind": "thread", "space": "dm", "listed": [], "thread_parent_channel": "tc2" },
-        "tc2": { "id": "tc2", "kind": "thread", "space": "dm", "listed": [], "thread_parent_channel": "tc1" }
+        "hm": {
+          "id": "hm",
+          "kind": "member_dm",
+          "space": "internal",
+          "listed": [
+            "moss"
+          ]
+        },
+        "mm": {
+          "id": "mm",
+          "kind": "member_dm",
+          "space": "internal",
+          "listed": 42
+        },
+        "md": {
+          "id": "md",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": 42
+        },
+        "sm": {
+          "id": "sm",
+          "kind": "text",
+          "space": "shared",
+          "listed": [
+            "moss"
+          ]
+        },
+        "open": {
+          "id": "open",
+          "kind": "text",
+          "space": "dm",
+          "listed": []
+        },
+        "t": {
+          "id": "t",
+          "kind": "thread",
+          "space": "dm",
+          "listed": [],
+          "thread_parent_channel": "open"
+        },
+        "orphan": {
+          "id": "orphan",
+          "kind": "thread",
+          "space": "dm",
+          "listed": []
+        },
+        "tc1": {
+          "id": "tc1",
+          "kind": "thread",
+          "space": "dm",
+          "listed": [],
+          "thread_parent_channel": "tc2"
+        },
+        "tc2": {
+          "id": "tc2",
+          "kind": "thread",
+          "space": "dm",
+          "listed": [],
+          "thread_parent_channel": "tc1"
+        }
       },
       "expect": {
         "counted": {
@@ -356,24 +992,181 @@
               ]
             }
           ],
-          "here": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+          "here": [
+            {
+              "member": "garden",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "edges": {
-            "act": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
-            "posts": [{ "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
-            "see": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
-            "side": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }]
+            "act": [
+              {
+                "from": "moss",
+                "to": "garden",
+                "relation": "r-garden",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ],
+            "posts": [
+              {
+                "from": "garden",
+                "to": "moss",
+                "relation": "r-garden",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ],
+            "see": [
+              {
+                "from": "moss",
+                "to": "garden",
+                "relation": "r-garden",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ],
+            "side": [
+              {
+                "from": "moss",
+                "to": "garden",
+                "relation": "r-garden",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ]
           },
-          "shown": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+          "shown": [
+            {
+              "member": "garden",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "present": {
             "acct": {
-              "access": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
-              "authorship": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
-              "chat_alerts": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
-              "mentions": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
-              "reading": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }]
+              "access": [
+                {
+                  "member": "garden",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "garden",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "garden",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "garden",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "garden",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
             }
           },
-          "authorship_layers_unset": ["acct"]
+          "authorship_layers_unset": [
+            "acct"
+          ]
         },
         "queries": [
           {
@@ -381,10 +1174,24 @@
             "channel": "hm",
             "expect": {
               "visible": true,
-              "kept": ["moss"],
+              "kept": [
+                "moss"
+              ],
               "speakers": [],
               "closed_for_us": false,
-              "why": [{ "listed": { "chat": "hm", "member": "moss" } }, { "default": { "rule": "hide_private_off" } }]
+              "why": [
+                {
+                  "listed": {
+                    "chat": "hm",
+                    "member": "moss"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "hide_private_off"
+                  }
+                }
+              ]
             }
           },
           {
@@ -395,7 +1202,13 @@
               "kept": [],
               "speakers": [],
               "closed_for_us": false,
-              "why": [{ "default": { "rule": "malformed" } }]
+              "why": [
+                {
+                  "default": {
+                    "rule": "malformed"
+                  }
+                }
+              ]
             }
           },
           {
@@ -406,7 +1219,13 @@
               "kept": [],
               "speakers": [],
               "closed_for_us": false,
-              "why": [{ "default": { "rule": "malformed" } }]
+              "why": [
+                {
+                  "default": {
+                    "rule": "malformed"
+                  }
+                }
+              ]
             }
           },
           {
@@ -417,7 +1236,13 @@
               "kept": [],
               "speakers": [],
               "closed_for_us": false,
-              "why": [{ "default": { "rule": "shared_space" } }]
+              "why": [
+                {
+                  "default": {
+                    "rule": "shared_space"
+                  }
+                }
+              ]
             }
           },
           {
@@ -428,7 +1253,13 @@
               "kept": [],
               "speakers": [],
               "closed_for_us": false,
-              "why": [{ "default": { "rule": "not_limited" } }]
+              "why": [
+                {
+                  "default": {
+                    "rule": "not_limited"
+                  }
+                }
+              ]
             }
           },
           {
@@ -439,7 +1270,18 @@
               "kept": [],
               "speakers": [],
               "closed_for_us": false,
-              "why": [{ "default": { "rule": "thread_parent" } }, { "default": { "rule": "not_limited" } }]
+              "why": [
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "not_limited"
+                  }
+                }
+              ]
             }
           },
           {
@@ -450,7 +1292,13 @@
               "kept": [],
               "speakers": [],
               "closed_for_us": false,
-              "why": [{ "default": { "rule": "thread_parent" } }]
+              "why": [
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                }
+              ]
             }
           },
           {
@@ -462,22 +1310,67 @@
               "speakers": [],
               "closed_for_us": false,
               "why": [
-                { "default": { "rule": "thread_parent" } },
-                { "default": { "rule": "thread_parent" } },
-                { "closed_cycle": { "members": ["tc1"] } }
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "closed_cycle": {
+                    "members": [
+                      "tc1"
+                    ]
+                  }
+                }
               ]
             }
           },
           {
             "call": "chat",
             "channel": "gone",
-            "expect": { "visible": false, "kept": [], "speakers": [], "closed_for_us": false, "why": [] }
+            "expect": {
+              "visible": false,
+              "kept": [],
+              "speakers": [],
+              "closed_for_us": false,
+              "why": []
+            }
           },
-          { "call": "may_speak", "channel": "mm", "member": "garden", "expect": false },
-          { "call": "may_speak", "channel": "md", "member": "garden", "expect": false },
-          { "call": "may_speak", "channel": "orphan", "member": "garden", "expect": false },
-          { "call": "may_speak", "channel": "tc1", "member": "garden", "expect": false },
-          { "call": "may_speak", "channel": "gone", "member": "garden", "expect": false }
+          {
+            "call": "may_speak",
+            "channel": "mm",
+            "member": "garden",
+            "expect": false
+          },
+          {
+            "call": "may_speak",
+            "channel": "md",
+            "member": "garden",
+            "expect": false
+          },
+          {
+            "call": "may_speak",
+            "channel": "orphan",
+            "member": "garden",
+            "expect": false
+          },
+          {
+            "call": "may_speak",
+            "channel": "tc1",
+            "member": "garden",
+            "expect": false
+          },
+          {
+            "call": "may_speak",
+            "channel": "gone",
+            "member": "garden",
+            "expect": false
+          }
         ]
       }
     },
@@ -486,8 +1379,23 @@
       "why": "§1.2: a Chat carries the channel's flags; stage 4 hides an archived or deleted channel as CurrentView::channel does today",
       "config": {
         "account_id": "acct",
-        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
-        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] } },
+        "members": {
+          "garden": {
+            "id": "garden"
+          },
+          "moss": {
+            "id": "moss"
+          }
+        },
+        "groups": {
+          "gA": {
+            "id": "gA",
+            "kind": "subsystem",
+            "members": [
+              "moss"
+            ]
+          }
+        },
         "types": {
           "contains": {
             "id": "contains",
@@ -495,7 +1403,13 @@
             "transitive": true,
             "exclusive": true,
             "priority": 0,
-            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+            "effects": {
+              "see": "back",
+              "act": "back",
+              "one_shown": "off",
+              "side": "back",
+              "posts": "forward"
+            }
           }
         },
         "relations": [
@@ -503,8 +1417,16 @@
             "id": "r-garden",
             "type_id": "contains",
             "ends": [
-              { "role": "from", "kind": "member", "id": "garden" },
-              { "role": "to", "kind": "group", "id": "gA" }
+              {
+                "role": "from",
+                "kind": "member",
+                "id": "garden"
+              },
+              {
+                "role": "to",
+                "kind": "group",
+                "id": "gA"
+              }
             ],
             "created_seq": 1,
             "link_clock": "000000000001-0000-00000001"
@@ -518,17 +1440,53 @@
           "acct": {
             "id": "acct",
             "name": "Body",
-            "own": [{ "subject_type": "member", "subject_id": "garden", "layer_id": "front", "is_primary": false }],
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "garden",
+                "layer_id": "front",
+                "is_primary": false
+              }
+            ],
             "authorship_layers": null,
             "notification_layers": null
           }
         }
       },
       "chats": {
-        "cd": { "id": "cd", "kind": "member_dm", "space": "dm", "listed": ["garden"] },
-        "ca": { "id": "ca", "kind": "member_dm", "space": "dm", "listed": ["garden"], "archived": true },
-        "cx": { "id": "cx", "kind": "member_dm", "space": "dm", "listed": ["garden"], "deleted": true },
-        "t": { "id": "t", "kind": "thread", "space": "dm", "listed": [], "thread_parent_channel": "ca" }
+        "cd": {
+          "id": "cd",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "garden"
+          ]
+        },
+        "ca": {
+          "id": "ca",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "garden"
+          ],
+          "archived": true
+        },
+        "cx": {
+          "id": "cx",
+          "kind": "member_dm",
+          "space": "dm",
+          "listed": [
+            "garden"
+          ],
+          "deleted": true
+        },
+        "t": {
+          "id": "t",
+          "kind": "thread",
+          "space": "dm",
+          "listed": [],
+          "thread_parent_channel": "ca"
+        }
       },
       "expect": {
         "counted": {
@@ -550,24 +1508,181 @@
               ]
             }
           ],
-          "here": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+          "here": [
+            {
+              "member": "garden",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "edges": {
-            "act": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
-            "posts": [{ "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
-            "see": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
-            "side": [{ "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }]
+            "act": [
+              {
+                "from": "moss",
+                "to": "garden",
+                "relation": "r-garden",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ],
+            "posts": [
+              {
+                "from": "garden",
+                "to": "moss",
+                "relation": "r-garden",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ],
+            "see": [
+              {
+                "from": "moss",
+                "to": "garden",
+                "relation": "r-garden",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ],
+            "side": [
+              {
+                "from": "moss",
+                "to": "garden",
+                "relation": "r-garden",
+                "reltype": "contains",
+                "kind": "direct",
+                "transitive": true
+              }
+            ]
           },
-          "shown": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+          "shown": [
+            {
+              "member": "garden",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "present": {
             "acct": {
-              "access": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
-              "authorship": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
-              "chat_alerts": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
-              "mentions": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
-              "reading": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }]
+              "access": [
+                {
+                  "member": "garden",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "garden",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "garden",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "garden",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "garden",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
             }
           },
-          "authorship_layers_unset": ["acct"]
+          "authorship_layers_unset": [
+            "acct"
+          ]
         },
         "queries": [
           {
@@ -575,12 +1690,31 @@
             "channel": "cd",
             "expect": {
               "visible": true,
-              "kept": ["garden", "moss"],
-              "speakers": ["garden", "moss"],
+              "kept": [
+                "garden",
+                "moss"
+              ],
+              "speakers": [
+                "garden",
+                "moss"
+              ],
               "closed_for_us": false,
               "why": [
-                { "listed": { "chat": "cd", "member": "garden" } },
-                { "edge": { "relation": "r-garden", "reltype": "contains", "effect": "see", "from": "moss", "to": "garden" } }
+                {
+                  "listed": {
+                    "chat": "cd",
+                    "member": "garden"
+                  }
+                },
+                {
+                  "edge": {
+                    "relation": "r-garden",
+                    "reltype": "contains",
+                    "effect": "see",
+                    "from": "moss",
+                    "to": "garden"
+                  }
+                }
               ]
             }
           },
@@ -592,7 +1726,13 @@
               "kept": [],
               "speakers": [],
               "closed_for_us": false,
-              "why": [{ "default": { "rule": "archived_channel" } }]
+              "why": [
+                {
+                  "default": {
+                    "rule": "archived_channel"
+                  }
+                }
+              ]
             }
           },
           {
@@ -603,7 +1743,13 @@
               "kept": [],
               "speakers": [],
               "closed_for_us": false,
-              "why": [{ "default": { "rule": "deleted_channel" } }]
+              "why": [
+                {
+                  "default": {
+                    "rule": "deleted_channel"
+                  }
+                }
+              ]
             }
           },
           {
@@ -614,12 +1760,115 @@
               "kept": [],
               "speakers": [],
               "closed_for_us": false,
-              "why": [{ "default": { "rule": "thread_parent" } }, { "default": { "rule": "archived_channel" } }]
+              "why": [
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "archived_channel"
+                  }
+                }
+              ]
             }
           },
-          { "call": "may_speak", "channel": "ca", "member": "garden", "expect": false },
-          { "call": "may_speak", "channel": "cx", "member": "garden", "expect": false },
-          { "call": "may_speak", "channel": "t", "member": "garden", "expect": false }
+          {
+            "call": "may_speak",
+            "channel": "ca",
+            "member": "garden",
+            "expect": false
+          },
+          {
+            "call": "may_speak",
+            "channel": "cx",
+            "member": "garden",
+            "expect": false
+          },
+          {
+            "call": "may_speak",
+            "channel": "t",
+            "member": "garden",
+            "expect": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "a thread with a malformed list is hidden even under a visible parent",
+      "why": "§1.2/UI11b: a malformed stored list is never unrestricted, and server search checks a thread's own list before following its parent message; the thread must not inherit the parent's visible, speakable answer",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          }
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {}
+      },
+      "chats": {
+        "parent": {
+          "id": "parent",
+          "kind": "text",
+          "space": "shared",
+          "listed": []
+        },
+        "thread": {
+          "id": "thread",
+          "kind": "thread",
+          "space": "shared",
+          "listed": {
+            "a": 1
+          },
+          "thread_parent_channel": "parent"
+        }
+      },
+      "expect": {
+        "counted": {
+          "here": [],
+          "shown": [],
+          "present": {
+            "acct": {
+              "access": [],
+              "authorship": [],
+              "chat_alerts": [],
+              "mentions": [],
+              "reading": []
+            }
+          }
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "thread",
+            "expect": {
+              "visible": false,
+              "kept": [],
+              "speakers": [],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "default": {
+                    "rule": "malformed"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "thread",
+            "member": "a",
+            "expect": false
+          }
         ]
       }
     }

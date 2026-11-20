@@ -249,6 +249,11 @@ fn chat_at(
         return Answer::unknown(vec![Reason::Default { rule }]);
     }
     if chat.kind == ChannelKind::Thread {
+        // §1.2/UI11b and the server's `CurrentView`: a thread's own stored list is checked before
+        // its parent message is followed; malformed membership is never unrestricted.
+        if chat.listed.is_err() {
+            return Answer::unknown(vec![Reason::Default { rule: "malformed" }]);
+        }
         let Some(parent) = &chat.thread_parent_channel else {
             return Answer::unknown(vec![Reason::Default { rule: "thread_parent" }]);
         };
