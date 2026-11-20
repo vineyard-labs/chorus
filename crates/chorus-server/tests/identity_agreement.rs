@@ -456,6 +456,9 @@ fn malformed_membership_is_the_known_difference() {
     let b = w.account("person", "b");
     let (space, general) = dm(&mut w, &a, &b);
     let kai = w.member(&a, "Kai");
+    // An unlisted member: the old code's empty kept list let anyone speak (Astra 1); the switched
+    // site must refuse them too.
+    let rin = w.member(&a, "Rin");
     // An object whose value is a member id: `json_each` walks the values, so today keeps the chat
     // to Kai; the resolver cannot read the shape and hides the chat.
     w.c.execute(
@@ -467,16 +470,17 @@ fn malformed_membership_is_the_known_difference() {
     let now = w.at();
 
     let diffs = differences_now(&w, &a, now);
-    // DIFFERENCE 1: the kept side is now the resolver's own answer (empty); the speaker side still
-    // differs because `private_chat` computes its list from the kept set below the resolver's
-    // `may_speak`. UI11b: malformed membership is never unrestricted.
+    // DIFFERENCE 1, closed by the switch: `kept_to` and `private_chat` now answer from stage 4, so
+    // the malformed chat is kept to nobody (UI11b) and every speaker is refused.
     assert!(perms::kept_to(&w.c, &a, &general).unwrap().is_empty(), "the switched site: kept to nobody");
+    let op = send_op(&space, &general, &kai, now);
+    let why = perms::write_denied(&w.c, &a, &op).unwrap();
+    assert_eq!(why.as_deref(), Some(KEPT), "UI11b: the switched site refuses the listed speaker");
+    let op = send_op(&space, &general, &rin, now);
+    let why = perms::write_denied(&w.c, &a, &op).unwrap();
+    assert_eq!(why.as_deref(), Some(KEPT), "UI11b/Astra 1: an unlisted speaker is refused too");
+    assert!(diffs.is_empty(), "the switch closed the difference: {diffs:?}");
     assert_only_known(&w, &a, &diffs);
-    assert!(
-        diffs.iter().all(|d| !d.question.starts_with("kept:")),
-        "no kept difference remains once the site answers as the resolver: {diffs:?}"
-    );
-    assert!(diffs.iter().any(|d| d.known == Some(MALFORMED_SPEAKER)), "{diffs:?}");
     let loaded = identity_load::load(&w.c, &a, now).unwrap();
     let moment = Moment { at: now, presence: &loaded.presence, reader: None };
     let counted = identity::resolve(&loaded.config, &moment).counted.value().clone();
@@ -496,6 +500,7 @@ fn an_archived_or_deleted_channel_is_the_known_difference() {
         let b = w.account("person", "b");
         let (space, _general) = dm(&mut w, &a, &b);
         let kai = w.member(&a, "Kai");
+        let rin = w.member(&a, "Rin");
         let scope = format!("space:{space}");
         let chat = w.private_channel(&a, &space, "Kept", &[kai.as_str()]);
         if archived {
@@ -507,12 +512,16 @@ fn an_archived_or_deleted_channel_is_the_known_difference() {
         let now = w.at();
 
         let diffs = differences_now(&w, &a, now);
-        // DIFFERENCE 2: the switched site keeps nobody for an archived or deleted chat (the resolver
-        // hides it), while `write_denied` below it still lets the speaker through.
+        // DIFFERENCE 2, closed by the switch: an archived or deleted chat is kept to nobody and
+        // refuses its speakers, as the resolver says.
         assert!(perms::kept_to(&w.c, &a, &chat).unwrap().is_empty(), "the switched site: kept to nobody");
         let op = send_op(&space, &chat, &kai, now);
-        assert!(perms::write_denied(&w.c, &a, &op).unwrap().is_none(), "today: Kai may still write");
-        assert!(diffs.iter().any(|d| d.known == Some(GONE_SPEAKER)), "archived={archived}: {diffs:?}");
+        let why = perms::write_denied(&w.c, &a, &op).unwrap();
+        assert_eq!(why.as_deref(), Some(KEPT), "archived={archived}: the switched site refuses the listed speaker");
+        let op = send_op(&space, &chat, &rin, now);
+        let why = perms::write_denied(&w.c, &a, &op).unwrap();
+        assert_eq!(why.as_deref(), Some(KEPT), "archived={archived}: Astra 1, an unlisted speaker is refused too");
+        assert!(diffs.is_empty(), "archived={archived}: the switch closed the difference: {diffs:?}");
         // The resolver: the chat is hidden, so nothing speaks into it.
         let loaded = identity_load::load(&w.c, &a, now).unwrap();
         let moment = Moment { at: now, presence: &loaded.presence, reader: None };
@@ -890,10 +899,11 @@ fn seeded_worlds_agree_difference_for_difference() {
     for (rule, count) in &seen {
         eprintln!("known difference seen {count} time(s): {rule}");
     }
-    assert!(
-        seen.keys().any(|rule| rule.contains("malformed")),
-        "the sweep never hit the malformed-membership difference"
-    );
+    // After Batch 1 Site 2 the malformed and gone-channel categories are switched to the resolver
+    // and no longer differ, so the sweep no longer sees them; the remaining known differences (the
+    // speaker ones, until Site 3) are still counted above and any new one fails the sweep. This
+    // guard used to assert the malformed category appeared; it is removed rather than inverted,
+    // because "no difference" is now the correct result for that question.
 }
 
 #[test]

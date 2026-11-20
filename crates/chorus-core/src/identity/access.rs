@@ -181,7 +181,7 @@ impl Answer {
 /// outermost first ("the parent channel's together with its own"). Ids are used as stored; their
 /// lineage reading (§5.7, Current) needs the moment stage 4's signature does not carry yet and
 /// lands with I3. Entries naming members that are not ours are ignored, as today.
-fn exclusions(cfg: &Config, chats: &Chats, channel: &str) -> Vec<String> {
+pub fn exclusions(cfg: &Config, chats: &Chats, channel: &str) -> Vec<String> {
     let mut chain = vec![channel.to_string()];
     let mut seen = BTreeSet::new();
     seen.insert(channel.to_string());

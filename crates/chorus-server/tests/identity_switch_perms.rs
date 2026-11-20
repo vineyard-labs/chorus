@@ -1,0 +1,123 @@
+//! Batch 1 Site 2 (`perms::private_chat`/`write_denied`) switched to stage 4: the four narrowed
+//! rows, each naming the rule it follows.
+//!
+//! | row | rule |
+//! | --- | --- |
+//! | stored `member_ids` that is not a list refuses every speaker | UI11b / §1.2: malformed is never unrestricted, and the resolver fails closed |
+//! | an archived or deleted DM chat refuses its speakers | §2 `CurrentView`/stage 4: a chat with the channel's flags is hidden, so nobody speaks |
+//! | an exclusion refuses the excluded author in a DM | D-264 / §5.7: exclusions are hard outside our own space |
+//! | an exclusion refuses the excluded author in a shared space | D-264: the explicit exclusion rule is our `chat_exclude:` pref, whichever non-internal space |
+//!
+//! Each of these answered "allowed" before the switch (the old code kept the malformed chat
+//! unrestricted, ignored the channel flags, and never looked at `chat_exclude:`); the tests would
+//! fail on the parent commit.
+
+mod common;
+
+use chorus_core::hlc::Hlc;
+use chorus_core::id::new_id;
+use chorus_core::op::Op;
+use chorus_core::time::TimeSource;
+use chorus_server::perms;
+use common::identity::{World, dm};
+use serde_json::json;
+
+const KEPT: &str = "this private chat is kept to some of your members";
+
+fn send_op(space: &str, channel: &str, member: &str, at: i64) -> Op {
+    Op {
+        id: new_id(at as u64, [0x61; 10]),
+        kind: "message.send".into(),
+        v: 1,
+        scope: format!("space:{space}"),
+        entity_id: Some(new_id(at as u64, [0x62; 10])),
+        hlc: Hlc::new(at as u64, 0, 7),
+        device_at: at,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload: json!({"channel_id": channel, "authors": [member], "text": "x", "entities": []}),
+        seq: None,
+        account_id: None,
+        device_id: None,
+        occurred_at: None,
+        received_at: None,
+    }
+}
+
+/// What the server would answer an author's send in `channel`, as `write_denied` does at ingest.
+fn denied(w: &World, viewer: &str, space: &str, channel: &str, member: &str) -> Option<String> {
+    let op = send_op(space, channel, member, chorus_server::now_ms());
+    perms::write_denied(&w.c, viewer, &op).unwrap()
+}
+
+#[test]
+fn malformed_member_ids_refuses_every_speaker() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let (space, _general) = dm(&mut w, &a, &b);
+    let kai = w.member(&a, "Kai");
+    let june = w.member(&a, "June");
+    let chat = w.private_channel(&a, &space, "Kept", &[kai.as_str(), june.as_str()]);
+    // The column's CHECK keeps it valid JSON, so this is the shape a bad writer can leave.
+    w.c.execute("UPDATE channel SET member_ids = ?2 WHERE id = ?1", rusqlite::params![chat, r#"{"a": 1}"#]).unwrap();
+    for member in [&kai, &june] {
+        let why = denied(&w, &a, &space, &chat, member);
+        assert!(why.as_deref().is_some_and(|w| w.contains(KEPT)), "UI11b: {member} must be refused: {why:?}");
+    }
+}
+
+#[test]
+fn an_archived_or_deleted_dm_chat_refuses_speakers() {
+    for archived in [true, false] {
+        let mut w = World::new();
+        let a = w.account("system", "a");
+        let b = w.account("person", "b");
+        let (space, _general) = dm(&mut w, &a, &b);
+        let kai = w.member(&a, "Kai");
+        let rin = w.member(&a, "Rin");
+        let chat = w.private_channel(&a, &space, "Kept", &[kai.as_str()]);
+        let scope = format!("space:{space}");
+        w.op(&a, if archived { "channel.archive" } else { "channel.delete" }, &scope, &chat, json!({}));
+        for member in [&kai, &rin] {
+            let why = denied(&w, &a, &space, &chat, member);
+            assert!(
+                why.as_deref().is_some_and(|w| w.contains(KEPT)),
+                "archived={archived}: a flagged chat refuses its speakers (unlisted included): {why:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_dm_exclusion_refuses_the_excluded_author() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let (space, _general) = dm(&mut w, &a, &b);
+    let kai = w.member(&a, "Kai");
+    let june = w.member(&a, "June");
+    let chat = w.private_channel(&a, &space, "Kept", &[kai.as_str(), june.as_str()]);
+    w.pref(&a, &format!("chat_exclude:{chat}"), json!([kai]));
+    let why = denied(&w, &a, &space, &chat, &kai);
+    assert!(why.as_deref().is_some_and(|w| w.contains(KEPT)), "D-264: the excluded author is refused: {why:?}");
+    assert!(denied(&w, &a, &space, &chat, &june).is_none(), "D-264: everyone else of ours may still speak");
+}
+
+#[test]
+fn a_shared_chat_exclusion_refuses_the_excluded_author() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let kai = w.member(&a, "Kai");
+    let june = w.member(&a, "June");
+    let shared = w.space(&a, "shared", "Shared");
+    let room = w.channel(&a, &shared, "text", "room", json!({}));
+    w.pref(&a, &format!("chat_exclude:{room}"), json!([kai]));
+    let why = denied(&w, &a, &shared, &room, &kai);
+    assert!(why.as_deref().is_some_and(|w| w.contains(KEPT)), "D-264 in a shared space: {why:?}");
+    assert!(denied(&w, &a, &shared, &room, &june).is_none(), "D-264: everyone else of ours may still speak");
+}

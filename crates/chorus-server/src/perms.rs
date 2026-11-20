@@ -257,9 +257,10 @@ pub fn write_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
     {
         return Ok(Some("only its author can edit a message".into()));
     }
-    // private chats (D-098) are a DM's only (D-155): elsewhere `member_ids` has no effect
-    if kind.as_deref() == Some("dm")
-        && let Some(why) = private_chat(conn, author, o, space)?
+    // private chats (D-098) are a DM's only (D-155), but an exclusion is hard in any chat outside
+    // our own space (D-264): `private_chat` still leaves `member_ids` alone outside a DM.
+    if kind.as_deref() != Some("internal")
+        && let Some(why) = private_chat(conn, author, o, space, kind.as_deref())?
     {
         return Ok(Some(why));
     }
@@ -545,10 +546,20 @@ fn string_list(v: Option<&Value>) -> Vec<String> {
 /// to (`member_ids`) speaks there only as them; `member_ids` names only members of the space's
 /// accounts; and only an account changes which of its own members are listed, so the other side
 /// can't open someone's private chat to the rest of their system. `Some(reason)`: refused.
-fn private_chat(conn: &Connection, author: &str, o: &Op, space: &str) -> anyhow::Result<Option<String>> {
+fn private_chat(
+    conn: &Connection,
+    author: &str,
+    o: &Op,
+    space: &str,
+    kind: Option<&str>,
+) -> anyhow::Result<Option<String>> {
     let p = &o.payload;
     let k = o.kind.as_str();
     if matches!(k, "channel.create" | "channel.set") {
+        // D-155: `member_ids` has no effect outside a DM space, so this half runs only there.
+        if kind != Some("dm") {
+            return Ok(None);
+        }
         let Some(listed) = p.get("member_ids") else { return Ok(None) };
         let listed = string_list(Some(listed));
         for id in &listed {
@@ -599,8 +610,23 @@ fn private_chat(conn: &Connection, author: &str, o: &Op, space: &str) -> anyhow:
         _ => return Ok(None),
     };
     let Some(channel) = channel else { return Ok(None) };
-    let kept = kept_to(conn, author, &channel)?;
-    if kept.is_empty() {
+    let answer = crate::identity_load::answer(conn, author, crate::now_ms())?;
+    // A channel (or a thread's parent) the projection has not seen yet is left alone, like every
+    // other early reference: nothing is refused on a chat we cannot read.
+    let Some(chat) = answer.chats.get(&channel) else { return Ok(None) };
+    let resolved = if chat.kind == chorus_core::identity::access::ChannelKind::Thread {
+        match chat.thread_parent_channel.as_ref().and_then(|parent| answer.chats.get(parent)) {
+            Some(parent) => parent,
+            None => return Ok(None),
+        }
+    } else {
+        chat
+    };
+    let exclusions = chorus_core::identity::access::exclusions(&answer.config, &answer.chats, &channel);
+    let dm = resolved.space == chorus_core::identity::access::SpaceKind::Dm;
+    // D-098 in a DM; D-264 (an exclusion) outside our own space; otherwise there is no speaker
+    // rule here (D-155's shared space, D-097's internal space).
+    if !dm && exclusions.is_empty() {
         return Ok(None);
     }
     let mut speakers = string_list(p.get("authors"));
@@ -608,7 +634,9 @@ fn private_chat(conn: &Connection, author: &str, o: &Op, space: &str) -> anyhow:
         speakers.extend(string_list(s.get("authors")));
     }
     speakers.extend(str_of(p, "member_id").map(str::to_string));
-    Ok((!speakers.iter().all(|s| kept.contains(s)))
+    let may_speak =
+        |m: &str| chorus_core::identity::access::may_speak(&answer.config, &answer.counted, &answer.chats, &channel, m);
+    Ok((!speakers.iter().all(|s| may_speak(s)))
         .then(|| "this private chat is kept to some of your members: only they can speak here".into()))
 }
 
