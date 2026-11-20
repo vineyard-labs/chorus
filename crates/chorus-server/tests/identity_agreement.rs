@@ -8,7 +8,7 @@
 //!
 //! | Resolver | Today |
 //! | --- | --- |
-//! | stage 4 `ChatAccess.kept` | `perms::kept_to` (`listed_in`, `with_parts`) |
+//! | stage 4 `ChatAccess.kept` | `perms::kept_to` (switched to stage 4 at Batch 1 Site 1; the old `listed_in`/`with_parts` path is gone) |
 //! | stage 4 `may_speak` | `perms::private_chat`, reached through `perms::write_denied` |
 //! | stage 4 `ChatAccess.visible` | `search_view::CurrentView::channel` |
 //! | stage 3 `present[authorship]` into the default speaker | `messages::default_author`, through `messages::send` with no authors |
