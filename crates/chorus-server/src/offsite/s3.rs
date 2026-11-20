@@ -79,10 +79,13 @@ pub struct S3 {
 }
 
 /// One HTTP client: a total request deadline (`None` for downloads) and an idle-read deadline.
+/// Redirects are never followed: a signed request is for one origin, and reqwest's cross-origin
+/// cleanup would not remove the `x-amz-security-token` header we sign and send.
 fn build_client(request: Option<Duration>, read: Duration) -> Result<reqwest::Client, S3Error> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(read)
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("Chorus/", env!("CARGO_PKG_VERSION")));
     if let Some(request) = request {
         builder = builder.timeout(request);

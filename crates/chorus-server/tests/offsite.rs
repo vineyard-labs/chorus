@@ -1443,6 +1443,49 @@ async fn a_mixed_case_bucket_signs_the_host_it_sends() {
 }
 
 #[tokio::test]
+async fn a_signed_request_never_follows_a_redirect_to_another_origin() {
+    // reqwest's cross-origin cleanup strips Authorization and cookies but not the custom
+    // x-amz-security-token header, so following a redirect would hand the session token to another
+    // origin. A signed request must treat a redirect as an answer, not a detour.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let victim = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let victim_base = format!("http://{}", victim.local_addr().unwrap());
+    let seen = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = seen.clone();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut socket, _)) = victim.accept().await {
+            count.fetch_add(1, Ordering::Relaxed);
+            let mut buffer = [0u8; 4096];
+            let _ = socket.read(&mut buffer).await;
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        }
+    });
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", origin.local_addr().unwrap());
+    let location = format!("{victim_base}/stolen.json");
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut socket, _)) = origin.accept().await {
+            let mut buffer = [0u8; 4096];
+            let _ = socket.read(&mut buffer).await;
+            let response =
+                format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n");
+            let _ = socket.write_all(response.as_bytes()).await;
+        }
+    });
+    let token = "redirect-token-4f2c";
+    let s3 = S3::new(&config(&base), Credentials::new(ACCESS_KEY, SECRET, Some(token.into()))).unwrap();
+    let error = s3.put_object("chorus/redirect.json", b"x".to_vec(), "application/json").await.unwrap_err();
+    assert!(matches!(error, S3Error::Status { status: 307, .. }), "{error:?}");
+    assert_eq!(
+        seen.load(Ordering::Relaxed),
+        0,
+        "the redirect target was never asked, so it never saw the session token"
+    );
+}
+
+#[tokio::test]
 async fn a_skewed_date_is_refused() {
     let stand = StandIn::start().await;
     let authority = stand.base.trim_start_matches("http://");
