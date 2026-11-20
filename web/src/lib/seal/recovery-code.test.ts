@@ -121,3 +121,25 @@ describe('the encoder uses the bytes it was called with', () => {
     expect(await decodeRecoveryCode(code)).toEqual(new Uint8Array(16).fill(0xff));
   });
 });
+
+/**
+ * §4.9 names five ASCII whitespace code points, at the ends and between words. JS's
+ * `String.prototype.trim` would also strip U+FEFF, U+00A0 and U+3000, so the boundary matters as
+ * much as the between-words cases above (F3 H6).
+ */
+describe('whitespace at the boundaries', () => {
+  it('trims only the five ASCII code points', async () => {
+    const s = new Uint8Array(16);
+    const code = await recoveryCode(s);
+    expect(await decodeRecoveryCode(` \t\n\f\r${code}\f\t `)).toEqual(s);
+  });
+
+  it('keeps a boundary character that is not one of them inside the token', async () => {
+    const s = new Uint8Array(16);
+    const code = await recoveryCode(s);
+    for (const edge of ['\ufeff', '\u00a0', '\u3000', '\u0085']) {
+      expect(await codeOf(() => decodeRecoveryCode(`${edge}${code}`))).toBe('typo');
+      expect(await codeOf(() => decodeRecoveryCode(`${code}${edge}`))).toBe('typo');
+    }
+  });
+});

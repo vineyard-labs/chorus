@@ -360,7 +360,7 @@ mod tests {
         let reordered = vec!["token:t1".to_string(), "device:d0".to_string()];
         assert_ne!(r.mac_statement_for(&roster, &reordered, Some(BELOW)).unwrap(), st);
         // another root below is another statement, and epoch 1's has none
-        let other = format!("{}E", "A".repeat(42));  // canonical: E has zero spare bits
+        let other = format!("{}E", "A".repeat(42)); // canonical: E has zero spare bits
         assert_ne!(r.mac_statement_for(&roster, &revoked, Some(&other)).unwrap(), st);
         let first = record(1, &x, &g);
         let at_epoch1 = first.mac_statement_for(&roster, &revoked, None).unwrap();

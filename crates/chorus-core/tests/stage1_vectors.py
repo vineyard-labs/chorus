@@ -723,6 +723,16 @@ def build():
     zero_words = recovery_code(bytes(16)).split(" ")
     # one word whose low bit differs keeps the secret's bits and breaks the checksum, deterministically
     flipped = WORDS[WORDS.index(zero_words[11]) ^ 1]
+    # §11.2 names "a leading U+FEFF": JS's `String.prototype.trim` strips U+FEFF, U+00A0 and U+3000
+    # at the ends (and Python's `.strip()` also strips U+0085), so the boundary matters and not only
+    # the between-words cases above
+    for edge, lead in [("leading_bom", "\ufeff"), ("leading_no_break_space", "\u00a0"),
+                       ("leading_ideographic_space", "\u3000")]:
+        assert_typo(lead + recovery_code(bytes(16)))
+        put("recovery_code_decode_" + edge + ".json", "seal_recovery_code_decode", [lead + recovery_code(bytes(16))],
+            "a leading " + {"leading_bom": "U+FEFF", "leading_no_break_space": "U+00A0",
+                            "leading_ideographic_space": "U+3000"}[edge] +
+            " is part of the first token, not whitespace to trim (ENCRYPTION 4.9)", error("typo"))
     for name, typed, why in [
             ("recovery_code_decode_typo", " ".join(zero_words[:11] + [flipped]),
              "a word whose low bit differs changes only the four checksum bits, which no longer match"),

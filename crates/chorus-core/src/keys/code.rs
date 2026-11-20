@@ -188,6 +188,20 @@ mod tests {
     }
 
     #[test]
+    fn only_the_five_ascii_whitespace_code_points_are_whitespace() {
+        // §4.9 names U+0009, U+000A, U+000C, U+000D and U+0020, at the ends and between words; JS's
+        // `String.prototype.trim` would also strip U+FEFF, U+00A0 and U+3000, and Python's `.strip`
+        // U+0085, so the boundary matters as much as the between-words cases (F3 H6)
+        let code = recovery_code(&[0u8; 16]);
+        let zero = [0u8; 16];
+        assert_eq!(decode_recovery_code(&format!(" \t\n\u{c}\r{code}\u{c}\t ")).unwrap(), zero);
+        for edge in ['\u{feff}', '\u{a0}', '\u{3000}', '\u{85}'] {
+            assert_eq!(decode_recovery_code(&format!("{edge}{code}")).unwrap_err(), Error::Typo, "leading {edge:?}");
+            assert_eq!(decode_recovery_code(&format!("{code}{edge}")).unwrap_err(), Error::Typo, "trailing {edge:?}");
+        }
+    }
+
+    #[test]
     fn a_comparison_code_is_matched_over_every_byte() {
         // The comparison is constant-time (all ten XORs accumulate, no early exit); what a test can
         // pin is that the answer is right for every position: one changed byte anywhere is another
