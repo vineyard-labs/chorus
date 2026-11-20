@@ -1050,10 +1050,28 @@ fn walk(kind: &str, path: &Path, value: &Value, prefs: PrefClass, out: &mut Clas
     }
 }
 
-/// Descend into an array. An element of an id-addressed array must carry a distinct, non-empty `id`
-/// that is a valid path segment: without one the element has no name at all, and with a duplicate
-/// two values answer to the same name (§2.1). An index-addressed array's elements are named by
-/// where they sit, and their `id` (if they have one) is just another field.
+/// The path segment for an array element's `id`. An id is legal data and may hold `.` or `*`
+/// (`poll.rs` and `handover.rs` accept unique short ids with either), and such an id must be sealed
+/// in place rather than renamed: votes and checklist ticks reference it, and the migration keeps
+/// plain values. The segment escapes `%`, `.` and `*` (`%25`, `%2E`, `%2A`), the one encoding that
+/// cannot collide with a plain id, so an id without those characters keeps its exact wire path.
+fn id_path_segment(id: &str) -> String {
+    let mut out = String::with_capacity(id.len());
+    for ch in id.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '.' => out.push_str("%2E"),
+            '*' => out.push_str("%2A"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Descend into an array. An element of an id-addressed array must carry a distinct, non-empty `id`:
+/// without one the element has no name at all, and with a duplicate two values answer to the same
+/// name (§2.1). An index-addressed array's elements are named by where they sit, and their `id` (if
+/// they have one) is just another field.
 fn walk_array(kind: &str, path: &Path, items: &[Value], prefs: PrefClass, out: &mut Classified) -> Result<(), String> {
     let by_id = id_addressed(kind, path.text());
     let mut ids: Vec<&str> = Vec::with_capacity(items.len());
@@ -1062,15 +1080,13 @@ fn walk_array(kind: &str, path: &Path, items: &[Value], prefs: PrefClass, out: &
             let id = child
                 .get("id")
                 .and_then(Value::as_str)
-                .filter(|id| !id.is_empty() && !id.contains('.') && !id.contains('*'))
-                .ok_or_else(|| {
-                    format!("{kind}: the elements of {} need a valid id (non-empty, no '.' or '*')", path.text())
-                })?;
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| format!("{kind}: the elements of {} need a non-empty id", path.text()))?;
             if ids.contains(&id) {
                 return Err(format!("{kind}: {} has two elements with the id {id:?}", path.text()));
             }
             ids.push(id);
-            (id.to_string(), Segment::Id(id.to_string()))
+            (id_path_segment(id), Segment::Id(id.to_string()))
         } else {
             (index.to_string(), Segment::Index(index))
         };
@@ -2475,14 +2491,16 @@ mod tests {
         assert!(classify("message.send", &unknown).is_err());
     }
 
-    /// §2.1: a path is dot-separated, so a key that holds a dot (or the `*` wildcard) would alias
-    /// another path; an object with such a key is refused before anything is classified.
+    /// §2.1: a path is dot-separated, so an object *key* that holds a dot (or the `*` wildcard) would
+    /// alias another path; such a key is refused before anything is classified. An element *id* is
+    /// data and may hold either (poll.rs, handover.rs accept them): it is escaped in the wire path
+    /// and sealed in place (`seal_legacy_option_ids_without_renaming`), and an empty id is refused
+    /// because the element then has no name at all.
     #[test]
     fn a_dotted_or_wildcard_key_or_id_is_refused() {
         for payload in [
             json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"quote.text":"secret"}),
             json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"quote":{"text.ok":"secret"}}),
-            json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"poll":{"options":[{"id":"a.b","text":"x"}]}}),
             json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"poll":{"options":[{"id":"","text":"x"}]}}),
             json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"cw*":"x"}),
             // a nested alias inside a forward snapshot
@@ -2494,6 +2512,11 @@ mod tests {
                 "{payload}"
             );
         }
+        // a dotted id is legal and gets an escaped path rather than a refusal
+        let dotted = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+            "poll":{"question":"q","multiple":false,"options":[{"id":"a.b","text":"x"}]}});
+        let c = classify("message.send", &dotted).unwrap();
+        assert!(c.sealed.iter().any(|(p, _)| p == "poll.options.a%2Eb.text"), "{c:?}");
         // a dot in a *value* is fine: text, a url, a display name
         let ok = json!({"channel_id":"ch1","authors":["m1"],"text":"a.b","entities":[],
             "quote":{"message_id":"m0","offset":0,"length":3,"text":"a.b","entities":[]}});

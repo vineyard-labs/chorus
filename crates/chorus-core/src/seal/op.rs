@@ -722,6 +722,37 @@ mod tests {
         assert_eq!(open(sealed_op, Some(creator), resolve_all).unwrap(), edit);
     }
 
+    /// Astra b3-8: poll and checklist ids are legal data and may hold `.` or `*` (poll.rs,
+    /// handover.rs accept them). They must be sealed in place — renaming one breaks votes and ticks —
+    /// so the wire path escapes those characters while the id itself is kept for lookup, and an id
+    /// without them keeps its exact path.
+    #[test]
+    fn seal_legacy_option_ids_without_renaming() {
+        let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+            "poll":{"question":"q","multiple":false,"options":[
+                {"id":"v1.a","text":"Yes"},{"id":"opt_b","text":"No"},{"id":"a*b","text":"Maybe"}]},
+            "handover":{"deliver":true,"checklist":[
+                {"id":"c.1","text":"keys"},{"id":"d*2","text":"lamp"}]}});
+        let slots = plan(parts("message.send", "space:s1", Some("m1"), &payload), None).unwrap();
+        let paths: Vec<&str> = slots.iter().map(|s| s.path.as_str()).collect();
+        assert!(paths.contains(&"poll.options.v1%2Ea.text"), "{paths:?}");
+        assert!(paths.contains(&"poll.options.opt_b.text"), "{paths:?}");
+        assert!(paths.contains(&"poll.options.a%2Ab.text"), "{paths:?}");
+        assert!(paths.contains(&"handover.checklist.c%2E1.text"), "{paths:?}");
+        assert!(paths.contains(&"handover.checklist.d%2A2.text"), "{paths:?}");
+        let sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+        assert!(check("message.send", &sealed).is_empty(), "{:?}", check("message.send", &sealed));
+        // the ids are untouched, so a vote or a tick still references the element
+        let opened = open(parts("message.send", "space:s1", Some("m1"), &sealed), None, resolve_all).unwrap();
+        assert_eq!(opened, payload);
+        assert_eq!(opened["poll"]["options"][0]["id"], json!("v1.a"));
+        assert_eq!(opened["handover"]["checklist"][1]["id"], json!("d*2"));
+        // a vote's choices are plain ids, unchanged by the escaping
+        let vote = json!({"member_id":"m1","choices":["v1.a","a*b"]});
+        let c = classes::classify("poll.vote", &vote).unwrap();
+        assert!(c.plain.contains(&"choices".to_string()), "{c:?}");
+    }
+
     #[test]
     fn paths_named_by_an_element_id_resolve() {
         let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
@@ -802,7 +833,7 @@ mod tests {
 
         let borrowed = message(json!([{"text":"Yes"},{"id":"0","text":"ATTACKER PLAINTEXT"}]));
         let err = plan(parts("message.send", "space:s1", Some("m1"), &borrowed), None).unwrap_err();
-        assert!(err.contains("need a valid id"), "{err}");
+        assert!(err.contains("non-empty id"), "{err}");
         assert_eq!(check("message.send", &borrowed), vec![(String::new(), "bad_input")]);
 
         // the shape an attacker would hand the server: a sealed op whose second option carries the
