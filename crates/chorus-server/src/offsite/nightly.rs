@@ -28,7 +28,7 @@
 //! reason is that error's text.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -469,12 +469,13 @@ pub async fn check(cfg: &Config, object: Option<&str>) -> anyhow::Result<Check> 
     Ok(Check { object: key, ciphertext_bytes: bytes, ciphertext_sha256: sha, manifest })
 }
 
-/// The owner's restore: download, verify, decrypt, unpack into a fresh staging directory, and only
-/// then rename it to `into`. A failure leaves `into` (which must not exist) alone: only the staging
-/// directory this run created is removed. A destination that appears while the unpacking runs is
-/// refused; the only residual window is a directory created in the instant between that check and
-/// the rename, whose contents could never be merged into (only an empty directory could be
-/// replaced), and the download is bounded by [`download_deadline`].
+/// The owner's restore: download, verify, decrypt, unpack into a fresh staging tree, and only then
+/// publish it as `into`. Everything this run writes lives in one owner-private scratch directory
+/// created exclusively (0700, the ciphertext 0600 where the platform has modes); the ciphertext
+/// handle stays open from creation through decryption, so a replacement at that name is never
+/// rewritten by this run; the staged tree is published with a no-replace rename and the cleanup
+/// guard is disarmed once it belongs to the target. A failure leaves `into` (which must not exist)
+/// alone and removes only the scratch directory this run created.
 pub async fn restore(cfg: &Config, identity_file: &Path, into: &Path, object: Option<&str>) -> anyhow::Result<Verdict> {
     restore_named(cfg, identity_file, into, object, None).await
 }
@@ -528,20 +529,22 @@ pub async fn restore_named(
         ),
     ];
 
-    // The ciphertext goes to a temporary file beside the destination, hashed as it streams; it is
-    // deleted before this returns. The unpacking goes to a staging directory this run creates, and
-    // is renamed to the target only when every check has passed.
+    // Everything this run writes lives in one owner-private scratch directory: the ciphertext is an
+    // exclusively created file whose handle stays open through the download and the decryption (so a
+    // replacement at the name is never rewritten by us), and the staging tree is unpacked into a
+    // `tree` directory beside it. On Unix both are 0700/0600: another user can neither read the
+    // plaintext nor add or swap entries inside the scratch.
     let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let suffix = suffix.map(str::to_string).unwrap_or_else(|| format!("{:08x}", rand::random::<u32>()));
-    let temporary = parent.join(format!("chorus-offsite-{suffix}.age"));
-    let staging = parent.join(format!("chorus-offsite-{suffix}.part"));
-    // Both names are acquired exclusively, and the guards remove only what this run made: a name
-    // that already exists refuses the restore instead of being truncated or (worse) deleted.
-    let _temporary = OwnedFile::acquire(&temporary).map_err(|error| {
-        anyhow::anyhow!("the temporary ciphertext path is not free ({}): {error}", temporary.display())
+    let scratch = parent.join(format!("chorus-offsite-{suffix}"));
+    let scratch_guard = OwnedDir::acquire_private(&scratch).map_err(|error| {
+        anyhow::anyhow!("the restore scratch directory is not free ({}): {error}", scratch.display())
     })?;
-    let download = download_to(&client, &key, &temporary, manifest.ciphertext_bytes).await;
+    let ciphertext_path = scratch.join("ciphertext.age");
+    let mut ciphertext =
+        create_private_file(&ciphertext_path).with_context(|| format!("creating {}", ciphertext_path.display()))?;
+    let download = download_to(&client, &key, &mut ciphertext, manifest.ciphertext_bytes).await;
     let outcome = match download {
         Ok((bytes, sha)) => {
             let hash_ok = bytes == manifest.ciphertext_bytes && sha == manifest.ciphertext_sha256;
@@ -549,26 +552,27 @@ pub async fn restore_named(
             if !hash_ok {
                 lines.push("its SHA-256 or size does not match the manifest".into());
                 Err(anyhow::anyhow!("the object's hash does not match its manifest"))
+            } else if let Err(error) = ciphertext.seek(std::io::SeekFrom::Start(0)) {
+                Err(anyhow::anyhow!("rewinding the ciphertext: {error}"))
             } else {
-                let staging_guard = OwnedDir::acquire(&staging).map_err(|error| {
+                let staging = scratch.join("tree");
+                let mut staging_guard = OwnedDir::acquire_private(&staging).map_err(|error| {
                     anyhow::anyhow!("the staging directory is not free ({}): {error}", staging.display())
                 })?;
-                let outcome = restore_file(&identity, &temporary, &staging, &manifest, &mut lines).and_then(|()| {
-                    // The target must still be absent: never merge into, or replace, a directory
-                    // that appeared while the restore was running.
-                    if target.exists() {
-                        Err(anyhow::anyhow!("the restore destination appeared while restoring: {}", target.display()))
-                    } else {
-                        std::fs::rename(&staging, &target)
-                            .with_context(|| format!("renaming {} to {}", staging.display(), target.display()))
-                    }
-                });
-                drop(staging_guard); // removes the staging tree unless the rename took it
+                let outcome = restore_file(&identity, ciphertext, &staging, &manifest, &mut lines)
+                    .and_then(|()| publish_no_replace(&staging, &target));
+                if outcome.is_ok() {
+                    // The tree now *is* the target: this run no longer owns that name, so the guard
+                    // must never remove anything there.
+                    staging_guard.disarm();
+                }
+                drop(staging_guard);
                 outcome
             }
         }
         Err(error) => Err(error),
     };
+    drop(scratch_guard); // removes the ciphertext (and, on failure, the staging tree) this run made
     let ok = outcome.is_ok();
     if let Err(error) = outcome {
         lines.push(format!("failed: {error}"));
@@ -576,53 +580,93 @@ pub async fn restore_named(
     Ok(Verdict { object: key, ok, lines })
 }
 
-/// Create a file exclusively (fails if anything is at the path).
-fn create_exclusive_file(path: &Path) -> std::io::Result<()> {
-    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.sync_all()
-}
-
-/// A file this run created; removed when it goes out of scope.
-struct OwnedFile(PathBuf);
-
-impl OwnedFile {
-    fn acquire(path: &Path) -> std::io::Result<OwnedFile> {
-        create_exclusive_file(path)?;
-        Ok(OwnedFile(path.to_path_buf()))
+/// Create a file exclusively with owner-only mode where the platform has modes, and keep it open:
+/// the caller writes and reads through this handle (read+write, so decryption can rewind it), never
+/// through the path again.
+fn create_private_file(path: &Path) -> std::io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    options.open(path)
 }
 
-impl Drop for OwnedFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+/// Publish `staging` as `target` without replacing anything. On Linux the rename itself is
+/// no-replace (`RENAME_NOREPLACE`), so a directory that appears in the same instant is left in
+/// place; on Windows a directory rename onto an existing path fails, which is the same guarantee.
+/// Other Unix systems fall back to a check-then-rename with a residual instant between them, noted
+/// in the docs.
+fn publish_no_replace(staging: &Path, target: &Path) -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        match renameat_with(CWD, staging, CWD, target, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(rustix::io::Errno::EXIST) => {
+                return Err(anyhow::anyhow!("the restore destination appeared while restoring: {}", target.display()));
+            }
+            Err(error) if error == rustix::io::Errno::NOSYS || error == rustix::io::Errno::INVAL => {
+                // a filesystem without RENAME_NOREPLACE: fall through to the checked form
+            }
+            Err(error) => {
+                return Err(anyhow::anyhow!("renaming {} to {}: {error}", staging.display(), target.display()));
+            }
+        }
     }
+    if target.exists() {
+        return Err(anyhow::anyhow!("the restore destination appeared while restoring: {}", target.display()));
+    }
+    std::fs::rename(staging, target).with_context(|| format!("renaming {} to {}", staging.display(), target.display()))
 }
 
-/// A directory this run created; removed (only it, never a parent) when it goes out of scope.
-struct OwnedDir(PathBuf);
+/// A directory this run created, owner-private (0700 where the platform has modes); removed (only
+/// it, never a parent) when it goes out of scope, unless ownership was handed on with
+/// [`OwnedDir::disarm`].
+struct OwnedDir {
+    path: PathBuf,
+    armed: bool,
+}
 
 impl OwnedDir {
-    fn acquire(path: &Path) -> std::io::Result<OwnedDir> {
-        std::fs::create_dir(path)?;
-        Ok(OwnedDir(path.to_path_buf()))
+    fn acquire_private(path: &Path) -> std::io::Result<OwnedDir> {
+        let builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
+            builder.mode(0o700);
+            builder
+        };
+        builder.create(path)?;
+        Ok(OwnedDir { path: path.to_path_buf(), armed: true })
+    }
+
+    /// Stop removing the directory on drop: the path now belongs to someone else (the published
+    /// target).
+    fn disarm(&mut self) {
+        self.armed = false;
     }
 }
 
 impl Drop for OwnedDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if self.armed {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 }
 
 fn restore_file(
     identity: &age::x25519::Identity,
-    ciphertext: &Path,
+    ciphertext: File,
     into: &Path,
     manifest: &Manifest,
     lines: &mut Vec<String>,
 ) -> anyhow::Result<()> {
-    let file = File::open(ciphertext)?;
-    let mut reader = crypto::decrypt_reader(identity, Box::new(file))?;
+    let mut reader = crypto::decrypt_reader(identity, Box::new(ciphertext))?;
     let names = set::read_tar_into(&mut reader, into)?;
     lines.push(format!("decrypted and unpacked {} files", names.len()));
     let database = into.join("snapshot/chorus.db");
@@ -656,11 +700,11 @@ fn download_deadline(bytes: u64) -> std::time::Duration {
     DOWNLOAD_GRACE + std::time::Duration::from_secs(bytes / MIN_DOWNLOAD_RATE)
 }
 
-/// Stream an object to `path`, returning (bytes, lowercase hex SHA-256). The download is bounded by
-/// [`download_deadline`], so a trickling peer cannot hold the caller for ever.
-async fn download_to(client: &S3, key: &str, path: &Path, expected_bytes: u64) -> anyhow::Result<(u64, String)> {
+/// Stream an object into `file` (an exclusively created handle this run keeps open), returning
+/// (bytes, lowercase hex SHA-256). The download is bounded by [`download_deadline`], so a trickling
+/// peer cannot hold the caller for ever.
+async fn download_to(client: &S3, key: &str, file: &mut File, expected_bytes: u64) -> anyhow::Result<(u64, String)> {
     let mut response = client.get_within(key, download_deadline(expected_bytes)).await?;
-    let mut file = std::fs::File::create(path)?;
     let mut hasher = Sha256::new();
     let mut bytes = 0u64;
     while let Some(chunk) = response.chunk().await.map_err(|e| anyhow::anyhow!("reading the object: {e}"))? {

@@ -1034,10 +1034,11 @@ async fn a_restore_destination_that_appears_mid_restore_is_refused_and_left_alon
         std::thread::spawn(move || -> bool {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
             while std::time::Instant::now() < deadline {
+                // the restore unpacks into `<scratch>/tree`; its appearance is the signal
                 let unpacking = std::fs::read_dir(&parent).is_ok_and(|entries| {
                     entries.flatten().any(|entry| {
                         let name = entry.file_name().to_string_lossy().to_string();
-                        name.starts_with("chorus-offsite-") && name.ends_with(".part")
+                        name.starts_with("chorus-offsite-") && entry.path().join("tree").is_dir()
                     })
                 });
                 if unpacking {
@@ -1069,6 +1070,36 @@ async fn a_restore_destination_that_appears_mid_restore_is_refused_and_left_alon
         .filter(|entry| entry.file_name().to_string_lossy().starts_with("chorus-offsite-"))
         .count();
     assert_eq!(leftovers, 0, "its own staging and temporary download are removed");
+
+    // The publication itself is no-replace: an *empty* directory created while the unpacking runs is
+    // refused too and survives (the rename may not quietly replace it).
+    let empty = dir.0.join("empty-appeared");
+    let watcher = {
+        let empty = empty.clone();
+        let parent = dir.0.clone();
+        std::thread::spawn(move || -> bool {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while std::time::Instant::now() < deadline {
+                let unpacking = std::fs::read_dir(&parent).is_ok_and(|entries| {
+                    entries.flatten().any(|entry| {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        name.starts_with("chorus-offsite-") && entry.path().join("tree").is_dir()
+                    })
+                });
+                if unpacking {
+                    std::fs::create_dir(&empty).unwrap();
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            false
+        })
+    };
+    let verdict = offsite::restore(&cfg, &identity_file, &empty, None).await.unwrap();
+    assert!(watcher.join().unwrap(), "the test could not create the empty target while the restore unpacked");
+    assert!(!verdict.ok, "{}", verdict.paragraph());
+    assert!(empty.is_dir(), "an empty destination created mid-restore survives the publication");
+    assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0, "and is not filled by the restore");
 }
 
 #[tokio::test]
@@ -1770,8 +1801,10 @@ async fn a_completion_error_that_echoes_credentials_is_scrubbed() {
 
 #[tokio::test]
 async fn a_preexisting_staging_or_temp_name_is_never_reused_or_removed() {
-    // The random names are fixed for this test so a collision can be forced (the module reads this
-    // only when a test sets it).
+    // The random name is fixed for this test so a collision can be forced (the module reads this
+    // only when a test sets it). Everything a restore writes now lives in one scratch directory, so
+    // that directory is the name that must be refused, and a pre-existing one is left exactly as it
+    // was, contents included.
     let stand = StandIn::start().await;
     let dir = test_dir("collide");
     let mut cfg = seeded(&dir.0);
@@ -1784,34 +1817,29 @@ async fn a_preexisting_staging_or_temp_name_is_never_reused_or_removed() {
     let into = dir.0.join("restored");
     let parent = dir.0.clone();
 
-    // a pre-existing staging directory is refused and left exactly as it was
-    let staging = parent.join(format!("chorus-offsite-{suffix}.part"));
-    std::fs::create_dir_all(&staging).unwrap();
-    std::fs::write(staging.join("keep.txt"), b"keep").unwrap();
+    let scratch = parent.join(format!("chorus-offsite-{suffix}"));
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::write(scratch.join("keep.txt"), b"keep").unwrap();
     let error = offsite::restore_named(&cfg, &identity, &into, None, Some(suffix)).await.unwrap_err();
-    assert!(format!("{error:#}").contains("staging directory is not free"), "{error:#}");
+    let text = format!("{error:#}");
+    assert!(text.contains("scratch directory is not free"), "{text}");
     assert_eq!(
-        std::fs::read(staging.join("keep.txt")).unwrap(),
+        std::fs::read(scratch.join("keep.txt")).unwrap(),
         b"keep",
         "a directory this restore did not make is left alone"
     );
     assert!(!into.exists());
 
-    // a pre-existing temporary ciphertext path is refused and left alone
-    std::fs::remove_dir_all(&staging).unwrap();
-    let temporary = parent.join(format!("chorus-offsite-{suffix}.age"));
-    std::fs::write(&temporary, b"not ours").unwrap();
-    let error = offsite::restore_named(&cfg, &identity, &into, None, Some(suffix)).await.unwrap_err();
-    assert!(format!("{error:#}").contains("temporary ciphertext path is not free"), "{error:#}");
-    assert_eq!(std::fs::read(&temporary).unwrap(), b"not ours", "a file this restore did not make is left alone");
-    assert!(!into.exists());
+    // With the name free, a normal restore runs and leaves no scratch behind of its own.
+    std::fs::remove_dir_all(&scratch).unwrap();
+    let verdict = offsite::restore_named(&cfg, &identity, &into, None, Some(suffix)).await.unwrap();
+    assert!(verdict.ok, "{}", verdict.paragraph());
     let leftovers = std::fs::read_dir(&parent)
         .unwrap()
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with("chorus-offsite-"))
         .count();
-    assert_eq!(leftovers, 1, "only the file this test made remains");
-    std::fs::remove_file(&temporary).unwrap();
+    assert_eq!(leftovers, 0, "the restore removed its own scratch directory");
 }
 
 // ─── the health answer reads the state file off the async worker ─────────────
