@@ -759,6 +759,41 @@ async fn the_last_run_reaches_metrics_and_health_without_the_secret() {
 }
 
 #[tokio::test]
+async fn health_never_echoes_a_pasted_identity_or_endpoint_secrets() {
+    // A configured-but-wrong server must not turn the health answer into a way to read the owner's
+    // private key or a URL's userinfo/query: the recipient is echoed only when it parses as an
+    // age1 public key, and the endpoint only in its sanitized form.
+    let dir = test_dir("health-secrets");
+    let mut cfg = seeded(&dir.0);
+    let pasted = "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ";
+    cfg.offsite.endpoint = "https://user:endpoint-secret-77@storage.example/prefix?token=query-secret-88".into();
+    cfg.offsite.bucket = "bucket".into();
+    cfg.offsite.recipient = pasted.into();
+    let answer = offsite::health(&cfg).await;
+    let text = answer.to_string();
+    for secret in ["endpoint-secret-77", "query-secret-88", pasted] {
+        assert!(!text.contains(secret), "the health answer echoed {secret}: {text}");
+    }
+    assert_eq!(answer["configured"], true, "still reported as configured (it is), without the values");
+    assert_eq!(answer["recipient"], serde_json::Value::Null, "an unparseable recipient is not echoed");
+    assert_eq!(answer["endpoint"], "https://storage.example/prefix", "the endpoint is sanitized");
+}
+
+#[tokio::test]
+async fn an_endpoint_with_userinfo_or_a_query_is_refused_at_validation() {
+    let mut offsite = Offsite {
+        endpoint: "https://user:pass@storage.example/x?token=1#frag".into(),
+        bucket: "bucket".into(),
+        recipient: "age1testrecipient".into(),
+        ..Offsite::default()
+    };
+    let error = offsite.validate().unwrap_err();
+    assert!(format!("{error:#}").contains("endpoint"), "{error:#}");
+    offsite.endpoint = "https://storage.example/s3".into();
+    assert!(offsite.validate().is_ok(), "a plain endpoint is fine");
+}
+
+#[tokio::test]
 async fn an_unconfigured_server_skips_quietly() {
     let dir = test_dir("unconfigured");
     let mut cfg = seeded(&dir.0);

@@ -133,7 +133,9 @@ impl Offsite {
     }
 
     /// A real S3 provider needs every part but the last to be at least 5 MiB, and the uploader's
-    /// memory bound is one part plus one 64 KiB chunk, so a part is a whole number of chunks.
+    /// memory bound is one part plus one 64 KiB chunk, so a part is a whole number of chunks. The
+    /// endpoint may not carry credentials or a query/fragment: this client signs the path it is
+    /// given, and the health answer must never echo a URL's secrets.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.part_bytes >= 5 * 1024 * 1024,
@@ -145,6 +147,18 @@ impl Offsite {
             "offsite.part_bytes must be a multiple of 64 KiB (it is {})",
             self.part_bytes
         );
+        if !self.endpoint.trim().is_empty() {
+            let url = reqwest::Url::parse(self.endpoint.trim())
+                .map_err(|error| anyhow::anyhow!("offsite.endpoint is not a URL: {error}"))?;
+            anyhow::ensure!(
+                url.username().is_empty() && url.password().is_none(),
+                "offsite.endpoint must not carry a username or password"
+            );
+            anyhow::ensure!(
+                url.query().is_none() && url.fragment().is_none(),
+                "offsite.endpoint must not carry a query or fragment"
+            );
+        }
         Ok(())
     }
 }

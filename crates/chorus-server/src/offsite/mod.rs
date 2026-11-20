@@ -134,15 +134,39 @@ pub async fn health(cfg: &Config) -> serde_json::Value {
     health_from(cfg, &state)
 }
 
+/// The endpoint as the health answer may show it: scheme, host, port and path only. A URL carrying
+/// userinfo, a query or a fragment is not one this client supports (config validation refuses it),
+/// and whatever it carried is never echoed.
+pub fn public_endpoint(endpoint: &str) -> Option<String> {
+    let url = reqwest::Url::parse(endpoint.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?;
+    let mut out = format!("{}://{host}", url.scheme());
+    if let Some(port) = url.port() {
+        out.push_str(&format!(":{port}"));
+    }
+    let path = url.path().trim_end_matches('/');
+    if !path.is_empty() {
+        out.push_str(path);
+    }
+    Some(out)
+}
+
 /// The health answer from state already read, for a caller on a blocking thread or a test.
 pub fn health_from(cfg: &Config, state: &State) -> serde_json::Value {
     let o = &cfg.offsite;
+    // Only values that are known to be public: an age1 recipient (never a pasted identity, which
+    // would otherwise be echoed in full) and an endpoint without userinfo or a query.
+    let recipient = crypto::recipient(&o.recipient).ok().map(|recipient| recipient.to_string());
+    let endpoint = public_endpoint(&o.endpoint);
     serde_json::json!({
         "configured": o.configured(),
-        "endpoint": if o.configured() { Some(o.endpoint.trim()) } else { None },
+        "endpoint": if o.configured() { endpoint } else { None },
         "bucket": if o.configured() { Some(o.bucket.trim()) } else { None },
         "prefix": o.prefix.trim_matches('/'),
-        "recipient": if o.configured() { Some(o.recipient.trim()) } else { None },
+        "recipient": if o.configured() { recipient } else { None },
         "path_style": o.path_style,
         "part_bytes": o.part_size().min(nightly::MAX_BUFFERED),
         "last_success_at": state.last_success.as_ref().map(|r| r.at),
