@@ -536,6 +536,49 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   released) and `a_front_get_reads_without_the_writer_and_repairs_with_it` (a valid front cache is
   served while the writer is held; a stale one is still repaired on the writer).
 
+- Notifier cost and history size (2026-11-16, DeepSeek V4.1 Flash): **one notification statement
+  was the whole reason seeding 2 M ops took 6.2 h.** Seeding spent 18 585 s of 22 228 s (83.6 %) in
+  the harness's virtual-time drain, and the drain per 20 000-op window rose 6 s → 304 s while every
+  ingest cost stayed flat (front.switch 4.99–8.47 ms, message.send 1.21–1.77 ms). The cause was
+  `notifier::sent_today`: it counts a follower's switch notifications delivered in the last day,
+  runs once for **every** switch reveal/delivery in a tick, and filtered on columns no index covers
+  (`recipient_account_id`, `kind`, `delivered_at >`); `EXPLAIN QUERY PLAN` said `SCAN notification`.
+  The 2 M seed had 323 195 notification rows (102 590 delivered switches, 209 299 DMs, 11 306
+  cancelled) and one call on the finished seed cost **245–330 ms**; the 102 590 reveals of the whole
+  seed account for 18 466 s of the 18 585 s measured (the table was smaller early on, so the average
+  call was ~180 ms), leaving ~0.6 % for everything else the drain did.
+  **What the live tick paid was the same, per delivery, not per tick:** on a copy of the 2 M seed
+  (never opened for writing), `notifier::process_due` took **0.04–0.06 ms with nothing due,
+  245.6 ms with one switch due, 26 374 ms with a hundred due** — the idle tick was already fine
+  (`notification_due` handles it), and the cost of work grew with the history instead of the work.
+  **Fix:** migration `0031_notifier_scale` adds `notification_recipient_kind_delivered
+  (recipient_account_id, kind, delivered_at)`; `sent_today` and the two inbox reads
+  (`list_for`, `switch_items`, which full-scanned the same way) become index seeks. Same three
+  numbers afterwards: **0.05 ms / 1.4–2.0 ms / 0.39–1.6 s** (the cold first access after opening the
+  file was 29 ms for one). One count query fell to **0.021 ms**, 14 000×. The index build took
+  **29 s and 18.3 MB** on the 2 M copy (911 180 → 915 643 pages) as a bare statement, 39 s with the
+  server's own pragmas; it is additive, replayable and needs no backfill. Through
+  `open_and_migrate` the same upgrade took **325 s**, because any pending migration first writes a
+  pre-migration backup of the whole database and `db::backup_to` pauses 25 ms every 100 pages (about
+  four minutes for 3.73 GB on its own) — that part is not this migration's cost, but it is what a
+  live upgrade of a 2 M-op server actually pays.
+  Nothing about what is delivered, to whom, or when changed: only the lookup path did, the reveal
+  order (`ORDER BY due_at, id`), the delays, fuzz, digest and ceiling logic are untouched, and
+  `tests/notifier.rs`, `tests/post_alerts.rs` and `tests/privacy_audit.rs` pass unchanged.
+  `tests/notifier_scale.rs` builds a queued reveal plus **300 000 delivered notifications** and
+  times one tick at both sizes: fixed, one reveal costs 0.130 ms with no history and 0.132 ms with
+  300 000 (one full scan of the same table is 45.8 ms); with the index dropped the same test fails
+  at 72.99 ms against a 4.11 ms bound.
+  **What this does not fix:** `notification` keeps every delivered row forever — 209 299 of the
+  2 M seed's rows are delivered DMs and 102 590 delivered switches. With the index the tick no
+  longer scans them, but the table and its inbox reads still grow without bound. Pruning or
+  archiving delivered notifications needs a decision (never lose user data: the inbox is user data),
+  so none is taken here.
+  **The harness, not the server:** `drain_notifier` loops `while process_due(..).handled > 0`, and
+  `handled` counts only the switch rows of one 500-row batch, while each call also drains activity
+  with its own 500-row batch; a virtual-time drain therefore depends on how many batches the
+  *switches* need. That is seeding-only and left alone (`tests/load.rs` is another agent's file).
+
 ## Load baseline
 
 G1, 2026-11-15, gpt-6.1-sol. Local Windows 11 Pro (10.0.26200), AMD Ryzen 5 5600X

@@ -127,6 +127,11 @@ pub fn reads(conn: &Connection, p: &Principal, channel: &str) -> Result<Option<V
     if !viewable {
         return Ok(None);
     }
+    // D-098: a chat kept to members none of whom front is not there for this reader. A 200 here
+    // (where every message read of the chat is a 404) would say the chat exists and is active.
+    if !crate::search_view::CurrentView::new(conn, p)?.kept_chat_visible(channel)? {
+        return Ok(None);
+    }
     let mut rows = Vec::new();
     for reader in readers_in(conn, &p.account_id, channel)? {
         if let Some((message_id, at)) = upto_for(conn, &p.account_id, &reader, channel) {

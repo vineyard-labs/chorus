@@ -41,14 +41,40 @@ fn readable() -> String {
     )
 }
 
+/// The D-098 kept-chat rule as `CurrentView` applies it: a chat kept to some of the reader's
+/// members is readable only while one of them fronts. REST reads of messages call this so they
+/// cannot serve a chat the view hides; the channel's own permissions stay the `readable()` and
+/// `channel_space` checks they always were.
+fn kept_chat_visible(conn: &Connection, p: &Principal, channel: &str) -> Result<bool, DataError> {
+    crate::search_view::CurrentView::new(conn, p)?.kept_chat_visible(channel)
+}
+
 /// Whether `account` (a device session, not a token) may read message `id` here: the rule of
-/// every read in this module. Notifications use it to drop items whose message is gone (D-149).
-pub(crate) fn readable_by(conn: &Connection, account: &str, id: &str) -> rusqlite::Result<bool> {
+/// every read in this module. Notifications use it to drop items whose message is gone (D-149)
+/// and, in a DM space, one whose chat is kept to members none of whom front (D-098): the item
+/// quotes the message and names the chat, so it has to follow the same rule as `list`/`one`.
+pub(crate) fn readable_by(conn: &Connection, account: &str, id: &str) -> Result<bool, DataError> {
     let sql = format!(
-        "SELECT EXISTS(SELECT 1 FROM message m JOIN channel c ON c.id=m.channel_id WHERE m.id=?1 AND {})",
+        "SELECT c.id, s.kind FROM message m JOIN channel c ON c.id=m.channel_id
+         JOIN space s ON s.id=c.space_id WHERE m.id=?1 AND {}",
         readable()
     );
-    conn.prepare_cached(&sql)?.query_row(params![id, account, false], |r| r.get(0))
+    let Some((channel, kind)) = conn
+        .prepare_cached(&sql)?
+        .query_row(params![id, account, false], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    // D-098 acts on a private chat in a DM space (and on an internal space's member DM, whose
+    // notification already follows each member's own notify pref, so the REST rule is scoped to
+    // the spaces it was added for).
+    if kind == "dm" {
+        let p = Principal::owner(account);
+        let mut view = crate::search_view::CurrentView::new(conn, &p)?;
+        return view.kept_chat_visible(&channel);
+    }
+    Ok(true)
 }
 
 fn row(r: &Row<'_>) -> rusqlite::Result<Value> {
@@ -111,16 +137,27 @@ pub fn channels(conn: &Connection, p: &Principal, space: &str) -> Result<Option<
         visible = visible_message_sql("?2"),
     );
     let mut st = conn.prepare(&sql)?;
-    let items = st
+    let rows: Vec<(String, Value)> = st
         .query_map(params![space, p.account_id, !p.is_device()], |r| {
-            Ok(json!({
-                "id": r.get::<_, String>(0)?, "kind": r.get::<_, Option<String>>(1)?,
-                "category": r.get::<_, Option<String>>(2)?, "name": r.get::<_, Option<String>>(3)?,
-                "avatar_blob": r.get::<_, Option<String>>(7)?, "topic": r.get::<_, Option<String>>(4)?, "parent_message_id": r.get::<_, Option<String>>(5)?,
-                "archived": r.get::<_, Option<i64>>(6)?.is_some(),
-            }))
+            Ok((
+                r.get::<_, String>(0)?,
+                json!({
+                    "id": r.get::<_, String>(0)?, "kind": r.get::<_, Option<String>>(1)?,
+                    "category": r.get::<_, Option<String>>(2)?, "name": r.get::<_, Option<String>>(3)?,
+                    "avatar_blob": r.get::<_, Option<String>>(7)?, "topic": r.get::<_, Option<String>>(4)?, "parent_message_id": r.get::<_, Option<String>>(5)?,
+                    "archived": r.get::<_, Option<i64>>(6)?.is_some(),
+                }),
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    // a kept chat is not listed to a reader whose current front cannot read it (D-098)
+    let mut view = crate::search_view::CurrentView::new(conn, p)?;
+    let mut items = Vec::with_capacity(rows.len());
+    for (id, item) in rows {
+        if view.kept_chat_visible(&id).unwrap_or(false) {
+            items.push(item);
+        }
+    }
     Ok(Some(json!({"items": items})))
 }
 
@@ -168,7 +205,7 @@ fn page(
 /// `GET /channels/{id}/messages`: oldest first, 1–100 per page (default 50). `None` = 404.
 pub fn list(conn: &Connection, p: &Principal, channel: &str, q: &Page) -> Result<Option<Value>, DataError> {
     need_read(p)?;
-    if channel_space(conn, p, channel)?.is_none() {
+    if channel_space(conn, p, channel)?.is_none() || !kept_chat_visible(conn, p, channel)? {
         return Ok(None);
     }
     let limit = q.limit.unwrap_or(50).clamp(1, 100) as i64;
@@ -198,13 +235,26 @@ fn link_replies(conn: &Connection, p: &Principal, items: &mut [Value]) -> Result
         readable()
     );
     let mut st = conn.prepare_cached(&sql)?;
+    // One view for the page: the reader's front is computed once and a distinct original channel is
+    // asked once. A visible original must also pass the D-098 kept-chat rule, as `one` has since
+    // 9c1366a4 and `CurrentView::card` always did.
+    let mut view = crate::search_view::CurrentView::new(conn, p)?;
     for item in items {
         let Some(original) = item["reply_to"].as_str().map(str::to_string) else { continue };
         let channel: Option<String> =
             st.query_row(params![original, p.account_id, !p.is_device()], |r| r.get(0)).optional()?;
+        let channel = match channel {
+            Some(c) if view.kept_chat_visible(&c)? => Some(c),
+            _ => None,
+        };
         match channel {
             Some(c) => item["reply_to_channel_id"] = json!(c),
-            None => item["reply_to"] = Value::Null,
+            None => {
+                item["reply_to"] = Value::Null;
+                if let Some(o) = item.as_object_mut() {
+                    o.remove("reply_to_channel_id");
+                }
+            }
         }
     }
     Ok(())
@@ -212,12 +262,30 @@ fn link_replies(conn: &Connection, p: &Principal, items: &mut [Value]) -> Result
 
 /// One message the caller can read.
 pub fn one(conn: &Connection, p: &Principal, id: &str) -> Result<Option<Value>, DataError> {
+    one_impl(conn, p, id, true)
+}
+
+/// [`one`] for a caller that has already applied the channel rule (the message card runs
+/// `CurrentView::message`, which includes it): skips the second view so a search page of cards does
+/// not build one per message.
+pub(crate) fn one_in_view(conn: &Connection, p: &Principal, id: &str) -> Result<Option<Value>, DataError> {
+    one_impl(conn, p, id, false)
+}
+
+fn one_impl(conn: &Connection, p: &Principal, id: &str, check_channel: bool) -> Result<Option<Value>, DataError> {
     need_read(p)?;
     let sql =
         format!("SELECT {COLS} FROM message m JOIN channel c ON c.id=m.channel_id WHERE m.id=?1 AND {}", readable());
     let Some(item) = conn.query_row(&sql, params![id, p.account_id, !p.is_device()], row).optional()? else {
         return Ok(None);
     };
+    // D-098: a message in a kept chat is readable only while one of the chat's members fronts
+    if check_channel {
+        let channel = item["channel_id"].as_str().unwrap_or_default().to_string();
+        if !kept_chat_visible(conn, p, &channel)? {
+            return Ok(None);
+        }
+    }
     let mut items = [item];
     link_replies(conn, p, &mut items)?;
     let [item] = items;
@@ -380,6 +448,12 @@ pub fn send(
         return Err(DataError::Scope("write:messages"));
     }
     let Some(space) = channel_space(conn, p, channel)? else { return Ok(None) };
+    // D-098: a chat kept to members none of whom front is not there for this reader. Saying why
+    // (400, "kept to some of your members") would name it, and a send-as a listed member used to
+    // write into it: both are a 404 with nothing written.
+    if !kept_chat_visible(conn, p, channel)? {
+        return Ok(None);
+    }
     let (text, entities) = match input.format.as_deref().unwrap_or("markup") {
         "markup" => {
             let rich: Value = serde_json::from_str(

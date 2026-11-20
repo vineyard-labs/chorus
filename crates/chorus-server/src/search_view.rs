@@ -9,7 +9,8 @@ pub struct CurrentView<'a> {
     p: &'a Principal,
     front: HashSet<String>,
     channels: HashMap<String, bool>,
-    authors: HashMap<String, Value>,
+    /// The D-098 verdict per channel, cached for this request (the front cannot change inside one).
+    kept: HashMap<String, bool>,
     selection: Option<(String, String, String)>,
     neighbors: HashMap<(String, bool), Option<String>>,
     audiences: HashMap<String, (bool, bool)>,
@@ -31,7 +32,7 @@ impl<'a> CurrentView<'a> {
             p,
             front,
             channels: HashMap::new(),
-            authors: HashMap::new(),
+            kept: HashMap::new(),
             selection: None,
             neighbors: HashMap::new(),
             audiences: HashMap::new(),
@@ -144,49 +145,112 @@ impl<'a> CurrentView<'a> {
                 None => false,
             };
         } else if ok {
-            let internal_private = space_kind == "internal" && (kind == "member_dm" || !listed.is_empty());
-            let own = listed
-                .into_iter()
-                .filter(|id| {
-                    self.conn
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM member WHERE id=?1 AND account_id=?2)",
-                            params![id, self.p.account_id],
-                            |r| r.get::<_, bool>(0),
-                        )
-                        .unwrap_or(false)
-                })
-                .collect::<Vec<_>>();
-            // Search always uses the recorded current front, regardless of the chat-list toggle.
-            // A listed channel limits only in the system's own space (D-097) or a DM (D-098); in a
-            // shared space `member_ids` has no such effect (D-155).
-            if internal_private || (space_kind == "dm" && !own.is_empty()) {
-                let included = crate::perms::with_parts(self.conn, &self.p.account_id, own)?;
-                ok = included.iter().any(|m| self.front.contains(m));
-            }
+            ok = kept_chat_rule(self.conn, &self.p.account_id, &kind, &space_kind, &listed, &self.front)?;
         }
         self.channels.insert(id.to_string(), ok);
         Ok(ok)
     }
+    /// The D-098 kept-chat rule alone, for a REST read that has already applied the channel's
+    /// permissions: a chat kept to some members is visible only while one of them fronts. The same
+    /// predicate [`CurrentView::channel`] applies. A verdict is asked once per channel per request:
+    /// a channel list or a page of thread replies would otherwise repeat the row and its parent's.
+    pub fn kept_chat_visible(&mut self, channel: &str) -> Result<bool, DataError> {
+        if let Some(ok) = self.kept.get(channel) {
+            return Ok(*ok);
+        }
+        let ok = self.kept_chat_uncached(channel)?;
+        self.kept.insert(channel.to_string(), ok);
+        Ok(ok)
+    }
+    fn kept_chat_uncached(&mut self, channel: &str) -> Result<bool, DataError> {
+        let mut channel = channel.to_string();
+        for _ in 0..8 {
+            let Some((kind, parent, listed, space_kind)) = self
+                .conn
+                .query_row(
+                    // only the kept-chat question: whether the channel is archived (or its parent
+                    // message deleted) is the caller's own check, and the REST callers have already
+                    // made it (`channel_space`, `readable()`, the channel list's SQL)
+                    "SELECT c.kind,c.parent_message_id,c.member_ids,coalesce(s.kind,'') FROM channel c
+                     JOIN space s ON s.id=c.space_id
+                     WHERE c.id=?1 AND c.deleted_at IS NULL AND s.deleted_at IS NULL",
+                    [&channel],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    },
+                )
+                .optional()?
+            else {
+                return Ok(false);
+            };
+            let listed: Vec<String> = match listed.as_deref() {
+                None => Vec::new(),
+                Some(raw) => match serde_json::from_str(raw) {
+                    Ok(ids) => ids,
+                    // malformed stored membership is never unrestricted
+                    Err(_) => return Ok(false),
+                },
+            };
+            if !kept_chat_rule(self.conn, &self.p.account_id, &kind, &space_kind, &listed, &self.front)? {
+                return Ok(false);
+            }
+            // A thread is as private as the message it hangs under: check that message's channel
+            // too, and that the parent itself is still there.
+            if kind != "thread" {
+                return Ok(true);
+            }
+            let Some(parent) = parent else { return Ok(false) };
+            let Some(next) = self
+                .conn
+                .query_row("SELECT channel_id FROM message WHERE id=?1", [&parent], |r| r.get::<_, String>(0))
+                .optional()?
+            else {
+                // the parent is gone: the caller's own rules already decided whether the thread is
+                // readable, so this check has nothing to add
+                return Ok(true);
+            };
+            channel = next;
+        }
+        Ok(false)
+    }
+
     pub fn card(&mut self, id: &str) -> Result<Option<Value>, DataError> {
+        self.card_with(id, false)
+    }
+
+    /// The card built the way it was before D9 (`spaces::authors` for the whole space, filtered to
+    /// this message's authors). Kept as the reference `tests/authors_scale.rs` compares the route's
+    /// card against; no route calls it.
+    pub fn card_reference(&mut self, id: &str) -> Result<Option<Value>, DataError> {
+        self.card_with(id, true)
+    }
+
+    fn card_with(&mut self, id: &str, reference: bool) -> Result<Option<Value>, DataError> {
         if let Some(card) = self.cards.get(id) {
             return Ok(Some(card.clone()));
         }
         if !self.message(id)? {
             return Ok(None);
         }
-        let Some(mut m) = crate::messages::one(self.conn, self.p, id)? else { return Ok(None) };
-        let space = m["space_id"].as_str().unwrap_or_default().to_string();
-        if !self.authors.contains_key(&space) {
-            let cards = crate::spaces::authors(self.conn, &self.p.account_id, &space)
+        let Some(mut m) = crate::messages::one_in_view(self.conn, self.p, id)? else { return Ok(None) };
+        let cards: Vec<Value> = if reference {
+            let space = m["space_id"].as_str().unwrap_or_default();
+            let whole = crate::spaces::authors_reference(self.conn, &self.p.account_id, space)
                 .map_err(|_| DataError::Bad("author cards unavailable".into()))?;
-            self.authors.insert(space.clone(), cards);
-        }
+            whole["members"].as_array().cloned().unwrap_or_default()
+        } else {
+            // one message's authors, and only that message's rows (D9; spaces::message_author_cards)
+            crate::spaces::message_author_cards(self.conn, &self.p.account_id, id)
+                .map_err(|_| DataError::Bad("author cards unavailable".into()))?
+        };
         m["author_cards"] = json!(
-            self.authors[&space]["members"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            cards
+                .iter()
                 .filter(|a| m["authors"].as_array().is_some_and(|ids| ids.contains(&a["id"])))
                 .cloned()
                 .collect::<Vec<_>>()
@@ -305,6 +369,38 @@ impl<'a> CurrentView<'a> {
 /// Equivalent to CurrentView::message after channel/ancestor validation. CASE keeps malformed
 /// JSON fail-closed without evaluating json_extract on invalid input. Context seeks use the
 /// canonical guard above; tests compare both paths, including malformed stored audiences.
+/// D-097/D-098: a channel whose `member_ids` name the reader's own members is a kept chat; only a
+/// reader whose current front includes one of them may see it — in the system's own space or a DM
+/// (in a shared space `member_ids` has no such effect, D-155). Search always uses the recorded
+/// current front, regardless of the chat-list toggle.
+fn kept_chat_rule(
+    conn: &Connection,
+    account: &str,
+    kind: &str,
+    space_kind: &str,
+    listed: &[String],
+    front: &HashSet<String>,
+) -> rusqlite::Result<bool> {
+    let internal_private = space_kind == "internal" && (kind == "member_dm" || !listed.is_empty());
+    let own: Vec<String> = listed
+        .iter()
+        .filter(|id| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM member WHERE id=?1 AND account_id=?2)",
+                params![id, account],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    if !(internal_private || (space_kind == "dm" && !own.is_empty())) {
+        return Ok(true);
+    }
+    let included = crate::perms::with_parts(conn, account, own)?;
+    Ok(included.iter().any(|m| front.contains(m)))
+}
+
 pub fn message_sql(account: &str, channels: &str, front: &str, cutoffs: &str, token: &str) -> String {
     format!(
         r#"m.deleted_at IS NULL AND m.channel_id IN (SELECT value FROM json_each({channels}))

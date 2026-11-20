@@ -782,6 +782,11 @@ CREATE TABLE notification (                        -- server-side delivery queue
   delivered_at INTEGER, collapsed_into TEXT, cancelled_at INTEGER
 );
 CREATE INDEX notification_due ON notification(due_at) WHERE delivered_at IS NULL AND cancelled_at IS NULL;
+CREATE INDEX notification_recipient_kind_delivered ON notification(recipient_account_id, kind, delivered_at);
+-- 0031 (NOTES, "Notifier cost and history size"): sent_today/1 counts one follower's switch
+-- notifications delivered in the last day once per reveal, and the two inbox reads
+-- (notifier::list_for, switch_items) read one recipient's by time; without this index each is a
+-- full scan of the whole delivery history, so the tick's cost with work due grew with history.
 
 -- Follower-visible front state (NOTIFICATIONS.md §5). What a follower may know, and since when.
 CREATE TABLE follower_front_view (
