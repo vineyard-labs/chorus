@@ -85,18 +85,31 @@ export function canonicalJson(value: unknown): string {
 }
 
 /**
- * The nesting rule alone, for a value that is read rather than written: `bad_input` for a
- * container at `MAX_DEPTH`. It is what core's `envelope::check_depth` does when it opens a
- * value, so a reader refuses the same depth whatever wrote the envelope.
+ * The rules for a value that is read rather than written, the ones core's opener applies through
+ * `serde_json` and `envelope::check_depth`: `bad_input` for a container at `MAX_DEPTH`, for a string
+ * or member name with an unpaired surrogate (serde refuses the JSON escape of one; `JSON.parse`
+ * returns it), and for a number that is not finite (`JSON.parse` reads `1e400` as Infinity; serde
+ * refuses it as out of range). So a reader refuses what core refuses, whatever wrote the envelope.
  */
-export function checkDepth(value: unknown, depth = 0): void {
+export function checkOpened(value: unknown, depth = 0): void {
+  if (typeof value === 'string') {
+    text(value);
+    return;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new SealError('bad_input');
+    return;
+  }
   if (value === null || typeof value !== 'object') return;
   if (depth >= MAX_DEPTH) throw new SealError('bad_input');
   if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) checkDepth(value[i], depth + 1);
+    for (let i = 0; i < value.length; i++) checkOpened(value[i], depth + 1);
     return;
   }
-  for (const member of Object.values(value as Record<string, unknown>)) checkDepth(member, depth + 1);
+  for (const [name, member] of Object.entries(value as Record<string, unknown>)) {
+    text(name);
+    checkOpened(member, depth + 1);
+  }
 }
 
 /** Canonical JSON as bytes. */

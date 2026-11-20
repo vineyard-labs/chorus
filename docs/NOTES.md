@@ -2152,3 +2152,22 @@ found five blocking issues; each was checked against the code, given a regressio
   whatever key it was handed, so an envelope relabelled to another id still opened under the key
   that sealed it, where `open`, the page and core answer `no_key`. `openK` now requires the key's id
   to be the envelope's (`no_key`; a missing key stays `bad_key`). Regression: `sw.test.ts`, "(B5)".
+- **B4, plaintext the web opened and core refuses:** both web readers stripped a leading BOM
+  (`TextDecoder`'s default) and accepted what `JSON.parse` accepts, so `EF BB BF null`, a string or
+  member name escaping a lone surrogate, and `1e400` (an infinity) opened on the web and were
+  `bad_input` in core (`serde_json`). The decoders now keep the BOM (`ignoreBOM: true`, as
+  `String::from_utf8` does), and the page's `checkOpened` and the worker's copy refuse lone
+  surrogates in strings and member names and non-finite numbers, beside the depth rule. Five shared
+  `seal_open` vectors pin it on Rust, the page and the worker (`envelope_open_bom`,
+  `_lone_surrogate`, `_lone_surrogate_name`, `_number_overflow`, and the `_surrogate_pair` control);
+  the first four fail on the web before the fix.
+- **`MAX_DEPTH` comments:** every comment on this branch already says 126; the remaining mentions of
+  128 are `serde_json`'s own container limit, which is correct. The stale 128 comments the handoff
+  names are in b3's `op.rs`/`NOTES.md`, not on this branch.
+- **B4 gate is still open (committed `wip:`):** the change adds `fixtures/`, so its gate runs every
+  stage. Run 1 failed only on `chorus-server`'s `sparse_current_view_50k_first_screen_stays_within_budget`
+  (152.9 ms against 150 ms). Run 2, that test alone, also failed, but it overlapped another lane's
+  gate. No file under `crates/` changed since `15880253`, so the test is unrelated to this change.
+  Before it, `cargo test -p chorus-core --features seal --test fixtures` passed with the new vectors,
+  and the web seal suite and `npm run check` are clean. Next: run the full gate once more while the
+  machine is quiet, then drop the `wip:`.

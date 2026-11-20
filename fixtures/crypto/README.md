@@ -139,6 +139,14 @@ A sealed value nests at most 126 containers, and every reader answers `bad_input
 limit of Rust's JSON parser) less the one wrapper the api entry points put the value in, so this
 check, not the parser, is what answers.
 
+An opened plaintext must be a value core's parser accepts, not only one `JSON.parse` does:
+`envelope_open_bom` (a UTF-8 byte order mark, then `null`), `envelope_open_lone_surrogate` and
+`_lone_surrogate_name` (the JSON escape of an unpaired surrogate in a string and in a member name)
+and `envelope_open_number_overflow` (`-1e400`, nested) are all `bad_input` on every reader, never a
+value with a stripped BOM, a malformed string or an infinity. `envelope_open_surrogate_pair` is the
+control: an escaped pair is one character and opens. Each is authenticated under the fixture key,
+so only the plaintext bytes differ.
+
 `kid_public_off_curve` is the one rule for a public key that is not a point: `kid(Q)` is a hash of
 the canonical 91 bytes, so the encoding has a kid (`FhPubfxu6YoU7IG0Hq45pQ`, computed with node's
 SHA-256) and nothing that *uses* a key accepts it — `ecies_wrap_off_curve_spki` and

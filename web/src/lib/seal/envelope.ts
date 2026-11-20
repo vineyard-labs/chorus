@@ -11,7 +11,7 @@
 
 import { b64, fromUtf8, unb64 } from './bytes';
 import type { Bytes } from './bytes';
-import { checkDepth, canonicalBytes } from './json';
+import { checkOpened, canonicalBytes } from './json';
 import { aesOpen, aesSeal, key32, nonce12, owned, unwrapWith, wrapWith } from './crypto';
 import type { SealKey } from './keys';
 import { contentKey, sealKeyOf } from './keys';
@@ -296,8 +296,8 @@ function decodeValue(padded: Bytes): unknown {
   } catch {
     throw new SealError('bad_input');
   }
-  // §3.4's nesting limit, the same number core's opener enforces: a reader must not accept a value
-  // no compliant writer could have sealed (and whose depth core's parser would refuse)
-  checkDepth(value);
+  // §3.4's nesting limit and the text and number rules of core's parser: a reader must not accept a
+  // value no compliant writer could have sealed and core's opener refuses
+  checkOpened(value);
   return value;
 }

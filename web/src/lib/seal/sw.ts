@@ -40,7 +40,8 @@ type Bytes = Uint8Array<ArrayBuffer>;
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 const VALUES = new Map<string, number>([...ALPHABET].map((c, i) => [c, i]));
 const encoder = new TextEncoder();
-// Keep a BOM in the input so JSON parsing refuses it the same way the Rust reader does.
+// a leading byte order mark stays in the text (Rust's `String::from_utf8` keeps it), so JSON text
+// that starts with one is refused here as core refuses it
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function utf8(text: string): Bytes {
@@ -383,15 +384,30 @@ function heldWrap(key: Pick<SwHeldKey, 'wrap'>): SwHandle<'wrap'> {
 /** How deeply an opened value may nest: the same number as the module's and core's (126, §3.4). */
 const MAX_DEPTH = 126;
 
-/** The nesting rule alone: `bad_input` for a container at `MAX_DEPTH`, as core's opener refuses. */
-function checkDepth(value: unknown, depth = 0): void {
+/**
+ * What core's opener refuses after `JSON.parse` accepted it: a container at `MAX_DEPTH`, a string or
+ * member name with an unpaired surrogate, and a number that is not finite (`1e400`). `bad_input`, as
+ * the module's `checkOpened`.
+ */
+function checkOpened(value: unknown, depth = 0): void {
+  if (typeof value === 'string') {
+    swText(value);
+    return;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new SwError('bad_input');
+    return;
+  }
   if (value === null || typeof value !== 'object') return;
   if (depth >= MAX_DEPTH) throw new SwError('bad_input');
   if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) checkDepth(value[i], depth + 1);
+    for (let i = 0; i < value.length; i++) checkOpened(value[i], depth + 1);
     return;
   }
-  for (const member of Object.values(value as Record<string, unknown>)) checkDepth(member, depth + 1);
+  for (const [name, member] of Object.entries(value as Record<string, unknown>)) {
+    swText(name);
+    checkOpened(member, depth + 1);
+  }
 }
 
 async function openValue(padded: Bytes): Promise<unknown> {
@@ -402,7 +418,7 @@ async function openValue(padded: Bytes): Promise<unknown> {
   } catch {
     throw new SwError('bad_input');
   }
-  checkDepth(value);
+  checkOpened(value);
   return value;
 }
 
