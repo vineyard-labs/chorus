@@ -72,7 +72,7 @@ pub(crate) fn readable_by(conn: &Connection, account: &str, id: &str) -> Result<
     if kind == "dm" {
         let p = Principal::owner(account);
         let mut view = crate::search_view::CurrentView::new(conn, &p)?;
-        return Ok(view.kept_chat_visible(&channel)?);
+        return view.kept_chat_visible(&channel);
     }
     Ok(true)
 }
