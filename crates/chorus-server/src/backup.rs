@@ -127,6 +127,35 @@ pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
     Ok(snapshot)
 }
 
+/// Verify a finished snapshot directory read-only: its own manifest is present and parseable, the
+/// database matches the digest the manifest records, and every blob the manifest lists is present
+/// with the recorded size and SHA-256. Returns the number of blobs checked. The offsite restore uses
+/// this before it publishes anything, so a restore that "verifies" cannot contain a snapshot the
+/// ordinary restore would then reject.
+pub fn verify_snapshot(snapshot: &Path) -> anyhow::Result<usize> {
+    let bytes = fs::read(snapshot.join("manifest.json"))
+        .with_context(|| format!("the snapshot has no manifest.json ({})", snapshot.display()))?;
+    let manifest: Manifest =
+        serde_json::from_slice(&bytes).context("the snapshot's manifest is not the expected JSON")?;
+    ensure!(manifest.format == 1, "unsupported snapshot manifest format {}", manifest.format);
+    let (database_digest, _) = digest(&snapshot.join("chorus.db"))
+        .with_context(|| format!("the snapshot has no chorus.db ({})", snapshot.display()))?;
+    ensure!(
+        database_digest == manifest.database_sha256,
+        "the snapshot's database does not match its manifest's digest"
+    );
+    // The blob pool sits beside the snapshot directory, for a local snapshot and for a restored tree
+    // alike (`<parent>/blobs`).
+    let pool = snapshot.parent().unwrap_or_else(|| Path::new(".")).join("blobs");
+    for blob in &manifest.blobs {
+        let path = blob_path(&pool, &blob.hash)?;
+        let (hash, size) =
+            digest(&path).with_context(|| format!("the snapshot's manifest lists a missing blob: {}", blob.hash))?;
+        ensure!(hash == blob.hash && size == blob.size, "blob {} does not match the snapshot manifest", blob.hash);
+    }
+    Ok(manifest.blobs.len())
+}
+
 fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
     let verify = database.with_extension("verify.db");
     let result = (|| -> anyhow::Result<()> {

@@ -667,7 +667,13 @@ fn restore_file(
     let mut reader = crypto::decrypt_reader(identity, Box::new(ciphertext))?;
     let names = set::read_tar_into(&mut reader, into)?;
     lines.push(format!("decrypted and unpacked {} files", names.len()));
-    let database = into.join("snapshot/chorus.db");
+    // The inner snapshot must itself be usable: its own manifest, the database's digest and every
+    // blob it lists are checked before anything is published (a same-length change to a blob would
+    // otherwise pass the writer's size check and every offsite comparison).
+    let snapshot = into.join("snapshot");
+    let blobs = crate::backup::verify_snapshot(&snapshot)?;
+    lines.push(format!("the snapshot's manifest and database verify, and its {blobs} blobs match their digests"));
+    let database = snapshot.join("chorus.db");
     ensure!(database.is_file(), "the archive has no snapshot/chorus.db");
     let conn = rusqlite::Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .context("opening the restored database read-only")?;

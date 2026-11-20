@@ -950,6 +950,21 @@ fn hostile_tar(name: &str) -> Vec<u8> {
     tar
 }
 
+/// A tar carrying exactly the given entries, with no writer-side validation (for crafted archives).
+fn hostile_tar_for(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut tar = Vec::new();
+    for (name, data) in entries {
+        tar.extend_from_slice(&raw_header(name, data.len() as u64));
+        tar.extend_from_slice(data);
+        let remainder = data.len() % 512;
+        if remainder != 0 {
+            tar.extend(std::iter::repeat_n(0u8, 512 - remainder));
+        }
+    }
+    tar.extend_from_slice(&[0u8; 1024]);
+    tar
+}
+
 /// Put an age-encrypted arbitrary tar in the bucket with a manifest that describes it honestly.
 fn put_crafted(stand: &StandIn, recipient: &str, ciphertext: &[u8], key: &str, manifest: &Manifest) {
     assert_eq!(crypto::recipient(recipient).unwrap().to_string(), recipient);
@@ -1135,6 +1150,67 @@ async fn a_restore_destination_that_appears_mid_restore_is_refused_and_left_alon
     assert!(!verdict.ok, "{}", verdict.paragraph());
     assert!(empty.is_dir(), "an empty destination created mid-restore survives the publication");
     assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0, "and is not filled by the restore");
+}
+
+#[tokio::test]
+async fn a_restore_refuses_a_snapshot_whose_blob_or_manifest_does_not_verify() {
+    // A same-length change to a blob in the pool passes the writer's size check and every offsite
+    // ciphertext comparison; only hashing the blob catches it. A snapshot with no inner manifest is
+    // refused too: a verified restore must contain a snapshot the ordinary restore can use.
+    let stand = StandIn::start().await;
+    let dir = test_dir("inner-verify");
+    let mut cfg = seeded(&dir.0);
+    let identity_file = dir.0.join("offsite.key");
+    let public = offsite::keygen(&identity_file).unwrap();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let pool = cfg.backup_dir().join("blobs");
+    let snapshot = cfg.backup_dir().join("chorus-20261120-000000-0badf00d");
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::fs::copy(cfg.db_path(), snapshot.join("chorus.db")).unwrap();
+    let hash = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(b"the true blob!!").iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let blob_path = pool.join(&hash[..2]).join(&hash[2..4]).join(&hash);
+    std::fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+    std::fs::write(&blob_path, b"a false blob!!!").unwrap(); // same 14 bytes, different digest
+    std::fs::write(
+        snapshot.join("manifest.json"),
+        format!(
+            "{{\"format\":1,\"created_at_ms\":0,\"database_sha256\":\"{}\",\"blobs\":[{{\"hash\":\"{hash}\",\"size\":15}}]}}",
+            chorus_server::offsite::s3::sha256_hex(&std::fs::read(snapshot.join("chorus.db")).unwrap())
+        ),
+    )
+    .unwrap();
+    let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
+    let into = dir.0.join("restored");
+    let verdict = offsite::restore(&cfg, &identity_file, &into, None).await.unwrap();
+    assert!(!verdict.ok, "{}", verdict.paragraph());
+    assert!(!into.exists(), "nothing is published");
+    assert!(
+        verdict.lines.iter().any(|line| line.contains("does not match the snapshot manifest")),
+        "{:?}",
+        verdict.lines
+    );
+
+    // The same ciphertext with the inner manifest left out must be refused as well.
+    let tar = hostile_tar_for(&[("snapshot/chorus.db", std::fs::read(snapshot.join("chorus.db")).unwrap())]);
+    let recipient = crypto::recipient(&public).unwrap();
+    let mut ciphertext = Vec::new();
+    crypto::encrypt(&recipient, &mut ciphertext, |out| {
+        out.write_all(&tar)?;
+        Ok(())
+    })
+    .unwrap();
+    let key = "chorus/server/2026-11-20-0badf00d.age";
+    let manifest = crafted_manifest(key, &public, &ciphertext);
+    put_crafted(&stand, &public, &ciphertext, key, &manifest);
+    let into = dir.0.join("restored-no-manifest");
+    let verdict = offsite::restore(&cfg, &identity_file, &into, Some(key)).await.unwrap();
+    assert!(!verdict.ok, "{}", verdict.paragraph());
+    assert!(!into.exists());
+    assert!(verdict.lines.iter().any(|line| line.contains("no manifest.json")), "{:?}", verdict.lines);
+    let _ = uploaded;
 }
 
 #[cfg(unix)]
