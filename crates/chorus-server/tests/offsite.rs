@@ -1597,6 +1597,37 @@ async fn big_body_listener(total: usize, chunked: bool) -> String {
 }
 
 #[tokio::test]
+async fn an_xml_escaped_listing_names_the_real_key() {
+    // A provider escapes keys in listing XML; the client must return the real key and use it, or a
+    // restore of an object whose prefix or name contains an ampersand requests a name that does not
+    // exist.
+    let stand = StandIn::start().await;
+    stand.xml_escape_listing();
+    let s3 = client(&config(&stand.base), SECRET);
+    let key = "chorus&test/server-1/2026-11-20-aaaaaaaa.age";
+    stand.put_raw(key, b"object");
+    stand.put_raw("chorus&test/server-1/2026-11-20-aaaaaaaa.json", b"{}");
+    let listed = s3.list("chorus&test/").await.unwrap();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert!(listed.iter().any(|object| object.key == key), "the real key is listed: {listed:?}");
+    assert_eq!(s3.newest("chorus&test/").await.unwrap().unwrap().key, key);
+    assert_eq!(s3.get_bytes(key).await.unwrap(), b"object", "and the key is usable as it is");
+
+    // end to end: upload under a prefix with an ampersand, then restore by newest
+    let dir = test_dir("xml-prefix");
+    let mut cfg = seeded(&dir.0);
+    let identity_file = dir.0.join("offsite.key");
+    let public = offsite::keygen(&identity_file).unwrap();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    cfg.offsite.prefix = "chorus&backups".into();
+    let snapshot = backup::create(&cfg, None).unwrap();
+    offsite::upload(&cfg, &snapshot).await.unwrap();
+    let into = dir.0.join("restored");
+    let verdict = offsite::restore(&cfg, &identity_file, &into, None).await.unwrap();
+    assert!(verdict.ok, "{}", verdict.paragraph());
+}
+
+#[tokio::test]
 async fn listing_pages_are_handed_over_as_they_arrive() {
     // The CLI must print a page while the next is still being fetched, and never hold the whole
     // listing: `for_each_page` visits one page at a time.

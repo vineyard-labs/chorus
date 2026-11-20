@@ -721,13 +721,58 @@ fn error_code(body: &str) -> Option<String> {
     })
 }
 
-/// The text between the first `<tag>` and the next `</tag>`.
+/// The text between the first `<tag>` and the next `</tag>`, XML-unescaped (a key or a continuation
+/// token a provider escaped, e.g. `&amp;`, must come back as the bytes it names).
 pub fn tag_value(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let start = xml.find(&open)? + open.len();
     let end = xml[start..].find(&close)? + start;
-    Some(xml[start..end].to_string())
+    Some(xml_unescape(&xml[start..end]))
+}
+
+/// Decode the five XML entities and numeric character references (`&#38;`, `&#x26;`). Anything that
+/// is not a complete, valid entity is kept literally. Bounded: a reference longer than 10 characters
+/// is not one, so a hostile body cannot make this scan far ahead.
+pub fn xml_unescape(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let limit = (i + 12).min(bytes.len());
+            if let Some(end) = text[i..limit].find(';').map(|offset| i + offset) {
+                let entity = &text[i + 1..end];
+                let decoded = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    _ => entity
+                        .strip_prefix('#')
+                        .and_then(|number| {
+                            if let Some(hex) = number.strip_prefix('x') {
+                                u32::from_str_radix(hex, 16).ok()
+                            } else {
+                                number.parse::<u32>().ok()
+                            }
+                        })
+                        .and_then(char::from_u32),
+                };
+                if let Some(decoded) = decoded {
+                    out.push(decoded);
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        // Copy one whole UTF-8 character.
+        let ch = text[i..].chars().next().expect("a boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// `<Contents>` blocks of a ListObjectsV2 answer.

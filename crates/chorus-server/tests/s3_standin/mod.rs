@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -63,6 +63,8 @@ struct Inner {
     fail_part_once: Mutex<Option<u32>>,
     fail_complete_once: Mutex<Option<(String, String, u32)>>,
     page_size: AtomicUsize,
+    /// Escape keys and tokens in listing XML, as a standards-compliant provider does.
+    escape_listing: AtomicBool,
     listing: Mutex<Listing>,
     echo_next_error: Mutex<Option<String>>,
     requests: AtomicUsize,
@@ -101,6 +103,7 @@ impl StandIn {
             fail_part_once: Mutex::new(None),
             fail_complete_once: Mutex::new(None),
             page_size: AtomicUsize::new(usize::MAX),
+            escape_listing: AtomicBool::new(false),
             listing: Mutex::new(Listing::Normal),
             echo_next_error: Mutex::new(None),
             requests: AtomicUsize::new(0),
@@ -158,6 +161,12 @@ impl StandIn {
     /// Answer listings in a way the pagination guards must refuse (see [`Listing`]).
     pub fn listing(&self, mode: Listing) {
         *self.inner.listing.lock().unwrap() = mode;
+    }
+
+    /// XML-escape keys and continuation tokens in list answers, as a standards-compliant provider
+    /// does (`&` becomes `&amp;` and so on).
+    pub fn xml_escape_listing(&self) {
+        self.inner.escape_listing.store(true, Ordering::Relaxed);
     }
 
     /// Answer the next completion with HTTP 200 and an `<Error>` body carrying `code` (as S3 does
@@ -444,6 +453,7 @@ async fn handle(
             let prefix = param("prefix").unwrap_or_default();
             let after = param("continuation-token").unwrap_or_default();
             let page = inner.page_size.load(Ordering::Relaxed).max(1);
+            let escape_listing = inner.escape_listing.load(Ordering::Relaxed);
             let objects = inner.objects.lock().unwrap();
             let mut names: Vec<&String> = objects
                 .keys()
@@ -457,14 +467,17 @@ async fn handle(
             );
             for name in &names {
                 let meta = &objects[*name];
+                let key = if escape_listing { xml_escape(name) } else { (*name).clone() };
                 xml.push_str(&format!(
-                    "<Contents><Key>{name}</Key><LastModified>{}</LastModified><Size>{}</Size></Contents>",
+                    "<Contents><Key>{key}</Key><LastModified>{}</LastModified><Size>{}</Size></Contents>",
                     meta.last_modified, meta.size
                 ));
             }
             if more {
                 xml = xml.replace("<IsTruncated>false</IsTruncated>", "<IsTruncated>true</IsTruncated>");
-                xml.push_str(&format!("<NextContinuationToken>{}</NextContinuationToken>", next.unwrap_or_default()));
+                let token = next.unwrap_or_default();
+                let token = if escape_listing { xml_escape(&token) } else { token };
+                xml.push_str(&format!("<NextContinuationToken>{token}</NextContinuationToken>"));
             }
             // The hostile-to-a-client answers the pagination tests need.
             match *inner.listing.lock().unwrap() {
@@ -528,6 +541,22 @@ fn split_path(path: &str) -> Option<(String, String)> {
 
 fn xml_error(code: &str, message: &str) -> String {
     format!("<Error><Code>{code}</Code><Message>{message}</Message></Error>")
+}
+
+/// XML-escape text the way a provider does inside listing XML.
+fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn parse_query(raw: &str) -> Vec<(String, String)> {
