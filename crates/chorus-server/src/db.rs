@@ -114,6 +114,25 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
     Ok(MIGRATIONS.len() - from)
 }
 
+/// Apply migrations up to and including `name`, recording the schema version as `migrate` does
+/// (tests that must start from a pre-upgrade schema).
+#[cfg(test)]
+pub(crate) fn migrate_to(conn: &mut Connection, name: &str) -> anyhow::Result<()> {
+    let upto =
+        MIGRATIONS.iter().position(|(n, _)| *n == name).ok_or_else(|| anyhow::anyhow!("no migration named {name}"))?;
+    for (i, (_, sql)) in MIGRATIONS.iter().enumerate().take(upto + 1) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.execute(
+            "INSERT INTO server_meta(key, value) VALUES ('schema_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![(i + 1).to_string()],
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
 pub fn meta(conn: &Connection, key: &str) -> anyhow::Result<Option<String>> {
     Ok(conn.query_row("SELECT value FROM server_meta WHERE key = ?1", [key], |r| r.get(0)).optional()?)
 }

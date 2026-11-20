@@ -1,8 +1,6 @@
 -- In-progress uploads belong to one account (D1's second review, finding 3): `blob` is shared by
 -- hash once a file is complete (D-119), but two accounts may be sending the same bytes at once, each
--- with its own part file, offset and quota reservation. A row still incomplete in `blob` here was
--- an upload started before this table, and an unfinished upload is not stored data: the client
--- re-sends it. (This branch has not shipped, so the only rows that can lose their part are its own.)
+-- with its own part file, offset and quota reservation.
 CREATE TABLE IF NOT EXISTS blob_upload (
   hash        TEXT NOT NULL,
   account_id  TEXT NOT NULL,
@@ -10,9 +8,20 @@ CREATE TABLE IF NOT EXISTS blob_upload (
   mime        TEXT NOT NULL,
   received    INTEGER NOT NULL DEFAULT 0,
   stored_at   INTEGER NOT NULL,                 -- last chunk received; expiry counts from it
+  legacy      INTEGER NOT NULL DEFAULT 0,       -- started before this table, part at `<hash>.part`
   PRIMARY KEY (hash, account_id)
 );
 
 CREATE INDEX IF NOT EXISTS blob_upload_account ON blob_upload(account_id);
 
+-- Before this table, an unfinished upload was a row in `blob` keyed by hash, with its part at
+-- `<hash>.part` (one account: another account's upload of the same hash was refused). Keep every
+-- one of them (review round 2, Sol-2): deleting them lost an ordinary partial's reservation and its
+-- bytes' cleanup, and - worse - a verified file whose rename had outrun the DB update (the old code
+-- finished such a row by marking it complete) became unreadable and orphaned on disk. `legacy` lets
+-- the server adopt the old part name; 0032 records the rename attribution for rows that claimed
+-- every byte, so recovery can still finish them.
+INSERT OR IGNORE INTO blob_upload(hash, account_id, size, mime, received, stored_at, legacy)
+  SELECT hash, uploaded_by, size, mime, received, stored_at, 1
+    FROM blob WHERE is_complete = 0;
 DELETE FROM blob WHERE is_complete = 0;

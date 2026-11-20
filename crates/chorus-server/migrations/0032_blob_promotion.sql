@@ -9,3 +9,9 @@ CREATE TABLE IF NOT EXISTS blob_promotion (
   mime       TEXT NOT NULL,
   at         INTEGER NOT NULL                       -- when the rename was recorded
 );
+
+-- A legacy upload that had claimed every byte may have renamed its file before the upgrade and left
+-- no `blob` row (the old code finished that row by marking it complete). Attribute it to its
+-- uploader, which was the only account that could have renamed it then (review round 2, Sol-2).
+INSERT OR IGNORE INTO blob_promotion(hash, account_id, size, mime, at)
+  SELECT hash, account_id, size, mime, stored_at FROM blob_upload WHERE legacy = 1 AND received = size;

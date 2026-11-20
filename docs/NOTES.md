@@ -2657,3 +2657,20 @@ the measurements of both kept-seed shapes under the machine-wide lock.
   recorded retry becomes the uploader; it fails on the previous code with 200 and a stolen file) and
   the updated `blobs::tests::abandoned_uploads_are_dropped_and_a_renamed_file_is_completed` (a
   rename with a record is promoted; the same file without one is not, and stays on disk unowned).
+
+- The upgrade keeps every legacy upload (review round 2, Sol-2). Migration 0030 deleted every
+  incomplete `blob` row. Before this table an unfinished upload was one of those rows (per hash, part
+  at `<hash>.part`), and the old code finished a verified file whose rename had outrun the DB update
+  by marking its row complete - so deleting the row made that verified file unreadable and orphaned
+  on disk, and an ordinary partial lost its reservation and the row that would clean its bytes up.
+  0030 now copies every incomplete row into `blob_upload` with `legacy = 1` instead of deleting it,
+  and 0032 records a promotion for a legacy row that had claimed every byte (the old store was per
+  hash, so its uploader is the only account that could have renamed the file). `blob_upload.legacy`
+  makes `part_for_upload` adopt `<hash>.part` into `<hash>.<account>.part` on first touch (a failed
+  rename leaves the old name usable, so no bytes are lost); the expiry sweep and a purge remove both
+  names. Test: `blobs::tests::upgrade_preserves_legacy_blob_recovery_and_resume` - a pre-0030 DB
+  with one partial and one verified rename is migrated: both rows are kept and marked, the declared
+  sizes still hold their quota, the offset is 1024 with the bytes present under the adopted name, and
+  the rename is finished from its record into a complete, readable blob. It cannot run against the
+  old schema because the column is part of the fix; the deleted rows are the `DELETE FROM blob WHERE
+  is_complete = 0` that the old 0030 ran.

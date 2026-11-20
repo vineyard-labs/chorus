@@ -136,11 +136,11 @@ pub fn expire_uploads(
     let cutoff = now.saturating_sub(max_age_ms);
     let after = EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut st = conn.prepare_cached(
-        "SELECT hash, account_id, size, mime, stored_at, received FROM blob_upload
+        "SELECT hash, account_id, size, mime, stored_at, received, legacy FROM blob_upload
          WHERE stored_at < ?1 AND (?2 = 0 OR (stored_at, hash, account_id) > (?3, ?4, ?5))
          ORDER BY stored_at, hash, account_id LIMIT ?6",
     )?;
-    let page: Vec<(String, String, i64, String, i64, i64)> = st
+    let page: Vec<(String, String, i64, String, i64, i64, i64)> = st
         .query_map(
             params![
                 cutoff,
@@ -150,7 +150,7 @@ pub fn expire_uploads(
                 after.as_ref().map(|a| a.2.clone()).unwrap_or_default(),
                 EXPIRY_MAX as i64
             ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )?
         .collect::<Result<_, _>>()?;
     // The cursor moves past every row fetched, open ones included. A page of uploads in flight (or
@@ -159,20 +159,20 @@ pub fn expire_uploads(
     let next = if page.len() < EXPIRY_MAX {
         None
     } else {
-        page.last().map(|(hash, account, _, _, at, _)| (*at, hash.clone(), account.clone()))
+        page.last().map(|(hash, account, _, _, at, _, _)| (*at, hash.clone(), account.clone()))
     };
     // a request already writing one of these is finishing or dropping it itself: sweeping its part
     // out from under the hash of a HEAD or a final PUT would earn a 500
-    let stale: Vec<(String, String, i64, String, i64, i64)> = page
+    let stale: Vec<(String, String, i64, String, i64, i64, i64)> = page
         .into_iter()
-        .filter(|(hash, account, _, _, _, _)| {
+        .filter(|(hash, account, _, _, _, _, _)| {
             let open = open.lock().unwrap_or_else(|e| e.into_inner());
             !open.contains(&(hash.clone(), account.clone()))
         })
         .collect();
-    for (hash, account, size, mime, _, received) in &stale {
+    for (hash, account, size, mime, _, received, legacy) in &stale {
         let dest = sharded(&cfg.blob_dir(), hash);
-        let part = part_for(&dest, account);
+        let part = part_for_upload(&dest, account, *legacy != 0);
         // A complete `dest` is this account's own renamed part only when every byte was claimed, the
         // part is gone, and no other account stored the hash. The last is what separates a crash
         // after this account's rename from a file someone else promoted while this upload sat
@@ -205,6 +205,13 @@ pub fn expire_uploads(
             }
         }
         unremoved_gone(&key);
+        if *legacy != 0 {
+            // the pre-0030 name, in case the adoption above could not rename it
+            let old = dest.with_extension("part");
+            if old != part {
+                let _ = std::fs::remove_file(old);
+            }
+        }
         conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])?;
         if ours {
             // this account's record, but nothing of its rename is left (or it lost the race)
@@ -221,18 +228,44 @@ pub(crate) fn part_for(dest: &std::path::Path, account: &str) -> PathBuf {
     dest.with_extension(format!("{account}.part"))
 }
 
+/// This row's part path: the per-account name, or the pre-0030 `<hash>.part` when the row is legacy
+/// and that file is the one on disk. Adoption renames it on first touch; a rename that fails leaves
+/// the old name usable, so the bytes are never lost (review round 2, Sol-2).
+fn part_for_upload(dest: &std::path::Path, account: &str, legacy: bool) -> PathBuf {
+    let part = part_for(dest, account);
+    if !legacy || part.exists() {
+        return part;
+    }
+    let old = dest.with_extension("part");
+    if !old.exists() {
+        return part;
+    }
+    match std::fs::rename(&old, &part) {
+        Ok(()) => part,
+        Err(_) => old,
+    }
+}
+
 /// One account's upload in progress.
 struct UploadRow {
     size: u64,
     received: u64,
     mime: String,
+    legacy: bool,
 }
 
 fn upload_row(conn: &rusqlite::Connection, hash: &str, account: &str) -> Result<Option<UploadRow>, BlobError> {
     conn.query_row(
-        "SELECT size, received, mime FROM blob_upload WHERE hash = ?1 AND account_id = ?2",
+        "SELECT size, received, mime, legacy FROM blob_upload WHERE hash = ?1 AND account_id = ?2",
         params![hash, account],
-        |r| Ok(UploadRow { size: r.get::<_, i64>(0)? as u64, received: r.get::<_, i64>(1)? as u64, mime: r.get(2)? }),
+        |r| {
+            Ok(UploadRow {
+                size: r.get::<_, i64>(0)? as u64,
+                received: r.get::<_, i64>(1)? as u64,
+                mime: r.get(2)?,
+                legacy: r.get::<_, i64>(3)? != 0,
+            })
+        },
     )
     .optional()
     .map_err(internal)
@@ -515,15 +548,15 @@ pub async fn head_blob(
             .await
             .map_err(|e| internal(format!("{e:#}")))
     };
-    let (account, size, mime, claim) = match first?? {
+    let (account, size, mime, claim, part) = match first?? {
         HeadStep::Answer(response) => return Ok(response),
-        HeadStep::Verify { account, size, mime, claim } => (account, size, mime, claim),
+        HeadStep::Verify { account, size, mime, claim, part } => (account, size, mime, claim, part),
     };
     // 2. no writer, no lane permit: hash the finished part, which is disk time (a HEAD that finds a
     // crash after the last byte would otherwise hold the writer for the whole file)
     let dest = path(&s, &hash)?;
     let verify = {
-        let (part, hash) = (part_for(&dest, &account), hash.clone());
+        let (part, hash) = (part.clone(), hash.clone());
         tokio::task::spawn_blocking(move || file_matches(&part, &hash)).await.map_err(|e| internal(format!("{e:#}")))?
     };
     // 3. writer: the verdict, still holding the claim
@@ -537,7 +570,7 @@ pub async fn head_blob(
         Err(e) => return Err(internal(e)),
     };
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |state| {
-        head_settle(&state, &hash, &account, size, &mime, matches, claim)
+        head_settle(&state, &hash, &account, size, &mime, &part, matches, claim)
     })
     .await
     .map_err(|e| internal(format!("{e:#}")))?
@@ -549,7 +582,7 @@ enum HeadStep {
     Answer(Response),
     /// Every byte of this account's upload is on disk but the upload was never settled: hash the
     /// part off the writer and finish it ([`head_settle`]).
-    Verify { account: String, size: u64, mime: String, claim: UploadClaim },
+    Verify { account: String, size: u64, mime: String, claim: UploadClaim, part: PathBuf },
 }
 
 /// Phase 1 of a HEAD, on the writer.
@@ -577,7 +610,7 @@ fn head_lookup(s: &AppState, hash: &str, h: &HeaderMap) -> Result<HeadStep, Blob
                 (StatusCode::PARTIAL_CONTENT, [("upload-offset", offset.to_string())]).into_response(),
             ));
         };
-        let part = part_for(&dest, &me.account_id);
+        let part = part_for_upload(&dest, &me.account_id, u.legacy);
         // the bytes on disk are the truth: a crash between claiming a chunk and writing it leaves
         // the row ahead of the file, and a HEAD that repeated the row's number would skip the tail
         let on_disk = part.metadata().map(|m| m.len()).unwrap_or(0).min(u.size);
@@ -591,7 +624,13 @@ fn head_lookup(s: &AppState, hash: &str, h: &HeaderMap) -> Result<HeadStep, Blob
         if on_disk == u.size {
             // every byte is on disk but nothing was promoted (a crash after the final write, before
             // the rename or the settle): hash it off the writer and finish it, still under the claim
-            return Ok(HeadStep::Verify { account: me.account_id.clone(), size: u.size, mime: u.mime.clone(), claim });
+            return Ok(HeadStep::Verify {
+                account: me.account_id.clone(),
+                size: u.size,
+                mime: u.mime.clone(),
+                claim,
+                part,
+            });
         }
         if part.is_file() && on_disk > 0 {
             return Ok(HeadStep::Answer(
@@ -654,12 +693,12 @@ fn head_settle(
     account: &str,
     size: u64,
     mime: &str,
+    part: &std::path::Path,
     matches: bool,
     claim: UploadClaim,
 ) -> Result<Response, BlobError> {
     let _claim = claim;
     let dest = path(s, hash)?;
-    let part = part_for(&dest, account);
     let conn = s.db.write(crate::metrics::current_class());
     if !matches {
         let _ = fs::remove_file(&part);
@@ -741,8 +780,9 @@ enum Chunk {
     /// Answer now: the file is complete, the caller already holds it, or a proof finished.
     Answer(Response),
     /// Write this chunk (and hash the file if it completes it), then settle it. The claim travels
-    /// with it, so a cancelled request does not release it while its blocking write still runs.
-    Write(UploadClaim),
+    /// with it, so a cancelled request does not release it while its blocking write still runs; the
+    /// part path is the row's (a legacy upload's old name is adopted once, in phase 1).
+    Write { claim: UploadClaim, part: PathBuf },
     /// A proof of an already stored file: the offset and how much matched so far come from the
     /// holder row (phase 1); this chunk's bytes are compared with the stored file on a blocking
     /// thread (phases 2-3), then recorded (phase 4) - no writer is held across the read (finding 5).
@@ -813,7 +853,7 @@ fn claim_chunk(
     }
     // No stored file: this account's own upload. Two accounts may be sending the same hash at once
     // and each has its own row, part file and reservation (D1 review, finding 3).
-    let part = part_for(&dest, &me.account_id);
+    let part = part_for_upload(&dest, &me.account_id, current.as_ref().is_some_and(|u| u.legacy));
     let Some(claim) = s.claim_upload(hash, &me.account_id) else {
         return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
     };
@@ -902,26 +942,18 @@ fn claim_chunk(
         )
         .map_err(internal)?;
     }
-    Ok((me.account_id, Chunk::Write(claim)))
+    Ok((me.account_id, Chunk::Write { claim, part }))
 }
 
 /// Phases 2 and 3, on a blocking thread holding no lane permit and no guard: write the chunk
 /// (truncating on a start from zero), sync it, and hash the file when the upload completes. This is
 /// disk time - seconds for a large file - and every push, send and sign-in would wait for it if it
 /// ran in a writer phase (D-167 finding 2).
-fn write_chunk(
-    dest: &std::path::Path,
-    account: &str,
-    start: u64,
-    bytes: &[u8],
-    complete: bool,
-    hash: &str,
-) -> Result<bool, String> {
-    let part = part_for(dest, account);
-    fs::create_dir_all(dest.parent().ok_or_else(|| "missing blob parent".to_string())?).map_err(|e| e.to_string())?;
+fn write_chunk(part: &std::path::Path, start: u64, bytes: &[u8], complete: bool, hash: &str) -> Result<bool, String> {
+    fs::create_dir_all(part.parent().ok_or_else(|| "missing blob parent".to_string())?).map_err(|e| e.to_string())?;
     {
         let mut f =
-            OpenOptions::new().create(true).truncate(false).write(true).open(&part).map_err(|e| e.to_string())?;
+            OpenOptions::new().create(true).truncate(false).write(true).open(part).map_err(|e| e.to_string())?;
         if start == 0 {
             f.set_len(0).map_err(|e| e.to_string())?; // an upload starting again, or the first chunk
         }
@@ -932,7 +964,7 @@ fn write_chunk(
     if !complete {
         return Ok(false);
     }
-    file_matches(&part, hash).map_err(|e| e.to_string())
+    file_matches(part, hash).map_err(|e| e.to_string())
 }
 
 /// Whether the file at `path` hashes to `hash`, read in bounded pieces: on a blocking thread, with
@@ -956,14 +988,17 @@ fn file_matches(path: &std::path::Path, hash: &str) -> std::io::Result<bool> {
 /// same bytes meanwhile, exactly the bytes proved).
 fn settle_chunk(s: &AppState, hash: &str, total: u64, matches: bool, account: &str) -> Result<Response, BlobError> {
     let dest = path(s, hash)?;
-    let part = part_for(&dest, account);
     let conn = s.db.write(crate::metrics::current_class());
-    let mime: Option<String> = conn
-        .query_row("SELECT mime FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account], |r| {
-            r.get(0)
-        })
+    let row: Option<(String, bool)> = conn
+        .query_row(
+            "SELECT mime, legacy FROM blob_upload WHERE hash = ?1 AND account_id = ?2",
+            params![hash, account],
+            |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
+        )
         .optional()
         .map_err(internal)?;
+    let (mime, legacy) = row.map_or((None, false), |(mime, legacy)| (Some(mime), legacy));
+    let part = part_for_upload(&dest, account, legacy);
     if !matches {
         let _ = fs::remove_file(&part);
         conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
@@ -1025,9 +1060,9 @@ pub async fn put_blob(
         .map_err(|e| internal(format!("{e:#}")))
     };
     let (account, step) = first??;
-    let claim = match step {
+    let (claim, part) = match step {
         Chunk::Answer(response) => return Ok(response),
-        Chunk::Write(claim) => claim,
+        Chunk::Write { claim, part } => (claim, part),
         Chunk::Prove { start, end, total, matches, claim } => {
             // the bytes are compared with the stored file with no writer and no lane permit
             let dest = path(&s, &hash)?;
@@ -1047,11 +1082,10 @@ pub async fn put_blob(
     // 2 and 3. no writer, no lane permit: the bytes, the fsync and the hash. The claim rides along
     // so a cancelled request cannot release it while this thread is still writing.
     let complete = end + 1 == total;
-    let dest = path(&s, &hash)?;
     let settled = {
-        let (hash, bytes, account) = (hash.clone(), bytes.clone(), account.clone());
+        let (hash, bytes, part) = (hash.clone(), bytes.clone(), part.clone());
         tokio::task::spawn_blocking(move || {
-            let written = write_chunk(&dest, &account, start, &bytes, complete, &hash);
+            let written = write_chunk(&part, start, &bytes, complete, &hash);
             (claim, written)
         })
         .await
@@ -1285,6 +1319,70 @@ mod tests {
         assert_eq!(upload(&unrecorded), None, "no record of the rename: the row is not adopted");
         assert_eq!(file(&unrecorded), None, "and no blob row is invented");
         assert!(stranger.exists(), "the file stays for an operator, never attributed by absence");
+    }
+
+    /// Sol-2: an upgrade keeps every legacy upload. A pre-0030 partial keeps its reservation and its
+    /// bytes (the old `<hash>.part` name is adopted), and a legacy upload whose verified rename
+    /// outran the DB update is still recoverable - the old migration deleted both.
+    #[test]
+    fn upgrade_preserves_legacy_blob_recovery_and_resume() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate_to(&mut conn, "0029_operator_powers").unwrap();
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-legacy-upgrade-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let now = 10 * 86_400_000;
+        let old = now - UPLOAD_TTL_MS - 1;
+        let partial = format!("{:064x}", 51u32);
+        let renamed = format!("{:064x}", 52u32);
+        let legacy = |hash: &str, received: u64| {
+            conn.execute(
+                "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+                 VALUES (?1,4096,'image/png',?2,'a',?3,0)",
+                rusqlite::params![hash, old, received as i64],
+            )
+            .unwrap();
+        };
+        legacy(&partial, 1024);
+        legacy(&renamed, 4096);
+        let old_part = sharded(&cfg.blob_dir(), &partial).with_extension("part");
+        std::fs::create_dir_all(old_part.parent().unwrap()).unwrap();
+        std::fs::write(&old_part, vec![5u8; 1024]).unwrap();
+        let done = sharded(&cfg.blob_dir(), &renamed);
+        std::fs::write(&done, vec![6u8; 4096]).unwrap();
+
+        crate::db::migrate(&mut conn).unwrap();
+
+        let partial_row = upload_row(&conn, &partial, "a").unwrap().expect("the partial is kept");
+        assert_eq!(partial_row.received, 1024, "its offset is kept");
+        assert!(partial_row.legacy, "marked as a pre-0030 upload");
+        let renamed_row = upload_row(&conn, &renamed, "a").unwrap().expect("the rename is kept");
+        assert!(renamed_row.legacy);
+        assert_eq!(
+            crate::accounts::reserved(&conn, "a", None).unwrap(),
+            8192,
+            "both declared sizes still hold their quota"
+        );
+
+        // the old part name is adopted where the row is touched, and its bytes are still at the offset
+        let part = part_for_upload(&sharded(&cfg.blob_dir(), &partial), "a", true);
+        assert_eq!(part.file_name().unwrap().to_string_lossy(), format!("{partial}.a.part"));
+        assert_eq!(std::fs::metadata(&part).unwrap().len(), 1024, "its bytes are still there");
+        assert!(!old_part.exists(), "adopted, not copied");
+
+        // the verified rename is finished from its record: a complete, readable file
+        assert_eq!(expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap(), 2);
+        assert!(!part.exists(), "the week-old partial expired, and its part went with it");
+        let complete: Option<(u64, bool)> = conn
+            .query_row("SELECT received, is_complete FROM blob WHERE hash = ?1", [&renamed], |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? != 0))
+            })
+            .optional()
+            .unwrap();
+        assert_eq!(complete, Some((4096, true)), "the renamed file is a stored blob again");
+        assert!(can_read(&conn, "a", &renamed, "a").unwrap(), "and its uploader can read it");
     }
 
     /// The expiry sweep runs every minute with a keyset range and an order on (stored_at, hash,

@@ -143,12 +143,14 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
     let mut blobs = blobs_of(conn, &ids)?;
     // an unfinished upload's part file is removed with its row below (review of the D1 range,
     // finding 4): it is not a stored blob, so nothing in `blobs` names it
-    let mut parts: Vec<String> = Vec::new();
+    let mut parts: Vec<(String, bool)> = Vec::new();
     if let Target::Account(account) = target {
         let mut st = conn.prepare("SELECT hash FROM blob WHERE uploaded_by = ?1")?;
         blobs.extend(st.query_map([account], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?);
-        let mut st = conn.prepare("SELECT hash FROM blob_upload WHERE account_id = ?1")?;
-        parts = st.query_map([account], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        let mut st = conn.prepare("SELECT hash, legacy FROM blob_upload WHERE account_id = ?1")?;
+        parts = st
+            .query_map([account], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)))?
+            .collect::<Result<Vec<_>, _>>()?;
     } else if ids.is_empty() {
         return Ok(ids);
     }
@@ -171,20 +173,26 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
     }
     project::rebuild(conn)?;
     if let Target::Account(account) = target {
-        for hash in &parts {
+        for (hash, legacy) in &parts {
             if crate::blobs::valid_hash(hash) {
-                let part = crate::blobs::part_for(&crate::blobs::sharded(&cfg.blob_dir(), hash), account);
+                let dest = crate::blobs::sharded(&cfg.blob_dir(), hash);
+                let mut paths = vec![crate::blobs::part_for(&dest, account)];
+                if *legacy {
+                    paths.push(dest.with_extension("part"));
+                }
                 // the rows are already committed gone: a file that will not unlink (Windows, a
                 // directory, a racing sweep) must not abort the rest of the purge, its blobs and its
                 // log (second review of the D1 range, finding 3)
-                match std::fs::remove_file(&part) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => tracing::warn!(
-                        blob = %hash,
-                        error = %e,
-                        "purge: an unfinished upload's part cannot be removed; the row is gone, the file stays"
-                    ),
+                for part in paths {
+                    match std::fs::remove_file(&part) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => tracing::warn!(
+                            blob = %hash,
+                            error = %e,
+                            "purge: an unfinished upload's part cannot be removed; the row is gone, the file stays"
+                        ),
+                    }
                 }
             }
         }
