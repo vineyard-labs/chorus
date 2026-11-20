@@ -112,8 +112,8 @@ class SealKeyProviderTest {
         assertArrayEquals(pkcs8, again.first)
         assertArrayEquals(spki, again.second)
         assertEquals(1, generated.count)
-        // no temporary file is left behind
-        assertEquals(listOf("chorus-seal-key-v1"), directory.list()!!.toList())
+        // no temporary file is left behind, and the registration marker sits beside the key
+        assertEquals(listOf("chorus-seal-key-v1", "chorus-seal-key-v1.registered"), directory.list()!!.sorted())
     }
 
     @Test fun firstCallersThroughSeparateProvidersGetOneKeyPair() {
@@ -204,6 +204,24 @@ class SealKeyProviderTest {
         assertTrue(pkcs8.isNotEmpty())
         assertEquals(SPKI_LEN, spki.size)
         assertTrue("the stale temporary file is untouched", stale.exists())
+    }
+
+    @Test fun aMissingRegisteredKeyFileRequiresReapproval() {
+        val directory = directory()
+        val generated = Generated()
+        val first = SealKeyProvider(File(directory, "chorus-seal-key-v1"), { FakeWrapper() }, generated::next)
+        first.material()
+        assertEquals(1, generated.count)
+        assertTrue("a registration leaves its marker", first.marker.exists())
+        // the wrapped file is gone (a restored app-private copy without the Keystore, a wiped
+        // directory) while the Keystore alias may still exist: that is a lost seal key, not a first
+        // run, and a new pair would strand every grant addressed to the old SPKI
+        assertTrue(File(directory, "chorus-seal-key-v1").delete())
+        val after = SealKeyProvider(File(directory, "chorus-seal-key-v1"), { FakeWrapper() }, generated::next)
+        val lost = assertThrows(SealKeyLostException::class.java) { after.material() }
+        assertTrue(lost.message!!.contains("approved again"))
+        assertEquals("the generator must not run on a lost registered key", 1, generated.count)
+        assertFalse(File(directory, "chorus-seal-key-v1").exists())
     }
 
     @Test fun eraseForgetsTheFileAndTheWrappingKeyAndALaterCallStartsAgain() {

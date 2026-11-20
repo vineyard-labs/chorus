@@ -54,7 +54,11 @@ internal interface WrappingKey {
  * process is excluded by the platform: the app's sealing runs in one process.
  *
  * A key that exists but cannot be unwrapped is [SealKeyLostException] and is never replaced; a
- * damaged file is the same failure.
+ * damaged file is the same failure. The same goes for a key file that has *gone* after a successful
+ * registration: [marker] records that this installation had a seal key, so a lost file (a restored
+ * app-private copy without the Keystore, a wipe of the directory) is a loss to be re-approved, not a
+ * fresh install that mints a new pair under the same alias and strands every grant addressed to the
+ * old SPKI.
  */
 internal class SealKeyProvider(
     private val file: File,
@@ -76,15 +80,31 @@ internal class SealKeyProvider(
         private val LOCK = Any()
     }
 
-    /** `(PKCS#8, SPKI)`: unwrapped from the file, or made, wrapped and saved on first use. */
+    /**
+     * The registration marker: present once this installation has made and saved a seal key. It is
+     * what tells a lost key from a first run, because the Keystore alias alone cannot.
+     */
+    val marker: File = File(file.parentFile, "${file.name}.registered")
+
+    /**
+     * `(PKCS#8, SPKI)`: unwrapped from the file, or made, wrapped and saved on first use. A missing
+     * file after a registration is [SealKeyLostException], never a new pair.
+     */
     fun material(): Pair<ByteArray, ByteArray> = synchronized(LOCK) {
-        if (file.exists()) read() else make()
+        when {
+            file.exists() -> read()
+            marker.exists() -> throw SealKeyLostException(
+                "the registered seal key file is missing: this device must be approved again",
+            )
+            else -> make()
+        }
     }
 
     /** Forget the seal key and its wrapper (D-152's erase). A later call makes a new pair. */
     fun eraseAll() {
         synchronized(LOCK) {
             file.delete()
+            marker.delete()
             // a temporary file from a write that died; the prefix is this key's alone
             file.parentFile?.listFiles { f -> f.name.startsWith(TEMP_PREFIX) }?.forEach { it.delete() }
             wrapper().erase()
@@ -120,6 +140,9 @@ internal class SealKeyProvider(
                 output.fd.sync()
             }
             check(temporary.renameTo(file)) { "could not save the seal key" }
+            // the registration marker comes after the key is in place: its presence means "this
+            // installation has a seal key", so a later missing file is a loss, not a first run
+            marker.writeBytes(ByteArray(0))
         } finally {
             // after a successful rename the temporary name no longer exists; this only removes a
             // file whose rename failed
