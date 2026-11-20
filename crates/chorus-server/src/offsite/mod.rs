@@ -38,7 +38,7 @@ pub use nightly::{
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, ensure};
+use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
@@ -223,7 +223,10 @@ impl Manifest {
     }
 
     pub fn from_json(bytes: &[u8]) -> anyhow::Result<Manifest> {
-        let manifest: Manifest = serde_json::from_slice(bytes).context("offsite manifest is not JSON")?;
+        // A generic message: the sidecar is untrusted on the restore path, and serde's own error can
+        // quote the offending value (which may be a credential a service echoed back).
+        let manifest: Manifest = serde_json::from_slice(bytes)
+            .map_err(|_| anyhow::anyhow!("the offsite manifest is not the expected JSON"))?;
         ensure!(manifest.format == 1, "unsupported offsite manifest format {}", manifest.format);
         Ok(manifest)
     }
@@ -272,4 +275,20 @@ impl Drop for Tree {
 pub fn snapshot_dir(path: &Path) -> anyhow::Result<PathBuf> {
     ensure!(path.is_dir(), "backup snapshot is not a directory: {}", path.display());
     Ok(path.to_path_buf())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_manifest_parse_error_never_echoes_a_value() {
+        // The sidecar is untrusted in restore (there is no upload record there): a serde error can
+        // quote the offending value, so the parse error is generic and no value reaches a diagnostic.
+        let token = "synth-token-5f2c";
+        let body = format!("{{\"format\":1,\"op_count\":\"{token}\"}}");
+        let error = Manifest::from_json(body.as_bytes()).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(!text.contains(token), "a parse error echoed a value: {text}");
+        assert!(text.contains("manifest"), "{text}");
+    }
 }

@@ -1826,6 +1826,10 @@ async fn monthly_check_rejects_changed_restore_facts() {
 
     let mut facts: serde_json::Value = serde_json::from_slice(&stand.object(&manifest_key).unwrap()).unwrap();
     facts["op_count"] = serde_json::json!(facts["op_count"].as_i64().unwrap() + 1);
+    // and a credential-shaped value in the fields the check used to quote
+    let token = "synth-token-7c31";
+    facts["backup_id"] = serde_json::json!(token);
+    facts["object"] = serde_json::json!(token);
     stand.put_raw(&manifest_key, &serde_json::to_vec(&facts).unwrap());
 
     offsite::run_check(&cfg).await;
@@ -1833,6 +1837,9 @@ async fn monthly_check_rejects_changed_restore_facts() {
     assert_eq!(state.last_check_ok, Some(false), "a changed sidecar is not a verified backup");
     let note = state.last_check_note.unwrap_or_default();
     assert!(note.contains("sidecar"), "the refusal names the sidecar: {note}");
+    assert!(!note.contains(token), "the check quoted an untrusted sidecar value: {note}");
+    let health = health::snapshot_disk(&cfg).await.unwrap().to_string();
+    assert!(!health.contains(token), "the health answer carried it: {health}");
     assert!(state.last_check_at.is_none(), "the next night tries again");
 }
 

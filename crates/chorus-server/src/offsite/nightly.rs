@@ -148,12 +148,10 @@ pub struct Check {
 }
 
 impl Check {
-    /// One sentence for the health answer and the log.
+    /// One sentence for the health answer and the log. It uses only what this run measured and the
+    /// object key: nothing quoted from the sidecar reaches persistent diagnostics.
     pub fn summary(&self) -> String {
-        format!(
-            "{} is intact: {} bytes, SHA-256 {}, manifest {}/{}",
-            self.object, self.ciphertext_bytes, self.ciphertext_sha256, self.manifest.format, self.manifest.backup_id
-        )
+        format!("{} is intact: {} bytes, SHA-256 {}", self.object, self.ciphertext_bytes, self.ciphertext_sha256)
     }
 }
 
@@ -433,8 +431,8 @@ pub async fn check(cfg: &Config, object: Option<&str>) -> anyhow::Result<Check> 
         "the sidecar of {key} changed since this server wrote it (its SHA-256 differs from the recorded upload)"
     );
     let manifest = Manifest::from_json(&manifest_bytes)?;
-    ensure!(manifest.object == key, "the manifest describes {}, not {key}", manifest.object);
-    ensure!(manifest.recipient.trim() == offsite.recipient.trim(), "the manifest names a different recipient");
+    ensure!(manifest.object == key, "the sidecar of {key} describes a different object than the one the record names");
+    ensure!(manifest.recipient.trim() == offsite.recipient.trim(), "the sidecar of {key} names a different recipient");
 
     let mut response = client
         .get_within(&key, download_deadline(manifest.ciphertext_bytes))
