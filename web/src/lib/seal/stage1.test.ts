@@ -96,7 +96,8 @@ describe('lists that do not fit their count', () => {
   it('refuses a roster past 65 535 entries instead of writing a wrapped count', () => {
     // core answers `too_long` for the same list (keys::root's `a_roster_over_the_count_bound...`)
     const tooMany: [string, string][] = Array.from({ length: 65_536 }, (_, i) => [`device:d${i}`, KID]);
-    expect(codeOf(() => rootMacStatement(ROOT, tooMany, [ROOT_BELOW]))).toBe('too_long');
+    // the call is otherwise valid — a root below, no revoked — so `too_long` is the count's refusal
+    expect(codeOf(() => rootMacStatement(ROOT, tooMany, [], ROOT_BELOW))).toBe('too_long');
 
     // the bound itself is a statement, and the entries it adds are exactly its entries' bytes
     const fits: [string, string][] = tooMany.slice(0, 0xffff);
