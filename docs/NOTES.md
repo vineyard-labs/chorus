@@ -1756,6 +1756,181 @@ scenario c now shows. What is missing is a run that reaches b, d and e. Next tim
 the WAL's growth (1 GB) is being checkpointed under the catch-up load before blaming the harness,
 and consider seeding a smaller fleet so the full sequence can run to the end.
 
+## G3b: measurements (2026-11-21)
+
+2026-11-21, DeepSeek V4.1 Flash (lane D2), source `90324d05` — the integration branch after the D9
+scale fixes were merged. Shape: the real `chorus-server` binary with `worker_threads = 1` and
+Windows affinity mask **1** (harness on 4094), the kept 500k-op seed at
+`F:\DunBuild\revisit-scratch\seed-500k` (500 accounts / 1,500 devices, 509,826 ops; SHA-256 still
+`131072401d411267eb9bd008c48fae3ab4e2285faa324b0ee0b3910fa37fd8d3` after every run), eight
+concurrent REST samplers, 30 s at 100 msg/s, cold waves of 100, eight empty-replica catch-ups, and
+the everyday-act rates as OPS.md "Load mode" now states them (5% of sends edited, 1% deleted, a role
+definition and a space permission every two minutes, the spare channel archived and unarchived every
+three). Each run copied the seed to D: and migrated the copy to schema 30 (the kept seed is still
+schema 25), deleting the copy after saving its numbers; F: stayed at 9.21 GB (8.6 GiB) free
+throughout both full runs. Each run held the machine-wide gate lock
+(`F:\DunBuild\revisit-scratch\gate.lock`) for its whole length — create-new
+with 5 s retries and the 25-minute stale rule, timestamp refreshed every 20 s, removed in `finally`
+— and nothing else was run beside it.
+
+**Acceptance on this shape: channel page p95 during a catch-up PASS (44.3 ms ≤ 150 ms); peak server
+memory PASS (610.2 MB < 955 MB); reconnect p95 FAIL (55.2 s, budget 10 s).** The run converged: every
+device matched the server's 3,330 (account, scope) digests twice at a stable seq, the 3,330 stored
+digests equalled full refolds at seq 515,087, and there were **no repairs, no rejected ops and no
+unexpected closes**. G3 is not done and the board is not ticked here; the reconnect budget is missed
+by a wide margin and has to be attacked before it can be.
+
+### The three attempts
+
+1. **Run 1** (`vps-500k`, 472 s total): cold 167.15 s, connect storm 4.98 s, steady state 49.75 s at
+   delivery p95 21,675.6 ms, b 21.58 s, channel page p95 43.6 ms, reconnect 50.21 s (per device p95
+   48.9 s), peak 607.5 MB. Converged. One other lane's `rustc` was visible in the machine samples
+   for the whole run.
+2. **Run 2** (442 s total): recorded in full below. Same numbers within noise (cold 167.98 s, steady
+   46.41 s at p95 18,611.3 ms, reconnect 56.27 s, peak 610.2 MB). One other `rustc` process was
+   visible for the whole run as well.
+3. **Attempt 3** was made to rule the shadow compiler out, and started only after 30 s with no
+   `rustc` on the machine; every 20 s sample during it showed `rustc=0` (the only other CPU user was
+   OBS at about 4 s of CPU per 20 s). It reproduced the steady state (**46.99 s, delivery p95
+   19,476.6 ms**) and then failed the harness's own delivery guard during the b phase:
+   `steady state during the catch-up: 51273 of 55487 deliveries arrived` — 4,214 expected live
+   deliveries had not arrived when the guard's 60 s ran out. The slow steady state and the missing
+   deliveries are therefore properties of this tip on one core, not of the other lane's compile.
+
+### Against the earlier shapes
+
+| Measure | run11-vps (2026-11-15, incremental digests) | 2026-11-16 run 2 (aborted at b) | run 1 (2026-11-21) | run 2 (2026-11-21) |
+| --- | ---: | ---: | ---: | ---: |
+| Cold sync s | 186.75 | 182.53 | 167.15 | 167.98 |
+| Connect storm s | 2.23 | 3.13 | 4.98 | 6.07 |
+| Steady delivery p95 ms | 103.50 | 54.9 | 21,675.6 | 18,611.3 |
+| Channel page p95 during catch-up ms | 248.00 | not reached | 43.6 | 44.3 |
+| Reconnect storm wall s | 4.19 | not reached | 50.21 | 56.27 |
+| Reconnect per-device p95 s | 3.86 | not reached | 48.9 | 55.2 |
+| Peak server MB | 1,377.4 | not reached | 607.5 | 610.2 |
+
+Memory is now **well inside** the 955 MB VPS and the channel page is **five times better** than the
+incremental-digest baseline; the reconnect storm is **fourteen times worse**. That trade is the
+headline of this measurement.
+
+#### VPS-shaped, 500k seed, run 2
+
+Peak server memory **610.2 MB / 955 MB (63.9%)**; after cold sync 607.3 MB. Final DB 981,299,200
+bytes. Copied-DB migration including the throttled pre-migration backup: 74.145 s (schema 25 → 30);
+server startup including it 74.668 s. Total 442 s; the copy was deleted afterwards.
+
+| Scenario | Wall s | p50 ms | p95 ms | p99 ms | Max ms | Writer busy % | Writer wait p95 ms | Hold p95 ms | Filtered count × mean ms | Plain count × mean ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cold | 167.98 | 6183.1 | 11022.6 | 11964.1 | 12645.8 | 6.0 | 0.05 | 5.00 | 1830 × 12.422 | 1500 × 0.814 |
+| a | 6.07 | 3075.0 | 5876.9 | 5990.9 | 6011.5 | 77.4 | 0.05 | 1.00 | 0 × 0.000 | 0 × 0.000 |
+| c | 46.41 | 7327.1 | 18611.3 | 23861.7 | 31602.3 | 96.2 | 0.05 | 50.00 | 0 × 0.000 | 0 × 0.000 |
+| b | 16.61 | 1958.9 | 2631.9 | 2631.9 | 2631.9 | 219.7 | 0.05 | 100.00 | 5 × 74.676 | 1 × 39.608 |
+| d:channel_page | 16.61 | 11.5 | 44.3 | 91.8 | 152.3 | 0.0 | 0.00 | 0.00 | 0 × 0.000 | 0 × 0.000 |
+| d:follower_view | 16.61 | 1.9 | 16.9 | 32.7 | 121.3 | 0.0 | 0.00 | 0.00 | 0 × 0.000 | 0 × 0.000 |
+| d:profile | 16.61 | 6.1 | 27.4 | 64.2 | 131.6 | 0.0 | 0.00 | 0.00 | 0 × 0.000 | 0 × 0.000 |
+| e | 56.27 | 34818.7 | 55215.2 | 56038.1 | 56133.3 | 51.3 | 0.05 | 2.50 | 1825 × 12.374 | 499 × 2.150 |
+
+REST samplers (8 concurrent; eight fresh-replica catch-ups of the newly enrolled heavy device):
+
+| Route | Idle p50 / p95 ms | During p50 / p95 ms | Idle / during samples |
+| --- | ---: | ---: | ---: |
+| channel_page | 10.4 / 34.8 | 11.5 / 44.3 | 240 / 2718 |
+| follower_view | 1.6 / 13.7 | 1.9 / 16.9 | 240 / 2688 |
+| profile | 5.4 / 20.6 | 6.1 / 27.4 | 240 / 2701 |
+
+Writer and reader leases (wall windows are the main table above; d is included in b; b's `busy %`
+is hold time over the summed windows, so the settle time between them makes it exceed 100%):
+
+| Scenario | Connection / class | Hold s | Wait p95 ms | Hold p95 ms | Leases |
+| --- | --- | ---: | ---: | ---: | ---: |
+| cold | writer / catchup | 10.112 | 0.05 | 5.00 | 4740 |
+| cold | writer / notifier | 0.004 | 0.05 | 0.50 | 33 |
+| cold | writer / other | 0.000 | 0.05 | 0.50 | 1 |
+| cold | reader / catchup | 156.116 | 0.05 | 250.00 | 3240 |
+| cold | reader / other | 0.000 | 0.05 | 0.25 | 1 |
+| a | writer / catchup | 4.699 | 0.05 | 1.00 | 4500 |
+| a | writer / notifier | 0.000 | 0.05 | 0.10 | 1 |
+| a | reader / catchup | 0.669 | 0.05 | 0.50 | 3000 |
+| a | reader / other | 0.000 | 0.05 | 0.50 | 1 |
+| c | writer / ingest | 41.724 | 0.05 | 50.00 | 3179 |
+| c | writer / notifier | 2.921 | 0.05 | 1000.00 | 9 |
+| c | reader / ingest | 0.195 | 0.05 | 0.10 | 3179 |
+| c | reader / other | 0.000 | 0.05 | 0.50 | 1 |
+| b | writer / catchup | 0.071 | 1000.00 | 2.50 | 40 |
+| b | writer / ingest | 35.096 | 0.05 | 50.00 | 1780 |
+| b | writer / rest_read | 0.004 | 0.05 | 5.00 | 1 |
+| b | writer / notifier | 1.335 | 0.05 | 1000.00 | 8 |
+| b | writer / other | 0.000 | 0.05 | 0.50 | 1 |
+| b | reader / catchup | 6.071 | 0.05 | 500.00 | 32 |
+| b | reader / ingest | 0.116 | 0.05 | 0.10 | 1780 |
+| b | reader / rest_read | 17.890 | 0.05 | 5.00 | 8107 |
+| b | reader / other | 0.004 | 0.05 | 1.00 | 9 |
+| e | writer / catchup | 22.839 | 0.05 | 1.00 | 4500 |
+| e | writer / ingest | 6.042 | 0.05 | 5.00 | 301 |
+| e | writer / notifier | 0.010 | 5000.00 | 10.00 | 12 |
+| e | reader / catchup | 27.516 | 0.05 | 100.00 | 3000 |
+| e | reader / ingest | 0.020 | 0.05 | 0.25 | 301 |
+| e | reader / other | 0.000 | 0.05 | 0.50 | 1 |
+
+| Scenario | Hello mean ms | Catch-up ops queued | Accepted ops | Fan-outs | Fan-out mean ms | Mean peers visited | Queue high-water frames |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cold | 826.43 | 3639924 | 0 | 0 | 0.000 | 0.0 | 1 |
+| a | 1.61 | 0 | 0 | 0 | 0.000 | 0.0 | 1 |
+| c | 0.00 | 0 | 3179 | 3179 | 0.496 | 15.4 | 1 |
+| b | 1468.27 | 75946 | 1780 | 1780 | 0.892 | 15.5 | 1 |
+| e | 33.61 | 5836 | 300 | 300 | 0.490 | 19.1 | 3 |
+
+Queue high-water is the bounded queue's own peak (frames): one frame at most in every scenario but
+the reconnect storm's three, so the A5/bounded-queue path is not what is costing the run.
+
+### Where the time goes
+
+- **Steady state (c): the writer cannot take 100 msg/s on one core.** 3,179 of the offered messages
+  were accepted in a 46.41 s window (about 68/s), `writer / ingest` held the writer for 41.72 s —
+  96% of the window — at **13.1 ms per accepted op** (p95 50 ms). The offered rate outruns it, so a
+  backlog builds and delivery latency is a queue, not a request: 43,254 deliveries with p50
+  7,327 ms and p95 18,611 ms. Baseline run11 ingested the same traffic at 6.3 ms an op and kept up.
+  Attempt 3 shows some deliveries were still missing 60 s after the traffic stopped.
+- **Reconnect storm (e): catch-up lease work, not digests.** 1,500 devices returned at once; each
+  took five catch-up leases (4,500 writer catch-up holds for 22.84 s at 5.1 ms each, 3,000 reader
+  catch-up holds for 27.52 s at 9.2 ms each) — 50 s of single-core lease work, which is the 56.27 s
+  wall and the 34.8 s median device. `hello_ms_mean` 33.6 ms is consistent with the 1,825 filtered digests at
+  12.4 ms each (about 15 ms per device). run11's reconnect storm took **1,500** writer catch-up
+  holds totalling 1.32 s (0.9 ms each) and no reader catch-up leases at all, and its digest count at
+  the same 12.8 ms mean was identical — so the extra time is the number and cost of the leases the
+  reconnect path now takes, not the digest work.
+- **Cold sync and b are fine.** Cold is 167.98 s, better than run11's 186.75 s, with 3,639,924
+  catch-up ops queued and page reads from the reader pool (156.12 s of reader holds over 3,240
+  leases). The eight fresh catch-ups (b) took 2.08 s each at p50 1.96 s, with the REST samplers at
+  44.3 ms p95 — ten times more REST samples during the window than run11 took (2,718 against 270)
+  because the windows are longer, and still inside the channel-page budget.
+- **Memory is the good news:** 610 MB peak, down from 1,377 MB, with a 21 MB WAL in the failed
+  attempt's left-behind copy (the 2026-11-16 attempt had reached a 1,007 MB WAL). The bounded queue
+  and the narrowed invalidations are doing what they were built for.
+
+### What this leaves
+
+The reconnect budget is the one criterion that is far from met and it degrades in the direction of
+"more devices, more leases each". The next step is to count and remove the per-device lease round
+trips in hello/reconnect (5 per device now, 0.9 ms each in run11 versus 5 ms and 9 ms now) before
+re-running; the steady-state ingest cost (13.1 ms an op, and its 60 s delivery tail in attempt 3)
+is the second. Nothing here was tuned to pass: no budget, rate, seed or shape was changed, and no
+server code was touched for these numbers. **The 2 M-op seed (D-164) was not run** — the 500k shape
+does not currently complete reliably, so a 2 M run would not have been interpretable.
+
+Recorded evidence, both raw and derived, is under `F:\DunBuild\revisit-scratch\d2-step6\`:
+`vps-500k.log` + `vps-500k.jsonl` (run 2, the recorded measurement), `vps-500k-run1.jsonl` (run 1's
+`LOAD_JSON` line; its log was overwritten by the next attempt's), `vps-500k-attempt3.log` (attempt
+3, which failed at b), `smoke-vps.*` (the small VPS-shaped smoke run that preceded them), `cpu-*.txt`
+(the 20 s machine samples for each) and `locked-run.ps1`/`run-load.ps1`/`tables.py` (the lock-held
+runner and the table generator).
+
+Two traps worth keeping: `load_full` calls `params(true)`, so the harness's small defaults never
+apply and a "smoke" run must state `CHORUS_LOAD_ACCOUNTS`/`_DEVICES`/`_OPS`/`_SECONDS`/`_RATE`
+explicitly (an unset one starts seeding 2 M ops); and a lane's `cargo` that is merely waiting is not
+compiling, so the load runner drains on `rustc` (as `chorus-gate.ps1` does) rather than on `cargo`,
+which otherwise waits out a hung test from another lane.
+
 ## Security
 
 - D-133's history rule (`visibility::history_sql`) is evaluated per message row. A late joiner's
