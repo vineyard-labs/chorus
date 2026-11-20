@@ -626,6 +626,36 @@ fn the_json_plan_requires_the_creating_account() {
     assert!(chorus_core::api::seal_op_plan(&missing.to_string(), "").is_err());
 }
 
+/// Astra b3-9: the whole-op entry point must accept a leaf at the shared nesting limit. serde_json's
+/// own recursion limit (128 containers) used to refuse the op before the field check ran, because
+/// the op object and its payload object are containers too; the op parser now has the wrapper's
+/// allowance and the leaf limit is still the one core documents (`envelope::MAX_DEPTH`).
+#[test]
+fn the_whole_op_accepts_a_leaf_at_the_nesting_limit() {
+    let limit = chorus_core::seal::envelope::MAX_DEPTH;
+    let op = |containers: usize| {
+        let mut value = json!("x");
+        for _ in 0..containers {
+            value = json!([value]);
+        }
+        json!({"account_id":"acc","entity_id":"stg_1","kind":"stage.save",
+            "payload":{"name":"s","definition":value},"scope":"account:acc"})
+        .to_string()
+    };
+    // exactly the limit is planned and sealed
+    let slots = chorus_core::api::seal_op_plan(&op(limit), "").unwrap_or_else(|e| panic!("{limit}: {e}"));
+    assert!(slots.contains("\"definition\""), "{slots}");
+    // one container more is refused, whether by the leaf check or by the parser's allowance
+    for over in [limit + 1, limit + 3] {
+        assert!(chorus_core::api::seal_op_plan(&op(over), "").is_err(), "{over}");
+    }
+    // a bracket inside a string does not count against the allowance
+    let text = json!({"account_id":"acc","entity_id":"stg_1","kind":"stage.save",
+        "payload":{"name":"[[[[[[[[[[","definition":"]]]]]]]]]]"},"scope":"account:acc"})
+    .to_string();
+    assert!(chorus_core::api::seal_op_plan(&text, "").is_ok());
+}
+
 /// An op the operator modified: an envelope moved to another field, to another element of an array,
 /// or from another op; a plain value where a sealed one belongs; an envelope on a plain path. `open`
 /// must refuse every one, and `check` the ones it can see without keys — the AD binds the path, the

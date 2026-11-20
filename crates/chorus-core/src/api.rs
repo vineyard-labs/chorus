@@ -916,12 +916,64 @@ pub fn seal_op_check(op_json: &str) -> Result<String, String> {
 // path with no class", and the completeness test keeps that from happening for a known kind).
 
 /// A JSON op for these entry points: `{"kind","scope"?,"entity_id"?,"account_id"?,"payload"?}`.
+///
+/// The document is parsed with a bounded allowance: `serde_json`'s own recursion limit (128
+/// containers) would refuse a whole op whose *leaf* sits at the shared nesting limit, because the op
+/// object and the payload object are two of those containers. The textual depth scan keeps a
+/// pathological document away from a recursive value, and the leaf limit itself is still enforced by
+/// `envelope::canonical_value` in `seal::op::plan`.
 fn class_op(json: &str) -> Result<Value, String> {
-    let o: Value = serde_json::from_str(json).map_err(|_| bad_input())?;
+    let o = parse_bounded(json, envelope::MAX_DEPTH + WRAPPER_DEPTH)?;
     if !o.is_object() {
         return Err(bad_input());
     }
     Ok(o)
+}
+
+/// The two containers a whole op adds around a payload leaf: the op object and its `payload` object.
+const WRAPPER_DEPTH: usize = 2;
+
+/// Parse JSON that may hold a sealed value at the shared nesting limit. `max_depth` bounds the
+/// document's container depth by scanning the text first (strings and escapes are skipped, so a
+/// bracket inside a string does not count); only then is it handed to serde_json with its own
+/// recursion limit disabled, so the limit that applies is the one this core documents rather than
+/// the parser's 128.
+fn parse_bounded(text: &str, max_depth: usize) -> Result<Value, String> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut deepest = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    if deepest > max_depth {
+        return Err(bad_input());
+    }
+    let mut de = serde_json::Deserializer::from_str(text);
+    de.disable_recursion_limit();
+    let value = Value::deserialize(&mut de).map_err(|_| bad_input())?;
+    // a trailing token is malformed JSON, not a value
+    de.end().map_err(|_| bad_input())?;
+    Ok(value)
 }
 
 fn class_kind(o: &Value) -> Result<&str, String> {
