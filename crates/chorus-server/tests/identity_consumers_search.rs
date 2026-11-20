@@ -479,3 +479,35 @@ fn archived_channels_stay_listed_and_readable_over_rest() {
         "a thread under a deleted parent does not 404 for that reason"
     );
 }
+
+/// D9 r2 (item 3): D-149's "not listed while so" applies to the kept-chat rule too. A delivered
+/// `member_dm` notification names the hidden chat, its message id and the message's text, so
+/// `GET /notifications` must drop it while no kept member fronts, and list it again when one does
+/// (D-098: "its messages stay out of that account's lists, previews, pickers and search meanwhile").
+#[test]
+fn kept_dm_notifications_hide_while_no_kept_member_fronts() {
+    let mut c = chat();
+    let (chat, kai, june) = (c.chat.clone(), c.kai.clone(), c.june.clone());
+    let robin: String =
+        c.w.c.query_row("SELECT id FROM member WHERE account_id=?1 AND name='Robin'", [&c.b], |r| r.get(0)).unwrap();
+    let space: String = c.w.c.query_row("SELECT space_id FROM channel WHERE id=?1", [&chat], |r| r.get(0)).unwrap();
+    // Kai fronts while the peer writes, so the default "fronting" rule delivers the chat ping.
+    c.w.legacy_switch(&c.a, json!([entry("front", &kai)]));
+    let message = c.w.say(&c.b, &space, &chat, &[&robin], "meet Kai at 5");
+    c.w.due();
+    let listed = |w: &Chat, account: &str| -> Vec<String> {
+        chorus_server::notifier::list(&w.w.c, account, 50).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["message_id"].as_str().map(str::to_string))
+            .collect()
+    };
+    assert!(listed(&c, &c.a).contains(&message), "Kai fronts, so the ping is listed");
+    // June fronts: the chat kept to Kai is hidden, and D-149 stops listing its ping (D-098).
+    c.w.legacy_switch(&c.a, json!([entry("front", &june)]));
+    assert!(!listed(&c, &c.a).contains(&message), "the notification names a chat the reader cannot read");
+    // Kai again: the item comes back (D-149 takes the source's availability, not a stored copy).
+    c.w.legacy_switch(&c.a, json!([entry("front", &kai)]));
+    assert!(listed(&c, &c.a).contains(&message), "fronting Kai lists it again");
+}

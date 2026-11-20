@@ -50,13 +50,31 @@ fn kept_chat_visible(conn: &Connection, p: &Principal, channel: &str) -> Result<
 }
 
 /// Whether `account` (a device session, not a token) may read message `id` here: the rule of
-/// every read in this module. Notifications use it to drop items whose message is gone (D-149).
-pub(crate) fn readable_by(conn: &Connection, account: &str, id: &str) -> rusqlite::Result<bool> {
+/// every read in this module. Notifications use it to drop items whose message is gone (D-149)
+/// and, in a DM space, one whose chat is kept to members none of whom front (D-098): the item
+/// quotes the message and names the chat, so it has to follow the same rule as `list`/`one`.
+pub(crate) fn readable_by(conn: &Connection, account: &str, id: &str) -> Result<bool, DataError> {
     let sql = format!(
-        "SELECT EXISTS(SELECT 1 FROM message m JOIN channel c ON c.id=m.channel_id WHERE m.id=?1 AND {})",
+        "SELECT c.id, s.kind FROM message m JOIN channel c ON c.id=m.channel_id
+         JOIN space s ON s.id=c.space_id WHERE m.id=?1 AND {}",
         readable()
     );
-    conn.prepare_cached(&sql)?.query_row(params![id, account, false], |r| r.get(0))
+    let Some((channel, kind)) = conn
+        .prepare_cached(&sql)?
+        .query_row(params![id, account, false], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    // D-098 acts on a private chat in a DM space (and on an internal space's member DM, whose
+    // notification already follows each member's own notify pref, so the REST rule is scoped to
+    // the spaces it was added for).
+    if kind == "dm" {
+        let p = Principal::owner(account);
+        let mut view = crate::search_view::CurrentView::new(conn, &p)?;
+        return Ok(view.kept_chat_visible(&channel)?);
+    }
+    Ok(true)
 }
 
 fn row(r: &Row<'_>) -> rusqlite::Result<Value> {
