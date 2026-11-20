@@ -1826,24 +1826,92 @@ async fn a_stalled_download_still_times_out_on_an_idle_read() {
     assert!(started.elapsed() < std::time::Duration::from_secs(5), "the idle read timed out: {error}");
 }
 
-#[tokio::test]
-async fn a_download_with_a_size_scaled_deadline_is_cut_when_the_peer_trickles() {
-    // The bound check() and restore() give a whole object: the body takes about a second, the
-    // deadline is 400 ms, so the trickle is cut while a genuinely slow (but bounded) body passes
-    // the test above.
-    let base = slow_body_listener(8, 64 * 1024, 120, false).await;
-    let mut s3 = client(&config(&base), SECRET);
-    s3.set_timeouts(std::time::Duration::from_secs(10), std::time::Duration::from_secs(5));
-    let mut response = s3.get_within("chorus/trickle.age", std::time::Duration::from_millis(400)).await.unwrap();
-    let started = std::time::Instant::now();
-    let error = loop {
-        match response.chunk().await {
-            Ok(Some(_)) => {}
-            Ok(None) => panic!("the trickle finished instead of being cut"),
-            Err(error) => break error,
+/// A listener that serves `*.json` immediately (the sidecar) and `*.age` from `object` in `chunk`
+/// bytes every `gap_ms`, so a test can drive the production read path slowly.
+async fn slow_object_listener(sidecar: Vec<u8>, object: Vec<u8>, chunk: usize, gap_ms: u64) -> String {
+    use std::sync::Arc;
+    let sidecar = Arc::new(sidecar);
+    let object = Arc::new(object);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let (sidecar, object) = (sidecar.clone(), object.clone());
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut seen = Vec::new();
+                let mut byte = [0u8; 1024];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut byte).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => seen.extend_from_slice(&byte[..n]),
+                    }
+                }
+                let request = String::from_utf8_lossy(&seen);
+                if request.contains(".json") {
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", sidecar.len());
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&sidecar).await;
+                    return;
+                }
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", object.len());
+                let _ = socket.write_all(head.as_bytes()).await;
+                for piece in object.chunks(chunk.max(1)) {
+                    if socket.write_all(piece).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(gap_ms)).await;
+                }
+            });
         }
-    };
-    assert!(started.elapsed() < std::time::Duration::from_secs(3), "the total deadline cut it: {error}");
+    });
+    base
+}
+
+/// A record and config for a `check` against a raw listener serving `sidecar`/`object`.
+fn check_fixture(dir: &TestPath, base: &str, public: &str, key: &str, sidecar: &[u8], object: &[u8]) -> Config {
+    let mut cfg = seeded(dir);
+    cfg.offsite = storage_config(base, public, dir);
+    let mut state = offsite::State::read(&cfg);
+    state.success(
+        chorus_server::now_ms(),
+        offsite::UploadRecord {
+            object: key.into(),
+            bytes: object.len() as u64,
+            sha256: chorus_server::offsite::s3::sha256_hex(object),
+            manifest_sha256: chorus_server::offsite::s3::sha256_hex(sidecar),
+        },
+    );
+    state.write(&cfg).unwrap();
+    cfg
+}
+
+#[tokio::test]
+async fn a_progressing_read_succeeds_and_a_trickling_one_is_cut() {
+    // Through the production check path: the sidecar is fast, the object arrives in small pieces with
+    // pauses. A short progress window (the seam) stands in for the production minute.
+    use std::time::Duration;
+    let (_, public) = crypto::keygen();
+    let recipient = crypto::recipient(&public).unwrap();
+    let mut object = Vec::new();
+    crypto::encrypt(&recipient, &mut object, |out| out.write_all(b"a small backup set").map_err(Into::into)).unwrap();
+    let key = "chorus/server/2026-11-20-0badf00d.age";
+    let sidecar = crafted_manifest(key, &public, &object).to_json().unwrap();
+    let policy = offsite::ProgressPolicy { window: Duration::from_millis(120), min_bytes: 8 };
+
+    // slow but progressing (a few bytes every 20 ms) passes
+    let dir_a = test_dir("progress-slow");
+    let base = slow_object_listener(sidecar.clone(), object.clone(), 4, 20).await;
+    let cfg = check_fixture(&dir_a.0, &base, &public, key, &sidecar, &object);
+    let found = offsite::check_with_policy(&cfg, None, policy).await.unwrap();
+    assert_eq!(found.object, key);
+
+    // one byte every 60 ms is under 8 bytes per 120 ms window: cut off with a progress error
+    let dir_b = test_dir("progress-trickle");
+    let base = slow_object_listener(sidecar.clone(), object.clone(), 1, 60).await;
+    let cfg = check_fixture(&dir_b.0, &base, &public, key, &sidecar, &object);
+    let error = offsite::check_with_policy(&cfg, None, policy).await.unwrap_err();
+    assert!(format!("{error:#}").contains("making progress"), "{error:#}");
 }
 
 #[tokio::test]

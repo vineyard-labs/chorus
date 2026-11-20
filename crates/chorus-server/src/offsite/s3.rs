@@ -5,8 +5,8 @@
 //! a dead socket cannot hang the nightly job; a whole-object GET through [`S3::get`] has no total
 //! limit, because a 200 MiB backup at 1 MiB/s would otherwise always fail, and every client has a
 //! 60 s idle-read timeout, so a download that truly stalls still fails. The check and the restore do
-//! not use the unbounded form: they call [`S3::get_within`] with a deadline scaled to the object's
-//! size, so even a peer that trickles a byte at a time cannot hold the nightly loop.
+//! use the unbounded form: the check and the restore read through [`S3::get`] with a progress
+//! policy (`nightly::ProgressPolicy`), so a peer that makes no progress is cut off.
 //!
 //! A listing is followed page by page and never taken on trust: a truncated page without a usable
 //! continuation token is an error, a token that repeats is refused, and a traversal is bounded, so
@@ -128,8 +128,8 @@ impl S3 {
 
     /// Rebuild both HTTP clients with these timeouts; tests use short ones. `request` bounds the
     /// control requests in total; `read` is the idle-read timeout for both clients. The download
-    /// client carries no total deadline of its own: a whole-object read is bounded per call by
-    /// [`S3::get_within`] (check and restore) or not at all by [`S3::get`].
+    /// client carries no total deadline of its own: a whole-object read is bounded by the caller's
+    /// progress policy ([`S3::get`]), not by the client.
     pub fn set_timeouts(&mut self, request: Duration, read: Duration) {
         if let Ok(http) = build_client(Some(request), read) {
             self.http = http;
@@ -284,8 +284,8 @@ impl S3 {
 
     /// Sign and send one request. `path` is decoded (the signer encodes it, and the wire target is
     /// built from that encoding, never from a second one); `content_type` is signed and sent once.
-    /// `total` bounds this one request end to end (body included), for a whole-object download whose
-    /// deadline is scaled to its size; `None` leaves the client's own deadline.
+    /// `total` optionally bounds this one request end to end (a caller that wants a hard limit);
+    /// `None` leaves the client's own deadline.
     #[allow(clippy::too_many_arguments)]
     async fn send_on(
         &self,
@@ -542,23 +542,12 @@ impl S3 {
 
     /// Start a streamed get; the caller reads chunks (hashing, decrypting or writing them). This is
     /// a whole-object download, so it runs on the client with no total timeout (the idle-read
-    /// timeout still applies): a large backup on a slow link must not be cut off. [`S3::get_within`]
-    /// adds a deadline scaled to the object's size.
+    /// timeout still applies): a large backup on a slow link must not be cut off, and the caller
+    /// bounds progress while it reads.
     pub async fn get(&self, key: &str) -> Result<reqwest::Response, S3Error> {
         let path = self.object_path(key);
         let sign = |path: String| async move {
             self.send_on(&self.http_download, Method::GET, path, vec![], Bytes::new(), None, None, None).await
-        };
-        self.with_retry(|| sign(path.clone())).await
-    }
-
-    /// A streamed get bounded end to end at `total`: the deadline a check or a restore gives a whole
-    /// object (scaled to its size). A peer that trickles a byte at a time cannot hold the nightly
-    /// loop past it, while a slow but progressing link inside the deadline still finishes.
-    pub async fn get_within(&self, key: &str, total: Duration) -> Result<reqwest::Response, S3Error> {
-        let path = self.object_path(key);
-        let sign = |path: String| async move {
-            self.send_on(&self.http_download, Method::GET, path, vec![], Bytes::new(), None, None, Some(total)).await
         };
         self.with_retry(|| sign(path.clone())).await
     }

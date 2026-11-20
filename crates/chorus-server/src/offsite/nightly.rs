@@ -394,9 +394,66 @@ async fn hash_part(part: Bytes, running: Arc<Mutex<Sha256>>) -> anyhow::Result<(
     .context("hashing a part")
 }
 
+/// The monthly check with the production progress policy.
+pub async fn check(cfg: &Config, object: Option<&str>) -> anyhow::Result<Check> {
+    check_with_policy(cfg, object, ProgressPolicy::default()).await
+}
+
 /// Read the recorded object (or the one named) and prove it is the object its manifest and this
 /// server's own upload record describe. An object this server never uploaded is never verified.
-pub async fn check(cfg: &Config, object: Option<&str>) -> anyhow::Result<Check> {
+/// How a whole-object read is kept honest without a total deadline: after each `window`, at least
+/// `min_bytes` must have arrived. Production allows 32 KiB per minute - far more permissive than a
+/// steady 16 KiB/s link needs, so any connection that makes real progress passes - while a peer that
+/// trickles a few bytes cannot hold the nightly loop for ever. The 60 s idle-read timeout still
+/// catches a dead socket sooner.
+#[derive(Clone, Copy, Debug)]
+pub struct ProgressPolicy {
+    pub window: std::time::Duration,
+    pub min_bytes: u64,
+}
+
+impl Default for ProgressPolicy {
+    fn default() -> Self {
+        ProgressPolicy { window: std::time::Duration::from_secs(60), min_bytes: 32 * 1024 }
+    }
+}
+
+/// Read a whole object, calling `sink` per chunk, with two bounds: never past `expected` bytes
+/// (the record's or sidecar's size) and never slower than the progress policy. Returns the byte
+/// count.
+async fn stream_object(
+    response: &mut reqwest::Response,
+    expected: u64,
+    policy: ProgressPolicy,
+    mut sink: impl FnMut(&[u8]) -> anyhow::Result<()>,
+) -> anyhow::Result<u64> {
+    let mut bytes = 0u64;
+    let mut window_start = std::time::Instant::now();
+    let mut window_bytes = 0u64;
+    while let Some(chunk) = response.chunk().await.map_err(|e| anyhow::anyhow!("reading the object: {e}"))? {
+        ensure!(
+            bytes.saturating_add(chunk.len() as u64) <= expected,
+            "the object is larger than the manifest says (it promised {expected} bytes)"
+        );
+        sink(&chunk)?;
+        bytes += chunk.len() as u64;
+        window_bytes += chunk.len() as u64;
+        if window_start.elapsed() >= policy.window {
+            ensure!(
+                window_bytes >= policy.min_bytes,
+                "the download stopped making progress ({window_bytes} bytes in {:?}); giving up",
+                policy.window
+            );
+            window_start = std::time::Instant::now();
+            window_bytes = 0;
+        }
+    }
+    Ok(bytes)
+}
+
+/// The monthly check with an explicit progress policy (tests use a short window).
+#[doc(hidden)]
+pub async fn check_with_policy(cfg: &Config, object: Option<&str>, policy: ProgressPolicy) -> anyhow::Result<Check> {
     let offsite = &cfg.offsite;
     ensure!(offsite.configured(), "offsite backups are not configured");
     let client = S3::new(offsite, credentials(offsite).await?)?;
@@ -440,25 +497,18 @@ pub async fn check(cfg: &Config, object: Option<&str>) -> anyhow::Result<Check> 
         record.bytes
     );
 
-    let mut response = client
-        .get_within(&key, download_deadline(record.bytes))
-        .await
-        .with_context(|| format!("reading the recorded object {key}, which the check needs"))?;
+    let mut response =
+        client.get(&key).await.with_context(|| format!("reading the recorded object {key}, which the check needs"))?;
     let mut hasher = Sha256::new();
-    let mut bytes = 0u64;
     let mut head: Vec<u8> = Vec::with_capacity(4096);
-    while let Some(chunk) = response.chunk().await.map_err(|e| anyhow::anyhow!("reading the object: {e}"))? {
-        ensure!(
-            bytes.saturating_add(chunk.len() as u64) <= record.bytes,
-            "the object is larger than the recorded upload ({} bytes)",
-            record.bytes
-        );
+    let bytes = stream_object(&mut response, record.bytes, policy, |chunk| {
         if head.len() < 4096 {
             head.extend_from_slice(&chunk[..chunk.len().min(4096 - head.len())]);
         }
-        hasher.update(&chunk);
-        bytes += chunk.len() as u64;
-    }
+        hasher.update(chunk);
+        Ok(())
+    })
+    .await?;
     ensure!(crypto::is_age(&head), "the object is not an age file");
     let tag = crypto::stanza_tag(&head);
     ensure!(tag.as_deref() == Some("X25519"), "the age header has no X25519 recipient stanza (found {tag:?})");
@@ -498,6 +548,19 @@ pub async fn restore_named(
     into: &Path,
     object: Option<&str>,
     suffix: Option<&str>,
+) -> anyhow::Result<Verdict> {
+    restore_named_with_policy(cfg, identity_file, into, object, suffix, ProgressPolicy::default()).await
+}
+
+/// [`restore_named`] with an explicit progress policy (tests use a short window).
+#[doc(hidden)]
+pub async fn restore_named_with_policy(
+    cfg: &Config,
+    identity_file: &Path,
+    into: &Path,
+    object: Option<&str>,
+    suffix: Option<&str>,
+    policy: ProgressPolicy,
 ) -> anyhow::Result<Verdict> {
     let offsite = &cfg.offsite;
     ensure!(offsite.configured(), "offsite backups are not configured");
@@ -553,7 +616,7 @@ pub async fn restore_named(
     let ciphertext_path = scratch.join("ciphertext.age");
     let mut ciphertext =
         create_private_file(&ciphertext_path).with_context(|| format!("creating {}", ciphertext_path.display()))?;
-    let download = download_to(&client, &key, &mut ciphertext, manifest.ciphertext_bytes).await;
+    let download = download_to(&client, &key, &mut ciphertext, manifest.ciphertext_bytes, policy).await;
     let outcome = match download {
         Ok((bytes, sha)) => {
             let hash_ok = bytes == manifest.ciphertext_bytes && sha == manifest.ciphertext_sha256;
@@ -703,36 +766,25 @@ fn restore_file(
     Ok(())
 }
 
-/// A whole-object download may take this long before it is given up on: a 10-minute grace plus the
-/// time the object would take at 32 KiB/s. That is about two hours for a 200 MB backup and about
-/// fifteen minutes for a 10 MB one: no slow but progressing link is cut off, and a peer that
-/// trickles a byte at a time cannot hold the nightly loop for longer than that.
-const DOWNLOAD_GRACE: std::time::Duration = std::time::Duration::from_secs(600);
-const MIN_DOWNLOAD_RATE: u64 = 32 * 1024;
-
-/// The deadline for a whole object of `bytes`, scaled to its size (see [`DOWNLOAD_GRACE`]).
-fn download_deadline(bytes: u64) -> std::time::Duration {
-    DOWNLOAD_GRACE + std::time::Duration::from_secs(bytes / MIN_DOWNLOAD_RATE)
-}
-
 /// Stream an object into `file` (an exclusively created handle this run keeps open), returning
-/// (bytes, lowercase hex SHA-256). The download is bounded by [`download_deadline`], so a trickling
-/// peer cannot hold the caller for ever.
-async fn download_to(client: &S3, key: &str, file: &mut File, expected_bytes: u64) -> anyhow::Result<(u64, String)> {
-    let mut response = client.get_within(key, download_deadline(expected_bytes)).await?;
+/// (bytes, lowercase hex SHA-256). The read stops at the advertised size and gives up if it stops
+/// making progress ([`ProgressPolicy`]), so neither an oversized body nor a trickling peer can hold
+/// the caller.
+async fn download_to(
+    client: &S3,
+    key: &str,
+    file: &mut File,
+    expected_bytes: u64,
+    policy: ProgressPolicy,
+) -> anyhow::Result<(u64, String)> {
+    let mut response = client.get(key).await?;
     let mut hasher = Sha256::new();
-    let mut bytes = 0u64;
-    while let Some(chunk) = response.chunk().await.map_err(|e| anyhow::anyhow!("reading the object: {e}"))? {
-        // Stop at the advertised size: a response that keeps going must not fill the volume before
-        // the final comparison, and the count is checked before anything is written.
-        ensure!(
-            bytes.saturating_add(chunk.len() as u64) <= expected_bytes,
-            "the object is larger than the manifest says (it promised {expected_bytes} bytes)"
-        );
-        file.write_all(&chunk)?;
-        hasher.update(&chunk);
-        bytes += chunk.len() as u64;
-    }
+    let bytes = stream_object(&mut response, expected_bytes, policy, |chunk| {
+        file.write_all(chunk)?;
+        hasher.update(chunk);
+        Ok(())
+    })
+    .await?;
     file.sync_all()?;
     Ok((bytes, hex(&hasher.finalize())))
 }
@@ -951,16 +1003,6 @@ fn fold(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_download_deadline_grows_with_the_object_and_stays_finite() {
-        assert_eq!(download_deadline(0), DOWNLOAD_GRACE);
-        assert_eq!(download_deadline(MIN_DOWNLOAD_RATE), DOWNLOAD_GRACE + std::time::Duration::from_secs(1));
-        // a 200 MB backup may take nearly two hours on a very slow link, but not for ever
-        let big = download_deadline(200 * 1024 * 1024);
-        assert!(big > std::time::Duration::from_secs(3600), "{big:?}");
-        assert!(big < std::time::Duration::from_secs(7200), "{big:?}");
-    }
 
     #[test]
     fn the_channel_writer_chunks_exactly_and_never_grows_without_bound() {

@@ -237,9 +237,9 @@ test (about 51 MB of tar) reads about 50 MiB and allows 70 MiB (two parts, the 1
 10 MB manifest text, 32 MiB harness).
 `offsite.part_bytes` above 8 MiB is capped at 8 MiB, the one-part bound the uploader keeps. Control
 requests (list, start, part, complete, abort, put) time out after 120 s; a whole-object download has
-no total limit - a large backup on a slow link must finish - but it is given a deadline scaled to
-its size (10 min + bytes / 32 KiB/s) and every read that goes 60 s without data fails the request,
-so neither a slow link nor a dead socket can hang a backup. A failure never touches the local
+no total limit - a large backup on a slow link must finish - but it must keep making progress: at
+least 32 KiB in any 60 s window, and every read that goes 60 s without data fails the request, so a
+peer that trickles a byte at a time cannot hold the backup loop. A failure never touches the local
 snapshot: the error is logged without secrets, the last failure is recorded, and the next night
 tries again.
 When `check_days` has passed, the same run downloads the object it recorded uploading (never simply
@@ -270,7 +270,7 @@ timestamp is 0.
 **Restoring.** On the owner's PC, with the private key:
 `chorus-server offsite list` prints every `.age` object and its size;
 `chorus-server offsite restore --identity offsite.key --into D:\chorus-restore-<date>` (or
-`--object <key>`) downloads the newest (or named) object, verifies its hash against the manifest,
+`--object <key>`) downloads the newest (or named) object while it keeps making progress, verifies its hash against the manifest,
 decrypts, unpacks, opens the database read-only, runs `PRAGMA integrity_check`, compares `max(seq)`
 and the op count with the manifest, and prints a one-paragraph verdict. It refuses an existing
 directory and the server's data directory, and removes everything it wrote if any check fails. It
