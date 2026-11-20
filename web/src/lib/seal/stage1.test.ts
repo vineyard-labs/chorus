@@ -18,6 +18,7 @@ import {
   sealFingerprint,
   sealLinkedStatement,
   sealRootSigCheck,
+  sealSealSigCheck,
   sealSealSigInput,
 } from './stage1';
 import type { RootInput } from './stage1';
@@ -354,5 +355,25 @@ describe("the recovery secret encoder refuses in Rust's order", () => {
     expect(
       codeOf(() => recoverySecret({ account: 'acc_vayne', anchor_epoch: 5, sign_spki: G5_SPKI, private_pkcs8: '' })),
     ).toBe('bad_length');
+  });
+});
+
+describe('the seal_sig check refuses in the same order as Rust', () => {
+  it('checks the text, then the signature, then the device key', async () => {
+    const base = { device_id: 'dev_new', seal_spki: G5_SPKI };
+    // a compressed device key and a three-byte signature: the signature is refused first
+    expect(
+      await codeOfAsync(() => sealSealSigCheck({ ...base, device_spki: COMPRESSED_X1, sig: b64(new Uint8Array(3)) })),
+    ).toBe('bad_signature');
+    // a malformed device key text is behind the signature's own check too
+    expect(
+      await codeOfAsync(() => sealSealSigCheck({ ...base, device_spki: 'not!b64', sig: b64(new Uint8Array(3)) })),
+    ).toBe('bad_signature');
+    // and a bad seal key is the first refusal of all: SealSig::verifies builds the text first
+    expect(
+      await codeOfAsync(() =>
+        sealSealSigCheck({ device_id: 'dev_new', seal_spki: COMPRESSED_X1, device_spki: G4_SPKI, sig: 'AAAA' }),
+      ),
+    ).toBe('bad_point');
   });
 });

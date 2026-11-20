@@ -136,11 +136,14 @@ mod sealed {
         }
 
         /// Whether a signature is this device's over this seal key. The enrolling server checks
-        /// it with the device's own `public_key`.
-        pub fn verifies(&self, device_spki: &[u8], sig_b64: &str) -> Result<bool> {
+        /// it with the device's own `public_key`. The refusals come in the web's order: the text
+        /// (a bad `seal_spki` is `bad_point`), then the signature (`bad_signature`), then the
+        /// device key's text (`bad_base64`) and point (`bad_point`).
+        pub fn verifies(&self, device_spki_b64: &str, sig_b64: &str) -> Result<bool> {
             let text = self.text()?;
             let sig = crypto::signature(&unb64(sig_b64, "signature")?)?;
-            let q = crypto::public_from_spki(device_spki)?;
+            let spki = unb64(device_spki_b64, "device_spki")?;
+            let q = crypto::public_from_spki(&spki)?;
             Ok(crypto::verifies(&q, text.as_bytes(), &sig))
         }
     }

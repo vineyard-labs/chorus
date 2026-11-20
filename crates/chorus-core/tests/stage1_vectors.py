@@ -520,6 +520,17 @@ def build():
         [obj(device_id="dev_new", seal_spki=DEVICE_SPKI, device_pkcs8=DEVICE_PKCS8)],
         "seal_sig: ECDSA by the device key over that text (ENCRYPTION 4.1)",
         {"statement": seal_sig_input(dict(DEVICE, device_id="dev_new")), "sig": ""}, partial=True)
+    # One refusal order for the signature checks on both sides (F3 H2): the statement, then the
+    # signature's own shape, then the signing key's text and point, then the `self` rule. Each pair
+    # below gives two bad arguments at once.
+    put("seal_sig_check_bad_spki_short_sig.json", "seal_seal_sig_check",
+        [obj(device_id="dev_new", seal_spki=DEVICE_SPKI, device_spki=compressed, sig=SHORT)],
+        "the signature is checked before the device key: a short signature is bad_signature, not the "
+        "key's bad_point (ENCRYPTION 4.1)", error("bad_signature"))
+    put("seal_sig_check_bad_b64_spki_short_sig.json", "seal_seal_sig_check",
+        [obj(device_id="dev_new", seal_spki=DEVICE_SPKI, device_spki="not!b64", sig=SHORT)],
+        "a malformed device key text is behind the signature's own check too (ENCRYPTION 4.1)",
+        error("bad_signature"))
     put("seal_sig_check_wrong_device.json", "seal_seal_sig_check",
         [obj(device_id="dev_other", seal_spki=DEVICE_SPKI, device_spki=DEVICE_SPKI, sig="SIG_SEAL_SIG")],
         "a seal_sig for another device id does not verify: false", False, ecdsa=True)
@@ -751,6 +762,20 @@ def build():
         [js(dict(ROOT, signer="self", signing_spki=G4_SPKI, sig=SHORT))],
         "a malformed signature is bad_signature even where the answer would have been false on the "
         "signer's key", error("bad_signature"))
+    put("root_sig_check_bad_spki_short_sig.json", "seal_root_sig_check",
+        [js(dict(ROOT, signer="self", signing_spki="not!b64", sig=SHORT))],
+        "the signature is checked before the signing key: bad_signature, not the key's bad_base64 "
+        "(ENCRYPTION 4.9)", error("bad_signature"))
+    put("root_sig_check_epoch0_bad_spki.json", "seal_root_sig_check",
+        [js(dict(ROOT, epoch=0, signer="self", signing_spki="not!b64", sig=SHORT))],
+        "the statement is checked first: epoch 0 is bad_input (ENCRYPTION 4.8)", error("bad_input"))
+    put("root_fields_epoch0_bad_spki.json", "seal_root_fields",
+        [js(dict(ROOT, epoch=0, exchange_spki="not!b64"))],
+        "epoch 0 is refused before the key text is decoded (ENCRYPTION 4.8)", error("bad_input"))
+    put("recovery_mac_rule_bad_spki.json", "seal_recovery_mac",
+        [js(dict(RECOVERY, threshold=2, public_spki="not!b64", kmac=b64(KMAC)))],
+        "the kind rule is refused before the public key text is decoded (ENCRYPTION 4.8)",
+        error("bad_input"))
     put("root_sig_check_other_key_bad_spki.json", "seal_root_sig_check",
         [js(dict(ROOT, signer="self", signing_spki=b64(unb64(G4_SPKI)[:90]), sig=OTHER_KEY_SIG))],
         "a key that is not a canonical point is bad_point before the signer is compared",

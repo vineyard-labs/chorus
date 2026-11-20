@@ -62,36 +62,44 @@ pub struct RecoveryRecord<'a> {
     pub holders: &'a [String],
 }
 
+/// §4.8's rules for a recovery kind, on the three fields that decide them: a **code** has no
+/// threshold and no holders; a **split** has a threshold `2 ≤ t ≤ holders ≤ 10`, and its holders are
+/// distinct. Public so the api can apply them before it decodes the record's public key, which is
+/// where the web applies them too: two bad arguments give the same code on both sides.
+pub fn check_kind(kind: Kind, threshold: Option<u8>, holders: &[String]) -> Result<()> {
+    match kind {
+        Kind::Code => {
+            if threshold.is_some() || !holders.is_empty() {
+                return Err(Error::BadInput("a code's recovery key has no threshold and no holders".into()));
+            }
+        }
+        Kind::Shares => {
+            let threshold = threshold.ok_or_else(|| Error::BadInput("a split has a threshold".into()))?;
+            if threshold < 2 {
+                return Err(Error::BadInput("a split's threshold is at least 2".into()));
+            }
+            if holders.len() > 10 {
+                return Err(Error::BadInput("a split has at most 10 holders".into()));
+            }
+            if usize::from(threshold) > holders.len() {
+                return Err(Error::BadInput("a split's threshold cannot exceed its holders".into()));
+            }
+            let sorted = sorted(holders);
+            if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err(Error::BadInput("a split's holders are distinct accounts".into()));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl RecoveryRecord<'_> {
     /// §4.8's rules for the kind, which decide whether this record is recoverable at all: a **code**
     /// has no threshold and no holders; a **split** has a threshold `2 ≤ t ≤ holders ≤ 10` and its
     /// holders are distinct — one account holding two shares would be "two of them" (§1.1) alone,
     /// and ten is what bounds the subsets a recovering device tries (§5.8's 252).
     fn check_kind(&self) -> Result<()> {
-        match self.kind {
-            Kind::Code => {
-                if self.threshold.is_some() || !self.holders.is_empty() {
-                    return Err(Error::BadInput("a code's recovery key has no threshold and no holders".into()));
-                }
-            }
-            Kind::Shares => {
-                let threshold = self.threshold.ok_or_else(|| Error::BadInput("a split has a threshold".into()))?;
-                if threshold < 2 {
-                    return Err(Error::BadInput("a split's threshold is at least 2".into()));
-                }
-                if self.holders.len() > 10 {
-                    return Err(Error::BadInput("a split has at most 10 holders".into()));
-                }
-                if usize::from(threshold) > self.holders.len() {
-                    return Err(Error::BadInput("a split's threshold cannot exceed its holders".into()));
-                }
-                let sorted = sorted(self.holders);
-                if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
-                    return Err(Error::BadInput("a split's holders are distinct accounts".into()));
-                }
-            }
-        }
-        Ok(())
+        check_kind(self.kind, self.threshold, self.holders)
     }
 
     /// The MAC fields of `key.recovery` (§4.9).

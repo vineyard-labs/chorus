@@ -219,17 +219,17 @@ mod sealed {
             Ok(b64(&crypto::sign(&g, &statement)))
         }
 
-        /// Whether a signature verifies under `signing_spki`, either `s` or its negation (§4.9). A
-        /// `self` signature is by the record's **own** signing key (§4.7): a valid signature by
-        /// another key is `false`, not this root's `self`. A malformed signature or a key that is
-        /// not a canonical point is an error **before** that comparison, so two bad arguments
-        /// always give the same code: the statement, then the signature, then the key, then the
-        /// comparison, then the answer.
-        pub fn sig_verifies(&self, signer: Signer, signing_spki: &[u8], sig_b64: &str) -> Result<bool> {
+        /// Whether a signature verifies under `signing_spki`, either `s` or its negation (§4.9). The
+        /// refusals come in the web's order too: the statement, then the signature, then the key's
+        /// text (`bad_base64`) and point (`bad_point`), and only then the `self` rule. A `self`
+        /// signature is by the record's **own** signing key (§4.7): a valid signature by another
+        /// key is `false`, not this root's `self`.
+        pub fn sig_verifies(&self, signer: Signer, signing_spki_b64: &str, sig_b64: &str) -> Result<bool> {
             let statement = self.sig_statement_for(signer)?;
             let sig = crypto::signature(&unb64(sig_b64, "signature")?)?;
-            let q = crypto::public_from_spki(signing_spki)?;
-            if signer == Signer::SelfKey && signing_spki != self.sign_spki {
+            let spki = unb64(signing_spki_b64, "signing_spki")?;
+            let q = crypto::public_from_spki(&spki)?;
+            if signer == Signer::SelfKey && spki.as_slice() != self.sign_spki {
                 return Ok(false);
             }
             Ok(crypto::verifies(&q, &statement, &sig))

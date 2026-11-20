@@ -435,8 +435,12 @@ export async function sealSealSigCheck(o: {
   device_spki: string;
   sig: string;
 }): Promise<boolean> {
+  // Rust's `SealSig::verifies` order, as `sealRootSigCheck` has it: the text (which refuses a bad
+  // seal key is `bad_point`), then the signature's own shape, then the device key's text and point
+  const statement = utf8(sealSigInput(o));
+  const sig = signatureShape(unb64(o.sig));
   const key = await importSigningPublic(canonicalSpki(unb64(o.device_spki)));
-  return verifyWith(key, utf8(sealSigInput(o)), unb64(o.sig));
+  return verifyWith(key, statement, sig);
 }
 
 /** The `token` MAC statement (§4.9). */

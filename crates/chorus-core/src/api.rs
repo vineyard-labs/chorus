@@ -1215,6 +1215,11 @@ impl RootArgs {
     fn read(o: &Value) -> Result<RootArgs, String> {
         let epoch =
             o.get("epoch").and_then(Value::as_u64).filter(|e| *e <= u64::from(u32::MAX)).ok_or_else(bad_input)?;
+        // §4.8's epochs start at 1. Refused here, before the keys' text is decoded, so that a bad
+        // epoch and a bad SPKI together give the same code on both sides (F3 H2).
+        if epoch == 0 {
+            return Err(bad_input());
+        }
         Ok(RootArgs {
             account: text(o, "account")?,
             epoch: epoch as u32,
@@ -1613,10 +1618,14 @@ mod seal_crypto_api {
                 None | Some(Value::Null) => Vec::new(),
                 Some(_) => texts(o, "holders")?,
             };
+            let kind = recovery::Kind::parse(&text(o, "kind")?).map_err(|_| bad_input())?;
+            // §4.8's kind rules first: refused before the public key's text is decoded, as the web
+            // does it, so a bad rule and a bad SPKI together give the same code (F3 H2)
+            recovery::check_kind(kind, threshold, &holders).map_err(code_err)?;
             Ok(RecoveryArgs {
                 account: text(o, "account")?,
                 rid: text(o, "rid")?,
-                kind: recovery::Kind::parse(&text(o, "kind")?).map_err(|_| bad_input())?,
+                kind,
                 public_spki: bytes(o, "public_spki")?,
                 private: text(o, "private")?,
                 threshold,
@@ -1716,7 +1725,8 @@ mod seal_crypto_api {
         let o = in_obj(input_json)?;
         let a = RootArgs::read(&o)?;
         let signer = signer_arg(&o)?;
-        let spki = bytes(&o, "signing_spki")?;
+        // the key stays text here: `sig_verifies` decodes it after the statement and the signature
+        let spki = text(&o, "signing_spki")?;
         let sig = tag_arg(&o, "sig")?;
         Ok(js(&a.record().sig_verifies(signer, &spki, &sig).map_err(code_err)?))
     }
@@ -1787,7 +1797,8 @@ mod seal_crypto_api {
         let o = in_obj(input_json)?;
         let device_id = text(&o, "device_id")?;
         let spki = bytes(&o, "seal_spki")?;
-        let dev = bytes(&o, "device_spki")?;
+        // the device key stays text: `SealSig::verifies` decodes it after the text and the signature
+        let dev = text(&o, "device_spki")?;
         let sig = tag_arg(&o, "sig")?;
         Ok(js(&device::SealSig { device_id: &device_id, seal_spki: &spki }.verifies(&dev, &sig).map_err(code_err)?))
     }
