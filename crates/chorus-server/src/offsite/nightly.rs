@@ -318,12 +318,14 @@ pub async fn upload(cfg: &Config, snapshot: &Path) -> anyhow::Result<Uploaded> {
     };
     // The manifest goes first: an object is only "newest" once its manifest exists, so a failed
     // completion can never leave a backup that looks complete and is not.
-    if let Err(error) = client.put_object(&manifest_object, manifest.to_json()?, "application/json").await {
+    let manifest_bytes = manifest.to_json()?;
+    let manifest_sha256 = crate::offsite::s3::sha256_hex(&manifest_bytes);
+    if let Err(error) = client.put_object(&manifest_object, manifest_bytes, "application/json").await {
         let _ = client.abort_multipart(&object, &upload_id).await;
         return Err(error.into());
     }
     client.complete_multipart(&object, &upload_id, &etags).await?;
-    Ok(Uploaded { object, manifest_object, manifest, max_buffered })
+    Ok(Uploaded { object, manifest_object, manifest, manifest_sha256, max_buffered })
 }
 
 /// Split the ciphertext stream into parts and upload each as it fills.
@@ -415,7 +417,22 @@ pub async fn check(cfg: &Config, object: Option<&str>) -> anyhow::Result<Check> 
     ensure!(key.ends_with(".age"), "not an offsite backup object: {key}");
     ensure!(record.object == key, "{key} is not the object this server uploaded (it recorded {})", record.object);
     let manifest_key = format!("{}.json", &key[..key.len() - ".age".len()]);
-    let manifest = Manifest::from_json(&client.get_bytes(&manifest_key).await?)?;
+    let manifest_bytes = client.get_bytes(&manifest_key).await?;
+    // Authenticate the sidecar before interpreting it: its exact bytes were hashed at upload, so a
+    // changed restore fact (an op count, a size) is refused here rather than making a backup that
+    // cannot be restored look verified. A record from before this digest existed cannot prove that,
+    // and says so.
+    ensure!(
+        !record.manifest_sha256.is_empty(),
+        "the upload record predates sidecar digests, so the monthly check cannot verify {key}; \
+         the next nightly upload records one"
+    );
+    let manifest_digest = crate::offsite::s3::sha256_hex(&manifest_bytes);
+    ensure!(
+        manifest_digest == record.manifest_sha256,
+        "the sidecar of {key} changed since this server wrote it (its SHA-256 differs from the recorded upload)"
+    );
+    let manifest = Manifest::from_json(&manifest_bytes)?;
     ensure!(manifest.object == key, "the manifest describes {}, not {key}", manifest.object);
     ensure!(manifest.recipient.trim() == offsite.recipient.trim(), "the manifest names a different recipient");
 
@@ -684,6 +701,7 @@ pub async fn run_nightly(cfg: &Config, snapshot: &Path) {
                     object: uploaded.object.clone(),
                     bytes: uploaded.manifest.ciphertext_bytes,
                     sha256: uploaded.manifest.ciphertext_sha256.clone(),
+                    manifest_sha256: uploaded.manifest_sha256.clone(),
                 },
             );
             crate::metrics::get().note_offsite_success(started);

@@ -76,6 +76,11 @@ pub struct UploadRecord {
     pub object: String,
     pub bytes: u64,
     pub sha256: String,
+    /// The digest of the sidecar's exact bytes at upload. The monthly check verifies it before it
+    /// parses the sidecar, so a changed restore fact (`op_count`, a size) can never make a broken
+    /// backup look verified. Empty for records written before this field existed.
+    #[serde(default)]
+    pub manifest_sha256: String,
 }
 
 impl State {
@@ -206,6 +211,9 @@ pub struct Uploaded {
     pub object: String,
     pub manifest_object: String,
     pub manifest: Manifest,
+    /// The digest of the sidecar's exact bytes, recorded so the check can authenticate it before
+    /// parsing (a changed `op_count` would otherwise pass every ciphertext comparison).
+    pub manifest_sha256: String,
     /// The most bytes the uploader held at once (one part; the assertion in the memory test).
     pub max_buffered: usize,
 }

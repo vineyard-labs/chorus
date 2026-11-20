@@ -695,6 +695,7 @@ async fn the_monthly_check_proves_the_object_is_intact_and_notices_a_changed_one
             object: uploaded.object.clone(),
             bytes: uploaded.manifest.ciphertext_bytes,
             sha256: uploaded.manifest.ciphertext_sha256.clone(),
+            manifest_sha256: uploaded.manifest_sha256.clone(),
         },
     );
     state.write(&cfg).unwrap();
@@ -1605,10 +1606,21 @@ async fn the_check_catches_a_consistent_replacement_of_object_and_manifest() {
     let mut ciphertext = Vec::new();
     crypto::encrypt(&recipient, &mut ciphertext, |out| out.write_all(b"not the backup").map_err(Into::into)).unwrap();
     let manifest = crafted_manifest(&record.object, &public, &ciphertext);
+    let manifest_key = format!("{}.json", &record.object[..record.object.len() - 4]);
+    let original_sidecar = stand.object(&manifest_key).unwrap();
     stand.put_raw(&record.object, &ciphertext);
-    stand.put_raw(&format!("{}.json", &record.object[..record.object.len() - 4]), &manifest.to_json().unwrap());
+    stand.put_raw(&manifest_key, &manifest.to_json().unwrap());
+    // The sidecar digest is checked before the sidecar is parsed, so a replacement is caught even
+    // when the two documents agree with each other.
     let error = offsite::check(&cfg, None).await.unwrap_err();
-    assert!(format!("{error:#}").contains("not the one this server uploaded"), "{error:#}");
+    assert!(format!("{error:#}").contains("sidecar"), "{error:#}");
+
+    // With the server's own sidecar back, the replaced object no longer matches the manifest it
+    // claims to be, and is refused on that comparison.
+    stand.put_raw(&manifest_key, &original_sidecar);
+    let error = offsite::check(&cfg, None).await.unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("the manifest says") || text.contains("SHA-256"), "{text}");
 }
 
 #[tokio::test]
@@ -1708,6 +1720,33 @@ async fn a_removed_recorded_object_fails_the_check_rather_than_verifying_an_olde
     );
     assert!(state.last_check_at.is_none(), "a failed check does not silence the next night");
     assert!(state.last_check_note.as_deref().unwrap_or_default().contains(&record.object), "{state:?}");
+}
+
+#[tokio::test]
+async fn monthly_check_rejects_changed_restore_facts() {
+    // The ciphertext is intact; only the sidecar's op count is changed. Every monthly comparison
+    // used to pass, and the owner would then restore exactly that ciphertext and have the restore
+    // reject the database. The digest of the sidecar recorded at upload is what catches this.
+    let stand = StandIn::start().await;
+    let dir = test_dir("sidecar-digest");
+    let mut cfg = seeded(&dir.0);
+    let (_, public) = crypto::keygen();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let snapshot = backup::create(&cfg, None).unwrap();
+    offsite::run_nightly(&cfg, &snapshot).await;
+    let record = offsite::State::read(&cfg).last_upload.expect("the upload is recorded");
+    let manifest_key = format!("{}.json", &record.object[..record.object.len() - ".age".len()]);
+
+    let mut facts: serde_json::Value = serde_json::from_slice(&stand.object(&manifest_key).unwrap()).unwrap();
+    facts["op_count"] = serde_json::json!(facts["op_count"].as_i64().unwrap() + 1);
+    stand.put_raw(&manifest_key, &serde_json::to_vec(&facts).unwrap());
+
+    offsite::run_check(&cfg).await;
+    let state = offsite::State::read(&cfg);
+    assert_eq!(state.last_check_ok, Some(false), "a changed sidecar is not a verified backup");
+    let note = state.last_check_note.unwrap_or_default();
+    assert!(note.contains("sidecar"), "the refusal names the sidecar: {note}");
+    assert!(state.last_check_at.is_none(), "the next night tries again");
 }
 
 #[tokio::test]
