@@ -99,23 +99,26 @@ pub fn stanza_tag(bytes: &[u8]) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Write a new identity file for the owner's PC: 0600 where the platform has modes, never
-/// overwriting an existing file (a lost key cannot be regenerated).
+/// Write a new identity file for the owner's PC: 0600 where the platform has modes, set when the
+/// file is created (never a chmod after the private key is already on disk), and never overwriting
+/// an existing file (a lost key cannot be regenerated).
 pub fn write_identity_file(path: &Path, identity: &str) -> anyhow::Result<()> {
     ensure!(!path.exists(), "refusing to overwrite an existing identity file: {}", path.display());
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     {
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
         file.write_all(identity.as_bytes())?;
         file.write_all(b"\n")?;
         file.sync_all()?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
 }
@@ -218,6 +221,23 @@ mod tests {
         assert!(terminator.starts_with("--- "), "real age writes `--- <MAC>`, not a bare ---: {terminator:?}");
         assert!(terminator.len() > 4, "{terminator:?}");
         assert_eq!(stanza_tag(&ciphertext).as_deref(), Some("X25519"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_identity_file_is_owner_only_from_its_creation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("mode");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("offsite.key");
+        let (secret, _) = keygen();
+        write_identity_file(&path, &secret).unwrap();
+        // The mode is set when the file is opened, not afterwards: a crash between the first write
+        // and a chmod can no longer leave the private key readable by others.
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the identity file must be created 0600, not chmod'ed to it");
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), secret);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

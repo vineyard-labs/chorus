@@ -1102,6 +1102,27 @@ async fn a_restore_destination_that_appears_mid_restore_is_refused_and_left_alon
     assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0, "and is not filled by the restore");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_restore_publishes_an_owner_only_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    // The staging tree is created 0700 and published by rename, so the restored snapshot is
+    // readable only by its owner: the plaintext database and blobs are never world-readable.
+    let stand = StandIn::start().await;
+    let dir = test_dir("restore-mode");
+    let mut cfg = seeded(&dir.0);
+    let identity_file = dir.0.join("offsite.key");
+    let public = offsite::keygen(&identity_file).unwrap();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let snapshot = backup::create(&cfg, None).unwrap();
+    offsite::upload(&cfg, &snapshot).await.unwrap();
+    let into = dir.0.join("restored");
+    let verdict = offsite::restore(&cfg, &identity_file, &into, None).await.unwrap();
+    assert!(verdict.ok, "{}", verdict.paragraph());
+    let mode = std::fs::metadata(&into).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "the published snapshot is owner-only");
+}
+
 #[tokio::test]
 async fn restore_refuses_a_parent_component_and_an_existing_destination() {
     let stand = StandIn::start().await;
