@@ -433,15 +433,26 @@ pub async fn check(cfg: &Config, object: Option<&str>) -> anyhow::Result<Check> 
     let manifest = Manifest::from_json(&manifest_bytes)?;
     ensure!(manifest.object == key, "the sidecar of {key} describes a different object than the one the record names");
     ensure!(manifest.recipient.trim() == offsite.recipient.trim(), "the sidecar of {key} names a different recipient");
+    // The local record owns the size and the deadline: the remote sidecar may not enlarge either.
+    ensure!(
+        manifest.ciphertext_bytes == record.bytes,
+        "the sidecar of {key} claims a size the upload record does not (it recorded {} bytes)",
+        record.bytes
+    );
 
     let mut response = client
-        .get_within(&key, download_deadline(manifest.ciphertext_bytes))
+        .get_within(&key, download_deadline(record.bytes))
         .await
         .with_context(|| format!("reading the recorded object {key}, which the check needs"))?;
     let mut hasher = Sha256::new();
     let mut bytes = 0u64;
     let mut head: Vec<u8> = Vec::with_capacity(4096);
     while let Some(chunk) = response.chunk().await.map_err(|e| anyhow::anyhow!("reading the object: {e}"))? {
+        ensure!(
+            bytes.saturating_add(chunk.len() as u64) <= record.bytes,
+            "the object is larger than the recorded upload ({} bytes)",
+            record.bytes
+        );
         if head.len() < 4096 {
             head.extend_from_slice(&chunk[..chunk.len().min(4096 - head.len())]);
         }
@@ -712,6 +723,12 @@ async fn download_to(client: &S3, key: &str, file: &mut File, expected_bytes: u6
     let mut hasher = Sha256::new();
     let mut bytes = 0u64;
     while let Some(chunk) = response.chunk().await.map_err(|e| anyhow::anyhow!("reading the object: {e}"))? {
+        // Stop at the advertised size: a response that keeps going must not fill the volume before
+        // the final comparison, and the count is checked before anything is written.
+        ensure!(
+            bytes.saturating_add(chunk.len() as u64) <= expected_bytes,
+            "the object is larger than the manifest says (it promised {expected_bytes} bytes)"
+        );
         file.write_all(&chunk)?;
         hasher.update(&chunk);
         bytes += chunk.len() as u64;

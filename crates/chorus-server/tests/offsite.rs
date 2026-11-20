@@ -1153,6 +1153,33 @@ async fn a_restore_destination_that_appears_mid_restore_is_refused_and_left_alon
 }
 
 #[tokio::test]
+async fn an_oversized_object_stops_at_the_advertised_size() {
+    // The sidecar advertises 1000 bytes; the object holds 2000. The download must stop at the
+    // boundary instead of writing the whole body first (a hostile or broken bucket can otherwise
+    // fill the restore volume before the hash is ever compared), and nothing is published.
+    let stand = StandIn::start().await;
+    let dir = test_dir("oversized");
+    let mut cfg = seeded(&dir.0);
+    let identity_file = dir.0.join("offsite.key");
+    let public = offsite::keygen(&identity_file).unwrap();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let ciphertext = vec![0u8; 2000];
+    let key = "chorus/server/2026-11-20-0badf00d.age";
+    let mut manifest = crafted_manifest(key, &public, &ciphertext);
+    manifest.ciphertext_bytes = 1000;
+    put_crafted(&stand, &public, &ciphertext, key, &manifest);
+    let into = dir.0.join("restored");
+    let verdict = offsite::restore(&cfg, &identity_file, &into, Some(key)).await.unwrap();
+    assert!(!verdict.ok, "{}", verdict.paragraph());
+    assert!(!into.exists(), "an oversized object publishes nothing");
+    assert!(
+        verdict.lines.iter().any(|line| line.contains("larger than")),
+        "the refusal names the boundary: {:?}",
+        verdict.lines
+    );
+}
+
+#[tokio::test]
 async fn a_restore_refuses_a_snapshot_whose_blob_or_manifest_does_not_verify() {
     // A same-length change to a blob in the pool passes the writer's size check and every offsite
     // ciphertext comparison; only hashing the blob catches it. A snapshot with no inner manifest is
