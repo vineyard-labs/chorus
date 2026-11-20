@@ -10,6 +10,7 @@
 
 import { loadCore } from '../core';
 import * as wasm from '../core/pkg/chorus_wasm.js';
+import { checkText } from './bytes';
 import type { EnvelopeCheck } from './envelope';
 import { toSealError } from './errors';
 
@@ -68,16 +69,24 @@ export async function sealEnvelopeCheck(envelope: unknown): Promise<EnvelopeChec
 
 /** A wrap's associated data (§4.9), base64url. */
 export async function sealWrapAd(what: string, to: string, contextB64: string): Promise<string> {
+  // the text becomes bytes inside wasm-bindgen's glue, which writes U+FFFD for a lone surrogate:
+  // refuse it here, as `utf8` does for everything else, so two texts cannot become one statement
+  checkText(what);
+  checkText(to);
   return call(() => wasm.sealWrapAd(what, to, contextB64), json<string>);
 }
 
 /** A MAC statement (§4.9), base64url. */
 export async function sealMacStatement(purpose: string, account: string, fieldsB64: string): Promise<string> {
+  checkText(purpose);
+  checkText(account);
   return call(() => wasm.sealMacStatement(purpose, account, fieldsB64), json<string>);
 }
 
 /** A signature statement (§4.9), base64url. */
 export async function sealSigStatement(purpose: string, account: string, e: number, fieldsB64: string): Promise<string> {
+  checkText(purpose);
+  checkText(account);
   return call(() => wasm.sealSigStatement(purpose, account, e, fieldsB64), json<string>);
 }
 

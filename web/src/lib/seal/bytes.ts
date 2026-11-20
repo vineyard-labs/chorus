@@ -16,11 +16,14 @@ const encoder = new TextEncoder();
 // accounts — and two recovery secrets — one text.
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
-export function utf8(text: string): Bytes {
-  // `TextEncoder` writes U+FFFD for an unpaired UTF-16 surrogate, so two different strings —
-  // "acc_\ud800" and "acc_\ufffd" — would become the same bytes and one statement. Rust's `str`
-  // cannot hold one (its JSON parser refuses the escape), so the web refuses the string instead
-  // of encoding something else.
+/**
+ * Whether `text` is well formed UTF-16 — the only text that has a UTF-8 encoding, and so the only
+ * text a statement may carry. A high surrogate must be followed by a low one and a low one must
+ * follow a high one; `TextEncoder` (and wasm-bindgen's glue, which uses `encodeInto`) writes U+FFFD
+ * for a lone surrogate instead, which would make two different texts one statement. Every text that
+ * becomes bytes — here or across the wasm boundary — is checked with this first.
+ */
+export function checkText(text: string): string {
   for (let i = 0; i < text.length; i++) {
     const unit = text.charCodeAt(i);
     if (unit >= 0xd800 && unit <= 0xdbff) {
@@ -31,7 +34,11 @@ export function utf8(text: string): Bytes {
       throw new SealError('bad_input'); // a low surrogate with no high one before it
     }
   }
-  return encoder.encode(text);
+  return text;
+}
+
+export function utf8(text: string): Bytes {
+  return encoder.encode(checkText(text));
 }
 
 /** UTF-8 text of bytes; invalid UTF-8 is `bad_input` (core refuses it the same way). */
