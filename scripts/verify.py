@@ -152,6 +152,10 @@ def main():
     if 'rust' in stages:
         run(['cargo', 'fmt', '--all', '--check'])
         run(['cargo', 'clippy', '--workspace', '--all-targets', '--', '-D', 'warnings'])
+        # core's default feature set must build and pass on its own: a workspace-wide `cargo test`
+        # unifies features across members, so a module that only exists behind `seal` can be
+        # missing from the default target and nothing notices (F3 A3)
+        run(['cargo', 'test', '-p', 'chorus-core', '--lib'])
         if quick:
             run(['cargo', 'test', '--workspace'], env={'CHORUS_SIM_SEEDS': '50', 'PROPTEST_CASES': '64'})
         elif '--release' in sys.argv:

@@ -67,6 +67,7 @@ mod tests {
 
     /// The 32 bytes of a tag the record made: `*_verifies` takes bytes, not the text, so the
     /// caller decides the refusal order.
+    #[cfg(feature = "seal")]
     fn tag32(text: &str) -> [u8; crate::keys::crypto::KEY_LEN] {
         crate::seal::enc::unb64_arr::<{ crate::keys::crypto::KEY_LEN }>(text, "tag").unwrap()
     }

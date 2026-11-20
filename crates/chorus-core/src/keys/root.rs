@@ -25,6 +25,8 @@ pub const FINGERPRINT_LABEL: &str = "chorus-fingerprint/1";
 /// The length of a MAC's text, base64url of 32 bytes (§4.9): what the `root` MAC of the root below
 /// carries.
 pub const MAC_TEXT_LEN: usize = 43;
+/// The bytes a MAC's text decodes to, which is 32 whatever the cipher feature does (§4.9).
+pub const MAC_BYTES: usize = 32;
 /// The one reason whose record has no root below (§4.8, §4.9), like epoch 1.
 pub const RESET_REASON: &str = "reset";
 
@@ -157,7 +159,7 @@ impl RootRecord<'_> {
                 }
                 // catches a character outside the alphabet and a last symbol whose spare bits are
                 // set, which no MAC's text has (F3 H5, F3 A5)
-                crate::seal::enc::unb64_arr::<{ crate::keys::crypto::KEY_LEN }>(text, "the mac of the root below")?;
+                crate::seal::enc::unb64_arr::<MAC_BYTES>(text, "the mac of the root below")?;
                 if self.epoch == 1 || self.reason == RESET_REASON {
                     return Err(Error::BadInput("epoch 1 and a reset have no root below".into()));
                 }
@@ -246,6 +248,7 @@ mod tests {
 
     /// The 32 bytes of a tag the record made: `*_verifies` takes bytes, not the text, so the
     /// caller decides the refusal order.
+    #[cfg(feature = "seal")]
     fn tag32(text: &str) -> [u8; crate::keys::crypto::KEY_LEN] {
         crate::seal::enc::unb64_arr::<{ crate::keys::crypto::KEY_LEN }>(text, "tag").unwrap()
     }
