@@ -655,7 +655,7 @@ fn private_chat(
     } else {
         chat
     };
-    let exclusions = chorus_core::identity::access::exclusions(&answer.config, &answer.chats, &channel);
+    let exclusions = chorus_core::identity::access::exclusions(&answer.config, &answer.counted, &answer.chats, &channel);
     let dm = resolved.space == chorus_core::identity::access::SpaceKind::Dm;
     // D-098 in a DM; D-264 (an exclusion) outside our own space; otherwise there is no speaker
     // rule here (D-155's shared space, D-097's internal space).

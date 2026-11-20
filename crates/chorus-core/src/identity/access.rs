@@ -181,7 +181,7 @@ impl Answer {
 /// outermost first ("the parent channel's together with its own"). Ids are used as stored; their
 /// lineage reading (§5.7, Current) needs the moment stage 4's signature does not carry yet and
 /// lands with I3. Entries naming members that are not ours are ignored, as today.
-pub fn exclusions(cfg: &Config, chats: &Chats, channel: &str) -> Vec<String> {
+pub fn exclusions(cfg: &Config, c: &Counted, chats: &Chats, channel: &str) -> Vec<String> {
     let mut chain = vec![channel.to_string()];
     let mut seen = BTreeSet::new();
     seen.insert(channel.to_string());
@@ -204,7 +204,19 @@ pub fn exclusions(cfg: &Config, chats: &Chats, channel: &str) -> Vec<String> {
             }
         }
     }
-    out
+    // §5.7: exclusions are closed under `inseparable`; a member inseparable from an excluded one
+    // is excluded too. The classes come from stage 3 (§5.3 step 5).
+    let mut closed = out.clone();
+    for member in &out {
+        if let Some(class) = c.inseparable.get(member) {
+            for other in class {
+                if !closed.contains(other) {
+                    closed.push(other.clone());
+                }
+            }
+        }
+    }
+    closed
 }
 
 /// §1.3 stage 4: what one account sees in one channel. `reader` is "Read as" (devices only).
@@ -244,7 +256,7 @@ fn chat_at(
         answer.access.why.insert(0, Reason::Default { rule: "thread_parent" });
         // §5.7: a thread's exclusions are its parent's together with its own, hard exactly where
         // the parent's are. The parent's answer already carries the parent's part.
-        let chain = exclusions(cfg, chats, channel);
+        let chain = exclusions(cfg, c, chats, channel);
         for member in &chain {
             if !answer.excluded.contains(member) {
                 answer.excluded.push(member.clone());
@@ -297,7 +309,7 @@ fn chat_at(
         .map(|pool| pool.iter().map(|e| e.member.as_str()).collect())
         .unwrap_or_default();
     let recorded = here_pool(cfg, c);
-    let excluded = exclusions(cfg, chats, channel);
+    let excluded = exclusions(cfg, c, chats, channel);
     let internal = chat.space == SpaceKind::Internal;
     // §5.3 step 5: `act` reaches the speakers "minus exclusions"; a D-098 DM with a kept set keeps
     // its limit even when that empties the list (an empty list is "not limited" only where there is

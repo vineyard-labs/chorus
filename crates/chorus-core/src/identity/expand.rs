@@ -100,6 +100,11 @@ pub struct Counted {
     /// per purpose; the default speaker and the readers read a named front's pool as well as
     /// Body's, so the front is part of the key.
     pub present: BTreeMap<String, BTreeMap<String, Pool>>,
+    /// `inseparable` classes of the live rows (§5.3 step 5: the undirected closure), member → its
+    /// class. Stage 4 closes a chat's exclusions through them (§5.7); empty when no row is
+    /// inseparable, which is every I1 account.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub inseparable: BTreeMap<String, BTreeSet<String>>,
     /// The fronts whose authorship layers are unconfigured (D-080): the default speaker prefers the
     /// `front` layer for these and the listed order otherwise, and only the pools' own order cannot
     /// say which it is.
@@ -120,7 +125,8 @@ pub struct Counted {
 /// Stage 3 (§1.3). I1 never iterates, so the result is always `Settled` with 0 rounds; a
 /// containment cycle is monotone and reported as a closed cycle, never as an error (§1.6, §5.6).
 pub fn counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
-    let Graph { effects: edges, present: present_edges, set_aside: exclusive_set_aside } = edges(cfg, at);
+    let Graph { effects: edges, present: present_edges, set_aside: exclusive_set_aside, inseparable } =
+        edges(cfg, at);
     let body = cfg.account_id.as_str();
     let front = fronts.fronts.get(body).filter(|f| !f.deleted);
     let _ = front;
@@ -166,6 +172,7 @@ pub fn counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
         value: Counted {
             here,
             fronting,
+            inseparable,
             edges,
             present_edges,
             shown,
@@ -448,6 +455,8 @@ struct Graph {
     present: BTreeMap<String, Vec<Edge>>,
     /// Relation ids losing an `exclusive` tie (§5.3 step 2).
     set_aside: Vec<String>,
+    /// Member → its `inseparable` class (§5.3 step 5).
+    inseparable: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// §5.3 steps 1–4 for every live row at `at`.
@@ -456,6 +465,7 @@ fn edges(cfg: &Config, at: i64) -> Graph {
     let (rows, aside) = exclusivity(cfg, at, rows);
     let mut claims: Vec<Claim> = Vec::new();
     let mut present_claims: BTreeMap<String, Vec<Claim>> = BTreeMap::new();
+    let mut inseparable_pairs: Vec<(String, String)> = Vec::new();
     for row in &rows {
         let expanded = expand_ends(cfg, row, at);
         // §5.3: "Empty expanded ends make the row inactive but do not restart exclusivity
@@ -485,6 +495,11 @@ fn edges(cfg: &Config, at: i64) -> Graph {
                         pairs.push((x.clone(), y.clone(), None));
                     }
                 }
+            }
+        }
+        if row.effects.inseparable == Some(true) {
+            for (x, y, _) in &pairs {
+                inseparable_pairs.push((x.clone(), y.clone()));
             }
         }
         let read = |value: &Directed, forward: Option<bool>| match forward {
@@ -529,7 +544,42 @@ fn edges(cfg: &Config, at: i64) -> Graph {
             present.insert(purpose, list.clone());
         }
     }
-    Graph { effects, present, set_aside: aside }
+    Graph { effects, present, set_aside: aside, inseparable: inseparable_classes(&inseparable_pairs) }
+}
+
+/// §5.3 step 5: `inseparable` is the undirected closure of the rows that set it, per connected
+/// component. Each member maps to its whole class, itself included.
+fn inseparable_classes(pairs: &[(String, String)]) -> BTreeMap<String, BTreeSet<String>> {
+    let mut parent: BTreeMap<String, String> = BTreeMap::new();
+    fn find(parent: &mut BTreeMap<String, String>, x: &str) -> String {
+        let p = parent.get(x).cloned().unwrap_or_else(|| x.to_string());
+        if p == x {
+            return p;
+        }
+        let root = find(parent, &p);
+        parent.insert(x.to_string(), root.clone());
+        root
+    }
+    for (x, y) in pairs {
+        parent.entry(x.clone()).or_insert_with(|| x.clone());
+        parent.entry(y.clone()).or_insert_with(|| y.clone());
+        let (rx, ry) = (find(&mut parent, x), find(&mut parent, y));
+        if rx != ry {
+            parent.insert(ry, rx);
+        }
+    }
+    let mut classes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for x in parent.keys().cloned().collect::<Vec<_>>() {
+        let root = find(&mut parent, &x);
+        classes.entry(root).or_default().insert(x);
+    }
+    let mut out = BTreeMap::new();
+    for class in classes.into_values() {
+        for member in &class {
+            out.insert(member.clone(), class.clone());
+        }
+    }
+    out
 }
 
 /// Step 4: for each ordered pair and effect the highest priority whose value is not null
