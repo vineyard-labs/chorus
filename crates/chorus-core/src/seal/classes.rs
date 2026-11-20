@@ -1265,11 +1265,14 @@ fn edits_an_item(kind: &str) -> bool {
 }
 
 /// The payload whose values an op's envelopes bind (§3.3): for an edit, the creating op's payload
-/// the caller supplied; otherwise the op's own.
-fn binding_payload<'a>(kind: &str, payload: &'a Value, created: Option<&'a Created<'a>>) -> &'a Value {
-    match edits_an_item(kind) {
-        true => created.map_or(payload, |c| c.payload),
-        false => payload,
+/// the caller supplied — required, because the edit's own payload is not what its envelopes bind
+/// and a client that edits before loading the original would otherwise seal an unopenable revision
+/// — and otherwise the op's own.
+fn binding_payload<'a>(kind: &str, payload: &'a Value, created: Option<&'a Created<'a>>) -> Result<&'a Value, String> {
+    match (edits_an_item(kind), created) {
+        (true, Some(created)) => Ok(created.payload),
+        (true, None) => Err(format!("{kind} binds the item it edits: the creating op is required")),
+        (false, _) => Ok(payload),
     }
 }
 
@@ -1313,7 +1316,7 @@ pub fn bound_values_opt(
     path: &str,
     created: Option<Created<'_>>,
 ) -> Result<Vec<(String, String)>, String> {
-    let source = binding_payload(kind, payload, created.as_ref());
+    let source = binding_payload(kind, payload, created.as_ref())?;
     // §3.3: "account is the account id of the op that created the item", not the edit's
     let account_id = match (edits_an_item(kind), created) {
         (true, Some(created)) => Some(created.account_id),
@@ -2834,9 +2837,9 @@ mod tests {
         // an edit by another account (a co-owner, an admin) still binds the item's account
         let bound = bound_values_opt("message.edit", Some("other"), &edit, "text", Some(creator)).unwrap();
         assert_eq!(bound[0], ("account".to_string(), "\"acc\"".to_string()));
-        // without it the values are the edit's own, which is not what the creating op bound
-        let alone = bound_values("message.edit", Some("acc"), &edit, "text").unwrap();
-        assert_eq!(alone[1], ("channel_id".to_string(), "null".to_string()));
+        // without it the creating payload is missing, which is refused: the edit's own values are
+        // not what the item's envelopes bound
+        assert!(bound_values("message.edit", Some("acc"), &edit, "text").is_err());
 
         let file = json!({"blob_hash":"h1","size":12});
         let set = json!({"alt_text":"A lamp","is_spoiler":false});

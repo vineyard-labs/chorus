@@ -527,10 +527,9 @@ mod tests {
         let opened =
             open(parts("message.edit", "space:s1", Some("msg1"), &sealed), Some(creator), resolve_all).unwrap();
         assert_eq!(opened, edit);
-        // without it the AD differs, so the value does not open
+        // without it the op cannot be opened at all: the creating op is required, not optional
         let failures = open(parts("message.edit", "space:s1", Some("msg1"), &sealed), None, resolve_all).unwrap_err();
-        assert_eq!(failures.len(), 2);
-        assert!(failures.iter().all(|(_, code)| *code == "open_failed"), "{failures:?}");
+        assert_eq!(failures, vec![("entities".into(), "bad_input"), ("text".into(), "bad_input")]);
     }
 
     /// §3.3: an edit's envelopes bind the account of the op that *created* the item, not the
@@ -688,6 +687,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(opened, payload);
+    }
+
+    /// Astra b3-2: an edit whose creating op is not loaded yet must not be planned with the edit's
+    /// own payload and account. plan, bound and open all refuse it (`bad_input` in open), and the
+    /// same op planned and opened with the actual creator round-trips.
+    #[test]
+    fn editing_waits_for_creation_context() {
+        let created = json!({"channel_id":"ch1","authors":["m1"],"attachments":["a1"],"text":"hi","entities":[]});
+        let creator = classes::Created { account_id: "acc_creator", payload: &created };
+        let edit = json!({"message_id":"msg1","text":"hi!","entities":[]});
+        let op = parts("message.edit", "space:s1", Some("msg1"), &edit);
+        // without the creator: planning, the bound values and opening all refuse
+        assert!(plan(op, None).unwrap_err().contains("creating op"));
+        assert!(classes::bound_values_opt("message.edit", Some("acc"), &edit, "text", None).is_err());
+        let slots = plan(op, Some(creator)).unwrap();
+        let sealed = finish("message.edit", &edit, &seal_all(&slots)).unwrap();
+        let sealed_op = parts("message.edit", "space:s1", Some("msg1"), &sealed);
+        assert_eq!(
+            open(sealed_op, None, resolve_all).unwrap_err(),
+            vec![("entities".into(), "bad_input"), ("text".into(), "bad_input")]
+        );
+        // with it, the same op opens
+        assert_eq!(open(sealed_op, Some(creator), resolve_all).unwrap(), edit);
     }
 
     #[test]
