@@ -413,21 +413,28 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
             why.insert(a.clone(), "message");
         }
         // a private chat kept to some of their members (D-098) pings under those members' DM
-        // rule (default: only while one of them fronts), whatever else it would have been
-        let kept = crate::perms::kept_to(conn, a, channel_id)?;
-        if !kept.is_empty() {
-            why.remove(a);
-            let front = fronting(conn, a, channel_id, o.time())?;
-            let mut wanted = false;
-            for m in &kept {
-                wanted |= match member_rule(conn, a, m, "dms")?.as_str() {
-                    "always" => true,
-                    "fronting" => front.iter().any(|f| f == m),
-                    _ => false,
-                };
+        // rule (default: only while one of them fronts), whatever else it would have been. A closed
+        // or indeterminate chat has no notification at all: not even the ordinary DM reason may
+        // survive, because the queue copies the message text into it (Astra 2).
+        match crate::perms::kept_answer(conn, a, channel_id)? {
+            crate::perms::Kept::Closed => {
+                why.remove(a);
             }
-            if wanted && kind_wanted(conn, a, "member_dm")? {
-                why.insert(a.clone(), "member_dm");
+            crate::perms::Kept::Open => {}
+            crate::perms::Kept::Members(kept) => {
+                why.remove(a);
+                let front = fronting(conn, a, channel_id, o.time())?;
+                let mut wanted = false;
+                for m in &kept {
+                    wanted |= match member_rule(conn, a, m, "dms")?.as_str() {
+                        "always" => true,
+                        "fronting" => front.iter().any(|f| f == m),
+                        _ => false,
+                    };
+                }
+                if wanted && kind_wanted(conn, a, "member_dm")? {
+                    why.insert(a.clone(), "member_dm");
+                }
             }
         }
     }
@@ -998,7 +1005,9 @@ fn queue(
         }
         // a private chat (D-098): say whose it is, and an inline reply speaks as them (anyone
         // else would be refused there)
-        if let Some(m) = crate::perms::kept_to(conn, &recipient, channel_id)?.first() {
+        if let crate::perms::Kept::Members(kept) = crate::perms::kept_answer(conn, &recipient, channel_id)?
+            && let Some(m) = kept.first()
+        {
             let name = name_of(conn, m)?.unwrap_or_else(|| "Someone".into());
             payload["title"] = json!(format!("{title} · for {name}"));
             payload["reply_as"] = json!(m);

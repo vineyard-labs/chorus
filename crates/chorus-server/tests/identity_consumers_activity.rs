@@ -16,8 +16,39 @@
 
 mod common;
 
+use chorus_core::hlc::Hlc;
+use chorus_core::id::new_id;
+use chorus_core::op::Op;
+use chorus_core::time::TimeSource;
 use common::identity::{World, dm, internal};
 use serde_json::{Value, json};
+
+/// A `message.send` op built outside ingest, as a preserved (restore) push arrives: `activity::on_op`
+/// is called directly so the notification decision is exercised even though the write check would
+/// refuse a new send into a closed chat.
+fn message_op(account: &str, space: &str, channel: &str, member: &str, at: i64) -> Op {
+    Op {
+        id: new_id(at as u64, [0x71; 10]),
+        kind: "message.send".into(),
+        v: 1,
+        scope: format!("space:{space}"),
+        entity_id: Some(new_id(at as u64, [0x72; 10])),
+        hlc: Hlc::new(at as u64, 0, 7),
+        device_at: at,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload: json!({"channel_id": channel, "authors": [member], "text": "secret", "entities": []}),
+        seq: None,
+        account_id: Some(account.into()),
+        device_id: Some("phone".into()),
+        occurred_at: None,
+        received_at: None,
+    }
+}
 
 const POLL: &str = r#"{"question": "Dinner?", "options": [{"id": "a", "text": "Soup"}, {"id": "b", "text": "Rice"}]}"#;
 
@@ -366,4 +397,35 @@ fn the_internal_channels_level_decides() {
     let default = w.channel(&a, &own, "text", "plain", json!({}));
     w.say(&a, &own, &default, &[&kai], "nothing to see");
     assert_eq!(delivered(&w, &a, "message").len(), 1);
+}
+
+/// Astra 2: a closed or indeterminate private chat must queue no notification at all. Before the
+/// fix the ordinary DM reason survived the (then empty) kept list and the queue copied the message
+/// text into it; the write check closing new sends is not enough, because a preserved push reaches
+/// `activity::on_op` without it.
+#[test]
+fn a_closed_private_chat_queues_no_notification() {
+    for malformed in [false, true] {
+        let mut w = World::new();
+        let a = w.account("system", "a");
+        let b = w.account("person", "b");
+        let (space, _general) = dm(&mut w, &a, &b);
+        let kai = w.member(&a, "Kai");
+        let chat = w.private_channel(&a, &space, "Kai", &[kai.as_str()]);
+        if malformed {
+            w.c.execute("UPDATE channel SET member_ids = ?2 WHERE id = ?1", rusqlite::params![chat, r#"{"a": 1}"#])
+                .unwrap();
+        } else {
+            w.op(&a, "channel.archive", &format!("space:{space}"), &chat, json!({}));
+        }
+        let at = w.at();
+        let op = message_op(&a, &space, &chat, &kai, at);
+        chorus_server::activity::on_op(&w.c, &op, at).unwrap();
+        for kind in ["dm", "member_dm", "message", "mention"] {
+            assert!(
+                delivered(&w, &b, kind).is_empty(),
+                "malformed={malformed}: a closed private chat queued a {kind} notification"
+            );
+        }
+    }
 }

@@ -478,6 +478,49 @@ fn special_denied(
     Ok(None)
 }
 
+/// The answer to "who is this D-098 chat kept to" (§5.7), in the three states a caller must tell
+/// apart. `Open` is today's "not a private chat here, or kept to nobody"; `Members` is a real kept
+/// set; `Closed` is "there is no answer" — malformed membership, an archived or deleted channel, a
+/// thread whose parent is gone, or a channel the projection has not seen. A `Closed` answer must
+/// never be read as "anyone": the write check refuses, and the notification path must stay silent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kept {
+    Open,
+    Members(Vec<String>),
+    Closed,
+}
+
+/// D-098's kept set as stage 4 answers it, with the three-state outcome above. Read-only.
+pub fn kept_answer(conn: &Connection, account: &str, channel: &str) -> anyhow::Result<Kept> {
+    let answer = crate::identity_load::answer(conn, account, crate::now_ms())?;
+    let Some(chat) = answer.chats.get(channel) else { return Ok(Kept::Closed) };
+    if chat.archived || chat.deleted || chat.listed.is_err() {
+        return Ok(Kept::Closed);
+    }
+    let resolved = if chat.kind == chorus_core::identity::access::ChannelKind::Thread {
+        match chat.thread_parent_channel.as_ref().and_then(|parent| answer.chats.get(parent)) {
+            Some(parent) if !parent.archived && !parent.deleted && parent.listed.is_ok() => parent,
+            _ => return Ok(Kept::Closed),
+        }
+    } else {
+        chat
+    };
+    if resolved.space != chorus_core::identity::access::SpaceKind::Dm {
+        return Ok(Kept::Open);
+    }
+    let kept = chorus_core::identity::access::chat(&answer.config, &answer.counted, &answer.chats, channel, None).kept;
+    if kept.is_empty() { Ok(Kept::Open) } else { Ok(Kept::Members(kept)) }
+}
+
+/// The kept ids only, for display and tests. Permission decisions use [`kept_answer`] (which has the
+/// `Closed` state) or stage 4's `may_speak`; an empty list here is not "anyone".
+pub fn kept_ids(conn: &Connection, account: &str, channel: &str) -> anyhow::Result<Vec<String>> {
+    Ok(match kept_answer(conn, account, channel)? {
+        Kept::Members(ids) => ids,
+        Kept::Open | Kept::Closed => Vec::new(),
+    })
+}
+
 /// D-098: the members of `account` a chat in a DM space is kept to (its `member_ids`, in their
 /// order; a thread uses its parent message's channel), then everyone inside any of them who is a
 /// subsystem ([with_parts]). Empty: the account isn't limited there. Only DM spaces have private
@@ -488,17 +531,7 @@ fn special_denied(
 /// back through `see`. The DM-only gate stays here because it is this call site's contract, not the
 /// resolver's — stage 4 answers internal chats too (D-097), and callers of `kept_to` mean D-098.
 pub fn kept_to(conn: &Connection, account: &str, channel: &str) -> anyhow::Result<Vec<String>> {
-    let answer = crate::identity_load::answer(conn, account, crate::now_ms())?;
-    let resolved = match answer.chats.get(channel) {
-        Some(chat) if chat.kind == chorus_core::identity::access::ChannelKind::Thread => {
-            chat.thread_parent_channel.as_ref().and_then(|parent| answer.chats.get(parent))
-        }
-        chat => chat,
-    };
-    if !resolved.is_some_and(|chat| chat.space == chorus_core::identity::access::SpaceKind::Dm) {
-        return Ok(Vec::new());
-    }
-    Ok(chorus_core::identity::access::chat(&answer.config, &answer.counted, &answer.chats, channel, None).kept)
+    kept_ids(conn, account, channel)
 }
 
 /// A chat with a member who is a subsystem (D-092) includes everyone inside them, recursively
