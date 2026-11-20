@@ -1442,6 +1442,72 @@ async fn a_mixed_case_bucket_signs_the_host_it_sends() {
     assert_eq!(s3.get_bytes("chorus/v.age").await.unwrap(), b"virtual");
 }
 
+/// A listener that answers any request with `total` bytes of body, either with a Content-Length or
+/// as a chunked stream with none.
+async fn big_body_listener(total: usize, chunked: bool) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut seen = Vec::new();
+                let mut byte = [0u8; 1024];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut byte).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => seen.extend_from_slice(&byte[..n]),
+                    }
+                }
+                let head = if chunked {
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_string()
+                } else {
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n\r\n")
+                };
+                if socket.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                let block = vec![b'x'; 64 * 1024];
+                let mut left = total;
+                while left > 0 {
+                    let n = left.min(block.len());
+                    if chunked {
+                        let frame = format!("{n:x}\r\n");
+                        if socket.write_all(frame.as_bytes()).await.is_err()
+                            || socket.write_all(&block[..n]).await.is_err()
+                            || socket.write_all(b"\r\n").await.is_err()
+                        {
+                            return;
+                        }
+                    } else if socket.write_all(&block[..n]).await.is_err() {
+                        return;
+                    }
+                    left -= n;
+                }
+                if chunked {
+                    let _ = socket.write_all(b"0\r\n\r\n").await;
+                }
+            });
+        }
+    });
+    base
+}
+
+#[tokio::test]
+async fn a_control_response_is_cut_at_its_byte_limit_with_or_without_content_length() {
+    // A misplaced large object at a manifest key must not become an allocation of its whole size:
+    // the reader stops as soon as the cap is crossed, whether the body is length-delimited or
+    // chunked.
+    for chunked in [false, true] {
+        let base = big_body_listener(4096, chunked).await;
+        let mut s3 = client(&config(&base), SECRET);
+        s3.set_control_limit(1024);
+        let error = s3.get_bytes("chorus/manifest.json").await.unwrap_err();
+        let text = format!("{error}");
+        assert!(text.contains("larger than"), "chunked={chunked}: {text}");
+    }
+}
+
 #[tokio::test]
 async fn a_signed_request_never_follows_a_redirect_to_another_origin() {
     // reqwest's cross-origin cleanup strips Authorization and cookies but not the custom

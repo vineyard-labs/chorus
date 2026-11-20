@@ -60,6 +60,13 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a read may go without data before the request fails (every client, downloads included).
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most bytes a control response may carry (a listing page, the sidecar). The sidecar for
+/// 100,000 blobs is about 10.6 MB, so this bounds a misplaced object while leaving room.
+const CONTROL_BODY_LIMIT: usize = 64 * 1024 * 1024;
+/// Error bodies: only the service's message is wanted.
+const ERROR_BODY_LIMIT: usize = 64 * 1024;
+/// Multipart create/complete answers.
+const XML_BODY_LIMIT: usize = 1024 * 1024;
 
 /// The service a bucket lives on, and the credentials to reach it.
 pub struct S3 {
@@ -76,6 +83,8 @@ pub struct S3 {
     service: &'static str,
     /// Where requests connect, when a test's stand-in answers for the real host.
     route: Option<String>,
+    /// The most bytes a control response may carry before the request fails (tests shrink it).
+    control_limit: usize,
 }
 
 /// One HTTP client: a total request deadline (`None` for downloads) and an idle-read deadline.
@@ -113,6 +122,7 @@ impl S3 {
             credentials,
             service: "s3",
             route: None,
+            control_limit: CONTROL_BODY_LIMIT,
         })
     }
 
@@ -127,6 +137,25 @@ impl S3 {
         if let Ok(download) = build_client(None, read) {
             self.http_download = download;
         }
+    }
+
+    /// Shrink or raise the control-response byte limit; tests use a small one to pin the cut-off.
+    pub fn set_control_limit(&mut self, limit: usize) {
+        self.control_limit = limit;
+    }
+
+    /// Read a whole control response, refusing to buffer more than `limit` bytes: the limit counts
+    /// bytes actually read, so a chunked reply with no Content-Length is bounded too, and the read
+    /// stops as soon as the cap is crossed.
+    async fn read_capped(&self, mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, S3Error> {
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))? {
+            if body.len().saturating_add(chunk.len()) > limit {
+                return Err(S3Error::Xml(format!("the response is larger than the {limit}-byte limit")));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
     }
 
     /// The credentials from the environment variables config names, else from the file it names.
@@ -338,7 +367,12 @@ impl S3 {
             return Ok(response);
         }
         let status = response.status().as_u16();
-        let body = self.scrub(response.text().await.unwrap_or_default());
+        let body = self
+            .read_capped(response, ERROR_BODY_LIMIT)
+            .await
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
+        let body = self.scrub(body);
         let detail = error_code(&body)
             .or_else(|| {
                 let trimmed = body.trim();
@@ -397,7 +431,8 @@ impl S3 {
                     .send(Method::POST, path.clone(), query.clone(), Bytes::new(), Some(content_type), None)
                     .await?;
                 // inside the retry: a connection dropped mid-answer is retried, not failed
-                response.text().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))
+                let body = self.read_capped(response, XML_BODY_LIMIT).await?;
+                Ok(String::from_utf8_lossy(&body).into_owned())
             })
             .await?;
         tag_value(&body, "UploadId").ok_or_else(|| S3Error::Xml("no UploadId in the multipart response".into()))
@@ -481,7 +516,8 @@ impl S3 {
                     .await?;
                 // S3 documents a 200 whose body is an error: the headers go out before the object
                 // is assembled, so the answer is the body, not the status.
-                let body = self.scrub(response.text().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))?);
+                let body = self.read_capped(response, XML_BODY_LIMIT).await?;
+                let body = self.scrub(String::from_utf8_lossy(&body).into_owned());
                 completion_result(&body).map_err(|error| self.scrub_error(error))
             })
             .await;
@@ -532,13 +568,11 @@ impl S3 {
     /// dropped mid-body is tried again.
     pub async fn get_bytes(&self, key: &str) -> Result<Vec<u8>, S3Error> {
         let path = self.object_path(key);
-        let bytes = self
-            .with_retry(|| async {
-                let response = self.send(Method::GET, path.clone(), vec![], Bytes::new(), None, None).await?;
-                response.bytes().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))
-            })
-            .await?;
-        Ok(bytes.to_vec())
+        self.with_retry(|| async {
+            let response = self.send(Method::GET, path.clone(), vec![], Bytes::new(), None, None).await?;
+            self.read_capped(response, self.control_limit).await
+        })
+        .await
     }
 
     /// One page of objects under `prefix`, and the token for the next page when there is one. A
@@ -556,7 +590,8 @@ impl S3 {
         let body = self
             .with_retry(|| async {
                 let response = self.send(Method::GET, path.clone(), query.clone(), Bytes::new(), None, None).await?;
-                response.text().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))
+                let body = self.read_capped(response, self.control_limit).await?;
+                Ok(String::from_utf8_lossy(&body).into_owned())
             })
             .await?;
         let objects = parse_list(&body);
