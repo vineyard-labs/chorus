@@ -432,3 +432,50 @@ fn a_kept_chat_is_readable_through_neither_rest_nor_the_current_view() {
         .collect();
     assert!(channels_again.contains(&chat), "fronting Kai lists the chat again");
 }
+
+/// D9 r2 (finding 2): the kept-chat check answers only the kept-chat question. An archived channel
+/// stays in the space's channel list (with `archived: true`) and stays readable over REST — the
+/// channel list returned that flag before the kept-chat rule existed — and a thread under a deleted
+/// parent does not 404 for the parent's deletion when the caller's own rules allow it.
+#[test]
+fn archived_channels_stay_listed_and_readable_over_rest() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let space = w.space(&a, "shared", "Garden");
+    w.join(&a, &space, &b);
+    let kai = w.member(&a, "Kai");
+    let general = w.channel(&a, &space, "text", "general", json!({}));
+    let scope = format!("space:{space}");
+    let m1 = w.say(&a, &space, &general, &[&kai], "hello");
+    let thread = w.channel(&a, &space, "thread", "thread", json!({"parent_message_id": m1}));
+    w.say(&a, &space, &thread, &[&kai], "in the thread");
+    w.op(&a, "channel.archive", &scope, &general, json!({}));
+    let p = Principal::owner(&b);
+    let channels = chorus_server::messages::channels(&w.c, &p, &space).unwrap().unwrap();
+    let row = channels["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == json!(general))
+        .expect("an archived channel is still listed");
+    assert_eq!(row["archived"], json!(true));
+    assert_eq!(
+        chorus_server::messages::list(&w.c, &p, &general, &chorus_server::messages::Page::default()).unwrap().unwrap()
+            ["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "an archived channel is still readable"
+    );
+    // the parent is deleted: the reader's own message, so the channel rule still allows the thread
+    w.op(&a, "message.delete", &scope, &m1, json!({"message_id": m1}));
+    let owner = Principal::owner(&a);
+    assert!(
+        chorus_server::messages::list(&w.c, &owner, &thread, &chorus_server::messages::Page::default())
+            .unwrap()
+            .is_some(),
+        "a thread under a deleted parent does not 404 for that reason"
+    );
+}

@@ -156,8 +156,11 @@ impl<'a> CurrentView<'a> {
             let Some((kind, parent, listed, space_kind)) = self
                 .conn
                 .query_row(
+                    // only the kept-chat question: whether the channel is archived (or its parent
+                    // message deleted) is the caller's own check, and the REST callers have already
+                    // made it (`channel_space`, `readable()`, the channel list's SQL)
                     "SELECT c.kind,c.parent_message_id,c.member_ids,s.kind FROM channel c JOIN space s ON s.id=c.space_id
-                     WHERE c.id=?1 AND c.deleted_at IS NULL AND c.archived_at IS NULL AND s.deleted_at IS NULL",
+                     WHERE c.id=?1 AND c.deleted_at IS NULL AND s.deleted_at IS NULL",
                     [&channel],
                     |r| {
                         Ok((
@@ -191,12 +194,12 @@ impl<'a> CurrentView<'a> {
             let Some(parent) = parent else { return Ok(false) };
             let Some(next) = self
                 .conn
-                .query_row("SELECT channel_id FROM message WHERE id=?1 AND deleted_at IS NULL", [&parent], |r| {
-                    r.get::<_, String>(0)
-                })
+                .query_row("SELECT channel_id FROM message WHERE id=?1", [&parent], |r| r.get::<_, String>(0))
                 .optional()?
             else {
-                return Ok(false);
+                // the parent is gone: the caller's own rules already decided whether the thread is
+                // readable, so this check has nothing to add
+                return Ok(true);
             };
             channel = next;
         }
