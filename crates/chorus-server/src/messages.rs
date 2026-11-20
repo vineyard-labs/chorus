@@ -448,6 +448,12 @@ pub fn send(
         return Err(DataError::Scope("write:messages"));
     }
     let Some(space) = channel_space(conn, p, channel)? else { return Ok(None) };
+    // D-098: a chat kept to members none of whom front is not there for this reader. Saying why
+    // (400, "kept to some of your members") would name it, and a send-as a listed member used to
+    // write into it: both are a 404 with nothing written.
+    if !kept_chat_visible(conn, p, channel)? {
+        return Ok(None);
+    }
     let (text, entities) = match input.format.as_deref().unwrap_or("markup") {
         "markup" => {
             let rich: Value = serde_json::from_str(

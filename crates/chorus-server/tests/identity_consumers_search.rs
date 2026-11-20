@@ -542,3 +542,29 @@ fn a_kept_chat_reply_link_is_stripped_over_rest_when_no_kept_member_fronts() {
     assert!(one["reply_to"].is_null(), "the one-message read strips it too");
     assert!(one.get("reply_to_channel_id").is_none());
 }
+
+/// D9 r2 (item 5): a write into a hidden kept chat is a 404 like every other read of it. It was a
+/// 400 ("this private chat is kept to some of your members") that named the chat and its owners,
+/// and a send-as a listed member wrote into it with a 201 and `message: null`.
+#[test]
+fn messages_send_returns_none_for_a_hidden_kept_chat() {
+    let c = chat();
+    let p = Principal::owner(&c.a);
+    let count = |c: &Chat| -> i64 {
+        c.w.c.query_row("SELECT count(*) FROM message WHERE channel_id=?1", [&c.chat], |r| r.get(0)).unwrap()
+    };
+    let before = count(&c);
+    let input = chorus_server::messages::MessageIn { text: "probe".into(), ..Default::default() };
+    let sent = chorus_server::messages::send(&c.w.c, &p, &c.chat, &input, 1_790_000_100_000);
+    assert!(sent.unwrap().is_none(), "a hidden kept chat answers 404");
+    assert_eq!(count(&c), before, "nothing is written into a chat the reader cannot see");
+    // the listed member's own send-as is hidden by the same rule (no front names them)
+    let as_kai = chorus_server::messages::MessageIn {
+        text: "probe".into(),
+        authors: Some(vec![c.kai.clone()]),
+        ..Default::default()
+    };
+    let sent = chorus_server::messages::send(&c.w.c, &p, &c.chat, &as_kai, 1_790_000_100_001);
+    assert!(sent.unwrap().is_none(), "send-as a listed member is hidden too");
+    assert_eq!(count(&c), before, "still nothing written");
+}
