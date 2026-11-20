@@ -377,3 +377,40 @@ describe('the seal_sig check refuses in the same order as Rust', () => {
     ).toBe('bad_point');
   });
 });
+
+/**
+ * The root below is a MAC's text (§4.9): 43 bytes of canonical base64url of 32 bytes, checked after
+ * the record's lists and before anything is built, in Rust's order (F3 H5, F3 A5).
+ */
+describe('the mac of the root below', () => {
+  const mac = 'A'.repeat(43);
+
+  it('is 43 bytes, not 43 UTF-16 units', () => {
+    // 43 code units, 44 UTF-8 bytes: Rust checks the byte length and refuses bad_length
+    expect(codeOf(() => rootMacStatement(ROOT, [], [], 'A'.repeat(42) + '\u00e9'))).toBe('bad_length');
+    // and a lone surrogate has no bytes at all
+    expect(codeOf(() => rootMacStatement(ROOT, [], [], 'A'.repeat(42) + '\ud800'))).toBe('bad_input');
+    expect(() => rootMacStatement(ROOT, [], [], mac)).not.toThrow();
+  });
+
+  it('is canonical base64url, not any 43 characters', () => {
+    expect(codeOf(() => rootMacStatement(ROOT, [], [], '!'.repeat(43)))).toBe('bad_base64');
+    // the last symbol's spare bits must be zero: 'B' has 01 there
+    expect(codeOf(() => rootMacStatement(ROOT, [], [], 'A'.repeat(42) + 'B'))).toBe('bad_base64');
+  });
+
+  it('is checked after the record\'s lists, as Rust does', () => {
+    // an overlong roster entry and no root below: the list is refused first, too_long
+    const long: [string, string][] = [['device:' + 'x'.repeat(65536), KID]];
+    expect(codeOf(() => rootMacStatement(ROOT, long, []))).toBe('too_long');
+    // and the record's own shape is before the list
+    expect(codeOf(() => rootMacStatement({ ...ROOT, epoch: 0 }, long, []))).toBe('bad_input');
+  });
+
+  it('is required above epoch 1 and refused at epoch 1 and at a reset', () => {
+    expect(codeOf(() => rootMacStatement(ROOT, [], []))).toBe('bad_input');
+    expect(() => rootMacStatement({ ...ROOT, epoch: 1, reason: 'setup' }, [], [])).not.toThrow();
+    expect(codeOf(() => rootMacStatement({ ...ROOT, epoch: 1, reason: 'setup' }, [], [], mac))).toBe('bad_input');
+    expect(() => rootMacStatement({ ...ROOT, epoch: 9, reason: 'reset' }, [], [])).not.toThrow();
+  });
+});

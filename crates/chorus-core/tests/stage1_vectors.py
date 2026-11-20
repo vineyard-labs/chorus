@@ -405,6 +405,18 @@ def build():
     put("root_mac_below_at_reset.json", "seal_root_mac",
         [js(dict(RESET, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, below=epoch1_tag))],
         "nor has a reset (ENCRYPTION 4.9)", error("bad_input"))
+    put("root_mac_below_not_base64.json", "seal_root_mac",
+        [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, below="!" * 43))],
+        "the mac of the root below is base64url: 43 characters outside the alphabet are "
+        "bad_base64 (ENCRYPTION 4.9)", error("bad_base64"))
+    put("root_mac_below_spare_bits.json", "seal_root_mac",
+        [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, below="A" * 42 + "B"))],
+        "decoding is strict: the unused low bits of the last character must be zero, so a text "
+        "that is not canonical base64url is bad_base64 (ENCRYPTION 4.9)", error("bad_base64"))
+    put("root_mac_below_multibyte.json", "seal_root_mac",
+        [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, below="A" * 42 + "\u00e9"))],
+        "the predecessor's text is a MAC's 43 *bytes*: 43 code units of which one is two UTF-8 "
+        "bytes is bad_length (ENCRYPTION 4.9)", error("bad_length"))
     put("root_mac_short_below.json", "seal_root_mac",
         [js(dict(ROOT, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, below="AAA"))],
         "the mac of the root below is a MAC's 43 characters (ENCRYPTION 4.9)", error("bad_length"))

@@ -148,12 +148,16 @@ impl RootRecord<'_> {
             tail.lp(&entry.to)?.lp(&entry.kid)?;
         }
         tail.ls(revoked)?;
-        // the root below's MAC is a 43-character text; only epoch 1 and a reset have none
+        // the root below is a MAC's text (§4.9): 43 bytes of canonical base64url of 32 bytes, and
+        // only epoch 1 and a reset have none. Its own 43-byte text goes into `lp`, not re-encoded.
         match below {
             Some(text) => {
                 if text.len() != MAC_TEXT_LEN {
                     return Err(Error::BadLength { what: "the mac of the root below", got: text.len() });
                 }
+                // catches a character outside the alphabet and a last symbol whose spare bits are
+                // set, which no MAC's text has (F3 H5, F3 A5)
+                crate::seal::enc::unb64_arr::<{ crate::keys::crypto::KEY_LEN }>(text, "the mac of the root below")?;
                 if self.epoch == 1 || self.reason == RESET_REASON {
                     return Err(Error::BadInput("epoch 1 and a reset have no root below".into()));
                 }
@@ -356,8 +360,8 @@ mod tests {
         let reordered = vec!["token:t1".to_string(), "device:d0".to_string()];
         assert_ne!(r.mac_statement_for(&roster, &reordered, Some(BELOW)).unwrap(), st);
         // another root below is another statement, and epoch 1's has none
-        let other = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
-        assert_ne!(r.mac_statement_for(&roster, &revoked, Some(other)).unwrap(), st);
+        let other = format!("{}E", "A".repeat(42));  // canonical: E has zero spare bits
+        assert_ne!(r.mac_statement_for(&roster, &revoked, Some(&other)).unwrap(), st);
         let first = record(1, &x, &g);
         let at_epoch1 = first.mac_statement_for(&roster, &revoked, None).unwrap();
         // the empty `lp("")` is the last two bytes before the frame ends

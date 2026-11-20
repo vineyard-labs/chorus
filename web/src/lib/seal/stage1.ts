@@ -71,19 +71,24 @@ export type Roster = [string, string][];
  * with a revocation left out is another text.
  */
 export function rootMacStatement(o: RootInput, roster: Roster, revoked: string[], below?: string | null): Bytes {
-  // the record's own public shape first (epoch, both SPKIs), then the lists and the chain
+  // the record's own public shape first (epoch, both SPKIs), then the lists, then the chain — the
+  // same order as Rust's `mac_statement_for`, so a doubly-bad input gives one code on both sides
   const fields = rootFields(o);
   // §4.9's count is u16be, so a longer roster is `too_long`, never a wrapped count of 0
   if (roster.length > 0xffff) throw new SealError('too_long');
-  const chain = below ?? '';
+  const entries = roster.map(([to, kid]) => concat(lpText(to), lpText(kid)));
+  const revokedBytes = ls(revoked);
+  // the root below is a MAC's text (§4.9): 43 *bytes* of canonical base64url of 32 bytes, and only
+  // epoch 1 and a reset have none. `utf8` refuses a lone surrogate and its length is the byte count.
+  const chain = utf8(below ?? '');
   if (chain.length > 0) {
     if (chain.length !== 43) throw new SealError('bad_length');
+    key32(unb64(below as string)); // not canonical base64url of 32 bytes is bad_base64
     if (o.epoch === 1 || o.reason === 'reset') throw new SealError('bad_input');
   } else if (o.epoch !== 1 && o.reason !== 'reset') {
     throw new SealError('bad_input');
   }
-  const entries = roster.map(([to, kid]) => concat(lpText(to), lpText(kid)));
-  const head = concatAll([u16be(roster.length), ...entries, ls(revoked), lpText(chain)]);
+  const head = concatAll([u16be(roster.length), ...entries, revokedBytes, lp(chain)]);
   return macStatement('root', o.account, concat(fields, head));
 }
 
