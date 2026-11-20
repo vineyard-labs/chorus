@@ -139,6 +139,8 @@ pub enum SigError {
     BadHeaderName,
     #[error("a header value is not ASCII")]
     BadHeaderValue,
+    #[error("a prehashed payload is not a lowercase hex SHA-256")]
+    BadPayloadHash,
     #[error("the signing time is not representable")]
     BadTime,
 }
@@ -222,6 +224,12 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Whether `text` is exactly a lowercase hex SHA-256 (64 characters), the only form a prehashed
+/// payload may be signed in.
+fn is_sha256_hex(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC takes any key length");
     mac.update(data);
@@ -240,6 +248,11 @@ pub fn signing_key(secret: &str, date: &str, region: &str, service: &str) -> Vec
 /// signed trimmed and lowercased (its case is not significant, and the wire `Host` header must be
 /// the same value), and no signed header may carry a line break.
 pub fn sign(input: &SignInput<'_>, creds: &Credentials, region: &str, service: &str) -> Result<Signed, SigError> {
+    // Before any trimming: a line break at either edge would otherwise be normalised away and then
+    // signed as a header value nobody sent.
+    if input.host.contains('\r') || input.host.contains('\n') {
+        return Err(SigError::BadHeaderValue);
+    }
     let host = input.host.trim();
     if host.is_empty() {
         return Err(SigError::NoHost);
@@ -257,7 +270,14 @@ pub fn sign(input: &SignInput<'_>, creds: &Credentials, region: &str, service: &
             let hash = hex(&Sha256::digest(bytes));
             (hash.clone(), hash)
         }
-        Payload::Prehashed(hash) => (hash.to_string(), hash.to_string()),
+        Payload::Prehashed(hash) => {
+            // The caller's hash goes into a signed header verbatim: it must be exactly a lowercase
+            // hex SHA-256, or a value (or a line break) would be signed and sent unchecked.
+            if !is_sha256_hex(hash) {
+                return Err(SigError::BadPayloadHash);
+            }
+            (hash.to_string(), hash.to_string())
+        }
         Payload::Unsigned => (UNSIGNED.to_string(), UNSIGNED.to_string()),
     };
 
@@ -524,6 +544,34 @@ mod tests {
             let input = simple(&[], &headers, "/k", Payload::Bytes(b""));
             assert_eq!(sign(&input, &creds(), "us-east-1", "s3").unwrap_err(), SigError::BadHeaderName, "{name:?}");
         }
+    }
+
+    #[test]
+    fn a_prehashed_payload_must_be_a_lowercase_hex_sha256() {
+        for bad in ["nope", "", &"A".repeat(64), &"a".repeat(63), &"a".repeat(65), &format!("{}\n", "a".repeat(64))] {
+            let error =
+                sign(&simple(&[], &[], "/k", Payload::Prehashed(bad)), &creds(), "us-east-1", "s3").unwrap_err();
+            assert_eq!(error, SigError::BadPayloadHash, "{bad:?}");
+        }
+        let good = "a".repeat(64);
+        assert!(sign(&simple(&[], &[], "/k", Payload::Prehashed(&good)), &creds(), "us-east-1", "s3").is_ok());
+    }
+
+    #[test]
+    fn a_host_line_break_is_refused_before_trimming() {
+        for host in ["\nexample.com", "example.com\r", " example.com\n", "\r\nexample.com"] {
+            let input = SignInput { host, ..simple(&[], &[], "/k", Payload::Bytes(b"")) };
+            assert_eq!(sign(&input, &creds(), "us-east-1", "s3").unwrap_err(), SigError::BadHeaderValue, "{host:?}");
+        }
+        // surrounding spaces without a line break are still trimmed and signed
+        let signed = sign(
+            &SignInput { host: " example.com ", ..simple(&[], &[], "/k", Payload::Bytes(b"")) },
+            &creds(),
+            "us-east-1",
+            "s3",
+        )
+        .unwrap();
+        assert!(signed.canonical_request.contains("\nhost:example.com\n"));
     }
 
     #[test]
