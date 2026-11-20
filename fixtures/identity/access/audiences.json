@@ -3,7 +3,7 @@
   "cases": [
     {
       "name": "see_messages widens a members audience",
-      "why": "D-265/§1.3: b reads messages kept to a through the forward `see_messages` edge; the listed members come first, then the inferred ones; the reverse direction does not widen",
+      "why": "D-265/§1.3: the forward `see_messages` edge from a to b means a reads messages kept to b, so an audience naming b reads [b, a] (b first, then the inferred reader a); the reverse direction does not widen",
       "config": {
         "account_id": "acct",
         "members": {
