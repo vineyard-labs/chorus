@@ -744,14 +744,39 @@ fn payload_shape(op: &Op) -> Result<(), OpError> {
         }
         // a member's state (D-138): its shape, so a malformed audience never reaches a friend
         "pref.set" => {
-            if let Some(key) = p.get("key").and_then(Value::as_str)
-                && key.starts_with(crate::member_state::KEY_PREFIX)
-            {
-                if crate::member_state::member_of(key).is_none() {
-                    return bad("member_status needs a member id");
-                }
-                if let Some(why) = crate::member_state::shape_problem(p.get("value").unwrap_or(&Value::Null)) {
-                    return bad(why);
+            if let Some(key) = p.get("key").and_then(Value::as_str) {
+                if key == "identity.fronting_layers" {
+                    // D-260/§3.2: null or absent is the default; otherwise a list of 1–16 unique
+                    // layer ids. An empty list is refused: a setting naming no layer would
+                    // silently empty the fronting count, the chat-alert pool and `access`.
+                    let value = p.get("value").unwrap_or(&Value::Null);
+                    if !value.is_null() {
+                        let Some(items) = value.as_array() else {
+                            return bad("identity.fronting_layers must be a list of layer ids or null");
+                        };
+                        if items.is_empty() {
+                            return bad("identity.fronting_layers cannot be empty");
+                        }
+                        if items.len() > 16 {
+                            return bad("identity.fronting_layers takes at most 16 layer ids");
+                        }
+                        let mut seen = std::collections::BTreeSet::new();
+                        for item in items {
+                            let Some(id) = item.as_str().filter(|id| !id.is_empty()) else {
+                                return bad("every identity.fronting_layers entry must be a layer id");
+                            };
+                            if !seen.insert(id) {
+                                return bad("identity.fronting_layers names a layer twice");
+                            }
+                        }
+                    }
+                } else if key.starts_with(crate::member_state::KEY_PREFIX) {
+                    if crate::member_state::member_of(key).is_none() {
+                        return bad("member_status needs a member id");
+                    }
+                    if let Some(why) = crate::member_state::shape_problem(p.get("value").unwrap_or(&Value::Null)) {
+                        return bad(why);
+                    }
                 }
             }
         }
@@ -1229,5 +1254,29 @@ mod tests {
         let j = serde_json::to_value(&o).unwrap();
         assert!(j.get("seq").is_none());
         assert_eq!(serde_json::from_value::<Op>(j).unwrap(), o);
+    }
+
+    #[test]
+    fn the_fronting_layers_pref_is_validated() {
+        // D-260/§3.2, Astra 9: null or absent is the default; a list is 1–16 unique, non-empty
+        // layer ids. An empty selection is refused because it would silently empty the count, the
+        // chat-alert pool and `access`.
+        let pref = |value: Value| {
+            validate_new(&op(
+                "pref.set",
+                "account:0192f8c2-0000-7000-8000-0000000000a1",
+                json!({"device": "", "key": "identity.fronting_layers", "value": value}),
+            ))
+        };
+        assert!(pref(Value::Null).is_ok(), "null reads as the default");
+        assert!(pref(json!(["front", "cocon"])).is_ok());
+        assert!(pref(json!([])).is_err(), "an empty list is refused");
+        assert!(pref(json!(["front", "front"])).is_err(), "a repeat is refused");
+        assert!(pref(json!(["front", 3])).is_err(), "a non-string entry is refused");
+        assert!(pref(json!(["front", ""])).is_err(), "an empty id is refused");
+        let many: Vec<String> = (0..17).map(|n| format!("l{n}")).collect();
+        assert!(pref(json!(many)).is_err(), "more than 16 ids is refused");
+        let ok: Vec<String> = (0..16).map(|n| format!("l{n}")).collect();
+        assert!(pref(json!(ok)).is_ok());
     }
 }

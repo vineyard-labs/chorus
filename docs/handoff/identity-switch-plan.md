@@ -79,6 +79,43 @@ whose answer needs a time-dependent reading cannot be switched yet:
   an unconfigured account replays at `at` while today's fallback ignores `at` but never sees a past
   front; the switch is unchanged and only blocked by `identity_cache`.
 
+## Review findings and holds (2026-11-20)
+
+- **Site 4 is HELD** (orchestrator, 2026-11-20): `identity.fronting_layers` can widen `access` when
+  it names extra layers, so `CurrentView::channel` is not switched until the owner decides on that
+  widening. The plan's tier 3 row stays flagged.
+- **Astra-9 — the pref's shape and its reader gate.** `pref.set` validates
+  `identity.fronting_layers` (null, or 1–16 unique non-empty layer ids; an empty list is refused).
+  The **`ident1` gate** for a value omitting `front`/`cocon` is part of the version gate (§11.1,
+  `hello.caps`) and is not built; until it lands, an old device keeps its broad hard-coded access
+  rule after a narrowing write. The write must be gated before Site 4's narrowing path is used.
+- **Astra-7 — the search switch's two extra requirements.** Server search needs a kept member to be
+  present even with `chat.hide_private` off (`search_view.rs:160`), and a thread must satisfy both
+  its own identity answer and its parent-message checks. Site 4's implementation must keep the
+  server's presence restriction and the parent checks; the plan's row is amended by this note.
+- **Astra-8 / GLM-1 — the hot path.** Sites 1 and 2 run one cold resolve per call on the
+  send/notification path; row 1 was not marked HOT and should be. `identity_cache` (§3.3) or a
+  per-op resolve once per account is required before the next deploy; the orchestrator has paused
+  that work.
+- **Astra-11 — a legacy exclusivity narrowing in `kept_to`.** Two legacy `member_subsystem:` prefs
+  can claim the same group; the old SQL expanded the member whose pref won the walk, while stage 3
+  sets one link aside and drops it from the kept set. This changes speaking and member-DM
+  eligibility on an active channel and is a migration subject of its own (not reverted here); the
+  agreement test compares the resolver with itself for this case until a legacy reference is
+  added.
+- **Astra-12 — audiences and search must switch together.** `CurrentView::audience` (direct
+  cards/neighbours) and `search.rs`/`message_sql`'s stored-audience intersection must change in one
+  step, or a D-265 grant opens a card that search still hides. Site 5's note gains this.
+- **Astra-13 — `activity::fronting` moving to message-time presence can widen delivery** for a
+  delayed message on a legacy account; row 7 is flagged as widening-capable independently of
+  D-260.
+- **Astra-14 — the D-263 fixture supplies its own template values.** Core ships no Equivalent
+  template (templates are records devices write; only Contains is synthesized). A canonical
+  Equivalent template and its test are I4 record work; tracked here.
+- **Astra-15 — the fixture runner has no Record-lineage, layered-view or composition-policy
+  query.** Those rules are pinned by Rust unit tests only (`lineage.rs`, `notify.rs`, the
+  composition defaults); adding runner vectors and query kinds is remaining fixture work.
+
 ## What batch 1 does not do
 
 - No `identity_cache`; the hot sites (#6-#9) stay on the SQL path.
