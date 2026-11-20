@@ -15,6 +15,7 @@ import { checkDepth, canonicalBytes } from './json';
 import { aesOpen, aesSeal, key32, nonce12, owned, unwrapWith, wrapWith } from './crypto';
 import type { SealKey } from './keys';
 import { contentKey, sealKeyOf } from './keys';
+import { heldKey } from './handles';
 import { pad, unpad } from './pad';
 import { SealError } from './errors';
 
@@ -160,10 +161,12 @@ export interface SealInput {
 
 /** Seal a JSON value under one held key: the `k` envelope of §3.1. */
 export async function seal(input: SealInput): Promise<EnvelopeK> {
-  return sealCanonical(input.key, owned(nonce12(input.nonce)), input.ad, canonicalBytes(input.value));
+  // the key is the tuple importSecret issued (B1), read before the first await
+  const key = heldKey(input.key);
+  return sealCanonical(key, owned(nonce12(input.nonce)), input.ad, canonicalBytes(input.value));
 }
 
-/** Seal already validated canonical JSON bytes. */
+/** Seal already validated canonical JSON bytes under a held key. */
 export async function sealCanonical(key: SealKey, nonce: Bytes, ad: Bytes, value: Bytes): Promise<EnvelopeK> {
   const { kid, seal } = key;
   const ct = await aesSeal(seal, nonce, pad(value), ad);
@@ -198,10 +201,11 @@ export async function sealMulti(input: SealMultiInput): Promise<EnvelopeW> {
   try {
     const ad = owned(input.ad);
     const plain = canonicalBytes(input.value);
-    const audiences = input.audiences.map(({ key, wrapNonce }) => ({
-      key: { kid: key.kid, wrap: key.wrap },
-      wrapNonce: owned(wrapNonce),
-    }));
+    const audiences = input.audiences.map((audience) => {
+      // each audience key is the tuple importSecret issued (B1)
+      const key = heldKey(audience?.key);
+      return { key: { kid: key.kid, wrap: key.wrap }, wrapNonce: owned(audience.wrapNonce) };
+    });
     return await sealMultiCanonical(secret, nonce, ad, plain, audiences);
   } finally {
     secret.fill(0);
@@ -244,7 +248,9 @@ export interface OpenInput {
 export async function open(input: OpenInput): Promise<unknown> {
   const env = parseEnvelope(input.envelope);
   if (!Array.isArray(input.keys)) throw new SealError('bad_input');
-  return openParsed(env, input.keys, input.ad);
+  // every key given must be a held key as it was issued, not only the one the envelope names
+  const keys = Array.from(input.keys, heldKey);
+  return openParsed(env, keys, input.ad);
 }
 
 /** Open an envelope already parsed into owned bytes. */

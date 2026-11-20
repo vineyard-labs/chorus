@@ -21,6 +21,7 @@ import { importSecret } from './keys';
 import type { SealKey } from './keys';
 import type { Bytes } from './bytes';
 import { SealError } from './errors';
+import { heldKey } from './handles';
 
 export { SealError, isSealCode, SEAL_CODES } from './errors';
 export type { SealCode } from './errors';
@@ -127,7 +128,7 @@ export interface WrapInput {
 
 /** A symmetric wrap of a secret under a held key's `wrap` handle (§4.9). */
 export async function wrap(input: WrapInput): Promise<Bytes> {
-  return wrapWith(input.key.wrap, input.nonce, input.secret, input.what, input.to, input.context ?? EMPTY);
+  return wrapWith(heldKey(input.key).wrap, input.nonce, input.secret, input.what, input.to, input.context ?? EMPTY);
 }
 
 export interface UnwrapInput {
@@ -144,7 +145,8 @@ export interface UnwrapInput {
  * `to` or `context` differs, `bad_length` when the secret is not a 32-byte key.
  */
 export async function unwrap(input: UnwrapInput): Promise<SealKey> {
-  const secret = await unwrapWith(input.key.wrap, input.wrapped, input.what, input.to, input.context ?? EMPTY);
+  const { wrap } = heldKey(input.key);
+  const secret = await unwrapWith(wrap, input.wrapped, input.what, input.to, input.context ?? EMPTY);
   return importSecret(secret);
 }
 
@@ -155,7 +157,8 @@ export async function unwrap(input: UnwrapInput): Promise<SealKey> {
  * held key's bytes.
  */
 export async function unwrapSecret(input: UnwrapInput): Promise<Bytes> {
-  const secret = await unwrapWith(input.key.wrap, input.wrapped, input.what, input.to, input.context ?? EMPTY);
+  const { wrap } = heldKey(input.key);
+  const secret = await unwrapWith(wrap, input.wrapped, input.what, input.to, input.context ?? EMPTY);
   if (secret.length === 32) throw new SealError('bad_length');
   return secret;
 }

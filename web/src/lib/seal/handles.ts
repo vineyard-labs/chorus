@@ -120,3 +120,39 @@ export function adoptHandle<P extends KeyPurpose>(purpose: P, key: unknown, usag
 function handle<P extends KeyPurpose>(purpose: P, key: CryptoKey): PurposeHandle<P> {
   return new Handle(TOKEN, purpose, key) as unknown as PurposeHandle<P>;
 }
+
+/** A held key's three parts as they were issued together: `keys.ts`'s `SealKey`. */
+export interface HeldParts {
+  readonly kid: string;
+  readonly seal: SealHandle;
+  readonly wrap: WrapHandle;
+}
+
+/**
+ * The held keys this module issued. A handle proves its purpose, not which secret it came from: two
+ * `seal` handles of different secrets look alike. So the tuple is what is registered: a `{ kid,
+ * seal, wrap }` made from one secret (`importSecret`) or from one validated stored record (the
+ * keyring's reader), frozen, so its parts cannot change afterwards. `{ ...a, seal: b.seal }` is
+ * another object and is not a held key (it would seal under B's key an envelope labelled A).
+ */
+const HELD = new WeakSet<object>();
+
+/** Register `{ kid, seal, wrap }` as one held key. Internal: only the two issuers call it. */
+export function issueHeld(kid: string, seal: SealHandle, wrap: WrapHandle): HeldParts {
+  if (typeof kid !== 'string' || kid.length !== 22) throw new SealError('bad_key');
+  if (!isHandleOf(seal, 'seal') || !isHandleOf(wrap, 'wrap')) throw new SealError('bad_key');
+  const held: HeldParts = Object.freeze({ kid, seal, wrap });
+  HELD.add(held);
+  return held;
+}
+
+/** Whether `value` is a held key this module issued (frozen, so unchanged since). */
+export function isHeld(value: unknown): value is HeldParts {
+  return typeof value === 'object' && value !== null && HELD.has(value);
+}
+
+/** `value` as a held key, or `bad_key`: every public use of a `SealKey` goes through this. */
+export function heldKey(value: unknown): HeldParts {
+  if (!isHeld(value)) throw new SealError('bad_key');
+  return value;
+}

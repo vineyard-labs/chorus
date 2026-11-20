@@ -2122,5 +2122,16 @@ Every fix landed with a regression that fails on the previous tip, and every com
 is gate-verified against that immutable base (web stages: the delta is web-only).
 
 
+### 2026-11-20: the second-family review's blockers (B1-B5)
 
+The independent review of `0b60ccc2` (`reviews/b2-final-sol62.md` in the revisit scratch)
+found five blocking issues; each was checked against the code, given a regression that fails on
+`0b60ccc2`, and fixed in its own commit:
 
+- **B1, a `SealKey` assembled from two secrets:** a handle proves its purpose, not its secret, so
+  `{ ...a, seal: b.seal }` passed every per-half check and sealed under B's key an envelope labelled
+  A. A held key is now one frozen `{ kid, seal, wrap }` registered when it is issued (`importSecret`,
+  or the keyring's reader from a validated stored record: stored halves are trusted local data,
+  §4.10); `seal`, `sealMulti`, `open`, `wrap`, `unwrap` and `unwrapSecret` take only an issued key
+  (`bad_key`) and the keyring's `putKey` only an issued key (`bad_input`). Regressions:
+  `handles.test.ts` and `keyring.test.ts`, "(B1)".

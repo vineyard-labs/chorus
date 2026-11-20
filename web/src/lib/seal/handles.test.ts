@@ -109,6 +109,32 @@ describe('seal and open with handles', () => {
     await expect(open({ envelope, keys: [key], ad })).resolves.toBe('original');
   });
 
+  it('uses a held key only as the tuple importSecret issued (B1)', async () => {
+    const a = await importSecret(secretA);
+    const b = await importSecret(secretB);
+    const mixedSeal: SealKey = { ...a, seal: b.seal };
+    const mixedWrap: SealKey = { ...a, wrap: b.wrap };
+    // a `k` envelope labelled a.kid but sealed under b's key would open for nobody holding a
+    expect(await codeOf(() => seal({ key: mixedSeal, nonce, ad, value: 'x' }))).toBe('bad_key');
+    const envelope = await seal({ key: a, nonce, ad, value: 'x' });
+    expect(await codeOf(() => open({ envelope, keys: [mixedSeal], ad }))).toBe('bad_key');
+    // a `w` audience labelled a.kid but wrapped under b's wrap key
+    const multi = { content: new Uint8Array(32).fill(0x66), nonce, ad, value: 'x' };
+    expect(await codeOf(() => sealMulti({ ...multi, audiences: [{ key: mixedWrap, wrapNonce }] }))).toBe('bad_key');
+    // the symmetric wraps take the tuple too
+    const wrapped = await wrap({ key: a, nonce, secret: secretB, what: 'ring', to: `key:${b.kid}` });
+    expect(await codeOf(() => wrap({ key: mixedWrap, nonce, secret: secretB, what: 'ring', to: `key:${b.kid}` }))).toBe(
+      'bad_key',
+    );
+    expect(await codeOf(() => unwrap({ key: mixedWrap, wrapped, what: 'ring', to: `key:${b.kid}` }))).toBe('bad_key');
+    expect(await codeOf(() => unwrapSecret({ key: mixedWrap, wrapped, what: 'ring', to: `key:${b.kid}` }))).toBe(
+      'bad_key',
+    );
+    // the issued keys themselves still work, and a structured clone of one is not a held key
+    expect(await open({ envelope, keys: [a], ad })).toBe('x');
+    expect(await codeOf(() => open({ envelope, keys: [structuredClone(a) as SealKey], ad }))).toBe('bad_key');
+  });
+
   it('round-trips a value and refuses the codes core refuses', async () => {
     const key = await importSecret(secretA);
     const other = await importSecret(secretB);
@@ -156,9 +182,11 @@ describe('seal and open with handles', () => {
     expect(await codeOf(() => open({ envelope: both, keys: [a, b], ad }))).toBe('open_failed');
 
     const context = ad.slice();
-    const keys = [{ ...a }, { ...b }];
+    // held keys are frozen tuples (B1), so the caller can only swap or drop its list's entries
+    const keys = [a, b];
     const pending = open({ envelope: corruptFirst, keys, ad: context });
-    for (const key of keys) key.kid = 'changed';
+    keys[0] = b;
+    keys[1] = a;
     keys.length = 0;
     context.fill(0);
     await expect(pending).resolves.toBe('shared');
@@ -185,7 +213,7 @@ describe('seal and open with handles', () => {
     const iv = nonce.slice();
     const context = ad.slice();
     const value = { text: 'shared' };
-    const first = { key: { ...a }, wrapNonce: wrapNonce.slice() };
+    const first = { key: a, wrapNonce: wrapNonce.slice() };
     const second = { key: b, wrapNonce: new Uint8Array(12).fill(0xb3) };
     const audiences = [first, second];
     const pending = sealMulti({ content, nonce: iv, ad: context, value, audiences });
@@ -194,7 +222,7 @@ describe('seal and open with handles', () => {
     iv.fill(0);
     context.fill(0);
     value.text = 'changed';
-    first.key.kid = b.kid;
+    first.key = b;
     first.wrapNonce.fill(0);
     audiences.pop();
 

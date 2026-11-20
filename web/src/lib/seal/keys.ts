@@ -11,7 +11,7 @@
 import { b64 } from './bytes';
 import type { Bytes } from './bytes';
 import { hkdf, key32 } from './crypto';
-import { aesHandle } from './handles';
+import { aesHandle, issueHeld } from './handles';
 import type { ContentHandle, SealHandle, WrapHandle } from './handles';
 
 /**
@@ -24,6 +24,11 @@ import type { ContentHandle, SealHandle, WrapHandle } from './handles';
  * Both are non-extractable and usable for encrypt and decrypt, so a handle seals as well as opens.
  * The two handles are opaque: their keys are not reachable from outside the module, so a caller can
  * hold a key and use it for exactly what its purpose allows.
+ *
+ * The three parts are one object, frozen and registered when it is issued (by `importSecret`, or by
+ * the keyring when it reads a validated record back): a handle shows its purpose but not its
+ * secret, so every operation and the keyring take only an issued key, never one assembled from the
+ * parts of two (`bad_key`; `bad_input` on the keyring's `putKey`).
  */
 export interface SealKey {
   /** `kid(S)`: 22 base64url characters (§4.9). The only identity an envelope names. */
@@ -47,7 +52,7 @@ export async function importSecret(secret: Bytes): Promise<SealKey> {
     aesHandle('seal', sealBits, ['encrypt', 'decrypt']),
     aesHandle('wrap', wrapBits, ['encrypt', 'decrypt']),
   ]);
-  return { kid: b64(kidBits.slice(0, 16)), seal, wrap };
+  return issueHeld(b64(kidBits.slice(0, 16)), seal, wrap);
 }
 
 /**

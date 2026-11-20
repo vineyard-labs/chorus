@@ -37,8 +37,8 @@ import { KEYRING_DB, closeKeysDb, openKeysDb, readKey, readKeys, storedKey, want
 import type { KeyringStoreName, StoredKey } from './keyring-read';
 import type { Bytes } from './bytes';
 import type { ExchangeKey, SigningKey } from './device';
-import { adoptHandle, isAesKey, isHandleOf, keyOf } from './handles';
-import type { SealHandle, WrapHandle } from './handles';
+import { adoptHandle, isAesKey, isHandleOf, isHeld, issueHeld, keyOf } from './handles';
+import type { SealKey } from './keys';
 import { SealError } from './errors';
 
 export { KEYRING_DB, KEYRING_VERSION, storedKey } from './keyring-read';
@@ -62,8 +62,8 @@ export interface KeyMeta {
 export interface KeyRecord extends KeyMeta {
   /** The store's key, the 22-character key id of §4.9. */
   readonly kid: string;
-  /** The two handles, in the shape `importSecret` builds (§4.10). */
-  readonly key: { readonly kid: string; readonly seal: SealHandle; readonly wrap: WrapHandle };
+  /** The held key as `importSecret` issues it (§4.10): its kid and halves come from one secret. */
+  readonly key: SealKey;
 }
 
 /** The usages each stored half must carry: a held key both seals and opens (§4.10, §4.9). */
@@ -108,16 +108,18 @@ export interface Keyring {
 }
 
 /**
- * The record to store, or `bad_input`: both halves must be handles this module made, of the right
- * purpose, over non-extractable AES-256-GCM keys with the usages a held key needs, under the kid
- * the record names. Only the documented fields are kept, and each field is read exactly once — a
- * caller's getter cannot hand one value to the checks and another to the record.
+ * The record to store, or `bad_input`: the key must be a held key as `importSecret` (or this
+ * keyring's reader) issued it, its kid and both halves from one secret and not parts of two; both
+ * halves must be handles of the right purpose, over non-extractable AES-256-GCM keys with the
+ * usages a held key needs, under the kid the record names. Only the documented fields are kept, and
+ * each field is read exactly once: a caller's getter cannot hand one value to the checks and
+ * another to the record (an issued key is frozen, so its own parts cannot change).
  */
 function storedFromRecord(record: unknown): StoredKey {
   if (!record || typeof record !== 'object' || Array.isArray(record)) throw new SealError('bad_input');
   const r = record as Record<string, unknown>;
-  const key = r.key as { kid?: unknown; seal?: unknown; wrap?: unknown } | undefined;
-  if (!key || typeof key !== 'object') throw new SealError('bad_input');
+  const key = r.key;
+  if (!isHeld(key)) throw new SealError('bad_input');
   const kid = r.kid;
   const role = r.role;
   const epoch = r.epoch;
@@ -152,7 +154,8 @@ function recordFromStored(stored: StoredKey | undefined): KeyRecord | undefined 
     // `aesHandle`, so a value that came out of the store is never used as one
     const seal = adoptHandle('seal', valid.key.seal.key, SEAL_USAGES);
     const wrap = adoptHandle('wrap', valid.key.wrap.key, WRAP_USAGES);
-    const record: KeyRecord = { kid: valid.kid, key: { kid: valid.kid, seal, wrap }, role: valid.role };
+    // the stored halves are trusted local data (§4.10): the validated record is the tuple it issues
+    const record: KeyRecord = { kid: valid.kid, key: issueHeld(valid.kid, seal, wrap), role: valid.role };
     if (valid.epoch !== undefined) record.epoch = valid.epoch;
     if (valid.scope !== undefined) record.scope = valid.scope;
     return record;

@@ -248,6 +248,30 @@ describe('the keyring store', () => {
 });
 
 describe('a record that is not a held key is never stored or returned', () => {
+  it('refuses a held key whose halves were issued for another secret (B1)', async () => {
+    const keyring = await openKeyring(memoryBackend());
+    const a = await importSecret(secretA);
+    const b = await importSecret(secretB);
+    // each half has the right purpose and usages; only the tuple is not one `importSecret` issued
+    const mixedSeal = { ...a, seal: b.seal };
+    const mixedWrap = { ...a, wrap: b.wrap };
+    for (const mixed of [mixedSeal, mixedWrap]) {
+      expect(await codeOf(() => keyring.putKey({ kid: a.kid, key: mixed, role: 'root' }))).toBe('bad_input');
+    }
+    expect(await keyring.getKey(a.kid)).toBeUndefined();
+    // a held key cannot be changed in place either
+    expect(Reflect.set(a, 'seal', b.seal)).toBe(false);
+    expect(Reflect.set(a, 'kid', b.kid)).toBe(false);
+    // and what the keyring gives back is a held key again: it seals and opens with the original
+    await keyring.putKey({ kid: a.kid, key: a, role: 'root' });
+    const stored = await keyring.getKey(a.kid);
+    const envelope = await seal({ key: stored!.key, nonce, ad, value: 'tuple' });
+    expect(await open({ envelope, keys: [a], ad })).toBe('tuple');
+    expect(await codeOf(() => keyring.putKey({ kid: a.kid, key: { ...stored!.key, seal: b.seal }, role: 'root' }))).toBe(
+      'bad_input',
+    );
+  });
+
   it('refuses handles whose keys cannot be used, and object shapes that are not handles', async () => {
     const keyring = await openKeyring(memoryBackend());
     const key = await importSecret(secretA);
@@ -270,22 +294,31 @@ describe('a record that is not a held key is never stored or returned', () => {
   it('reads each field of a record once, so a getter cannot swap a half', async () => {
     const keyring = await openKeyring(memoryBackend());
     const key = await importSecret(secretA);
+    const other = await importSecret(secretB);
     let sealReads = 0;
+    // a key object with a getter is not a held key: refused before the getter is ever read
+    const getterKey = {
+      kid: key.kid,
+      get seal() {
+        sealReads++;
+        return sealReads === 1 ? key.seal : key.wrap;
+      },
+      wrap: key.wrap,
+    };
+    expect(await codeOf(() => keyring.putKey({ kid: key.kid, role: 'root', key: getterKey } as never))).toBe('bad_input');
+    expect(sealReads).toBe(0);
+    // the record's own `key` is read once: the held key that was checked is the one stored
+    let keyReads = 0;
     const record = {
       kid: key.kid,
       role: 'root',
-      key: {
-        kid: key.kid,
-        get seal() {
-          sealReads++;
-          // a caller that hands the seal slot one handle to the check and another to the record
-          return sealReads === 1 ? key.seal : key.wrap;
-        },
-        wrap: key.wrap,
+      get key() {
+        keyReads++;
+        return keyReads === 1 ? key : other;
       },
     };
     await keyring.putKey(record as never);
-    expect(sealReads).toBe(1);
+    expect(keyReads).toBe(1);
     const stored = await keyring.getKey(key.kid);
     expect(stored).toBeDefined();
     // what was stored is the half that was checked, and it still seals and opens
@@ -375,7 +408,11 @@ describe('a record that is not a held key is never stored or returned', () => {
   it('returns only the whitelisted fields, dropping anything else a writer added', async () => {
     const keyring = await openKeyring(memoryBackend());
     const key = await importSecret(secretA);
-    await keyring.putKey({ kid: key.kid, key: { ...key, extra: 'dropped' } as never, role: 'root', extra: 'dropped' } as never);
+    // a copy of the held key with an extra field is not the held key at all
+    expect(
+      await codeOf(() => keyring.putKey({ kid: key.kid, key: { ...key, extra: 'dropped' } as never, role: 'root' })),
+    ).toBe('bad_input');
+    await keyring.putKey({ kid: key.kid, key, role: 'root', extra: 'dropped' } as never);
     const stored = await keyring.getKey(key.kid);
     expect(Object.keys(stored!).sort()).toEqual(['key', 'kid', 'role']);
     expect(Object.keys(stored!.key).sort()).toEqual(['kid', 'seal', 'wrap']);
