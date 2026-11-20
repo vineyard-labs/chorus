@@ -2636,3 +2636,24 @@ the measurements of both kept-seed shapes under the machine-wide lock.
   `UploadRefused('quota')`, so the file is set aside with its reason and the files behind it go in
   the same pass. Test: `uploads.test.ts`'s `a quota HEAD without a body is set aside and the queue
   moves on` (it fails on the previous code: the file is retried, not blocked).
+
+- A verified upload's rename is attributed before it happens (review round 2, Sol-1 / GLM-1). The
+  rename to the shared path runs before `promote`'s INSERT, and a crash between the two leaves the
+  file in place with no `blob` row - exactly the state the stale-row recovery paths treated as "this
+  account's own rename crashed". An account that had claimed the final chunk (which sets
+  `received == size` before writing) and sent nothing could then adopt a file another account had
+  verified, on its next PUT or in the expiry sweep, and with it read and naming rights over bytes it
+  never sent. The absence of a blob row is not evidence of whose rename landed. A
+  `blob_promotion(hash, account_id, size, mime, at)` record (migration 0032) is now written in the
+  same writer phase before the rename, by the final PUT and by a HEAD that finishes a complete part.
+  Only the record's account may finish the promotion; another account's attempt answers the
+  retryable `409 upload_offset_conflict` and keeps its part, which becomes a holder once the owner's
+  blob row exists. The expiry sweep finishes a rename only for the account in the record; a stale
+  row with no record is dropped and its file left for an operator, never attributed by absence. A
+  record whose blob row exists is stale and is cleared by the next promotion; a purge deletes the
+  account's records. Tests:
+  `tests/operator.rs::a_crashed_promotion_can_only_grant_the_verifying_account` (Alice's stale row
+  over Bob's verified-but-unrecorded destination answers 409, takes no blob or holder, and Bob's
+  recorded retry becomes the uploader; it fails on the previous code with 200 and a stolen file) and
+  the updated `blobs::tests::abandoned_uploads_are_dropped_and_a_renamed_file_is_completed` (a
+  rename with a record is promoted; the same file without one is not, and stays on disk unowned).

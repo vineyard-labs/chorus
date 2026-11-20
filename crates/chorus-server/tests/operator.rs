@@ -477,6 +477,78 @@ async fn an_unfinished_upload_is_per_account() {
     s.state.shutdown();
 }
 
+/// Sol-1 / GLM-1: a crash between the verified rename and the `blob` row leaves the file in place
+/// with no row. Only the account that recorded the rename may finish it; another account's stale
+/// row must not adopt a file whose bytes it never sent, in a retry or in the expiry sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crashed_promotion_can_only_grant_the_verifying_account() {
+    let s = Server::new(quota_config(0)).await;
+    let client = reqwest::Client::new();
+    let bytes = content(8192);
+    let name = hash(&bytes);
+    // the crash state: the verified file renamed into place, no blob row
+    let dest = s.dir.path().join("blobs").join(&name[..2]).join(&name[2..4]).join(&name);
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    std::fs::write(&dest, &bytes).unwrap();
+    // both accounts claimed the final chunk of the same bytes and have nothing on disk
+    let now = chorus_server::now_ms();
+    for who in [ALICE, BOB] {
+        s.conn()
+            .execute(
+                "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+                 VALUES (?1,?2,?3,'application/octet-stream',?3,?4)",
+                params![name, who, bytes.len() as i64, now],
+            )
+            .unwrap();
+    }
+    let revision = || {
+        client
+            .put(format!("{}/blobs/{name}", s.base))
+            .header("content-range", format!("bytes 0-{}/{}", bytes.len() - 1, bytes.len()))
+            .header("content-type", "application/octet-stream")
+    };
+
+    // Alice retries with garbage of the right length: not her rename, no file, no holder
+    let put = revision().bearer_auth(ALICE_TOKEN).body(vec![0xAAu8; bytes.len()]).send().await.unwrap();
+    let status = put.status();
+    assert_eq!(status, 409, "a file with no row of hers is not hers to finish: {}", put.text().await.unwrap());
+    let taken: (i64, i64) = {
+        let c = s.conn();
+        (
+            c.query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&name], |r| r.get(0)).unwrap(),
+            c.query_row("SELECT count(*) FROM blob_holder WHERE hash = ?1 AND account_id = 'alice'", [&name], |r| {
+                r.get(0)
+            })
+            .unwrap(),
+        )
+    };
+    assert_eq!(taken, (0, 0), "her stale row adopted nothing");
+
+    // Bob's verified rename is recorded (the state a crash leaves behind); the expiry sweep's rule
+    // for a row with no record is covered by the blobs unit test, since the cursor is process-wide
+    s.conn()
+        .execute(
+            "INSERT INTO blob_promotion(hash,account_id,size,mime,at)
+             VALUES (?1,'bob',?2,'application/octet-stream',0)",
+            params![name, bytes.len() as i64],
+        )
+        .unwrap();
+
+    // Bob's own retry finishes the file he verified
+    let put = revision().bearer_auth(BOB_TOKEN).body(bytes.clone()).send().await.unwrap();
+    let status = put.status();
+    assert_eq!(status, 200, "{}", put.text().await.unwrap());
+    let donor: String =
+        s.conn().query_row("SELECT uploaded_by FROM blob WHERE hash = ?1", [&name], |r| r.get(0)).unwrap();
+    assert_eq!(donor, "bob");
+    assert_eq!(
+        client.get(format!("{}/blobs/{name}", s.base)).bearer_auth(ALICE_TOKEN).send().await.unwrap().status(),
+        404,
+        "and Alice still cannot read it"
+    );
+    s.state.shutdown();
+}
+
 /// A file another account stored while this upload ran does not hide the uploader's own bytes: HEAD
 /// resumes her part, which `claim_chunk` would also do, instead of answering 404 and stranding the
 /// row and part as a reservation (review of the D1 range, finding 2).

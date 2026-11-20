@@ -126,6 +126,7 @@ fn drop_account_rows(conn: &Connection, account: &str) -> anyhow::Result<()> {
             .into(),
         "DELETE FROM blob_holder WHERE account_id = ?1".into(),
         "DELETE FROM blob_upload WHERE account_id = ?1".into(),
+        "DELETE FROM blob_promotion WHERE account_id = ?1".into(),
         "DELETE FROM device WHERE account_id = ?1".into(),
         "DELETE FROM account WHERE id = ?1".into(),
     ] {

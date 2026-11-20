@@ -179,7 +179,10 @@ pub fn expire_uploads(
         // unfinished: promoting then would hand over a stranger's bytes that were never sent (review
         // of the D1 range, finding 1).
         let stored: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get(0))?;
-        if !stored
+        let ours = promotion_owner(conn, hash).map_err(|e| anyhow::anyhow!("blob expiry: {}", e.1))?.as_deref()
+            == Some(account.as_str());
+        if ours
+            && !stored
             && !part.exists()
             && *received == *size
             && dest.metadata().is_ok_and(|m| m.len() == (*size).max(0) as u64)
@@ -203,6 +206,10 @@ pub fn expire_uploads(
         }
         unremoved_gone(&key);
         conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])?;
+        if ours {
+            // this account's record, but nothing of its rename is left (or it lost the race)
+            conn.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])?;
+        }
     }
     *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = next;
     Ok(stale.len())
@@ -229,6 +236,37 @@ fn upload_row(conn: &rusqlite::Connection, hash: &str, account: &str) -> Result<
     )
     .optional()
     .map_err(internal)
+}
+
+/// The account whose verified rename of `hash` is in flight, or was interrupted. Only that account
+/// may finish the promotion (review round 2, Sol-1 / GLM-1).
+fn promotion_owner(conn: &rusqlite::Connection, hash: &str) -> Result<Option<String>, BlobError> {
+    conn.query_row("SELECT account_id FROM blob_promotion WHERE hash = ?1", [hash], |r| r.get(0))
+        .optional()
+        .map_err(internal)
+}
+
+/// Claim the right to rename this account's verified part into the shared path, before the rename. A
+/// crash between the rename and the `blob` row leaves this record, so the file can only ever be
+/// finished by the account that verified it. `false` when another account's promotion owns the hash.
+fn begin_promotion(
+    conn: &rusqlite::Connection,
+    hash: &str,
+    account: &str,
+    size: u64,
+    mime: &str,
+    now: i64,
+) -> Result<bool, BlobError> {
+    // a record whose blob row exists is stale (the crash window closed): it must not block anyone
+    conn.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash])
+        .map_err(internal)?;
+    conn.execute(
+        "INSERT INTO blob_promotion(hash, account_id, size, mime, at) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(hash) DO NOTHING",
+        params![hash, account, size as i64, mime, now],
+    )
+    .map_err(internal)?;
+    Ok(promotion_owner(conn, hash)?.as_deref() == Some(account))
 }
 
 /// Turn this account's verified, completed upload into the shared blob (D-119): the first account to
@@ -262,6 +300,7 @@ fn promote(
     }
     conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
         .map_err(internal)?;
+    conn.execute("DELETE FROM blob_promotion WHERE hash = ?1", [hash]).map_err(internal)?;
     Ok(())
 }
 
@@ -637,17 +676,33 @@ fn head_settle(
             .map_err(internal)?;
         return Err(quota());
     }
-    if dest.exists() {
-        // another account promoted the same bytes while this upload sat unfinished
+    let stored: bool =
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get(0)).map_err(internal)?;
+    if stored {
+        // another account stored the same bytes: this upload is a proof of them
         let _ = fs::remove_file(&part);
-    } else if let Err(e) = fs::rename(&part, &dest) {
-        conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
-            .map_err(internal)?;
-        if e.kind() == std::io::ErrorKind::NotFound {
-            // a cancelled request or the sweep took it: the next request starts again
-            return Ok(StatusCode::NOT_FOUND.into_response());
+    } else if dest.exists() {
+        // destination without a blob row: the crash window after a verified rename. Only the account
+        // that recorded it may finish it (review round 2, Sol-1 / GLM-1).
+        if promotion_owner(&conn, hash)?.as_deref() != Some(account) {
+            return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
         }
-        return Err(internal(e));
+        let _ = fs::remove_file(&part);
+    } else {
+        if !begin_promotion(&conn, hash, account, size, mime, now_ms())? {
+            return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
+        }
+        if let Err(e) = fs::rename(&part, &dest) {
+            conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+                .map_err(internal)?;
+            conn.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+                .map_err(internal)?;
+            if e.kind() == std::io::ErrorKind::NotFound {
+                // a cancelled request or the sweep took it: the next request starts again
+                return Ok(StatusCode::NOT_FOUND.into_response());
+            }
+            return Err(internal(e));
+        }
     }
     promote(&conn, hash, account, size, mime, now_ms())?;
     Ok((StatusCode::OK, [(header::CONTENT_LENGTH, size.to_string())]).into_response())
@@ -767,11 +822,13 @@ fn claim_chunk(
             return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
         }
         if u.received == u.size && !part.exists() && dest.metadata().is_ok_and(|m| m.len() == u.size) {
-            // The part was renamed by this account - unless another account stored these bytes while
-            // this upload sat unfinished. Then nothing of this upload is left to settle, and
-            // promoting would hand over a file whose bytes were never sent (review of the D1 range,
-            // finding 1). Drop the stale row; the client re-reads and either has the file or proves
-            // it.
+            // The rename is attributed before it happens: only this account's record may finish it.
+            // The absence of a blob row is not evidence of whose rename landed - a crash between
+            // another account's rename and its row looks the same (review round 2, Sol-1 / GLM-1).
+            if row(&conn, hash)?.is_none() && promotion_owner(&conn, hash)?.as_deref() == Some(me.account_id.as_str()) {
+                promote(&conn, hash, &me.account_id, u.size, &u.mime, now_ms())?;
+                return Ok((me.account_id, Chunk::Answer(StatusCode::OK.into_response())));
+            }
             if let Some(r) = row(&conn, hash)? {
                 conn.execute(
                     "DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2",
@@ -786,9 +843,15 @@ fn claim_chunk(
                 }
                 return Ok((me.account_id, Chunk::Answer(StatusCode::OK.into_response())));
             }
-            // every byte was claimed and the part was renamed, but SQLite was not updated: settle it
-            promote(&conn, hash, &me.account_id, u.size, &u.mime, now_ms())?;
-            return Ok((me.account_id, Chunk::Answer(StatusCode::OK.into_response())));
+            // a file with no blob row and no record of ours: not this upload's, and unattributable
+            conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, me.account_id])
+                .map_err(internal)?;
+            conn.execute(
+                "DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2",
+                params![hash, me.account_id],
+            )
+            .map_err(internal)?;
+            return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
         }
         if start != 0 {
             // The bytes on disk are the truth: a crash between claiming a chunk and writing it
@@ -921,6 +984,12 @@ fn settle_chunk(s: &AppState, hash: &str, total: u64, matches: bool, account: &s
     let exists: bool =
         conn.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get(0)).map_err(internal)?;
     if !exists {
+        let mime = mime.as_deref().unwrap_or("application/octet-stream");
+        if !begin_promotion(&conn, hash, account, total, mime, now_ms())? {
+            // another account's verified rename owns this hash (in flight, or crashed and waiting to
+            // be recovered): keep our part and let the retry find their blob row and become a holder
+            return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
+        }
         fs::rename(&part, &dest).map_err(internal)?;
     } else {
         // another account promoted the same bytes while this upload ran: this one is a proof of
@@ -1181,9 +1250,19 @@ mod tests {
         let done = sharded(&cfg.blob_dir(), &renamed);
         std::fs::create_dir_all(done.parent().unwrap()).unwrap();
         std::fs::write(&done, vec![9u8; 4096]).unwrap();
+        // the rename is attributed before it happens; a file with no record is not this row's
+        conn.execute(
+            "INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,'a',4096,'image/png',0)",
+            [&renamed],
+        )
+        .unwrap();
+        let unrecorded = format!("{:064x}", 4u8);
+        insert(&unrecorded, 4096, old, 4096);
+        let stranger = sharded(&cfg.blob_dir(), &unrecorded);
+        std::fs::write(&stranger, vec![8u8; 4096]).unwrap();
 
         let dropped = expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
-        assert_eq!(dropped, 2, "the stale one and the renamed one");
+        assert_eq!(dropped, 3, "the stale one, the renamed one, and the unattributed one");
         let upload = |hash: &str| -> Option<u64> {
             conn.query_row("SELECT received FROM blob_upload WHERE hash = ?1", [hash], |r| {
                 r.get::<_, i64>(0).map(|v| v as u64)
@@ -1201,8 +1280,11 @@ mod tests {
         assert_eq!(upload(&stale), None, "abandoned: the row is gone");
         assert!(!part.exists(), "and so is the part file");
         assert_eq!(upload(&fresh), Some(1024), "an upload still in progress is left alone");
-        assert_eq!(file(&renamed), Some((4096, true)), "a file that was renamed is promoted, not dropped");
+        assert_eq!(file(&renamed), Some((4096, true)), "a rename with its record is promoted, not dropped");
         assert!(done.exists(), "and its bytes stay");
+        assert_eq!(upload(&unrecorded), None, "no record of the rename: the row is not adopted");
+        assert_eq!(file(&unrecorded), None, "and no blob row is invented");
+        assert!(stranger.exists(), "the file stays for an operator, never attributed by absence");
     }
 
     /// The expiry sweep runs every minute with a keyset range and an order on (stored_at, hash,
