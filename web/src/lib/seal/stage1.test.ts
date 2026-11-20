@@ -17,11 +17,13 @@ import {
   rootMacStatement,
   sealFingerprint,
   sealLinkedStatement,
-  sealRootSigCheck,
   sealRecoveryMac,
+  sealRootSigCheck,
+  sealSealSig,
   sealSealSigCheck,
-  sealTokenMac,
   sealSealSigInput,
+  sealSigInput,
+  sealTokenMac,
 } from './stage1';
 import type { RootInput } from './stage1';
 
@@ -439,5 +441,31 @@ describe('the MAC writers refuse the statement before the secret', () => {
         } as never),
       ),
     ).toBe('bad_input');
+  });
+});
+
+/**
+ * The seal_sig text and the fingerprint input: the text is checked before a private key is
+ * parsed, and the pinned key before the account, as Rust's SealSig::sign and root::fingerprint
+ * do (F3 H8).
+ */
+describe('the seal_sig text and the fingerprint input', () => {
+  it('refuses a lone surrogate in the device id before the private key', async () => {
+    // Rust's JSON parse refuses the surrogate (bad_input) before it parses the PKCS#8
+    expect(
+      await codeOfAsync(() =>
+        sealSealSig({ device_id: 'dev_\ud800', seal_spki: G5_SPKI, device_pkcs8: 'not!b64' }),
+      ),
+    ).toBe('bad_input');
+    // the text itself refuses it too, without a key
+    expect(codeOf(() => sealSigInput({ device_id: 'dev_\ud800', seal_spki: G5_SPKI }))).toBe('bad_input');
+  });
+
+  it('checks the pinned key before the account in a fingerprint', async () => {
+    // core's root::fingerprint checks the SPKI first: a compressed key and an overlong account
+    // are bad_point, not the account's too_long
+    expect(
+      await codeOfAsync(() => sealFingerprint({ account: 'a'.repeat(65536), sign_spki: COMPRESSED_X1 })),
+    ).toBe('bad_point');
   });
 });

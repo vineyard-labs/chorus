@@ -10,7 +10,7 @@
 // Nothing here keeps a key: the caller passes the key it holds (32 raw bytes for a MAC's key, the
 // PKCS#8 of a signing key for a signature), and the module derives what it needs per call.
 
-import { b64, concat, concatAll, fromUtf8, lp, lpText, ls, u16be, u32be, u8, unb64, utf8 } from './bytes';
+import { b64, checkText, concat, concatAll, fromUtf8, lp, lpText, ls, u16be, u32be, u8, unb64, utf8 } from './bytes';
 import type { Bytes } from './bytes';
 import {
   canonicalSpki,
@@ -160,7 +160,10 @@ function group4(s: string): string {
 
 /** `"chorus-fingerprint/1" 0x00 lp(account id) lp(SPKI(G))`, hashed by SHA-512 (§4.7). */
 export async function sealFingerprint(o: { account: string; sign_spki: string }): Promise<string[]> {
-  const input = concat(utf8('chorus-fingerprint/1'), u8(0), lpText(o.account), lp(canonicalSpki(unb64(o.sign_spki))));
+  // the pinned key first, as `root::fingerprint` has it: a compressed key is `bad_point` whatever
+  // the account's length
+  const sign = canonicalSpki(unb64(o.sign_spki));
+  const input = concat(utf8('chorus-fingerprint/1'), u8(0), lpText(o.account), lp(sign));
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-512', input));
   const out: string[] = [];
   for (let i = 0; i < 12; i++) {
@@ -246,7 +249,11 @@ export function recoverySecretDecode(secretB64: string): {
 }
 
 /** The text `seal_sig` signs (§4.1): `"chorus-seal-key\n" + device_id + "\n" + b64(SPKI(seal key))`. */
+/** The text `seal_sig` signs (§4.1): `"chorus-seal-key\n" + device_id + "\n" + b64(SPKI(seal key))`. */
 export function sealSigInput(o: { device_id: string; seal_spki: string }): string {
+  // the device id becomes the signed text's bytes, so it must be text at all (Rust refuses a lone
+  // surrogate when it parses the JSON); the seal key is checked as canonical here too
+  checkText(o.device_id);
   const spki = canonicalSpki(unb64(o.seal_spki));
   return `chorus-seal-key\n${o.device_id}\n${b64(spki)}`;
 }
