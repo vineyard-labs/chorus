@@ -2674,3 +2674,17 @@ the measurements of both kept-seed shapes under the machine-wide lock.
   the rename is finished from its record into a complete, readable blob. It cannot run against the
   old schema because the column is part of the fix; the deleted rows are the `DELETE FROM blob WHERE
   is_complete = 0` that the old 0030 ran.
+
+- A remembered blocked op survives the next pump even when it is not a creator (review round 2,
+  Sol-3). `blocked_pending` keeps ops the walk found waiting on an unreached creator, so a head of
+  them does not spend the scan budget. Its prune kept an entry only when the blocked op's *own* id
+  was in `pending_creates` - true for `message.send` dependents (they create their message), false
+  for a reaction or a read mark. Three thousand reactions ahead of their pending message were
+  therefore re-examined every pump: the scan hit `PUMP_SCAN`, nothing was chosen, the walk had not
+  exhausted the outbox (so no cycle escape) and the outbox stalled for ever. An entry now stays
+  while the entity it waits on is still an unreached creator (`hard` or `soft`); the op it belongs
+  to need not create anything, and an entry whose op is no longer pending is harmless (one skipped
+  id until its blocker resolves). Test:
+  `sync::tests::noncreating_dependents_cannot_hide_their_pending_creator` - 3 000 `reaction.add`
+  ahead of their `message.send`: the first pump sends nothing and remembers 2 000, the second sends
+  only the message. It fails on the previous prune (the second pump sends nothing).

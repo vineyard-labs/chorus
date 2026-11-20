@@ -538,8 +538,13 @@ impl ClientEngine {
         let creates = store.pending_creates();
         let soft: BTreeSet<String> = crate::sort::set(creates.iter().map(|(_, entity)| entity.clone()));
         let waiting: BTreeSet<String> = crate::sort::set(creates.into_iter().map(|(id, _)| id));
-        self.blocked_pending
-            .retain(|id, entity| hard.contains(entity) || (soft.contains(entity) && waiting.contains(id)));
+        // An entry stays while the entity it waits on is still an unreached creator. The op it
+        // belongs to need not be a creator itself: a reaction or a read mark waiting on a pending
+        // message is exactly the case this map exists for, and requiring the blocked op's own id to
+        // be a creator id dropped every such entry on the next pump, which re-examined the same head
+        // for ever (review round 2, Sol-3). An entry whose op is no longer pending is harmless: it
+        // only costs one skipped id until its blocker resolves.
+        self.blocked_pending.retain(|_id, entity| hard.contains(entity) || soft.contains(entity));
         // Ops being restored after a server restore go first, in their own batches.
         for restore in [true, false] {
             while self.in_flight.len() < MAX_IN_FLIGHT {
@@ -1710,6 +1715,34 @@ mod tests {
         let dependents: Vec<String> = order.into_iter().filter(|id| id != &parent.id).collect();
         assert_eq!(dependents, awaited, "and then every dependent, in order");
         assert_eq!(engine.waiting(), 0);
+    }
+
+    /// Sol-3: the remembered blocked ops must survive the next pump for ops that are not themselves
+    /// creators. Three thousand reactions ahead of their pending message are a chain too: the first
+    /// pump remembers them and sends nothing, and the second skips them without spending the scan
+    /// budget and sends the message. Pruning by "the blocked op's id is a creator id" dropped every
+    /// reaction on the next pump, which then re-scanned the same head for ever.
+    #[test]
+    fn noncreating_dependents_cannot_hide_their_pending_creator() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        for n in 0..3_000u32 {
+            store.add_local(local(
+                10 + n as i64,
+                scope,
+                "reaction.add",
+                &format!("r{n}"),
+                serde_json::json!({"message_id": "m1", "emoji": "wave"}),
+            ));
+        }
+        let parent = local(90_000, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        store.add_local(parent.clone());
+
+        assert!(engine.pump(&store).is_empty(), "the walk stopped among the reactions: nothing may go");
+        assert_eq!(engine.waiting(), 2_000, "what it examined is remembered");
+        let out = engine.pump(&store);
+        assert_eq!(pushed(&out), vec![parent.id.clone()], "the message goes; the reactions still wait on it");
     }
 
     /// A scan cut short by [`PUMP_SCAN`] has not seen the whole outbox, so what it skipped cannot be
