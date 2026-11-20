@@ -209,7 +209,7 @@
         {/if}
         {#if open}
           {#if s.folder && !s.members.length}<p class="empty">Empty</p>{/if}
-          <div class="list" role="list">
+          <div class="list members-grid" role="list">
             {#each s.members as m (m.id)}{@render row(m)}{/each}
           </div>
         {/if}
@@ -335,7 +335,7 @@
   .list { display: grid; }
   .member, .tile-row { position: relative; display: flex; align-items: center; min-width: 0; min-height: 64px; border-radius: var(--r-row); isolation: isolate; color: var(--ink); }
   .member:hover, .tile-row:hover { background: var(--surface-2); }
-  .member :global(.banner) { border-radius: 0 12px 12px 0; z-index: -1; }
+  .member :global(.banner) { border-radius: 0 var(--r-row) var(--r-row) 0; z-index: -1; }
   .member.picked { outline: 2px solid var(--accent); }
   .member[draggable='true'] { cursor: grab; }
   .hit { display: flex; align-items: center; gap: var(--s-3); flex: 1; min-width: 0; align-self: stretch; padding: var(--s-2) var(--s-1) var(--s-2) 6px; text-decoration: none; color: inherit; cursor: pointer; }
@@ -346,7 +346,15 @@
   .sub { color: var(--ink-3); font-size: var(--fs-sm); line-height: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .has-banner .info strong, .has-banner .sub { text-shadow: 0 0 6px var(--surface), 0 0 2px var(--surface); }
   .end { display: flex; align-items: center; gap: var(--s-1); padding-right: var(--s-2); color: var(--ink-3); }
+  .has-banner .end > :global(*) { filter: drop-shadow(0 0 3px var(--surface)); }
   .layer { border-radius: var(--r-full); background: var(--accent-soft); color: var(--accent); font-size: var(--fs-sm); font-weight: 600; padding: var(--s-1) var(--s-3); white-space: nowrap; }
+  @media (min-width: 1024px) {
+    .members-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: var(--s-3); }
+    .members-grid .member { min-height: 76px; max-width: 520px; background: var(--surface); transition: background var(--t-fast) var(--ease); }
+    .members-grid .member:hover { background: var(--surface-2); }
+    .members-grid .hit { padding: var(--s-3) var(--s-1) var(--s-3) var(--s-3); }
+    .members-grid .end { padding-right: var(--s-3); }
+  }
   .tile-row { width: 100%; gap: var(--s-3); padding: var(--s-2) var(--s-2) var(--s-2) 6px; border: 0; background: none; font: inherit; text-align: left; text-decoration: none; cursor: pointer; }
   .tile-row > :global(.icon) { color: var(--ink-3); }
   .tile { width: 44px; height: 44px; display: grid; place-items: center; border-radius: var(--r-row); background: var(--surface-2); color: var(--ink-2); flex: none; }
