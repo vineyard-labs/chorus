@@ -7,7 +7,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import type { Bytes } from './bytes';
 import { aesSeal } from './crypto';
 import { keyOf } from './handles';
-import { importSecret, seal as sealValue, sealMulti } from './index';
+import { importSecret, open as openPage, seal as sealValue, sealMulti } from './index';
 import type { SealKey } from './keys';
 import { buildAd, open, openK, openW, parseEnvelope, unwrap, SwError } from './sw';
 import type { SwHeldKey } from './sw';
@@ -259,3 +259,26 @@ describe('a key the worker cannot use is refused before any crypto', () => {
   });
 });
 
+describe('openK opens only under the key the envelope names (B5)', () => {
+  const ad = new Uint8Array(0);
+  const nonce = new Uint8Array(12).fill(0xa1);
+  const workerKey = (key: SealKey): SwHeldKey => ({
+    kid: key.kid,
+    seal: { purpose: 'seal', key: keyOf(key.seal)! },
+    wrap: { purpose: 'wrap', key: keyOf(key.wrap)! },
+  });
+
+  it('answers no_key, as open, the page and core do, when the envelope names another key', async () => {
+    const a = await importSecret(new Uint8Array(32).fill(0x11));
+    const b = await importSecret(new Uint8Array(32).fill(0x22));
+    const envelope = await sealValue({ key: b, nonce, ad, value: 'for b' });
+    const heldB = workerKey(b);
+    expect(await openK(envelope, heldB, ad)).toBe('for b');
+    // the same nonce, ciphertext and associated data, with only `k` changed to another key's id
+    const relabelled = { ...envelope, k: a.kid };
+    expect(await codeOfAsync(() => openK(relabelled, heldB, ad))).toBe('no_key');
+    expect(await codeOfAsync(() => open(relabelled, [heldB], ad))).toBe('no_key');
+    // the page's reader agrees
+    await expect(openPage({ envelope: relabelled, keys: [b], ad })).rejects.toMatchObject({ code: 'no_key' });
+  });
+});

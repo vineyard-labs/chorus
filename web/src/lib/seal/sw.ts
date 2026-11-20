@@ -406,10 +406,16 @@ async function openValue(padded: Bytes): Promise<unknown> {
   return value;
 }
 
-/** Open a `k` envelope under one held key: the value (§3.1), or `bad_padding`/`open_failed`. */
+/**
+ * Open a `k` envelope under one held key: the value (§3.1), or `bad_padding`/`open_failed`. The key
+ * must be the one the envelope names, as `open` selects it: a held key with another id is `no_key`
+ * (as core and the page answer), never an attempt under a key the envelope does not name.
+ */
 export async function openK(envelope: unknown, key: SwHeldKey, ad: Bytes): Promise<unknown> {
   const e = parseEnvelope(envelope);
   if (e.form !== 'k') throw new SwError('bad_envelope');
+  // a missing key stays `bad_key` (below); a key that is there but named otherwise is not this one
+  if (key && typeof key === 'object' && key.kid !== e.kid) throw new SwError('no_key');
   return openValue(await aesOpen(key?.seal, ['seal'], e.nonce, e.ct, ad));
 }
 

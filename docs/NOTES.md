@@ -2148,3 +2148,7 @@ found five blocking issues; each was checked against the code, given a regressio
   2^32 uses `./pad`'s copy of core's arithmetic (so the predicate answers for 2^32, the padding of
   2^32 - 1 bytes), and the AD input is checked as the worker's `buildAd` checks it. Regressions:
   `seal.test.ts`, "(B3)".
+- **B5, the worker's `openK` ignored the key id:** the exported helper opened a `k` envelope with
+  whatever key it was handed, so an envelope relabelled to another id still opened under the key
+  that sealed it, where `open`, the page and core answer `no_key`. `openK` now requires the key's id
+  to be the envelope's (`no_key`; a missing key stays `bad_key`). Regression: `sw.test.ts`, "(B5)".
