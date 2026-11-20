@@ -338,3 +338,21 @@ describe('answers come from the inputs the call was given', () => {
     expect(await sealRootSigCheck({ ...ROOT, signer: 'self', signing_spki: G4_SPKI, sig: otherSig })).toBe(false);
   });
 });
+
+/** A compressed P-256 point: 33 bytes where the canonical SPKI is 91 (ENCRYPTION 4.9). */
+const COMPRESSED_X1 = b64(concat(new Uint8Array([2]), unb64(X1_SPKI).slice(27, 59)));
+
+describe("the recovery secret encoder refuses in Rust's order", () => {
+  it('checks the signing key before the private half', () => {
+    // RecoverySecret::encode validates the SPKI first, so this pair is bad_point, not
+    // bad_length (the empty private half); the vector recovery_secret_bad_spki_empty_pkcs8
+    // pins the same pair through Rust
+    expect(
+      codeOf(() => recoverySecret({ account: 'acc_vayne', anchor_epoch: 5, sign_spki: COMPRESSED_X1, private_pkcs8: '' })),
+    ).toBe('bad_point');
+    // and with a canonical key the empty private half is the refusal
+    expect(
+      codeOf(() => recoverySecret({ account: 'acc_vayne', anchor_epoch: 5, sign_spki: G5_SPKI, private_pkcs8: '' })),
+    ).toBe('bad_length');
+  });
+});

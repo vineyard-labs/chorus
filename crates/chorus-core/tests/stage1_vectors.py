@@ -615,6 +615,12 @@ def build():
     put("recovery_secret_negative_epoch.json", "seal_recovery_secret",
         [js(dict(SECRET, anchor_epoch=-1))],
         "a negative anchor epoch is refused, not wrapped to 0xffffffff (ENCRYPTION 4.9)", error("bad_input"))
+    # the encoder's refusal order is Rust's `RecoverySecret::encode`: the signing key before the
+    # private half, so a compressed key and an empty PKCS#8 together are `bad_point`
+    put("recovery_secret_bad_spki_empty_pkcs8.json", "seal_recovery_secret",
+        [js(dict(SECRET, sign_spki=compressed, private_pkcs8=""))],
+        "the signing key is refused before the private half: a compressed SPKI with no PKCS#8 is "
+        "bad_point (ENCRYPTION 4.9)", error("bad_point"))
     # U+FEFF is a character, not a byte-order mark to strip: Rust's `from_utf8` keeps it, so a web
     # decoder that strips it returns another account than the one the record was made for
     bom = dict(SECRET, account="\ufeffacc_vayne")
