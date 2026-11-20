@@ -2688,3 +2688,16 @@ the measurements of both kept-seed shapes under the machine-wide lock.
   `sync::tests::noncreating_dependents_cannot_hide_their_pending_creator` - 3 000 `reaction.add`
   ahead of their `message.send`: the first pump sends nothing and remembers 2 000, the second sends
   only the message. It fails on the previous prune (the second pump sends nothing).
+
+- An unreadable stored blob answers like an absent one (review round 2, Sol-4). A proof's phase 1
+  checked `fits_uploading` against the stored file's true size, so a large private blob answered 507
+  where an absent hash answered 202: the endpoint told a caller that a private file existed and how
+  big it was before any bytes were proved. Until a proof completes, the caller's declared `total` is
+  what is charged (a proof only finishes when `total` equals the stored size, `matches`, so a small
+  lie stores nothing), and the settle re-checks the quota against the real size. The same branch now
+  also applies the open-item cap to unfinished holder rows (`MAX_OPEN_UPLOADS`, 429
+  `too_many_uploads`), as the upload path does to its rows, so proofs cannot open unbounded rows.
+  Test: `tests/operator.rs::unreadable_and_absent_blobs_have_identical_upload_responses` - the same
+  under-quota first chunk against an absent hash and Bob's private blob larger than Alice's quota:
+  identical status and offset, no complete holder, and the blob stays 404 for her; on the previous
+  code the private one answered 507 against the absent one's 202/400.

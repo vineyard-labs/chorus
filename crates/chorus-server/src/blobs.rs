@@ -819,14 +819,12 @@ fn claim_chunk(
         if r.uploader == me.account_id || holds(&conn, hash, &me.account_id)? {
             return Ok((me.account_id, Chunk::Answer(StatusCode::OK.into_response())));
         }
-        // proving it holds someone else's file makes it the caller's file too (it may then name it
-        // in its own ops), so it is charged at the stored size - at the first chunk, and again where
-        // that proof completes. The size is added on top of every upload still in progress: a
-        // reservation is bytes this account will store, so a proof must not spend them twice
-        // (D-167 finding 1).
-        // a proof makes these bytes the caller's stored copy, so it is charged at the stored size;
-        // the final settle checks it again, because two proofs may start under the same limit
-        if !crate::accounts::fits_uploading(&conn, &s.cfg, &me.account_id, r.size, None).map_err(internal)? {
+        // A proof is charged at what the caller declares until the bytes are verified: the stored
+        // file's true size must not decide this answer before it is proved, or a 507 here and a 202
+        // for an absent hash would tell the caller that a private file exists (and how big it is).
+        // The proof only finishes when `total` equals the stored size (matches), so a small lie never
+        // stores anything; the settle checks the quota again (review round 2, Sol-4).
+        if !crate::accounts::fits_uploading(&conn, &s.cfg, &me.account_id, total, None).map_err(internal)? {
             return Err(quota());
         }
         // A proof of someone else's file: the offset and how much has matched so far are the
@@ -843,6 +841,21 @@ fn claim_chunk(
         let (received, matches) = held.filter(|_| start != 0).map_or((0, true), |(r, m)| (r as u64, m));
         if start != received {
             return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
+        }
+        // the open-item cap applies to a proof's unfinished holder rows as it does to unfinished
+        // uploads: a caller cannot keep more than MAX_OPEN_UPLOADS of either kind (review round 2,
+        // Sol-4)
+        if start == 0 && held.is_none() {
+            let open: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM blob_holder WHERE account_id = ?1 AND NOT is_complete",
+                    [&me.account_id],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if open >= MAX_OPEN_UPLOADS {
+                return Err(BlobError(StatusCode::TOO_MANY_REQUESTS, "too_many_uploads"));
+            }
         }
         // one request per (hash, account) from here to the settle: two proofs writing the one holder
         // row would race (review of the D1 range, finding 3)

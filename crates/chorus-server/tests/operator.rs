@@ -477,6 +477,58 @@ async fn an_unfinished_upload_is_per_account() {
     s.state.shutdown();
 }
 
+/// Sol-4: an unreadable stored blob must answer like an absent one. The proof's phase 1 used to
+/// check the quota against the stored file's true size, so a large private file answered 507 where
+/// an absent hash answered 202 - an existence and size oracle. Until the bytes are verified, the
+/// caller's declared size is what is charged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unreadable_and_absent_blobs_have_identical_upload_responses() {
+    let s = Server::new(quota_config(0)).await;
+    let client = reqwest::Client::new();
+    let private = content(4096);
+    let private_name = hash(&private);
+    assert_eq!(upload(&client, &s.base, BOB_TOKEN, &private).await.status(), 201, "Bob stores it");
+    accounts::set_quota(&s.conn(), ALICE, Some(2048), chorus_server::now_ms()).unwrap();
+
+    let first_chunk = |name: &str| {
+        client
+            .put(format!("{}/blobs/{name}", s.base))
+            .bearer_auth(ALICE_TOKEN)
+            .header("content-range", "bytes 0-511/1024")
+            .header("content-type", "application/octet-stream")
+            .body(content(512))
+    };
+    let absent_name = hash(b"a file nobody stored, of the same declared size");
+    let absent = first_chunk(&absent_name).send().await.unwrap();
+    let absent_status = absent.status().as_u16();
+    let absent_offset = absent.headers().get("upload-offset").and_then(|v| v.to_str().ok()).map(str::to_string);
+    let unreadable = first_chunk(&private_name).send().await.unwrap();
+    let unreadable_status = unreadable.status().as_u16();
+    let unreadable_offset = unreadable.headers().get("upload-offset").and_then(|v| v.to_str().ok()).map(str::to_string);
+
+    assert_eq!(
+        (unreadable_status, unreadable_offset),
+        (absent_status, absent_offset),
+        "a private stored blob must answer exactly like an absent hash: {}",
+        unreadable.text().await.unwrap()
+    );
+    let holders: i64 = s
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM blob_holder WHERE hash = ?1 AND account_id = 'alice' AND is_complete",
+            [&private_name],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(holders, 0, "nothing was proved, so no holder");
+    assert_eq!(
+        client.get(format!("{}/blobs/{private_name}", s.base)).bearer_auth(ALICE_TOKEN).send().await.unwrap().status(),
+        404,
+        "and it stays private"
+    );
+    s.state.shutdown();
+}
+
 /// Sol-1 / GLM-1: a crash between the verified rename and the `blob` row leaves the file in place
 /// with no row. Only the account that recorded the rename may finish it; another account's stale
 /// row must not adopt a file whose bytes it never sent, in a retry or in the expiry sweep.
@@ -516,9 +568,11 @@ async fn a_crashed_promotion_can_only_grant_the_verifying_account() {
         let c = s.conn();
         (
             c.query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&name], |r| r.get(0)).unwrap(),
-            c.query_row("SELECT count(*) FROM blob_holder WHERE hash = ?1 AND account_id = 'alice'", [&name], |r| {
-                r.get(0)
-            })
+            c.query_row(
+                "SELECT count(*) FROM blob_holder WHERE hash = ?1 AND account_id = 'alice' AND is_complete",
+                [&name],
+                |r| r.get(0),
+            )
             .unwrap(),
         )
     };
@@ -675,7 +729,11 @@ async fn a_stale_upload_row_cannot_finish_a_strangers_file() {
     assert_eq!(status, 409, "{}", retry.text().await.unwrap());
     let holders: i64 = s
         .conn()
-        .query_row("SELECT count(*) FROM blob_holder WHERE hash = ?1 AND account_id = 'alice'", [&name], |r| r.get(0))
+        .query_row(
+            "SELECT count(*) FROM blob_holder WHERE hash = ?1 AND account_id = 'alice' AND is_complete",
+            [&name],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(holders, 0, "she gained no access to Bob's bytes");
     assert_eq!(
