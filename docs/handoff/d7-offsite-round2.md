@@ -125,6 +125,34 @@ room.
    wrong key, bounded memory, large slow transfers, monthly integrity distinction) and the operator
    runbook gaps in OPS.
 
+## Round 6 — Astra's second-family findings (2026-11-20 evening)
+
+Astra's review of `5ea28299..5761fb35` was **not merge** with 13 findings
+(`F:\DunBuild\revisit-scratch\reviews\d7-final-astra.md`). All thirteen were verified in the code and
+fixed, one commit each, named `Astra R6-<n>`: `396b8a51` sidecar digest recorded and checked before
+parsing; `a371e832` restore owns one private scratch (kept ciphertext handle, 0700 tree, no-replace
+publish, disarmed cleanup); `30c030e8` identity file 0600 from creation, published tree 0700;
+`c04a518a` health never echoes a pasted identity or URL secrets, validation refuses them;
+`b1b296ec` untrusted values out of diagnostics (generic parse errors, summary uses measured data);
+`4536b3b0` signed requests refuse redirects; `1d7640c8` control responses capped by bytes read;
+`f66ac922` `backup::verify_snapshot` before publication (inner manifest, database digest, every
+blob); `dd679e94` downloads stop at the advertised size, check uses the record's size; `cd77dfc0`
+progress-based reads (`ProgressPolicy`, 32 KiB/60 s) replace the total deadline, OPS states the
+minimum rate; `423ea5b1` `S3::for_each_page` and a streaming CLI list; `e703ba9f` XML-unescaped
+listing keys and tokens; `9556537a` signer refuses raw host line breaks and a non-hex prehash.
+
+Batch gate: `verify.py --changed=5761fb35` through `chorus-gate.ps1` (lane env `-e`), log
+`F:\DunBuild\revisit-scratch\d7-round6-gate.log`, **exit 0, 900 s**, tip `9556537a`. Per-commit
+targeted tests only (owner rule), each regression test seen red first; the two Unix-only mode tests
+cannot run on Windows.
+
+The round-6 report is `F:\DunBuild\revisit-scratch\d7-round6-report.md` (per finding: verification,
+commit, test). A fresh-agent handoff for this lane is `F:\DunBuild\revisit-scratch\d7-handoff.md`.
+No review was started from the lane (orchestrator schedules them); Astra's re-check is next.
+
+**Not done:** Astra's round-6 re-check and the second-family sign-off (orchestrator); the real R2
+bucket test (waits for merge and the owner's token); the Unix-only mode tests on Linux before merge.
+
 ## Round 4/5 — final state (2026-11-20 05:50)
 
 **Gated code tip `5f5a0354`; docs-only commits above it (this note included) change no code.** Tree clean. Hydrogen's focused re-reviews after round 2:
