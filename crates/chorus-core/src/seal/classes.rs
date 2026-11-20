@@ -1095,6 +1095,14 @@ fn walk_array(kind: &str, path: &Path, items: &[Value], prefs: PrefClass, out: &
     Ok(())
 }
 
+/// Mark a feed operand plain when the tables say it is plain for this kind.
+fn mark_plain_at(kind: &str, at: &Path, out: &mut Classified) -> Result<(), String> {
+    if !plain_at(kind, at.text(), PrefClass::default()) {
+        return Err(format!("{kind}: no class for payload path {}", at.text()));
+    }
+    out.mark_plain(at.text.clone(), at.segments.clone())
+}
+
 /// A `feed.set.query_ast` node (§6.7): `op` and the tree's shape are plain, and only the operand of
 /// a `text`, `tag`, `mood` or `in` node is sealed. `in:` holds a typed channel name until a device
 /// resolves it to an id (`feed.rs` strips only a leading `#`), so it is content like a `from:`
@@ -1107,14 +1115,26 @@ fn walk_query_node(kind: &str, path: &Path, value: &Value, out: &mut Classified)
     };
     let bad = |what: &str| format!("{kind}: {} is not a feed node: {what}", path.text());
     let op = node.get("op").and_then(Value::as_str).ok_or_else(|| bad("no op"))?;
-    // (operator, the keys it takes besides `op`)
-    let (word, keys): (bool, &[&str]) = match op {
-        "and" | "or" => (false, &["args"]),
-        "not" => (false, &["arg"]),
-        "from" => (false, &["from"]),
-        "since" | "until" => (false, &["at"]),
-        "text" | "tag" | "mood" | "in" => (true, &["value"]),
-        "kind" | "has" | "reply" | "fronting" => (false, &["value"]),
+    // (the operand a `value` key carries, the keys the operator takes besides `op`). `feed::Expr`
+    // decides each: a word is a string, a flag a bool, `kind`/`has` are drawn from the parser's own
+    // sets, and a time operand is an object. Checking only "string or bool" let a `reply` node carry
+    // arbitrary text through plan and check in the clear.
+    #[derive(Clone, Copy)]
+    enum Operand {
+        Word,
+        Flag,
+        Kind,
+        Has,
+    }
+    let (operand, keys): (Option<Operand>, &[&str]) = match op {
+        "and" | "or" => (None, &["args"]),
+        "not" => (None, &["arg"]),
+        "from" => (None, &["from"]),
+        "since" | "until" => (None, &["at"]),
+        "text" | "tag" | "mood" | "in" => (Some(Operand::Word), &["value"]),
+        "kind" => (Some(Operand::Kind), &["value"]),
+        "has" => (Some(Operand::Has), &["value"]),
+        "reply" | "fronting" => (Some(Operand::Flag), &["value"]),
         other => return Err(bad(&format!("unknown op {other:?}"))),
     };
     for key in node.keys() {
@@ -1132,21 +1152,38 @@ fn walk_query_node(kind: &str, path: &Path, value: &Value, out: &mut Classified)
         let at = path.child(key, Segment::Key((*key).to_string()));
         match *key {
             "value" => {
-                // the one path whose class the node's own `op` decides; a word is a string and a
-                // flag a bool, and an envelope is a sealed word (§8.3: a reader classifies a
-                // sealed op too), never a nested object
-                if !(child.is_string() || child.is_boolean() || envelope::looks_sealed(child)) {
-                    return Err(bad(&format!("{op}'s value is not a word")));
-                }
-                if word {
-                    let rule = sealed_rule(kind, at.text(), PrefClass::default())
-                        .ok_or_else(|| format!("{kind}: no class for payload path {}", at.text()))?;
-                    out.seal(at.text.clone(), at.segments.clone(), rule)?;
-                } else {
-                    if !plain_at(kind, at.text(), PrefClass::default()) {
-                        return Err(format!("{kind}: no class for payload path {}", at.text()));
+                // the one path whose class the node's own `op` decides; an envelope is a sealed
+                // word (§8.3: a reader classifies a sealed op too), never a nested object
+                match operand {
+                    Some(Operand::Word) => {
+                        if !(child.is_string() || envelope::looks_sealed(child)) {
+                            return Err(bad(&format!("{op}'s value is not a word")));
+                        }
+                        let rule = sealed_rule(kind, at.text(), PrefClass::default())
+                            .ok_or_else(|| format!("{kind}: no class for payload path {}", at.text()))?;
+                        out.seal(at.text.clone(), at.segments.clone(), rule)?;
                     }
-                    out.mark_plain(at.text.clone(), at.segments.clone())?;
+                    Some(Operand::Flag) => {
+                        if !child.is_boolean() {
+                            return Err(bad(&format!("{op}'s value is not true or false")));
+                        }
+                        mark_plain_at(kind, &at, out)?;
+                    }
+                    Some(Operand::Kind) => {
+                        let value = child.as_str().ok_or_else(|| bad("kind is not a word"))?;
+                        if !crate::feed::KINDS.contains(&value) {
+                            return Err(bad(&format!("kind is one of {}", crate::feed::KINDS.join(", "))));
+                        }
+                        mark_plain_at(kind, &at, out)?;
+                    }
+                    Some(Operand::Has) => {
+                        let value = child.as_str().ok_or_else(|| bad("has is not a word"))?;
+                        if !crate::feed::HAS.contains(&value) {
+                            return Err(bad(&format!("has is one of {}", crate::feed::HAS.join(", "))));
+                        }
+                        mark_plain_at(kind, &at, out)?;
+                    }
+                    None => return Err(bad(&format!("{op} does not take a value"))),
                 }
             }
             "args" => {
@@ -1198,8 +1235,25 @@ fn walk_query_node(kind: &str, path: &Path, value: &Value, out: &mut Classified)
                     out.mark_plain(part_at.text.clone(), part_at.segments.clone())?;
                 }
                 match reference.get("type").and_then(Value::as_str) {
-                    Some("ago") if reference.contains_key("ms") => {}
-                    Some("date") if reference.contains_key("date") => {}
+                    // `feed::TimeRef`: an age is a non-negative millisecond count, a date a string
+                    Some("ago") => {
+                        let ms = reference.get("ms").ok_or_else(|| bad("an age needs its ms"))?;
+                        if ms.as_u64().is_none() {
+                            return Err(bad("at.ms is not a whole number of milliseconds"));
+                        }
+                        if reference.contains_key("date") {
+                            return Err(bad("an age does not take a date"));
+                        }
+                    }
+                    Some("date") => {
+                        let date = reference.get("date").ok_or_else(|| bad("a date needs its date"))?;
+                        if !date.is_string() {
+                            return Err(bad("at.date is not a date"));
+                        }
+                        if reference.contains_key("ms") {
+                            return Err(bad("a date does not take an age"));
+                        }
+                    }
                     _ => return Err(bad("at.type is not ago or date")),
                 }
             }
@@ -2366,6 +2420,40 @@ mod tests {
             "note",
         );
         assert!(no_id.is_err());
+    }
+
+    /// Astra b3-10: each plain operator's operand has the domain `feed::Expr` gives it. A `reply`
+    /// flag was accepted as any string, and `kind`/`has` accepted text outside the parser's sets, so
+    /// malformed operands passed plan and check in the clear.
+    #[test]
+    fn malformed_plain_feed_operands_are_refused() {
+        let feed = |node: Value| {
+            json!({"name":"n","description":null,"query":"q","visibility":{"mode":"private"},
+                "query_ast":node})
+        };
+        let nested_flag = feed(json!({"op":"and","args":[
+            {"op":"text","value":"coping"},
+            {"op":"not","arg":{"op":"reply","value":"yes"}}]}));
+        let bad_kind = feed(json!({"op":"kind","value":"entryy"}));
+        let bad_has = feed(json!({"op":"has","value":"images"}));
+        let bad_age = feed(json!({"op":"since","at":{"type":"ago","ms":"30d"}}));
+        let bad_date = feed(json!({"op":"until","at":{"type":"date","date":5}}));
+        for payload in [nested_flag, bad_kind, bad_has, bad_age, bad_date] {
+            let err = classify("feed.set", &payload).unwrap_err();
+            assert!(!err.is_empty());
+            assert!(crate::seal::op::plan(parts("feed.set", "account:acc", None, "acc", &payload), None).is_err());
+            assert_eq!(crate::seal::op::check("feed.set", &payload), vec![(String::new(), "bad_input")]);
+        }
+        // the domains' own values still plan and classify
+        let good = feed(json!({"op":"and","args":[
+            {"op":"text","value":"coping"},
+            {"op":"kind","value":"entry"},
+            {"op":"has","value":"image"},
+            {"op":"reply","value":true},
+            {"op":"since","at":{"type":"ago","ms":86400000}},
+            {"op":"until","at":{"type":"date","date":"2026-11-01"}}]}));
+        assert!(classify("feed.set", &good).is_ok());
+        assert!(crate::seal::op::plan(parts("feed.set", "account:acc", Some("feed_1"), "acc", &good), None).is_ok());
     }
 
     #[test]
