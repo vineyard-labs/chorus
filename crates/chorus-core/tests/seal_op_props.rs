@@ -436,7 +436,7 @@ fn round_trip(kind: &str, payload: &Value) {
     let parts = OpParts { kind, scope: Some("space:s1"), entity_id: Some("ent1"), account_id: Some("acc"), payload };
     // an edit binds the creating op's values and account, not its own (§3.3)
     let created = created_for(kind);
-    let creator = created.as_ref().map(|c| Created { account_id: Some("acc_creator"), payload: c });
+    let creator = created.as_ref().map(|c| Created { account_id: "acc_creator", payload: c });
     let slots = plan(parts, creator).unwrap_or_else(|e| panic!("{kind}: plan: {e}\n{payload}"));
     let sealed = finish(kind, payload, &seal_all(&slots)).unwrap_or_else(|e| panic!("{kind}: finish: {e}"));
     let failures = check(kind, &sealed);
@@ -574,6 +574,28 @@ fn a_sealed_feed_tree_opens_at_any_depth() {
 /// helper for one-off payloads.
 fn parts_of<'a>(kind: &'a str, payload: &'a Value) -> OpParts<'a> {
     OpParts { kind, scope: Some("space:s1"), entity_id: Some("ent1"), account_id: Some("acc"), payload }
+}
+
+/// Astra b3-1 through the JSON entry point: a local op has no account until ingest stamps one, so
+/// planning it must be given the account the device knows; a missing, null or non-string one is
+/// `bad_input`, never `"account": null`.
+#[test]
+fn the_json_plan_requires_the_creating_account() {
+    let op = |account: Value| {
+        json!({"account_id": account, "entity_id":"m1", "kind":"message.send",
+            "payload":{"authors":["m1"],"channel_id":"ch1","entities":[],"text":"hi"},
+            "scope":"space:s1"})
+        .to_string()
+    };
+    let slots: Value = serde_json::from_str(&chorus_core::api::seal_op_plan(&op(json!("acc")), "").unwrap()).unwrap();
+    assert_eq!(slots[0]["bound"][0], json!(["account", "acc"]), "{slots}");
+    for account in [Value::Null, json!(""), json!({"a":1})] {
+        assert!(chorus_core::api::seal_op_plan(&op(account.clone()), "").is_err(), "{account}");
+    }
+    // a missing account_id is the same refusal
+    let mut missing: Value = serde_json::from_str(&op(json!("acc"))).unwrap();
+    missing.as_object_mut().unwrap().remove("account_id");
+    assert!(chorus_core::api::seal_op_plan(&missing.to_string(), "").is_err());
 }
 
 /// An op the operator modified: an envelope moved to another field, to another element of an array,

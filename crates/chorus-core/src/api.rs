@@ -759,17 +759,16 @@ fn op_and_payload(json: &str) -> Result<(Value, Value), String> {
 
 /// The `created` argument of plan/open: the op that created the item an edit changes, as
 /// `{"account_id": "<the creating op's account>", "payload": {…}}` (§3.3), or `None`. The account
-/// is not necessarily the editing op's; a bare payload is refused, because that would silently
-/// bind the editor's account, and so is a missing or non-string `account_id`, because 3.3's
-/// `account` is a bound value and `null` there is not the item's creator.
-fn created_op(json: &str) -> Result<Option<(Option<String>, Value)>, String> {
+/// is not necessarily the editing op's, and it is required: a bare payload, a missing, null,
+/// empty or non-string `account_id` are all refused, because 3.3's `account` is a bound value and
+/// none of those is the item's creator.
+fn created_op(json: &str) -> Result<Option<(String, Value)>, String> {
     match json.trim() {
         "" | "{}" | "null" => Ok(None),
         text => {
             let v: Value = serde_json::from_str(text).map_err(|_| bad_input())?;
             let account = match v.get("account_id") {
-                Some(Value::String(account)) => Some(account.clone()),
-                Some(Value::Null) => None,
+                Some(Value::String(account)) if !account.is_empty() => account.clone(),
                 None | Some(_) => return Err(bad_input()),
             };
             let payload = v.get("payload").cloned().ok_or_else(bad_input)?;
@@ -821,7 +820,7 @@ pub fn seal_op_plan(op_json: &str, created_json: &str) -> Result<String, String>
     let created = created_op(created_json)?;
     let creator = created
         .as_ref()
-        .map(|(account, payload)| crate::seal::classes::Created { account_id: account.as_deref(), payload });
+        .map(|(account, payload)| crate::seal::classes::Created { account_id: account.as_str(), payload });
     let parts = crate::seal::classes::OpParts {
         kind: &kind,
         scope: o.get("scope").and_then(Value::as_str),
@@ -863,7 +862,7 @@ pub fn seal_op_open(op_json: &str, created_json: &str, keys_json: &str) -> Resul
     let created = created_op(created_json)?;
     let creator = created
         .as_ref()
-        .map(|(account, payload)| crate::seal::classes::Created { account_id: account.as_deref(), payload });
+        .map(|(account, payload)| crate::seal::classes::Created { account_id: account.as_str(), payload });
     let keys: Value = serde_json::from_str(keys_json).map_err(|_| bad_input())?;
     let map = keys.as_object().ok_or_else(bad_input)?;
     let mut held: BTreeMap<String, Vec<[u8; 32]>> = BTreeMap::new();
@@ -986,7 +985,7 @@ pub fn seal_bound(op_json: &str, path: &str, created_json: &str) -> Result<Strin
     let created = created_op(created_json)?;
     let creator = created
         .as_ref()
-        .map(|(account, payload)| crate::seal::classes::Created { account_id: account.as_deref(), payload });
+        .map(|(account, payload)| crate::seal::classes::Created { account_id: account.as_str(), payload });
     let bound = crate::seal::classes::bound_values_opt(
         kind,
         o.get("account_id").and_then(Value::as_str),

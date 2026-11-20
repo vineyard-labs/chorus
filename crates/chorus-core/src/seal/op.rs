@@ -517,7 +517,7 @@ mod tests {
     #[test]
     fn an_edit_binds_the_creating_op() {
         let created = json!({"channel_id":"ch1","authors":["m1"],"attachments":["a1"],"text":"hi","entities":[]});
-        let creator = classes::Created { account_id: Some("acc"), payload: &created };
+        let creator = classes::Created { account_id: "acc", payload: &created };
         let edit = json!({"message_id":"msg1","text":"hi!","entities":[]});
         let slots = plan(parts("message.edit", "space:s1", Some("msg1"), &edit), Some(creator)).unwrap();
         let bound: Vec<&str> = slots[0].bound.iter().map(|(n, _)| n.as_str()).collect();
@@ -539,7 +539,7 @@ mod tests {
     #[test]
     fn an_edit_by_another_account_keeps_the_creators_binding() {
         let created = json!({"channel_id":"ch1","authors":["m1"],"attachments":[],"text":"hi","entities":[]});
-        let creator = classes::Created { account_id: Some("acc_creator"), payload: &created };
+        let creator = classes::Created { account_id: "acc_creator", payload: &created };
         let edit = json!({"message_id":"msg1","text":"edited by the co-owner","entities":[]});
         let editor = parts("message.edit", "space:s1", Some("msg1"), &edit);
         let slots = plan(editor, Some(creator)).unwrap();
@@ -550,7 +550,7 @@ mod tests {
         assert_eq!(opened, edit);
         // the editor's own account is not the binding: opening with the edit's account as creator
         // fails
-        let wrong = classes::Created { account_id: Some("acc"), payload: &created };
+        let wrong = classes::Created { account_id: "acc", payload: &created };
         let failures = open(sealed_parts, Some(wrong), resolve_all).unwrap_err();
         assert_eq!(failures.len(), 2);
         assert!(failures.iter().all(|(_, code)| *code == "open_failed"), "{failures:?}");
@@ -641,6 +641,53 @@ mod tests {
         let slots = plan(parts("message.send", "space:s1", Some("msg1"), &nulls), None).unwrap();
         let paths: Vec<&str> = slots.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(paths, vec!["entities", "text"]);
+    }
+
+    /// Astra b3-1: an op that binds its account can never be sealed without one. A local op carries
+    /// `account_id: None` until ingest stamps the session account (`replica.rs`), so planning it in
+    /// that state used to bind `"account": null` and the stamped op then opened under different
+    /// associated data. Planning must refuse a missing, null or empty account instead, and the
+    /// correctly attributed op must still open.
+    #[test]
+    fn local_create_binds_the_account_that_ingest_will_stamp() {
+        let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[]});
+        for account in [None, Some("")] {
+            let op = OpParts {
+                kind: "message.send",
+                scope: Some("space:s1"),
+                entity_id: Some("m1"),
+                account_id: account,
+                payload: &payload,
+            };
+            let err = plan(op, None).unwrap_err();
+            assert!(err.contains("account"), "{account:?}: {err}");
+        }
+        // with the account the device knows, the bound value is that account, and the same op opens
+        // once ingest has stamped the same one
+        let op = OpParts {
+            kind: "message.send",
+            scope: Some("space:s1"),
+            entity_id: Some("m1"),
+            account_id: Some("acc"),
+            payload: &payload,
+        };
+        let slots = plan(op, None).unwrap();
+        let text = slots.iter().find(|s| s.path == "text").unwrap();
+        assert_eq!(text.bound[0], ("account".to_string(), "\"acc\"".to_string()));
+        let sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+        let opened = open(
+            OpParts {
+                kind: "message.send",
+                scope: Some("space:s1"),
+                entity_id: Some("m1"),
+                account_id: Some("acc"),
+                payload: &sealed,
+            },
+            None,
+            resolve_all,
+        )
+        .unwrap();
+        assert_eq!(opened, payload);
     }
 
     #[test]

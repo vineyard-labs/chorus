@@ -1249,10 +1249,12 @@ pub fn coordinates(op: OpParts<'_>, path: &str) -> Result<OwnedCoordinates, Stri
 
 /// The op that created the item an edit changes (§3.3): its account id — the row's `account_id`,
 /// which is not necessarily the editing op's — and its payload, whose values the edit's envelopes
-/// bind. A caller passes it whenever it plans or opens an edit.
+/// bind. A caller passes it whenever it plans or opens an edit, and it is required there: binding
+/// the editing op's account or payload is a different associated data that no reader of the item
+/// can reproduce.
 #[derive(Clone, Copy, Debug)]
 pub struct Created<'a> {
-    pub account_id: Option<&'a str>,
+    pub account_id: &'a str,
     pub payload: &'a Value,
 }
 
@@ -1268,6 +1270,17 @@ fn binding_payload<'a>(kind: &str, payload: &'a Value, created: Option<&'a Creat
     match edits_an_item(kind) {
         true => created.map_or(payload, |c| c.payload),
         false => payload,
+    }
+}
+
+/// The `account` bound value of a table that binds one: §3.3 says it is the account id of the op
+/// that created the item, so it can never be absent or empty. A local op carries no account until
+/// ingest stamps it (`replica.rs`), so a caller that plans before that must supply the account it
+/// knows; planning without one would bind `null`, which no reader of the stamped op reproduces.
+fn bound_account(account_id: Option<&str>) -> Result<String, String> {
+    match account_id {
+        Some(account) if !account.is_empty() => Ok(super::envelope::canonical(&Value::from(account))),
+        _ => Err("this op binds its account: the creating account is required and must not be empty".to_string()),
     }
 }
 
@@ -1303,10 +1316,10 @@ pub fn bound_values_opt(
     let source = binding_payload(kind, payload, created.as_ref());
     // §3.3: "account is the account id of the op that created the item", not the edit's
     let account_id = match (edits_an_item(kind), created) {
-        (true, Some(created)) => created.account_id,
+        (true, Some(created)) => Some(created.account_id),
         _ => account_id,
     };
-    let account = account_id.map_or_else(|| "null".to_string(), |a| super::envelope::canonical(&Value::from(a)));
+    let account = bound_account(account_id)?;
     let mut bound: Vec<(String, String)> = Vec::new();
     let table = match kind {
         "card.set" => "card",
@@ -2737,13 +2750,15 @@ mod tests {
                 ("forward_snapshot.0.occurred_at".to_string(), "8".to_string()),
             ]
         );
-        // absent is null, never left out
+        // an op that binds its account can never bind `null`: a missing or empty one is refused
         let bare = json!({"text":"hi"});
-        let bound = bound_values("message.send", None, &bare, "text").unwrap();
+        assert!(bound_values("message.send", None, &bare, "text").is_err());
+        assert!(bound_values("message.send", Some(""), &bare, "text").is_err());
+        let bound = bound_values("message.send", Some("acc"), &bare, "text").unwrap();
         assert_eq!(
             bound,
             vec![
-                ("account".to_string(), "null".to_string()),
+                ("account".to_string(), "\"acc\"".to_string()),
                 ("channel_id".to_string(), "null".to_string()),
                 ("authors".to_string(), "null".to_string()),
                 ("attachments".to_string(), "null".to_string()),
@@ -2805,7 +2820,7 @@ mod tests {
     fn an_edit_binds_the_created_items_values() {
         let created = json!({"channel_id":"ch1","authors":["m1"],"attachments":["a1"],"text":"hi"});
         let edit = json!({"message_id":"msg1","text":"hi!","entities":[],"segments":[]});
-        let creator = Created { account_id: Some("acc"), payload: &created };
+        let creator = Created { account_id: "acc", payload: &created };
         let bound = bound_values_opt("message.edit", Some("acc"), &edit, "text", Some(creator)).unwrap();
         assert_eq!(
             bound,
@@ -2825,14 +2840,14 @@ mod tests {
 
         let file = json!({"blob_hash":"h1","size":12});
         let set = json!({"alt_text":"A lamp","is_spoiler":false});
-        let creator = Created { account_id: Some("acc"), payload: &file };
+        let creator = Created { account_id: "acc", payload: &file };
         let bound = bound_values_opt("attachment.set", Some("acc"), &set, "alt_text", Some(creator)).unwrap();
         assert_eq!(bound[1], ("blob_hash".to_string(), "\"h1\"".to_string()));
         assert_eq!(bound[3], ("size".to_string(), "12".to_string()));
 
         let post = json!({"authors":["m1"],"attachments":[],"text":"hi"});
         let edited = json!({"post_id":"pst1","title":"t","text":"hi again","entities":[],"tags":[]});
-        let creator = Created { account_id: Some("acc"), payload: &post };
+        let creator = Created { account_id: "acc", payload: &post };
         let bound = bound_values_opt("post.edit", Some("acc"), &edited, "title", Some(creator)).unwrap();
         assert_eq!(bound[1], ("authors".to_string(), "[\"m1\"]".to_string()));
     }
