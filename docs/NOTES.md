@@ -2140,3 +2140,11 @@ found five blocking issues; each was checked against the code, given a regressio
   change the SPKI after WebCrypto imported it and the store received bytes that were never proved.
   It now copies the three arrays before anything awaits and checks, stores and returns only the
   copies (reads go through the same function). Regression: `keyring.test.ts`, "(B2)".
+- **B3, numbers the wasm binding changed:** a `u32` parameter takes a JS number modulo 2^32 and
+  truncates a fraction, so `sealFilePlan(2 ** 32, …)` planned an empty file and `sealIsPaddedLen(2 **
+  32)` answered for 0; `JSON.stringify` turned a bound -0 into 0 and NaN, an infinity or a hole into
+  `null`. `layout.ts` now checks before the call: a file length that is not a `u32` is `bad_size`
+  (as `filePlan` and `file::plan`), an epoch or a Shamir count `bad_input`, a padding length past
+  2^32 uses `./pad`'s copy of core's arithmetic (so the predicate answers for 2^32, the padding of
+  2^32 - 1 bytes), and the AD input is checked as the worker's `buildAd` checks it. Regressions:
+  `seal.test.ts`, "(B3)".

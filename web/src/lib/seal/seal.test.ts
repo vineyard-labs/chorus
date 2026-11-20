@@ -11,7 +11,32 @@ import { loadCore } from '../core';
 import { b64, unb64 } from './bytes';
 import { chunkPlan, filePlan } from './file';
 import { isPaddedLen, pad, paddedLen, unpad } from './pad';
-import { eciesWrap, importPublicKey, sealFilePlan, sealIsPaddedLen, sealKidPublic, sealPad, sealPaddedLen, sealUnpad, verify } from './index';
+import {
+  eciesWrap,
+  importPublicKey,
+  sealAd,
+  sealFilePlan,
+  sealIsPaddedLen,
+  sealKidPublic,
+  sealPad,
+  sealPaddedLen,
+  sealShamirSplit,
+  sealSigStatement,
+  sealUnpad,
+  verify,
+} from './index';
+import type { SealAdInput } from './index';
+import { SealError } from './errors';
+
+async function codeOf(run: () => Promise<unknown>): Promise<string> {
+  try {
+    await run();
+  } catch (e) {
+    expect(e).toBeInstanceOf(SealError);
+    return (e as SealError).code;
+  }
+  throw new Error('expected a refusal, but the call succeeded');
+}
 
 beforeAll(async () => {
   await loadCore(readFileSync(fileURLToPath(new URL('../core/pkg/chorus_wasm_bg.wasm', import.meta.url))));
@@ -103,4 +128,57 @@ describe('the file plan matches the wasm layout', () => {  const prefix = unb64(
       expect(chunkPlan(mine.padded_len, prefix)).toEqual(mine);
     });
   }
+});
+
+describe('the layout wrappers refuse a number the binding would change (B3)', () => {
+  const prefix = 'BwcHBwcHBw';
+
+  it('plans no file for a length that is not a byte count, as filePlan and core refuse it', async () => {
+    for (const len of [2 ** 32, 2 ** 32 + 10, 2 ** 53, 1.5, -1, Number.NaN, Infinity]) {
+      expect(await codeOf(() => sealFilePlan(len, prefix))).toBe('bad_size');
+      expect(await codeOf(async () => filePlan(len, unb64(prefix)))).toBe('bad_size');
+    }
+  });
+
+  it('answers the padding of a length past 2^32 instead of wrapping it, and refuses a non-length', async () => {
+    // the largest padded size a 32-bit length has is 2^32, and the predicate says it is one
+    expect(await sealPaddedLen(0xffffffff)).toBe(2 ** 32);
+    expect(await sealIsPaddedLen(2 ** 32)).toBe(true);
+    expect(await sealIsPaddedLen(2 ** 32 + 1)).toBe(false);
+    // past 2^32 the answer is core's arithmetic (pad.rs pins the same numbers), never the low 32 bits
+    expect(await sealPaddedLen(2 ** 32 + 5)).toBe(paddedLen(2 ** 32 + 5));
+    expect(await sealPaddedLen(2 ** 32 + 5)).not.toBe(32);
+    for (const n of [1.5, -1, Number.NaN, Infinity, 2 ** 53]) {
+      expect(await codeOf(() => sealPaddedLen(n))).toBe('bad_input');
+      expect(await codeOf(() => sealIsPaddedLen(n))).toBe('bad_input');
+    }
+  });
+
+  it('refuses an epoch or a Shamir count that is not a 32-bit count', async () => {
+    const secret = b64(new Uint8Array(32).fill(7));
+    const random = b64(new Uint8Array(32).fill(9));
+    expect(await sealSigStatement('p', 'a', 1, '')).toBeTypeOf('string');
+    expect((await sealShamirSplit(secret, 2, 3, random)).length).toBe(3);
+    for (const bad of [2 ** 32, 2 ** 32 + 1, 1.5, -1, Number.NaN]) {
+      expect(await codeOf(() => sealSigStatement('p', 'a', bad, ''))).toBe('bad_input');
+      expect(await codeOf(() => sealShamirSplit(secret, bad, 3, random))).toBe('bad_input');
+      expect(await codeOf(() => sealShamirSplit(secret, 2, bad, random))).toBe('bad_input');
+    }
+  });
+
+  it('refuses a bound value JSON text would change on its way to core', async () => {
+    const at = { scope: 's', table: 't', row: 'r', path: 'p' };
+    expect(await sealAd({ ...at, bound: [['size', 0]] })).toBeTypeOf('string');
+    const changed: unknown[] = [-0, Number.NaN, Infinity, -Infinity, undefined, 1n, new Date(0), true, { a: 1 }, ['a', 1]];
+    for (const value of changed) {
+      const input = { ...at, bound: [['size', value]] } as unknown as SealAdInput;
+      expect(await codeOf(() => sealAd(input))).toBe('bad_input');
+    }
+    // a hole in a bound list would be `null` in JSON text
+    const holed = { ...at, bound: [['tags', ['a', , 'b']]] } as unknown as SealAdInput;
+    expect(await codeOf(() => sealAd(holed))).toBe('bad_input');
+    // and a coordinate or a pair that is not text where text belongs
+    expect(await codeOf(() => sealAd({ ...at, row: undefined } as unknown as SealAdInput))).toBe('bad_input');
+    expect(await codeOf(() => sealAd({ ...at, bound: [[undefined, 1]] } as unknown as SealAdInput))).toBe('bad_input');
+  });
 });

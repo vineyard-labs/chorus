@@ -7,12 +7,21 @@
 //
 // Each wrapper awaits `loadCore()` first: in the app the core is already loaded at start, and a
 // caller that reaches a layout before that just pays the one load.
+//
+// The arguments are checked before they cross the binding, never coerced by it: a wasm `u32`
+// parameter takes a JS number modulo 2^32 and truncates a fraction, and `JSON.stringify` turns -0
+// into 0 and NaN, an infinity, `undefined` or a hole into `null` (a valid bound value). So an epoch
+// or a count that is not a `u32` is `bad_input`, a file length that is not one is `bad_size` (as
+// `filePlan` and core's `file::plan` refuse it), a padding length past 2^32 takes `./pad`'s copy of
+// core's arithmetic, and the AD input is checked as the worker's `buildAd` checks it.
 
 import { loadCore } from '../core';
 import * as wasm from '../core/pkg/chorus_wasm.js';
-import { checkText, u32be } from './bytes';
+import { checkText } from './bytes';
 import type { EnvelopeCheck } from './envelope';
-import { toSealError } from './errors';
+import { SealError, toSealError } from './errors';
+import type { SealCode } from './errors';
+import { isPaddedLen, paddedLen } from './pad';
 
 // Each wrapper computes everything it hands to wasm *before* `call`; a closure that reads the
 // caller's object would read it after `await loadCore()` yields (F4 A1).
@@ -27,8 +36,66 @@ async function call<T>(fn: () => string, parse: (text: string) => T): Promise<T>
 
 const json = <T>(text: string): T => JSON.parse(text) as T;
 
+const U32_MAX = 0xffffffff;
+
+/** `n` when it is an integer a wasm `u32` parameter carries unchanged, or `code`. */
+function u32(n: unknown, code: SealCode = 'bad_input'): number {
+  if (typeof n !== 'number' || !Number.isInteger(n) || n < 0 || n > U32_MAX) throw new SealError(code);
+  return n;
+}
+
+/** `n` when it is a length: a non-negative safe integer, or `bad_input`. */
+function length(n: unknown): number {
+  if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) throw new SealError('bad_input');
+  return n;
+}
+
+/** A string (one with a lone surrogate reaches core as a JSON escape, which core refuses). */
+function adText(value: unknown): string {
+  if (typeof value !== 'string') throw new SealError('bad_input');
+  return value;
+}
+
+/**
+ * A bound value that `JSON.stringify` carries unchanged and core can take: `null`, a string, a
+ * safe integer that is not -0, or a list of strings with no holes. Anything else is `bad_input`
+ * here, as core's `ad::bound_text` and the worker's `boundText` refuse it, rather than whatever
+ * value its JSON text would become.
+ */
+function boundValue(value: unknown): BoundValue {
+  if (value === null || typeof value === 'string') return value;
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || Object.is(value, -0)) throw new SealError('bad_input');
+    return value;
+  }
+  if (Array.isArray(value)) {
+    const out: string[] = [];
+    // an index loop: a hole is not a string (and JSON text would make it `null`)
+    for (let i = 0; i < value.length; i++) out.push(adText(value[i]));
+    return out;
+  }
+  throw new SealError('bad_input');
+}
+
+/** The AD input as plain data whose JSON text is exactly what was checked. */
+function adInput(input: SealAdInput): SealAdInput {
+  if (!input || typeof input !== 'object') throw new SealError('bad_input');
+  const { scope, table, row, path, bound } = input;
+  const out: SealAdInput = { scope: adText(scope), table: adText(table), row: adText(row), path: adText(path) };
+  if (bound === undefined || bound === null) return out;
+  if (!Array.isArray(bound)) throw new SealError('bad_input');
+  const pairs: [string, BoundValue][] = [];
+  for (let i = 0; i < bound.length; i++) {
+    const pair: unknown = bound[i];
+    if (!Array.isArray(pair) || pair.length !== 2) throw new SealError('bad_input');
+    pairs.push([adText(pair[0]), boundValue(pair[1])]);
+  }
+  out.bound = pairs;
+  return out;
+}
+
 /** A bound value of §3.3: a string, an integer, a list of strings, or `null` when absent. */
-export type BoundValue = string | number | boolean | null | BoundValue[];
+export type BoundValue = string | number | null | string[];
 
 export interface SealAdInput {
   scope: string;
@@ -39,16 +106,29 @@ export interface SealAdInput {
   bound?: [string, BoundValue][] | null;
 }
 
-/** The padded length of a plaintext of `len` bytes (§3.4). */
+/**
+ * The padded length of a plaintext of `len` bytes (§3.4). A length past 2^32 does not fit the
+ * binding's `u32`, so it takes `./pad`'s arithmetic, which is core's (`pad.rs` and `seal.test.ts`
+ * pin the same numbers above 2^32); `bad_size` when the answer is not a safe integer.
+ */
 export async function sealPaddedLen(len: number): Promise<number> {
-  u32be(len);
-  return call(() => wasm.sealPaddedLen(len), json<number>);
+  const n = length(len);
+  if (n > U32_MAX) {
+    const padded = paddedLen(n);
+    if (!Number.isSafeInteger(padded)) throw new SealError('bad_size');
+    return padded;
+  }
+  return call(() => wasm.sealPaddedLen(n), json<number>);
 }
 
-/** Whether `n` is a length padding can produce (§3.4). */
+/**
+ * Whether `n` is a length padding can produce (§3.4). It answers for every length
+ * `sealPaddedLen` can give, 2^32 included (the padding of 2^32 - 1 bytes), with the same split.
+ */
 export async function sealIsPaddedLen(n: number): Promise<boolean> {
-  u32be(n);
-  return call(() => wasm.sealIsPaddedLen(n), json<boolean>);
+  const checked = length(n);
+  if (checked > U32_MAX) return isPaddedLen(checked);
+  return call(() => wasm.sealIsPaddedLen(checked), json<boolean>);
 }
 
 /** Padded bytes, base64url in and out: the plaintext, `0x80`, then `0x00` (§3.4). */
@@ -63,7 +143,7 @@ export async function sealUnpad(paddedB64: string): Promise<string> {
 
 /** The associated data of §3.3, base64url: each bound value taken as its canonical JSON text. */
 export async function sealAd(input: SealAdInput): Promise<string> {
-  const text = JSON.stringify(input);
+  const text = JSON.stringify(adInput(input));
   return call(() => wasm.sealAd(text), json<string>);
 }
 
@@ -93,8 +173,8 @@ export async function sealMacStatement(purpose: string, account: string, fieldsB
 export async function sealSigStatement(purpose: string, account: string, e: number, fieldsB64: string): Promise<string> {
   checkText(purpose);
   checkText(account);
-  u32be(e);
-  return call(() => wasm.sealSigStatement(purpose, account, e, fieldsB64), json<string>);
+  const epoch = u32(e);
+  return call(() => wasm.sealSigStatement(purpose, account, epoch, fieldsB64), json<string>);
 }
 
 /** `kid(Q)` = the first 16 bytes of SHA-256(SPKI) (§4.9). */
@@ -104,9 +184,8 @@ export async function sealKidPublic(spkiB64: string): Promise<string> {
 
 /** Shamir's split of a 32-byte secret into `n` shares, any `t` of which recover it (§4.9). */
 export async function sealShamirSplit(secretB64: string, t: number, n: number, randomB64: string): Promise<string[]> {
-  u32be(t);
-  u32be(n);
-  return call(() => wasm.sealShamirSplit(secretB64, t, n, randomB64), json<string[]>);
+  const [threshold, count] = [u32(t), u32(n)];
+  return call(() => wasm.sealShamirSplit(secretB64, threshold, count, randomB64), json<string[]>);
 }
 
 /** Shamir's combine over exactly the shares given (§4.9). */
@@ -129,10 +208,14 @@ export interface SealFilePlan {
   chunks: SealFilePlanChunk[];
 }
 
-/** The chunk plan of a plain file of `len` bytes with a 7-byte prefix (§3.6). */
+/**
+ * The chunk plan of a plain file of `len` bytes with a 7-byte prefix (§3.6). A length that is not a
+ * byte count, or one past 2^32 (whose padding is over the 4 GiB cap), is `bad_size`, as `filePlan`
+ * and core's `file::plan` answer.
+ */
 export async function sealFilePlan(len: number, prefixB64: string): Promise<SealFilePlan> {
-  u32be(len);
-  return call(() => wasm.sealFilePlan(len, prefixB64), json<SealFilePlan>);
+  const n = u32(len, 'bad_size');
+  return call(() => wasm.sealFilePlan(n, prefixB64), json<SealFilePlan>);
 }
 
 /** One sealed path of a kind and the rule that names its key (§2.1). */
