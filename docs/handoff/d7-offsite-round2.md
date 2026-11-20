@@ -164,13 +164,17 @@ state file; restore space).
 
 **Not done, and the order to do it in:**
 
-1. `rest_fuzz` seed `10098152358324360321` (pre-existing, reproduced at `5ea28299`): account B's own
-   `POST /api/v1/spaces` adds `space:<new>` to B's `scope_access`, and `b_rows` is compared once
-   across the whole mixed run. Fix: check B's rows around **A's** requests only (B's own requests
-   refresh the baseline), keep `leaks`/`b_ids`/the world as they are; separate gated commit and its
-   own Hydrogen review. Not started (time).
+1. ~~`rest_fuzz` seed `10098152358324360321`~~ - **done in `3bcf38bf`** (2026-11-20 evening):
+   the whole-run before/after comparison counted B's own `POST /api/v1/spaces` (which grants B
+   `space:<new>`) as an A change. The test now snapshots B's rows around each A-issued request only;
+   B's own requests are not bracketed, and a change is attributed to the request that made it.
+   Reproduced red with the recorded seed, forced the guard on for every caller once to prove the
+   sweep still fires (it reported `POST /api/v1/spaces?... as B`), restored it, and the recorded seed
+   plus six others pass. The server was not at fault and is unchanged. Gate:
+   `F:\DunBuild\revisit-scratch\d7-restfuzz-gate.log`, exit 0, 604 s.
 2. A second review family for the offsite work is still owed before integration (Hydrogen alone does
-   not authorise it).
+   not authorise it). Astra's review of `5ea28299..5761fb35` is running; findings may land on this
+   branch on top.
 3. Merge order and the D-165/§Versions entries remain the orchestrator's job.
 
 
