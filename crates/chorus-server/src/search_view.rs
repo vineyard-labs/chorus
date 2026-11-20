@@ -159,7 +159,8 @@ impl<'a> CurrentView<'a> {
                     // only the kept-chat question: whether the channel is archived (or its parent
                     // message deleted) is the caller's own check, and the REST callers have already
                     // made it (`channel_space`, `readable()`, the channel list's SQL)
-                    "SELECT c.kind,c.parent_message_id,c.member_ids,s.kind FROM channel c JOIN space s ON s.id=c.space_id
+                    "SELECT c.kind,c.parent_message_id,c.member_ids,coalesce(s.kind,'') FROM channel c
+                     JOIN space s ON s.id=c.space_id
                      WHERE c.id=?1 AND c.deleted_at IS NULL AND s.deleted_at IS NULL",
                     [&channel],
                     |r| {

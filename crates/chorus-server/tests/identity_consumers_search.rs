@@ -568,3 +568,18 @@ fn messages_send_returns_none_for_a_hidden_kept_chat() {
     assert!(sent.unwrap().is_none(), "send-as a listed member is hidden too");
     assert_eq!(count(&c), before, "still nothing written");
 }
+
+/// D9 r2 (item 6): `GET /channels/{id}/reads` answers nothing for a hidden kept chat, like every
+/// other read of it. A 200 there (with the peer's account, the caller's message ids and times) is
+/// an existence oracle for a chat the channel list and the message reads already 404.
+#[test]
+fn reads_of_a_hidden_kept_chat_answer_nothing() {
+    let mut c = chat();
+    let p = Principal::owner(&c.a);
+    assert!(
+        chorus_server::receipts::reads(&c.w.c, &p, &c.chat).unwrap().is_none(),
+        "no reads for a chat the front cannot see"
+    );
+    c.w.legacy_switch(&c.a, json!([entry("front", &c.kai)]));
+    assert!(chorus_server::receipts::reads(&c.w.c, &p, &c.chat).unwrap().is_some(), "fronting Kai answers again");
+}
