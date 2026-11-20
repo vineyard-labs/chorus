@@ -326,6 +326,36 @@ describe('a record that is not a held key is never stored or returned', () => {
     expect(await open({ envelope, keys: [stored!.key], ad })).toBe('one read');
   });
 
+  it('keeps the device bytes it checked, even when the caller changes them while it checks (B2)', async () => {
+    const keyring = await openKeyring(memoryBackend());
+    const a = { exchange: await generateExchangeKey(), signing: await generateSigningKey() };
+    const b = { exchange: await generateExchangeKey(), signing: await generateSigningKey() };
+    const original = a.exchange.spki.slice();
+    // the write's checks are asynchronous: change A's SPKI to B's while they run
+    const pending = keyring.putDevice(a);
+    a.exchange.spki.set(b.exchange.spki);
+    await pending;
+    const stored = await keyring.getDevice();
+    expect(stored).toBeDefined();
+    expect(stored!.exchange.spki).toEqual(original);
+    // what the keyring returns is its own copy: changing it changes nothing stored
+    stored!.exchange.spki.set(b.exchange.spki);
+    stored!.exchange.publicPoint.fill(0);
+    stored!.signing.spki.fill(0);
+    expect((await keyring.getDevice())!.exchange.spki).toEqual(original);
+
+    // the same in the validator every read goes through: a record that changes while it is checked
+    // is not handed back mixed
+    const c = { exchange: await generateExchangeKey(), signing: await generateSigningKey() };
+    const cSpki = c.exchange.spki.slice();
+    const reading = deviceRecords(c);
+    c.exchange.spki.set(b.exchange.spki);
+    const read = await reading;
+    expect(read).toBeDefined();
+    expect(read!.exchange.spki).toEqual(cSpki);
+    expect(read!.exchange.spki).not.toBe(c.exchange.spki);
+  });
+
   it('reads a device record once, so a getter cannot swap the SPKI after it is checked', async () => {
     const keyring = await openKeyring(memoryBackend());
     const real = { exchange: await generateExchangeKey(), signing: await generateSigningKey() };

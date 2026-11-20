@@ -2135,3 +2135,8 @@ found five blocking issues; each was checked against the code, given a regressio
   §4.10); `seal`, `sealMulti`, `open`, `wrap`, `unwrap` and `unwrapSecret` take only an issued key
   (`bad_key`) and the keyring's `putKey` only an issued key (`bad_input`). Regressions:
   `handles.test.ts` and `keyring.test.ts`, "(B1)".
+- **B2, device bytes changed during the check:** `deviceRecords` kept references to the caller's
+  three public byte arrays across the asynchronous ECDH and signature proofs, so a caller could
+  change the SPKI after WebCrypto imported it and the store received bytes that were never proved.
+  It now copies the three arrays before anything awaits and checks, stores and returns only the
+  copies (reads go through the same function). Regression: `keyring.test.ts`, "(B2)".

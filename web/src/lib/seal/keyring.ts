@@ -173,10 +173,21 @@ function isPrivateKey(value: unknown, name: 'ECDH' | 'ECDSA', usage: KeyUsage): 
   return value.extractable === false && value.usages.includes(usage);
 }
 
-/** A byte string of exactly `length` bytes, the first of which is `first` when given. */
-function isBytes(value: unknown, length: number, first?: number): value is Bytes {
-  if (!(value instanceof Uint8Array) || value.length !== length) return false;
-  return first === undefined || value[0] === first;
+/**
+ * A fresh copy of a byte string of exactly `length` bytes, the first of which is `first` when given,
+ * or `undefined`. The copy is taken before the checks, so the bytes checked are the bytes returned.
+ */
+function snapshot(value: unknown, length: number, first?: number): Bytes | undefined {
+  if (!(value instanceof Uint8Array)) return undefined;
+  let copy: Bytes;
+  try {
+    // the array's own bytes (not a `length` an object may override); a detached buffer throws
+    copy = new Uint8Array(value);
+  } catch {
+    return undefined;
+  }
+  if (copy.length !== length) return undefined;
+  return first === undefined || copy[0] === first ? copy : undefined;
 }
 
 /**
@@ -190,6 +201,10 @@ function isBytes(value: unknown, length: number, first?: number): value is Bytes
  * sides), and the signing private key must verify under the signing SPKI. None of that exports a
  * private key. A record that fails any of it is not usable, so it is a cache miss (§4.10) rather
  * than a device whose seals and signatures fail later.
+ *
+ * The three public byte strings are copied before the first check that awaits, and only the copies
+ * are checked, stored and returned: the caller's arrays (or the store's) can change while the
+ * checks run, and the record must be the bytes that were proved, not whatever they hold afterwards.
  */
 export async function deviceRecords(value: unknown): Promise<DeviceRecords | undefined> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
@@ -204,16 +219,16 @@ export async function deviceRecords(value: unknown): Promise<DeviceRecords | und
   const signingPrivate = signing.privateKey;
   const signingSpki = signing.spki;
   if (!isPrivateKey(exchangePrivate, 'ECDH', 'deriveBits')) return undefined;
-  if (!isBytes(exchangePoint, 65, 0x04)) return undefined;
-  if (!isBytes(exchangeSpki, 91)) return undefined;
   if (!isPrivateKey(signingPrivate, 'ECDSA', 'sign')) return undefined;
-  if (!isBytes(signingSpki, 91)) return undefined;
-  if (!(await halvesBelong(exchangePrivate, exchangePoint, exchangeSpki, signingPrivate, signingSpki))) {
-    return undefined;
-  }
+  // the bytes once, synchronously, before anything awaits: these copies are what is proved and kept
+  const point = snapshot(exchangePoint, 65, 0x04);
+  const spki = snapshot(exchangeSpki, 91);
+  const signingKey = snapshot(signingSpki, 91);
+  if (!point || !spki || !signingKey) return undefined;
+  if (!(await halvesBelong(exchangePrivate, point, spki, signingPrivate, signingKey))) return undefined;
   return {
-    exchange: { privateKey: exchangePrivate, publicPoint: exchangePoint, spki: exchangeSpki },
-    signing: { privateKey: signingPrivate, spki: signingSpki },
+    exchange: { privateKey: exchangePrivate, publicPoint: point, spki },
+    signing: { privateKey: signingPrivate, spki: signingKey },
   };
 }
 
@@ -223,8 +238,8 @@ const DEVICE_PROOF = new TextEncoder().encode('chorus-device-key/1');
 /**
  * Whether each public half is a canonical SPKI on P-256 and belongs to the private half beside it.
  * Nothing here reads a private key: the exchange halves are matched by ECDH (both sides of a fresh
- * pair must agree) and the signing halves by a signature that must verify. The values are the ones
- * `deviceRecords` already read once, not the caller's object.
+ * pair must agree) and the signing halves by a signature that must verify. The values are the
+ * copies `deviceRecords` took, not the caller's object or its arrays.
  */
 async function halvesBelong(
   exchangePrivate: CryptoKey,
