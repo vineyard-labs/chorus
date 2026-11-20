@@ -180,12 +180,7 @@ impl<'a> CurrentView<'a> {
                     Err(_) => return Ok(false),
                 },
             };
-            let verdict = kept_chat_rule(self.conn, &self.p.account_id, &kind, &space_kind, &listed, &self.front)?;
-            eprintln!(
-                "KCV channel={channel} kind={kind} space={space_kind} listed={listed:?} front={:?} rule={verdict}",
-                self.front
-            );
-            if !verdict {
+            if !kept_chat_rule(self.conn, &self.p.account_id, &kind, &space_kind, &listed, &self.front)? {
                 return Ok(false);
             }
             // A thread is as private as the message it hangs under: check that message's channel
