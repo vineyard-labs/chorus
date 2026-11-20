@@ -54,9 +54,12 @@ pub fn decode_code(typed: &str) -> Result<[u8; 10]> {
     Ok(a)
 }
 
-/// Whether a typed code is the expected one.
+/// Whether a typed code is the expected one. The comparison is over all ten bytes with no early
+/// exit: `expected` is the code's secret `a`, and a byte-at-a-time `==` would let a guess learn how
+/// many leading bytes it already has (F3 H4). Rust gives `[u8; 10] ==` no constant-time contract,
+/// so the ten XORs are explicit, as `mac_verify` does for a tag.
 pub fn code_matches(typed: &str, expected: &[u8; 10]) -> bool {
-    decode_code(typed).is_ok_and(|b| &b == expected)
+    decode_code(typed).is_ok_and(|b| b.iter().zip(expected.iter()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0)
 }
 
 /// `SHA-512(label 0x00 lp(part₁) …)[0..60]` as 12 groups of 5 digits: group i =
@@ -182,6 +185,24 @@ mod tests {
         let fp = fingerprint("chorus-fingerprint/1", &[b"a", &[1; 91]]).unwrap();
         assert_eq!(fp.len(), 12);
         assert!(fp.iter().all(|g| g.len() == 5 && g.bytes().all(|b| b.is_ascii_digit())));
+    }
+
+    #[test]
+    fn a_comparison_code_is_matched_over_every_byte() {
+        // The comparison is constant-time (all ten XORs accumulate, no early exit); what a test can
+        // pin is that the answer is right for every position: one changed byte anywhere is another
+        // code, and a text that is not a code at all is no match.
+        let a: [u8; 10] = core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
+        let text = group4(&crockford(&a));
+        assert!(code_matches(&text, &a));
+        for i in 0..10 {
+            let mut b = a;
+            b[i] ^= 0x01;
+            assert!(!code_matches(&text, &b), "byte {i} must matter");
+        }
+        // a person's typing is still accepted
+        assert!(code_matches(&text.to_lowercase().replace('-', " "), &a));
+        assert!(!code_matches("not a code", &a));
     }
 
     #[test]
