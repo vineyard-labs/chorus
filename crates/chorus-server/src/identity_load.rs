@@ -98,8 +98,10 @@ pub fn load(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Loaded>
             if key == "chat.hide_private" {
                 prefs.hide_private = value.as_bool() != Some(false);
             } else if key == "identity.fronting_layers" {
-                prefs.fronting_layers =
-                    value.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+                // Parse exactly as core does: null or absent is unset, and a value with a non-string
+                // element is not a list of layer ids (core rejects the whole pref; the loader's
+                // fallback to the default is the same conservative reading).
+                prefs.fronting_layers = serde_json::from_value(value).unwrap_or_default();
             } else if key == "identity.limit" {
                 limit = value.as_u64().map(|n| n.clamp(1, 32) as u8).unwrap_or(DEFAULT_LIMIT);
             } else if let Some(member) = key.strip_prefix("member_subsystem:") {
