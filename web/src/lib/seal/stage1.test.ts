@@ -318,3 +318,23 @@ describe('the statement builders whose barrel entry points are wasm', () => {
     );
   });
 });
+
+/**
+ * A caller's object belongs to the caller: everything that decides an answer is read before the
+ * first wait, so reusing the object while a key import is pending cannot change the answer for
+ * the statement already built (F3 A1). A signature by G4 over ROOT's root-self statement is a
+ * valid signature, but not by the key ROOT names.
+ */
+describe('answers come from the inputs the call was given', () => {
+  const otherSig = 'hWYoJZg0p6aKfwCvN8Wi_MwV1atwcxsEnNQW2D_-yVlGWUsSi2BHz0F4zgXp8Q6-Bk_D3ThoJ699miVV1zWRxQ';
+
+  it('keeps the self-key decision when the caller rewrites its object mid-import', async () => {
+    const input = { ...ROOT, signer: 'self' as const, signing_spki: G4_SPKI, sig: otherSig };
+    const pending = sealRootSigCheck(input);
+    // the caller reuses its object: it now claims the signature is by its own key
+    input.sign_spki = G4_SPKI;
+    expect(await pending).toBe(false);
+    // and without the rewrite the same call is false as well
+    expect(await sealRootSigCheck({ ...ROOT, signer: 'self', signing_spki: G4_SPKI, sig: otherSig })).toBe(false);
+  });
+});

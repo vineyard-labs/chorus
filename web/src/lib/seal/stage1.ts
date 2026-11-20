@@ -324,14 +324,18 @@ export async function sealRootSigCheck(
 ): Promise<boolean> {
   const { purpose, e } = signerPurpose(o.signer, o.epoch);
   const statement = sigStatement(purpose, o.account, e, rootFields(o));
+  // everything the answer depends on is read before the first `await`: the caller may reuse its
+  // object while a key import is pending, and that must not change the answer for this statement
+  const signingSpki = o.signing_spki;
+  // §4.7: `self` is a signature by the record's own signing key, so another key — however valid
+  // its signature — is not this root's `self`
+  const otherKey = o.signer === 'self' && signingSpki !== o.sign_spki;
   // one refusal order, as Rust's `sig_verifies`: the statement, then the signature's own shape,
   // then the key (canonical, and importable — so a point off the curve is `bad_point`), and only
   // then the `self` rule. A malformed signature or key is never answered `false`.
   const sig = signatureShape(unb64(o.sig));
-  const key = await importSigningPublic(canonicalSpki(unb64(o.signing_spki)));
-  // §4.7: `self` is a signature by the record's own signing key, so another key — however valid
-  // its signature — is not this root's `self`
-  if (o.signer === 'self' && o.signing_spki !== o.sign_spki) return false;
+  const key = await importSigningPublic(canonicalSpki(unb64(signingSpki)));
+  if (otherKey) return false;
   return verifyWith(key, statement, sig);
 }
 
