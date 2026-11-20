@@ -24,6 +24,10 @@ pub struct Fronts {
     pub fronts: BTreeMap<String, ResolvedFront>,
     /// The `access` purpose pool per front (§1.4), in the front's entry order.
     pub access: BTreeMap<String, Vec<Presence>>,
+    /// The account's fronting layers after D-260's check: the pref's ids that name a layer the
+    /// account has (or one of the three built-in levels). An unknown id selects nobody (§1.4), so
+    /// stage 3's `Counted.fronting` reads this filtered list, not the raw pref.
+    pub fronting_layers: Vec<String>,
     /// The fronts whose authorship layers are unconfigured (`authorship_layers: None`). Today's
     /// default speaker prefers the `front` layer for such a front and the listed order for a
     /// configured one (D-080, `speaker::default_speaker`), and only the front system knows which it
@@ -47,6 +51,12 @@ pub fn resolve(
     _limit: u8,
     fronting: &[String],
 ) -> Settle<Fronts> {
+    // §1.4/D-260: an unknown layer id is stored for offline use and selects nobody; the three
+    // built-in levels are always defined, a custom one only through the account's layer registry
+    // (and only while it is not deleted).
+    let mut known: BTreeSet<String> = ["front", "cocon", "present"].iter().map(|l| (*l).to_string()).collect();
+    known.extend(system.layers.iter().filter(|(_, l)| !l.deleted).map(|(id, _)| id.clone()));
+    let fronting: Vec<String> = fronting.iter().filter(|l| known.contains(*l)).cloned().collect();
     let mut fronts = system.resolve();
     let mut access = BTreeMap::new();
     let mut authorship_layers_unset = BTreeSet::new();
@@ -56,15 +66,15 @@ pub fn resolve(
         // instead of the hard-coded Fronting and Co-conscious, so "only while fronting" alerts
         // follow the same setting as the fronting list.
         if matches!(front.and_then(|f| f.purpose_layers.get("chat_alerts")), None | Some(None)) {
-            let entries = selected_entries(resolved, fronting);
+            let entries = selected_entries(resolved, &fronting);
             resolved.purpose_candidates.insert("chat_alerts".into(), entries);
         }
-        access.insert(id.clone(), access_entries(front, resolved, fronting));
+        access.insert(id.clone(), access_entries(front, resolved, &fronting));
         if front.is_none_or(|front| front.authorship_layers.is_none()) {
             authorship_layers_unset.insert(id.clone());
         }
     }
-    Settle::settled(Fronts { fronts, access, authorship_layers_unset })
+    Settle::settled(Fronts { fronts, access, fronting_layers: fronting, authorship_layers_unset })
 }
 
 /// An unavailable or deleted front supplies no candidates, as it supplies none today; otherwise the

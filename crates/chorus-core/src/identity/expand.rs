@@ -126,7 +126,7 @@ pub fn counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted> {
     let _ = front;
     let access_entries = fronts.access.get(body).map(Vec::as_slice).unwrap_or(&[]);
     let here = seeds(access_entries, body);
-    let fronting_layers = cfg.prefs.fronting_layers();
+    let fronting_layers = fronts.fronting_layers.clone();
     let fronting_entries: Vec<Presence> = fronts
         .fronts
         .get(body)

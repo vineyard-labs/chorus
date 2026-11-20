@@ -3,23 +3,57 @@
   "cases": [
     {
       "name": "a fronting-layers pref narrows access, chat_alerts and the fronting pool",
-      "why": "D-260/§1.4: Fronting and Co-conscious are only the default; the pref `[\"front\", \"quiet\"]` selects `front` and `quiet` for both pools and for `fronting`, while `mentions`, `reading` and `authorship` keep their own defaults",
+      "why": "D-260/§1.4: Fronting and Co-conscious are only the default; the pref [\"front\", \"quiet\"] selects `front` and the account's defined `quiet` layer for both pools and for `fronting`, while `mentions`, `reading` and `authorship` keep their own defaults",
       "config": {
         "account_id": "acct",
-        "members": { "a": { "id": "a" }, "b": { "id": "b" }, "c": { "id": "c" } },
-        "prefs": { "fronting_layers": ["front", "quiet"] }
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "prefs": {
+          "fronting_layers": [
+            "front",
+            "quiet"
+          ]
+        }
       },
       "at": 100,
       "presence": {
-        "layers": {},
+        "layers": {
+          "quiet": {
+            "id": "quiet",
+            "name": "Quiet",
+            "level": 10,
+            "deleted": false
+          }
+        },
         "fronts": {
           "acct": {
             "id": "acct",
             "name": "Body",
             "own": [
-              { "subject_type": "member", "subject_id": "a", "layer_id": "front" },
-              { "subject_type": "member", "subject_id": "b", "layer_id": "cocon" },
-              { "subject_type": "member", "subject_id": "c", "layer_id": "quiet" }
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              },
+              {
+                "subject_type": "member",
+                "subject_id": "b",
+                "layer_id": "cocon"
+              },
+              {
+                "subject_type": "member",
+                "subject_id": "c",
+                "layer_id": "quiet"
+              }
             ],
             "authorship_layers": null,
             "notification_layers": null
@@ -30,44 +64,294 @@
       "expect": {
         "counted": {
           "here": [
-            { "member": "a", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] },
-            { "member": "c", "layers": ["quiet"], "why": [{ "here": { "front": "acct", "layers": ["quiet"] } }] }
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "member": "c",
+              "layers": [
+                "quiet"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "quiet"
+                    ]
+                  }
+                }
+              ]
+            }
           ],
           "fronting": [
-            { "member": "a", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] },
-            { "member": "c", "layers": ["quiet"], "why": [{ "here": { "front": "acct", "layers": ["quiet"] } }] }
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "member": "c",
+              "layers": [
+                "quiet"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "quiet"
+                    ]
+                  }
+                }
+              ]
+            }
           ],
           "shown": [
-            { "member": "a", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] },
-            { "member": "c", "layers": ["quiet"], "why": [{ "here": { "front": "acct", "layers": ["quiet"] } }] }
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "member": "c",
+              "layers": [
+                "quiet"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "quiet"
+                    ]
+                  }
+                }
+              ]
+            }
           ],
           "present": {
             "acct": {
               "access": [
-                { "member": "a", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] },
-                { "member": "c", "layers": ["quiet"], "why": [{ "here": { "front": "acct", "layers": ["quiet"] } }] }
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                },
+                {
+                  "member": "c",
+                  "layers": [
+                    "quiet"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "quiet"
+                        ]
+                      }
+                    }
+                  ]
+                }
               ],
               "authorship": [
-                { "member": "a", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] },
-                { "member": "b", "layers": ["cocon"], "why": [{ "here": { "front": "acct", "layers": ["cocon"] } }] }
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                },
+                {
+                  "member": "b",
+                  "layers": [
+                    "cocon"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "cocon"
+                        ]
+                      }
+                    }
+                  ]
+                }
               ],
               "chat_alerts": [
-                { "member": "a", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] },
-                { "member": "c", "layers": ["quiet"], "why": [{ "here": { "front": "acct", "layers": ["quiet"] } }] }
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                },
+                {
+                  "member": "c",
+                  "layers": [
+                    "quiet"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "quiet"
+                        ]
+                      }
+                    }
+                  ]
+                }
               ],
               "mentions": [
-                { "member": "a", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] },
-                { "member": "b", "layers": ["cocon"], "why": [{ "here": { "front": "acct", "layers": ["cocon"] } }] }
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                },
+                {
+                  "member": "b",
+                  "layers": [
+                    "cocon"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "cocon"
+                        ]
+                      }
+                    }
+                  ]
+                }
               ],
               "reading": [
-                { "member": "a", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] },
-                { "member": "b", "layers": ["cocon"], "why": [{ "here": { "front": "acct", "layers": ["cocon"] } }] }
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                },
+                {
+                  "member": "b",
+                  "layers": [
+                    "cocon"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "cocon"
+                        ]
+                      }
+                    }
+                  ]
+                }
               ]
             }
           },
-          "authorship_layers_unset": ["acct"]
+          "authorship_layers_unset": [
+            "acct"
+          ]
         },
-        "queries": [{ "call": "profile_posts", "member": "a", "expect": ["a"] }]
+        "queries": [
+          {
+            "call": "profile_posts",
+            "member": "a",
+            "expect": [
+              "a"
+            ]
+          }
+        ]
       }
     },
     {
@@ -75,8 +359,23 @@
       "why": "D-260: only a missing or null `purpose_layers.access` takes the pref; an explicit selection is unchanged",
       "config": {
         "account_id": "acct",
-        "members": { "a": { "id": "a" }, "b": { "id": "b" }, "c": { "id": "c" } },
-        "prefs": { "fronting_layers": ["front", "quiet"] }
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "prefs": {
+          "fronting_layers": [
+            "front",
+            "quiet"
+          ]
+        }
       },
       "at": 100,
       "presence": {
@@ -86,44 +385,526 @@
             "id": "acct",
             "name": "Body",
             "own": [
-              { "subject_type": "member", "subject_id": "a", "layer_id": "front" },
-              { "subject_type": "member", "subject_id": "b", "layer_id": "cocon" },
-              { "subject_type": "member", "subject_id": "c", "layer_id": "present" }
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              },
+              {
+                "subject_type": "member",
+                "subject_id": "b",
+                "layer_id": "cocon"
+              },
+              {
+                "subject_type": "member",
+                "subject_id": "c",
+                "layer_id": "present"
+              }
             ],
             "authorship_layers": null,
             "notification_layers": null,
-            "purpose_layers": { "access": ["present"] }
+            "purpose_layers": {
+              "access": [
+                "present"
+              ]
+            }
           }
         }
       },
       "chats": {},
       "expect": {
         "counted": {
-          "here": [{ "member": "c", "layers": ["present"], "why": [{ "here": { "front": "acct", "layers": ["present"] } }] }],
-          "fronting": [{ "member": "a", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
-          "shown": [{ "member": "c", "layers": ["present"], "why": [{ "here": { "front": "acct", "layers": ["present"] } }] }],
+          "here": [
+            {
+              "member": "c",
+              "layers": [
+                "present"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "present"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "fronting": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "c",
+              "layers": [
+                "present"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "present"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
           "present": {
             "acct": {
-              "access": [{ "member": "c", "layers": ["present"], "why": [{ "here": { "front": "acct", "layers": ["present"] } }] }],
-              "authorship": [
-                { "member": "a", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] },
-                { "member": "b", "layers": ["cocon"], "why": [{ "here": { "front": "acct", "layers": ["cocon"] } }] },
-                { "member": "c", "layers": ["present"], "why": [{ "here": { "front": "acct", "layers": ["present"] } }] }
+              "access": [
+                {
+                  "member": "c",
+                  "layers": [
+                    "present"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "present"
+                        ]
+                      }
+                    }
+                  ]
+                }
               ],
-              "chat_alerts": [{ "member": "a", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                },
+                {
+                  "member": "b",
+                  "layers": [
+                    "cocon"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "cocon"
+                        ]
+                      }
+                    }
+                  ]
+                },
+                {
+                  "member": "c",
+                  "layers": [
+                    "present"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "present"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
               "mentions": [
-                { "member": "a", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] },
-                { "member": "b", "layers": ["cocon"], "why": [{ "here": { "front": "acct", "layers": ["cocon"] } }] }
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                },
+                {
+                  "member": "b",
+                  "layers": [
+                    "cocon"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "cocon"
+                        ]
+                      }
+                    }
+                  ]
+                }
               ],
               "reading": [
-                { "member": "a", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] },
-                { "member": "b", "layers": ["cocon"], "why": [{ "here": { "front": "acct", "layers": ["cocon"] } }] }
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                },
+                {
+                  "member": "b",
+                  "layers": [
+                    "cocon"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "cocon"
+                        ]
+                      }
+                    }
+                  ]
+                }
               ]
             }
           },
-          "authorship_layers_unset": ["acct"]
+          "authorship_layers_unset": [
+            "acct"
+          ]
         },
-        "queries": [{ "call": "profile_posts", "member": "c", "expect": ["c"] }]
+        "queries": [
+          {
+            "call": "profile_posts",
+            "member": "c",
+            "expect": [
+              "c"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a fronting layer the account never defined selects nobody",
+      "why": "D-260/§1.4: an unknown layer id is stored for offline use but selects nobody, so the entry recorded on `quiet` reaches no access pool, no chat-alert pool and no fronting count",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "prefs": {
+          "fronting_layers": [
+            "front",
+            "quiet"
+          ]
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "a",
+                "layer_id": "front"
+              },
+              {
+                "subject_type": "member",
+                "subject_id": "b",
+                "layer_id": "cocon"
+              },
+              {
+                "subject_type": "member",
+                "subject_id": "c",
+                "layer_id": "quiet"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "fronting": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "a",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                },
+                {
+                  "member": "b",
+                  "layers": [
+                    "cocon"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "cocon"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                },
+                {
+                  "member": "b",
+                  "layers": [
+                    "cocon"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "cocon"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "a",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                },
+                {
+                  "member": "b",
+                  "layers": [
+                    "cocon"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "cocon"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "profile_posts",
+            "member": "a",
+            "expect": [
+              "a"
+            ]
+          }
+        ]
       }
     }
   ]
