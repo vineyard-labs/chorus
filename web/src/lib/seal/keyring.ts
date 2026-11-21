@@ -173,21 +173,19 @@ function isPrivateKey(value: unknown, name: 'ECDH' | 'ECDSA', usage: KeyUsage): 
   return value.extractable === false && value.usages.includes(usage);
 }
 
-/**
- * A fresh copy of a byte string of exactly `length` bytes, the first of which is `first` when given,
- * or `undefined`. The copy is taken before the checks, so the bytes checked are the bytes returned.
- */
+const typedArrayLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')!.get!;
+
+/** Copy a fixed-size device field after checking the view's intrinsic length. */
 function snapshot(value: unknown, length: number, first?: number): Bytes | undefined {
   if (!(value instanceof Uint8Array)) return undefined;
-  let copy: Bytes;
   try {
-    // the array's own bytes (not a `length` an object may override); a detached buffer throws
-    copy = new Uint8Array(value);
+    if (typedArrayLength.call(value) !== length) return undefined;
+    const copy = new Uint8Array(length);
+    copy.set(value);
+    return first === undefined || copy[0] === first ? copy : undefined;
   } catch {
     return undefined;
   }
-  if (copy.length !== length) return undefined;
-  return first === undefined || copy[0] === first ? copy : undefined;
 }
 
 /**

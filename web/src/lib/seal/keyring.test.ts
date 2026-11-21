@@ -326,6 +326,30 @@ describe('a record that is not a held key is never stored or returned', () => {
     expect(await open({ envelope, keys: [stored!.key], ad })).toBe('one read');
   });
 
+  it('rejects oversized device fields before copying their intrinsic bytes (F2-A8)', async () => {
+    const exchange = await generateExchangeKey();
+    const signing = await generateSigningKey();
+    const oversized = new Uint8Array(4096);
+    Object.defineProperty(oversized, 'length', { value: 65 });
+    const NativeUint8Array = Uint8Array;
+    const copies: unknown[] = [];
+    vi.stubGlobal('Uint8Array', new Proxy(NativeUint8Array, {
+      construct(target, args, newTarget) {
+        if (args[0] === oversized) copies.push(args[0]);
+        return Reflect.construct(target, args, newTarget);
+      },
+    }));
+    try {
+      expect(await deviceRecords({ exchange: { ...exchange, publicPoint: oversized }, signing })).toBeUndefined();
+      expect(copies).toHaveLength(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const detached = new Uint8Array(65);
+    structuredClone(detached.buffer, { transfer: [detached.buffer] });
+    expect(await deviceRecords({ exchange: { ...exchange, publicPoint: detached }, signing })).toBeUndefined();
+  });
+
   it('keeps the device bytes it checked, even when the caller changes them while it checks (B2)', async () => {
     const keyring = await openKeyring(memoryBackend());
     const a = { exchange: await generateExchangeKey(), signing: await generateSigningKey() };
