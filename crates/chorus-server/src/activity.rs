@@ -414,8 +414,9 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
         }
         // a private chat kept to some of their members (D-098) pings under those members' DM
         // rule (default: only while one of them fronts), whatever else it would have been. A closed
-        // or indeterminate chat has no notification at all: not even the ordinary DM reason may
-        // survive, because the queue copies the message text into it (Astra 2).
+        // or indeterminate chat, or one an exclusion hides while the excluded member is here (§5.7,
+        // D-264), has no notification at all: not even the ordinary DM reason may survive, because
+        // the queue copies the message text into it (Astra 2).
         match crate::perms::kept_answer(conn, a, channel_id)? {
             crate::perms::Kept::Closed => {
                 why.remove(a);

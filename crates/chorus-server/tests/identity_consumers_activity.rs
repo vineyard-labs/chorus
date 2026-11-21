@@ -429,3 +429,53 @@ fn a_closed_private_chat_queues_no_notification() {
         }
     }
 }
+
+/// D3 r3 finding 3: D-264's notification half. §5.7: a chat with an excluded member here "sends our
+/// account no notification for that chat while an excluded member is here" and "sends no
+/// `member_dm` ping while one is here". The write half already refused the excluded author; the
+/// notification path still queued the message text — under `Open` (a shared room, a DM kept to
+/// nobody) and under `Members` (the kept members' DM rule). Each case has a control with the
+/// excluded member away, which must still ring.
+#[test]
+fn a_chat_hidden_by_an_exclusion_queues_no_notification() {
+    const KINDS: [&str; 4] = ["dm", "member_dm", "message", "mention"];
+    let count = |w: &World, account: &str| KINDS.iter().map(|k| delivered(w, account, k).len()).sum::<usize>();
+    let front = |w: &mut World, account: &str, member: &str| {
+        w.legacy_switch(account, json!([{"subject_type": "member", "subject_id": member, "level": "front"}]));
+    };
+
+    // `Open` in a shared space: the room is not a private chat at all
+    let mut s = shared();
+    let (a, b, kai, june, robin) = (s.a.clone(), s.b.clone(), s.kai.clone(), s.june.clone(), s.robin.clone());
+    let room = s.general.clone();
+    s.w.pref(&a, &format!("notify_channel:{room}"), json!("all"));
+    s.w.pref(&a, &format!("chat_exclude:{room}"), json!([kai]));
+    front(&mut s.w, &a, &june);
+    let at = s.w.at();
+    s.w.say_at(&b, &s.space, &room, &[&robin], "hi", at, json!({"entities": [World::mention(&june)]}));
+    assert_eq!(count(&s.w, &a), 1, "control: Kai away, the room rings");
+    front(&mut s.w, &a, &kai);
+    let at = s.w.at();
+    s.w.say_at(&b, &s.space, &room, &[&robin], "secret", at, json!({"entities": [World::mention(&june)]}));
+    assert_eq!(count(&s.w, &a), 1, "Kai here: the room is hidden, so nothing is queued");
+
+    // `Open` in a DM kept to nobody, and `Members` in a DM's private chat
+    for private in [false, true] {
+        let mut w = World::new();
+        let a = w.account("system", "a");
+        let b = w.account("person", "b");
+        let (space, general) = dm(&mut w, &a, &b);
+        let kai = w.member(&a, "Kai");
+        let june = w.member(&a, "June");
+        let robin = w.member(&b, "Robin");
+        let chat = if private { w.private_channel(&a, &space, "Kept", &[kai.as_str(), june.as_str()]) } else { general };
+        w.pref(&a, &format!("notify_member:{june}"), json!({"dms": "always"}));
+        w.pref(&a, &format!("chat_exclude:{chat}"), json!([kai]));
+        front(&mut w, &a, &june);
+        w.say(&b, &space, &chat, &[&robin], "hi");
+        assert_eq!(count(&w, &a), 1, "private={private}: control: Kai away, the chat rings");
+        front(&mut w, &a, &kai);
+        w.say(&b, &space, &chat, &[&robin], "secret");
+        assert_eq!(count(&w, &a), 1, "private={private}: Kai here: nothing is queued");
+    }
+}

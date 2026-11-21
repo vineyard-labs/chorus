@@ -481,7 +481,8 @@ fn special_denied(
 /// The answer to "who is this D-098 chat kept to" (§5.7), in the three states a caller must tell
 /// apart. `Open` is today's "not a private chat here, or kept to nobody"; `Members` is a real kept
 /// set; `Closed` is "there is no answer" — malformed membership, an archived or deleted channel, a
-/// thread whose parent is gone, or a channel the projection has not seen. A `Closed` answer must
+/// thread whose parent is gone, or a channel the projection has not seen — or a chat an exclusion
+/// hides right now (§5.7, D-264: an excluded member is here). A `Closed` answer must
 /// never be read as "anyone": the write check refuses, and the notification path must stay silent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kept {
@@ -505,6 +506,17 @@ pub fn kept_answer(conn: &Connection, account: &str, channel: &str) -> anyhow::R
     } else {
         chat
     };
+    // §5.7/D-264: outside our own space an excluded member who is here hides the chat, and a hidden
+    // chat "sends our account no notification" — no `member_dm` ping, no DM, mention or message
+    // reason (D3 r3 finding 3). Exclusions follow recorded `here` only, and a thread's are its
+    // parent's together with its own (`access::exclusions`, closed under `inseparable`).
+    if resolved.space != chorus_core::identity::access::SpaceKind::Internal {
+        let excluded =
+            chorus_core::identity::access::exclusions(&answer.config, &answer.counted, &answer.chats, channel);
+        if excluded.iter().any(|m| answer.counted.here.iter().any(|e| &e.member == m)) {
+            return Ok(Kept::Closed);
+        }
+    }
     if resolved.space != chorus_core::identity::access::SpaceKind::Dm {
         return Ok(Kept::Open);
     }
