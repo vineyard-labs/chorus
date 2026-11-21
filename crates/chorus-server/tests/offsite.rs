@@ -2440,3 +2440,82 @@ async fn an_oversized_manifest_cannot_upload_or_become_the_last_successful_backu
     assert!(state.last_failure.is_some(), "the nightly failure should be recorded");
     assert!(offsite::check(&cfg, None).await.is_err(), "monthly check must not succeed");
 }
+
+#[tokio::test]
+async fn both_restore_steps_keep_plaintext_private_under_a_readable_parent() {
+    let stand = StandIn::start().await;
+    let dir = test_dir("two-step-private");
+    let mut cfg = seeded(&dir.0);
+    let identity = dir.0.join("offsite.key");
+    let public = offsite::keygen(&identity).unwrap();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let snapshot = backup::create(&cfg, None).unwrap();
+    offsite::run_nightly(&cfg, &snapshot).await;
+
+    let parent = test_dir("two-step-readable-parent");
+    #[cfg(windows)]
+    {
+        use windows_permissions::constants::{SeObjectType, SecurityInformation};
+        use windows_permissions::wrappers::SetNamedSecurityInfo;
+        use windows_permissions::{LocalBox, SecurityDescriptor};
+        use winsafe::{HACCESSTOKEN, TokenInfo, co};
+
+        let token = HACCESSTOKEN::GetCurrentThreadEffectiveToken();
+        let TokenInfo::User(user) = token.GetTokenInformation(co::TOKEN_INFORMATION_CLASS::User).unwrap() else {
+            panic!("no user sid");
+        };
+        let sid = winsafe::ConvertSidToStringSid(user.User.Sid().unwrap()).unwrap();
+        let acl = format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FR;;;AU)")
+            .parse::<LocalBox<SecurityDescriptor>>()
+            .unwrap();
+        SetNamedSecurityInfo(
+            parent.0.as_os_str(),
+            SeObjectType::SE_FILE_OBJECT,
+            SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
+            None,
+            None,
+            acl.dacl(),
+            None,
+        )
+        .unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&parent.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let step1 = parent.0.join("step1-recovered");
+    let verdict = offsite::restore(&cfg, &identity, &step1, None).await.unwrap();
+    assert!(verdict.ok, "{}", verdict.paragraph());
+
+    let step2 = parent.0.join("step2-applied");
+    backup::restore(&step1.join("snapshot"), &step2).unwrap();
+
+    #[cfg(windows)]
+    {
+        use windows_permissions::constants::{AccessRights, SeObjectType, SecurityInformation};
+        use windows_permissions::wrappers::GetNamedSecurityInfo;
+        use windows_permissions::{LocalBox, Sid, Trustee};
+        let readable_by_au = |path: &std::path::Path| {
+            let sid: LocalBox<Sid> = "AU".parse().unwrap();
+            let trustees: Trustee = sid.as_ref().into();
+            let sd =
+                GetNamedSecurityInfo(path.as_os_str(), SeObjectType::SE_FILE_OBJECT, SecurityInformation::Dacl)
+                    .unwrap();
+            sd.dacl().unwrap().effective_rights(&trustees).unwrap().contains(AccessRights::Bit0)
+        };
+        assert!(readable_by_au(&parent.0));
+        assert!(!readable_by_au(&step1));
+        assert!(!readable_by_au(&step1.join("snapshot/chorus.db")));
+        assert!(!readable_by_au(&step2));
+        assert!(!readable_by_au(&step2.join("chorus.db")));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(std::fs::symlink_metadata(&step1).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::symlink_metadata(&step2).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::symlink_metadata(step2.join("chorus.db")).unwrap().mode() & 0o777, 0o600);
+    }
+}

@@ -294,9 +294,21 @@ pub fn verify_snapshot(snapshot: &Path) -> anyhow::Result<usize> {
 
 fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
     let verify = database.with_extension("verify.db");
+    // Create the verification file exclusively first so a preexisting file is never overwritten or
+    // deleted on failure.
+    let verify_file = crate::offsite::nightly::create_private_file(&verify)
+        .context("the rebuild verification file already exists or could not be created")?;
+    let verify_id = crate::offsite::nightly::EntryId::of_handle(&verify_file)
+        .context("could not identify the rebuild verification file")?;
+    drop(verify_file);
     let result = (|| -> anyhow::Result<()> {
         let source = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        db::backup_to(&source, &verify)?;
+        let mut target = Connection::open(&verify)?;
+        let backup = rusqlite::backup::Backup::new(&source, &mut target)?;
+        backup.run_to_completion(100, std::time::Duration::from_millis(25), None)?;
+        drop(backup);
+        drop(target);
+        drop(source);
         let mut rebuilt = db::open(&verify)?;
         project::rebuild(&mut rebuilt)?;
         rebuilt.execute("ATTACH DATABASE ?1 AS source", [database.to_string_lossy().as_ref()])?;
@@ -326,54 +338,88 @@ fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
         drop(rebuilt);
         Ok(())
     })();
-    if verify.exists() {
-        fs::remove_file(&verify)?;
+    if crate::offsite::nightly::EntryId::at(&verify) == Some(verify_id) {
+        let _ = fs::remove_file(&verify);
     }
     result
 }
 
-/// Restore into a new directory. A failed verification leaves `into` untouched.
+/// Restore into a new directory. A failed verification leaves `into` untouched. Uses owner-only
+/// staging permissions, ownership-aware cleanup, and exclusive native publication (matching
+/// `offsite restore`).
 pub fn restore(from: &Path, into: &Path) -> anyhow::Result<()> {
+    restore_with_hook(from, into, || {})
+}
+
+fn restore_with_hook(from: &Path, into: &Path, before_publish: impl FnOnce()) -> anyhow::Result<()> {
     ensure!(from.is_dir(), "backup directory does not exist: {}", from.display());
-    ensure!(!into.exists(), "restore destination already exists: {}", into.display());
+    ensure!(
+        !into.components().any(|part| matches!(part, std::path::Component::ParentDir)),
+        "restore destination must not contain \"..\""
+    );
+    ensure!(into.symlink_metadata().is_err(), "restore destination already exists");
     let parent = into.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let staging = parent.join(format!("chorus-restore-{:08x}", rand::random::<u32>()));
-    fs::create_dir(&staging)?;
+    let parent = parent.canonicalize()?;
+    crate::offsite::nightly::refuse_unsafe_parent(&parent)?;
+    let target = parent.join(into.file_name().context("restore destination has no name")?);
+    ensure!(target.symlink_metadata().is_err(), "restore destination already exists");
+
+    let scratch_name = std::ffi::OsString::from(format!("chorus-restore-{:016x}", rand::random::<u64>()));
+    let mut scratch = crate::offsite::nightly::Scratch::acquire(&parent, &scratch_name)
+        .context("creating private restore staging directory")?;
+    let staging = scratch.create_tree()?;
     let result = (|| -> anyhow::Result<()> {
         let manifest = read_bounded_manifest(from)?.manifest;
         let source_db = from.join("chorus.db");
         ensure!(digest(&source_db)?.0 == manifest.database_sha256, "database checksum mismatch");
         let database = staging.join("chorus.db");
-        fs::copy(&source_db, &database)?;
+        {
+            let mut src = File::open(&source_db)?;
+            let mut dst = crate::offsite::nightly::create_private_file(&database)?;
+            scratch.record_entry(&database, Some(&dst))?;
+            std::io::copy(&mut src, &mut dst)?;
+            dst.sync_all()?;
+        }
+        let mut created_dirs = HashSet::new();
         for entry in &manifest.blobs {
             let source = blob_path(&from.parent().unwrap_or(from).join("blobs"), &entry.hash)?;
-            let target = blob_path(&staging.join("blobs"), &entry.hash)?;
+            let target_blob = blob_path(&staging.join("blobs"), &entry.hash)?;
             let (hash, size) = digest(&source)?;
-            ensure!(hash == entry.hash && size == entry.size, "backup blob mismatch: {}", entry.hash);
-            fs::create_dir_all(target.parent().unwrap())?;
-            fs::copy(source, target)?;
+            ensure!(hash == entry.hash && size == entry.size, "backup blob mismatch");
+            let relative = target_blob.strip_prefix(&staging)?;
+            let mut dir = staging.clone();
+            for part in relative.parent().into_iter().flat_map(Path::components) {
+                dir.push(part);
+                if created_dirs.insert(dir.clone()) {
+                    crate::offsite::nightly::create_private_dir(&dir)?;
+                    scratch.record_entry(&dir, None)?;
+                }
+            }
+            let mut src = File::open(&source)?;
+            let mut dst = crate::offsite::nightly::create_private_file(&target_blob)?;
+            scratch.record_entry(&target_blob, Some(&dst))?;
+            std::io::copy(&mut src, &mut dst)?;
+            dst.sync_all()?;
         }
-        let mut conn = db::open(&database)?;
-        let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-        ensure!(integrity == "ok", "SQLite integrity check failed: {integrity}");
-        // a snapshot from an older build: bring the copy (never the snapshot) to this schema
-        // first, so the rebuild below and the server that opens it agree on the tables
-        db::migrate(&mut conn)?;
-        verify_rebuild(&database)?;
-        let epoch = db::meta(&conn, "epoch")?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(1) + 1;
-        db::set_meta(&conn, "epoch", &epoch.to_string())?;
-        crate::reconcile::start(&conn, crate::now_ms())?;
-        drop(conn);
-        ensure!(!into.exists(), "restore destination appeared during verification");
-        fs::rename(&staging, into)?;
+        {
+            let mut conn = db::open(&database)?;
+            let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            ensure!(integrity == "ok", "SQLite integrity check failed");
+            // a snapshot from an older build: bring the copy (never the snapshot) to this schema
+            // first, so the rebuild below and the server that opens it agree on the tables
+            db::migrate(&mut conn)?;
+            verify_rebuild(&database)?;
+            let epoch = db::meta(&conn, "epoch")?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(1) + 1;
+            db::set_meta(&conn, "epoch", &epoch.to_string())?;
+            crate::reconcile::start(&conn, crate::now_ms())?;
+        }
+        before_publish();
+        scratch.publish(&target)?;
         Ok(())
     })();
-    if let Err(error) = result {
-        safe_remove_snapshot(parent, &staging)?;
-        return Err(error);
-    }
-    Ok(())
+    drop(scratch);
+    result
 }
 
 fn valid_time(time: &str) -> bool {
@@ -629,5 +675,90 @@ mod tests {
         assert!(root.join("chorus-20260104-040000-00000001").exists());
         assert_eq!(fs::read(root.join("blobs/keep")).unwrap(), b"immutable");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn verify_rebuild_preserves_a_preexisting_verification_file() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::offsite::Tree(target.join(format!("backup-verify-preexist-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+        let db_path = root.0.join("chorus.db");
+        let mut conn = db::open(&db_path).unwrap();
+        db::migrate(&mut conn).unwrap();
+        drop(conn);
+        let verify_path = db_path.with_extension("verify.db");
+        fs::write(&verify_path, b"do not delete preexisting verification file").unwrap();
+        assert!(verify_rebuild(&db_path).is_err());
+        assert_eq!(
+            fs::read(&verify_path).unwrap(),
+            b"do not delete preexisting verification file",
+            "a preexisting chorus.verify.db must survive a failed rebuild check"
+        );
+    }
+
+    #[test]
+    fn restore_keeps_plaintext_private_under_a_readable_parent_and_preserves_competing_destination() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src_root = crate::offsite::Tree(target.join(format!("backup-restore-src-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src_root.0).unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = src_root.0.clone();
+        let mut conn = db::open(&cfg.db_path()).unwrap();
+        db::migrate(&mut conn).unwrap();
+        drop(conn);
+        let snapshot = create(&cfg, None).unwrap();
+
+        #[cfg(windows)]
+        let parent = crate::offsite::winfs::tests::shared_parent();
+        #[cfg(not(windows))]
+        let parent = {
+            let dir = crate::offsite::Tree(target.join(format!("backup-restore-pub-{:016x}", rand::random::<u64>())));
+            fs::create_dir(&dir.0).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            dir
+        };
+
+        // Preexisting competing destination must survive untouched.
+        let competing = parent.0.join("competing");
+        fs::create_dir(&competing).unwrap();
+        let competing_id = crate::offsite::nightly::EntryId::at(&competing).unwrap();
+        assert!(restore(&snapshot, &competing).is_err());
+        assert_eq!(crate::offsite::nightly::EntryId::at(&competing), Some(competing_id));
+
+        // A competing empty destination appearing just before publication must also survive.
+        let late_competing = parent.0.join("late-competing");
+        let mut late_id = None;
+        let late_result = restore_with_hook(&snapshot, &late_competing, || {
+            fs::create_dir(&late_competing).unwrap();
+            late_id = crate::offsite::nightly::EntryId::at(&late_competing);
+        });
+        assert!(late_result.is_err());
+        assert_eq!(crate::offsite::nightly::EntryId::at(&late_competing), late_id);
+        let leftovers = fs::read_dir(&parent.0)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("chorus-restore-"))
+            .count();
+        assert_eq!(leftovers, 0, "failed restore should clean up its own scratch");
+
+        // Ordinary restore under a readable parent must protect plaintext from other OS users.
+        let into = parent.0.join("restored");
+        restore(&snapshot, &into).unwrap();
+        #[cfg(windows)]
+        {
+            assert!(crate::offsite::winfs::tests::readable_by_authenticated_users(&parent.0));
+            assert!(!crate::offsite::winfs::tests::readable_by_authenticated_users(&into));
+            assert!(!crate::offsite::winfs::tests::readable_by_authenticated_users(&into.join("chorus.db")));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::symlink_metadata(&into).unwrap().mode() & 0o777, 0o700);
+            assert_eq!(fs::symlink_metadata(into.join("chorus.db")).unwrap().mode() & 0o777, 0o600);
+        }
     }
 }

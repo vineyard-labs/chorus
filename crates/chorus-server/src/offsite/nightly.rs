@@ -661,10 +661,10 @@ const STAGING: &str = "tree";
 
 /// File identity from the OS. Reparse points and symbolic links are never accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct EntryId(u64, u64);
+pub(crate) struct EntryId(u64, u64);
 
 impl EntryId {
-    pub(super) fn at(path: &Path) -> Option<Self> {
+    pub(crate) fn at(path: &Path) -> Option<Self> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -675,7 +675,7 @@ impl EntryId {
         Self::of_handle(&open_entry(path).ok()?)
     }
 
-    pub(super) fn of_handle(file: &File) -> Option<Self> {
+    pub(crate) fn of_handle(file: &File) -> Option<Self> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -707,7 +707,7 @@ struct StagedEntry {
 
 /// The scratch and parent handles pin their identities while restore runs. Cleanup checks directory
 /// identities from the outside in, and unlinks only recorded entries, from leaves to root.
-struct Scratch {
+pub(crate) struct Scratch {
     path: PathBuf,
     parent: PathBuf,
     dir: File,
@@ -720,7 +720,7 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn acquire(parent: &Path, name: &std::ffi::OsStr) -> std::io::Result<Self> {
+    pub(crate) fn acquire(parent: &Path, name: &std::ffi::OsStr) -> std::io::Result<Self> {
         #[cfg(windows)]
         let (parent_dir, ancestors) = super::winfs::pin_restore_parent(parent)?;
         #[cfg(not(windows))]
@@ -744,7 +744,7 @@ impl Scratch {
         })
     }
 
-    fn unchanged(&self) -> bool {
+    pub(crate) fn unchanged(&self) -> bool {
         matches_handle(&self.parent, &self.parent_dir) && matches_handle(&self.path, &self.dir)
     }
 
@@ -752,7 +752,7 @@ impl Scratch {
         self.ciphertext = EntryId::of_handle(file);
     }
 
-    fn create_tree(&mut self) -> anyhow::Result<PathBuf> {
+    pub(crate) fn create_tree(&mut self) -> anyhow::Result<PathBuf> {
         ensure!(self.unchanged(), "the restore scratch directory was replaced");
         let path = self.path.join(STAGING);
         #[cfg(unix)]
@@ -763,7 +763,7 @@ impl Scratch {
         Ok(path)
     }
 
-    fn record_entry(&mut self, path: &Path, file: Option<&File>) -> anyhow::Result<()> {
+    pub(crate) fn record_entry(&mut self, path: &Path, file: Option<&File>) -> anyhow::Result<()> {
         let id = match file {
             Some(file) => EntryId::of_handle(file),
             None => EntryId::at(path),
@@ -773,7 +773,7 @@ impl Scratch {
         Ok(())
     }
 
-    fn publish(&self, target: &Path) -> anyhow::Result<()> {
+    pub(crate) fn publish(&self, target: &Path) -> anyhow::Result<()> {
         let staging = self.path.join(STAGING);
         ensure!(
             self.unchanged() && self.tree.as_ref().is_some_and(|tree| matches_handle(&staging, tree)),
@@ -841,7 +841,7 @@ fn matches_handle(path: &Path, handle: &File) -> bool {
 /// A writable immediate parent or replaceable ancestor would invalidate path-based IO inside the
 /// scratch. Sticky root-owned ancestors such as /tmp protect entries owned by the operating user.
 #[cfg(unix)]
-fn refuse_unsafe_parent(parent: &Path) -> anyhow::Result<()> {
+pub(crate) fn refuse_unsafe_parent(parent: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let uid = rustix::process::geteuid().as_raw();
     for (depth, ancestor) in parent.ancestors().enumerate() {
@@ -857,7 +857,7 @@ fn refuse_unsafe_parent(parent: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn refuse_unsafe_parent(_parent: &Path) -> anyhow::Result<()> {
+pub(crate) fn refuse_unsafe_parent(_parent: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
@@ -898,17 +898,23 @@ fn open_child_dir(parent: &File, path: &Path) -> std::io::Result<File> {
 }
 
 #[cfg(windows)]
-use super::winfs::create_private_dir;
+pub(crate) use super::winfs::create_private_dir;
+
+#[cfg(unix)]
+pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
 
 #[cfg(not(any(unix, windows)))]
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir(path)
 }
 
 /// Create a file exclusively with owner-only mode where the platform has modes, and keep it open:
 /// the caller writes and reads through this handle (read+write, so decryption can rewind it), never
 /// through the path again.
-pub(super) fn create_private_file(path: &Path) -> std::io::Result<File> {
+pub(crate) fn create_private_file(path: &Path) -> std::io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create_new(true);
     #[cfg(unix)]

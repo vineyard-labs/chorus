@@ -64,7 +64,7 @@ fn with_private_acl<T>(
     create(path, &attributes).map_err(os_error)
 }
 
-pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     with_private_acl(path, "OICI", |path, attributes| winsafe::CreateDirectory(path, Some(attributes)))
 }
 
@@ -166,12 +166,12 @@ fn check_parent_acl(parent: &File) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use windows_permissions::Trustee;
     use windows_permissions::wrappers::{GetNamedSecurityInfo, SetNamedSecurityInfo};
 
-    fn shared_parent() -> super::super::Tree {
+    pub(crate) fn shared_parent() -> super::super::Tree {
         let root =
             std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let parent = root.join(format!("offsite-acl-{:016x}", rand::random::<u64>()));
@@ -192,7 +192,7 @@ mod tests {
         super::super::Tree(parent)
     }
 
-    fn readable_by_authenticated_users(path: &Path) -> bool {
+    pub(crate) fn readable_by_authenticated_users(path: &Path) -> bool {
         let sid: LocalBox<Sid> = "AU".parse().unwrap();
         let trustees: Trustee = sid.as_ref().into();
         let sd =

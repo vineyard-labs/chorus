@@ -293,7 +293,9 @@ an unexpected file is left for the operator to inspect. Windows requires a volum
 persistent ACLs. The private key and recovered tree are created with protected, owner-only ACLs.
 
 The unpacked `snapshot/` is then a normal snapshot: `chorus-server restore --from
-<that>/snapshot --into <new data dir>` applies it with the usual checks and epoch bump (§5). With
+<that>/snapshot --into <new data dir>` applies it with the usual checks and epoch bump (§5),
+using the same owner-only staging permissions, ownership-aware cleanup, and exclusive native
+publication so plaintext remains private through both steps. With
 the `age` tool alone, the same recovery is `age -d -i offsite.key -o set.tar <object>.age` then
 `tar -xf set.tar`; the tar holds `snapshot/` and `blobs/` so no Chorus build is needed to get the
 files back.
