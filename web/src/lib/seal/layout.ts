@@ -232,7 +232,9 @@ export interface SealFilePlan {
  */
 export async function sealFilePlan(len: number, prefixB64: string): Promise<SealFilePlan> {
   const n = u32(len, 'bad_size');
-  return call(() => wasm.sealFilePlan(n, prefixB64), json<SealFilePlan>);
+  // the prefix is a string argument like every other (F3-O2): read and checked before `call` awaits
+  const prefix = text(prefixB64);
+  return call(() => wasm.sealFilePlan(n, prefix), json<SealFilePlan>);
 }
 
 /** One sealed path of a kind and the rule that names its key (§2.1). */

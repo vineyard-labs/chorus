@@ -302,6 +302,8 @@ describe('a string that is not well-formed UTF-16 is refused, never replaced (F3
         () => sealShamirCombine([s, b]),
         () => sealPad(s),
         () => sealUnpad(s),
+        () => sealFilePlan(0, s),
+        () => sealFilePlan(0, `AAAA${s}`),
       ];
       for (const call of calls) expect(await codeOf(call)).toBe('bad_input');
     }
@@ -313,10 +315,11 @@ describe('a string that is not well-formed UTF-16 is refused, never replaced (F3
     let reads = 0;
     const sneaky = { get length() { reads++; return 1; }, charCodeAt: () => { reads++; return 0x61; } };
     const s = sneaky as unknown as string;
-    for (const call of [() => sealWrapAd(s, 't', ''), () => sealKidPublic(s), () => sealMacStatement(s, 'a', '')]) {
+    for (const call of [() => sealWrapAd(s, 't', ''), () => sealKidPublic(s), () => sealMacStatement(s, 'a', ''), () => sealFilePlan(0, s)]) {
       expect(await codeOf(call)).toBe('bad_input');
     }
     expect(await codeOf(() => sealShamirCombine(5 as unknown as string[]))).toBe('bad_input');
+    expect(await codeOf(() => sealFilePlan(0, undefined as unknown as string))).toBe('bad_input');
     expect(reads).toBe(0);
   });
 
