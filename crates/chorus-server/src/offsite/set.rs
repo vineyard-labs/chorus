@@ -92,7 +92,7 @@ impl Set {
         let directory = &self.directory;
         let fixed = ["manifest.json", "chorus.db"].into_iter().map(move |name| {
             let path = directory.join(name);
-            let size = std::fs::metadata(&path).with_context(|| format!("reading {}", path.display()))?.len();
+            let size = std::fs::metadata(&path).map_err(|_| anyhow::anyhow!("reading a snapshot file failed"))?.len();
             Ok((format!("snapshot/{name}"), path, size))
         });
         let blobs = &self.blobs;
@@ -100,9 +100,9 @@ impl Set {
             ensure!(crate::blobs::valid_hash(&blob.hash), "invalid blob hash in the snapshot manifest");
             let path = crate::blobs::sharded(blobs, &blob.hash);
             let size = std::fs::metadata(&path)
-                .with_context(|| format!("the snapshot's manifest lists a missing blob: {}", blob.hash))?
+                .map_err(|_| anyhow::anyhow!("the snapshot's manifest lists a missing blob"))?
                 .len();
-            ensure!(size == blob.size, "blob {} is {} bytes, the manifest says {}", blob.hash, size, blob.size);
+            ensure!(size == blob.size, "a blob's size does not match the snapshot manifest");
             // the same sharded layout `backup::restore` looks for under `<into>/blobs`
             let name = crate::blobs::sharded(Path::new("blobs"), &blob.hash).to_string_lossy().replace('\\', "/");
             Ok((name, path, size))
@@ -139,7 +139,7 @@ pub fn write_tar(set: &Set, out: &mut dyn Write) -> anyhow::Result<u64> {
             );
         }
         written += header(out, &name, size)?;
-        let mut file = File::open(&path).with_context(|| format!("reading {}", path.display()))?;
+        let mut file = File::open(&path).map_err(|_| anyhow::anyhow!("reading a snapshot file failed"))?;
         let copied = if name == "snapshot/manifest.json" {
             let mut hashed = HashingWriter { inner: out, hasher: Sha256::new() };
             let copied = std::io::copy(&mut file, &mut hashed)?;
@@ -151,7 +151,7 @@ pub fn write_tar(set: &Set, out: &mut dyn Write) -> anyhow::Result<u64> {
             copied
         } else {
             let copied = std::io::copy(&mut file, out)?;
-            ensure!(copied == size, "{} changed size while it was being backed up", path.display());
+            ensure!(copied == size, "a snapshot file changed size while it was being backed up");
             copied
         };
         written += copied;
@@ -250,8 +250,8 @@ pub fn allowed_name(name: &str) -> bool {
 /// Unpack a tar stream into `into`, a directory this function creates (so it must not exist yet).
 /// Only the names [`allowed_name`] accepts are written, each once. Returns the entry names.
 pub fn read_tar(input: impl Read, into: &Path) -> anyhow::Result<Vec<String>> {
-    ensure!(!into.exists(), "the restore destination already exists: {}", into.display());
-    std::fs::create_dir(into).with_context(|| format!("creating the restore directory {}", into.display()))?;
+    ensure!(!into.exists(), "the restore destination already exists");
+    std::fs::create_dir(into).map_err(|_| anyhow::anyhow!("creating the restore directory failed"))?;
     read_tar_into(input, into)
 }
 
@@ -266,8 +266,8 @@ pub(super) fn read_tar_recording(
     into: &Path,
     mut created: impl FnMut(&Path, Option<&File>) -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<String>> {
-    ensure!(into.is_dir(), "the restore directory is not a directory: {}", into.display());
-    ensure!(std::fs::read_dir(into)?.next().is_none(), "the restore directory is not empty: {}", into.display());
+    ensure!(into.is_dir(), "the restore directory is not a directory");
+    ensure!(std::fs::read_dir(into)?.next().is_none(), "the restore directory is not empty");
     let mut names = Vec::new();
     let mut directories = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
@@ -298,13 +298,13 @@ pub(super) fn read_tar_recording(
         let prefix = field(&block[345..500]);
         let name = if prefix.is_empty() { leaf } else { format!("{prefix}/{leaf}") };
         ensure!(allowed_name(&name), "a tar entry has a name this restore does not accept");
-        ensure!(seen.insert(name.clone()), "a tar entry is a duplicate: {name}");
+        ensure!(seen.insert(name.clone()), "a tar entry is a duplicate");
         let size = octal(&block[124..136]).context("a tar entry has a bad size")?;
         if name == "snapshot/manifest.json" {
             ensure!(size <= crate::backup::MAX_INNER_MANIFEST_BYTES, "the snapshot manifest exceeds the byte limit");
         }
         let kind = block[156];
-        ensure!(kind == b'0' || kind == 0, "a tar entry is not a regular file: {name}");
+        ensure!(kind == b'0' || kind == 0, "a tar entry is not a regular file");
         let relative = Path::new(&name);
         let mut directory = into.to_path_buf();
         for part in relative.parent().into_iter().flat_map(Path::components) {
@@ -315,7 +315,8 @@ pub(super) fn read_tar_recording(
             }
         }
         let path = into.join(relative);
-        let mut file = File::create_new(&path).with_context(|| format!("writing {}", path.display()))?;
+        let mut file =
+            File::create_new(&path).map_err(|_| anyhow::anyhow!("writing a restored archive entry failed"))?;
         created(&path, Some(&file))?;
         let mut left = size;
         let mut chunk = vec![0u8; 64 * 1024];
@@ -717,5 +718,76 @@ mod tests {
         let into_c = root.0.join("c");
         std::fs::create_dir_all(&into_c).unwrap();
         assert!(read_tar_into(&trailing_junk[..], &into_c).is_err(), "trailing non-zero bytes must fail");
+    }
+
+    #[test]
+    fn set_and_tar_errors_omit_duplicate_blob_names_marked_paths_and_midstream_errors() {
+        let marker = "synthetic-r8-8-marker";
+        let root = crate::offsite::Tree(temp(&format!("r8-8-{marker}")));
+        std::fs::create_dir_all(&root.0).unwrap();
+
+        // 1. Valid-but-duplicate blob name must not echo the blob hash.
+        let hash = format!("cafe{}", "0".repeat(60));
+        let blob_name = format!("blobs/ca/fe/{hash}");
+        let dup_tar = raw_tar(&[(&blob_name, b"one"), (&blob_name, b"two")]);
+        let dup_into = root.0.join("dup");
+        std::fs::create_dir(&dup_into).unwrap();
+        let dup_err = format!("{:#}", read_tar_into(&dup_tar[..], &dup_into).unwrap_err());
+        assert!(!dup_err.contains(&hash), "duplicate tar error leaked blob hash: {dup_err}");
+
+        // 2. Failing marked path in read_tar / read_tar_into must not echo path marker.
+        let existing_err = format!("{:#}", read_tar(&dup_tar[..], &dup_into).unwrap_err());
+        assert!(!existing_err.contains(marker), "read_tar existing-dir error leaked path: {existing_err}");
+        let nonempty = root.0.join("nonempty");
+        std::fs::create_dir(&nonempty).unwrap();
+        std::fs::write(nonempty.join("x"), b"1").unwrap();
+        let nonempty_err = format!("{:#}", read_tar_into(&dup_tar[..], &nonempty).unwrap_err());
+        assert!(!nonempty_err.contains(marker), "nonempty error leaked path: {nonempty_err}");
+
+        // 3. Mid-stream reader error (simulating an age chunk failure after a valid header).
+        struct FailMidStream {
+            head: Vec<u8>,
+            pos: usize,
+            marker: &'static str,
+        }
+        impl Read for FailMidStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos < self.head.len() {
+                    let n = (self.head.len() - self.pos).min(buf.len());
+                    buf[..n].copy_from_slice(&self.head[self.pos..self.pos + n]);
+                    self.pos += n;
+                    return Ok(n);
+                }
+                Err(std::io::Error::other(format!("age inner detail {}", self.marker)))
+            }
+        }
+        let header = raw_header(&blob_name, 100);
+        let mid_into = root.0.join("mid");
+        std::fs::create_dir(&mid_into).unwrap();
+        let mid_err = format!(
+            "{:#}",
+            read_tar_into(FailMidStream { head: header.to_vec(), pos: 0, marker: "age-mid-marker" }, &mid_into)
+                .unwrap_err()
+        );
+        assert!(!mid_err.contains("age-mid-marker"), "mid-stream error leaked inner detail: {mid_err}");
+
+        // 4. Direct Set::entries missing blob error must not echo blob hash or path marker.
+        let snap = root.0.join("chorus-20261122-000000-00000001");
+        std::fs::create_dir(&snap).unwrap();
+        std::fs::write(snap.join("chorus.db"), b"db").unwrap();
+        std::fs::write(
+            snap.join("manifest.json"),
+            format!(
+                "{{\"format\":1,\"created_at_ms\":0,\"database_sha256\":\"x\",\"blobs\":[{{\"hash\":\"{hash}\",\"size\":4}}]}}"
+            ),
+        )
+        .unwrap();
+        let set = Set::open(&snap).unwrap();
+        let entries_err = format!(
+            "{:#}",
+            set.entries().find_map(Result::err).expect("missing blob should error")
+        );
+        assert!(!entries_err.contains(&hash), "Set::entries error leaked blob hash: {entries_err}");
+        assert!(!entries_err.contains(marker), "Set::entries error leaked path marker: {entries_err}");
     }
 }

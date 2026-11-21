@@ -402,7 +402,7 @@ impl Manifest {
         // quote the offending value (which may be a credential a service echoed back).
         let manifest: Manifest = serde_json::from_slice(bytes)
             .map_err(|_| anyhow::anyhow!("the offsite manifest is not the expected JSON"))?;
-        ensure!(manifest.format == 1, "unsupported offsite manifest format {}", manifest.format);
+        ensure!(manifest.format == 1, "unsupported offsite manifest format");
         Ok(manifest)
     }
 }
@@ -446,9 +446,25 @@ impl Drop for Tree {
     }
 }
 
+/// Escape Unicode control characters in an S3 object key before printing it to a terminal, so a
+/// hostile listing cannot inject extra lines or terminal escape sequences.
+pub fn format_listed_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for ch in key.chars() {
+        if ch.is_control() {
+            for escaped in ch.escape_default() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// The filesystem directory holding the backup set (for the CLI and tests).
 pub fn snapshot_dir(path: &Path) -> anyhow::Result<PathBuf> {
-    ensure!(path.is_dir(), "backup snapshot is not a directory: {}", path.display());
+    ensure!(path.is_dir(), "backup snapshot is not a directory");
     Ok(path.to_path_buf())
 }
 #[cfg(test)]
@@ -568,5 +584,40 @@ mod tests {
         let text = format!("{error:#}");
         assert!(!text.contains(token), "a parse error echoed a value: {text}");
         assert!(text.contains("manifest"), "{text}");
+
+        let bad_format = serde_json::json!({
+            "format": 987654,
+            "backup_id": "b",
+            "server_id": "s",
+            "created_at_ms": 0,
+            "recipient": "age1x",
+            "database_bytes": 0,
+            "blob_bytes": 0,
+            "tar_bytes": 0,
+            "ciphertext_bytes": 0,
+            "ciphertext_sha256": "",
+            "schema_version": 1,
+            "epoch": 1,
+            "max_seq": 0,
+            "op_count": 0,
+            "server_version": "0",
+            "parts": 1,
+            "uploaded_at_ms": 0,
+            "object": "a.age"
+        });
+        let format_err = format!("{:#}", Manifest::from_json(&serde_json::to_vec(&bad_format).unwrap()).unwrap_err());
+        assert!(!format_err.contains("987654"), "unsupported format error echoed untrusted value: {format_err}");
+    }
+
+    #[test]
+    fn format_listed_key_escapes_control_characters() {
+        let hostile = "chorus/srv/2026-11-22-a\nfake-line\r\x1b[31m\u{0085}\t.age";
+        let formatted = format_listed_key(hostile);
+        assert!(!formatted.chars().any(char::is_control), "{formatted:?}");
+        assert!(formatted.contains("\\n"));
+        assert!(formatted.contains("\\r"));
+        assert!(formatted.contains("\\u{1b}"));
+        assert!(formatted.contains("\\t"));
+        assert_eq!(format_listed_key("chorus/srv/2026-11-22-abc.age"), "chorus/srv/2026-11-22-abc.age");
     }
 }

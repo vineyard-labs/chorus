@@ -178,16 +178,19 @@ struct DatabaseFacts {
 }
 
 fn database_facts(database: &Path) -> anyhow::Result<DatabaseFacts> {
-    let conn = rusqlite::Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("opening {}", database.display()))?;
-    let max_seq: i64 = conn.query_row("SELECT coalesce(max(seq),0) FROM op", [], |r| r.get(0))?;
-    let op_count: i64 = conn.query_row("SELECT count(*) FROM op", [], |r| r.get(0))?;
-    let epoch = crate::db::meta(&conn, "epoch")?.and_then(|v| v.parse().ok()).unwrap_or(1);
+    fn unreadable<E>(_: E) -> anyhow::Error {
+        anyhow::anyhow!("could not read the snapshot database metadata")
+    }
+    let conn = rusqlite::Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(unreadable)?;
+    let max_seq: i64 = conn.query_row("SELECT coalesce(max(seq),0) FROM op", [], |r| r.get(0)).map_err(unreadable)?;
+    let op_count: i64 = conn.query_row("SELECT count(*) FROM op", [], |r| r.get(0)).map_err(unreadable)?;
+    let epoch = crate::db::meta(&conn, "epoch").map_err(unreadable)?.and_then(|v| v.parse().ok()).unwrap_or(1);
     Ok(DatabaseFacts {
-        instance_id: crate::db::meta(&conn, "instance_id")?
+        instance_id: crate::db::meta(&conn, "instance_id")
+            .map_err(unreadable)?
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "server".into()),
-        schema_version: crate::db::schema_version(&conn)? as u64,
+        schema_version: crate::db::schema_version(&conn).map_err(unreadable)? as u64,
         epoch,
         max_seq,
         op_count,
@@ -433,10 +436,7 @@ async fn stream_object(
     let mut window_start = std::time::Instant::now();
     let mut window_bytes = 0u64;
     while let Some(chunk) = response.chunk().await.map_err(super::s3::transport_error)? {
-        ensure!(
-            chunk_fits(bytes, chunk.len(), expected),
-            "the object is larger than the manifest says (it promised {expected} bytes)"
-        );
+        ensure!(chunk_fits(bytes, chunk.len(), expected), "the object is larger than the manifest says");
         sink(&chunk)?;
         bytes += chunk.len() as u64;
         window_bytes += chunk.len() as u64;
@@ -510,11 +510,7 @@ pub async fn check_with_policy(cfg: &Config, object: Option<&str>, policy: Progr
         Ok(())
     })
     .await?;
-    ensure!(
-        bytes == manifest.ciphertext_bytes,
-        "the object is {bytes} bytes, the manifest says {}",
-        manifest.ciphertext_bytes
-    );
+    ensure!(bytes == manifest.ciphertext_bytes, "the object size does not match its manifest");
     let sha = hex(&hasher.finalize());
     ensure!(sha == manifest.ciphertext_sha256, "the object's SHA-256 does not match its manifest");
     // A replacement object and a matching manifest (both written by someone with bucket access)
@@ -568,10 +564,9 @@ pub async fn restore_named_with_policy(
     let identity = crypto::identity(&std::fs::read_to_string(identity_file).context("reading the identity file")?)?;
     ensure!(
         !into.components().any(|part| matches!(part, std::path::Component::ParentDir)),
-        "the restore destination must not contain \"..\": {}",
-        into.display()
+        "the restore destination must not contain \"..\""
     );
-    ensure!(!into.exists(), "the restore destination already exists: {}", into.display());
+    ensure!(!into.exists(), "the restore destination already exists");
     let target = resolve(into);
     // Compare canonical paths: the deepest existing ancestor of the target against the data
     // directory, folded to one case on Windows, so `..` and a differently-cased path cannot slip
@@ -614,13 +609,12 @@ pub async fn restore_named_with_policy(
         "invalid restore scratch suffix"
     );
     let name = std::ffi::OsString::from(format!("chorus-offsite-{suffix}"));
-    let mut scratch = Scratch::acquire(&parent, &name).map_err(|error| {
-        anyhow::anyhow!("the restore scratch directory is not free ({}): {error}", parent.join(&name).display())
-    })?;
+    let mut scratch = Scratch::acquire(&parent, &name)
+        .map_err(|_| anyhow::anyhow!("the restore scratch directory is not free"))?;
     ensure!(scratch.unchanged(), "the restore scratch directory was replaced");
     let ciphertext_path = scratch.path.join(CIPHERTEXT);
-    let mut ciphertext =
-        create_private_file(&ciphertext_path).with_context(|| format!("creating {}", ciphertext_path.display()))?;
+    let mut ciphertext = create_private_file(&ciphertext_path)
+        .map_err(|_| anyhow::anyhow!("creating the restore ciphertext file failed"))?;
     scratch.ciphertext_created(&ciphertext);
     let download = download_to(&client, &key, &mut ciphertext, manifest.ciphertext_bytes, policy).await;
     let outcome = match download {
@@ -630,15 +624,11 @@ pub async fn restore_named_with_policy(
             if !hash_ok {
                 lines.push("its SHA-256 or size does not match the manifest".into());
                 Err(anyhow::anyhow!("the object's hash does not match its manifest"))
-            } else if let Err(error) = ciphertext.seek(std::io::SeekFrom::Start(0)) {
-                Err(anyhow::anyhow!("rewinding the ciphertext: {error}"))
+            } else if ciphertext.seek(std::io::SeekFrom::Start(0)).is_err() {
+                Err(anyhow::anyhow!("rewinding the ciphertext failed"))
             } else {
-                let staging = scratch.create_tree().map_err(|error| {
-                    anyhow::anyhow!(
-                        "the staging directory is not free ({}): {error}",
-                        scratch.path.join(STAGING).display()
-                    )
-                })?;
+                let staging =
+                    scratch.create_tree().map_err(|_| anyhow::anyhow!("the staging directory is not free"))?;
                 restore_file(&identity, ciphertext, &staging, &manifest, &mut lines, &mut scratch)
                     .and_then(|()| scratch.publish(&target))
             }
@@ -960,7 +950,7 @@ fn publish_no_replace(
 
 fn finish_publication(outcome: std::io::Result<()>, target: &Path) -> anyhow::Result<()> {
     if outcome.is_err() && target.symlink_metadata().is_ok() {
-        anyhow::bail!("the restore destination appeared while restoring: {}", target.display());
+        anyhow::bail!("the restore destination appeared while restoring");
     }
     outcome.context("publishing the restore with an exclusive move")
 }
@@ -1519,5 +1509,27 @@ mod tests {
         assert_eq!(std::fs::read(into.join("keep.txt")).unwrap(), b"keep");
         assert!(!scratch_path.exists(), "the scratch directory this run made is gone");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn nightly_errors_omit_marked_paths_and_sqlite_details() {
+        let marker = "synthetic-nightly-path-marker";
+        let root = super::super::Tree(temp(&format!("err-{marker}")));
+        let missing_db = root.0.join(format!("{marker}.db"));
+        let open_err = format!("{:#}", database_facts(&missing_db).err().unwrap());
+        assert!(!open_err.contains(marker), "database_facts leaked path: {open_err}");
+
+        let empty_db = root.0.join("empty.db");
+        drop(rusqlite::Connection::open(&empty_db).unwrap());
+        let query_err = format!("{:#}", database_facts(&empty_db).err().unwrap());
+        assert!(!query_err.contains("no such table"), "database_facts leaked sqlite detail: {query_err}");
+
+        let appeared = root.0.join(format!("target-{marker}"));
+        std::fs::create_dir(&appeared).unwrap();
+        let pub_err = format!(
+            "{:#}",
+            finish_publication(Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)), &appeared).unwrap_err()
+        );
+        assert!(!pub_err.contains(marker), "finish_publication leaked destination path: {pub_err}");
     }
 }

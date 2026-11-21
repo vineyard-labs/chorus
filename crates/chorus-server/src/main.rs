@@ -331,7 +331,11 @@ fn main() -> anyhow::Result<()> {
                     client
                         .for_each_page(cfg.offsite.prefix.trim_matches('/'), |page| {
                             for object in page.iter().filter(|object| object.key.ends_with(".age")) {
-                                println!("{}\t{} bytes", object.key, object.size);
+                                println!(
+                                    "{}\t{} bytes",
+                                    chorus_server::offsite::format_listed_key(&object.key),
+                                    object.size
+                                );
                             }
                             Ok(())
                         })

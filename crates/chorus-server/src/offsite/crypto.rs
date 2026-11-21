@@ -55,7 +55,8 @@ pub fn decrypt(identity: &age::x25519::Identity, input: &mut dyn Read, out: &mut
     let mut reader = decryptor
         .decrypt(std::iter::once(identity as &dyn age::Identity))
         .map_err(|_| anyhow::anyhow!("this identity cannot open the backup"))?;
-    Ok(std::io::copy(&mut reader, out)?)
+    Ok(std::io::copy(&mut reader, out)
+        .map_err(|_| anyhow::anyhow!("the encrypted stream could not be decrypted or authenticated"))?)
 }
 
 /// A `Read` of the decrypted stream, for a caller that unpacks while it reads (the CLI restore).
@@ -103,7 +104,7 @@ pub fn stanza_tag(bytes: &[u8]) -> Option<String> {
 /// file is created (never a chmod after the private key is already on disk), and never overwriting
 /// an existing file (a lost key cannot be regenerated).
 pub fn write_identity_file(path: &Path, identity: &str) -> anyhow::Result<()> {
-    ensure!(!path.exists(), "refusing to overwrite an existing identity file: {}", path.display());
+    ensure!(!path.exists(), "refusing to overwrite an existing identity file");
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
@@ -178,6 +179,17 @@ mod tests {
         .unwrap();
         let error = decrypt(&identity(&other).unwrap(), &mut &ciphertext[..], &mut Vec::new()).unwrap_err();
         assert!(!error.to_string().contains(&other), "the identity leaked into the error: {error}");
+    }
+
+    #[test]
+    fn write_identity_existing_file_error_omits_secret_path() {
+        let marker = "synthetic-key-path-marker";
+        let root = crate::offsite::Tree(temp(&format!("id-{marker}")));
+        std::fs::create_dir(&root.0).unwrap();
+        let path = root.0.join(format!("{marker}.key"));
+        std::fs::write(&path, b"existing").unwrap();
+        let error = format!("{:#}", write_identity_file(&path, "AGE-SECRET-KEY-1TEST").unwrap_err());
+        assert!(!error.contains(marker), "existing identity error leaked path: {error}");
     }
 
     #[test]

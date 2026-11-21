@@ -399,7 +399,7 @@ pub fn restore(from: &Path, into: &Path) -> anyhow::Result<()> {
 }
 
 fn restore_with_hook(from: &Path, into: &Path, before_publish: impl FnOnce()) -> anyhow::Result<()> {
-    ensure!(from.is_dir(), "backup directory does not exist: {}", from.display());
+    ensure!(from.is_dir(), "backup directory does not exist");
     ensure!(
         !into.components().any(|part| matches!(part, std::path::Component::ParentDir)),
         "restore destination must not contain \"..\""

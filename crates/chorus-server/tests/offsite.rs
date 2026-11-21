@@ -659,7 +659,7 @@ async fn an_upload_that_loses_a_blob_mid_stream_aborts_the_multipart() {
     let error = offsite::upload(&cfg, &snapshot).await.unwrap_err();
     let text = format!("{error:#}");
     assert!(text.contains("missing blob"), "{text}");
-    assert!(text.contains(&missing), "the error names the blob: {text}");
+    assert!(!text.contains(&missing), "direct upload errors must omit blob hashes: {text}");
     assert_eq!(stand.open_uploads(), 0, "the interrupted upload was aborted");
     assert!(stand.keys().is_empty(), "neither an object nor its manifest was written: {:?}", stand.keys());
 }
