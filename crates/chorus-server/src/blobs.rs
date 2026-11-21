@@ -203,7 +203,9 @@ pub fn expire_uploads(
             continue;
         }
         let key = format!("{hash}:{account}");
-        match std::fs::remove_file(part_for(&dest, account)) {
+        // Remove `part` (which is `<hash>.part` if `part_for_upload` could not rename a legacy
+        // file): an un-unlinkable part keeps its `blob_upload` row and reservation (R4 Hyd-3).
+        match std::fs::remove_file(&part) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
@@ -216,7 +218,8 @@ pub fn expire_uploads(
         }
         unremoved_gone(&key);
         if *legacy != 0 {
-            // the pre-0030 name, in case the adoption above could not rename it
+            // if `<hash>.<account>.part` already existed alongside a pre-0030 `<hash>.part`,
+            // `part_for_upload` returned the per-account name and left `old` behind
             let old = dest.with_extension("part");
             if old != part {
                 discard_part(conn, hash, account, &old).map_err(|e| anyhow::anyhow!("blob expiry: {}", e.1))?;
@@ -2494,5 +2497,66 @@ mod tests {
             )
         };
         assert_eq!((promos, uploads), (0, 0), "failed rename must not orphan blob_promotion or missing blob_upload");
+    }
+
+    /// R4 Hyd-3: when a pre-0030 legacy upload's `<hash>.part` cannot be renamed by
+    /// `part_for_upload` (and cannot be unlinked), `expire_uploads` must keep the `blob_upload`
+    /// row (and its reservation) instead of deleting the row and stranding `<hash>.part`.
+    #[test]
+    fn legacy_unremovable_part_keeps_row_across_expiry() {
+        let _sweep = sweep_lock();
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate_to(&mut conn, "0029_operator_powers").unwrap();
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-hyd3-legacy-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+
+        let now = 10 * 86_400_000;
+        let old_ts = now - UPLOAD_TTL_MS - 1;
+        let hash = format!("{:064x}", 91u32);
+        conn.execute(
+            "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+             VALUES (?1,4096,'image/png',?2,'a',1024,0)",
+            rusqlite::params![hash, old_ts],
+        )
+        .unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        let old_part = dest.with_extension("part");
+        std::fs::create_dir_all(&old_part).unwrap();
+        let held_file = old_part.join("held");
+        std::fs::write(&held_file, b"x").unwrap();
+        // Hold a handle inside the `<hash>.part` directory so `part_for_upload`'s rename fails and
+        // returns `old_part` (mirroring a Windows file lock on `<hash>.part`).
+        let lock = std::fs::File::open(&held_file).unwrap();
+
+        expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1 AND account_id = 'a'", [&hash], |r| r.get(0))
+            .unwrap();
+        let cleanup: i64 = conn
+            .query_row("SELECT count(*) FROM blob_cleanup WHERE hash = ?1 AND account_id = 'a'", [&hash], |r| r.get(0))
+            .unwrap();
+        assert!(
+            rows == 1 || cleanup == 1,
+            "unremovable legacy <hash>.part must keep its blob_upload row or be tracked in blob_cleanup (rows={rows}, cleanup={cleanup})"
+        );
+        assert_eq!(rows, 1, "reservation stays while <hash>.part cannot be removed");
+        assert!(old_part.exists(), "<hash>.part is still on disk");
+
+        // Once the lock clears and `<hash>.part` is removable, the next sweep drops both file and row.
+        drop(lock);
+        std::fs::remove_dir_all(&old_part).unwrap();
+        std::fs::write(&old_part, vec![1u8; 1024]).unwrap();
+        expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
+        let rows_after: i64 = conn
+            .query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1 AND account_id = 'a'", [&hash], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows_after, 0, "now-removable legacy part is swept");
+        assert!(!old_part.exists());
+        assert!(!part_for(&dest, "a").exists());
     }
 }
