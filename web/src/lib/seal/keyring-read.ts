@@ -97,10 +97,11 @@ export async function readKey(kid: string): Promise<StoredKey | undefined> {
  * once, and unknown ids are simply absent from the answer. This is what the service worker calls.
  */
 export async function readKeys(kids: readonly string[]): Promise<StoredKey[]> {
+  const wanted = [...kids];
   const d = await openKeysDb();
   const tx = d.transaction('keys', 'readonly');
   const store = tx.objectStore('keys');
-  const rows = await Promise.all(kids.map((kid) => store.get(kid) as Promise<StoredKey | undefined>));
+  const rows = await Promise.all(wanted.map((kid) => store.get(kid) as Promise<StoredKey | undefined>));
   await tx.done;
   return rows.filter((r): r is StoredKey => r !== undefined);
 }

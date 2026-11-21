@@ -4,11 +4,15 @@
 // filtering, and that a stored `SealKey` still seals and opens after a round trip (the property
 // IndexedDB's structured clone gives, since a `CryptoKey` clones and stays non-extractable).
 
-import { describe, expect, it } from 'vitest';
-import { importSecret, open, seal } from './index';
+import { describe, expect, it, vi } from 'vitest';
+import { openDB } from 'idb';
+import { generateExchangeKey, generateSigningKey, importSecret, open, seal } from './index';
 import { SealError } from './errors';
 import type { DeviceRecords, KeyRecord, KeyringBackend } from './keyring';
-import { openKeyring } from './keyring';
+import { indexedDbBackend, openKeyring, readKeys } from './keyring';
+import { closeKeysDb } from './keyring-read';
+
+vi.mock('idb', () => ({ openDB: vi.fn() }));
 
 const utf8 = (s: string) => new TextEncoder().encode(s);
 const nonce = new Uint8Array(12).fill(0xa1);
@@ -67,6 +71,45 @@ function memoryBackend(): KeyringBackend {
 
 const secretA = new Uint8Array(32).fill(0x11);
 const secretB = new Uint8Array(32).fill(0x22);
+
+it('sends the original records and ids to the database after its connection opens', async () => {
+  const put = vi.fn(async (_store: string, value: unknown, _key?: string) => structuredClone(value));
+  const get = vi.fn(async (_kid: string) => undefined);
+  const db = { put, close: vi.fn(), transaction: () => ({ objectStore: () => ({ get }), done: Promise.resolve() }) };
+  let connect!: (value: typeof db) => void;
+  const pendingDb = new Promise<typeof db>((resolve) => { connect = resolve; });
+  vi.mocked(openDB).mockReturnValue(pendingDb as unknown as ReturnType<typeof openDB>);
+
+  try {
+    const backend = indexedDbBackend();
+    const key = await importSecret(secretA);
+    const record = { kid: key.kid, key: { ...key }, role: 'root' };
+    const device = { exchange: await generateExchangeKey(), signing: await generateSigningKey() };
+    const point = device.exchange.publicPoint.slice();
+    const pin = { chain: ['first'] };
+    const kids = [key.kid];
+    const pending = [
+      backend.putKey(record),
+      backend.putDevice(device),
+      backend.putPin('acc', pin),
+      readKeys(kids),
+    ];
+    record.key.kid = 'changed';
+    record.role = 'other';
+    device.exchange.publicPoint.fill(0);
+    pin.chain[0] = 'changed';
+    kids[0] = 'other';
+    connect(db);
+    await Promise.all(pending);
+    const stored = await Promise.all(put.mock.results.map(({ value }) => value));
+    expect(stored[0]).toMatchObject({ role: 'root', key: { kid: key.kid } });
+    expect(stored[1]).toMatchObject({ exchange: { publicPoint: point } });
+    expect(stored[2]).toEqual({ chain: ['first'] });
+    expect(get).toHaveBeenCalledExactlyOnceWith(key.kid);
+  } finally {
+    await closeKeysDb();
+  }
+});
 
 describe('the keyring store', () => {
   it('keeps a SealKey that still seals and opens after a round trip', async () => {

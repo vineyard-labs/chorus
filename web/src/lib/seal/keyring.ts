@@ -70,7 +70,8 @@ export type Keyring = KeyringBackend;
 export function indexedDbBackend(): KeyringBackend {
   return {
     async putKey(record) {
-      await (await openKeysDb()).put('keys', record);
+      const snapshot = structuredClone(record);
+      await (await openKeysDb()).put('keys', snapshot);
     },
     getKey: (kid) => readKey(kid),
     getKeys: (kids) => readKeys(kids),
@@ -80,13 +81,15 @@ export function indexedDbBackend(): KeyringBackend {
       return rows;
     },
     async putDevice(records) {
-      await (await openKeysDb()).put('device', records, 'device');
+      const snapshot = structuredClone(records);
+      await (await openKeysDb()).put('device', snapshot, 'device');
     },
     async getDevice() {
       return (await (await openKeysDb()).get('device', 'device')) as DeviceRecords | undefined;
     },
     async putPin(account, pin) {
-      await (await openKeysDb()).put('pins', pin, account);
+      const snapshot = structuredClone(pin);
+      await (await openKeysDb()).put('pins', snapshot, account);
     },
     async getPin(account) {
       return (await openKeysDb()).get('pins', account) as Promise<unknown | undefined>;
