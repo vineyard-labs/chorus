@@ -20,11 +20,11 @@ struct BlobEntry {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct Manifest {
+struct Manifest<B = Vec<BlobEntry>> {
     format: u32,
     created_at_ms: i64,
     database_sha256: String,
-    blobs: Vec<BlobEntry>,
+    blobs: B,
 }
 
 fn digest(path: &Path) -> anyhow::Result<(String, u64)> {
@@ -127,16 +127,53 @@ pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
     Ok(snapshot)
 }
 
+const MAX_INNER_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_INNER_MANIFEST_BLOBS: usize = 500_000;
+
+#[derive(Deserialize)]
+struct CheckedBlobs(#[serde(deserialize_with = "read_checked_blobs")] Vec<BlobEntry>);
+
+fn read_checked_blobs<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Vec<BlobEntry>, D::Error> {
+    struct BlobVisitor;
+    impl<'de> serde::de::Visitor<'de> for BlobVisitor {
+        type Value = Vec<BlobEntry>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "up to {MAX_INNER_MANIFEST_BLOBS} blob entries")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
+            let mut blobs = Vec::new();
+            while let Some(blob) = sequence.next_element()? {
+                if blobs.len() == MAX_INNER_MANIFEST_BLOBS {
+                    return Err(serde::de::Error::custom("too many blobs in the snapshot manifest"));
+                }
+                blobs.push(blob);
+            }
+            Ok(blobs)
+        }
+    }
+    decoder.deserialize_seq(BlobVisitor)
+}
+
+fn read_inner_manifest(snapshot: &Path) -> anyhow::Result<Manifest<CheckedBlobs>> {
+    let file = File::open(snapshot.join("manifest.json")).context("the snapshot has no manifest.json")?;
+    let oversize = "the snapshot manifest exceeds the byte limit";
+    ensure!(file.metadata()?.len() <= MAX_INNER_MANIFEST_BYTES, "{oversize}");
+    let mut reader = std::io::BufReader::new(file).take(MAX_INNER_MANIFEST_BYTES + 1);
+    let result = serde_json::from_reader(&mut reader);
+    ensure!(reader.limit() > 0, "{oversize}");
+    result.map_err(|_| anyhow::anyhow!("the snapshot's manifest is not the expected JSON"))
+}
+
 /// Verify a finished snapshot directory read-only: its own manifest is present and parseable, the
 /// database matches the digest the manifest records, and every blob the manifest lists is present
 /// with the recorded size and SHA-256. Returns the number of blobs checked. The offsite restore uses
 /// this before it publishes anything, so a restore that "verifies" cannot contain a snapshot the
 /// ordinary restore would then reject.
 pub fn verify_snapshot(snapshot: &Path) -> anyhow::Result<usize> {
-    let bytes = fs::read(snapshot.join("manifest.json"))
-        .with_context(|| format!("the snapshot has no manifest.json ({})", snapshot.display()))?;
-    let mut manifest: Manifest =
-        serde_json::from_slice(&bytes).context("the snapshot's manifest is not the expected JSON")?;
+    let manifest = read_inner_manifest(snapshot)?;
+    let CheckedBlobs(mut blobs) = manifest.blobs;
     ensure!(manifest.format == 1, "unsupported snapshot manifest format {}", manifest.format);
     let (database_digest, _) = digest(&snapshot.join("chorus.db"))
         .with_context(|| format!("the snapshot has no chorus.db ({})", snapshot.display()))?;
@@ -147,7 +184,7 @@ pub fn verify_snapshot(snapshot: &Path) -> anyhow::Result<usize> {
     // The blob pool sits beside the snapshot directory, for a local snapshot and for a restored tree
     // alike (`<parent>/blobs`).
     let pool = snapshot.parent().unwrap_or_else(|| Path::new(".")).join("blobs");
-    for blob in &manifest.blobs {
+    for blob in &blobs {
         let path = blob_path(&pool, &blob.hash)?;
         let (hash, size) =
             digest(&path).with_context(|| format!("the snapshot's manifest lists a missing blob: {}", blob.hash))?;
@@ -156,19 +193,19 @@ pub fn verify_snapshot(snapshot: &Path) -> anyhow::Result<usize> {
     // Compare with the database as well as the file contents. Otherwise a manifest with a
     // removed entry could verify an incomplete restore. Both walks are sorted and stream one
     // database row at a time.
-    manifest.blobs.sort_unstable_by(|a, b| a.hash.cmp(&b.hash));
+    blobs.sort_unstable_by(|a, b| a.hash.cmp(&b.hash));
     let database = Connection::open_with_flags(snapshot.join("chorus.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut statement = database.prepare("SELECT hash, size FROM blob WHERE is_complete = 1 ORDER BY hash")?;
     let mut rows = statement.query([])?;
     let mismatch = "the snapshot manifest's blob inventory differs from the complete blobs in its database";
-    for blob in &manifest.blobs {
+    for blob in &blobs {
         let row = rows.next()?.context(mismatch)?;
         let hash = row.get_ref(0)?.as_str()?;
         let size = u64::try_from(row.get::<_, i64>(1)?).ok();
         ensure!(hash == blob.hash && size == Some(blob.size), "{mismatch}");
     }
     ensure!(rows.next()?.is_none(), "{mismatch}");
-    Ok(manifest.blobs.len())
+    Ok(blobs.len())
 }
 
 fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
@@ -404,6 +441,17 @@ mod tests {
         manifest.blobs.push(BlobEntry { hash, size: contents.len() as u64 });
         fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         assert_eq!(verify_snapshot(&snapshot).unwrap(), 1);
+    }
+
+    #[test]
+    fn an_oversized_inner_manifest_is_refused_before_parse_or_database_access() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::offsite::Tree(target.join(format!("backup-large-manifest-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+        let file = File::create(root.0.join("manifest.json")).unwrap();
+        file.set_len(64 * 1024 * 1024 + 1).unwrap();
+        let error = verify_snapshot(&root.0).unwrap_err();
+        assert!(format!("{error:#}").contains("manifest exceeds the byte limit"), "{error:#}");
     }
 
     #[test]
