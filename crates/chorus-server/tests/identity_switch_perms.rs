@@ -27,6 +27,21 @@ const EXCLUDED: &str = "this chat is closed to some of your members";
 /// D-271: the code a write into an archived or deleted chat, a deleted space or an erased thread
 /// parent is refused with (it lands in Sync issues with the reason).
 const READ_ONLY: &str = "chat_read_only";
+const KEPT_FULL: &str = "this private chat is kept to some of your members: only they can speak here";
+const EXCLUDED_FULL: &str = "this chat is closed to some of your members: they can't speak here";
+
+/// The refusal a write into a nested chat with `damage` gets: D-271's reason when the chain is
+/// archived, deleted or broken, else the speaker rule's own text (`policy`).
+fn closed_reason(damage: &str, policy: &'static str) -> &'static str {
+    match damage {
+        "archived" => "This channel was archived",
+        "deleted" => "This channel was deleted",
+        "deleted space" => "This space was deleted",
+        "missing parent" => "The message this thread belongs to was deleted",
+        "cycle" | "other space" => "This thread's chat can't be found",
+        _ => policy,
+    }
+}
 
 fn send_op(space: &str, channel: &str, member: &str, at: i64) -> Op {
     Op {
@@ -419,7 +434,8 @@ fn closed_nested_chats_refuse_each_access_consumer() {
                 // as clients write them: an edit's or a reaction's entity is the message it changes
                 op.entity_id = Some(target.clone());
             }
-            assert!(perms::write_denied(&w.c, &a, &op).unwrap().is_some(), "{damage}: {kind} into closed chat");
+            let why = perms::write_denied(&w.c, &a, &op).unwrap();
+            assert_eq!(why.as_deref(), Some(closed_reason(damage, KEPT_FULL)), "{damage}: {kind} into closed chat");
         }
 
         let mut preserved = send_op(&space, &nested, &robin, at);
@@ -764,4 +780,133 @@ fn a_body_edit_cannot_put_words_under_a_refused_member() {
         "segments": [{"offset": 0, "length": 9, "authors": [kai]}]});
     let why = w.refused(&a, "message.edit", &scope, &by_june, segments);
     assert!(why.contains(KEPT), "the stored authors [June] are still the message's: {why}");
+}
+
+/// D3 r5 Opus L4: the consumer matrix for shared spaces, both write paths. `a` has an exclusion
+/// that applies to the chain (Kai, on the root), so its writes resolve (the slow path); `b` has none,
+/// so its writes take the indexed shortcut. Every damage is driven through ingest and the exact
+/// code and text are asserted, with the notification and policy consumers beside them. A malformed
+/// list has no effect in a shared space (D-155), except that a nested malformed thread keeps the
+/// narrower rule for an account an exclusion applies to.
+#[test]
+fn closed_nested_shared_chats_refuse_each_access_consumer() {
+    use chorus_server::identity_load;
+
+    for damage in [
+        "archived",
+        "deleted",
+        "malformed",
+        "malformed root",
+        "cycle",
+        "missing parent",
+        "deleted space",
+        "other space",
+    ] {
+        let mut w = World::new();
+        let a = w.account("system", "a");
+        let b = w.account("person", "b");
+        let space = w.space(&a, "shared", "Shared");
+        w.join(&a, &space, &b);
+        let kai = w.member(&a, "Kai");
+        let june = w.member(&a, "June");
+        let robin = w.member(&b, "Robin");
+        let scope = format!("space:{space}");
+        let root = w.channel(&a, &space, "text", "root", json!({}));
+        let first = w.say(&a, &space, &root, &[&june], "start");
+        let thread = w.channel(&a, &space, "thread", "first", json!({"parent_message_id": first}));
+        let second = w.say(&a, &space, &thread, &[&june], "continue");
+        let nested = w.channel(&a, &space, "thread", "second", json!({"parent_message_id": second}));
+        let by_june = w.say(&a, &space, &nested, &[&june], "june's");
+        let by_robin = w.say(&b, &space, &nested, &[&robin], "robin's");
+        w.pref(&a, &format!("chat_exclude:{root}"), json!([kai]));
+        w.pref(&a, &format!("notify_channel:{nested}"), json!("all"));
+        match damage {
+            "archived" => drop(w.op(&a, "channel.archive", &scope, &root, json!({}))),
+            "deleted" => drop(w.op(&a, "channel.delete", &scope, &root, json!({}))),
+            "malformed" => {
+                w.c.execute("UPDATE channel SET member_ids = '{}' WHERE id = ?1", [&thread]).unwrap();
+            }
+            "malformed root" => {
+                w.c.execute("UPDATE channel SET member_ids = '{}' WHERE id = ?1", [&root]).unwrap();
+            }
+            "cycle" => {
+                w.c.execute("UPDATE channel SET parent_message_id = ?2 WHERE id = ?1", [&thread, &by_june]).unwrap();
+            }
+            "missing parent" => {
+                w.c.execute("DELETE FROM message WHERE id = ?1", [&first]).unwrap();
+            }
+            "deleted space" => drop(w.op(&a, "space.delete", &scope, &space, json!({}))),
+            "other space" => {
+                let other = w.space(&a, "shared", "Other");
+                let room = w.channel(&a, &other, "text", "other", json!({}));
+                let message = w.say(&a, &other, &room, &[&june], "wrong space");
+                w.c.execute("UPDATE channel SET parent_message_id = ?2 WHERE id = ?1", [&thread, &message]).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let read_only = closed_reason(damage, "") != "";
+        let at = w.at();
+        // the policy consumers
+        for account in [&a, &b] {
+            let policy = identity_load::chat_policy(&w.c, account, at, &nested).unwrap();
+            if read_only {
+                assert_eq!(perms::kept_answer(&w.c, account, &nested).unwrap(), perms::Kept::Closed, "{damage}");
+                assert_eq!(policy.speakers, chorus_core::identity::access::Speakers::Closed, "{damage}");
+            } else {
+                assert_ne!(perms::kept_answer(&w.c, account, &nested).unwrap(), perms::Kept::Closed, "{damage}");
+            }
+        }
+        // the write consumers, through ingest: (writer, its member, a message of its own)
+        for (writer, member, own) in [(&a, &june, &by_june), (&b, &robin, &by_robin)] {
+            let shapes = [
+                (
+                    "message.send",
+                    w.id(),
+                    json!({"channel_id": nested, "authors": [member], "text": "x", "entities": []}),
+                ),
+                ("message.send", w.id(), json!({"channel_id": nested, "authors": [], "text": "x", "entities": []})),
+                ("message.forward", w.id(), json!({"channel_id": nested, "authors": [member]})),
+                ("message.edit", own.clone(), json!({"message_id": own, "text": "edited", "entities": []})),
+                (
+                    "reaction.add",
+                    own.clone(),
+                    json!({"target_type": "message", "target_id": own, "emoji": "heart", "member_id": member}),
+                ),
+            ];
+            for (kind, entity, payload) in shapes {
+                let unattributed = payload.get("authors").is_some_and(|v| v == &json!([]));
+                // the slow path keeps a nested chain with a malformed list anywhere in it closed for
+                // `a`, whose exclusion applies (`server_chat_policy`); `b` has no speaker rule
+                let narrowed = writer == &a && damage.starts_with("malformed");
+                let expected = if read_only {
+                    Some((READ_ONLY, closed_reason(damage, "")))
+                } else if narrowed || (writer == &a && unattributed) {
+                    Some(("forbidden", EXCLUDED_FULL))
+                } else {
+                    None
+                };
+                if let Some((code, text)) = expected {
+                    let (got_code, got) = w.refusal(writer, kind, &scope, &entity, payload.clone());
+                    assert_eq!(
+                        (got_code.as_str(), got.as_str()),
+                        (code, text),
+                        "{damage}: {kind} by {writer} {payload}"
+                    );
+                } else {
+                    w.op(writer, kind, &scope, &entity, payload.clone());
+                }
+            }
+        }
+        // the notification consumer: a preserved message (as a restore replays it) queues nothing
+        // for a read-only chain
+        let mut preserved = send_op(&space, &nested, &robin, at);
+        preserved.account_id = Some(b.clone());
+        preserved.payload["entities"] = json!([World::mention(&june)]);
+        chorus_server::activity::on_op(&w.c, &preserved, at).unwrap();
+        let queued = w.count(
+            "SELECT count(*) FROM notification WHERE source_op_id = ?1 AND recipient_account_id = ?2",
+            &[&preserved.id, &a],
+        );
+        assert_eq!(queued > 0, !read_only, "{damage}: notified only while the chain is live");
+    }
 }
