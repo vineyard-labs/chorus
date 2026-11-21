@@ -616,20 +616,46 @@ fn private_chat(
             .query_row([&channel], |r| r.get(0))?;
         return Ok(exists.then(|| refusal(dm)));
     }
-    let mut speakers = string_list(p.get("authors"));
-    for s in p.get("segments").and_then(Value::as_array).into_iter().flatten() {
-        speakers.extend(string_list(s.get("authors")));
-    }
-    speakers.extend(str_of(p, "member_id").map(str::to_string));
-    let allowed = if speakers.is_empty() {
+    let units = attribution(o);
+    let allowed = if units.is_empty() {
         // Text-only edits preserve attribution. An explicit empty author or segment list is a
         // change of attribution, just like an unattributed send or reaction.
         (k == "message.edit" && p.get("authors").is_none() && p.get("segments").is_none())
             || policy.speakers.allows(None)
     } else {
-        speakers.iter().all(|speaker| policy.speakers.allows(Some(speaker)))
+        units.iter().all(|unit| match unit.as_slice() {
+            [] => policy.speakers.allows(None),
+            speakers => speakers.iter().all(|speaker| policy.speakers.allows(Some(speaker))),
+        })
     };
     Ok((!allowed).then(|| refusal(dm)))
+}
+
+/// Who the record `o` projects speaks as, read exactly as its projector reads it (D3 r5 Astra 2),
+/// one list per attribution the projector stores; an empty list is speech by nobody.
+///
+/// - A message (`project::message_rows`): its `authors`, and each of its `segments`' `authors`
+///   when it has segments (without them its one segment is its `authors`).
+/// - A reaction (the `reaction` set's key): its `member_id`.
+///
+/// A field the projector ignores is never read, so it can't turn a refusal into an acceptance.
+/// An edit names only what it changes: an empty answer there means it leaves attribution as it is.
+fn attribution(o: &Op) -> Vec<Vec<String>> {
+    let p = &o.payload;
+    match o.kind.as_str() {
+        "message.send" | "message.forward" | "message.edit" => {
+            let mut units = Vec::new();
+            if o.kind != "message.edit" || p.get("authors").is_some() {
+                units.push(string_list(p.get("authors")));
+            }
+            for segment in p.get("segments").and_then(Value::as_array).into_iter().flatten() {
+                units.push(string_list(segment.get("authors")));
+            }
+            units
+        }
+        "reaction.add" | "reaction.remove" => vec![str_of(p, "member_id").map(str::to_string).into_iter().collect()],
+        _ => Vec::new(),
+    }
 }
 
 /// The refusal text. In a DM it is D-098's (§5.7 reuses it for an exclusion there): the chat is

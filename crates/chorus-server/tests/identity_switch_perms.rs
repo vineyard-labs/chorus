@@ -502,3 +502,77 @@ fn an_edit_is_judged_against_the_message_it_changes() {
     w.op(&a, "message.edit", &scope, &open, edit(&open));
     assert_eq!(stored(&w, &open), ("rin's words".to_string(), vec![rin.clone()]));
 }
+
+/// D3 r5 Astra 2: each projector reads its own attribution fields. A message is attributed by
+/// `authors` and its segments' `authors`; a reaction by its `member_id`. A field the projector
+/// ignores must never count as a speaker: an unattributed message carrying `member_id: Kai`, or a
+/// reaction with no `member_id` carrying `authors: [Kai]`, would otherwise pass Kai's kept chat and
+/// be stored as speech by nobody.
+#[test]
+fn only_the_attribution_a_projector_reads_counts_as_a_speaker() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let (space, _general) = dm(&mut w, &a, &b);
+    let kai = w.member(&a, "Kai");
+    let kept = w.private_channel(&a, &space, "Kept", &[&kai]);
+    let target = w.say(&a, &space, &kept, &[&kai], "start");
+    let check = |kind: &str, payload: serde_json::Value| {
+        let mut op = send_op(&space, &kept, &kai, chorus_server::now_ms());
+        op.kind = kind.into();
+        if !matches!(kind, "message.send" | "message.forward") {
+            op.entity_id = Some(target.clone());
+        }
+        op.payload = payload;
+        perms::write_denied(&w.c, &a, &op).unwrap()
+    };
+    let ignored = [
+        ("message.send", json!({"channel_id": kept, "authors": [], "member_id": kai, "text": "x"})),
+        ("message.send", json!({"channel_id": kept, "member_id": kai, "text": "x"})),
+        ("message.forward", json!({"channel_id": kept, "authors": [], "member_id": kai})),
+        ("message.edit", json!({"message_id": target, "authors": [], "member_id": kai, "text": "x"})),
+        ("message.edit", json!({"message_id": target, "segments": [], "authors": [], "member_id": kai})),
+        ("reaction.add", json!({"target_type": "message", "target_id": target, "emoji": "heart", "authors": [kai]})),
+        (
+            "reaction.add",
+            json!({"target_type": "message", "target_id": target, "emoji": "heart",
+                   "segments": [{"offset": 0, "length": 1, "authors": [kai]}]}),
+        ),
+        ("reaction.remove", json!({"target_type": "message", "target_id": target, "emoji": "heart", "authors": [kai]})),
+    ];
+    for (kind, payload) in ignored {
+        let why = check(kind, payload.clone());
+        assert!(why.as_deref().is_some_and(|w| w.contains(KEPT)), "{kind} {payload}: unattributed: {why:?}");
+    }
+    // a segment the projector stores with nobody is unattributed speech too
+    let unattributed_segment = json!({"channel_id": kept, "authors": [kai], "text": "xy",
+        "segments": [{"offset": 0, "length": 1, "authors": [kai]}, {"offset": 1, "length": 1, "authors": []}]});
+    assert!(check("message.send", unattributed_segment).is_some(), "a segment by nobody");
+    // controls: the fields each projector reads
+    let read = [
+        ("message.send", json!({"channel_id": kept, "authors": [kai], "text": "x"})),
+        (
+            "message.send",
+            json!({"channel_id": kept, "authors": [kai], "text": "x",
+                   "segments": [{"offset": 0, "length": 1, "authors": [kai]}]}),
+        ),
+        ("message.forward", json!({"channel_id": kept, "authors": [kai]})),
+        ("message.edit", json!({"message_id": target, "authors": [kai], "text": "x"})),
+        ("reaction.add", json!({"target_type": "message", "target_id": target, "emoji": "heart", "member_id": kai})),
+        ("reaction.remove", json!({"target_type": "message", "target_id": target, "emoji": "heart", "member_id": kai})),
+    ];
+    for (kind, payload) in read {
+        assert_eq!(check(kind, payload.clone()), None, "{kind} {payload}");
+    }
+    // through ingest: refused, and nothing is stored as speech by nobody
+    let id = w.id();
+    let (code, why) = w.refusal(
+        &a,
+        "message.send",
+        &format!("space:{space}"),
+        &id,
+        json!({"channel_id": kept, "authors": [], "member_id": kai, "text": "x", "entities": []}),
+    );
+    assert_eq!(code, "forbidden", "{why}");
+    assert_eq!(w.count("SELECT count(*) FROM message WHERE id = ?1", &[&id]), 0);
+}
