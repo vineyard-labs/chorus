@@ -298,13 +298,24 @@ pub enum Surface<'a> {
 /// an empty `Only` is "restricted to nobody", never "unrestricted".
 pub enum Readers { Any, Only(Vec<String>) }
 
+/// Display data only: what a chat screen shows (who it is kept to, who is listed as speaking).
+/// Its lists cannot say "open" apart from "closed" or "nobody" (an empty list is all three), so
+/// no permission or notification decision reads them: those ask `may_speak` (devices) or
+/// `ChatPolicy` (the server), which name every state.
 pub struct ChatAccess {
     pub visible: bool,
-    pub kept: Vec<String>,        // members who would see it if here: today's `kept_to`
-    pub speakers: Vec<String>,    // members who may speak (D-098 chats); empty = not limited
+    pub kept: Vec<String>,        // display: members who would see it if here
+    pub speakers: Vec<String>,    // display: members listed as speaking in a D-098 chat; never a permission
     pub closed_for_us: bool,      // our listed members all ended with no maintainer (§4.5)
     pub why: Vec<Reason>,
 }
+
+/// The decision a consumer acts on. A restricted variant carries a non-empty member list, so an
+/// empty answer can never be read as unrestricted; every unknown, closed or malformed state is
+/// `Closed`. `Speakers::allows(None)` (an unattributed write) is true only for `Open`.
+pub struct ChatPolicy { pub kept: Kept, pub speakers: Speakers }
+pub enum Kept { Open, Members(NonEmptyMembers), Closed }          // notifications (D-098, D-264)
+pub enum Speakers { Open, Except(NonEmptyMembers), Members(NonEmptyMembers), Closed } // writes
 ```
 
 ### 1.4 Effects
