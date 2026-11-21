@@ -468,7 +468,8 @@ fn a_chat_hidden_by_an_exclusion_queues_no_notification() {
         let kai = w.member(&a, "Kai");
         let june = w.member(&a, "June");
         let robin = w.member(&b, "Robin");
-        let chat = if private { w.private_channel(&a, &space, "Kept", &[kai.as_str(), june.as_str()]) } else { general };
+        let chat =
+            if private { w.private_channel(&a, &space, "Kept", &[kai.as_str(), june.as_str()]) } else { general };
         w.pref(&a, &format!("notify_member:{june}"), json!({"dms": "always"}));
         w.pref(&a, &format!("chat_exclude:{chat}"), json!([kai]));
         front(&mut w, &a, &june);
