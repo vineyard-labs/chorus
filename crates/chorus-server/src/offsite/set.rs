@@ -58,9 +58,14 @@ impl Set {
     }
 
     /// Bytes of the database and of the blobs it lists (from the manifest's sizes).
-    pub fn totals(&self) -> (u64, u64) {
-        let blobs = self.manifest.blobs.iter().map(|b| b.size).sum();
-        (std::fs::metadata(self.directory.join("chorus.db")).map(|m| m.len()).unwrap_or(0), blobs)
+    pub fn totals(&self) -> anyhow::Result<(u64, u64)> {
+        let blobs = self
+            .manifest
+            .blobs
+            .iter()
+            .try_fold(0u64, |total, blob| total.checked_add(blob.size))
+            .context("the total blob size in the snapshot manifest is out of range")?;
+        Ok((std::fs::metadata(self.directory.join("chorus.db")).map(|m| m.len()).unwrap_or(0), blobs))
     }
 
     /// Every file in the set, as (tar name, path on disk, expected size), in a fixed order, **one at
@@ -319,6 +324,18 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_whose_blob_sizes_overflow_is_refused_without_panicking() {
+        let directory = temp("overflow");
+        let manifest = serde_json::from_str(&format!(
+            "{{\"created_at_ms\":0,\"database_sha256\":\"\",\"blobs\":[{{\"hash\":\"a\",\"size\":{}}},{{\"hash\":\"b\",\"size\":1}}]}}",
+            u64::MAX
+        ))
+        .unwrap();
+        let set = Set { directory, manifest, blobs: PathBuf::new() };
+        assert!(set.totals().is_err());
+    }
+
+    #[test]
     fn a_set_round_trips_through_the_tar_and_keeps_only_relative_names() {
         let root = temp("roundtrip");
         let snapshot = root.join("chorus-20261117-040000-00c0ffee");
@@ -338,7 +355,7 @@ mod tests {
         .unwrap();
         let set = Set::open(&snapshot).unwrap();
         assert_eq!(set.backup_id(), "00c0ffee");
-        assert_eq!(set.totals(), (14, 6));
+        assert_eq!(set.totals().unwrap(), (14, 6));
         let mut tar = Vec::new();
         let written = write_tar(&set, &mut tar).unwrap();
         assert_eq!(written as usize, tar.len());

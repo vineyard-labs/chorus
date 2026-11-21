@@ -210,7 +210,7 @@ pub async fn upload(cfg: &Config, snapshot: &Path) -> anyhow::Result<Uploaded> {
     let (backup_set, facts, database_bytes, blob_bytes) = tokio::task::spawn_blocking(move || {
         let set = set::Set::open(&snapshot)?;
         let facts = database_facts(&set.directory.join("chorus.db"))?;
-        let (database_bytes, blob_bytes) = set.totals();
+        let (database_bytes, blob_bytes) = set.totals()?;
         Ok::<_, anyhow::Error>((set, facts, database_bytes, blob_bytes))
     })
     .await
@@ -421,6 +421,10 @@ impl Default for ProgressPolicy {
 /// Read a whole object, calling `sink` per chunk, with two bounds: never past `expected` bytes
 /// (the record's or sidecar's size) and never slower than the progress policy. Returns the byte
 /// count.
+fn chunk_fits(bytes: u64, chunk_len: usize, expected: u64) -> bool {
+    bytes <= expected && (chunk_len as u64) <= expected - bytes
+}
+
 async fn stream_object(
     response: &mut reqwest::Response,
     expected: u64,
@@ -432,7 +436,7 @@ async fn stream_object(
     let mut window_bytes = 0u64;
     while let Some(chunk) = response.chunk().await.map_err(|e| anyhow::anyhow!("reading the object: {e}"))? {
         ensure!(
-            bytes.saturating_add(chunk.len() as u64) <= expected,
+            chunk_fits(bytes, chunk.len(), expected),
             "the object is larger than the manifest says (it promised {expected} bytes)"
         );
         sink(&chunk)?;
@@ -1096,7 +1100,7 @@ pub async fn check_due(cfg: &Config, now: i64) -> bool {
     let state = read_state(cfg).await;
     let days = cfg.offsite.check_days.max(1);
     match state.last_check_at {
-        Some(at) => now - at >= days * 86_400_000,
+        Some(at) => i128::from(now) - i128::from(at) >= i128::from(days) * 86_400_000,
         None => state.last_upload.is_some(),
     }
 }
@@ -1253,6 +1257,26 @@ mod tests {
         let resolved = resolve(Path::new("a/b/../c/./d"));
         assert!(resolved.is_absolute());
         assert!(resolved.ends_with("a/c/d"), "{}", resolved.display());
+    }
+
+    #[tokio::test]
+    async fn extreme_offsite_intervals_do_not_overflow() {
+        let root = super::super::Tree(temp("interval"));
+        let mut cfg = Config::default();
+        cfg.server.data_dir = root.0.clone();
+        cfg.offsite.check_days = i64::MAX;
+        State { last_check_at: Some(0), ..State::default() }.write(&cfg).unwrap();
+        assert!(!check_due(&cfg, i64::MAX).await);
+        cfg.offsite.check_days = 30;
+        State { last_check_at: Some(i64::MIN), ..State::default() }.write(&cfg).unwrap();
+        assert!(check_due(&cfg, i64::MAX).await);
+    }
+
+    #[test]
+    fn stream_size_guard_rejects_chunks_past_u64_max() {
+        assert!(!chunk_fits(u64::MAX, 1, u64::MAX));
+        assert!(chunk_fits(u64::MAX - 1, 1, u64::MAX));
+        assert!(!chunk_fits(u64::MAX - 1, 2, u64::MAX));
     }
 
     /// A directory for these tests: the target dir when there is one (the owner's C: is nearly
