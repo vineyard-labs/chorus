@@ -905,11 +905,8 @@ fn create_private_file(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
-/// Publish `staging` as `target` without replacing anything. On Linux the rename itself is
-/// no-replace (`RENAME_NOREPLACE`) and is made out of the open handles this run holds, so a
-/// directory that appears in the same instant is left in place; on Windows a directory rename onto
-/// an existing path fails, which is the same guarantee. Other Unix systems fall back to a
-/// check-then-rename with a residual instant between them, noted in the docs.
+/// Publish a staged directory using an exclusive native move. A filesystem that cannot provide
+/// that guarantee leaves the staging tree untouched.
 fn publish_no_replace(
     dir: &File,
     parent_dir: &File,
@@ -917,28 +914,41 @@ fn publish_no_replace(
     name: &std::ffi::OsStr,
     target: &Path,
 ) -> anyhow::Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        use rustix::fs::{RenameFlags, renameat_with};
-        match renameat_with(dir, STAGING, parent_dir, name, RenameFlags::NOREPLACE) {
-            Ok(()) => return Ok(()),
-            Err(rustix::io::Errno::EXIST) => {
-                return Err(anyhow::anyhow!("the restore destination appeared while restoring: {}", target.display()));
-            }
-            Err(error) if error == rustix::io::Errno::NOSYS || error == rustix::io::Errno::INVAL => {
-                // a filesystem without RENAME_NOREPLACE: fall through to the checked form
-            }
-            Err(error) => {
-                return Err(anyhow::anyhow!("renaming {} to {}: {error}", staging.display(), target.display()));
-            }
-        }
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    let outcome = {
+        let _ = staging;
+        rustix::fs::renameat_with(dir, STAGING, parent_dir, name, rustix::fs::RenameFlags::NOREPLACE)
+            .map_err(std::io::Error::from)
+    };
+
+    #[cfg(windows)]
+    let outcome = {
+        let _ = (dir, parent_dir, name);
+        winsafe::MoveFileEx(windows_path(staging)?, Some(windows_path(target)?), winsafe::co::MOVEFILE::default())
+            .map_err(|error| std::io::Error::from_raw_os_error(error.raw() as i32))
+    };
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    let outcome = {
+        let _ = (dir, parent_dir, name, staging);
+        Err(std::io::ErrorKind::Unsupported.into())
+    };
+
+    finish_publication(outcome, target)
+}
+
+#[cfg(windows)]
+fn windows_path(path: &Path) -> std::io::Result<&str> {
+    path.to_str()
+        .filter(|path| !path.contains('\0'))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid Windows path"))
+}
+
+fn finish_publication(outcome: std::io::Result<()>, target: &Path) -> anyhow::Result<()> {
+    if outcome.is_err() && target.symlink_metadata().is_ok() {
+        anyhow::bail!("the restore destination appeared while restoring: {}", target.display());
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (dir, parent_dir, name);
-    if target.exists() {
-        return Err(anyhow::anyhow!("the restore destination appeared while restoring: {}", target.display()));
-    }
-    std::fs::rename(staging, target).with_context(|| format!("renaming {} to {}", staging.display(), target.display()))
+    outcome.context("publishing the restore with an exclusive move")
 }
 
 fn restore_file(
@@ -1328,6 +1338,34 @@ mod tests {
         drop(scratch);
         assert_eq!(std::fs::read(tree.join("sentinel.txt")).unwrap(), b"sentinel");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unsupported_exclusive_publication_leaves_the_staging_tree_in_place() {
+        let root = super::super::Tree(temp("unsupported"));
+        let stage = root.0.join("tree");
+        let destination = root.0.join("into");
+        std::fs::create_dir(&stage).unwrap();
+        let error = std::io::Error::from(std::io::ErrorKind::Unsupported);
+        assert!(finish_publication(Err(error), &destination).is_err());
+        assert!(stage.is_dir());
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    fn exclusive_move_preserves_an_empty_destination() {
+        let root = super::super::Tree(temp("exclusive"));
+        let mut scratch = Scratch::acquire(&root.0, std::ffi::OsStr::new("scratch")).unwrap();
+        let stage = scratch.create_tree().unwrap();
+        let destination = root.0.join("into");
+        std::fs::create_dir(&destination).unwrap();
+        let original = EntryId::at(&destination).unwrap();
+        let result =
+            publish_no_replace(&scratch.dir, &scratch.parent_dir, &stage, std::ffi::OsStr::new("into"), &destination);
+        assert!(result.is_err());
+        assert_eq!(EntryId::at(&destination), Some(original));
+        assert!(stage.is_dir());
     }
 
     /// The ordinary path is unchanged: the tree is published, and nothing of the run's own is left.
