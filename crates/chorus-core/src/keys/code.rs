@@ -1,10 +1,11 @@
 //! Codes people read and type (ENCRYPTION.md §4.9): comparison codes, fingerprints, the
-//! recovery code, and `kid(Q)`. Only SHA-2 is needed, so this is always compiled.
+//! recovery code, and `kid(Q)`. These helpers are always compiled.
 //!
 //! The comparison codes' and fingerprints' labels and inputs are still changing, so they take
 //! the label and the parts (`statement::hash_input`) from the caller.
 
 use sha2::{Digest, Sha256, Sha512};
+use subtle::ConstantTimeEq;
 
 use super::statement::hash_input;
 use crate::seal::enc::{b64, crockford, group4, uncrockford};
@@ -54,12 +55,10 @@ pub fn decode_code(typed: &str) -> Result<[u8; 10]> {
     Ok(a)
 }
 
-/// Whether a typed code is the expected one. The comparison is over all ten bytes with no early
-/// exit: `expected` is the code's secret `a`, and a byte-at-a-time `==` would let a guess learn how
-/// many leading bytes it already has (F3 H4). Rust gives `[u8; 10] ==` no constant-time contract,
-/// so the ten XORs are explicit, as `mac_verify` does for a tag.
+/// Whether a typed code is the expected one. Once decoded, the ten bytes are compared with a
+/// constant-time primitive so a guess cannot learn how many leading bytes match the secret `a`.
 pub fn code_matches(typed: &str, expected: &[u8; 10]) -> bool {
-    decode_code(typed).is_ok_and(|b| b.iter().zip(expected.iter()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0)
+    decode_code(typed).is_ok_and(|bytes| bool::from(bytes.ct_eq(expected)))
 }
 
 /// `SHA-512(label 0x00 lp(part₁) …)[0..60]` as 12 groups of 5 digits: group i =

@@ -302,6 +302,7 @@ Pin here as they are adopted (tool/library → version → date → why).
 | serde / serde_json | 1.0.x | 2026-09-23 | |
 | uuid | 1.x (v7 via `Builder::from_unix_timestamp_millis`) | 2026-09-23 | Core stays pure: callers pass time + random bytes. |
 | sha2 | 0.10 | 2026-09-23 | Digests, blob hashes. |
+| subtle | 2.6.1 | 2026-11-21 | Constant-time comparison of decoded approval codes in default core builds. Already pinned transitively in the lockfile. |
 | thiserror | 2.x | 2026-09-23 | |
 | proptest | 1.x (dev) | 2026-09-23 | Convergence simulator. |
 | uniffi | 0.32.1 (proc-macro, library-mode bindgen; bin `uniffi-bindgen` in chorus-ffi) | 2026-09-23 | Kotlin bindings need JNA on Android (`net.java.dev.jna:jna:5.x@aar`). |

@@ -27,6 +27,7 @@ p256 = { version = "0.14", default-features = false, features = ["alloc", "ecdh"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+subtle = "=2.6.1"
 thiserror = "2"
 uuid = { version = "1", features = ["v5"] }
 
