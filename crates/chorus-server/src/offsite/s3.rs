@@ -12,9 +12,8 @@
 //! continuation token is an error, a token that repeats is refused, and a traversal is bounded, so
 //! a broken service cannot silently hide objects or loop forever.
 //!
-//! Nothing here can leak a credential: [`S3Error`] carries the request's status and the service's
-//! error text (scrubbed of the secret before it is built), never the `Authorization` header, and
-//! [`Credentials`](crate::offsite::sigv4::Credentials)'s `Debug` redacts the secret.
+//! Diagnostics use the HTTP status, recognized service codes, and fixed transport messages.
+//! Signed routing details and credentials stay in the request.
 
 use std::time::Duration;
 
@@ -99,13 +98,13 @@ fn build_client(request: Option<Duration>, read: Duration) -> Result<reqwest::Cl
     if let Some(request) = request {
         builder = builder.timeout(request);
     }
-    builder.build().map_err(|e| S3Error::Config(format!("can't build the HTTP client: {e}")))
+    builder.build().map_err(|_| S3Error::Config("can't build the offsite HTTP client".into()))
 }
 
 impl S3 {
     pub fn new(offsite: &Offsite, credentials: Credentials) -> Result<S3, S3Error> {
-        let endpoint = Url::parse(offsite.endpoint.trim())
-            .map_err(|e| S3Error::Config(format!("offsite.endpoint is not a URL: {e}")))?;
+        let endpoint =
+            Url::parse(offsite.endpoint.trim()).map_err(|_| S3Error::Config("offsite.endpoint is not a URL".into()))?;
         if !matches!(endpoint.scheme(), "http" | "https") {
             return Err(S3Error::Config("offsite.endpoint must be http or https".into()));
         }
@@ -149,7 +148,7 @@ impl S3 {
     /// stops as soon as the cap is crossed.
     async fn read_capped(&self, mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, S3Error> {
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))? {
+        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
             if body.len().saturating_add(chunk.len()) > limit {
                 return Err(S3Error::Xml(format!("the response is larger than the {limit}-byte limit")));
             }
@@ -178,7 +177,7 @@ impl S3 {
                     .mode();
                 if mode & 0o077 != 0 {
                     return Err(S3Error::Credentials(format!(
-                        "offsite.credentials_file is readable by group or others (mode {:03o}); make it 0600: {path}",
+                        "offsite.credentials_file is readable by group or others (mode {:03o}); make it 0600",
                         mode & 0o777
                     )));
                 }
@@ -199,10 +198,7 @@ impl S3 {
                 )),
             };
         }
-        Err(S3Error::Credentials(format!(
-            "no S3 credentials: set {} and {}, or offsite.credentials_file",
-            offsite.access_key_env, offsite.secret_key_env
-        )))
+        Err(S3Error::Credentials("no S3 credentials in the configured environment or credentials file".into()))
     }
 
     /// `host[:port]`, the default port left out: the value of the `Host` header being signed.
@@ -331,30 +327,7 @@ impl S3 {
         for (name, value) in &signed.headers {
             request = request.header(name, value);
         }
-        request.body(body).send().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))
-    }
-
-    /// Replace the secret with `<redacted>`, in case a service ever echoes what it was sent.
-    /// Scrub a final error, so a message a service echoed cannot carry a credential even after it
-    /// was formatted into the detail (200+`<Error>`, a refused body, an XML text).
-    fn scrub_error(&self, error: S3Error) -> S3Error {
-        match error {
-            S3Error::Status { status, detail } => S3Error::Status { status, detail: detail.map(|d| self.scrub(d)) },
-            S3Error::Refused(text) => S3Error::Refused(self.scrub(text)),
-            S3Error::Xml(text) => S3Error::Xml(self.scrub(text)),
-            S3Error::Http(text) => S3Error::Http(self.scrub(text)),
-            other => other,
-        }
-    }
-
-    fn scrub(&self, text: String) -> String {
-        let mut text = text;
-        for secret in [self.credentials.secret_text(), self.credentials.session_token_text().unwrap_or_default()] {
-            if !secret.is_empty() {
-                text = text.replace(secret, "<redacted>");
-            }
-        }
-        text
+        request.body(body).send().await.map_err(transport_error)
     }
 
     async fn expect_success(&self, response: reqwest::Response) -> Result<reqwest::Response, S3Error> {
@@ -367,14 +340,7 @@ impl S3 {
             .await
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .unwrap_or_default();
-        let body = self.scrub(body);
-        let detail = error_code(&body)
-            .or_else(|| {
-                let trimmed = body.trim();
-                (!trimmed.is_empty()).then(|| trimmed.chars().take(300).collect::<String>())
-            })
-            // scrub the final message too: a service may echo what it was sent in a code or message
-            .map(|detail| self.scrub(detail));
+        let detail = service_detail(&body);
         Err(S3Error::Status { status, detail })
     }
 
@@ -512,8 +478,7 @@ impl S3 {
                 // S3 documents a 200 whose body is an error: the headers go out before the object
                 // is assembled, so the answer is the body, not the status.
                 let body = self.read_capped(response, XML_BODY_LIMIT).await?;
-                let body = self.scrub(String::from_utf8_lossy(&body).into_owned());
-                completion_result(&body).map_err(|error| self.scrub_error(error))
+                completion_result(&String::from_utf8_lossy(&body))
             })
             .await;
         if let Err(error) = &result {
@@ -713,8 +678,7 @@ fn check_token_limit(token: &str) -> Result<(), S3Error> {
 /// AWS documents as retryable become a 5xx so `with_retry` retries them; anything else is terminal.
 fn completion_result(body: &str) -> Result<(), S3Error> {
     if let Some(code) = tag_value(body, "Code") {
-        let message = tag_value(body, "Message").unwrap_or_default();
-        let detail = if message.is_empty() { code.clone() } else { format!("{code}: {message}") };
+        let detail = service_detail(body).unwrap_or_else(|| "multipart completion returned an error".into());
         let retryable = matches!(code.as_str(), "InternalError" | "SlowDown" | "ServiceUnavailable");
         return Err(if retryable {
             S3Error::Status { status: 503, detail: Some(detail) }
@@ -728,14 +692,57 @@ fn completion_result(body: &str) -> Result<(), S3Error> {
     Ok(())
 }
 
-/// `<Code>AccessDenied</Code>`, if the service sent one.
+/// Known protocol codes can help an operator diagnose a failure. Everything else is remote text.
 fn error_code(body: &str) -> Option<String> {
     let code = tag_value(body, "Code")?;
-    let message = tag_value(body, "Message");
-    Some(match message {
-        Some(message) => format!("{code}: {message}"),
-        None => code,
-    })
+    matches!(
+        code.as_str(),
+        "AccessDenied"
+            | "AuthorizationHeaderMalformed"
+            | "EntityTooSmall"
+            | "ExpiredToken"
+            | "InternalError"
+            | "InvalidAccessKeyId"
+            | "InvalidArgument"
+            | "InvalidBucketName"
+            | "InvalidPart"
+            | "InvalidPartOrder"
+            | "InvalidRequest"
+            | "InvalidToken"
+            | "MalformedXML"
+            | "NoSuchBucket"
+            | "NoSuchKey"
+            | "NoSuchUpload"
+            | "NotImplemented"
+            | "PreconditionFailed"
+            | "RequestTimeTooSkewed"
+            | "ServiceUnavailable"
+            | "SignatureDoesNotMatch"
+            | "SlowDown"
+    )
+    .then_some(code)
+}
+
+fn service_detail(body: &str) -> Option<String> {
+    match error_code(body) {
+        Some(code) if body.contains("<Message>") => Some(format!("{code}: <redacted>")),
+        Some(code) => Some(code),
+        None if !body.trim().is_empty() => Some("<redacted>".into()),
+        None => None,
+    }
+}
+
+pub(super) fn transport_error(error: reqwest::Error) -> S3Error {
+    let cause = if error.is_timeout() {
+        "the request timed out"
+    } else if error.is_connect() {
+        "the connection could not be established"
+    } else if error.is_body() {
+        "the response body could not be read"
+    } else {
+        "the HTTP exchange did not complete"
+    };
+    S3Error::Http(cause.into())
 }
 
 /// The text between the first `<tag>` and the next `</tag>`, XML-unescaped (a key or a continuation
@@ -892,13 +899,57 @@ mod tests {
         let upload = "<InitiateMultipartUploadResult><UploadId>&amp;猫猫猫</UploadId></InitiateMultipartUploadResult>";
         assert_eq!(tag_value(upload, "UploadId").as_deref(), Some("&猫猫猫"));
         let error = "<Error><Code>AccessDenied</Code><Message>&amp;猫猫猫</Message></Error>";
-        assert_eq!(error_code(error).as_deref(), Some("AccessDenied: &猫猫猫"));
+        assert_eq!(tag_value(error, "Message").as_deref(), Some("&猫猫猫"));
+    }
+
+    #[test]
+    fn a_service_error_cannot_supply_diagnostic_text() {
+        let marker = "synthetic-storage-diagnostic-marker";
+        let unknown = format!("<Error><Code>{marker}</Code><Message>{marker}</Message></Error>");
+        let known = format!("<Error><Code>AccessDenied</Code><Message>{marker}</Message></Error>");
+        assert!(!completion_result(&unknown).unwrap_err().to_string().contains(marker));
+        assert_eq!(error_code(&known).as_deref(), Some("AccessDenied"));
+        assert_eq!(service_detail(&known).as_deref(), Some("AccessDenied: <redacted>"));
+        assert_eq!(service_detail(&unknown).as_deref(), Some("<redacted>"));
+    }
+
+    #[tokio::test]
+    async fn s3_config_and_transport_errors_omit_urls_and_env_names() {
+        let marker = "synthetic-s3-config-marker";
+        let bad_url = Offsite { endpoint: format!("not a url {marker}"), bucket: "b".into(), ..Offsite::default() };
+        let error = match S3::new(&bad_url, Credentials::new("a", "b", None)) {
+            Ok(_) => panic!("invalid endpoint should be refused"),
+            Err(error) => error.to_string(),
+        };
+        assert!(!error.contains(marker), "{error}");
+
+        let missing_creds = Offsite {
+            access_key_env: format!("CHORUS_TEST_ABSENT_{marker}"),
+            secret_key_env: format!("CHORUS_TEST_SECRET_{marker}"),
+            ..Offsite::default()
+        };
+        let error = S3::credentials(&missing_creds).unwrap_err().to_string();
+        assert!(!error.contains(marker), "{error}");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let offsite = Offsite {
+            endpoint: format!("http://{addr}/{marker}"),
+            bucket: format!("bucket-{marker}"),
+            path_style: true,
+            ..Offsite::default()
+        };
+        let mut client = S3::new(&offsite, Credentials::new("a", "b", None)).unwrap();
+        client.set_timeouts(Duration::from_secs(2), Duration::from_secs(2));
+        let error = client.get_bytes(&format!("{marker}.json")).await.unwrap_err().to_string();
+        assert!(!error.contains(marker), "{error}");
     }
 
     #[test]
     fn a_service_error_code_is_readable() {
         let body = "<Error><Code>AccessDenied</Code><Message>no</Message></Error>";
-        assert_eq!(error_code(body).as_deref(), Some("AccessDenied: no"));
+        assert_eq!(error_code(body).as_deref(), Some("AccessDenied"));
     }
 
     /// A credentials file as OPS says to make it: 0600 where the platform has modes (the client
@@ -942,7 +993,7 @@ mod tests {
         // no credentials anywhere: a clear refusal
         let none = Offsite { credentials_file: String::new(), ..offsite };
         let error = S3::credentials(&none).unwrap_err();
-        assert!(error.to_string().contains("CHORUS_TEST_OFFSITE_ABSENT_A"), "{error}");
+        assert!(error.to_string().contains("configured environment"), "{error}");
         drop(tree);
     }
 
@@ -1002,7 +1053,7 @@ mod tests {
         let error = S3::credentials(&offsite).unwrap_err();
         let text = error.to_string();
         assert!(text.contains("readable by group or others"), "{text}");
-        assert!(text.contains("creds"), "the message names the path: {text}");
+        assert!(!text.contains("creds"), "the message omits the configured path: {text}");
         assert!(!text.contains("secret-key"), "never the contents: {text}");
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(S3::credentials(&offsite).is_ok(), "0600 is accepted");

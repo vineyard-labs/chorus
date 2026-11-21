@@ -434,7 +434,7 @@ async fn stream_object(
     let mut bytes = 0u64;
     let mut window_start = std::time::Instant::now();
     let mut window_bytes = 0u64;
-    while let Some(chunk) = response.chunk().await.map_err(|e| anyhow::anyhow!("reading the object: {e}"))? {
+    while let Some(chunk) = response.chunk().await.map_err(super::s3::transport_error)? {
         ensure!(
             chunk_fits(bytes, chunk.len(), expected),
             "the object is larger than the manifest says (it promised {expected} bytes)"

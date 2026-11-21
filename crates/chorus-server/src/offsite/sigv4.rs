@@ -42,12 +42,7 @@ impl Credentials {
         &self.secret_key
     }
 
-    /// The same secret, for scrubbing an error text a service might have echoed. Crate-only.
-    pub(crate) fn secret_text(&self) -> &str {
-        &self.secret_key
-    }
-
-    /// The session token (temporary credentials), for the signer and the error scrubber only.
+    /// The session token (temporary credentials), for the signer.
     pub(crate) fn session_token_text(&self) -> Option<&str> {
         self.session_token.as_deref()
     }
