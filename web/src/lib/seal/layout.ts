@@ -14,6 +14,8 @@ import { checkText } from './bytes';
 import type { EnvelopeCheck } from './envelope';
 import { toSealError } from './errors';
 
+// Each wrapper computes everything it hands to wasm *before* `call`; a closure that reads the
+// caller's object would read it after `await loadCore()` yields (F4 A1).
 async function call<T>(fn: () => string, parse: (text: string) => T): Promise<T> {
   await loadCore();
   try {
@@ -59,12 +61,14 @@ export async function sealUnpad(paddedB64: string): Promise<string> {
 
 /** The associated data of §3.3, base64url: each bound value taken as its canonical JSON text. */
 export async function sealAd(input: SealAdInput): Promise<string> {
-  return call(() => wasm.sealAd(JSON.stringify(input)), json<string>);
+  const text = JSON.stringify(input);
+  return call(() => wasm.sealAd(text), json<string>);
 }
 
 /** Parse an envelope (§3.1): its form, key ids and, for `k`, its nonce and ciphertext length. */
 export async function sealEnvelopeCheck(envelope: unknown): Promise<EnvelopeCheck> {
-  return call(() => wasm.sealEnvelopeCheck(JSON.stringify(envelope)), json<EnvelopeCheck>);
+  const text = JSON.stringify(envelope);
+  return call(() => wasm.sealEnvelopeCheck(text), json<EnvelopeCheck>);
 }
 
 /** A wrap's associated data (§4.9), base64url. */
@@ -102,7 +106,8 @@ export async function sealShamirSplit(secretB64: string, t: number, n: number, r
 
 /** Shamir's combine over exactly the shares given (§4.9). */
 export async function sealShamirCombine(shares: string[]): Promise<string> {
-  return call(() => wasm.sealShamirCombine(JSON.stringify(shares)), json<string>);
+  const text = JSON.stringify(shares);
+  return call(() => wasm.sealShamirCombine(text), json<string>);
 }
 
 export interface SealFilePlanChunk {
@@ -158,7 +163,8 @@ export interface SealClassified {
 
 /** One op's payload classified: which paths are sealed and under which rule, and which are plain. */
 export async function sealClassify(op: SealOpInput): Promise<SealClassified> {
-  return call(() => wasm.sealClassify(JSON.stringify(op)), json<SealClassified>);
+  const text = JSON.stringify(op);
+  return call(() => wasm.sealClassify(text), json<SealClassified>);
 }
 
 /** Where the sealed value at `path` lives (§3.3). */
@@ -171,7 +177,8 @@ export interface SealCoordinates {
 
 /** The coordinates of a sealed value: scope, table, row and path, as its associated data carries them. */
 export async function sealCoordinates(op: SealOpInput, path: string): Promise<SealCoordinates> {
-  return call(() => wasm.sealCoordinates(JSON.stringify(op), path), json<SealCoordinates>);
+  const text = JSON.stringify(op);
+  return call(() => wasm.sealCoordinates(text, path), json<SealCoordinates>);
 }
 
 /**
@@ -183,11 +190,9 @@ export async function sealBound(
   path: string,
   created?: Record<string, unknown> | null,
 ): Promise<[string, BoundValue][]> {
+  const opJson = JSON.stringify(op);
   const createdJson = created === undefined || created === null ? '' : JSON.stringify(created);
-  return call(
-    () => wasm.sealBound(JSON.stringify(op), path, createdJson),
-    json<[string, BoundValue][]>,
-  );
+  return call(() => wasm.sealBound(opJson, path, createdJson), json<[string, BoundValue][]>);
 }
 
 // ---- stage 1's statements (ENCRYPTION.md §4.1, §4.2, §4.8, §4.9) ----
@@ -198,7 +203,8 @@ export async function sealBound(
 
 /** A root's one statement, base64url (§4.9). */
 export async function sealRootFields(input: Record<string, unknown>): Promise<string> {
-  return call(() => wasm.sealRootFields(JSON.stringify(input)), json<string>);
+  const text = JSON.stringify(input);
+  return call(() => wasm.sealRootFields(text), json<string>);
 }
 
 /** The statement a `link` tag covers (§4.9), base64url. */
@@ -207,12 +213,14 @@ export async function sealLinkedStatement(input: {
   device_id: string;
   seal_spki: string;
 }): Promise<string> {
-  return call(() => wasm.sealLinkedStatement(JSON.stringify(input)), json<string>);
+  const text = JSON.stringify(input);
+  return call(() => wasm.sealLinkedStatement(text), json<string>);
 }
 
 /** The text `seal_sig` signs (§4.1). */
 export async function sealSealSigInput(input: { device_id: string; seal_spki: string }): Promise<string> {
-  return call(() => wasm.sealSealSigInput(JSON.stringify(input)), json<string>);
+  const text = JSON.stringify(input);
+  return call(() => wasm.sealSealSigInput(text), json<string>);
 }
 
 /** The recovery secret of §4.9, base64url. */
@@ -222,7 +230,8 @@ export async function sealRecoverySecret(input: {
   sign_spki: string;
   private_pkcs8: string;
 }): Promise<string> {
-  return call(() => wasm.sealRecoverySecret(JSON.stringify(input)), json<string>);
+  const text = JSON.stringify(input);
+  return call(() => wasm.sealRecoverySecret(text), json<string>);
 }
 
 /** A recovery secret back to its four parts (§4.9). */
@@ -239,7 +248,8 @@ export async function sealRecoverySecretDecode(secretB64: string): Promise<Recov
 
 /** The comparison code's 10 secret bytes as a person reads them (§4.9). */
 export async function sealApproveCode(input: { a: string }): Promise<string> {
-  return call(() => wasm.sealApproveCode(JSON.stringify(input)), json<string>);
+  const text = JSON.stringify(input);
+  return call(() => wasm.sealApproveCode(text), json<string>);
 }
 
 /** A typed comparison code back to its 10 bytes (§4.9). */
@@ -249,5 +259,6 @@ export async function sealApproveCodeDecode(typed: string): Promise<string> {
 
 /** A pinned signing key's fingerprint, 12 groups of five digits (§4.7). */
 export async function sealFingerprint(input: { account: string; sign_spki: string }): Promise<string[]> {
-  return call(() => wasm.sealFingerprint(JSON.stringify(input)), json<string[]>);
+  const text = JSON.stringify(input);
+  return call(() => wasm.sealFingerprint(text), json<string[]>);
 }
