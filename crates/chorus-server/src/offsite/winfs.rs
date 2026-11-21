@@ -34,9 +34,16 @@ fn with_private_acl<T>(
     inherit: &str,
     create: impl FnOnce(&str, &SECURITY_ATTRIBUTES<'_>) -> winsafe::SysResult<T>,
 ) -> io::Result<T> {
-    let path = path_text(path)?;
-    let parent = Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let name =
+        path.file_name().and_then(|name| name.to_str()).filter(|name| !name.contains([':', '\0'])).ok_or_else(
+            || io::Error::new(io::ErrorKind::InvalidInput, "invalid Windows file name for offsite storage"),
+        )?;
+    // A colon selects an alternate stream, whose ACL is the existing file's ACL. Use an
+    // ordinary leaf and the canonical parent so the native call cannot interpret DOS aliases.
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let parent = parent.canonicalize()?;
+    let destination = parent.join(name);
+    let path = path_text(&destination)?;
     let volume = winsafe::GetVolumePathName(path_text(&parent)?).map_err(os_error)?;
     let mut flags = co::FILE_VOL::default();
     winsafe::GetVolumeInformation(Some(&volume), None, None, None, Some(&mut flags), None).map_err(os_error)?;
@@ -202,6 +209,18 @@ mod tests {
         assert!(std::fs::rename(&path, &moved).is_err());
         drop(handles);
         assert!(path.is_dir());
+    }
+
+    #[test]
+    fn an_identity_cannot_be_created_inside_an_existing_files_alternate_stream() {
+        let parent = shared_parent();
+        let original = parent.0.join("existing");
+        std::fs::write(&original, b"preserve the original file").unwrap();
+        let alternate = parent.0.join("existing:age-key");
+        let result = write_identity(&alternate, b"fixture");
+        assert!(result.is_err());
+        assert!(!alternate.exists());
+        assert_eq!(std::fs::read(&original).unwrap(), b"preserve the original file");
     }
 
     #[test]
