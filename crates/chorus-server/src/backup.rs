@@ -542,8 +542,10 @@ mod tests {
         };
         fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         assert_eq!(verify_snapshot(&snapshot).unwrap(), 0);
-        let mut names: Vec<_> =
-            fs::read_dir(&snapshot).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let mut names: Vec<_> = fs::read_dir(&snapshot)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
         names.sort();
         assert_eq!(names, vec!["chorus.db", "manifest.json"]);
     }

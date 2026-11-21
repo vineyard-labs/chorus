@@ -1452,7 +1452,10 @@ mod tests {
             object: "test.age".into(),
         };
         let mut lines = Vec::new();
-        let error = format!("{:#}", restore_file(&identity, ciphertext, &stage, &manifest, &mut lines, &mut scratch).unwrap_err());
+        let error = format!(
+            "{:#}",
+            restore_file(&identity, ciphertext, &stage, &manifest, &mut lines, &mut scratch).unwrap_err()
+        );
         assert!(!error.contains("no such table"), "{error}");
         assert_eq!(error, "could not read the restored database's operation counts");
     }
