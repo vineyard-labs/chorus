@@ -1344,7 +1344,9 @@ pub fn coordinates(op: OpParts<'_>, path: &str) -> Result<OwnedCoordinates, Stri
             "pref",
             format!(
                 "{}|{}|{}",
-                op.account_id.unwrap_or_default(),
+                op.account_id
+                    .filter(|account| !account.is_empty())
+                    .ok_or_else(|| format!("{}: preference coordinates need an account", op.kind))?,
                 field("device").unwrap_or_default(),
                 field("key").unwrap_or_default()
             ),
@@ -1453,20 +1455,21 @@ pub fn bound_values_opt(
     created: Option<Created<'_>>,
 ) -> Result<Vec<(String, String)>, String> {
     let source = binding_payload(kind, payload, created.as_ref())?;
-    // §3.3: "account is the account id of the op that created the item", not the edit's
-    let account_id = match (edits_an_item(kind), created) {
-        (true, Some(created)) => Some(created.account_id),
-        _ => account_id,
-    };
-    let account = bound_account(account_id)?;
-    let mut bound: Vec<(String, String)> = Vec::new();
     let table = match kind {
         "card.set" => "card",
         other => op::spec(other).map(|s| s.table).ok_or_else(|| format!("{other} is not in the catalogue"))?,
     };
+    let mut bound = Vec::new();
+    if matches!(table, "message" | "post" | "attachment") {
+        // The item binds its creator's account, including when another account edits it.
+        let creator = match (edits_an_item(kind), created) {
+            (true, Some(created)) => Some(created.account_id),
+            _ => account_id,
+        };
+        bound.push(("account".into(), bound_account(creator)?));
+    }
     match table {
         "message" => {
-            bound.push(("account".into(), account));
             for key in ["channel_id", "authors", "attachments"] {
                 bound.push((key.into(), bound_text(source, key)));
             }
@@ -1493,13 +1496,11 @@ pub fn bound_values_opt(
             }
         }
         "post" => {
-            bound.push(("account".into(), account));
             for key in ["authors", "attachments"] {
                 bound.push((key.into(), bound_text(source, key)));
             }
         }
         "attachment" => {
-            bound.push(("account".into(), account));
             for key in ["blob_hash", "thumb_blob_hash", "size"] {
                 bound.push((key.into(), bound_text(source, key)));
             }

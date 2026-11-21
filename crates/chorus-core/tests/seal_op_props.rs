@@ -627,6 +627,28 @@ fn the_json_plan_requires_the_creating_account() {
     assert!(chorus_core::api::seal_op_plan(&missing.to_string(), "").is_err());
 }
 
+#[test]
+fn local_ops_without_an_account_binding_survive_ingest_stamping() {
+    let key = [0x11; 32];
+    let keys = json!({"private": [enc::b64(&key)], "audience": [enc::b64(&key)]}).to_string();
+    for (kind, payload) in
+        [("stage.save", json!({"definition": {"sections": []}})), ("member.set", json!({"display_name": "Kai"}))]
+    {
+        let mut op = json!({"kind": kind, "entity_id": "row", "scope": "account:acc", "payload": payload});
+        let mut sealed: Value = serde_json::from_str(&seal_json_op(&op, "", &key)).unwrap();
+        sealed["account_id"] = json!("acc");
+        op["account_id"] = json!("acc");
+        assert_eq!(
+            api::seal_op_open(&sealed.to_string(), "", &keys).unwrap(),
+            json!({"ok": true, "op": op}).to_string(),
+            "{kind}",
+        );
+    }
+    // Preference coordinates encode the account id.
+    let pref = json!({"kind": "pref.set", "scope": "account:acc", "payload": {"key": "layout", "value": "level"}});
+    assert_eq!(api::seal_op_plan(&pref.to_string(), ""), Err("bad_input".into()));
+}
+
 fn nested_value(depth: usize) -> Value {
     (0..depth).fold(json!("x[\"]"), |inner, _| json!([inner]))
 }
