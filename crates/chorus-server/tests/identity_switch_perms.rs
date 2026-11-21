@@ -407,6 +407,10 @@ fn closed_nested_chats_refuse_each_access_consumer() {
             let mut op = send.clone();
             op.kind = kind.to_string();
             op.payload = payload;
+            if !kind.starts_with("message.send") && !kind.starts_with("message.forward") {
+                // as clients write them: an edit's or a reaction's entity is the message it changes
+                op.entity_id = Some(target.clone());
+            }
             assert!(perms::write_denied(&w.c, &a, &op).unwrap().is_some(), "{damage}: {kind} into closed chat");
         }
 
@@ -455,4 +459,46 @@ fn an_exclusion_cannot_be_bypassed_with_empty_authors() {
         assert!(why.contains(KEPT) || why.contains(EXCLUDED), "{why}");
         assert_eq!(denied(&w, &a, space, channel, &june).is_some(), channel == &kept);
     }
+}
+
+/// The words and segment speakers stored for a message, as the projector left them.
+fn stored(w: &World, message: &str) -> (String, Vec<String>) {
+    let text = w.c.query_row("SELECT text FROM message WHERE id = ?1", [message], |r| r.get(0)).unwrap();
+    let mut st =
+        w.c.prepare("SELECT member_id FROM message_segment_author WHERE message_id = ?1 ORDER BY idx, position")
+            .unwrap();
+    let speakers = st.query_map([message], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    (text, speakers)
+}
+
+/// D3 r5 Astra 1: the projector revises the envelope's entity, so that is the message every check
+/// must judge. An edit whose payload names an open message while its entity is a message in Kai's
+/// kept chat used to be judged against the open one and then rewrote Kai's message under Rin.
+#[test]
+fn an_edit_is_judged_against_the_message_it_changes() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let (space, general) = dm(&mut w, &a, &b);
+    let kai = w.member(&a, "Kai");
+    let rin = w.member(&a, "Rin");
+    let kept = w.private_channel(&a, &space, "Kept", &[&kai]);
+    let open = w.say(&a, &space, &general, &[&rin], "open words");
+    let secret = w.say(&a, &space, &kept, &[&kai], "kai's words");
+    let scope = format!("space:{space}");
+    let before = stored(&w, &secret);
+    let edit = |message: &str| {
+        json!({"message_id": message, "text": "rin's words", "entities": [],
+               "segments": [{"offset": 0, "length": 11, "authors": [rin]}]})
+    };
+    let (code, why) = w.refusal(&a, "message.edit", &scope, &secret, edit(&open));
+    assert_eq!(code, "bad_request", "a payload id that disagrees with the entity is refused: {why}");
+    assert_eq!(stored(&w, &secret), before, "Kai's message is unchanged");
+    // judged against its own entity, the same edit is the speaker rule's refusal
+    let why = w.refused(&a, "message.edit", &scope, &secret, edit(&secret));
+    assert!(why.contains(KEPT), "{why}");
+    assert_eq!(stored(&w, &secret), before, "Kai's message is unchanged");
+    // control: an edit of the open message, naming itself, is accepted
+    w.op(&a, "message.edit", &scope, &open, edit(&open));
+    assert_eq!(stored(&w, &open), ("rin's words".to_string(), vec![rin.clone()]));
 }

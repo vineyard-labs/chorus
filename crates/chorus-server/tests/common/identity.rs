@@ -92,6 +92,11 @@ impl World {
 
     /// Push `kind` as `who`, expecting the server to refuse it, and return the refusal text.
     pub fn refused(&mut self, who: &str, kind: &str, scope: &str, entity: &str, payload: Value) -> String {
+        self.refusal(who, kind, scope, entity, payload).1
+    }
+
+    /// Push `kind` as `who`, expecting the server to refuse it: the refusal's (code, text).
+    pub fn refusal(&mut self, who: &str, kind: &str, scope: &str, entity: &str, payload: Value) -> (String, String) {
         self.n += 1;
         let at = self.at();
         let o = Op {
@@ -123,7 +128,7 @@ impl World {
         let (r, new) = ingest::accept(&self.c, &s, o, at, false).unwrap();
         assert!(new.is_none(), "{kind} was accepted");
         let e = r.error.expect("refused");
-        e.message
+        (e.code, e.message)
     }
 
     /// An op the server writes on the account's behalf (`follow.request`, special channels).

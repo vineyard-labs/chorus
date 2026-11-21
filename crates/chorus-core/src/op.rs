@@ -574,6 +574,12 @@ fn payload_shape(op: &Op) -> Result<(), OpError> {
         }
         "front.define" | "front.layer" | "front.change" => crate::front_history::validate_new(op)?,
         "message.send" | "message.forward" | "message.edit" | "post.create" | "post.edit" => {
+            // as for the other message ops below: an edit revises its entity, never another message
+            if op.kind == "message.edit"
+                && p.get("message_id").is_some_and(|m| !m.is_null() && m.as_str() != op.entity())
+            {
+                return bad("message_id must be the op's entity, the message it changes");
+            }
             typed("text", Value::is_string, "text")?;
             typed("entities", Value::is_array, "a list")?;
             typed("tags", strings, "a list of tags")?;
@@ -602,6 +608,13 @@ fn payload_shape(op: &Op) -> Result<(), OpError> {
                 if !h.is_null() && crate::handover::definition(h).is_none() {
                     return bad(crate::handover::RULE);
                 }
+            }
+        }
+        // The projector changes the op's entity. A `message_id` that names another message would let
+        // a check judge one message while the op changes another (D3 r5 Astra 1).
+        "message.delete" | "message.restore" | "message.pin" | "message.unpin" => {
+            if p.get("message_id").is_some_and(|m| !m.is_null() && m.as_str() != op.entity()) {
+                return bad("message_id must be the op's entity, the message it changes");
             }
         }
         // D-132: entity = the handover message, which `message_id` repeats (purge finds it by that)
@@ -1158,6 +1171,14 @@ mod tests {
         assert!(send("message.send", json!({"deliver": "soon"})).is_err());
         assert!(send("message.edit", json!({"deliver": "now"})).is_err(), "fixed when sent");
         assert!(send("message.forward", json!({"deliver": "now"})).is_err());
+        for kind in ["message.edit", "message.delete", "message.restore", "message.pin", "message.unpin"] {
+            let mut o = op(kind, &space, json!({"message_id": new_id(3, [9; 10])}));
+            assert!(validate_new(&o).is_err(), "{kind}: message_id must be the entity");
+            o.payload["message_id"] = json!(o.entity_id.clone());
+            assert!(validate_new(&o).is_ok(), "{kind}");
+            o.payload = json!({});
+            assert!(validate_new(&o).is_ok(), "{kind}: the entity alone is enough");
+        }
         let mut ack = op("handover.ack", &space, json!({"member_id": "fox"}));
         assert!(validate_new(&ack).is_err(), "message_id repeats the entity");
         ack.payload["message_id"] = json!(ack.entity_id.clone());

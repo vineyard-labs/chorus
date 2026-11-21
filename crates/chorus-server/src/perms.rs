@@ -234,6 +234,13 @@ fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
+/// The message a `message.*` op changes: its entity, which is what the projector revises (D3 r5
+/// Astra 1). A new op whose payload `message_id` names another message is refused by
+/// `op::validate_new`; the payload is only a fallback for an op without an entity.
+fn message_target(o: &Op) -> Option<&str> {
+    o.entity().or_else(|| str_of(&o.payload, "message_id"))
+}
+
 /// Why `author` may not write `o` in a space (`None`: it may). Checked at ingest (not for restore
 /// pushes, which were checked when first accepted). Only space scopes have permissions; a space
 /// that isn't projected yet (its own `space.create`) is left to the scope rules.
@@ -253,7 +260,7 @@ pub fn write_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
     // Only a message's author edits it, whoever they are to the space: `manage` moderates
     // (delete, restore, pin), it doesn't put words in someone else's mouth (D-073).
     if o.kind == "message.edit"
-        && let Some(id) = str_of(&o.payload, "message_id").or_else(|| o.entity())
+        && let Some(id) = message_target(o)
         && let Some((_, Some(sender))) = message_channel(conn, id)?
         && sender != author
     {
@@ -348,7 +355,7 @@ pub fn write_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
             need(channel.as_deref(), "pin")?
         }
         _ if k.starts_with("message.") => {
-            let id = str_of(p, "message_id").or_else(|| o.entity()).unwrap_or_default();
+            let id = message_target(o).unwrap_or_default();
             match message_channel(conn, id)? {
                 Some((channel, owner)) if owner.as_deref() == Some(author) => need(Some(&channel), "view")?,
                 Some((channel, _)) => need(Some(&channel), "manage")?,
@@ -587,7 +594,7 @@ fn private_chat(
     };
     let channel = match k {
         "message.send" | "message.forward" => str_of(p, "channel_id").map(str::to_string),
-        "message.edit" => target(str_of(p, "message_id").or_else(|| o.entity()))?,
+        "message.edit" => target(message_target(o))?,
         "reaction.add" | "reaction.remove" => {
             target(str_of(p, "target_id").or_else(|| str_of(p, "message_id")).or_else(|| o.entity()))?
         }

@@ -146,7 +146,9 @@ account's message can't make a renderer slice out of range),
 up to 21 600; D-132: a channel's `special` is `handover`/`notes` on a text channel, a message's
 `handover` only on `message.send` with `deliver` `now`/`next_switch` and an optional 1–30 item
 checklist, `handover.ack`/`checklist.set` a `message_id` equal to their entity, a `member_id`, and
-for a tick an `item_id` and a boolean `done`). A test compares `FIELD_RULES` with the SQL
+for a tick an `item_id` and a boolean `done`; `message.edit`/`delete`/`restore`/`pin`/`unpin` a
+`message_id`, when they carry one, equal to their entity, the message the projector changes, so no
+check can judge a different message than the op changes). A test compares `FIELD_RULES` with the SQL
 schema, so a migration that adds a constraint must add its rule. The rules apply to **new** ops
 only: projection (`model::apply_op`, the server's rebuild) and restore pushes use the structural
 `op::validate`, so an op stored before a rule existed keeps projecting exactly as before.
