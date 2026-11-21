@@ -732,7 +732,25 @@ fn private_chat(
             chorus_core::identity::access::may_speak(&answer.config, &answer.counted, &answer.chats, &channel, m)
         }
     };
-    Ok((!speakers.iter().all(|s| may_speak(s))).then(|| refusal(dm)))
+    let allowed = if speakers.is_empty() {
+        if k == "message.edit" && p.get("authors").is_none() && p.get("segments").is_none() {
+            // This edit preserves existing attribution. It still needs a live, readable chat.
+            unreadable_only
+                || chorus_core::identity::access::may_edit_body(
+                    &answer.config,
+                    &answer.counted,
+                    &answer.chats,
+                    &channel,
+                )
+        } else {
+            // A send, reaction, or explicit change of attribution needs an open speaker policy
+            // if it names nobody. An empty list of authors cannot bypass a member limit.
+            may_speak("")
+        }
+    } else {
+        speakers.iter().all(|s| may_speak(s))
+    };
+    Ok((!allowed).then(|| refusal(dm)))
 }
 
 /// The refusal text. In a DM it is D-098's (§5.7 reuses it for an exclusion there): the chat is

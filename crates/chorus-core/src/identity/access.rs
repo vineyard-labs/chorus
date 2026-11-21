@@ -425,6 +425,11 @@ fn apply_exclusions(answer: &mut Answer, channel: &str, here: &BTreeSet<&str>, i
     answer.access.why.splice(at..at, reasons.drain(..));
 }
 
+/// Whether a text-only edit can leave the existing attribution intact in this chat.
+pub fn may_edit_body(cfg: &Config, c: &Counted, chats: &Chats, channel: &str) -> bool {
+    chat_at(cfg, c, chats, channel, None, &mut BTreeSet::new()).determined
+}
+
 /// §1.3 stage 4: may `member` speak in `channel`? Empty speakers = not limited (today's
 /// `private_chat` allows everyone when the chat is kept to nobody) — but only for a chat whose
 /// member list could be read at all: a malformed list, an unknown channel or a broken thread

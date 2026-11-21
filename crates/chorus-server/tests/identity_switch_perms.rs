@@ -250,3 +250,31 @@ fn a_malformed_list_in_a_shared_space_refuses_only_the_excluded() {
         assert!(why.is_none(), "D-155: the unreadable list has no effect in a shared space: {why:?}");
     }
 }
+
+#[test]
+fn empty_authors_cannot_write_into_a_closed_or_kept_dm_chat() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let (space, general) = dm(&mut w, &a, &b);
+    let kai = w.member(&a, "Kai");
+    let chat = w.private_channel(&a, &space, "Kept", &[&kai]);
+    let parent = w.say(&a, &space, &chat, &[&kai], "start");
+    let mut edit = send_op(&space, &chat, &kai, w.at());
+    edit.kind = "message.edit".into();
+    edit.entity_id = Some(parent.clone());
+    edit.payload = json!({"message_id": parent, "text": "edited"});
+    let send = |w: &World, account: &str, channel: &str| {
+        let mut op = send_op(&space, channel, &kai, chorus_server::now_ms());
+        op.payload["authors"] = json!([]);
+        perms::write_denied(&w.c, account, &op).unwrap()
+    };
+    assert!(send(&w, &a, &general).is_none(), "an unrestricted DM accepts account speech");
+    assert!(send(&w, &a, &chat).is_some(), "a kept DM requires a member author");
+    assert!(perms::write_denied(&w.c, &a, &edit).unwrap().is_none(), "body-only edit in a live kept DM");
+    w.c.execute("UPDATE channel SET member_ids = '{}' WHERE id = ?1", [&chat]).unwrap();
+    assert!(send(&w, &b, &chat).is_some(), "a malformed DM refuses an empty author list");
+    w.op(&a, "channel.archive", &format!("space:{space}"), &chat, json!({}));
+    assert!(send(&w, &b, &chat).is_some(), "an archived DM refuses an empty author list");
+    assert!(perms::write_denied(&w.c, &a, &edit).unwrap().is_some(), "an archived DM refuses a body-only edit");
+}
