@@ -1421,6 +1421,17 @@ pub async fn get_blob(
 mod tests {
     use super::*;
 
+    /// The expiry sweep's cursor is process-wide (as it is in the server, which has one sweep), and
+    /// cargo runs these tests in parallel threads: a test whose sweep moves it would make another
+    /// test's next pass start part way through its own rows (GLM's review, finding 2). Every test that
+    /// sweeps holds this for its whole sequence, starting from an empty cursor.
+    fn sweep_lock() -> std::sync::MutexGuard<'static, ()> {
+        static SWEEPS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = SWEEPS.lock().unwrap_or_else(|e| e.into_inner());
+        *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        guard
+    }
+
     /// A directory that removes itself when the test ends, pass or fail.
     struct TempDir(std::path::PathBuf);
 
@@ -1435,6 +1446,7 @@ mod tests {
     /// place when the server stopped (a crash after the verified rename) is finished, not dropped.
     #[test]
     fn abandoned_uploads_are_dropped_and_a_renamed_file_is_completed() {
+        let _sweep = sweep_lock();
         let mut conn = crate::db::open_memory().unwrap();
         crate::db::migrate(&mut conn).unwrap();
         conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
@@ -1579,6 +1591,7 @@ mod tests {
     /// promotes.
     #[test]
     fn expiry_recovery_honours_a_lowered_quota() {
+        let _sweep = sweep_lock();
         let mut conn = crate::db::open_memory().unwrap();
         crate::db::migrate(&mut conn).unwrap();
         conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
@@ -1621,7 +1634,6 @@ mod tests {
             .query_row("SELECT count(*) FROM blob WHERE hash = ?1 AND is_complete = 1", [&hash], |r| r.get(0))
             .unwrap();
         assert_eq!((uploads, complete), (0, 1), "under the limit again: finished");
-        *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Sol-2: an upgrade keeps every legacy upload. A pre-0030 partial keeps its reservation and its
@@ -1629,6 +1641,7 @@ mod tests {
     /// outran the DB update is still recoverable - the old migration deleted both.
     #[test]
     fn upgrade_preserves_legacy_blob_recovery_and_resume() {
+        let _sweep = sweep_lock();
         let mut conn = crate::db::open_memory().unwrap();
         crate::db::migrate_to(&mut conn, "0029_operator_powers").unwrap();
         conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
@@ -1907,6 +1920,7 @@ mod tests {
     /// finding 2).
     #[test]
     fn a_page_of_uploads_in_flight_does_not_reset_the_sweep() {
+        let _sweep = sweep_lock();
         let mut conn = crate::db::open_memory().unwrap();
         crate::db::migrate(&mut conn).unwrap();
         conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
@@ -1947,7 +1961,6 @@ mod tests {
             "the sweep moved past the page in flight"
         );
         assert!(!victim_part.exists(), "and swept the row behind it");
-        *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// A suspended account does not resume a proof (second review of the D1 range, finding 5).
@@ -2003,6 +2016,7 @@ mod tests {
     /// a sweep removes the files once they can go.
     #[test]
     fn failed_part_cleanup_is_retried_after_reopen() {
+        let _sweep = sweep_lock();
         let dir = TempDir(std::env::temp_dir().join(format!("chorus-cleanup-reopen-{}", rand::random::<u64>())));
         std::fs::create_dir_all(dir.0.clone()).unwrap();
         let mut cfg = crate::config::Config::default();
@@ -2152,6 +2166,7 @@ mod tests {
     /// finding 2): its part may be mid-hash, and removing it would answer 500.
     #[test]
     fn expiry_leaves_an_upload_a_request_is_writing() {
+        let _sweep = sweep_lock();
         let mut conn = crate::db::open_memory().unwrap();
         crate::db::migrate(&mut conn).unwrap();
         conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
@@ -2181,7 +2196,6 @@ mod tests {
         // once nothing claims it, the next sweep takes it
         assert_eq!(expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap(), 1);
         assert!(!part.exists());
-        *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// A stale upload of a hash another account has since stored is not that account's renamed
@@ -2189,6 +2203,7 @@ mod tests {
     /// finding 1).
     #[test]
     fn expiry_does_not_promote_a_strangers_file() {
+        let _sweep = sweep_lock();
         let mut conn = crate::db::open_memory().unwrap();
         crate::db::migrate(&mut conn).unwrap();
         for who in ["a", "b"] {
@@ -2240,6 +2255,7 @@ mod tests {
     /// the next sweep reaches it.
     #[test]
     fn a_stuck_head_does_not_starve_the_sweep() {
+        let _sweep = sweep_lock();
         let mut conn = crate::db::open_memory().unwrap();
         crate::db::migrate(&mut conn).unwrap();
         conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
@@ -2283,6 +2299,5 @@ mod tests {
             "the pass after it starts over"
         );
         // leave the process-wide cursor clean for the other tests in this binary
-        *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
