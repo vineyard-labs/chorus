@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMSBwbGFpbnRleHQgdGVzdA\",\"envelope\":{\"$s\":1,\"c\":\"JZ3ZowD7dnILida_mZkkFmf3ij1NN0NNmH_M6BB9agMOJLZTjHcsDtpHONcyA2_B\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"oaGhoaGhoaGhoaGh\"},\"keys\":[\"ERERERERERERERERERERERERERERERERERERERERERE\"]}"
+  ],
+  "description": "at the smallest normal double serde_json's divide lands on 2^-1022 (2.2250738585072014e-308), where the nearest double to the literal is the subnormal just below it",
+  "expect": 2.2250738585072014e-308,
+  "fn": "seal_open"
+}

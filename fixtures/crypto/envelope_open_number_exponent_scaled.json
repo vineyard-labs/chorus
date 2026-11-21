@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMSBwbGFpbnRleHQgdGVzdA\",\"envelope\":{\"$s\":1,\"c\":\"LoPbpgTyeHMGiNm-mZcvFTP3bxB-B3vNmH_M6BB9agPypBA99FMzGNdOITIfdR1s\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"oaGhoaGhoaGhoaGh\"},\"keys\":[\"ERERERERERERERERERERERERERERERERERERERERERE\"]}"
+  ],
+  "description": "serde_json rounds the significand 2^53 + 1 to 2^53 and then multiplies by 10, so this opens as 90071992547409920, where the nearest double to the literal is 90071992547409936",
+  "expect": 9.007199254740992e16,
+  "fn": "seal_open"
+}

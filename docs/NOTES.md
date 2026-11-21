@@ -2202,3 +2202,15 @@ source change, and the complete Rust fixture runner passed.
   `bad_input` (the worker with its own `SwError`), as core refuses a byte argument that is not
   base64url text. WebCrypto also reads an absent `additionalData` as empty, so the worker checks the
   AD and a wrap context before any decrypt.
+- **Opened numbers are serde_json's doubles, not the nearest ones (F3-A2).** The opener in core
+  accepts any JSON number a writer sealed, and serde_json 1.0.151 without `float_roundtrip` (nothing
+  in the workspace enables it) is not correctly rounded: it rounds a u64 significand to a double and
+  then multiplies or divides once by the nearest double to 10^|e| (repeatedly by 1e308 past the
+  table). `1.0000000000000003` opens as `1.0000000000000004` in Rust, where `Number()` gives
+  `…02`. `opened-json.ts`'s `serdeNumber` is a step-by-step copy of `de.rs`; every number token
+  that is not an integer of at most 19 digits goes through it, and the source is rewritten where it
+  differs from `JSON.parse`. Six `envelope_open_number_*` vectors (significand, scaled exponent,
+  negative exponent, past-u64 integer, subnormal past the table, smallest normal) pin it on Rust,
+  the page and the worker; their `expect` is written in ryu's float form so the Rust runner compares
+  a float with a float. If serde_json is bumped or `float_roundtrip` is enabled, re-derive
+  `serdeNumber` and these vectors.

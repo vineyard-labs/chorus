@@ -37,14 +37,14 @@ export function parseOpenedJson(source: string): unknown {
         depth--;
         break;
       default: {
-        const parsed = Number(token);
-        // Near overflow the default serde_json parser rounds its u64 significand before scaling
-        // it. Number(token) rounds only once, so either parser can overflow when the other does not.
-        if (Math.abs(parsed) < Number.MAX_VALUE / 2) break;
-        const core = numberNearOverflow(token);
-        if (!Number.isFinite(core)) throw new SyntaxError('number out of range');
-        if (!Number.isFinite(parsed)) {
-          rewritten.push(source.slice(copiedThrough, match.index), String(core));
+        // An integer of at most 19 digits fits serde_json's u64 significand, which it keeps exactly;
+        // both parsers then give the nearest double. Every other number goes through serde's own
+        // conversion, which is not always the nearest double, and is rewritten where they differ.
+        if (SHORT_INTEGER.test(token)) break;
+        const core = serdeNumber(token);
+        if (core === undefined) throw new SyntaxError('number out of range');
+        if (!Object.is(core, Number(token))) {
+          rewritten.push(source.slice(copiedThrough, match.index), Object.is(core, -0) ? '-0' : String(core));
           copiedThrough = tokens.lastIndex;
         }
       }
@@ -58,33 +58,89 @@ export function parseOpenedJson(source: string): unknown {
   return value;
 }
 
+const SHORT_INTEGER = /^-?\d{1,19}$/;
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
+const I32_MAX = 2 ** 31 - 1;
+const I32_MIN = -(2 ** 31);
 
-function numberNearOverflow(token: string): number {
+/**
+ * The double serde_json 1.0.151 reads for a JSON number token (its default parser, without the
+ * `float_roundtrip` feature, which nothing in the workspace enables), or `undefined` where it
+ * refuses the token as out of range. Each step is `de.rs`'s:
+ *
+ * - the decimal digits accumulate into a u64 significand; at the first digit that would overflow
+ *   it, the remaining whole digits each add one to the exponent, while fraction digits are still
+ *   appended whenever they fit (so a fraction digit can follow dropped whole digits), and the first
+ *   fraction digit that does not fit ends the significand;
+ * - the explicit exponent is an i32: past it, a nonzero significand with a positive exponent is
+ *   out of range and anything else is a signed zero; otherwise it is added with saturation;
+ * - `f64_from_parts`: the significand rounds to a double, then one multiply or divide by the
+ *   nearest double to 10^|e| (a table up to 1e308; past it, divide by 1e308 until it fits, and a
+ *   zero stays zero). An infinite product is out of range.
+ *
+ * Plain integers that fit the u64 never reach here (`SHORT_INTEGER`, or the early return below):
+ * serde keeps those exactly, and their nearest double is what JavaScript reads.
+ */
+export function serdeNumber(token: string): number | undefined {
   const negative = token.startsWith('-');
-  const [mantissa, explicitExponent = '0'] = (negative ? token.slice(1) : token).split(/[eE]/);
-  const [whole, fraction = ''] = mantissa.split('.');
+  const body = negative ? token.slice(1) : token;
+  const e = body.search(/[eE]/);
+  const mantissa = e < 0 ? body : body.slice(0, e);
+  const exponentText = e < 0 ? undefined : body.slice(e + 1);
+  const dot = mantissa.indexOf('.');
+  const whole = dot < 0 ? mantissa : mantissa.slice(0, dot);
+  const fraction = dot < 0 ? undefined : mantissa.slice(dot + 1);
+
   let significand = 0n;
-  let wholeDigits = 0;
-  for (const digit of whole) {
-    const next = significand * 10n + BigInt(digit);
+  let used = 0;
+  for (; used < whole.length; used++) {
+    const next = significand * 10n + BigInt(whole.charCodeAt(used) - 48);
     if (next > U64_MAX) break;
     significand = next;
-    wholeDigits++;
   }
-  let fractionalDigits = 0;
-  for (const digit of fraction) {
-    const next = significand * 10n + BigInt(digit);
+  if (used === whole.length && fraction === undefined && exponentText === undefined) return Number(token);
+  let exponent = whole.length - used;
+  for (const digit of fraction ?? '') {
+    const next = significand * 10n + BigInt(digit.charCodeAt(0) - 48);
     if (next > U64_MAX) break;
     significand = next;
-    fractionalDigits++;
+    exponent--;
+  }
+  if (exponentText !== undefined) {
+    const sign = exponentText[0];
+    const positive = sign !== '-';
+    const digits = sign === '+' || sign === '-' ? exponentText.slice(1) : exponentText;
+    let explicit = 0;
+    for (const digit of digits) {
+      const d = digit.charCodeAt(0) - 48;
+      if (explicit * 10 + d > I32_MAX) {
+        if (significand !== 0n && positive) return undefined;
+        return negative ? -0 : 0;
+      }
+      explicit = explicit * 10 + d;
+    }
+    exponent = Math.min(I32_MAX, Math.max(I32_MIN, positive ? exponent + explicit : exponent - explicit));
   }
 
-  const exponent = Number(explicitExponent) + whole.length - wholeDigits - fractionalDigits;
-  // serde_json uses a table of nearest-double powers of ten, then a floating-point multiply.
-  // A number approaching overflow always has a positive exponent after the u64 capture.
-  const magnitude = exponent > 308 ? Infinity : Number(significand) * Number('1e' + exponent);
-  return negative ? -magnitude : magnitude;
+  let f = Number(significand);
+  for (;;) {
+    const scale = Math.abs(exponent);
+    if (scale <= 308) {
+      const pow = Number(`1e${scale}`);
+      if (exponent >= 0) {
+        f *= pow;
+        if (!Number.isFinite(f)) return undefined;
+      } else {
+        f /= pow;
+      }
+      break;
+    }
+    if (f === 0) break;
+    if (exponent >= 0) return undefined;
+    f /= 1e308;
+    exponent += 308;
+  }
+  return negative ? -f : f;
 }
 
 // Core applies its plaintext limit after deserialization, only to members that survived.
