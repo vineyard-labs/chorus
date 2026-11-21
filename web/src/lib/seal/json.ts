@@ -11,19 +11,11 @@
 import { SealError } from './errors';
 import { utf8 } from './bytes';
 import type { Bytes } from './bytes';
+import { LONE_SURROGATE, MAX_DEPTH } from './opened-json';
+
+export { MAX_DEPTH };
 
 const encoder = new TextEncoder();
-
-/**
- * How deeply a sealed value may nest: the same number as core's `envelope::MAX_DEPTH`, 126. It is
- * 128 minus the wrapper core's api puts the value in when it parses one, because `serde_json`
- * refuses a text nested more than 128 containers deep: at 126 this limit, not that parser, is what
- * answers, and every reader gives the same answer.
- */
-export const MAX_DEPTH = 126;
-
-/** An unpaired UTF-16 surrogate: a string Rust could not hold (§4.9's UTF-8 text). */
-const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 /** Refuse a string that is not well-formed UTF-16; `bad_input`, as core refuses the text. */
 function text(s: string): string {
@@ -82,34 +74,6 @@ function inner(value: unknown, depth: number): string {
 /** The canonical JSON text of a value: no spaces, keys sorted bytewise, UTF-8 characters as is. */
 export function canonicalJson(value: unknown): string {
   return inner(value, 0);
-}
-
-/**
- * The rules for a value that is read rather than written, the ones core's opener applies through
- * `serde_json` and `envelope::check_depth`: `bad_input` for a container at `MAX_DEPTH`, for a string
- * or member name with an unpaired surrogate (serde refuses the JSON escape of one; `JSON.parse`
- * returns it), and for a number that is not finite (`JSON.parse` reads `1e400` as Infinity; serde
- * refuses it as out of range). So a reader refuses what core refuses, whatever wrote the envelope.
- */
-export function checkOpened(value: unknown, depth = 0): void {
-  if (typeof value === 'string') {
-    text(value);
-    return;
-  }
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) throw new SealError('bad_input');
-    return;
-  }
-  if (value === null || typeof value !== 'object') return;
-  if (depth >= MAX_DEPTH) throw new SealError('bad_input');
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) checkOpened(value[i], depth + 1);
-    return;
-  }
-  for (const [name, member] of Object.entries(value as Record<string, unknown>)) {
-    text(name);
-    checkOpened(member, depth + 1);
-  }
 }
 
 /** Canonical JSON as bytes. */

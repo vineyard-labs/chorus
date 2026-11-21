@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMSBwbGFpbnRleHQgdGVzdA\",\"envelope\":{\"$s\":1,\"c\":\"bJGdsw_6JHUDjMKo34wsFitG7xB-B3vNmH_M6BB9agP8VWQONaAlgGBiwCN-nxjr\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"oaGhoaGhoaGhoaGh\"},\"keys\":[\"ERERERERERERERERERERERERERERERERERERERERERE\"]}"
+  ],
+  "description": "a number too large for a double is refused even when a later member replaces it: serde_json parses it before the duplicate is collapsed, so the first 1e400 is bad_input, never the 0 that JSON.parse keeps",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_open"
+}

@@ -2,13 +2,15 @@
 //
 // A service worker cannot load or instantiate the wasm core, so this file is plain TypeScript
 // with its own base64url, canonical JSON for bound values, padding check and envelope parse. It
-// imports nothing — not the module's other files, not the app — and stays small because it ships
+// shares only the standalone plaintext parser and stays small because it ships
 // inside the worker. Its job: build the associated data of §3.3, parse an envelope (§3.1), open a
 // `k` envelope under the key it holds, and open a `w` envelope by unwrapping the content key under
 // one of the audience keys it holds (or, for a sync replay, unwrap that one level alone).
 //
 // The `fixtures.test.ts` run holds every `ad_*`, `envelope_check_*`, `envelope_open_*`,
 // `multi_envelope_open_*` and `wrap_unwrap_*` vector to this file as well as to the main one.
+
+import { LONE_SURROGATE, parseOpenedJson } from './opened-json';
 
 export const SW_CODES = [
   'bad_base64',
@@ -112,7 +114,6 @@ function swText(s: string): string {
   return s;
 }
 
-const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 function boundText(value: unknown): string {
   if (value === null) return 'null';
@@ -381,45 +382,13 @@ function heldWrap(key: Pick<SwHeldKey, 'wrap'>): SwHandle<'wrap'> {
   return wrap;
 }
 
-/** How deeply an opened value may nest: the same number as the module's and core's (126, §3.4). */
-const MAX_DEPTH = 126;
-
-/**
- * What core's opener refuses after `JSON.parse` accepted it: a container at `MAX_DEPTH`, a string or
- * member name with an unpaired surrogate, and a number that is not finite (`1e400`). `bad_input`, as
- * the module's `checkOpened`.
- */
-function checkOpened(value: unknown, depth = 0): void {
-  if (typeof value === 'string') {
-    swText(value);
-    return;
-  }
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) throw new SwError('bad_input');
-    return;
-  }
-  if (value === null || typeof value !== 'object') return;
-  if (depth >= MAX_DEPTH) throw new SwError('bad_input');
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) checkOpened(value[i], depth + 1);
-    return;
-  }
-  for (const [name, member] of Object.entries(value as Record<string, unknown>)) {
-    swText(name);
-    checkOpened(member, depth + 1);
-  }
-}
-
 async function openValue(padded: Bytes): Promise<unknown> {
   const plain = unpad(padded);
-  let value: unknown;
   try {
-    value = JSON.parse(decoder.decode(plain));
+    return parseOpenedJson(decoder.decode(plain));
   } catch {
     throw new SwError('bad_input');
   }
-  checkOpened(value);
-  return value;
 }
 
 /**

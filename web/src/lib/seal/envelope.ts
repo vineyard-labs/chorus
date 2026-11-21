@@ -11,7 +11,8 @@
 
 import { b64, copy, fromUtf8, unb64 } from './bytes';
 import type { Bytes } from './bytes';
-import { checkOpened, canonicalBytes } from './json';
+import { canonicalBytes } from './json';
+import { parseOpenedJson } from './opened-json';
 import { aesOpen, aesSeal, key32, nonce12, owned, unwrapWith, wrapWith } from './crypto';
 import type { SealKey } from './keys';
 import { contentKey, sealKeyOf } from './keys';
@@ -319,14 +320,9 @@ export async function openParsed(env: ParsedEnvelope, keys: SealKey[], ad: Bytes
 
 function decodeValue(padded: Bytes): unknown {
   const text = fromUtf8(unpad(padded));
-  let value: unknown;
   try {
-    value = JSON.parse(text);
+    return parseOpenedJson(text);
   } catch {
     throw new SealError('bad_input');
   }
-  // §3.4's nesting limit and the text and number rules of core's parser: a reader must not accept a
-  // value no compliant writer could have sealed and core's opener refuses
-  checkOpened(value);
-  return value;
 }

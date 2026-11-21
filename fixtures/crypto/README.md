@@ -146,6 +146,8 @@ and `envelope_open_number_overflow` (`-1e400`, nested) are all `bad_input` on ev
 value with a stripped BOM, a malformed string or an infinity. `envelope_open_surrogate_pair` is the
 control: an escaped pair is one character and opens. Each is authenticated under the fixture key,
 so only the plaintext bytes differ.
+The duplicate-member vectors check raw tokens before their values are replaced: an overwritten
+lone surrogate or overflowing number is still rejected, and a valid duplicate keeps its last value.
 
 `kid_public_off_curve` is the one rule for a public key that is not a point: `kid(Q)` is a hash of
 the canonical 91 bytes, so the encoding has a kid (`FhPubfxu6YoU7IG0Hq45pQ`, computed with node's
