@@ -212,10 +212,42 @@ pub(crate) fn read_bounded_manifest(snapshot: &Path) -> anyhow::Result<BoundedMa
     })
 }
 
-/// Open a standalone snapshot database strictly read-only without creating `-wal` or `-shm`
-/// sidecar files beside it (even when the copied database header still records WAL mode).
-pub(crate) fn open_immutable_readonly(path: &Path) -> rusqlite::Result<Connection> {
-    let raw = path.to_str().ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
+fn push_percent_encoded_byte(out: &mut String, byte: u8) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.push('%');
+    out.push(HEX[(byte >> 4) as usize] as char);
+    out.push(HEX[(byte & 0x0f) as usize] as char);
+}
+
+/// Build an immutable read-only SQLite `file:` URI from native Unix pathname bytes.
+/// Backslashes are preserved as literal filename bytes (`%5C`) and non-UTF-8 bytes are
+/// percent-encoded directly so SQLite opens the exact path that was hashed.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn unix_immutable_sqlite_uri(raw: &[u8]) -> Option<String> {
+    if raw.is_empty() || raw.contains(&0) {
+        return None;
+    }
+    let prefix = if raw.starts_with(b"/") { "file://" } else { "file:" };
+    let mut uri = String::with_capacity(prefix.len() + raw.len() + 24);
+    uri.push_str(prefix);
+    for &byte in raw {
+        if byte == b'/' || ((0x20..0x7F).contains(&byte) && !matches!(byte, b'%' | b'?' | b'#' | b'\\')) {
+            uri.push(byte as char);
+        } else {
+            push_percent_encoded_byte(&mut uri, byte);
+        }
+    }
+    uri.push_str("?mode=ro&immutable=1");
+    Some(uri)
+}
+
+/// Build an immutable read-only SQLite `file:` URI from a Windows path string, applying
+/// drive-letter, UNC, verbatim-prefix, and backslash-separator normalization only for Windows.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_immutable_sqlite_uri(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
     let mut normalized = raw.replace('\\', "/");
     let prefix = if let Some(rest) = normalized.strip_prefix("//?/UNC/") {
         normalized = rest.to_string();
@@ -242,10 +274,33 @@ pub(crate) fn open_immutable_readonly(path: &Path) -> rusqlite::Result<Connectio
             '%' => uri.push_str("%25"),
             '?' => uri.push_str("%3F"),
             '#' => uri.push_str("%23"),
+            c if (c as u32) < 0x20 => push_percent_encoded_byte(&mut uri, c as u8),
             other => uri.push(other),
         }
     }
     uri.push_str("?mode=ro&immutable=1");
+    Some(uri)
+}
+
+/// Open a standalone snapshot database strictly read-only without creating `-wal` or `-shm`
+/// sidecar files beside it (even when the copied database header still records WAL mode).
+pub(crate) fn open_immutable_readonly(path: &Path) -> rusqlite::Result<Connection> {
+    #[cfg(unix)]
+    let uri = {
+        use std::os::unix::ffi::OsStrExt;
+        unix_immutable_sqlite_uri(path.as_os_str().as_bytes())
+            .ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?
+    };
+    #[cfg(windows)]
+    let uri = {
+        let raw = path.to_str().ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
+        windows_immutable_sqlite_uri(raw).ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?
+    };
+    #[cfg(not(any(unix, windows)))]
+    let uri = {
+        let raw = path.to_str().ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
+        unix_immutable_sqlite_uri(raw.as_bytes()).ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?
+    };
     Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
 }
 
@@ -760,5 +815,110 @@ mod tests {
             assert_eq!(fs::symlink_metadata(&into).unwrap().mode() & 0o777, 0o700);
             assert_eq!(fs::symlink_metadata(into.join("chorus.db")).unwrap().mode() & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn immutable_sqlite_uri_encodes_platform_paths_faithfully() {
+        // Unix: backslashes stay literal bytes, never rewritten to slashes; non-UTF-8 bytes are
+        // percent-encoded directly; Windows drive/UNC normalization is never applied.
+        let with_backslash = unix_immutable_sqlite_uri(b"/tmp/a\\b/chorus.db").unwrap();
+        let with_slash = unix_immutable_sqlite_uri(b"/tmp/a/b/chorus.db").unwrap();
+        assert_ne!(with_backslash, with_slash);
+        assert_eq!(with_backslash, "file:///tmp/a%5Cb/chorus.db?mode=ro&immutable=1");
+        assert_eq!(with_slash, "file:///tmp/a/b/chorus.db?mode=ro&immutable=1");
+        assert_eq!(
+            unix_immutable_sqlite_uri(b"/tmp/parent-\xff/chorus.db").unwrap(),
+            "file:///tmp/parent-%FF/chorus.db?mode=ro&immutable=1"
+        );
+        assert_eq!(
+            unix_immutable_sqlite_uri(b"C:\\snap\\chorus.db").unwrap(),
+            "file:C:%5Csnap%5Cchorus.db?mode=ro&immutable=1"
+        );
+        assert!(unix_immutable_sqlite_uri(b"/tmp/a\0b/chorus.db").is_none());
+
+        // Windows: drive, UNC, verbatim prefix, and separator normalization apply only here.
+        assert_eq!(
+            windows_immutable_sqlite_uri(r"\\?\C:\dir#1\a%2\chorus.db").unwrap(),
+            "file:///C:/dir%231/a%252/chorus.db?mode=ro&immutable=1"
+        );
+        assert_eq!(
+            windows_immutable_sqlite_uri(r"\\?\UNC\server\share\chorus.db").unwrap(),
+            "file://server/share/chorus.db?mode=ro&immutable=1"
+        );
+
+        // Live filesystem check with special URI characters (# and %) in the parent directory.
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::offsite::Tree(target.join(format!("backup-uri#1%2-{:016x}", rand::random::<u64>())));
+        let snapshot = root.0.join("snapshot");
+        fs::create_dir_all(&snapshot).unwrap();
+        let database = snapshot.join("chorus.db");
+        let source = db::open(&root.0.join("live.db")).unwrap();
+        source.execute_batch("CREATE TABLE blob (hash TEXT UNIQUE, size INTEGER, is_complete INTEGER)").unwrap();
+        db::backup_to(&source, &database).unwrap();
+        drop(source);
+        let manifest = Manifest {
+            format: 1,
+            created_at_ms: 0,
+            database_sha256: digest(&database).unwrap().0,
+            blobs: Vec::<BlobEntry>::new(),
+        };
+        fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert_eq!(verify_snapshot(&snapshot).unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_verify_snapshot_distinguishes_backslash_path_and_accepts_non_utf8_parent() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::offsite::Tree(target.join(format!("backup-unix-uri-{:016x}", rand::random::<u64>())));
+        fs::create_dir_all(&root.0).unwrap();
+
+        // Two distinct Unix paths: `<root>/a\b/snapshot` (0 blobs) vs `<root>/a/b/snapshot` (1 blob).
+        let slash_parent = root.0.join("a").join("b");
+        let slash_snap = slash_parent.join("snapshot");
+        fs::create_dir_all(&slash_snap).unwrap();
+        let slash_db = slash_snap.join("chorus.db");
+        let conn = Connection::open(&slash_db).unwrap();
+        conn.execute_batch("CREATE TABLE blob (hash TEXT UNIQUE, size INTEGER, is_complete INTEGER)").unwrap();
+        conn.execute("INSERT INTO blob VALUES (?1, 1, 1)", ["aa".repeat(32)]).unwrap();
+        drop(conn);
+
+        let backslash_parent = root.0.join(OsStr::from_bytes(b"a\\b"));
+        let backslash_snap = backslash_parent.join("snapshot");
+        fs::create_dir_all(&backslash_snap).unwrap();
+        let backslash_db = backslash_snap.join("chorus.db");
+        let conn = Connection::open(&backslash_db).unwrap();
+        conn.execute_batch("CREATE TABLE blob (hash TEXT UNIQUE, size INTEGER, is_complete INTEGER)").unwrap();
+        drop(conn);
+        let manifest = Manifest {
+            format: 1,
+            created_at_ms: 0,
+            database_sha256: digest(&backslash_db).unwrap().0,
+            blobs: Vec::<BlobEntry>::new(),
+        };
+        fs::write(backslash_snap.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        // If `\` were rewritten to `/`, SQLite would open `a/b/snapshot/chorus.db` (1 blob) and
+        // reject the 0-blob manifest.
+        assert_eq!(verify_snapshot(&backslash_snap).unwrap(), 0);
+
+        // Non-UTF-8 parent directory must also verify cleanly.
+        let raw_parent = root.0.join(OsStr::from_bytes(b"non-utf8-\xff-parent"));
+        let raw_snap = raw_parent.join("snapshot");
+        fs::create_dir_all(&raw_snap).unwrap();
+        let raw_db = raw_snap.join("chorus.db");
+        let conn = Connection::open(&raw_db).unwrap();
+        conn.execute_batch("CREATE TABLE blob (hash TEXT UNIQUE, size INTEGER, is_complete INTEGER)").unwrap();
+        drop(conn);
+        let raw_manifest = Manifest {
+            format: 1,
+            created_at_ms: 0,
+            database_sha256: digest(&raw_db).unwrap().0,
+            blobs: Vec::<BlobEntry>::new(),
+        };
+        fs::write(raw_snap.join("manifest.json"), serde_json::to_vec(&raw_manifest).unwrap()).unwrap();
+        assert_eq!(verify_snapshot(&raw_snap).unwrap(), 0);
     }
 }
