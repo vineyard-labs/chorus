@@ -469,6 +469,18 @@ fn poll_nudge(conn: &Connection, o: &Op, author: &str, now: i64) -> anyhow::Resu
         }
     };
     let channel = message.as_ref().map_or("", |m| m.2.as_str());
+    // A message-backed nudge copies the poll's question into a notification, so it follows the
+    // chat's notification policy like any message there (D3 r5 Astra 4): nothing for a closed chat
+    // or one an exclusion hides while the excluded member is here, and in a private chat only the
+    // members it is kept to are named.
+    let kept = match &message {
+        Some(_) => match crate::perms::kept_answer(conn, author, channel)? {
+            Kept::Closed => return Ok(()),
+            Kept::Open => None,
+            Kept::Members(members) => Some(members),
+        },
+        None => None,
+    };
     let front = fronting(conn, author, channel, now)?;
     let mut voted = conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM poll_vote WHERE poll_id = ?1 AND account_id = ?2 AND member_id = ?3
@@ -477,6 +489,9 @@ fn poll_nudge(conn: &Connection, o: &Op, author: &str, now: i64) -> anyhow::Resu
     let mut names = Vec::new();
     for member in o.payload.get("member_ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
     {
+        if kept.as_ref().is_some_and(|kept| !kept.as_slice().iter().any(|m| m == member)) {
+            continue;
+        }
         let rings = match member_rule(conn, author, member, "mentions")?.as_str() {
             "always" => true,
             "fronting" => front.iter().any(|f| f == member),

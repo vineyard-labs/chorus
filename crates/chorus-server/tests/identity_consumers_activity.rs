@@ -577,3 +577,66 @@ fn a_notification_suggests_only_an_allowed_reply_speaker() {
     assert_eq!(got.len(), 1, "Kai is away, so the chat can ring");
     assert_eq!(got[0]["reply_as"], json!(june), "the excluded first kept member cannot speak");
 }
+
+/// D3 r5 Astra 4: a poll nudge copies the poll's question into a notification, so a message-backed
+/// nudge follows the chat's notification policy like any message: a room an exclusion hides while
+/// the excluded member is here rings nothing. Before, the nudge never asked, and the question of a
+/// poll in Kai's hidden room rang on the account's devices while Kai was fronting.
+#[test]
+fn a_poll_nudge_in_a_hidden_chat_rings_nothing() {
+    let mut s = shared();
+    let (a, kai, june) = (s.a.clone(), s.kai.clone(), s.june.clone());
+    let room = s.general.clone();
+    let at = s.w.at();
+    let poll = s.w.say_at(
+        &a,
+        &s.space,
+        &room,
+        &[&june],
+        "Dinner?",
+        at,
+        json!({"poll": serde_json::from_str::<Value>(POLL).unwrap()}),
+    );
+    s.w.pref(&a, &format!("chat_exclude:{room}"), json!([kai]));
+    let front = |w: &mut World, member: &str| {
+        w.legacy_switch(&a, json!([{"subject_type": "member", "subject_id": member, "level": "front"}]));
+    };
+    let nudge = |w: &mut World| {
+        w.c.execute("UPDATE poll_nudge SET nudged_at = 0", []).unwrap();
+        w.op(&a, "poll.nudge", &format!("account:{a}"), &poll, json!({"member_ids": [june], "by_member_id": june}));
+    };
+    front(&mut s.w, &kai);
+    nudge(&mut s.w);
+    assert!(delivered(&s.w, &a, "poll_nudge").is_empty(), "Kai here: the hidden room's poll rings nothing");
+    front(&mut s.w, &june);
+    nudge(&mut s.w);
+    let got = delivered(&s.w, &a, "poll_nudge");
+    assert_eq!(got.len(), 1, "control: Kai away, the nudge rings");
+    assert_eq!(got[0]["text"], "Dinner?");
+
+    // a DM chat kept to Kai names only Kai: June is not one of the members it is kept to
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let (space, _general) = dm(&mut w, &a, &b);
+    let kai = w.member(&a, "Kai");
+    let june = w.member(&a, "June");
+    let chat = w.private_channel(&a, &space, "Kept", &[kai.as_str()]);
+    let at = w.at();
+    let poll = w.say_at(
+        &a,
+        &space,
+        &chat,
+        &[&kai],
+        "Dinner?",
+        at,
+        json!({"poll": serde_json::from_str::<Value>(POLL).unwrap()}),
+    );
+    let scope = format!("account:{a}");
+    w.op(&a, "poll.nudge", &scope, &poll, json!({"member_ids": [june], "by_member_id": kai}));
+    assert!(delivered(&w, &a, "poll_nudge").is_empty(), "June is not in Kai's chat");
+    w.op(&a, "poll.nudge", &scope, &poll, json!({"member_ids": [kai], "by_member_id": kai}));
+    let got = delivered(&w, &a, "poll_nudge");
+    assert_eq!(got.len(), 1, "control: Kai is");
+    assert_eq!(got[0]["title"], "Kai nudged Kai");
+}
