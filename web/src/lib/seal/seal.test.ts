@@ -166,6 +166,13 @@ describe('the layout wrappers refuse a number the binding would change (B3)', ()
     }
   });
 
+  it('rejects Shamir sizes that wasm would turn into valid parameters (F2-A6)', async () => {
+    const secret = b64(new Uint8Array(32).fill(7));
+    const random = b64(new Uint8Array(32).fill(9));
+    expect(await codeOf(() => sealShamirSplit(secret, 2.5, 3, random))).toBe('bad_input');
+    expect(await codeOf(() => sealShamirSplit(secret, 2, 2 ** 32 + 3, random))).toBe('bad_input');
+  });
+
   it('refuses a bound value JSON text would change on its way to core', async () => {
     const at = { scope: 's', table: 't', row: 'r', path: 'p' };
     expect(await sealAd({ ...at, bound: [['size', 0]] })).toBeTypeOf('string');
