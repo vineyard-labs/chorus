@@ -726,7 +726,7 @@ mod tests {
                         assert_eq!(slot.rule, KeyRule::Audience("field_visibility.description"));
                     }
                     let key = profile_key(slot.rule.field()).unwrap_or_else(|| panic!("{kind}: {slot:?}"));
-                    let envelope = cipher::seal_k(&key, &[index as u8; 12], &slot.ad, &slot.canonical);
+                    let envelope = cipher::seal_k(&key, &[index as u8; 12], &slot.ad, &slot.canonical).expect("a test key seals");
                     (slot.path.clone(), envelope.to_value())
                 })
                 .collect();
