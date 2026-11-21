@@ -137,7 +137,7 @@ pub enum SigError {
     NoMethod,
     #[error("a header name is not ASCII")]
     BadHeaderName,
-    #[error("a header value is not ASCII")]
+    #[error("a header value is invalid")]
     BadHeaderValue,
     #[error("a prehashed payload is not a lowercase hex SHA-256")]
     BadPayloadHash,
@@ -250,7 +250,7 @@ pub fn signing_key(secret: &str, date: &str, region: &str, service: &str) -> Vec
 pub fn sign(input: &SignInput<'_>, creds: &Credentials, region: &str, service: &str) -> Result<Signed, SigError> {
     // Before any trimming: a line break at either edge would otherwise be normalised away and then
     // signed as a header value nobody sent.
-    if input.host.contains('\r') || input.host.contains('\n') {
+    if [input.host, creds.access_key.as_str(), region, service].iter().any(|value| value.contains(['\r', '\n'])) {
         return Err(SigError::BadHeaderValue);
     }
     let host = input.host.trim();
@@ -572,6 +572,23 @@ mod tests {
         )
         .unwrap();
         assert!(signed.canonical_request.contains("\nhost:example.com\n"));
+    }
+
+    #[test]
+    fn authorization_inputs_cannot_contain_line_breaks() {
+        let input = simple(&[], &[], "/k", Payload::Bytes(b""));
+        for newline in ["\r", "\n"] {
+            let account = Credentials::new(&format!("access{newline}key"), "test-secret", None);
+            assert_eq!(sign(&input, &account, "us-east-1", "s3").unwrap_err(), SigError::BadHeaderValue);
+            assert_eq!(
+                sign(&input, &creds(), &format!("us{newline}east-1"), "s3").unwrap_err(),
+                SigError::BadHeaderValue
+            );
+            assert_eq!(
+                sign(&input, &creds(), "us-east-1", &format!("s{newline}3")).unwrap_err(),
+                SigError::BadHeaderValue
+            );
+        }
     }
 
     #[test]
