@@ -258,7 +258,12 @@ fn part_for_upload(dest: &std::path::Path, account: &str, legacy: bool) -> PathB
 /// Drop this account's unfinished upload: its part, then its row. A part that will not unlink keeps
 /// its row - and so its reservation and the expiry sweep's next try - because the row is what
 /// tracks those bytes (review round 2, Sol-7).
-fn drop_upload(conn: &rusqlite::Connection, hash: &str, account: &str, part: &std::path::Path) -> Result<(), BlobError> {
+fn drop_upload(
+    conn: &rusqlite::Connection,
+    hash: &str,
+    account: &str,
+    part: &std::path::Path,
+) -> Result<(), BlobError> {
     match fs::remove_file(part) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -275,7 +280,12 @@ fn drop_upload(conn: &rusqlite::Connection, hash: &str, account: &str, part: &st
 /// Remove a part file whose row is going away anyway (it became redundant, or its account is being
 /// purged). One that will not unlink is recorded in `blob_cleanup`, which the expiry sweep retries:
 /// without the record nothing would ever walk to that file again (review round 2, Sol-7, GLM-4).
-fn discard_part(conn: &rusqlite::Connection, hash: &str, account: &str, part: &std::path::Path) -> Result<(), BlobError> {
+fn discard_part(
+    conn: &rusqlite::Connection,
+    hash: &str,
+    account: &str,
+    part: &std::path::Path,
+) -> Result<(), BlobError> {
     match fs::remove_file(part) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -327,8 +337,9 @@ fn sweep_cleanup(
     open: &std::sync::Mutex<std::collections::HashSet<(String, String)>>,
     max: usize,
 ) -> anyhow::Result<()> {
-    let mut st =
-        conn.prepare_cached("SELECT hash, account_id, name FROM blob_cleanup ORDER BY at, hash, account_id, name LIMIT ?1")?;
+    let mut st = conn.prepare_cached(
+        "SELECT hash, account_id, name FROM blob_cleanup ORDER BY at, hash, account_id, name LIMIT ?1",
+    )?;
     let rows: Vec<(String, String, String)> =
         st.query_map([max as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
     for (hash, account, name) in rows {

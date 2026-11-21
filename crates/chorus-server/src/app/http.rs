@@ -406,11 +406,12 @@ fn revoke_owned_device(
     if id == me.device_id {
         return Err(ApiError(StatusCode::BAD_REQUEST, "bad_request", "this is the device you're using".into()));
     }
-    let owner: Option<String> =
-        rusqlite::OptionalExtension::optional(conn.query_row("SELECT account_id FROM device WHERE id = ?1", [id], |r| {
-            r.get(0)
-        }))
-        .map_err(anyhow::Error::from)?;
+    let owner: Option<String> = rusqlite::OptionalExtension::optional(conn.query_row(
+        "SELECT account_id FROM device WHERE id = ?1",
+        [id],
+        |r| r.get(0),
+    ))
+    .map_err(anyhow::Error::from)?;
     if owner.as_deref() != Some(me.account_id.as_str()) {
         return Err(ApiError(StatusCode::NOT_FOUND, "not_found", "no such device".into()));
     }
