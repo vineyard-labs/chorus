@@ -7,7 +7,7 @@
 //! | `activity::fronting` | who a `fronting` chat rule counts at `at`: a configured account's `chat_alerts` pool of the channel's selected front; otherwise the legacy `front_interval` members at level `front`/`cocon` with **`end_at IS NULL`**, ignoring `at` entirely (IDENTITY.md §2's compatibility note). |
 //! | `activity::member_rule` | `pref notify_member:<id>` → `mentions` (default `always`) and `dms` (default `fronting`); anything else is the default. |
 //! | `activity::own_kind` | the internal-space owner's own ping: channel level `none` → nothing; a mention of an own member under that member's `mentions` rule; a `member_dm` under the `dms` rule; level `all` → `message`; then `notify_chat`'s per-kind switch. The message's own authors are never pinged for. |
-//! | `activity::on_op`, `queue` | other accounts: only `scope_access` holders sync would send the message to; `reply`/`mention`/`dm`; a private chat (D-098) pings under the kept members' `dms` rule instead; `reply_as` from the `reply_as_mentioned` pref (first mentioned member of theirs, not an author), overridden by `kept_to(…).first()` which also titles it "· for {name}". |
+//! | `activity::on_op`, `queue` | other accounts: only `scope_access` holders sync would send the message to; `reply`/`mention`/`dm`; a private chat (D-098) pings under the kept members' `dms` rule instead; `reply_as` from the `reply_as_mentioned` pref (first mentioned member of theirs, not an author), overridden by the first eligible kept speaker; the first kept member titles it "· for {name}". |
 //! | `activity::poll_nudge` | one notification naming the nudged own members whose `mentions` rule rings at `now` and who have not voted. |
 //! | `activity::own_switch_text`, `named_front_text`, `legacy_front_text` | the text of an own-switch notification: a configured account's Body presence by layer (`front` first, then other layers in level order, each by its own name); a legacy account's `front` names and a `· co-con …` part, `present` never mentioned. |
 //!
@@ -538,4 +538,42 @@ fn a_closed_nested_dm_thread_queues_no_notification() {
             assert!(delivered(&w, &a, kind).is_empty(), "{damage}: closed nested thread queued {kind}");
         }
     }
+}
+
+#[test]
+fn a_closed_internal_chat_queues_no_notification_for_the_author() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let kai = w.member(&a, "Kai");
+    let space = internal(&mut w, &a);
+    let chat = w.channel(&a, &space, "text", "loud", json!({}));
+    w.pref(&a, &format!("notify_channel:{chat}"), json!("all"));
+
+    w.say(&a, &space, &chat, &[&kai], "control");
+    assert_eq!(delivered(&w, &a, "message").len(), 1);
+    w.op(&a, "channel.archive", &format!("space:{space}"), &chat, json!({}));
+    let at = w.at();
+    chorus_server::activity::on_op(&w.c, &message_op(&a, &space, &chat, &kai, at), at).unwrap();
+    assert_eq!(delivered(&w, &a, "message").len(), 1, "the queue must skip a closed chat for its author too");
+}
+
+#[test]
+fn a_notification_suggests_only_an_allowed_reply_speaker() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let (space, _) = dm(&mut w, &a, &b);
+    let kai = w.member(&a, "Kai");
+    let june = w.member(&a, "June");
+    let robin = w.member(&b, "Robin");
+    let chat = w.private_channel(&a, &space, "Kept", &[&kai, &june]);
+    w.pref(&a, &format!("notify_member:{june}"), json!({"dms": "always"}));
+    w.pref(&a, "notify_chat", json!({"reply_as_mentioned": true}));
+    w.pref(&a, &format!("chat_exclude:{chat}"), json!([kai]));
+
+    let at = w.at();
+    w.say_at(&b, &space, &chat, &[&robin], "hi", at, json!({"entities": [World::mention(&kai)]}));
+    let got = delivered(&w, &a, "member_dm");
+    assert_eq!(got.len(), 1, "Kai is away, so the chat can ring");
+    assert_eq!(got[0]["reply_as"], json!(june), "the excluded first kept member cannot speak");
 }

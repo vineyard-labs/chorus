@@ -928,7 +928,7 @@ for what they carry; `message.pin`/`unpin` need `pin`;
 other `message.*` need `view` on your own message and `manage` on someone else's, except
 `message.edit`, which only the message's author may send (D-073); `reaction.*`
 needs `react`; `read.*` needs `view`. Outside the internal space, a channel whose `member_ids`
-name some of the author account's members is a private chat (D-098, `perms::kept_to`; a thread
+name some of the author account's members is a private chat (D-098, `perms::kept_answer`; a thread
 uses its parent's channel): that account's `message.send`/`forward`, edit segments and
 `reaction.*` may only speak as those members; `member_ids` may only name members of accounts in
 the space; and a `channel.set` or repeated `channel.create` against an existing channel may change only the author account's own entries in it. Existing channels keep their create-only structural fields (`space_id`, `kind`, `parent_message_id`); ingest checks their stored scope rather than trusting the incoming scope. This

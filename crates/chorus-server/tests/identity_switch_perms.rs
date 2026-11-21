@@ -324,3 +324,135 @@ fn a_null_space_kind_uses_the_internal_write_rules() {
     assert_eq!(denied_loads(&w, &a, &space, &room, &kai), internal);
     assert_eq!(internal, (None, 0), "internal spaces never enforce a hard chat exclusion");
 }
+
+#[test]
+fn closed_nested_chats_refuse_each_access_consumer() {
+    use chorus_core::identity::{self, Moment, access};
+    use chorus_server::identity_load;
+
+    for damage in ["archived", "deleted", "malformed", "cycle", "missing parent", "deleted space", "other space"] {
+        let mut w = World::new();
+        let a = w.account("system", "a");
+        let b = w.account("person", "b");
+        let (space, general) = dm(&mut w, &a, &b);
+        let kai = w.member(&a, "Kai");
+        let robin = w.member(&b, "Robin");
+        let chat = w.private_channel(&a, &space, "Kept", &[&kai]);
+        let first = w.say(&a, &space, &chat, &[&kai], "start");
+        let thread = w.channel(&a, &space, "thread", "first", json!({"parent_message_id": first}));
+        let second = w.say(&a, &space, &thread, &[&kai], "continue");
+        let nested = w.channel(&a, &space, "thread", "second", json!({"parent_message_id": second}));
+        let target = w.say(&a, &space, &nested, &[&kai], "target");
+        let scope = format!("space:{space}");
+        w.pref(&a, &format!("notify_member:{kai}"), json!({"dms": "always"}));
+        w.pref(&a, "notify_chat", json!({"reply_as_mentioned": true}));
+        let at = w.at();
+        let baseline = identity_load::chat_policy(&w.c, &a, at, &nested).unwrap();
+        assert!(matches!(baseline.kept, perms::Kept::Members(_)));
+        assert!(baseline.speakers.allows(Some(&kai)));
+        assert!(!baseline.speakers.allows(None));
+        match damage {
+            "archived" => {
+                w.op(&a, "channel.archive", &scope, &chat, json!({}));
+            }
+            "deleted" => {
+                w.op(&a, "channel.delete", &scope, &chat, json!({}));
+            }
+            "malformed" => {
+                w.c.execute("UPDATE channel SET member_ids = '{}' WHERE id = ?1", [&thread]).unwrap();
+            }
+            "cycle" => {
+                w.c.execute("UPDATE channel SET parent_message_id = ?2 WHERE id = ?1", [&thread, &target]).unwrap();
+            }
+            "missing parent" => {
+                w.c.execute("DELETE FROM message WHERE id = ?1", [&first]).unwrap();
+            }
+            "deleted space" => {
+                w.op(&a, "space.delete", &scope, &space, json!({}));
+            }
+            "other space" => {
+                let other = w.space(&a, "shared", "Other");
+                let room = w.channel(&a, &other, "text", "other", json!({}));
+                let message = w.say(&a, &other, &room, &[&kai], "wrong space");
+                w.c.execute("UPDATE channel SET parent_message_id = ?2 WHERE id = ?1", [&thread, &message]).unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        let at = w.at();
+        let loaded = identity_load::load(&w.c, &a, at).unwrap();
+        let moment = Moment { at, presence: &loaded.presence, reader: None };
+        let resolution = identity::resolve(&loaded.config, &moment);
+        let counted = resolution.counted.value();
+        let display = access::chat(&loaded.config, counted, &loaded.chats, &nested, Some(&kai));
+        assert!(!display.visible, "{damage}: closed chat is hidden");
+        assert!(!access::may_speak(&loaded.config, counted, &loaded.chats, &nested, &kai), "{damage}");
+        for account in [&a, &b] {
+            assert_eq!(perms::kept_answer(&w.c, account, &nested).unwrap(), perms::Kept::Closed, "{damage}");
+            let policy = identity_load::chat_policy(&w.c, account, at, &nested).unwrap();
+            assert_eq!(policy.speakers, access::Speakers::Closed, "{damage}");
+            assert!(!policy.speakers.allows(None), "{damage}: closed chat refuses unattributed speech");
+        }
+        let send = send_op(&space, &nested, &kai, at);
+        for (kind, payload) in [
+            ("message.send", send.payload.clone()),
+            ("message.send", json!({"channel_id": nested, "authors": [], "text": "x"})),
+            ("message.send", json!({"channel_id": nested, "text": "x"})),
+            ("message.forward", json!({"channel_id": nested, "authors": []})),
+            ("message.edit", json!({"message_id": target, "text": "edited"})),
+            ("message.edit", json!({"message_id": target, "segments": [{"authors": [kai]}]})),
+            ("reaction.add", json!({"target_id": target, "emoji": "heart"})),
+            ("reaction.remove", json!({"target_id": target, "emoji": "heart", "member_id": kai})),
+        ] {
+            let mut op = send.clone();
+            op.kind = kind.to_string();
+            op.payload = payload;
+            assert!(perms::write_denied(&w.c, &a, &op).unwrap().is_some(), "{damage}: {kind} into closed chat");
+        }
+
+        let mut preserved = send_op(&space, &nested, &robin, at);
+        preserved.account_id = Some(b.clone());
+        preserved.payload["authors"] = json!([]);
+        preserved.payload["entities"] = json!([World::mention(&kai)]);
+        chorus_server::activity::on_op(&w.c, &preserved, at).unwrap();
+        let queued: bool = w
+            .c
+            .query_row("SELECT EXISTS (SELECT 1 FROM notification WHERE source_op_id = ?1)", [&preserved.id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(!queued, "{damage}: no notification of any kind may leak the body or reply speaker");
+        if damage != "deleted space" {
+            let mut open = send_op(&space, &general, &kai, at);
+            open.payload["authors"] = json!([]);
+            assert!(perms::write_denied(&w.c, &a, &open).unwrap().is_none(), "unrestricted DM control");
+        }
+    }
+}
+
+#[test]
+fn an_exclusion_cannot_be_bypassed_with_empty_authors() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let kai = w.member(&a, "Kai");
+    let june = w.member(&a, "June");
+    let (space, general) = dm(&mut w, &a, &b);
+    let kept = w.private_channel(&a, &space, "Kept", &[&kai]);
+    let shared = w.space(&a, "shared", "Shared");
+    let room = w.channel(&a, &shared, "text", "Room", json!({}));
+    for (space, channel) in [(&space, &general), (&space, &kept), (&shared, &room)] {
+        w.pref(&a, &format!("chat_exclude:{channel}"), json!([kai]));
+        assert!(denied(&w, &a, space, channel, &kai).is_some());
+        let proposed_id = w.id();
+        let why = w.refused(
+            &a,
+            "message.send",
+            &format!("space:{space}"),
+            &proposed_id,
+            json!({"channel_id": channel, "authors": [], "text": "x", "entities": []}),
+        );
+        assert!(why.contains(KEPT) || why.contains(EXCLUDED), "{why}");
+        assert_eq!(denied(&w, &a, space, channel, &june).is_some(), channel == &kept);
+    }
+}

@@ -64,21 +64,13 @@ pub struct Loaded {
     pub chats: access::Chats,
 }
 
-/// Stage 3's answer for one account at `at`, with the inputs stage 4 reads: `Config`, `Chats` and
-/// `Counted`. One call is one cold resolve (the loader plus `identity::resolve`, §13); sites on the
-/// send or notification path must wait for `identity_cache` (§3.3) before using it.
-pub struct Answer {
-    pub config: Config,
-    pub chats: access::Chats,
-    pub counted: chorus_core::identity::expand::Counted,
-}
-
-/// Resolve one account at `at` from today's rows. Read-only.
-pub fn answer(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Answer> {
+/// Resolve one account's chat policy at `at`. Server consumers receive the stage 4 decision
+/// without having to interpret missing chats or empty member lists.
+pub fn chat_policy(conn: &Connection, account: &str, at: i64, channel: &str) -> anyhow::Result<access::ChatPolicy> {
     let loaded = load(conn, account, at)?;
     let moment = chorus_core::identity::Moment { at, presence: &loaded.presence, reader: None };
     let resolution = chorus_core::identity::resolve(&loaded.config, &moment);
-    Ok(Answer { config: loaded.config, chats: loaded.chats, counted: resolution.counted.value().clone() })
+    Ok(access::server_chat_policy(&loaded.config, resolution.counted.value(), &loaded.chats, channel))
 }
 
 thread_local! {
@@ -228,7 +220,7 @@ pub fn load(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Loaded>
             };
             let thread = row.get::<_, Option<String>>(4)?;
             let parent = match (kind.as_deref(), thread) {
-                (Some("thread"), Some(message)) => parent_channel(conn, &message)?,
+                (Some("thread"), Some(message)) => parent_channel(conn, &message, row.get_ref(7)?.as_str()?)?,
                 _ => None,
             };
             chats.insert(
@@ -279,10 +271,10 @@ fn listed(raw: &str) -> Result<Vec<String>, Malformed> {
     Ok(ids)
 }
 
-fn parent_channel(conn: &Connection, message: &str) -> anyhow::Result<Option<String>> {
+fn parent_channel(conn: &Connection, message: &str, space: &str) -> anyhow::Result<Option<String>> {
     Ok(conn
         .prepare_cached(THREAD_PARENT)?
-        .query_row([message], |r| r.get::<_, Option<String>>(0))
+        .query_row([message, space], |r| r.get::<_, Option<String>>(0))
         .optional()?
         .flatten())
 }
@@ -370,14 +362,15 @@ const SHARED_WRITE_TARGET: &str = "WITH RECURSIVE chain(id, kind, parent_message
 
 /// The account's own spaces come from `scope_access` (primary key `(account_id, scope)`).
 const CHANNELS: &str = "SELECT c.id, c.kind, s.kind, c.member_ids, c.parent_message_id,
-        c.archived_at IS NOT NULL, c.deleted_at IS NOT NULL
+        c.archived_at IS NOT NULL, c.deleted_at IS NOT NULL, c.space_id
         FROM channel c JOIN space s ON s.id = c.space_id
         WHERE s.deleted_at IS NULL
           AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?1 AND sa.scope = 'space:' || s.id)
         ORDER BY c.id";
 
 /// A primary-key lookup, never a scan.
-const THREAD_PARENT: &str = "SELECT channel_id FROM message WHERE id = ?1";
+const THREAD_PARENT: &str = "SELECT m.channel_id FROM message m JOIN channel c ON c.id = m.channel_id
+        WHERE m.id = ?1 AND c.space_id = ?2";
 
 /// `fi_account_end` / `fi_account_time` cover these rows.
 const LEGACY_FRONT: &str = "SELECT subject_type, subject_id, level, is_primary FROM front_interval

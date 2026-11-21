@@ -25,8 +25,8 @@ until a later input exists (the moment, records, I2/I5/I6), listed rather than f
 
 | # | Site | Question | Resolver call | Under D-260..D-270 | Test | Tier |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `perms::kept_to` | who a D-098 chat is kept to (pings, title, `reply_as`) | `access::chat(...).kept` | none for `kept` itself (D-260 is `access`, not `kept`). `kept_answer` adds D-264's notification half (D3 r3 finding 3): a non-internal chat with an excluded member in recorded `here` answers `Closed`, so it queues no `member_dm`, DM, mention or message reason (§5.7) — a narrowing. The existing malformed-list difference narrows and is already pinned | `identity_agreement` (kept comparison), `identity_consumers_perms` | 1 — unchanged |
-| 2 | `perms::private_chat` (through `perms::write_denied`) | who may speak in a D-098 chat / a D-264 space chat | `access::may_speak` per named speaker | D-264 narrows: an excluded member is refused in a non-internal chat whose `chat_exclude:` names one (today only DM spaces are checked at all); the notification half is applied by row 1's `kept_answer` (a chat hidden by an exclusion queues nothing), not left to row 7. Malformed lists and archived/deleted channels narrow (already pinned differences); a chat the loader did not load (a soft-deleted space) or a thread with no resolvable parent is refused wherever a rule can exist (D3 r3 finding 1). Outside a DM with no `chat_exclude:` row the site answers from one indexed `pref` read, without the resolve (finding 2) | `identity_agreement` (may_speak), `identity_switch_perms`, `identity_consumers_activity` | 2 — narrowing |
+| 1 | `perms::kept_answer` | who a D-098 chat is kept to (pings, title, `reply_as`) | `access::server_chat_policy(...).kept` | none for the kept member ids themselves (D-260 is `access`, not `kept`). `kept_answer` adds D-264's notification half (D3 r3 finding 3): a non-internal chat with an excluded member in recorded `here` answers `Closed`, so it queues no `member_dm`, DM, mention or message reason (§5.7) — a narrowing. The existing malformed-list difference narrows and is already pinned | `identity_agreement` (kept comparison), `identity_consumers_perms` | 1 — unchanged |
+| 2 | `perms::private_chat` (through `perms::write_denied`) | who may speak in a D-098 chat / a D-264 space chat | `access::server_chat_policy(...).speakers` | D-264 narrows: an excluded member is refused in a non-internal chat whose `chat_exclude:` names one (today only DM spaces are checked at all); the notification half is applied by row 1's `kept_answer` (a chat hidden by an exclusion queues nothing), not left to row 7. Malformed lists and archived/deleted channels narrow (already pinned differences); a chat the loader did not load (a soft-deleted space) or a thread with no resolvable parent is refused wherever a rule can exist (D3 r3 finding 1). Outside a DM with no `chat_exclude:` row, an indexed channel-chain check answers without the resolve (Hyd-3) | `identity_agreement` (may_speak), `identity_switch_perms`, `identity_consumers_activity` | 2 — narrowing |
 | 3 | `messages::default_author` | the default author on send | stage 3 `present[authorship]`, the person's self member, then today's own-member fallback | D-003 changes one answer: a person account with something fronting now drafts as its own member, not the fronting member. Nothing in D-260..D-270 changes it; the lone-member fallback is kept, so that pinned difference does not become a server change | new D-003 test in `messages` | 2 — changed identity, not widening |
 | 4 | `search_view::CurrentView::channel` (non-thread path; `blobs.rs` inherits) | is a chat visible (search, context, cards, blob reads) | `access::chat(...).visible` over Body's `present[access]`, after the existing `view` permission and thread-message checks | D-260 changes it for an account that sets `identity.fronting_layers`: narrower when the value omits `front`/`cocon`, **wider when it names extra layers** — flagged. D-264 narrows (exclusions). Malformed and archived/deleted narrow (already today's answers) | `identity_consumers_search`, new D-260/D-264 test | 3 — can widen (flagged) |
 | 5 | `search_view::CurrentView::audience` (message `members` audiences; `message_inner`, `card` and `message_sql` guards inherit) | who a message kept to `members` reaches | `access::audience`, matched against the recorded front/cocon (never `present`) | D-265 widens only when the account wrote `see_messages` on a type or row; no such record reaches the server until I4's record side, so today it is unchanged. Flagged as a widening row | `identity_consumers_search`, `identity_agreement` | 3 — can widen (flagged) |
@@ -145,6 +145,23 @@ your members" (finding 6). Held, each because the fix would widen a resolver ans
   it (`symmetric || !directional`) would grant effects that are refused today, which widens, and no
   template is reciprocal and no relation row is loaded. Fix it with I4, with a fixture naming the
   unit rule.
+
+## Round-four re-review fixes (Hydrogen, round five)
+
+The server loader returns `ChatPolicy` to both switched sites. `Kept` distinguishes open,
+non-empty member membership and closed. `Speakers` distinguishes open, a non-empty exclusion set,
+a non-empty allowlist and closed. An unattributed send, forward or reaction needs an open speaker
+policy. An edit with no attribution fields can preserve the existing speakers of a live message.
+The notification queue checks closure for every recipient, including the author of an internal
+message. Its title uses the first kept member. An inline reply suggestion requires an allowed speaker.
+
+The resolver visits the full parent chain. Missing, archived, deleted, cross-space and cyclic
+ancestors stop the policy. A shared write without exclusion preferences skips the cold resolve but
+still checks the same channel availability through indexed lookups. This refuses broken shared
+threads and deleted shared spaces even when the account has no exclusions. D-155's shared-space
+policy still applies to valid chains, and the strict device fixture for malformed lists stays in
+force. A nested malformed shared thread with an applicable exclusion keeps its narrower server
+speaker policy.
 
 ## What batch 1 does not do
 

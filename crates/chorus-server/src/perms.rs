@@ -23,6 +23,8 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
+pub use chorus_core::identity::access::Kept;
+use chorus_core::identity::access::Speakers;
 use chorus_core::op::Op;
 
 /// Every permission (D-133: the core list, `chorus_core::perms::PERMISSIONS`).
@@ -478,81 +480,9 @@ fn special_denied(
     Ok(None)
 }
 
-/// The answer to "who is this D-098 chat kept to" (§5.7), in the three states a caller must tell
-/// apart. `Open` is today's "not a private chat here, or kept to nobody"; `Members` is a real kept
-/// set; `Closed` is "there is no answer" — malformed membership, an archived or deleted channel, a
-/// thread whose parent is gone, or a channel the projection has not seen — or a chat an exclusion
-/// hides right now (§5.7, D-264: an excluded member is here). A `Closed` answer must
-/// never be read as "anyone": the write check refuses, and the notification path must stay silent.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Kept {
-    Open,
-    Members(Vec<String>),
-    Closed,
-}
-
-/// D-098's kept set as stage 4 answers it, with the three-state outcome above. Read-only.
+/// D-098's notification rule, including closed chats and hard exclusions. Read-only.
 pub fn kept_answer(conn: &Connection, account: &str, channel: &str) -> anyhow::Result<Kept> {
-    let answer = crate::identity_load::answer(conn, account, crate::now_ms())?;
-    use chorus_core::identity::access::{ChannelKind, SpaceKind};
-
-    let mut next = channel;
-    let mut seen = std::collections::BTreeSet::new();
-    let mut malformed = false;
-    let resolved = loop {
-        let Some(chat) = answer.chats.get(next) else { return Ok(Kept::Closed) };
-        if !seen.insert(next) || chat.archived || chat.deleted {
-            return Ok(Kept::Closed);
-        }
-        malformed |= chat.listed.is_err();
-        if chat.kind != ChannelKind::Thread {
-            break chat;
-        }
-        let Some(parent) = chat.thread_parent_channel.as_deref() else { return Ok(Kept::Closed) };
-        next = parent;
-    };
-    // D-155: only a DM or internal chat uses its stored member list.
-    if malformed && matches!(resolved.space, SpaceKind::Dm | SpaceKind::Internal) {
-        return Ok(Kept::Closed);
-    }
-    // §5.7/D-264: outside our own space an excluded member who is here hides the chat, and a hidden
-    // chat "sends our account no notification" — no `member_dm` ping, no DM, mention or message
-    // reason (D3 r3 finding 3). Exclusions follow recorded `here` only, and a thread's are its
-    // parent's together with its own (`access::exclusions`, closed under `inseparable`).
-    if resolved.space != chorus_core::identity::access::SpaceKind::Internal {
-        let excluded =
-            chorus_core::identity::access::exclusions(&answer.config, &answer.counted, &answer.chats, channel);
-        if excluded.iter().any(|m| answer.counted.here.iter().any(|e| &e.member == m)) {
-            return Ok(Kept::Closed);
-        }
-    }
-    if resolved.space != chorus_core::identity::access::SpaceKind::Dm {
-        return Ok(Kept::Open);
-    }
-    let kept = chorus_core::identity::access::chat(&answer.config, &answer.counted, &answer.chats, channel, None).kept;
-    if kept.is_empty() { Ok(Kept::Open) } else { Ok(Kept::Members(kept)) }
-}
-
-/// The kept ids only, for display and tests. Permission decisions use [`kept_answer`] (which has the
-/// `Closed` state) or stage 4's `may_speak`; an empty list here is not "anyone".
-pub fn kept_ids(conn: &Connection, account: &str, channel: &str) -> anyhow::Result<Vec<String>> {
-    Ok(match kept_answer(conn, account, channel)? {
-        Kept::Members(ids) => ids,
-        Kept::Open | Kept::Closed => Vec::new(),
-    })
-}
-
-/// D-098: the members of `account` a chat in a DM space is kept to (its `member_ids`, in their
-/// order; a thread uses its parent message's channel), then everyone inside any of them who is a
-/// subsystem ([with_parts]). Empty: the account isn't limited there. Only DM spaces have private
-/// chats (D-155): a channel listing members in a shared space is an ordinary channel, and the
-/// internal space's members' DMs stay soft (D-097) and never count.
-///
-/// The kept set is now stage 4's (`access::chat(...).kept`, §2): the lineage-read listed ids reached
-/// back through `see`. The DM-only gate stays here because it is this call site's contract, not the
-/// resolver's — stage 4 answers internal chats too (D-097), and callers of `kept_to` mean D-098.
-pub fn kept_to(conn: &Connection, account: &str, channel: &str) -> anyhow::Result<Vec<String>> {
-    kept_ids(conn, account, channel)
+    Ok(crate::identity_load::chat_policy(conn, account, crate::now_ms(), channel)?.kept)
 }
 
 /// A chat with a member who is a subsystem (D-092) includes everyone inside them, recursively
@@ -664,93 +594,33 @@ fn private_chat(
         _ => return Ok(None),
     };
     let Some(channel) = channel else { return Ok(None) };
-    // D-155/D-264: outside a DM only exclusions can limit speakers in an available chat.
-    // Check availability before consulting the pref index, so an unrelated or cleared pref
-    // cannot change the answer for a broken thread or deleted space.
-    if kind != Some("dm") {
-        if !crate::identity_load::shared_write_target_available(conn, author, space, &channel)? {
-            return Ok(Some(refusal(false)));
-        }
-        if !crate::identity_load::has_exclusions(conn, author)? {
-            return Ok(None);
-        }
+    let dm = kind == Some("dm");
+    if !dm && !crate::identity_load::has_exclusions(conn, author)? {
+        // D-155/D-264: an available shared chat without exclusions has no speaker rule.
+        let available = crate::identity_load::shared_write_target_available(conn, author, space, &channel)?;
+        return Ok((!available).then(|| refusal(false)));
     }
-    let answer = crate::identity_load::answer(conn, author, crate::now_ms())?;
-    let Some(chat) = answer.chats.get(&channel) else {
-        // A channel the projection has not seen yet is left alone, like every other early
-        // reference. One whose row exists but which the loader did not load (its space is
-        // soft-deleted, so `CHANNELS` leaves it out, while `scope_access` survives `space.delete`)
-        // is closed, never open: `kept_answer` calls it `Closed` and legacy `listed_in` refused
-        // the unlisted there (D3 r3 finding 1).
+    let policy = crate::identity_load::chat_policy(conn, author, crate::now_ms(), &channel)?;
+    if matches!(policy.speakers, Speakers::Closed) {
+        // A truly unprojected channel is an early reference. An existing channel whose policy
+        // is closed (including a broken thread or a deleted space) refuses every write here.
         let exists: bool = conn
             .prepare_cached("SELECT EXISTS (SELECT 1 FROM channel WHERE id = ?1)")?
             .query_row([&channel], |r| r.get(0))?;
-        return Ok((exists).then(|| refusal(kind == Some("dm"))));
-    };
-    let resolved = if chat.kind == chorus_core::identity::access::ChannelKind::Thread {
-        match chat.thread_parent_channel.as_ref().and_then(|parent| answer.chats.get(parent)) {
-            Some(parent) => parent,
-            // A thread whose parent cannot be resolved (its message purged, or the parent channel
-            // not loaded) has nothing to be as private as: stage 4 answers it undetermined and
-            // `may_speak` is false, so the write path refuses. Legacy allowed this (its coalesce
-            // fell back to the thread's own, empty list); the notification path already said
-            // `Closed`.
-            None => return Ok(Some(refusal(kind == Some("dm")))),
-        }
-    } else {
-        chat
-    };
-    let exclusions =
-        chorus_core::identity::access::exclusions(&answer.config, &answer.counted, &answer.chats, &channel);
-    let dm = resolved.space == chorus_core::identity::access::SpaceKind::Dm;
-    // D-098 in a DM; D-264 (an exclusion) outside our own space; otherwise there is no speaker
-    // rule here (D-155's shared space, D-097's internal space).
-    if !dm && exclusions.is_empty() {
-        return Ok(None);
+        return Ok(exists.then(|| refusal(dm)));
     }
     let mut speakers = string_list(p.get("authors"));
     for s in p.get("segments").and_then(Value::as_array).into_iter().flatten() {
         speakers.extend(string_list(s.get("authors")));
     }
     speakers.extend(str_of(p, "member_id").map(str::to_string));
-    // D-155: in a shared space `member_ids` has no effect, so an unreadable list (the chat's own or
-    // its parent's) decides nobody's speaking there; only the exclusion does (D3 r3 finding 4).
-    // Stage 4's `may_speak` stays fail-closed for that case (it also serves clients, and the
-    // Astra-10 fixture pins it); for a readable shared chat it answers exactly "not excluded", so
-    // this site reads the same rule without the unreadable list. A flagged chat, or a nested or
-    // unresolved parent, still goes through `may_speak` and is refused.
-    let shared = matches!(
-        resolved.space,
-        chorus_core::identity::access::SpaceKind::Shared | chorus_core::identity::access::SpaceKind::Other
-    );
-    let unreadable_only = shared
-        && (chat.listed.is_err() || resolved.listed.is_err())
-        && ![chat, resolved].iter().any(|c| c.archived || c.deleted)
-        && resolved.kind != chorus_core::identity::access::ChannelKind::Thread;
-    let may_speak = |m: &str| {
-        if unreadable_only {
-            !exclusions.iter().any(|x| x == m)
-        } else {
-            chorus_core::identity::access::may_speak(&answer.config, &answer.counted, &answer.chats, &channel, m)
-        }
-    };
     let allowed = if speakers.is_empty() {
-        if k == "message.edit" && p.get("authors").is_none() && p.get("segments").is_none() {
-            // This edit preserves existing attribution. It still needs a live, readable chat.
-            unreadable_only
-                || chorus_core::identity::access::may_edit_body(
-                    &answer.config,
-                    &answer.counted,
-                    &answer.chats,
-                    &channel,
-                )
-        } else {
-            // A send, reaction, or explicit change of attribution needs an open speaker policy
-            // if it names nobody. An empty list of authors cannot bypass a member limit.
-            may_speak("")
-        }
+        // Text-only edits preserve attribution. An explicit empty author or segment list is a
+        // change of attribution, just like an unattributed send or reaction.
+        (k == "message.edit" && p.get("authors").is_none() && p.get("segments").is_none())
+            || policy.speakers.allows(None)
     } else {
-        speakers.iter().all(|s| may_speak(s))
+        speakers.iter().all(|speaker| policy.speakers.allows(Some(speaker)))
     };
     Ok((!allowed).then(|| refusal(dm)))
 }

@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 
+use chorus_core::identity::access::Kept;
 use chorus_core::op::Op;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -418,15 +419,15 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
         // D-264), has no notification at all: not even the ordinary DM reason may survive, because
         // the queue copies the message text into it (Astra 2).
         match crate::perms::kept_answer(conn, a, channel_id)? {
-            crate::perms::Kept::Closed => {
+            Kept::Closed => {
                 why.remove(a);
             }
-            crate::perms::Kept::Open => {}
-            crate::perms::Kept::Members(kept) => {
+            Kept::Open => {}
+            Kept::Members(kept) => {
                 why.remove(a);
                 let front = fronting(conn, a, channel_id, o.time())?;
                 let mut wanted = false;
-                for m in &kept {
+                for m in kept.as_slice() {
                     wanted |= match member_rule(conn, a, m, "dms")?.as_str() {
                         "always" => true,
                         "fronting" => front.iter().any(|f| f == m),
@@ -974,6 +975,12 @@ fn queue(
     let own_text = if o.kind == "message.forward" && own_text.trim().is_empty() { FORWARDED } else { own_text };
     let text: String = own_text.chars().take(280).collect();
     for (recipient, kind) in why {
+        let policy = crate::identity_load::chat_policy(conn, &recipient, crate::now_ms(), channel_id)?;
+        let kept = match &policy.kept {
+            Kept::Closed => continue,
+            Kept::Open => None,
+            Kept::Members(members) => Some(members),
+        };
         let (sender, who, first_author) = match &hidden {
             Some((s, w, c)) if o.account_id.as_deref() != Some(recipient.as_str()) => (s, w, c),
             _ => (&sender, &who, &first_author),
@@ -998,20 +1005,21 @@ fn queue(
                     && let Some(m) = e.get("target_id").and_then(Value::as_str)
                     && !written_by(m)
                     && account_of_member(conn, m)?.as_deref() == Some(recipient.as_str())
+                    && policy.speakers.allows(Some(m))
                 {
                     payload["reply_as"] = json!(m);
                     break;
                 }
             }
         }
-        // a private chat (D-098): say whose it is, and an inline reply speaks as them (anyone
-        // else would be refused there)
-        if let crate::perms::Kept::Members(kept) = crate::perms::kept_answer(conn, &recipient, channel_id)?
-            && let Some(m) = kept.first()
-        {
-            let name = name_of(conn, m)?.unwrap_or_else(|| "Someone".into());
+        // D-098: title the chat for its first kept member. Pick an eligible member for an
+        // inline reply, since the kept set and speaker list can differ.
+        if let Some(kept) = kept {
+            let name = name_of(conn, kept.first())?.unwrap_or_else(|| "Someone".into());
             payload["title"] = json!(format!("{title} · for {name}"));
-            payload["reply_as"] = json!(m);
+            if let Some(member) = kept.as_slice().iter().find(|id| policy.speakers.allows(Some(id))) {
+                payload["reply_as"] = json!(member);
+            }
         }
         // your own message: the device it was written on doesn't need the ping
         if o.account_id.as_deref() == Some(recipient.as_str())

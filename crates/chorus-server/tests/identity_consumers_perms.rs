@@ -4,7 +4,7 @@
 //! | --- | --- |
 //! | `perms::listed_in` | the members of the **speaking** account named in a channel's `member_ids`, in list order, and only when the channel's space is a `dm` space (a thread uses its parent message's channel). A listed id whose member row belongs to another account, or does not exist, is dropped; archived and deleted members are **not** dropped here. Stored JSON that is not valid reads as an empty list, i.e. no restriction at all. |
 //! | `perms::with_parts` (`pub(crate)`, now reached only from `search_view`) | every listed member who is a subsystem (pref `member_subsystem:<id>` → a live `subsystem` group) includes that group's present, live, non-archived members, to any depth, in member-id order, each once. Never upward: a listed part does not include its subsystem. |
-//! | `perms::kept_to` | (Batch 1 Site 1) stage 4's `ChatAccess.kept`, DM-gated here; empty means "not a private chat here". |
+//! | `perms::kept_answer` | (Batch 1 Site 1) stage 4's explicit open, members, or closed notification policy. |
 //! | `perms::private_chat` | (Batch 1 Site 2) stage 4's `may_speak` for every speaker in the op (authors, each segment's authors, `member_id`) in a DM chat or a chat with an exclusion (D-264); the `member_ids` editing rule stays, only in a `dm` space (D-155). |
 //! | `perms::write_denied` | calls `private_chat` for every non-internal space (D-264); `member_ids` in a shared space is still an ordinary channel. |
 //!
@@ -22,7 +22,11 @@ use serde_json::json;
 const KEPT: &str = "this private chat is kept to some of your members";
 
 fn kept(w: &World, account: &str, channel: &str) -> Vec<String> {
-    perms::kept_to(&w.c, account, channel).unwrap()
+    match perms::kept_answer(&w.c, account, channel).unwrap() {
+        perms::Kept::Open => Vec::new(),
+        perms::Kept::Members(members) => members.as_slice().to_vec(),
+        perms::Kept::Closed => panic!("expected a live chat"),
+    }
 }
 
 /// Push a message that must be refused, and answer why.
@@ -321,7 +325,7 @@ fn malformed_stored_membership_refuses_speakers() {
     let (space, general) = dm(&mut w, &a, &b);
     let kai = w.member(&a, "Kai");
     w.c.execute("UPDATE channel SET member_ids = ?2 WHERE id = ?1", rusqlite::params![general, r#"{"a": 1}"#]).unwrap();
-    assert!(kept(&w, &a, &general).is_empty());
+    assert_eq!(perms::kept_answer(&w.c, &a, &general).unwrap(), perms::Kept::Closed);
     let why = refused_speaker(&mut w, &a, &space, &general, &kai);
     assert!(why.contains(KEPT), "UI11b: {why}");
 }

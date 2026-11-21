@@ -8,7 +8,7 @@
 //!
 //! | Resolver | Today |
 //! | --- | --- |
-//! | stage 4 `ChatAccess.kept` | `perms::kept_to` (switched to stage 4 at Batch 1 Site 1; the old `listed_in`/`with_parts` path is gone) |
+//! | stage 4 `Kept` | `perms::kept_answer` (switched to stage 4 at Batch 1 Site 1; the old `listed_in`/`with_parts` path is gone) |
 //! | stage 4 `may_speak` | `perms::private_chat`, reached through `perms::write_denied` |
 //! | stage 4 `ChatAccess.visible` | `search_view::CurrentView::channel` |
 //! | stage 3 `present[authorship]` into the default speaker | `messages::default_author`, through `messages::send` with no authors |
@@ -154,12 +154,20 @@ fn differences_now(w: &World, viewer: &str, now: i64) -> Vec<Diff> {
         let gone = chat.archived || chat.deleted;
         // D-098's kept set exists in `dm` spaces only (D-155); elsewhere today has no such answer.
         if chat.space == SpaceKind::Dm {
-            let today = perms::kept_to(&w.c, viewer, channel).unwrap();
-            if today != mine.kept {
+            let today = perms::kept_answer(&w.c, viewer, channel).unwrap();
+            let ids = match &today {
+                perms::Kept::Members(members) => members.as_slice(),
+                perms::Kept::Open => &[],
+                perms::Kept::Closed => {
+                    assert!(!mine.visible, "closed DM {channel} is visible to {viewer}");
+                    &[]
+                }
+            };
+            if ids != mine.kept.as_slice() {
                 diffs.push(Diff {
                     question: format!("kept:{channel}"),
                     resolver: joined(&mine.kept),
-                    today: joined(&today),
+                    today: joined(ids),
                     known: if malformed {
                         Some(MALFORMED_KEPT)
                     } else if gone {
@@ -391,7 +399,10 @@ fn d098_and_d110_recursion_through_a_subsystem_agree() {
     assert_only_known(&w, &a, &diffs);
     assert!(diffs.is_empty(), "D-110 through two levels must agree today: {diffs:?}");
     // The pool itself, both sides, so a pass cannot hide an empty comparison.
-    assert_eq!(perms::kept_to(&w.c, &a, &chat).unwrap(), [garden, moss, fern]);
+    let perms::Kept::Members(kept) = perms::kept_answer(&w.c, &a, &chat).unwrap() else {
+        panic!("expected a kept chat")
+    };
+    assert_eq!(kept.as_slice(), [garden, moss, fern]);
 }
 
 /// D-155: `member_ids` limits only in `dm` spaces; an internal-space D-097 chat is soft and a shared
@@ -444,7 +455,10 @@ fn inactive_parts_agree() {
 
     let diffs = differences_now(&w, &a, now);
     assert!(diffs.is_empty(), "{diffs:?}");
-    assert_eq!(perms::kept_to(&w.c, &a, &chat).unwrap(), [garden, live]);
+    let perms::Kept::Members(kept) = perms::kept_answer(&w.c, &a, &chat).unwrap() else {
+        panic!("expected a kept chat")
+    };
+    assert_eq!(kept.as_slice(), [garden, live]);
 }
 
 /// Malformed stored membership: today's `kept_to` fails open, the resolver fails closed. This is the
@@ -470,9 +484,9 @@ fn malformed_membership_is_the_known_difference() {
     let now = w.at();
 
     let diffs = differences_now(&w, &a, now);
-    // DIFFERENCE 1, closed by the switch: `kept_to` and `private_chat` now answer from stage 4, so
+    // DIFFERENCE 1, closed by the switch: `kept_answer` and `private_chat` now answer from stage 4, so
     // the malformed chat is kept to nobody (UI11b) and every speaker is refused.
-    assert!(perms::kept_to(&w.c, &a, &general).unwrap().is_empty(), "the switched site: kept to nobody");
+    assert_eq!(perms::kept_answer(&w.c, &a, &general).unwrap(), perms::Kept::Closed);
     let op = send_op(&space, &general, &kai, now);
     let why = perms::write_denied(&w.c, &a, &op).unwrap();
     assert_eq!(why.as_deref(), Some(KEPT), "UI11b: the switched site refuses the listed speaker");
@@ -514,7 +528,7 @@ fn an_archived_or_deleted_channel_is_the_known_difference() {
         let diffs = differences_now(&w, &a, now);
         // DIFFERENCE 2, closed by the switch: an archived or deleted chat is kept to nobody and
         // refuses its speakers, as the resolver says.
-        assert!(perms::kept_to(&w.c, &a, &chat).unwrap().is_empty(), "the switched site: kept to nobody");
+        assert_eq!(perms::kept_answer(&w.c, &a, &chat).unwrap(), perms::Kept::Closed);
         let op = send_op(&space, &chat, &kai, now);
         let why = perms::write_denied(&w.c, &a, &op).unwrap();
         assert_eq!(why.as_deref(), Some(KEPT), "archived={archived}: the switched site refuses the listed speaker");

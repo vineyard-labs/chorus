@@ -133,9 +133,9 @@ mod listed {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ChatAccess {
     pub visible: bool,
-    /// Members who would see it if here: today's `kept_to`.
+    /// Display ids for the chat. Permission and notification consumers use [`server_chat_policy`].
     pub kept: Vec<String>,
-    /// Members who may speak (D-098 chats); empty = not limited.
+    /// Display ids for a D-098 composer. Use [`may_speak`] for an access decision.
     pub speakers: Vec<String>,
     /// Our listed members all ended with no maintainer (§4.5). I3: never true in I1.
     pub closed_for_us: bool,
@@ -148,19 +148,81 @@ impl ChatAccess {
     }
 }
 
-/// An answer, and whether the chat could be read at all. `chat` reports the answer; `may_speak`
-/// must not read an unreadable chat's empty speaker list as "not limited" (§1.2: a malformed list
-/// is never unrestricted, and a thread is as private as its parent).
+/// Member ids with at least one entry. A restricted policy cannot carry an empty membership.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NonEmptyMembers(Vec<String>);
+
+impl NonEmptyMembers {
+    fn from_ids(ids: Vec<String>) -> Option<Self> {
+        (!ids.is_empty()).then_some(Self(ids))
+    }
+
+    pub fn as_slice(&self) -> &[String] {
+        &self.0
+    }
+
+    pub fn first(&self) -> &str {
+        &self.0[0]
+    }
+}
+
+/// Whether to consider ordinary notifications, apply D-098's member rule, or stay silent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kept {
+    Open,
+    Members(NonEmptyMembers),
+    Closed,
+}
+
+/// The speaker restriction, including exclusions in otherwise open chats.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Speakers {
+    Open,
+    Except(NonEmptyMembers),
+    Members(NonEmptyMembers),
+    Closed,
+}
+
+impl Speakers {
+    /// `None` is an unattributed write. It requires a chat without a speaker restriction.
+    pub fn allows(&self, member: Option<&str>) -> bool {
+        match (self, member) {
+            (Self::Open, _) => true,
+            (Self::Except(excluded), Some(member)) => !excluded.as_slice().iter().any(|id| id == member),
+            (Self::Members(members), Some(member)) => members.as_slice().iter().any(|id| id == member),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatPolicy {
+    pub kept: Kept,
+    pub speakers: Speakers,
+}
+
+/// Client display and the server's switched D-155 paths handle malformed shared lists differently.
+#[derive(Clone, Copy)]
+enum Membership {
+    Strict,
+    Server,
+}
+
+impl Membership {
+    fn ignores_malformed(self, space: SpaceKind) -> bool {
+        matches!(self, Self::Server) && matches!(space, SpaceKind::Shared | SpaceKind::Other)
+    }
+}
+
 struct Answer {
     access: ChatAccess,
     determined: bool,
-    /// Our members this chat is closed to (§5.7), the chain's exclusions included: a hard refusal
-    /// in a non-internal chat, a soft preference in an internal one.
+    malformed: bool,
+    /// Our members this chat is closed to (§5.7), the chain's exclusions included.
     excluded: Vec<String>,
-    /// The chat's space, kept so the thread branch can decide "hard exactly as the parent is".
-    internal: bool,
-    /// D-098: this chat has a real speaker list (a DM with a kept set). An empty list then means
-    /// "nobody", never "not limited" — which matters once exclusions empty it.
+    /// The root channel's space. A thread inherits whether the exclusions are hard.
+    space: SpaceKind,
+    /// D-098: the chat has a real speaker list, even if exclusions remove every speaker.
     speaker_limited: bool,
 }
 
@@ -170,10 +232,24 @@ impl Answer {
         Answer {
             access: ChatAccess::hidden(why),
             determined: false,
+            malformed: false,
             excluded: Vec::new(),
-            internal: true,
+            space: SpaceKind::Internal,
             speaker_limited: false,
         }
+    }
+
+    fn into_speakers(self) -> Speakers {
+        if !self.determined || self.access.closed_for_us {
+            return Speakers::Closed;
+        }
+        if self.speaker_limited {
+            return NonEmptyMembers::from_ids(self.access.speakers).map_or(Speakers::Closed, Speakers::Members);
+        }
+        if self.space == SpaceKind::Internal {
+            return Speakers::Open;
+        }
+        NonEmptyMembers::from_ids(self.excluded).map_or(Speakers::Open, Speakers::Except)
     }
 }
 
@@ -222,7 +298,7 @@ pub fn exclusions(cfg: &Config, c: &Counted, chats: &Chats, channel: &str) -> Ve
 /// §1.3 stage 4: what one account sees in one channel. `reader` is "Read as" (devices only).
 pub fn chat(cfg: &Config, c: &Counted, chats: &Chats, channel: &str, reader: Option<&str>) -> ChatAccess {
     let mut seen = BTreeSet::new();
-    chat_at(cfg, c, chats, channel, reader, &mut seen).access
+    chat_at(cfg, c, chats, channel, reader, &mut seen, Membership::Strict).access
 }
 
 fn chat_at(
@@ -232,6 +308,7 @@ fn chat_at(
     channel: &str,
     reader: Option<&str>,
     seen: &mut BTreeSet<String>,
+    membership: Membership,
 ) -> Answer {
     if !seen.insert(channel.to_string()) {
         // A thread whose parent chain returns to it: never visible, never a loop.
@@ -251,13 +328,14 @@ fn chat_at(
     if chat.kind == ChannelKind::Thread {
         // §1.2/UI11b and the server's `CurrentView`: a thread's own stored list is checked before
         // its parent message is followed; malformed membership is never unrestricted.
-        if chat.listed.is_err() {
+        if chat.listed.is_err() && !membership.ignores_malformed(chat.space) {
             return Answer::unknown(vec![Reason::Default { rule: "malformed" }]);
         }
         let Some(parent) = &chat.thread_parent_channel else {
             return Answer::unknown(vec![Reason::Default { rule: "thread_parent" }]);
         };
-        let mut answer = chat_at(cfg, c, chats, parent, reader, seen);
+        let mut answer = chat_at(cfg, c, chats, parent, reader, seen, membership);
+        answer.malformed |= chat.listed.is_err();
         answer.access.why.insert(0, Reason::Default { rule: "thread_parent" });
         // §5.7: a thread's exclusions are its parent's together with its own, hard exactly where
         // the parent's are. The parent's answer already carries the parent's part.
@@ -269,9 +347,9 @@ fn chat_at(
         }
         // §5.7: a thread is hard exactly as its parent is, whatever its own `space` says (a thread
         // row may carry the default; the parent channel's space is the authority). The parent's
-        // answer already carries its `internal`, so it is kept, not recomputed.
+        // answer already carries its space, so it is kept, not recomputed.
         if answer.determined {
-            let internal = answer.internal;
+            let internal = answer.space == SpaceKind::Internal;
             let here = here_pool(cfg, c);
             apply_exclusions(&mut answer, channel, &here, internal);
         }
@@ -279,6 +357,7 @@ fn chat_at(
     }
 
     let malformed = chat.listed.is_err();
+    let indeterminate = malformed && !membership.ignores_malformed(chat.space);
     let listed: &[String] = chat.listed.as_ref().map(Vec::as_slice).unwrap_or(&[]);
     // Only our own members can be listed on our side (today's `listed_in` joins `member`).
     let own: Vec<&String> = listed.iter().filter(|id| cfg.members.contains_key(id.as_str())).collect();
@@ -296,12 +375,13 @@ fn chat_at(
     let act = c.edges.get(&Effect::Act).map(Vec::as_slice).unwrap_or(&[]);
     let kept_pool: Pool = if limits { reach(&seeds, Effect::See, see, Walk::Against) } else { Vec::new() };
     let kept: Vec<String> = kept_pool.iter().map(|e| e.member.clone()).collect();
-    // D-098: speakers are the ones who reach a listed member through `act`; an internal chat is
-    // soft (D-097), and a shared space never limits. Empty = not limited.
-    let mut speakers: Vec<String> = if !limits || chat.space != SpaceKind::Dm || kept.is_empty() {
-        Vec::new()
-    } else {
+    // A D-098 limit comes from our listed members. Reachability and exclusions may reduce the
+    // resulting speaker set without making the chat open.
+    let speaker_limited = limits && chat.space == SpaceKind::Dm && !seeds.is_empty();
+    let mut speakers: Vec<String> = if speaker_limited {
         reach(&seeds, Effect::Act, act, Walk::Against).into_iter().map(|e| e.member).collect()
+    } else {
+        Vec::new()
     };
 
     // §5.7: inclusion reads `present[access]`; exclusions read recorded `here` only. An inferred
@@ -322,7 +402,6 @@ fn chat_at(
     if !internal {
         speakers.retain(|m| !excluded.contains(m));
     }
-    let speaker_limited = limits && chat.space == SpaceKind::Dm && !kept.is_empty();
     // The reasons of the answer: each listed member (only where the list limits), then every edge
     // that put an inferred member there, once, then the rule that decided visibility (§1.5).
     let mut why: Vec<Reason> =
@@ -342,7 +421,7 @@ fn chat_at(
             decision.push(Reason::Excluded { chat: channel.to_string(), member: (*member).clone(), via: None });
         }
         false
-    } else if malformed {
+    } else if indeterminate {
         // UI11b: malformed membership is never an unrestricted list.
         decision.push(Reason::Default { rule: "malformed" });
         false
@@ -368,11 +447,11 @@ fn chat_at(
                 }
             }
             SpaceKind::Dm => {
-                if kept.is_empty() {
+                if speaker_limited {
+                    kept.iter().any(|m| here.contains(m.as_str()))
+                } else {
                     decision.push(Reason::Default { rule: "not_limited" });
                     true
-                } else {
-                    kept.iter().any(|m| here.contains(m.as_str()))
                 }
             }
             // D-155: a shared space's `member_ids` has no such effect.
@@ -385,9 +464,10 @@ fn chat_at(
     why.extend(decision);
     Answer {
         access: ChatAccess { visible, kept, speakers, closed_for_us: false, why },
-        determined: !malformed,
+        determined: !indeterminate,
+        malformed,
         excluded,
-        internal,
+        space: chat.space,
         speaker_limited,
     }
 }
@@ -425,31 +505,34 @@ fn apply_exclusions(answer: &mut Answer, channel: &str, here: &BTreeSet<&str>, i
     answer.access.why.splice(at..at, reasons.drain(..));
 }
 
-/// Whether a text-only edit can leave the existing attribution intact in this chat.
-pub fn may_edit_body(cfg: &Config, c: &Counted, chats: &Chats, channel: &str) -> bool {
-    chat_at(cfg, c, chats, channel, None, &mut BTreeSet::new()).determined
+/// §5.7: decisions for the server's notification and write paths, resolved from the full parent
+/// chain. Notification suppression uses recorded presence; a speaker exclusion applies even
+/// while the excluded member is away.
+pub fn server_chat_policy(cfg: &Config, c: &Counted, chats: &Chats, channel: &str) -> ChatPolicy {
+    let mut seen = BTreeSet::new();
+    let mut answer = chat_at(cfg, c, chats, channel, None, &mut seen, Membership::Server);
+    let hidden_by_exclusion =
+        answer.space != SpaceKind::Internal && c.here.iter().any(|entry| answer.excluded.contains(&entry.member));
+    let kept = if !answer.determined || answer.access.closed_for_us || hidden_by_exclusion {
+        Kept::Closed
+    } else if answer.speaker_limited {
+        NonEmptyMembers::from_ids(std::mem::take(&mut answer.access.kept)).map_or(Kept::Closed, Kept::Members)
+    } else {
+        Kept::Open
+    };
+    // Preserve the narrower speaking answer for nested shared threads with a malformed list
+    // and an applicable exclusion. A valid shared room or direct thread uses D-155.
+    let malformed_nested_shared_thread = seen.len() > 2
+        && answer.malformed
+        && Membership::Server.ignores_malformed(answer.space)
+        && !answer.excluded.is_empty();
+    let speakers = if malformed_nested_shared_thread { Speakers::Closed } else { answer.into_speakers() };
+    ChatPolicy { kept, speakers }
 }
 
-/// §1.3 stage 4: may `member` speak in `channel`? Empty speakers = not limited (today's
-/// `private_chat` allows everyone when the chat is kept to nobody) — but only for a chat whose
-/// member list could be read at all: a malformed list, an unknown channel or a broken thread
-/// answers nobody.
+/// §1.3 stage 4: whether a member can speak under the strict, cross-language chat rules.
 pub fn may_speak(cfg: &Config, c: &Counted, chats: &Chats, channel: &str, member: &str) -> bool {
-    let mut seen = BTreeSet::new();
-    let answer = chat_at(cfg, c, chats, channel, None, &mut seen);
-    if !answer.determined {
-        return false;
-    }
-    // §5.7: an excluded member is refused in a hard chat (D-264), and the speaker list is short of
-    // them in every chat whose list is a real limit.
-    if !answer.internal && answer.excluded.iter().any(|m| m == member) {
-        return false;
-    }
-    if answer.speaker_limited {
-        // D-098: the kept set makes this list decide; empty means nobody, not everyone.
-        return answer.access.speakers.iter().any(|m| m == member);
-    }
-    answer.access.speakers.is_empty() || answer.access.speakers.iter().any(|m| m == member)
+    chat_at(cfg, c, chats, channel, None, &mut BTreeSet::new(), Membership::Strict).into_speakers().allows(Some(member))
 }
 
 /// §1.3 stage 4 / D-102, D-103: the members whose messages sit on our side when `speakers` speak.
