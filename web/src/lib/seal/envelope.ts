@@ -12,7 +12,7 @@
 import { b64, fromUtf8, unb64 } from './bytes';
 import type { Bytes } from './bytes';
 import { canonicalBytes } from './json';
-import { aesOpen, aesSeal, nonce12, unwrapWith, wrapWith } from './crypto';
+import { aesOpen, aesSeal, key32, nonce12, owned, unwrapWith, wrapWith } from './crypto';
 import type { SealKey } from './keys';
 import { importSecret, sealKeyOf } from './keys';
 import { pad, unpad } from './pad';
@@ -174,30 +174,34 @@ export interface SealMultiInput {
 
 /** Seal a JSON value for several audiences: the `w` envelope of §3.5, its list sorted by kid. */
 export async function sealMulti(input: SealMultiInput): Promise<EnvelopeW> {
-  const nonce = nonce12(input.nonce);
+  const nonce = owned(nonce12(input.nonce));
   // §3.5: at least one audience, and no key twice (core's `cipher::seal_w` refuses both)
   if (!Array.isArray(input.audiences) || input.audiences.length === 0) throw new SealError('bad_input');
-  const content = await importSecret(input.content);
-  const seen = new Set<string>();
-  const wraps: { kid: string; wrap: Bytes }[] = [];
-  for (const audience of input.audiences) {
-    if (seen.has(audience.key.kid)) throw new SealError('bad_input');
-    seen.add(audience.key.kid);
-    // §3.5: `what = env`, `to = key:<audience kid>`, the envelope's associated data as context
-    const wrap = await wrapWith(
-      audience.key.wrap,
-      nonce12(audience.wrapNonce),
-      input.content,
-      'env',
-      `key:${audience.key.kid}`,
-      input.ad,
-    );
-    wraps.push({ kid: audience.key.kid, wrap });
+  const secret = owned(key32(input.content));
+  try {
+    const ad = owned(input.ad);
+    const plain = canonicalBytes(input.value);
+    const audiences = input.audiences.map(({ key, wrapNonce }) => ({
+      kid: key.kid,
+      key: key.wrap,
+      nonce: owned(wrapNonce),
+    }));
+    const content = await importSecret(secret);
+    const seen = new Set<string>();
+    const wraps: [string, string][] = [];
+    for (const audience of audiences) {
+      if (seen.has(audience.kid)) throw new SealError('bad_input');
+      seen.add(audience.kid);
+      // §3.5: the envelope AD is also the context of each audience's wrap.
+      const wrap = await wrapWith(audience.key, audience.nonce, secret, 'env', `key:${audience.kid}`, ad);
+      wraps.push([audience.kid, b64(wrap)]);
+    }
+    const ct = await aesSeal(content.seal, nonce, pad(plain), ad);
+    wraps.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return { $s: 1, c: b64(ct), n: b64(nonce), w: wraps };
+  } finally {
+    secret.fill(0);
   }
-  const plain = pad(canonicalBytes(input.value));
-  const ct = await aesSeal(content.seal, nonce, plain, input.ad);
-  wraps.sort((a, b) => (a.kid < b.kid ? -1 : a.kid > b.kid ? 1 : 0));
-  return { $s: 1, c: b64(ct), n: b64(nonce), w: wraps.map((w) => [w.kid, b64(w.wrap)]) };
 }
 
 export interface OpenInput {

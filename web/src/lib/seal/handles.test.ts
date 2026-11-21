@@ -142,6 +142,33 @@ describe('seal and open with handles', () => {
       ),
     ).toBe('bad_input');
   });
+
+  it('seals a w envelope with the input from the start of the call', async () => {
+    const a = await importSecret(secretA);
+    const b = await importSecret(secretB);
+    const content = new Uint8Array(32).fill(0x66);
+    const iv = nonce.slice();
+    const context = ad.slice();
+    const value = { text: 'shared' };
+    const first = { key: { ...a }, wrapNonce: wrapNonce.slice() };
+    const second = { key: b, wrapNonce: new Uint8Array(12).fill(0xb3) };
+    const audiences = [first, second];
+    const pending = sealMulti({ content, nonce: iv, ad: context, value, audiences });
+
+    content.fill(0);
+    iv.fill(0);
+    context.fill(0);
+    value.text = 'changed';
+    first.key.kid = b.kid;
+    first.wrapNonce.fill(0);
+    audiences.pop();
+
+    const envelope = await pending;
+    expect(envelope.n).toBe(b64(nonce));
+    expect(Object.fromEntries(envelope.w)[a.kid].slice(0, 16)).toBe(b64(wrapNonce));
+    await expect(open({ envelope, keys: [a], ad })).resolves.toEqual({ text: 'shared' });
+    await expect(open({ envelope, keys: [b], ad })).resolves.toEqual({ text: 'shared' });
+  });
 });
 
 describe('wrapping a secret under a handle', () => {
