@@ -1569,7 +1569,9 @@ edit as `{"account_id": …, "payload": {…}}`; a bare payload is refused, beca
 bind the editing account (3.3 says the creating op's). `plan` also refuses a sealed value outside
 3.4's domain (fractions, integers over 2^53 − 1, nesting past `envelope::MAX_DEPTH`) by calling
 `envelope::canonical_value`, and `Slot::canonical` is the unpadded canonical text: `seal_k`/`seal_w`
-pad once.
+pad once. The JSON reader allows for the containers around a sealed leaf, including split member
+states and quoted attachments. The shared parser bounds nesting before deserialization, so
+decrypted plaintext is capped at the leaf limit without serde_json refusing the last valid level.
 
 Android, the seal key (ENCRYPTION 4.1, 4.10): `SealKeyProvider` holds the file, one process-wide
 lock and the typed failure. `SealKeyLostException` is thrown for exactly one meaning — a key that

@@ -14,10 +14,11 @@
 
 use std::collections::BTreeSet;
 
+use chorus_core::api;
 use chorus_core::op::{self, CATALOGUE};
 use chorus_core::seal::classes::{Created, KeyRule, OpParts, SERVER_READ_PREF_KEYS, SERVER_READ_PREF_PREFIXES};
 use chorus_core::seal::op::{check, finish, open, plan};
-use chorus_core::seal::{cipher, pad};
+use chorus_core::seal::{cipher, enc, envelope, pad};
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 
@@ -626,34 +627,92 @@ fn the_json_plan_requires_the_creating_account() {
     assert!(chorus_core::api::seal_op_plan(&missing.to_string(), "").is_err());
 }
 
-/// Astra b3-9: the whole-op entry point must accept a leaf at the shared nesting limit. serde_json's
-/// own recursion limit (128 containers) used to refuse the op before the field check ran, because
-/// the op object and its payload object are containers too; the op parser now has the wrapper's
-/// allowance and the leaf limit is still the one core documents (`envelope::MAX_DEPTH`).
+fn nested_value(depth: usize) -> Value {
+    (0..depth).fold(json!("x[\"]"), |inner, _| json!([inner]))
+}
+
+fn seal_json_op(op: &Value, created: &str, key: &[u8; 32]) -> String {
+    let text = op.to_string();
+    let plan: Vec<Value> = serde_json::from_str(&api::seal_op_plan(&text, created).unwrap()).unwrap();
+    assert!(!plan.is_empty());
+    let sealed: Vec<_> = plan
+        .iter()
+        .enumerate()
+        .map(|(i, slot)| {
+            let ad = enc::unb64(slot["ad"].as_str().unwrap(), "ad").unwrap();
+            let canonical = enc::unb64(slot["canonical"].as_str().unwrap(), "canonical").unwrap();
+            let wrap_nonce = [i as u8 + 1; 12];
+            let audiences = [cipher::Audience { key, wrap_nonce: &wrap_nonce }];
+            let envelope = cipher::seal_w(&[0x99; 32], &[i as u8; 12], &audiences, &ad, &canonical).unwrap().to_value();
+            json!({"path": slot["path"], "envelope": envelope})
+        })
+        .collect();
+    api::seal_op_finish(&text, &json!(sealed).to_string()).unwrap()
+}
+
 #[test]
-fn the_whole_op_accepts_a_leaf_at_the_nesting_limit() {
-    let limit = chorus_core::seal::envelope::MAX_DEPTH;
-    let op = |containers: usize| {
-        let mut value = json!("x");
-        for _ in 0..containers {
-            value = json!([value]);
-        }
-        json!({"account_id":"acc","entity_id":"stg_1","kind":"stage.save",
-            "payload":{"name":"s","definition":value},"scope":"account:acc"})
-        .to_string()
-    };
-    // exactly the limit is planned and sealed
-    let slots = chorus_core::api::seal_op_plan(&op(limit), "").unwrap_or_else(|e| panic!("{limit}: {e}"));
-    assert!(slots.contains("\"definition\""), "{slots}");
-    // one container more is refused, whether by the leaf check or by the parser's allowance
-    for over in [limit + 1, limit + 3] {
-        assert!(chorus_core::api::seal_op_plan(&op(over), "").is_err(), "{over}");
+fn whole_ops_open_leaves_at_the_nesting_limit() {
+    let limit = envelope::MAX_DEPTH;
+    let key = [0x11; 32];
+    let keys = json!({"private": [enc::b64(&key)], "audience:audience": [enc::b64(&key)]}).to_string();
+    for (kind, path) in [("stage.save", "/payload/definition"), ("pref.set", "/payload/value/sealed")] {
+        let payload = match kind {
+            "stage.save" => json!({"name": "s", "definition": nested_value(limit)}),
+            _ => json!({"key": "member_status:m0", "value": {
+                "audience": {"mode": "private"}, "sealed": nested_value(limit),
+            }}),
+        };
+        let mut op = json!({
+            "account_id": "acc", "entity_id": "row", "kind": kind, "payload": payload, "scope": "account:acc",
+        });
+        let sealed = seal_json_op(&op, "", &key);
+        let opened = api::seal_op_open(&sealed, "", &keys).unwrap();
+        assert_eq!(opened, json!({"ok": true, "op": op}).to_string(), "{kind}");
+        *op.pointer_mut(path).unwrap() = nested_value(limit + 1);
+        assert_eq!(api::seal_op_plan(&op.to_string(), ""), Err("bad_input".into()), "{kind}");
     }
-    // a bracket inside a string does not count against the allowance
-    let text = json!({"account_id":"acc","entity_id":"stg_1","kind":"stage.save",
-        "payload":{"name":"[[[[[[[[[[","definition":"]]]]]]]]]]"},"scope":"account:acc"})
+}
+
+#[test]
+fn single_values_round_trip_at_the_nesting_limit() {
+    let limit = envelope::MAX_DEPTH;
+    let key = [0x55; 32];
+    let ad = b"ad";
+    let mut args = json!({
+        "key": enc::b64(&key), "nonce": enc::b64(&[0; 12]), "ad": enc::b64(ad), "value": nested_value(limit),
+    });
+    let mut multi = json!({
+        "content_key": enc::b64(&[0x66; 32]), "nonce": args["nonce"], "ad": args["ad"], "value": args["value"],
+        "audiences": [{"key": args["key"], "wrap_nonce": enc::b64(&[1; 12])}],
+    });
+    for sealed in [api::seal_seal(&args.to_string()).unwrap(), api::seal_seal_multi(&multi.to_string()).unwrap()] {
+        let open_args = json!({"envelope": serde_json::from_str::<Value>(&sealed).unwrap(),
+            "keys": [args["key"]], "ad": args["ad"]});
+        assert_eq!(api::seal_open(&open_args.to_string()).unwrap(), args["value"].to_string());
+    }
+    let too_deep = nested_value(limit + 1);
+    args["value"] = too_deep.clone();
+    multi["value"] = too_deep.clone();
+    assert_eq!(api::seal_seal(&args.to_string()), Err("bad_input".into()));
+    assert_eq!(api::seal_seal_multi(&multi.to_string()), Err("bad_input".into()));
+    // A sender with a valid key can still make a ciphertext deeper than the writer allows.
+    let over_depth = cipher::seal_k(&key, &[2; 12], ad, too_deep.to_string().as_bytes()).to_value();
+    let open_args = json!({"envelope": over_depth, "keys": [args["key"]], "ad": args["ad"]});
+    assert_eq!(api::seal_open(&open_args.to_string()), Err("bad_input".into()));
+}
+
+#[test]
+fn edits_round_trip_with_a_deep_creating_payload() {
+    let created = json!({"account_id": "creator", "payload": {
+        "channel_id": "ch1", "authors": ["m1"], "text": "hi", "entities": nested_value(envelope::MAX_DEPTH),
+    }})
     .to_string();
-    assert!(chorus_core::api::seal_op_plan(&text, "").is_ok());
+    let op = json!({"kind": "message.edit", "scope": "space:s1", "entity_id": "msg1",
+        "payload": {"message_id": "msg1", "text": "hello"}});
+    let key = [0x55; 32];
+    let keys = json!({"space": [enc::b64(&key)]}).to_string();
+    let sealed = seal_json_op(&op, &created, &key);
+    assert_eq!(api::seal_op_open(&sealed, &created, &keys).unwrap(), json!({"ok": true, "op": op}).to_string());
 }
 
 /// An op the operator modified: an envelope moved to another field, to another element of an array,

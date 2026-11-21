@@ -766,7 +766,7 @@ fn created_op(json: &str) -> Result<Option<(String, Value)>, String> {
     match json.trim() {
         "" | "{}" | "null" => Ok(None),
         text => {
-            let v: Value = serde_json::from_str(text).map_err(|_| bad_input())?;
+            let v = bounded_json(text, envelope::MAX_DEPTH + OP_WRAPPER_DEPTH)?;
             let account = match v.get("account_id") {
                 Some(Value::String(account)) if !account.is_empty() => account.clone(),
                 None | Some(_) => return Err(bad_input()),
@@ -838,7 +838,8 @@ pub fn seal_op_plan(op_json: &str, created_json: &str) -> Result<String, String>
 pub fn seal_op_finish(op_json: &str, slots_json: &str) -> Result<String, String> {
     let (o, payload) = op_and_payload(op_json)?;
     let kind = class_kind(&o)?.to_string();
-    let slots: Value = serde_json::from_str(slots_json).map_err(|_| bad_input())?;
+    // Array of slots -> slot -> envelope -> w array -> [kid, wrap].
+    let slots = bounded_json(slots_json, 5)?;
     let list = slots.as_array().ok_or_else(bad_input)?;
     let mut sealed: Vec<(String, Value)> = Vec::with_capacity(list.len());
     for slot in list {
@@ -917,63 +918,22 @@ pub fn seal_op_check(op_json: &str) -> Result<String, String> {
 
 /// A JSON op for these entry points: `{"kind","scope"?,"entity_id"?,"account_id"?,"payload"?}`.
 ///
-/// The document is parsed with a bounded allowance: `serde_json`'s own recursion limit (128
-/// containers) would refuse a whole op whose *leaf* sits at the shared nesting limit, because the op
-/// object and the payload object are two of those containers. The textual depth scan keeps a
-/// pathological document away from a recursive value, and the leaf limit itself is still enforced by
-/// `envelope::canonical_value` in `seal::op::plan`.
+/// Allow for catalogued paths around a sealed leaf. Planning enforces the leaf's own
+/// limit separately, regardless of where it sits in the payload.
 fn class_op(json: &str) -> Result<Value, String> {
-    let o = parse_bounded(json, envelope::MAX_DEPTH + WRAPPER_DEPTH)?;
+    let o = bounded_json(json, envelope::MAX_DEPTH + OP_WRAPPER_DEPTH)?;
     if !o.is_object() {
         return Err(bad_input());
     }
     Ok(o)
 }
 
-/// The two containers a whole op adds around a payload leaf: the op object and its `payload` object.
-const WRAPPER_DEPTH: usize = 2;
+/// The op object, the payload object, and up to five containers within the payload (for
+/// example, around `quote.items.<i>.attachments.<id>.filename`).
+const OP_WRAPPER_DEPTH: usize = 7;
 
-/// Parse JSON that may hold a sealed value at the shared nesting limit. `max_depth` bounds the
-/// document's container depth by scanning the text first (strings and escapes are skipped, so a
-/// bracket inside a string does not count); only then is it handed to serde_json with its own
-/// recursion limit disabled, so the limit that applies is the one this core documents rather than
-/// the parser's 128.
-fn parse_bounded(text: &str, max_depth: usize) -> Result<Value, String> {
-    let bytes = text.as_bytes();
-    let mut depth = 0usize;
-    let mut deepest = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for &b in bytes {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_string = true,
-            b'{' | b'[' => {
-                depth += 1;
-                deepest = deepest.max(depth);
-            }
-            b'}' | b']' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    if deepest > max_depth {
-        return Err(bad_input());
-    }
-    let mut de = serde_json::Deserializer::from_str(text);
-    de.disable_recursion_limit();
-    let value = Value::deserialize(&mut de).map_err(|_| bad_input())?;
-    // a trailing token is malformed JSON, not a value
-    de.end().map_err(|_| bad_input())?;
-    Ok(value)
+fn bounded_json(text: &str, max_depth: usize) -> Result<Value, String> {
+    envelope::parse_bounded(text.as_bytes(), max_depth).map_err(code_err)
 }
 
 fn class_kind(o: &Value) -> Result<&str, String> {
@@ -1495,7 +1455,8 @@ mod seal_crypto_api {
 
     /// Seal a JSON value under a key: `{"key","nonce","ad","value"}` gives the `k` envelope (§3.1).
     pub fn seal_seal(input_json: &str) -> Result<String, String> {
-        let o = in_obj(input_json)?;
+        // One argument object around the value.
+        let o = bounded_json(input_json, envelope::MAX_DEPTH + 1)?;
         let key = key_arg(&text(&o, "key")?)?;
         let nonce = nonce_arg(&text(&o, "nonce")?)?;
         let ad = bytes(&o, "ad")?;
@@ -1506,7 +1467,8 @@ mod seal_crypto_api {
     /// Seal a JSON value for several audiences: `{"content_key","nonce","ad","value","audiences":
     /// [{"key","wrap_nonce"}, …]}` gives the `w` envelope (§3.5).
     pub fn seal_seal_multi(input_json: &str) -> Result<String, String> {
-        let o = in_obj(input_json)?;
+        // One argument object around the value.
+        let o = bounded_json(input_json, envelope::MAX_DEPTH + 1)?;
         let content_key = key_arg(&text(&o, "content_key")?)?;
         let nonce = nonce_arg(&text(&o, "nonce")?)?;
         let ad = bytes(&o, "ad")?;
@@ -1534,11 +1496,7 @@ mod seal_crypto_api {
         }
         let ad = bytes(&o, "ad")?;
         let plain = cipher::open(&env, cipher::held_in(&held), &ad).map_err(code_err)?;
-        let text = String::from_utf8(plain).map_err(|_| bad_input())?;
-        let value: Value = serde_json::from_str(&text).map_err(|_| bad_input())?;
-        // the same nesting limit as the writer (§3.4): serde's own parser stops at 128 containers,
-        // and this is the number every reader enforces
-        envelope::check_depth(&value).map_err(code_err)?;
+        let value = envelope::parse_bounded(&plain, envelope::MAX_DEPTH).map_err(code_err)?;
         Ok(js(&value))
     }
 

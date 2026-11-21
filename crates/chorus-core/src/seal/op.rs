@@ -195,7 +195,7 @@ fn open_classified(
                 continue;
             }
         };
-        match serde_json::from_slice::<Value>(&plain) {
+        match envelope::parse_bounded(&plain, envelope::MAX_DEPTH) {
             Ok(value) => opened.push((path, value)),
             Err(_) => failures.push((path, "open_failed")),
         }

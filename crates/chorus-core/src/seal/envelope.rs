@@ -9,6 +9,7 @@
 //! this build doesn't know is [`Error::NewerVersion`], which a reader shows as "needs a newer
 //! Chorus" instead of failing the record.
 
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::enc::{b64, unb64, unb64_arr};
@@ -170,6 +171,42 @@ pub const MAX_INT: i64 = 9_007_199_254_740_991;
 /// this number: the writer (`canonical_value`), the opener (`check_depth`) and the web, which has
 /// no such parser limit but must give the same answer.
 pub const MAX_DEPTH: usize = 126;
+
+/// The caller's depth limit applies before serde builds the recursive value. Brackets in
+/// strings are skipped, including strings containing escaped quotes.
+pub(crate) fn parse_bounded(bytes: &[u8], max_depth: usize) -> Result<Value> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max_depth {
+                    return Err(Error::BadInput(format!("JSON nests deeper than {max_depth}")));
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let mut parser = serde_json::Deserializer::from_slice(bytes);
+    parser.disable_recursion_limit();
+    let value = Value::deserialize(&mut parser).map_err(|err| Error::BadInput(err.to_string()))?;
+    parser.end().map_err(|err| Error::BadInput(err.to_string()))?;
+    Ok(value)
+}
 
 /// Whether a number may appear in a sealed value: an integer in ±[`MAX_INT`]. A fraction, an
 /// exponent form (serde_json keeps those as floats), negative zero and a larger integer are all
