@@ -13,18 +13,24 @@ import {
   hkdf,
   hmacSha256,
   importExchangePrivate,
+  importExchangePublic,
   importHmacKey,
   importSigningPrivate,
+  importSigningPublic,
+  key32,
   kidSecret,
   macMatches,
+  nonce12,
   parseLabel,
   pointOfPrivate,
   unwrapWith,
+  verifyWith,
   wrapWith,
 } from './crypto';
-import { eciesUnwrap as eciesUnwrapHandle, eciesWrapWith, sign as signHandle, verify as verifyHandle } from './device';
-import { open as openHandle, seal as sealHandle, sealMulti as sealMultiHandle } from './envelope';
+import { eciesUnwrap as eciesUnwrapHandle, eciesWrapWithKey, sign as signHandle } from './device';
+import { openParsed, parseEnvelope, sealCanonical, sealMultiCanonical } from './envelope';
 import type { EnvelopeK, EnvelopeW } from './envelope';
+import { canonicalBytes } from './json';
 import { importSecret } from './keys';
 import { fileOpen as fileOpenBytes, fileSeal as fileSealBytes } from './file';
 import type { FileSealed, FileSealInput, FileOpenInput } from './file';
@@ -54,12 +60,11 @@ export interface SealInput {
 
 /** The `k` envelope of §3.1, from a base64url key, nonce and associated data. */
 export async function seal(input: SealInput): Promise<EnvelopeK> {
-  return sealHandle({
-    key: await importSecret(unb64(input.key)),
-    nonce: unb64(input.nonce),
-    ad: unb64(input.ad),
-    value: input.value,
-  });
+  const secret = key32(unb64(input.key));
+  const nonce = nonce12(unb64(input.nonce));
+  const ad = unb64(input.ad);
+  const plain = canonicalBytes(input.value);
+  return sealCanonical(await importSecret(secret), nonce, ad, plain);
 }
 
 /** Seal a JSON value for several audiences: the `w` envelope of §3.5. */
@@ -72,19 +77,24 @@ export interface SealMultiInput {
 }
 
 export async function sealMulti(input: SealMultiInput): Promise<EnvelopeW> {
-  const audiences = await Promise.all(
-    input.audiences.map(async (a) => ({
-      key: await importSecret(unb64(a.key)),
-      wrapNonce: unb64(a.wrap_nonce),
-    })),
-  );
-  return sealMultiHandle({
-    content: unb64(input.content_key),
-    nonce: unb64(input.nonce),
-    ad: unb64(input.ad),
-    value: input.value,
-    audiences,
-  });
+  const content = key32(unb64(input.content_key));
+  try {
+    const nonce = nonce12(unb64(input.nonce));
+    const ad = unb64(input.ad);
+    const plain = canonicalBytes(input.value);
+    if (!Array.isArray(input.audiences)) throw new SealError('bad_input');
+    const raw = input.audiences.map(({ key, wrap_nonce }) => ({
+      secret: key32(unb64(key)),
+      wrapNonce: nonce12(unb64(wrap_nonce)),
+    }));
+    const audiences = await Promise.all(raw.map(async ({ secret, wrapNonce }) => ({
+      key: await importSecret(secret),
+      wrapNonce,
+    })));
+    return await sealMultiCanonical(content, nonce, ad, plain, audiences);
+  } finally {
+    content.fill(0);
+  }
 }
 
 /** Open a `k` or `w` envelope with any key held: the value; `no_key`/`open_failed` otherwise. */
@@ -95,11 +105,11 @@ export interface OpenInput {
 }
 
 export async function open(input: OpenInput): Promise<unknown> {
-  return openHandle({
-    envelope: input.envelope,
-    keys: await Promise.all(input.keys.map((k) => importSecret(unb64(k)))),
-    ad: unb64(input.ad),
-  });
+  const envelope = parseEnvelope(input.envelope);
+  if (!Array.isArray(input.keys)) throw new SealError('bad_input');
+  const secrets = input.keys.map((key) => key32(unb64(key)));
+  const ad = unb64(input.ad);
+  return openParsed(envelope, await Promise.all(secrets.map(importSecret)), ad);
 }
 
 export interface WrapInput {
@@ -121,18 +131,23 @@ export interface UnwrapInput {
 
 /** A symmetric wrap of a secret under a key, base64url (§4.9). */
 export async function wrap(input: WrapInput): Promise<string> {
-  const key = await importSecret(unb64(input.key));
-  return b64(
-    await wrapWith(key.wrap, unb64(input.nonce), unb64(input.secret), input.what, input.to, contextBytes(input.context)),
-  );
+  const rawKey = key32(unb64(input.key));
+  const nonce = nonce12(unb64(input.nonce));
+  const secret = unb64(input.secret);
+  const { what, to } = input;
+  const context = contextBytes(input.context);
+  const key = await importSecret(rawKey);
+  return b64(await wrapWith(key.wrap, nonce, secret, what, to, context));
 }
 
 /** The secret of a symmetric wrap, as base64url: the vectors compare those bytes. */
 export async function unwrap(input: UnwrapInput): Promise<string> {
-  const key = await importSecret(unb64(input.key));
-  return b64(
-    await unwrapWith(key.wrap, unb64(input.wrapped), input.what, input.to, contextBytes(input.context)),
-  );
+  const rawKey = key32(unb64(input.key));
+  const wrapped = unb64(input.wrapped);
+  const { what, to } = input;
+  const context = contextBytes(input.context);
+  const key = await importSecret(rawKey);
+  return b64(await unwrapWith(key.wrap, wrapped, what, to, context));
 }
 
 export interface EciesWrapInput {
@@ -165,30 +180,33 @@ export interface EciesUnwrapInput {
 
 /** An ECIES wrap with the vector's own ephemeral key, base64url (§4.9). */
 export async function eciesWrap(input: EciesWrapInput): Promise<string> {
-  if (typeof input.ephemeral_pkcs8 !== 'string') throw new SealError('bad_input');
-  const privateKey = await importExchangePrivate(unb64(input.ephemeral_pkcs8));
-  const point = pointOfJwk(input.ephemeral_jwk);
-  const wrapped = await eciesWrapWith(privateKey, point, {
-    recipient: unb64(input.recipient_spki),
-    nonce: unb64(input.nonce),
-    secret: unb64(input.secret),
-    what: input.what,
-    to: input.to,
-    context: contextBytes(input.context),
+  const { ephemeral_pkcs8, ephemeral_jwk, recipient_spki, nonce, secret, what, to, context } = input;
+  const jwk = ephemeral_jwk && { x: ephemeral_jwk.x, y: ephemeral_jwk.y };
+  if (typeof ephemeral_pkcs8 !== 'string') throw new SealError('bad_input');
+  const privateKey = await importExchangePrivate(unb64(ephemeral_pkcs8));
+  const point = pointOfJwk(jwk);
+  const recipient = await importExchangePublic(unb64(recipient_spki));
+  const wrapped = await eciesWrapWithKey(privateKey, point, recipient, {
+    nonce: nonce12(unb64(nonce)),
+    secret: unb64(secret),
+    what,
+    to,
+    context: contextBytes(context),
   });
   return b64(wrapped);
 }
 
 /** Open an ECIES wrap with the vector's PKCS#8; `bad_point` for an `E` off the curve (§4.9). */
 export async function eciesUnwrap(input: EciesUnwrapInput): Promise<string> {
-  const privateKey = await importExchangePrivate(unb64(input.private_pkcs8), input.public_point === undefined);
-  const publicPoint = input.public_point === undefined ? await pointOfPrivate(privateKey) : unb64(input.public_point);
+  const { private_pkcs8, public_point, wrapped, what, to, context } = input;
+  const privateKey = await importExchangePrivate(unb64(private_pkcs8), public_point === undefined);
+  const publicPoint = public_point === undefined ? await pointOfPrivate(privateKey) : unb64(public_point);
   const secret = await eciesUnwrapHandle({
     key: { privateKey, publicPoint },
-    wrapped: unb64(input.wrapped),
-    what: input.what,
-    to: input.to,
-    context: contextBytes(input.context),
+    wrapped: unb64(wrapped),
+    what,
+    to,
+    context: contextBytes(context),
   });
   return b64(secret);
 }
@@ -224,7 +242,8 @@ export async function sign(privatePkcs8B64: string, statementB64: string): Promi
  * `bad_point`/`bad_signature` for a malformed key or signature (§4.9).
  */
 export async function verify(spkiB64: string, statementB64: string, sigB64: string): Promise<boolean> {
-  return verifyHandle({ key: unb64(spkiB64), statement: unb64(statementB64), signature: unb64(sigB64) });
+  const key = await importSigningPublic(unb64(spkiB64));
+  return verifyWith(key, unb64(statementB64), unb64(sigB64));
 }
 
 /** Seal a whole file: `{blob, size, hash}` with `hash` the SHA-256 of the blob (§3.6). */

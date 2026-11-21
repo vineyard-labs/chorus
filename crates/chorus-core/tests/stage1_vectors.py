@@ -946,16 +946,65 @@ def stage1_files():
     return out
 
 
+def stage0_cases():
+    """Stage 0 cases shared by the Rust and web adapters, including paired refusals."""
+    key = b64(KMAC)
+    nonce = b64(bytes(12))
+    envelope = {"$s": 1, "k": RK5, "n": nonce, "c": b64(bytes(16))}
+    compressed = b64(bytes([2]) + unb64(X1_SPKI)[27:59])
+    g5 = unb64(G5_SPKI)
+    ecies = dict(ephemeral=b64(bytes([2]) * 32), ephemeral_pkcs8=G5_PKCS8,
+                 ephemeral_jwk={"x": b64(g5[27:59]), "y": b64(g5[59:91])},
+                 recipient_spki=compressed, nonce="!", secret=key, what="env", to="device:d1")
+    cases = [
+        ("seal_short_nonce_bad_ad", "seal_seal", [obj(key=key, nonce=SHORT, ad="!", value=None)],
+         "The nonce's length is checked before AD is decoded.", error("bad_length")),
+        ("multi_bad_content_short_audience", "seal_seal_multi",
+         [obj(content_key="!", nonce=nonce, ad="", value=None, audiences=[dict(key=SHORT, wrap_nonce=nonce)])],
+         "The content key is decoded before an audience key is checked.", error("bad_base64")),
+        ("multi_bad_value_bad_audience", "seal_seal_multi",
+         [obj(content_key=key, nonce=nonce, ad="", value=1.5, audiences=[dict(key=key, wrap_nonce="!")])],
+         "The value is checked before an audience nonce is decoded.", error("bad_input")),
+        ("open_newer_version_short_key", "seal_open", [obj(envelope={"$s": 2}, keys=[SHORT], ad="!")],
+         "The envelope version is checked before held keys and AD.", error("newer_version")),
+        ("open_short_key_bad_ad", "seal_open", [obj(envelope=envelope, keys=[SHORT], ad="!")],
+         "Held key length is checked before AD is decoded.", error("bad_length")),
+        ("wrap_short_nonce_bad_secret", "seal_wrap",
+         [obj(key=key, nonce=SHORT, secret="!", what="env", to="device:d1")],
+         "The nonce's length is checked before the secret is decoded.", error("bad_length")),
+        ("ecies_bad_recipient_bad_nonce", "seal_ecies_wrap", [js(ecies)],
+         "The recipient point is checked before the nonce is decoded.", error("bad_point")),
+        ("verify_bad_key_bad_statement", "seal_verify", [compressed, "!", ROOT_SELF_SIG],
+         "The verification key is checked before the statement is decoded.", error("bad_point")),
+        ("file_seal_bad_thumb_bad_prefix", "seal_file_seal",
+         [obj(file_key=key, thumb="false", prefix="!", plain="")],
+         "The thumbnail flag is checked before the prefix is decoded.", error("bad_input")),
+        ("file_open_bad_thumb_bad_blob", "seal_file_open", [obj(file_key=key, thumb=None, blob="!")],
+         "The thumbnail flag is checked before the blob is decoded.", error("bad_input")),
+        ("mac_empty_key", "seal_mac", ["", SHORT],
+         "HMAC accepts an empty key and pads it with zeros.", tag(b"", unb64(SHORT))),
+        ("envelope_wide_version", "seal_envelope_check", [js({"$s": 2**53, "n": "!"})],
+         "A newer version is reported before a malformed nonce.", error("newer_version")),
+        ("envelope_unknown_proto_member", "seal_envelope_check", [js(dict(envelope, __proto__=None))],
+         "Every unknown member, including __proto__, is refused.", error("bad_envelope")),
+    ]
+    return {
+        f"f4_{name}.json": {"fn": fn, "args": args, "description": description, "expect": expect}
+        for name, fn, args, description, expect in cases
+    }
+
+
 def main():
     cases = build()
+    stage0 = stage0_cases()
     mode = sys.argv[1] if len(sys.argv) > 1 else "--print"
     if mode == "--write":
-        for name, case in sorted(cases.items()):
+        for name, case in sorted({**cases, **stage0}.items()):
             out = {k: v for k, v in case.items() if not k.startswith("_")}
             with open(os.path.join(FIXTURES, name), "w", encoding="utf-8", newline="\n") as f:
                 json.dump(out, f, indent=2, sort_keys=True, ensure_ascii=False)
                 f.write("\n")
-        print(f"wrote {len(cases)} vectors")
+        print(f"wrote {len(cases) + len(stage0)} vectors")
         return 0
 
     computed, ecdsa_only, problems = {}, [], []
@@ -986,13 +1035,22 @@ def main():
     for name in stage1_files():
         if name not in cases:
             problems.append(f"{name}: a stage 1 vector this script cannot compute")
+    for name, want in stage0.items():
+        path = os.path.join(FIXTURES, name)
+        if not os.path.exists(path):
+            problems.append(f"{name}: no such vector")
+            continue
+        with open(path, encoding="utf-8") as f:
+            if json.load(f) != want:
+                problems.append(f"{name}: stage 0 vector differs from this script")
 
     if problems:
         for p in problems:
             print(p, file=sys.stderr)
         return 1
     if mode == "--check":
-        print(f"{len(computed)} vectors agree with this script; {len(ecdsa_only)} are ECDSA only")
+        print(f"{len(computed)} stage 1 and {len(stage0)} stage 0 vectors agree with this script; "
+              f"{len(ecdsa_only)} are ECDSA only")
         return 0
     json.dump({"files": computed, "ecdsa_only": ecdsa_only, "fns": sorted({c["fn"] for c in cases.values()})},
               sys.stdout, indent=2, sort_keys=True)

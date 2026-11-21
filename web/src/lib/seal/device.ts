@@ -148,6 +148,16 @@ function ownEciesInput(input: EciesWrapInput): OwnedEciesWrap {
 async function eciesWrapOwned(ephemeralPrivate: CryptoKey, ephemeralPoint: Bytes, input: OwnedEciesWrap): Promise<Bytes> {
   const point = point65(ephemeralPoint);
   const q = await importExchangePublic(input.recipient);
+  return eciesWrapWithKey(ephemeralPrivate, point, q, input);
+}
+
+/** Wrap using an already imported recipient and owned input bytes. */
+export async function eciesWrapWithKey(
+  ephemeralPrivate: CryptoKey,
+  point: Bytes,
+  q: CryptoKey,
+  input: Omit<OwnedEciesWrap, 'recipient'>,
+): Promise<Bytes> {
   const qPoint = await pointOfPublic(q);
   nonce12(input.nonce);
   const x = await ecdhX(ephemeralPrivate, q);

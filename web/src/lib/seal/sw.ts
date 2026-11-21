@@ -207,7 +207,7 @@ function plainObject(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new SwError('bad_envelope');
   const proto = Object.getPrototypeOf(value) as object | null;
   if (proto !== Object.prototype && proto !== null) throw new SwError('bad_envelope');
-  const out: Record<string, unknown> = {};
+  const out: Record<string, unknown> = Object.create(null);
   for (const key of Object.keys(value as object)) {
     const d = Object.getOwnPropertyDescriptor(value, key);
     if (!d || !('value' in d)) throw new SwError('bad_envelope');
@@ -222,7 +222,9 @@ export function parseEnvelope(value: unknown): SwEnvelope {
   const version = o['$s'];
   // `$s` is a JSON integer: 1 is this version, greater is `newer_version`, anything else is
   // malformed (§3.1) — including 0, which is older, not newer.
-  if (typeof version !== 'number' || !Number.isSafeInteger(version)) throw new SwError('bad_envelope');
+  if (typeof version !== 'number' || !Number.isInteger(version) || version >= 2 ** 64) {
+    throw new SwError('bad_envelope');
+  }
   if (version > 1) throw new SwError('newer_version');
   if (version !== 1) throw new SwError('bad_envelope');
   for (const key of Object.keys(o)) if (!ENVELOPE_KEYS.has(key)) throw new SwError('bad_envelope');
@@ -331,6 +333,10 @@ export async function openK(envelope: unknown, key: SwHeldKey, ad: Bytes): Promi
 export async function openW(envelope: unknown, keys: SwHeldKey[], ad: Bytes): Promise<unknown> {
   const e = parseEnvelope(envelope);
   if (e.form !== 'w') throw new SwError('bad_envelope');
+  return openWraps(e, keys, ad);
+}
+
+async function openWraps(e: Extract<SwEnvelope, { form: 'w' }>, keys: SwHeldKey[], ad: Bytes): Promise<unknown> {
   const held = keys.map(({ kid, wrap }) => ({ kid, wrap }));
   const context = new Uint8Array(ad);
   let named = false;
@@ -360,22 +366,30 @@ export async function openW(envelope: unknown, keys: SwHeldKey[], ad: Bytes): Pr
  * so nothing is derived here: a miss is one comparison against the ids the envelope names.
  */
 export async function open(envelope: unknown, keys: SwHeldKey[], ad: Bytes): Promise<unknown> {
-  const e = parseEnvelope(envelope);
+  return openParsed(parseEnvelope(envelope), keys, ad);
+}
+
+async function openParsed(e: SwEnvelope, keys: SwHeldKey[], ad: Bytes): Promise<unknown> {
   if (e.form === 'k') {
     const key = keys.find((k) => k.kid === e.kid);
     if (!key) throw new SwError('no_key');
-    return openK(envelope, key, ad);
+    return openValue(await aesOpen(key.seal, e.nonce, e.ct, ad));
   }
-  return openW(envelope, keys, ad);
+  return openWraps(e, keys, ad);
 }
 
 /**
  * The vector adapter: a fixture carries base64url secrets, so this derives the handle here and
  * nowhere else. Only the fixture run calls it; the worker itself is given handles.
  */
-async function handleFromSecret(secretB64: string): Promise<SwHeldKey> {
+function secretOf(secretB64: string): Bytes {
+  if (typeof secretB64 !== 'string') throw new SwError('bad_input');
   const secret = unb64url(secretB64);
-  if (secret.length !== 32) throw new SwError('bad_input');
+  if (secret.length !== 32) throw new SwError('bad_length');
+  return secret;
+}
+
+async function handleFromSecret(secret: Bytes): Promise<SwHeldKey> {
   const [sealBits, wrapBits, kidBits] = await Promise.all([
     hkdfLabel(secret, 'chorus/v1/seal'),
     hkdfLabel(secret, 'chorus/v1/wrap'),
@@ -392,16 +406,17 @@ async function handleFromSecret(secretB64: string): Promise<SwHeldKey> {
 export const swFixtureApi = {
   ad: (input: SwAdInput): string => b64url(buildAd(input)),
   checkEnvelope: (envelope: unknown) => checkEnvelope(envelope),
-  open: async (envelope: unknown, keysB64: string[], adB64: string): Promise<unknown> =>
-    open(
-      envelope,
-      await Promise.all(keysB64.map(handleFromSecret)),
-      adB64 === '' ? new Uint8Array(0) : unb64url(adB64),
-    ),
+  open: async (envelope: unknown, keysB64: string[], adB64: string): Promise<unknown> => {
+    const parsed = parseEnvelope(envelope);
+    if (!Array.isArray(keysB64)) throw new SwError('bad_input');
+    const secrets = keysB64.map(secretOf);
+    const ad = unb64url(adB64);
+    return openParsed(parsed, await Promise.all(secrets.map(handleFromSecret)), ad);
+  },
   unwrap: async (keyB64: string, wrappedB64: string, what: string, to: string, contextB64: string): Promise<string> =>
     b64url(
       await unwrap(
-        await handleFromSecret(keyB64),
+        await handleFromSecret(secretOf(keyB64)),
         unb64url(wrappedB64),
         what,
         to,

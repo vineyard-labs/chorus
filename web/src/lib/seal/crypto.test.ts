@@ -3,7 +3,7 @@
 // reuses its nonce buffer in between would get a wrap that cannot be opened (F4 A2).
 
 import { describe, expect, it } from 'vitest';
-import { hkdf, wrapWith, unwrapWith } from './crypto';
+import { hkdf, hmacSha256, importHmacKey, macMatches, wrapWith, unwrapWith } from './crypto';
 import { importSecret } from './keys';
 
 const WHAT = 'env';
@@ -16,6 +16,15 @@ it('derives with the salt passed to HKDF before key import', async () => {
   const pending = hkdf(secret, 'chorus/v1/ecies', salt);
   salt.fill(0);
   await expect(pending).resolves.toEqual(expected);
+});
+
+it('compares the original tag while the HMAC is pending', async () => {
+  const key = await importHmacKey(new Uint8Array(32).fill(7));
+  const statement = new Uint8Array([1, 2, 3]);
+  const tag = await hmacSha256(key, statement);
+  const pending = macMatches(key, statement, tag);
+  tag.fill(0);
+  await expect(pending).resolves.toBe(true);
 });
 
 describe('wrapWith', () => {

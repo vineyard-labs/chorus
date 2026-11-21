@@ -89,11 +89,13 @@ export interface FileSealed {
 /** Seal a whole file: pad, chunk, encrypt; `hash` is the SHA-256 of the blob (§3.6). */
 export async function fileSeal(input: FileSealInput): Promise<FileSealed> {
   const key = key32(unb64(input.file_key));
+  const { thumb } = input;
+  if (typeof thumb !== 'boolean') throw new SealError('bad_input');
   const prefix = unb64(input.prefix);
   if (prefix.length !== PREFIX_LEN) throw new SealError('bad_length');
   const plain = unb64(input.plain);
   const plan = filePlan(plain.length, prefix);
-  const k = await importAesKey(await hkdf(key, input.thumb ? 'chorus/v1/thumb' : 'chorus/v1/file'), [
+  const k = await importAesKey(await hkdf(key, thumb ? 'chorus/v1/thumb' : 'chorus/v1/file'), [
     'encrypt',
   ]);
   const padded = pad(plain);
@@ -134,9 +136,11 @@ function parseBlob(blob: Bytes): { prefix: Bytes; plan: FilePlan } {
 /** Open a whole file: `open_failed` when a chunk does not open (§3.6). */
 export async function fileOpen(input: FileOpenInput): Promise<string> {
   const key = key32(unb64(input.file_key));
+  const { thumb } = input;
+  if (typeof thumb !== 'boolean') throw new SealError('bad_input');
   const blob = unb64(input.blob);
   const { plan } = parseBlob(blob);
-  const k = await importAesKey(await hkdf(key, input.thumb ? 'chorus/v1/thumb' : 'chorus/v1/file'), [
+  const k = await importAesKey(await hkdf(key, thumb ? 'chorus/v1/thumb' : 'chorus/v1/file'), [
     'decrypt',
   ]);
   // one buffer of the padded length: a chunk count is never spread into a call

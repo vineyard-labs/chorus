@@ -249,7 +249,9 @@ export async function ecdhX(privateKey: CryptoKey, publicKey: CryptoKey): Promis
 
 /** An HMAC-SHA256 key from its raw bytes, non-extractable and `sign` only (§4.9's `Kmac`). */
 export async function importHmacKey(raw: Bytes): Promise<CryptoKey> {
-  return crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  // WebCrypto refuses an empty key. HMAC's block padding makes it equivalent to one zero byte.
+  const key = raw.length === 0 ? new Uint8Array(1) : raw;
+  return crypto.subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
 }
 
 /** `HMAC-SHA256(key, statement)`, 32 bytes (§4.9). */
@@ -259,7 +261,8 @@ export async function hmacSha256(key: CryptoKey, statement: Bytes): Promise<Byte
 
 /** Whether a tag matches, compared without an early exit (§4.9: constant time). */
 export async function macMatches(key: CryptoKey, statement: Bytes, tag: Bytes): Promise<boolean> {
-  return bytesEqual(await hmacSha256(key, statement), tag);
+  const expected = owned(tag);
+  return bytesEqual(await hmacSha256(key, statement), expected);
 }
 
 /** ECDSA P-256/SHA-256: `r ‖ s`, 64 bytes, which is WebCrypto's own signature format. */
