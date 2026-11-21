@@ -1,9 +1,9 @@
 {
   "args": [
     "{\"account_id\":\"acc_vayne\",\"entity_id\":\"mem_kai\",\"kind\":\"member.set\",\"payload\":{\"description\":\"Quiet mornings.\",\"description_entities\":[],\"display_name\":\"Kai\",\"field_visibility\":{\"name\":{\"mode\":\"private\"}},\"name\":\"Kai\",\"visibility\":{\"mode\":\"friends\"}},\"scope\":\"account:acc_vayne\"}",
-    "[{\"envelope\":{\"$s\":1,\"c\":\"Uwp27XHMIHW5CUhjzethM8oGgL62yvA3z4qqdCvoT6zfdY99jgGZ4PCe9aNiQ1q0\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"AQEBAQEBAQEBAQEB\"},\"path\":\"description\"},{\"envelope\":{\"$s\":1,\"c\":\"wQ5CfTwsMpmmAmzB_dKEkUv8iZ3ZF190RfODKIdqGjeWNxdC_yYv5agS4OU6qXQV\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"AgICAgICAgICAgIC\"},\"path\":\"description_entities\"},{\"envelope\":{\"$s\":1,\"c\":\"V4x1p3kdGSNmCO2ymvE0Rt15NeSz0pYHQEu73kQAmB3xtJLu-3P6vP-lmDVmh9fI\",\"k\":\"y22TCw55USrg-HOEqAm2-Q\",\"n\":\"AwMDAwMDAwMDAwMD\"},\"path\":\"display_name\"},{\"envelope\":{\"$s\":1,\"c\":\"4DrwVeUvau-9lNNNzQHKb2o2KBPlEeYhmzTzKphkTHR_3RsXAoeukisDtJ5Biltp\",\"k\":\"y22TCw55USrg-HOEqAm2-Q\",\"n\":\"BAQEBAQEBAQEBAQE\"},\"path\":\"name\"}]"
+    "[{\"envelope\":{\"$s\":1,\"c\":\"ib7n4UwFM2E9tCrsqjCUxA_eUsApCrkdUAu3dqHZ35lpEnC3Vn89BBPgiq6JF4H7\",\"k\":\"y22TCw55USrg-HOEqAm2-Q\",\"n\":\"AQEBAQEBAQEBAQEB\"},\"path\":\"description\"},{\"envelope\":{\"$s\":1,\"c\":\"C-2VfzW8ZYRQHHblOxtF4Z3f1WvTNshJXY1Iy1keQ2Q3et97cBZdcgly8ZJWa0LW\",\"k\":\"y22TCw55USrg-HOEqAm2-Q\",\"n\":\"AgICAgICAgICAgIC\"},\"path\":\"description_entities\"},{\"envelope\":{\"$s\":1,\"c\":\"V4x1p3kdGSNmCO2ymvE0Rt15NeSz0pYHQEu73kQAmB3xtJLu-3P6vP-lmDVmh9fI\",\"k\":\"y22TCw55USrg-HOEqAm2-Q\",\"n\":\"AwMDAwMDAwMDAwMD\"},\"path\":\"display_name\"},{\"envelope\":{\"$s\":1,\"c\":\"w6juiDuJOp1Ue3pX65Mlk_cbKTAXSoPyBc-oGM8_RH3RijWO6dRFkQ0v_fsNtduk\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"BAQEBAQEBAQEBAQE\"},\"path\":\"name\"}]"
   ],
-  "description": "a member named and described, the name under its own audience and the bio private - the envelopes put back, which must cover exactly the planned paths",
+  "description": "Insert a private name envelope and friends envelopes for the other profile parts",
   "expect": {
     "account_id": "acc_vayne",
     "entity_id": "mem_kai",
@@ -11,14 +11,14 @@
     "payload": {
       "description": {
         "$s": 1,
-        "c": "Uwp27XHMIHW5CUhjzethM8oGgL62yvA3z4qqdCvoT6zfdY99jgGZ4PCe9aNiQ1q0",
-        "k": "0sZvhVnrQKNe6Dgp8XsBgQ",
+        "c": "ib7n4UwFM2E9tCrsqjCUxA_eUsApCrkdUAu3dqHZ35lpEnC3Vn89BBPgiq6JF4H7",
+        "k": "y22TCw55USrg-HOEqAm2-Q",
         "n": "AQEBAQEBAQEBAQEB"
       },
       "description_entities": {
         "$s": 1,
-        "c": "wQ5CfTwsMpmmAmzB_dKEkUv8iZ3ZF190RfODKIdqGjeWNxdC_yYv5agS4OU6qXQV",
-        "k": "0sZvhVnrQKNe6Dgp8XsBgQ",
+        "c": "C-2VfzW8ZYRQHHblOxtF4Z3f1WvTNshJXY1Iy1keQ2Q3et97cBZdcgly8ZJWa0LW",
+        "k": "y22TCw55USrg-HOEqAm2-Q",
         "n": "AgICAgICAgICAgIC"
       },
       "display_name": {
@@ -34,8 +34,8 @@
       },
       "name": {
         "$s": 1,
-        "c": "4DrwVeUvau-9lNNNzQHKb2o2KBPlEeYhmzTzKphkTHR_3RsXAoeukisDtJ5Biltp",
-        "k": "y22TCw55USrg-HOEqAm2-Q",
+        "c": "w6juiDuJOp1Ue3pX65Mlk_cbKTAXSoPyBc-oGM8_RH3RijWO6dRFkQ0v_fsNtduk",
+        "k": "0sZvhVnrQKNe6Dgp8XsBgQ",
         "n": "BAQEBAQEBAQEBAQE"
       },
       "visibility": {

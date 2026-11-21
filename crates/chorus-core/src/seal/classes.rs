@@ -49,8 +49,9 @@ use crate::op;
 pub enum KeyRule {
     /// **P**, the account-private key: what only the account's own devices read.
     Private,
-    /// The key of the audience held in this payload field: a profile part, a relationship, a
-    /// list, a feed, a member's state.
+    /// The key of an audience identified by this field. A member's missing or null
+    /// `field_visibility.<part>` override inherits `visibility` from authenticated profile state.
+    /// The full name defaults to private (D-126, D-260).
     Audience(&'static str),
     /// **S**, the space's current epoch key (the author's **P** for an aside or a members-only
     /// message).
@@ -98,15 +99,14 @@ pub const SEALED: &[(&str, &str, KeyRule)] = {
         ("system.set", "description", Private),
         ("system.set", "description_entities", Private),
         ("system.set", "terminology", Private),
-        // §2.2 member.create / member.set: name's own audience, display name with the profile,
-        // the rest private. `avatar_key` and `banner_key` are new fields: the catalogue's
-        // MEMBER_FIELDS does not accept them yet (E1 adds them with sealing).
+        // ENCRYPTION 2.2: member parts use the same audiences as profiles.rs (D-260).
+        // The catalogue gains avatar_key and banner_key when E1 wires up sealing.
         ("member.create", "name", Audience("field_visibility.name")),
         ("member.create", "display_name", Audience("visibility")),
-        ("member.create", "pronouns", Private),
-        ("member.create", "description", Private),
-        ("member.create", "description_entities", Private),
-        ("member.create", "birthday", Private),
+        ("member.create", "pronouns", Audience("field_visibility.pronouns")),
+        ("member.create", "description", Audience("field_visibility.description")),
+        ("member.create", "description_entities", Audience("field_visibility.description")),
+        ("member.create", "birthday", Audience("field_visibility.birthday")),
         ("member.create", "avatar_key", Audience("visibility")),
         ("member.create", "banner_key", Audience("field_visibility.banner")),
         ("member.create", "sigils", Private),
@@ -115,10 +115,10 @@ pub const SEALED: &[(&str, &str, KeyRule)] = {
         ("member.create", "pk_id", Private),
         ("member.set", "name", Audience("field_visibility.name")),
         ("member.set", "display_name", Audience("visibility")),
-        ("member.set", "pronouns", Private),
-        ("member.set", "description", Private),
-        ("member.set", "description_entities", Private),
-        ("member.set", "birthday", Private),
+        ("member.set", "pronouns", Audience("field_visibility.pronouns")),
+        ("member.set", "description", Audience("field_visibility.description")),
+        ("member.set", "description_entities", Audience("field_visibility.description")),
+        ("member.set", "birthday", Audience("field_visibility.birthday")),
         ("member.set", "avatar_key", Audience("visibility")),
         ("member.set", "banner_key", Audience("field_visibility.banner")),
         ("member.set", "sigils", Private),

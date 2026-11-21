@@ -15,19 +15,19 @@
       "rule": "audience"
     },
     {
-      "field": null,
+      "field": "field_visibility.birthday",
       "path": "birthday",
-      "rule": "private"
+      "rule": "audience"
     },
     {
-      "field": null,
+      "field": "field_visibility.description",
       "path": "description",
-      "rule": "private"
+      "rule": "audience"
     },
     {
-      "field": null,
+      "field": "field_visibility.description",
       "path": "description_entities",
-      "rule": "private"
+      "rule": "audience"
     },
     {
       "field": "visibility",
@@ -45,9 +45,9 @@
       "rule": "private"
     },
     {
-      "field": null,
+      "field": "field_visibility.pronouns",
       "path": "pronouns",
-      "rule": "private"
+      "rule": "audience"
     },
     {
       "field": null,

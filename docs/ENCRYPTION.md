@@ -230,6 +230,10 @@ class.
 
 ### 2.2 Ops
 
+A member profile part with a missing or null override inherits the profile's
+`visibility` (D-260), subject to the existing profile visibility gate and authenticated audience
+state (§4.11). The full-name exception follows D-126.
+
 Legend: **plain** fields first, then *sealed (rule)*, then what the server reads today and what
 replaces it. Kinds with no payload fields (`*.archive`, `*.unarchive`, `*.delete`, `*.restore`,
 `front.retract`/`unretract` beyond their `target_op_id`) are plain and not listed again.
@@ -238,7 +242,7 @@ replaces it. Kinds with no payload fields (`*.archive`, `*.unarchive`, `*.delete
 | --- | --- | --- | --- |
 | `account.set` | `display_name`, `handle`, `avatar_blob` (a plain file), `settings` | — | Handles (one namespace, D-126); `settings.follow_ceiling` legacy. Unchanged. |
 | `system.set` | `color`, `timezone` (front_daily local days) | *`name`, `tag`, `description`, `description_entities`, `terminology` (Private)*; `name`/`tag` also in the system card (§4.5) | `name` ends a default handle when the account has no handle → computed by devices (§6.5). |
-| `member.create`, `member.set` | `color`, `avatar_blob`, `banner_blob` (hashes), `pinned_post_id`, `is_locked`, `visibility`, `field_visibility`, `notify_policy`, `short_id`, `is_self`, `handles` (claims) | *`name` (Audience `field_visibility.name`, default private), `display_name` (Audience `visibility`), `pronouns`, `description`+`description_entities`, `birthday`, new `banner_key` (Audience of that part), new `avatar_key` (Audience `visibility`), `sigils`, `proxy_tags`, `sort_key`, `pk_id` (Private)* | Names in front views, author cards, notifications, handles, profiles (`notifier::names_for`, `activity::name_of`, `spaces::authors`, `handles::Book`, `profiles.rs`) → cards and views (§4.5, §6). `sigils[0]` as glyph → cards. `sort_key` can embed hex of names (D-091 fallback midpoints), so it is sealed. Proxy tags are parsed only on devices (core `speaker`). |
+| `member.create`, `member.set` | `color`, `avatar_blob`, `banner_blob` (hashes), `pinned_post_id`, `is_locked`, `visibility`, `field_visibility`, `notify_policy`, `short_id`, `is_self`, `handles` (claims) | *`name` (Audience `field_visibility.name`, default private), `display_name` (Audience `visibility`), `pronouns`, `description`+`description_entities`, `birthday`, new `banner_key` (Audience of the corresponding `field_visibility` part, with entities sharing `description`), new `avatar_key` (Audience `visibility`), `sigils`, `proxy_tags`, `sort_key`, `pk_id` (Private)* | Names in front views, author cards, notifications, handles, profiles (`notifier::names_for`, `activity::name_of`, `spaces::authors`, `handles::Book`, `profiles.rs`) → cards and views (§4.5, §6). `sigils[0]` as glyph → cards. `sort_key` can embed hex of names (D-091 fallback midpoints), so it is sealed. Proxy tags are parsed only on devices (core `speaker`). |
 | `group.create`, `group.set` | `kind`, `parent_id`, `color`, `avatar_blob`, `can_front`, `visibility` | *`name`, `description`+`description_entities`, `icon`, new `avatar_key` (Audience `visibility`), `sort_key` (Private)*; group card | Subsystem names in default handles → devices. A group fronting as a unit is named in front views → card. |
 | `group.add_member`/`remove_member` | `member_id` | — | — |
 | `state.create`, `state.set` | `color` | *`name`, `description`, `icon`, `sort_key` (Private)*; state card | Custom state names in front views and member states (`notifier::custom_state_name`) → card, and resolved names inside the sealed state (below). |

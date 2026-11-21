@@ -3,7 +3,7 @@
     "{\"account_id\":\"acc_vayne\",\"entity_id\":\"mem_kai\",\"kind\":\"member.set\",\"payload\":{\"description\":\"Quiet mornings.\",\"description_entities\":[],\"display_name\":\"Kai\",\"field_visibility\":{\"name\":{\"mode\":\"private\"}},\"name\":\"Kai\",\"visibility\":{\"mode\":\"friends\"}},\"scope\":\"account:acc_vayne\"}",
     ""
   ],
-  "description": "a member named and described, the name under its own audience and the bio private - what to seal, with each value's associated data and padded plaintext (ENCRYPTION 3.3, 3.4)",
+  "description": "Plan a profile with a private full name and a biography that inherits the friends audience (§3.3, §3.4)",
   "expect": [
     {
       "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAAZtZW1iZXIAB21lbV9rYWkAC2Rlc2NyaXB0aW9uAAA",
@@ -15,9 +15,9 @@
         "scope": "account:acc_vayne",
         "table": "member"
       },
-      "field": null,
+      "field": "field_visibility.description",
       "path": "description",
-      "rule": "private"
+      "rule": "audience"
     },
     {
       "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAAZtZW1iZXIAB21lbV9rYWkAFGRlc2NyaXB0aW9uX2VudGl0aWVzAAA",
@@ -29,9 +29,9 @@
         "scope": "account:acc_vayne",
         "table": "member"
       },
-      "field": null,
+      "field": "field_visibility.description",
       "path": "description_entities",
-      "rule": "private"
+      "rule": "audience"
     },
     {
       "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAAZtZW1iZXIAB21lbV9rYWkADGRpc3BsYXlfbmFtZQAA",

@@ -699,6 +699,47 @@ mod tests {
         assert_eq!(opened, payload);
     }
 
+    #[test]
+    fn member_profile_parts_use_their_existing_audiences() {
+        const PRIVATE: [u8; 32] = [0x11; 32];
+        const FRIENDS: [u8; 32] = [0x22; 32];
+        let payload = json!({
+            "pronouns":"they/them", "description":"Quiet mornings.", "description_entities":[],
+            "birthday":"1990-01-01", "visibility":{"mode":"friends"},
+            "field_visibility":{"birthday":{"mode":"private"}},
+        });
+        // The device resolves the requested field using its authenticated profile state. Here
+        // pronouns and description inherit the profile's friends audience, while birthday overrides it.
+        let profile_key = |field| match field {
+            Some("field_visibility.pronouns" | "field_visibility.description") => Some(FRIENDS),
+            Some("field_visibility.birthday") => Some(PRIVATE),
+            _ => None,
+        };
+        for kind in ["member.create", "member.set"] {
+            let slots = plan(parts(kind, "account:acc", Some("mem_kai"), &payload), None).unwrap();
+            assert_eq!(slots.len(), 4);
+            let envelopes: Vec<_> = slots
+                .iter()
+                .enumerate()
+                .map(|(index, slot)| {
+                    if slot.path == "description_entities" {
+                        assert_eq!(slot.rule, KeyRule::Audience("field_visibility.description"));
+                    }
+                    let key = profile_key(slot.rule.field()).unwrap_or_else(|| panic!("{kind}: {slot:?}"));
+                    let envelope = cipher::seal_k(&key, &[index as u8; 12], &slot.ad, &slot.canonical);
+                    (slot.path.clone(), envelope.to_value())
+                })
+                .collect();
+            let sealed = finish(kind, &payload, &envelopes).unwrap();
+            let op = parts(kind, "account:acc", Some("mem_kai"), &sealed);
+            let owner = open(op, None, |_, field, _| profile_key(field).into_iter().collect()).unwrap();
+            assert_eq!(owner, payload);
+            let friend =
+                open(op, None, |_, field, _| profile_key(field).filter(|key| *key == FRIENDS).into_iter().collect());
+            assert_eq!(friend.unwrap_err(), vec![("birthday".to_string(), "no_key")]);
+        }
+    }
+
     /// Astra b3-2: an edit whose creating op is not loaded yet must not be planned with the edit's
     /// own payload and account. plan, bound and open all refuse it (`bad_input` in open), and the
     /// same op planned and opened with the actual creator round-trips.
