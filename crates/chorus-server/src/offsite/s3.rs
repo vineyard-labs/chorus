@@ -741,7 +741,9 @@ pub fn xml_unescape(text: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'&' {
             let limit = (i + 12).min(bytes.len());
-            if let Some(end) = text[i..limit].find(';').map(|offset| i + offset) {
+            // The search window can end inside a UTF-8 code point. An ASCII delimiter
+            // found inside it is always at a character boundary.
+            if let Some(end) = bytes[i..limit].iter().position(|byte| *byte == b';').map(|offset| i + offset) {
                 let entity = &text[i + 1..end];
                 let decoded = match entity {
                     "amp" => Some('&'),
@@ -821,6 +823,20 @@ mod tests {
         assert_eq!(objects[1].key, "chorus/b.age");
         assert_eq!(objects[0].size, 12);
         assert_eq!(objects[1].last_modified, "");
+    }
+
+    #[test]
+    fn xml_entities_before_multibyte_text_are_safe_in_listing_keys() {
+        let objects = parse_list("<Contents><Key>chorus/&amp;猫猫猫.age</Key><Size>1</Size></Contents>");
+        assert_eq!(objects[0].key, "chorus/&猫猫猫.age");
+    }
+
+    #[test]
+    fn xml_entities_before_multibyte_text_are_safe_in_service_responses() {
+        let upload = "<InitiateMultipartUploadResult><UploadId>&amp;猫猫猫</UploadId></InitiateMultipartUploadResult>";
+        assert_eq!(tag_value(upload, "UploadId").as_deref(), Some("&猫猫猫"));
+        let error = "<Error><Code>AccessDenied</Code><Message>&amp;猫猫猫</Message></Error>";
+        assert_eq!(error_code(error).as_deref(), Some("AccessDenied: &猫猫猫"));
     }
 
     #[test]
