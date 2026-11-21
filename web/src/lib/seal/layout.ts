@@ -17,8 +17,8 @@
 
 import { loadCore } from '../core';
 import * as wasm from '../core/pkg/chorus_wasm.js';
-import { checkText } from './bytes';
-import type { EnvelopeCheck } from './envelope';
+import { b64, checkText } from './bytes';
+import { parseEnvelope, type EnvelopeCheck } from './envelope';
 import { SealError, toSealError } from './errors';
 import type { SealCode } from './errors';
 import { isPaddedLen, paddedLen } from './pad';
@@ -149,7 +149,12 @@ export async function sealAd(input: SealAdInput): Promise<string> {
 
 /** Parse an envelope (§3.1): its form, key ids and, for `k`, its nonce and ciphertext length. */
 export async function sealEnvelopeCheck(envelope: unknown): Promise<EnvelopeCheck> {
-  const text = JSON.stringify(envelope);
+  const parsed = parseEnvelope(envelope);
+  const body = { $s: 1, c: b64(parsed.ct), n: b64(parsed.nonce) };
+  const snapshot = parsed.form === 'k'
+    ? { ...body, k: b64(parsed.kid) }
+    : { ...body, w: parsed.wraps.map(({ kidText, wrap }) => [kidText, b64(wrap)]) };
+  const text = JSON.stringify(snapshot);
   return call(() => wasm.sealEnvelopeCheck(text), json<EnvelopeCheck>);
 }
 

@@ -15,6 +15,7 @@ import {
   eciesWrap,
   importPublicKey,
   sealAd,
+  sealEnvelopeCheck,
   sealFilePlan,
   sealIsPaddedLen,
   sealKidPublic,
@@ -187,5 +188,25 @@ describe('the layout wrappers refuse a number the binding would change (B3)', ()
     // and a coordinate or a pair that is not text where text belongs
     expect(await codeOf(() => sealAd({ ...at, row: undefined } as unknown as SealAdInput))).toBe('bad_input');
     expect(await codeOf(() => sealAd({ ...at, bound: [[undefined, 1]] } as unknown as SealAdInput))).toBe('bad_input');
+  });
+});
+
+describe('the wasm envelope check snapshots a strict envelope (F2-A7)', () => {
+  const good = {
+    $s: 1,
+    k: b64(new Uint8Array(16)),
+    n: b64(new Uint8Array(12)),
+    c: b64(new Uint8Array(16)),
+  };
+
+  it('refuses an unknown field that JSON.stringify would drop', async () => {
+    expect(await codeOf(() => sealEnvelopeCheck({ ...good, extra: undefined }))).toBe('bad_envelope');
+  });
+
+  it('checks the envelope as it was passed, before awaiting the core', async () => {
+    const envelope = { ...good };
+    const pending = sealEnvelopeCheck(envelope);
+    envelope.k = 'changed';
+    await expect(pending).resolves.toEqual({ form: 'k', kids: [good.k], nonce: good.n, ct_len: 16 });
   });
 });
