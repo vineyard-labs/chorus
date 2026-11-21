@@ -187,8 +187,11 @@ pub fn expire_uploads(
             && *received == *size
             && dest.metadata().is_ok_and(|m| m.len() == (*size).max(0) as u64)
         {
-            // the bytes are the stored file: a crash after the rename, not an abandoned upload
-            promote(conn, hash, account, *size as u64, mime, now)
+            // the bytes are the stored file: a crash after the rename, not an abandoned upload. A
+            // lowered quota still applies to the finish, as it does to the last PUT and to HEAD
+            // (review round 2, Sol-5): refused, the row, its record and the file stay for a later
+            // pass.
+            recover_promotion(conn, cfg, hash, account, *size as u64, mime, now)
                 .map_err(|e| anyhow::anyhow!("blob expiry: {}", e.1))?;
             continue;
         }
@@ -335,6 +338,30 @@ fn promote(
         .map_err(internal)?;
     conn.execute("DELETE FROM blob_promotion WHERE hash = ?1", [hash]).map_err(internal)?;
     Ok(())
+}
+
+/// Finish a verified rename that a crash interrupted before its `blob` row (the caller has checked
+/// that the record is this account's and the file is in place). It stores a file just as the last PUT
+/// does, so the same final quota check applies (review round 2, Sol-5). The check and the promotion
+/// are one IMMEDIATE transaction: the operator CLI writes quotas through its own SQLite connection,
+/// and its change lands wholly before or wholly after this decision. `false` when over the limit;
+/// nothing is changed then, and the row, its record and the file stay for a later attempt.
+fn recover_promotion(
+    conn: &rusqlite::Connection,
+    cfg: &crate::config::Config,
+    hash: &str,
+    account: &str,
+    size: u64,
+    mime: &str,
+    now: i64,
+) -> Result<bool, BlobError> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
+    if !crate::accounts::fits_uploading(&tx, cfg, account, size, Some(hash)).map_err(internal)? {
+        return Ok(false);
+    }
+    promote(&tx, hash, account, size, mime, now)?;
+    tx.commit().map_err(internal)?;
+    Ok(true)
 }
 
 fn row(conn: &rusqlite::Connection, hash: &str) -> Result<Option<Row>, BlobError> {
@@ -879,7 +906,12 @@ fn claim_chunk(
             // The absence of a blob row is not evidence of whose rename landed - a crash between
             // another account's rename and its row looks the same (review round 2, Sol-1 / GLM-1).
             if row(&conn, hash)?.is_none() && promotion_owner(&conn, hash)?.as_deref() == Some(me.account_id.as_str()) {
-                promote(&conn, hash, &me.account_id, u.size, &u.mime, now_ms())?;
+                // a recovery stores the file just as the last PUT would: the quota still applies
+                // (review round 2, Sol-5). Refused, the row, its record and the file stay for a
+                // retry after the operator frees space.
+                if !recover_promotion(&conn, &s.cfg, hash, &me.account_id, u.size, &u.mime, now_ms())? {
+                    return Err(quota());
+                }
                 return Ok((me.account_id, Chunk::Answer(StatusCode::OK.into_response())));
             }
             if let Some(r) = row(&conn, hash)? {
@@ -1332,6 +1364,56 @@ mod tests {
         assert_eq!(upload(&unrecorded), None, "no record of the rename: the row is not adopted");
         assert_eq!(file(&unrecorded), None, "and no blob row is invented");
         assert!(stranger.exists(), "the file stays for an operator, never attributed by absence");
+    }
+
+    /// Sol-5: the expiry sweep's finish of a crashed rename stores a file, so it owes the quota. Over
+    /// the limit it leaves the row, the record and the file for a later pass; under it, that pass
+    /// promotes.
+    #[test]
+    fn expiry_recovery_honours_a_lowered_quota() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-expire-quota-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let now = 10 * 86_400_000;
+        let old = now - UPLOAD_TTL_MS - 1;
+        let hash = format!("{:064x}", 61u32);
+        let size = 4096u64;
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, vec![7u8; size as usize]).unwrap();
+        conn.execute(
+            "INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,'a',?2,'image/png',0)",
+            rusqlite::params![hash, size as i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+             VALUES (?1,'a',?2,'image/png',?2,?3)",
+            rusqlite::params![hash, size as i64, old],
+        )
+        .unwrap();
+        crate::accounts::set_quota(&conn, "a", Some(1024), now).unwrap();
+
+        expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
+        let row: i64 =
+            conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        let blob: i64 = conn.query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!((row, blob), (1, 0), "over the limit: not promoted, and nothing forgotten");
+        assert!(dest.exists(), "the verified file stays for a later pass");
+
+        crate::accounts::set_quota(&conn, "a", Some(16 * 1024), now).unwrap();
+        expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
+        let uploads: i64 =
+            conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        let complete: i64 = conn
+            .query_row("SELECT count(*) FROM blob WHERE hash = ?1 AND is_complete = 1", [&hash], |r| r.get(0))
+            .unwrap();
+        assert_eq!((uploads, complete), (0, 1), "under the limit again: finished");
+        *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Sol-2: an upgrade keeps every legacy upload. A pre-0030 partial keeps its reservation and its

@@ -477,6 +477,62 @@ async fn an_unfinished_upload_is_per_account() {
     s.state.shutdown();
 }
 
+/// Sol-5: finishing a rename that a crash interrupted stores a file, so it owes the same quota check
+/// as the last PUT. With the operator's limit lowered while the file sat unattributed, the retry is
+/// 507 and adds nothing; once the quota allows it again, the same retry finishes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovering_a_renamed_upload_honours_a_lowered_quota() {
+    let s = Server::new(quota_config(0)).await;
+    let client = reqwest::Client::new();
+    let bytes = content(8192);
+    let name = hash(&bytes);
+    let dest = s.dir.path().join("blobs").join(&name[..2]).join(&name[2..4]).join(&name);
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    std::fs::write(&dest, &bytes).unwrap();
+    s.conn()
+        .execute(
+            "INSERT INTO blob_promotion(hash,account_id,size,mime,at)
+             VALUES (?1,'alice',?2,'application/octet-stream',0)",
+            params![name, bytes.len() as i64],
+        )
+        .unwrap();
+    s.conn()
+        .execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+             VALUES (?1,'alice',?2,'application/octet-stream',?2,0)",
+            params![name, bytes.len() as i64],
+        )
+        .unwrap();
+    accounts::set_quota(&s.conn(), ALICE, Some(4096), chorus_server::now_ms()).unwrap();
+
+    let retry = || {
+        client
+            .put(format!("{}/blobs/{name}", s.base))
+            .bearer_auth(ALICE_TOKEN)
+            .header("content-range", format!("bytes 0-{}/{}", bytes.len() - 1, bytes.len()))
+            .header("content-type", "application/octet-stream")
+            .body(bytes.clone())
+    };
+    let refused = retry().send().await.unwrap();
+    let status = refused.status();
+    assert_eq!(status, 507, "{}", refused.text().await.unwrap());
+    // one writer guard at a time: `usage` takes its own
+    let blob: i64 = s.conn().query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&name], |r| r.get(0)).unwrap();
+    let used = s.usage(ALICE).0;
+    assert_eq!(blob, 0, "nothing was stored over the limit");
+    assert_eq!(used, 0, "and no stored use was added");
+
+    // the operator frees space: the same retry finishes the file the crash left
+    accounts::set_quota(&s.conn(), ALICE, Some(16 * 1024), chorus_server::now_ms()).unwrap();
+    let done = retry().send().await.unwrap();
+    let status = done.status();
+    assert_eq!(status, 200, "{}", done.text().await.unwrap());
+    let donor: String =
+        s.conn().query_row("SELECT uploaded_by FROM blob WHERE hash = ?1", [&name], |r| r.get(0)).unwrap();
+    assert_eq!(donor, "alice");
+    s.state.shutdown();
+}
+
 /// Sol-4: an unreadable stored blob must answer like an absent one. The proof's phase 1 used to
 /// check the quota against the stored file's true size, so a large private file answered 507 where
 /// an absent hash answered 202 - an existence and size oracle. Until the bytes are verified, the

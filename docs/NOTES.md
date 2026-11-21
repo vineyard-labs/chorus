@@ -2701,3 +2701,15 @@ the measurements of both kept-seed shapes under the machine-wide lock.
   under-quota first chunk against an absent hash and Bob's private blob larger than Alice's quota:
   identical status and offset, no complete holder, and the blob stays 404 for her; on the previous
   code the private one answered 507 against the absent one's 202/400.
+- Recovering an interrupted rename owes the quota (review round 2, Sol-5). The two paths that finish
+  a verified rename whose `blob` row a crash prevented - the account's retried PUT and the expiry
+  sweep - promoted with no final quota check, so a quota the operator lowered meanwhile was ignored.
+  Both now go through `recover_promotion`: the same `fits_uploading(.., Some(hash))` as the last PUT
+  and HEAD, and the check and the promotion in one IMMEDIATE transaction, so the operator CLI's own
+  SQLite connection lands its quota change wholly before or after the decision. Refused, nothing is
+  changed: the PUT answers 507 and the row, its `blob_promotion` record and the file stay for a retry
+  once space is freed; the sweep leaves them for a later pass. Tests:
+  `tests/operator.rs::recovering_a_renamed_upload_honours_a_lowered_quota` (507 and no stored use,
+  then 200 once raised; on the previous code the first retry answered 200) and
+  `blobs::tests::expiry_recovery_honours_a_lowered_quota` (not promoted over the limit, promoted
+  under it; on the previous code it promoted at once).
