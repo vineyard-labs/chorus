@@ -2743,3 +2743,15 @@ the measurements of both kept-seed shapes under the machine-wide lock.
   chunk over held parts; the records survive a reopen and the sweep removes the files once they can
   go, leaving the part its row still tracks; on the previous code the refused chunk's row was
   dropped).
+- A device revocation decides inside one transaction (review round 2, Sol-8). D-352 asks for the
+  authentication, the ownership lookup and the revoke in one SQLite transaction; the handler ran the
+  first two before it, so the operator CLI's own connection could delete the target (or revoke the
+  caller's session) in between, and the handler answered 204 for a guarded update that matched
+  nothing. `device_revoke` now opens `BEGIN IMMEDIATE` on the writer before `who` and runs the
+  lookup and `revoke_device` inside it (`revoke_owned_device`), rolling back on any refusal or a
+  failed commit. No test can place the CLI's write between two statements deterministically; the
+  new `tests/operator.rs::revoke_receipt_survives_a_database_reopen` covers the restart half the
+  review asked for (first replies discarded, a real restart on the same database with a new
+  connection and listener, retries with the opposite choice answer 204 with the original time and
+  choice, and each device's renewal learns exactly those) - it passes on the previous code too, as
+  D-352's storage was already durable.

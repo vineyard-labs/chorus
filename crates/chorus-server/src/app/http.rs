@@ -391,6 +391,33 @@ async fn device_invite(
     .await?
 }
 
+/// The body of [`device_revoke`], inside its transaction: authenticate, check the device is the
+/// caller's (a signed-out one too: D-352's repeat answers 204, a stranger's is 404 either way), and
+/// revoke it. The first successful request fixes the revocation time and the wipe choice, with the
+/// session invalidation; a repeat - a lost reply retried with either choice - changes neither.
+fn revoke_owned_device(
+    s: &AppState,
+    conn: &mut db::Guard<'_>,
+    headers: &axum::http::HeaderMap,
+    id: &str,
+    wipe: bool,
+) -> Result<(), ApiError> {
+    let me = who(s, conn, headers)?;
+    if id == me.device_id {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "bad_request", "this is the device you're using".into()));
+    }
+    let owner: Option<String> =
+        rusqlite::OptionalExtension::optional(conn.query_row("SELECT account_id FROM device WHERE id = ?1", [id], |r| {
+            r.get(0)
+        }))
+        .map_err(anyhow::Error::from)?;
+    if owner.as_deref() != Some(me.account_id.as_str()) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not_found", "no such device".into()));
+    }
+    auth::revoke_device(conn, id, now_ms(), wipe)?;
+    Ok(())
+}
+
 /// Sign out another device of the same account (a lost phone): its sessions end, its socket is
 /// dropped from the fan-out and closed on its next frame, and it can't renew.
 async fn device_revoke(
@@ -413,27 +440,18 @@ async fn device_revoke(
                 .map_err(|e| ApiError(StatusCode::BAD_REQUEST, "bad_request", e.to_string()))?
         };
         let mut conn = s.db.write(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        if id == me.device_id {
-            return Err(ApiError(StatusCode::BAD_REQUEST, "bad_request", "this is the device you're using".into()));
+        // D-352: who asks, whose device it is and the revocation are one IMMEDIATE transaction. The
+        // operator CLI writes through its own SQLite connection, so a lookup outside it could see a
+        // device that is deleted (or a session that is revoked) before the update runs - and the
+        // handler would answer 204 for a revocation that matched nothing (review round 2, Sol-8).
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(anyhow::Error::from)?;
+        let decided = revoke_owned_device(&s, &mut conn, &headers, &id, wipe)
+            .and_then(|()| conn.execute_batch("COMMIT").map_err(|e| ApiError::from(anyhow::Error::from(e))));
+        if decided.is_err() {
+            // a refusal, or a commit that failed: the writer must not be left inside the transaction
+            let _ = conn.execute_batch("ROLLBACK");
         }
-        // ownership of a signed-out device is ownership too (D-352): its account's repeat must be
-        // answered 204, while a stranger gets the same 404 whether the device is active or revoked
-        let owner: Option<String> = rusqlite::OptionalExtension::optional(conn.query_row(
-            "SELECT account_id FROM device WHERE id = ?1",
-            [&id],
-            |r| r.get(0),
-        ))
-        .map_err(anyhow::Error::from)?;
-        if owner.as_deref() != Some(me.account_id.as_str()) {
-            return Err(ApiError(StatusCode::NOT_FOUND, "not_found", "no such device".into()));
-        }
-        // The first successful request fixes the revocation time and the wipe choice, and the
-        // session invalidation happens with them in one transaction; a repeat - a lost reply retried
-        // with either choice - commits nothing that changes either (D-352).
-        let t = conn.transaction()?;
-        auth::revoke_device(&t, &id, now_ms(), wipe)?;
-        t.commit()?;
+        decided?;
         let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
         typing::disconnect(&conn, &mut peers.by_device, &id, now_ms());
         peers.remove(&id);

@@ -109,6 +109,22 @@ impl Server {
         Server { base, state, serving, dir }
     }
 
+    /// Stop this server and start a new one on the same data directory: a new `AppState`, a new
+    /// database connection, a new listener (so a new `base`). What the old one answered is gone.
+    async fn restart(&mut self) {
+        self.state.shutdown();
+        self.serving.abort();
+        let _ = (&mut self.serving).await;
+        let cfg = self.state.cfg.clone();
+        let conn = db::open(&cfg.db_path()).unwrap();
+        let state = app::Shared::new(conn, cfg).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        self.base = format!("http://{}/api/v1", listener.local_addr().unwrap());
+        let serving = state.clone();
+        self.serving = tokio::spawn(async move { axum::serve(listener, app::router(serving)).await.unwrap() });
+        self.state = state;
+    }
+
     fn conn(&self) -> chorus_server::db::Guard<'_> {
         self.state.db.write(chorus_server::metrics::Class::Other)
     }
@@ -1167,6 +1183,55 @@ async fn a_lost_revoke_reply_is_retried_without_moving_the_first_choice() {
     let (code, body) = signed_in(&client, &s, "alice-wiped", &wiped_key).await;
     assert_eq!(code, 403, "{body}");
     assert_eq!(body["signed_out"], json!({"at": at, "wipe_at": at}));
+    s.state.shutdown();
+}
+
+/// D-352 across a restart (review round 2, Sol-8): the first answer is lost, the server restarts on
+/// the same database, and the retry - asking for the opposite choice, on a new connection and a new
+/// client - answers 204 with the original time and choice, and the device learns exactly those when
+/// it next renews. Both choices.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoke_receipt_survives_a_database_reopen() {
+    let mut s = Server::new(Config::default()).await;
+    let kept_key = add_device(&s, "alice-kept", ALICE, 96);
+    let wiped_key = add_device(&s, "alice-wiped", ALICE, 97);
+    let revoke = |base: String, id: &'static str, wipe: bool| async move {
+        reqwest::Client::new()
+            .post(format!("{base}/devices/{id}/revoke"))
+            .bearer_auth(ALICE_TOKEN)
+            .json(&json!({"wipe": wipe}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    // the first replies are discarded: only the server knows what was decided
+    let _ = revoke(s.base.clone(), "alice-kept", false).await;
+    let _ = revoke(s.base.clone(), "alice-wiped", true).await;
+    let state = |s: &Server, id: &str| -> (i64, bool) {
+        s.conn()
+            .query_row("SELECT revoked_at, wipe_on_signout FROM device WHERE id = ?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+    };
+    let kept = state(&s, "alice-kept");
+    let wiped = state(&s, "alice-wiped");
+    assert_eq!((kept.1, wiped.1), (false, true));
+
+    s.restart().await;
+    assert_eq!(revoke(s.base.clone(), "alice-kept", true).await, 204, "the retry is a receipt");
+    assert_eq!(revoke(s.base.clone(), "alice-wiped", false).await, 204);
+    assert_eq!(state(&s, "alice-kept"), kept, "the first time and choice stand");
+    assert_eq!(state(&s, "alice-wiped"), wiped);
+    let client = reqwest::Client::new();
+    let (code, body) = signed_in(&client, &s, "alice-kept", &kept_key).await;
+    assert_eq!(code, 403, "{body}");
+    assert_eq!(body["signed_out"], json!({"at": kept.0, "wipe_at": kept.0 + 2 * 24 * 3_600_000}));
+    let (code, body) = signed_in(&client, &s, "alice-wiped", &wiped_key).await;
+    assert_eq!(code, 403, "{body}");
+    assert_eq!(body["signed_out"], json!({"at": wiped.0, "wipe_at": wiped.0}));
     s.state.shutdown();
 }
 
