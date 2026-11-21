@@ -39,7 +39,8 @@ type Bytes = Uint8Array<ArrayBuffer>;
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 const VALUES = new Map<string, number>([...ALPHABET].map((c, i) => [c, i]));
 const encoder = new TextEncoder();
-const decoder = new TextDecoder('utf-8', { fatal: true });
+// Keep a BOM in the input so JSON parsing refuses it the same way the Rust reader does.
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function utf8(text: string): Bytes {
   return encoder.encode(text);
@@ -105,7 +106,7 @@ function lpText(text: string): Bytes {
 
 /** Refuse a string that is not well-formed UTF-16; core's `String` cannot hold one (§4.9). */
 function swText(s: string): string {
-  if (LONE_SURROGATE.test(s)) throw new SwError('bad_input');
+  if (typeof s !== 'string' || LONE_SURROGATE.test(s)) throw new SwError('bad_input');
   return s;
 }
 
@@ -140,20 +141,19 @@ export interface SwAdInput {
 
 /** `AD = "chorus-seal/1" 0x00 lp(scope) lp(table) lp(row) lp(path) u16be(m) ‖ (lp(name) lp(value))×m`. */
 export function buildAd(input: SwAdInput): Bytes {
-  // the count is u16be and core never truncates it: refuse before building anything
+  const coordinates = [input.scope, input.table, input.row, input.path].map(swText);
   const bound = input.bound ?? [];
   if (!Array.isArray(bound)) throw new SwError('bad_input');
+  const values = bound.map((pair) => {
+    if (!Array.isArray(pair) || pair.length !== 2) throw new SwError('bad_input');
+    return [swText(pair[0]), boundText(pair[1])] as const;
+  });
+  // Core parses the bound values before it encodes the count or any field's length.
   if (bound.length > 0xffff) throw new SwError('too_long');
   const parts: Bytes[] = [utf8('chorus-seal/1'), new Uint8Array([0])];
-  for (const text of [input.scope, input.table, input.row, input.path]) {
-    if (typeof text !== 'string') throw new SwError('bad_input');
-    parts.push(lpText(text));
-  }
+  for (const text of coordinates) parts.push(lpText(text));
   parts.push(new Uint8Array([(bound.length >> 8) & 0xff, bound.length & 0xff]));
-  for (const pair of bound) {
-    if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string') throw new SwError('bad_input');
-    parts.push(lpText(pair[0]), lpText(boundText(pair[1])));
-  }
+  for (const [name, value] of values) parts.push(lpText(name), lpText(value));
   return concat(parts);
 }
 

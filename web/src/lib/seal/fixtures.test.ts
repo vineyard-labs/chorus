@@ -391,7 +391,7 @@ describe('fixtures/crypto through the web module', () => {
 
 // §5's cross-check: the service worker, which cannot load wasm, must agree on its own.
 const swFiles = files.filter((f) =>
-  /^(ad_|envelope_check_|envelope_open_|multi_envelope_open_|wrap_unwrap_|f4_(open_|envelope_))/.test(f),
+  /^(ad_|envelope_check_|envelope_open_|multi_envelope_open_|wrap_unwrap_|f4_(ad_|open_|envelope_))/.test(f),
 );
 
 describe('fixtures/crypto through the service worker code', () => {

@@ -1002,6 +1002,9 @@ def stage0_cases():
          "A newer version is reported before a malformed nonce.", error("newer_version")),
         ("envelope_unknown_proto_member", "seal_envelope_check", [js(dict(envelope, __proto__=None))],
          "Every unknown member, including __proto__, is refused.", error("bad_envelope")),
+        ("ad_long_coordinate_bad_bound", "seal_ad",
+         [obj(scope="x" * 65536, table="message", row="m1", path="text", bound=[["attachment", True]])],
+         "Bound values are read before writing the coordinate lengths.", error("bad_input")),
     ]
     return {
         f"f4_{name}.json": {"fn": fn, "args": args, "description": description, "expect": expect}

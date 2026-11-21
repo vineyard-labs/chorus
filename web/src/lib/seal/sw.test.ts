@@ -153,6 +153,15 @@ describe('open: a padded plaintext that pad could not have produced', () => {
     expect(await open(envelope, [held], ad)).toBe(null);
   });
 
+  it('refuses a leading BOM in the opened JSON bytes', async () => {
+    const plain = utf8('\uFEFFnull');
+    const padded = new Uint8Array(32);
+    padded.set(plain);
+    padded[plain.length] = 0x80;
+    const envelope = await seal(padded);
+    expect(await codeOfAsync(() => open(envelope, [held], ad))).toBe('bad_input');
+  });
+
   it('refuses a short, non-Padmé, over-padded or unterminated plaintext', async () => {
     const cases = [
       [0x80], // 1 byte: shorter than the smallest padded length
