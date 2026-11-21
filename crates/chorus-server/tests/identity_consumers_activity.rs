@@ -479,3 +479,27 @@ fn a_chat_hidden_by_an_exclusion_queues_no_notification() {
         assert_eq!(count(&w, &a), 1, "private={private}: Kai here: nothing is queued");
     }
 }
+
+/// D3 r3 finding 4: a shared room's `member_ids` has no effect (D-155), so an unreadable one must not
+/// close the room's notifications. `kept_answer` checked the list before the space kind and
+/// answered `Closed`, which dropped every notification for the room (and for a thread in it whose
+/// own list is unreadable). In a DM the same list still closes the chat
+/// (`a_closed_private_chat_queues_no_notification`).
+#[test]
+fn a_malformed_list_in_a_shared_space_does_not_close_it() {
+    let mut s = shared();
+    let (a, b, june, robin) = (s.a.clone(), s.b.clone(), s.june.clone(), s.robin.clone());
+    let room = s.general.clone();
+    let first = s.w.say(&a, &s.space, &room, &[june.as_str()], "start");
+    let thread = s.w.channel(&a, &s.space, "thread", "t", json!({"parent_message_id": first}));
+    for channel in [&room, &thread] {
+        s.w.c
+            .execute("UPDATE channel SET member_ids = ?2 WHERE id = ?1", rusqlite::params![channel, r#"{"a": 1}"#])
+            .unwrap();
+    }
+    for (n, channel) in [&room, &thread].into_iter().enumerate() {
+        let at = s.w.at();
+        s.w.say_at(&b, &s.space, channel, &[&robin], "hi", at, json!({"entities": [World::mention(&june)]}));
+        assert_eq!(delivered(&s.w, &a, "mention").len(), n + 1, "D-155: the mention still rings in {channel}");
+    }
+}

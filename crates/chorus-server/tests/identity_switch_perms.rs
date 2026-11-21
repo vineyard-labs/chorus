@@ -218,3 +218,30 @@ fn a_shared_write_without_an_exclusion_skips_the_resolve() {
     w.pref(&a, &format!("chat_exclude:{other}"), json!(null));
     assert_eq!(denied_loads(&w, &a, &shared, &other, &kai), (None, 1), "a cleared exclusion: resolved, allowed");
 }
+
+/// D3 r3 finding 4: D-155 gives `member_ids` no effect outside a DM, so a shared chat whose stored
+/// list is unreadable is still an ordinary chat for speaking: only D-264's exclusion refuses there.
+/// Before, the malformed list made stage 4 undetermined, and with an exclusion present every one
+/// of our members was refused (a narrowing). The same holds for a thread in a shared room whose own
+/// list is unreadable: its parent decides.
+#[test]
+fn a_malformed_list_in_a_shared_space_refuses_only_the_excluded() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let kai = w.member(&a, "Kai");
+    let june = w.member(&a, "June");
+    let shared = w.space(&a, "shared", "Shared");
+    let room = w.channel(&a, &shared, "text", "room", json!({}));
+    let first = w.say(&a, &shared, &room, &[june.as_str()], "start");
+    let thread = w.channel(&a, &shared, "thread", "t", json!({"parent_message_id": first}));
+    w.pref(&a, &format!("chat_exclude:{room}"), json!([kai]));
+    for channel in [&room, &thread] {
+        w.c.execute("UPDATE channel SET member_ids = ?2 WHERE id = ?1", rusqlite::params![channel, r#"{"a": 1}"#])
+            .unwrap();
+    }
+    for channel in [&room, &thread] {
+        assert!(denied(&w, &a, &shared, channel, &kai).is_some(), "D-264: Kai is still refused");
+        let why = denied(&w, &a, &shared, channel, &june);
+        assert!(why.is_none(), "D-155: the unreadable list has no effect in a shared space: {why:?}");
+    }
+}

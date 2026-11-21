@@ -495,17 +495,26 @@ pub enum Kept {
 pub fn kept_answer(conn: &Connection, account: &str, channel: &str) -> anyhow::Result<Kept> {
     let answer = crate::identity_load::answer(conn, account, crate::now_ms())?;
     let Some(chat) = answer.chats.get(channel) else { return Ok(Kept::Closed) };
-    if chat.archived || chat.deleted || chat.listed.is_err() {
+    if chat.archived || chat.deleted {
         return Ok(Kept::Closed);
     }
     let resolved = if chat.kind == chorus_core::identity::access::ChannelKind::Thread {
         match chat.thread_parent_channel.as_ref().and_then(|parent| answer.chats.get(parent)) {
-            Some(parent) if !parent.archived && !parent.deleted && parent.listed.is_ok() => parent,
+            Some(parent) if !parent.archived && !parent.deleted => parent,
             _ => return Ok(Kept::Closed),
         }
     } else {
         chat
     };
+    // An unreadable `member_ids` (the chat's own or its parent's) closes a DM or internal chat. In
+    // a shared space the field has no effect (D-155), so it closes nothing there (D3 r3 finding 4).
+    let shared = matches!(
+        resolved.space,
+        chorus_core::identity::access::SpaceKind::Shared | chorus_core::identity::access::SpaceKind::Other
+    );
+    if !shared && (chat.listed.is_err() || resolved.listed.is_err()) {
+        return Ok(Kept::Closed);
+    }
     // §5.7/D-264: outside our own space an excluded member who is here hides the chat, and a hidden
     // chat "sends our account no notification" — no `member_dm` ping, no DM, mention or message
     // reason (D3 r3 finding 3). Exclusions follow recorded `here` only, and a thread's are its
@@ -702,8 +711,27 @@ fn private_chat(
         speakers.extend(string_list(s.get("authors")));
     }
     speakers.extend(str_of(p, "member_id").map(str::to_string));
-    let may_speak =
-        |m: &str| chorus_core::identity::access::may_speak(&answer.config, &answer.counted, &answer.chats, &channel, m);
+    // D-155: in a shared space `member_ids` has no effect, so an unreadable list (the chat's own or
+    // its parent's) decides nobody's speaking there; only the exclusion does (D3 r3 finding 4).
+    // Stage 4's `may_speak` stays fail-closed for that case (it also serves clients, and the
+    // Astra-10 fixture pins it); for a readable shared chat it answers exactly "not excluded", so
+    // this site reads the same rule without the unreadable list. A flagged chat, or a nested or
+    // unresolved parent, still goes through `may_speak` and is refused.
+    let shared = matches!(
+        resolved.space,
+        chorus_core::identity::access::SpaceKind::Shared | chorus_core::identity::access::SpaceKind::Other
+    );
+    let unreadable_only = shared
+        && (chat.listed.is_err() || resolved.listed.is_err())
+        && ![chat, resolved].iter().any(|c| c.archived || c.deleted)
+        && resolved.kind != chorus_core::identity::access::ChannelKind::Thread;
+    let may_speak = |m: &str| {
+        if unreadable_only {
+            !exclusions.iter().any(|x| x == m)
+        } else {
+            chorus_core::identity::access::may_speak(&answer.config, &answer.counted, &answer.chats, &channel, m)
+        }
+    };
     Ok((!speakers.iter().all(|s| may_speak(s))).then(closed))
 }
 
