@@ -62,6 +62,14 @@ use serde_json::{Value, json};
 
 /// The refusal a kept speaker gets today (the wording §2 says must not change).
 const KEPT: &str = "this private chat is kept to some of your members: only they can speak here";
+/// D-271's reasons for a write into an archived or deleted chat, a deleted space or an erased parent.
+const READ_ONLY_REASONS: [&str; 5] = [
+    "This channel was archived",
+    "This channel was deleted",
+    "This space was deleted",
+    "The message this thread belongs to was deleted",
+    "This thread's chat can't be found",
+];
 
 /// One answer where the two sides differ: the question, each side's answer, and — when the pass
 /// already knows this one — the rule that explains it. `None` is a new difference and fails the test.
@@ -198,8 +206,13 @@ fn differences_now(w: &World, viewer: &str, now: i64) -> Vec<Diff> {
             let mine_speaks = access::may_speak(&loaded.config, &counted, &loaded.chats, channel, member);
             let op = send_op(&space, channel, member, now);
             let refused = perms::write_denied(&w.c, viewer, &op).unwrap();
+            // D-098's speaker refusal, or D-271's read-only one for an archived or deleted chain
+            // (the same "may not speak" answer, with the reason it is closed)
             if let Some(text) = &refused {
-                assert_eq!(text, KEPT, "a refusal for another reason is not this question's: {text}");
+                assert!(
+                    text == KEPT || READ_ONLY_REASONS.contains(&text.as_str()),
+                    "a refusal for another reason is not this question's: {text}"
+                );
             }
             let today_speaks = refused.is_none();
             if today_speaks != mine_speaks {
@@ -529,12 +542,14 @@ fn an_archived_or_deleted_channel_is_the_known_difference() {
         // DIFFERENCE 2, closed by the switch: an archived or deleted chat is kept to nobody and
         // refuses its speakers, as the resolver says.
         assert_eq!(perms::kept_answer(&w.c, &a, &chat).unwrap(), perms::Kept::Closed);
+        // D-271: read-only for everyone, with the reason
+        let reason = if archived { "This channel was archived" } else { "This channel was deleted" };
         let op = send_op(&space, &chat, &kai, now);
         let why = perms::write_denied(&w.c, &a, &op).unwrap();
-        assert_eq!(why.as_deref(), Some(KEPT), "archived={archived}: the switched site refuses the listed speaker");
+        assert_eq!(why.as_deref(), Some(reason), "archived={archived}: the switched site refuses the listed speaker");
         let op = send_op(&space, &chat, &rin, now);
         let why = perms::write_denied(&w.c, &a, &op).unwrap();
-        assert_eq!(why.as_deref(), Some(KEPT), "archived={archived}: Astra 1, an unlisted speaker is refused too");
+        assert_eq!(why.as_deref(), Some(reason), "archived={archived}: Astra 1, an unlisted speaker is refused too");
         assert!(diffs.is_empty(), "archived={archived}: the switch closed the difference: {diffs:?}");
         // The resolver: the chat is hidden, so nothing speaks into it.
         let loaded = identity_load::load(&w.c, &a, now).unwrap();
