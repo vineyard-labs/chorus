@@ -202,10 +202,20 @@ pub fn read_tar(input: impl Read, into: &Path) -> anyhow::Result<Vec<String>> {
 
 /// Unpack into a directory the caller created exclusively; it must be empty. Used by the owner's
 /// restore, which owns the directory and must never write into someone else's.
-pub fn read_tar_into(mut input: impl Read, into: &Path) -> anyhow::Result<Vec<String>> {
+pub fn read_tar_into(input: impl Read, into: &Path) -> anyhow::Result<Vec<String>> {
+    read_tar_recording(input, into, |_, _| Ok(()))
+}
+
+pub(super) fn read_tar_recording(
+    mut input: impl Read,
+    into: &Path,
+    mut created: impl FnMut(&Path, Option<&File>) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<String>> {
     ensure!(into.is_dir(), "the restore directory is not a directory: {}", into.display());
     ensure!(std::fs::read_dir(into)?.next().is_none(), "the restore directory is not empty: {}", into.display());
     let mut names = Vec::new();
+    let mut directories = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
     loop {
         let mut block = [0u8; BLOCK];
         if !read_exact(&mut input, &mut block)? {
@@ -218,15 +228,22 @@ pub fn read_tar_into(mut input: impl Read, into: &Path) -> anyhow::Result<Vec<St
         let prefix = field(&block[345..500]);
         let name = if prefix.is_empty() { leaf } else { format!("{prefix}/{leaf}") };
         ensure!(allowed_name(&name), "a tar entry has a name this restore does not accept: {name:?}");
-        ensure!(!names.contains(&name), "a tar entry is a duplicate: {name}");
+        ensure!(seen.insert(name.clone()), "a tar entry is a duplicate: {name}");
         let size = octal(&block[124..136]).context("a tar entry has a bad size")?;
         let kind = block[156];
         ensure!(kind == b'0' || kind == 0, "a tar entry is not a regular file: {name}");
-        let path = into.join(&name);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        let relative = Path::new(&name);
+        let mut directory = into.to_path_buf();
+        for part in relative.parent().into_iter().flat_map(Path::components) {
+            directory.push(part);
+            if directories.insert(directory.clone()) {
+                std::fs::create_dir(&directory)?;
+                created(&directory, None)?;
+            }
         }
-        let mut file = File::create(&path).with_context(|| format!("writing {}", path.display()))?;
+        let path = into.join(relative);
+        let mut file = File::create_new(&path).with_context(|| format!("writing {}", path.display()))?;
+        created(&path, Some(&file))?;
         let mut left = size;
         let mut chunk = vec![0u8; 64 * 1024];
         while left > 0 {

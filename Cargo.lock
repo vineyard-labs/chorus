@@ -602,6 +602,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "winapi-util",
  "windows-service",
 ]
 

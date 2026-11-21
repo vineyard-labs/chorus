@@ -530,11 +530,12 @@ pub async fn check_with_policy(cfg: &Config, object: Option<&str>, policy: Progr
 
 /// The owner's restore: download, verify, decrypt, unpack into a fresh staging tree, and only then
 /// publish it as `into`. Everything this run writes lives in one owner-private scratch directory
-/// created exclusively (0700, the ciphertext 0600 where the platform has modes); the ciphertext
-/// handle stays open from creation through decryption, so a replacement at that name is never
-/// rewritten by this run; the staged tree is published with a no-replace rename and the cleanup
-/// guard is disarmed once it belongs to the target. A failure leaves `into` (which must not exist)
-/// alone and removes only the scratch directory this run created.
+/// created exclusively (0700, the ciphertext 0600 where the platform has modes), whose handle — and
+/// its parent's — are kept open for the whole run: the staged tree is published out of that handle,
+/// never out of a re-resolved name. Cleanup is the same rule as publication: only an entry whose
+/// identity is the one this run recorded is removed, so a directory or a tree that was replaced
+/// while the restore ran is left exactly as it is. A failure leaves `into` (which must not exist)
+/// alone.
 pub async fn restore(cfg: &Config, identity_file: &Path, into: &Path, object: Option<&str>) -> anyhow::Result<Verdict> {
     restore_named(cfg, identity_file, into, object, None).await
 }
@@ -605,17 +606,29 @@ pub async fn restore_named_with_policy(
     // exclusively created file whose handle stays open through the download and the decryption (so a
     // replacement at the name is never rewritten by us), and the staging tree is unpacked into a
     // `tree` directory beside it. On Unix both are 0700/0600: another user can neither read the
-    // plaintext nor add or swap entries inside the scratch.
-    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    // plaintext nor add or swap entries inside the scratch. The directory and its parent are held
+    // open, and every entry this run makes is recorded by identity, so cleanup can tell what is its
+    // own (see [`Scratch`]).
+    let parent = target.parent().context("the restore destination has no parent")?;
     std::fs::create_dir_all(parent)?;
-    let suffix = suffix.map(str::to_string).unwrap_or_else(|| format!("{:08x}", rand::random::<u32>()));
-    let scratch = parent.join(format!("chorus-offsite-{suffix}"));
-    let scratch_guard = OwnedDir::acquire_private(&scratch).map_err(|error| {
-        anyhow::anyhow!("the restore scratch directory is not free ({}): {error}", scratch.display())
+    let parent = parent.canonicalize()?;
+    refuse_unsafe_parent(&parent)?;
+    let target = parent.join(target.file_name().context("the restore destination has no name")?);
+    ensure!(!compare_path(&target).starts_with(&data), "never restore into the server's own data directory");
+    let suffix = suffix.map(str::to_string).unwrap_or_else(|| format!("{:016x}", rand::random::<u64>()));
+    ensure!(
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()),
+        "invalid restore scratch suffix"
+    );
+    let name = std::ffi::OsString::from(format!("chorus-offsite-{suffix}"));
+    let mut scratch = Scratch::acquire(&parent, &name).map_err(|error| {
+        anyhow::anyhow!("the restore scratch directory is not free ({}): {error}", parent.join(&name).display())
     })?;
-    let ciphertext_path = scratch.join("ciphertext.age");
+    ensure!(scratch.unchanged(), "the restore scratch directory was replaced");
+    let ciphertext_path = scratch.path.join(CIPHERTEXT);
     let mut ciphertext =
         create_private_file(&ciphertext_path).with_context(|| format!("creating {}", ciphertext_path.display()))?;
+    scratch.ciphertext_created(&ciphertext);
     let download = download_to(&client, &key, &mut ciphertext, manifest.ciphertext_bytes, policy).await;
     let outcome = match download {
         Ok((bytes, sha)) => {
@@ -627,29 +640,255 @@ pub async fn restore_named_with_policy(
             } else if let Err(error) = ciphertext.seek(std::io::SeekFrom::Start(0)) {
                 Err(anyhow::anyhow!("rewinding the ciphertext: {error}"))
             } else {
-                let staging = scratch.join("tree");
-                let mut staging_guard = OwnedDir::acquire_private(&staging).map_err(|error| {
-                    anyhow::anyhow!("the staging directory is not free ({}): {error}", staging.display())
+                let staging = scratch.create_tree().map_err(|error| {
+                    anyhow::anyhow!(
+                        "the staging directory is not free ({}): {error}",
+                        scratch.path.join(STAGING).display()
+                    )
                 })?;
-                let outcome = restore_file(&identity, ciphertext, &staging, &manifest, &mut lines)
-                    .and_then(|()| publish_no_replace(&staging, &target));
-                if outcome.is_ok() {
-                    // The tree now *is* the target: this run no longer owns that name, so the guard
-                    // must never remove anything there.
-                    staging_guard.disarm();
-                }
-                drop(staging_guard);
-                outcome
+                restore_file(&identity, ciphertext, &staging, &manifest, &mut lines, &mut scratch)
+                    .and_then(|()| scratch.publish(&target))
             }
         }
         Err(error) => Err(error),
     };
-    drop(scratch_guard); // removes the ciphertext (and, on failure, the staging tree) this run made
+    // Removes the ciphertext this run wrote and, on a failure, the tree it staged: each only while
+    // the entry at that name is still the one this run created.
+    drop(scratch);
     let ok = outcome.is_ok();
     if let Err(error) = outcome {
         lines.push(format!("failed: {error}"));
     }
     Ok(Verdict { object: key, ok, lines })
+}
+
+/// The ciphertext's name inside the scratch directory, and the staged tree's.
+const CIPHERTEXT: &str = "ciphertext.age";
+const STAGING: &str = "tree";
+
+/// File identity from the OS. Reparse points and symbolic links are never accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EntryId(u64, u64);
+
+impl EntryId {
+    fn at(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::symlink_metadata(path).ok()?;
+            (!metadata.is_symlink()).then(|| Self(metadata.dev(), metadata.ino()))
+        }
+        #[cfg(not(unix))]
+        Self::of_handle(&open_entry(path).ok()?)
+    }
+
+    fn of_handle(file: &File) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = file.metadata().ok()?;
+            Some(Self(metadata.dev(), metadata.ino()))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if file.metadata().ok()?.file_attributes() & 0x0400 != 0 {
+                return None; // FILE_ATTRIBUTE_REPARSE_POINT
+            }
+            let info = winapi_util::file::information(winapi_util::HandleRef::from_file(file)).ok()?;
+            Some(Self(info.volume_serial_number(), info.file_index()))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = file;
+            None
+        }
+    }
+}
+
+struct StagedEntry {
+    path: PathBuf,
+    id: EntryId,
+    directory: bool,
+}
+
+/// The scratch and parent handles pin their identities while restore runs. Cleanup checks directory
+/// identities from the outside in, and unlinks only recorded entries, from leaves to root.
+struct Scratch {
+    path: PathBuf,
+    parent: PathBuf,
+    dir: File,
+    parent_dir: File,
+    ciphertext: Option<EntryId>,
+    tree: Option<File>,
+    entries: Vec<StagedEntry>,
+}
+
+impl Scratch {
+    fn acquire(parent: &Path, name: &std::ffi::OsStr) -> std::io::Result<Self> {
+        let parent_dir = open_entry(parent)?;
+        let path = parent.join(name);
+        #[cfg(unix)]
+        rustix::fs::mkdirat(&parent_dir, name, rustix::fs::Mode::RWXU)?;
+        #[cfg(not(unix))]
+        create_private_dir(&path)?;
+        let dir = open_child_dir(&parent_dir, &path)?;
+        Ok(Self {
+            path,
+            parent: parent.to_path_buf(),
+            dir,
+            parent_dir,
+            ciphertext: None,
+            tree: None,
+            entries: Vec::new(),
+        })
+    }
+
+    fn unchanged(&self) -> bool {
+        matches_handle(&self.parent, &self.parent_dir) && matches_handle(&self.path, &self.dir)
+    }
+
+    fn ciphertext_created(&mut self, file: &File) {
+        self.ciphertext = EntryId::of_handle(file);
+    }
+
+    fn create_tree(&mut self) -> anyhow::Result<PathBuf> {
+        ensure!(self.unchanged(), "the restore scratch directory was replaced");
+        let path = self.path.join(STAGING);
+        #[cfg(unix)]
+        rustix::fs::mkdirat(&self.dir, STAGING, rustix::fs::Mode::RWXU)?;
+        #[cfg(not(unix))]
+        create_private_dir(&path)?;
+        self.tree = Some(open_child_dir(&self.dir, &path)?);
+        Ok(path)
+    }
+
+    fn record_entry(&mut self, path: &Path, file: Option<&File>) -> anyhow::Result<()> {
+        let id = match file {
+            Some(file) => EntryId::of_handle(file),
+            None => EntryId::at(path),
+        }
+        .context("could not identify a newly extracted entry")?;
+        self.entries.push(StagedEntry { path: path.to_path_buf(), id, directory: file.is_none() });
+        Ok(())
+    }
+
+    fn publish(&self, target: &Path) -> anyhow::Result<()> {
+        let staging = self.path.join(STAGING);
+        ensure!(
+            self.unchanged() && self.tree.as_ref().is_some_and(|tree| matches_handle(&staging, tree)),
+            "the restore scratch directory or staged tree was replaced"
+        );
+        let name = target.file_name().context("the restore destination has no name")?;
+        publish_no_replace(&self.dir, &self.parent_dir, &staging, name, target)
+    }
+
+    fn cleanup(&mut self) {
+        if !self.unchanged() {
+            return;
+        }
+        let ciphertext = self.path.join(CIPHERTEXT);
+        if self.ciphertext.is_some_and(|id| EntryId::at(&ciphertext) == Some(id)) {
+            let _ = std::fs::remove_file(&ciphertext);
+        }
+        let tree_path = self.path.join(STAGING);
+        if self.tree.as_ref().is_some_and(|tree| matches_handle(&tree_path, tree)) {
+            // Parents are recorded before their descendants. If a directory was swapped, skip
+            // everything below it as well as that directory.
+            let mut changed = std::collections::HashSet::new();
+            for entry in &self.entries {
+                if entry.path.parent().is_some_and(|parent| changed.contains(parent))
+                    || EntryId::at(&entry.path) != Some(entry.id)
+                {
+                    changed.insert(entry.path.as_path());
+                }
+            }
+            for entry in self.entries.iter().rev().filter(|entry| !changed.contains(entry.path.as_path())) {
+                if entry.directory {
+                    let _ = std::fs::remove_dir(&entry.path);
+                } else {
+                    let _ = std::fs::remove_file(&entry.path);
+                }
+            }
+            // remove_dir refuses a nonempty directory, including any entry not recorded above.
+            let _ = std::fs::remove_dir(&tree_path);
+        }
+        let _ = std::fs::remove_dir(&self.path);
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+fn matches_handle(path: &Path, handle: &File) -> bool {
+    EntryId::of_handle(handle).is_some_and(|id| EntryId::at(path) == Some(id))
+}
+
+/// A writable immediate parent or replaceable ancestor would invalidate path-based IO inside the
+/// scratch. Sticky root-owned ancestors such as /tmp protect entries owned by the operating user.
+#[cfg(unix)]
+fn refuse_unsafe_parent(parent: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = rustix::process::geteuid().as_raw();
+    for (depth, ancestor) in parent.ancestors().enumerate() {
+        let info = std::fs::symlink_metadata(ancestor)?;
+        let trusted_owner = info.uid() == uid || info.uid() == 0;
+        let trusted_mode = info.mode() & 0o022 == 0 || (depth > 0 && info.mode() & 0o1000 != 0);
+        ensure!(
+            info.is_dir() && trusted_owner && trusted_mode,
+            "the restore destination must have a trusted parent directory"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn refuse_unsafe_parent(_parent: &Path) -> anyhow::Result<()> {
+    Ok(())
+}
+
+fn open_entry(path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        Ok(open(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?.into())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Zero desired access can obtain identity without opening files for reading or writing.
+        std::fs::OpenOptions::new().access_mode(0).custom_flags(0x0220_0000).open(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    File::open(path)
+}
+
+fn open_child_dir(parent: &File, path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, openat};
+        let name = path.file_name().ok_or_else(|| std::io::Error::other("directory has no name"))?;
+        Ok(openat(
+            parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?
+        .into())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        open_entry(path)
+    }
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(path)
 }
 
 /// Create a file exclusively with owner-only mode where the platform has modes, and keep it open:
@@ -667,15 +906,21 @@ fn create_private_file(path: &Path) -> std::io::Result<File> {
 }
 
 /// Publish `staging` as `target` without replacing anything. On Linux the rename itself is
-/// no-replace (`RENAME_NOREPLACE`), so a directory that appears in the same instant is left in
-/// place; on Windows a directory rename onto an existing path fails, which is the same guarantee.
-/// Other Unix systems fall back to a check-then-rename with a residual instant between them, noted
-/// in the docs.
-fn publish_no_replace(staging: &Path, target: &Path) -> anyhow::Result<()> {
+/// no-replace (`RENAME_NOREPLACE`) and is made out of the open handles this run holds, so a
+/// directory that appears in the same instant is left in place; on Windows a directory rename onto
+/// an existing path fails, which is the same guarantee. Other Unix systems fall back to a
+/// check-then-rename with a residual instant between them, noted in the docs.
+fn publish_no_replace(
+    dir: &File,
+    parent_dir: &File,
+    staging: &Path,
+    name: &std::ffi::OsStr,
+    target: &Path,
+) -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        match renameat_with(CWD, staging, CWD, target, RenameFlags::NOREPLACE) {
+        use rustix::fs::{RenameFlags, renameat_with};
+        match renameat_with(dir, STAGING, parent_dir, name, RenameFlags::NOREPLACE) {
             Ok(()) => return Ok(()),
             Err(rustix::io::Errno::EXIST) => {
                 return Err(anyhow::anyhow!("the restore destination appeared while restoring: {}", target.display()));
@@ -688,47 +933,12 @@ fn publish_no_replace(staging: &Path, target: &Path) -> anyhow::Result<()> {
             }
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (dir, parent_dir, name);
     if target.exists() {
         return Err(anyhow::anyhow!("the restore destination appeared while restoring: {}", target.display()));
     }
     std::fs::rename(staging, target).with_context(|| format!("renaming {} to {}", staging.display(), target.display()))
-}
-
-/// A directory this run created, owner-private (0700 where the platform has modes); removed (only
-/// it, never a parent) when it goes out of scope, unless ownership was handed on with
-/// [`OwnedDir::disarm`].
-struct OwnedDir {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl OwnedDir {
-    fn acquire_private(path: &Path) -> std::io::Result<OwnedDir> {
-        let builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        let builder = {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut builder = builder;
-            builder.mode(0o700);
-            builder
-        };
-        builder.create(path)?;
-        Ok(OwnedDir { path: path.to_path_buf(), armed: true })
-    }
-
-    /// Stop removing the directory on drop: the path now belongs to someone else (the published
-    /// target).
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for OwnedDir {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
 }
 
 fn restore_file(
@@ -737,9 +947,10 @@ fn restore_file(
     into: &Path,
     manifest: &Manifest,
     lines: &mut Vec<String>,
+    scratch: &mut Scratch,
 ) -> anyhow::Result<()> {
     let mut reader = crypto::decrypt_reader(identity, Box::new(ciphertext))?;
-    let names = set::read_tar_into(&mut reader, into)?;
+    let names = set::read_tar_recording(&mut reader, into, |path, file| scratch.record_entry(path, file))?;
     lines.push(format!("decrypted and unpacked {} files", names.len()));
     // The inner snapshot must itself be usable: its own manifest, the database's digest and every
     // blob it lists are checked before anything is published (a same-length change to a blob would
@@ -1028,5 +1239,114 @@ mod tests {
         let resolved = resolve(Path::new("a/b/../c/./d"));
         assert!(resolved.is_absolute());
         assert!(resolved.ends_with("a/c/d"), "{}", resolved.display());
+    }
+
+    /// A directory for these tests: the target dir when there is one (the owner's C: is nearly
+    /// full), else the system temporary directory.
+    fn temp(name: &str) -> PathBuf {
+        let root = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let dir = root.join(format!("offsite-scratch-{name}-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The round-6 defect: the guard removed whatever directory was at its path when it dropped,
+    /// because the scratch had been renamed away and a replacement had taken the name. A restore
+    /// must leave that replacement (and its contents) exactly as it is.
+    #[test]
+    fn a_replaced_scratch_directory_is_never_removed() {
+        let root = temp("replaced");
+        let name = std::ffi::OsString::from("chorus-offsite-0badf00d");
+        let mut scratch = Scratch::acquire(&root, &name).unwrap();
+        let tree = scratch.create_tree().unwrap();
+        std::fs::write(tree.join("ours.txt"), b"ours").unwrap();
+        let ciphertext = create_private_file(&scratch.path.join(CIPHERTEXT)).unwrap();
+        scratch.ciphertext_created(&ciphertext);
+
+        drop(ciphertext);
+        // Windows can block moving a directory while one of its descendants is open.
+        drop(scratch.tree.take());
+        // Someone with write access to the parent renames our scratch away and takes the name.
+        let ours = root.join("ours-aside");
+        std::fs::rename(&scratch.path, &ours).unwrap();
+        let replacement = root.join(&name);
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::write(replacement.join("sentinel.txt"), b"sentinel").unwrap();
+
+        drop(scratch);
+        assert_eq!(
+            std::fs::read(replacement.join("sentinel.txt")).unwrap(),
+            b"sentinel",
+            "a replacement directory and its contents survive the cleanup"
+        );
+        assert_eq!(
+            std::fs::read(ours.join(STAGING).join("ours.txt")).unwrap(),
+            b"ours",
+            "the run's own tree is not chased to wherever its inode was moved"
+        );
+        assert!(ours.join(CIPHERTEXT).exists(), "nor is its own ciphertext");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A tree substituted inside the scratch is neither published nor recursively removed: the
+    /// identity this run recorded is what may be published and what may be deleted.
+    #[test]
+    fn a_substituted_staging_tree_is_never_published_or_removed() {
+        let root = temp("substituted");
+        let name = std::ffi::OsString::from("chorus-offsite-0badf00d");
+        let mut scratch = Scratch::acquire(&root, &name).unwrap();
+        let tree = scratch.create_tree().unwrap();
+        std::fs::write(tree.join("ours.txt"), b"ours").unwrap();
+        let ciphertext = create_private_file(&scratch.path.join(CIPHERTEXT)).unwrap();
+        scratch.ciphertext_created(&ciphertext);
+
+        let ours = scratch.path.join("tree-aside");
+        std::fs::rename(&tree, &ours).unwrap();
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::write(tree.join("sentinel.txt"), b"sentinel").unwrap();
+
+        let into = root.join("into");
+        let error = scratch.publish(&into).unwrap_err();
+        assert!(format!("{error:#}").contains("replaced"), "{error:#}");
+        assert!(!into.exists(), "a substituted tree is never published");
+
+        let ciphertext_path = scratch.path.join(CIPHERTEXT);
+        drop(ciphertext);
+        drop(scratch);
+        assert_eq!(std::fs::read(tree.join("sentinel.txt")).unwrap(), b"sentinel", "the substitution survives");
+        assert_eq!(std::fs::read(ours.join("ours.txt")).unwrap(), b"ours");
+        assert!(!ciphertext_path.exists(), "the ciphertext this run wrote is removed");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_unrecorded_entry_inside_the_staging_tree_survives_cleanup() {
+        let root = temp("unrecorded");
+        let mut scratch = Scratch::acquire(&root, std::ffi::OsStr::new("scratch")).unwrap();
+        let tree = scratch.create_tree().unwrap();
+        std::fs::write(tree.join("sentinel.txt"), b"sentinel").unwrap();
+        drop(scratch);
+        assert_eq!(std::fs::read(tree.join("sentinel.txt")).unwrap(), b"sentinel");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The ordinary path is unchanged: the tree is published, and nothing of the run's own is left.
+    #[test]
+    fn a_published_tree_leaves_no_scratch_behind() {
+        let root = temp("published");
+        let name = std::ffi::OsString::from("chorus-offsite-0badf00d");
+        let mut scratch = Scratch::acquire(&root, &name).unwrap();
+        let tree = scratch.create_tree().unwrap();
+        std::fs::write(tree.join("keep.txt"), b"keep").unwrap();
+        let ciphertext = create_private_file(&scratch.path.join(CIPHERTEXT)).unwrap();
+        scratch.ciphertext_created(&ciphertext);
+        let into = root.join("into");
+        scratch.publish(&into).unwrap();
+        let scratch_path = scratch.path.clone();
+        drop(ciphertext);
+        drop(scratch);
+        assert_eq!(std::fs::read(into.join("keep.txt")).unwrap(), b"keep");
+        assert!(!scratch_path.exists(), "the scratch directory this run made is gone");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
