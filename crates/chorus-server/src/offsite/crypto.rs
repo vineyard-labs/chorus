@@ -107,6 +107,9 @@ pub fn write_identity_file(path: &Path, identity: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
+    #[cfg(windows)]
+    super::winfs::write_identity(path, format!("{identity}\n").as_bytes())?;
+    #[cfg(not(windows))]
     {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);

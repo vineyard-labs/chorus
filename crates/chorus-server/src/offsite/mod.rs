@@ -29,6 +29,8 @@ pub mod nightly;
 pub mod s3;
 pub mod set;
 pub mod sigv4;
+#[cfg(windows)]
+mod winfs;
 
 pub use nightly::{
     Check, MAX_BUFFERED, ProgressPolicy, Verdict, blocking_jobs, check, check_due, check_with_policy, hash_jobs,

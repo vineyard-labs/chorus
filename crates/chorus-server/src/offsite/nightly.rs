@@ -719,6 +719,8 @@ struct Scratch {
     parent: PathBuf,
     dir: File,
     parent_dir: File,
+    #[cfg(windows)]
+    _ancestors: Vec<File>,
     ciphertext: Option<EntryId>,
     tree: Option<File>,
     entries: Vec<StagedEntry>,
@@ -726,6 +728,9 @@ struct Scratch {
 
 impl Scratch {
     fn acquire(parent: &Path, name: &std::ffi::OsStr) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        let (parent_dir, ancestors) = super::winfs::pin_restore_parent(parent)?;
+        #[cfg(not(windows))]
         let parent_dir = open_entry(parent)?;
         let path = parent.join(name);
         #[cfg(unix)]
@@ -738,6 +743,8 @@ impl Scratch {
             parent: parent.to_path_buf(),
             dir,
             parent_dir,
+            #[cfg(windows)]
+            _ancestors: ancestors,
             ciphertext: None,
             tree: None,
             entries: Vec::new(),
@@ -886,7 +893,10 @@ fn open_child_dir(parent: &File, path: &Path) -> std::io::Result<File> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+use super::winfs::create_private_dir;
+
+#[cfg(not(any(unix, windows)))]
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir(path)
 }
@@ -924,7 +934,8 @@ fn publish_no_replace(
     #[cfg(windows)]
     let outcome = {
         let _ = (dir, parent_dir, name);
-        winsafe::MoveFileEx(windows_path(staging)?, Some(windows_path(target)?), winsafe::co::MOVEFILE::default())
+        use super::winfs::path_text;
+        winsafe::MoveFileEx(path_text(staging)?, Some(path_text(target)?), winsafe::co::MOVEFILE::default())
             .map_err(|error| std::io::Error::from_raw_os_error(error.raw() as i32))
     };
 
@@ -935,13 +946,6 @@ fn publish_no_replace(
     };
 
     finish_publication(outcome, target)
-}
-
-#[cfg(windows)]
-fn windows_path(path: &Path) -> std::io::Result<&str> {
-    path.to_str()
-        .filter(|path| !path.contains('\0'))
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid Windows path"))
 }
 
 fn finish_publication(outcome: std::io::Result<()>, target: &Path) -> anyhow::Result<()> {
