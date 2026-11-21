@@ -166,7 +166,7 @@ pub struct Verdict {
 impl Verdict {
     pub fn paragraph(&self) -> String {
         let state = if self.ok { "Restored and verified" } else { "RESTORE FAILED" };
-        format!("{state}: {} — {}", self.object, self.lines.join("; "))
+        format!("{state}: {}", self.lines.join("; "))
     }
 }
 
@@ -509,9 +509,6 @@ pub async fn check_with_policy(cfg: &Config, object: Option<&str>, policy: Progr
         Ok(())
     })
     .await?;
-    ensure!(crypto::is_age(&head), "the object is not an age file");
-    let tag = crypto::stanza_tag(&head);
-    ensure!(tag.as_deref() == Some("X25519"), "the age header has no X25519 recipient stanza (found {tag:?})");
     ensure!(
         bytes == manifest.ciphertext_bytes,
         "the object is {bytes} bytes, the manifest says {}",
@@ -525,6 +522,8 @@ pub async fn check_with_policy(cfg: &Config, object: Option<&str>, policy: Progr
         bytes == record.bytes && sha == record.sha256,
         "the object is not the one this server uploaded (its size or SHA-256 differs from the recorded upload)"
     );
+    ensure!(crypto::is_age(&head), "the object is not an age file");
+    ensure!(crypto::stanza_tag(&head).as_deref() == Some("X25519"), "the age header has no X25519 recipient stanza");
     Ok(Check { object: key, ciphertext_bytes: bytes, ciphertext_sha256: sha, manifest })
 }
 
@@ -590,17 +589,10 @@ pub async fn restore_named_with_policy(
                 .key
         }
     };
-    ensure!(key.ends_with(".age"), "not an offsite backup object: {key}");
-    let stem = key.strip_suffix(".age").context("an offsite object name")?;
+    let stem = key.strip_suffix(".age").context("not an offsite backup object")?;
     let manifest = Manifest::from_json(&client.get_bytes(&format!("{stem}.json")).await?)?;
-    ensure!(manifest.object == key, "the manifest describes {}, not {key}", manifest.object);
-    let mut lines = vec![
-        format!("object {key}"),
-        format!(
-            "manifest: backup {} of {}, schema {}, {} ops (max seq {})",
-            manifest.backup_id, manifest.created_at_ms, manifest.schema_version, manifest.op_count, manifest.max_seq
-        ),
-    ];
+    ensure!(manifest.object == key, "the manifest describes a different object");
+    let mut lines = Vec::new();
 
     // Everything this run writes lives in one owner-private scratch directory: the ciphertext is an
     // exclusively created file whose handle stays open through the download and the decryption (so a
@@ -983,9 +975,7 @@ fn restore_file(
     lines.push(format!("integrity_check ok, {op_count} ops (max seq {max_seq})"));
     ensure!(
         max_seq == manifest.max_seq && op_count == manifest.op_count,
-        "the database has {op_count} ops (max seq {max_seq}), the manifest says {} (max seq {})",
-        manifest.op_count,
-        manifest.max_seq
+        "the database operation counts differ from its offsite manifest"
     );
     lines.push("matches the manifest; the snapshot at snapshot/ can be restored with `chorus-server restore`".into());
     Ok(())

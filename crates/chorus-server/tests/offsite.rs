@@ -2148,6 +2148,87 @@ async fn a_removed_recorded_object_fails_the_check_rather_than_verifying_an_olde
     assert!(state.last_check_note.as_deref().unwrap_or_default().contains(&record.object), "{state:?}");
 }
 
+#[derive(Clone, Default)]
+struct CheckLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CheckLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn storage_values_do_not_escape_a_failed_monthly_check() {
+    let stand = StandIn::start().await;
+    let dir = test_dir("check-stanza");
+    let mut cfg = seeded(&dir.0);
+    let (_, public) = crypto::keygen();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let snapshot = backup::create(&cfg, None).unwrap();
+    offsite::run_nightly(&cfg, &snapshot).await;
+    let record = offsite::State::read(&cfg).last_upload.unwrap();
+    assert!(offsite::check(&cfg, None).await.is_ok());
+
+    // Change only the stanza of the stored ciphertext, preserving its byte count and sidecar.
+    let mut ciphertext = stand.object(&record.object).unwrap();
+    let pos = ciphertext.windows(6).position(|chunk| chunk == b"X25519").unwrap();
+    let marker = "M4RK42";
+    ciphertext[pos..pos + 6].copy_from_slice(marker.as_bytes());
+    stand.put_raw(&record.object, &ciphertext);
+
+    let direct = offsite::check(&cfg, None).await.unwrap_err();
+    let log = CheckLog::default();
+    let writer = log.clone();
+    let subscriber =
+        tracing_subscriber::fmt().with_ansi(false).without_time().with_writer(move || writer.clone()).finish();
+    let subscriber_guard = tracing::subscriber::set_default(subscriber);
+    offsite::run_check(&cfg).await;
+    drop(subscriber_guard);
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("offsite check failed"), "the failure was logged");
+    let state = std::fs::read_to_string(offsite::State::path(&cfg)).unwrap();
+    let health = offsite::health(&cfg).await.to_string();
+    assert_eq!(offsite::State::read(&cfg).last_check_ok, Some(false));
+    for (output, text) in [("direct error", format!("{direct:#}")), ("log", log), ("state", state), ("health", health)]
+    {
+        assert!(!text.contains(marker), "{output} included an untrusted stanza");
+    }
+}
+
+#[tokio::test]
+async fn storage_values_do_not_escape_a_restore_sidecar() {
+    let stand = StandIn::start().await;
+    let dir = test_dir("restore-sidecar");
+    let mut cfg = seeded(&dir.0);
+    let identity_path = dir.0.join("offsite.key");
+    let public = offsite::keygen(&identity_path).unwrap();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let snapshot = backup::create(&cfg, None).unwrap();
+    let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
+    let mut manifest = uploaded.manifest;
+    let key = uploaded.object;
+    let sidecar_key = format!("{}.json", key.strip_suffix(".age").unwrap());
+    let marker = "synthetic-restore-sidecar-marker";
+    manifest.backup_id = marker.into();
+    stand.put_raw(&sidecar_key, &manifest.to_json().unwrap());
+
+    let into = dir.0.join("verified");
+    let verdict = offsite::restore(&cfg, &identity_path, &into, Some(&key)).await.unwrap();
+    assert!(verdict.ok, "the snapshot should verify");
+    assert!(!verdict.paragraph().contains(marker));
+    assert!(!verdict.lines.iter().any(|line| line.contains(marker)));
+
+    manifest.object = marker.into();
+    stand.put_raw(&sidecar_key, &manifest.to_json().unwrap());
+    let error = offsite::restore(&cfg, &identity_path, &dir.0.join("mismatch"), Some(&key)).await.unwrap_err();
+    assert!(!format!("{error:#}").contains(marker));
+}
+
 #[tokio::test]
 async fn monthly_check_rejects_changed_restore_facts() {
     // The ciphertext is intact; only the sidecar's op count is changed. Every monthly comparison
