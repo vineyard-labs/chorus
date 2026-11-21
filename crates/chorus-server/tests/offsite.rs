@@ -2230,6 +2230,30 @@ async fn storage_values_do_not_escape_a_restore_sidecar() {
 }
 
 #[tokio::test]
+async fn monthly_check_rejects_only_a_changed_op_count() {
+    let stand = StandIn::start().await;
+    let dir = test_dir("sidecar-op-count");
+    let mut cfg = seeded(&dir.0);
+    let (_, public) = crypto::keygen();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let snapshot = backup::create(&cfg, None).unwrap();
+    offsite::run_nightly(&cfg, &snapshot).await;
+    let record = offsite::State::read(&cfg).last_upload.unwrap();
+    assert!(offsite::check(&cfg, None).await.is_ok());
+
+    let sidecar_key = format!("{}.json", record.object.strip_suffix(".age").unwrap());
+    let mut manifest = Manifest::from_json(&stand.object(&sidecar_key).unwrap()).unwrap();
+    assert_eq!(manifest.object, record.object);
+    manifest.op_count += 1;
+    stand.put_raw(&sidecar_key, &manifest.to_json().unwrap());
+
+    offsite::run_check(&cfg).await;
+    let state = offsite::State::read(&cfg);
+    assert_eq!(state.last_check_ok, Some(false), "the changed op count must invalidate the sidecar");
+    assert!(state.last_check_note.as_deref().is_some_and(|note| note.contains("sidecar")));
+}
+
+#[tokio::test]
 async fn monthly_check_rejects_changed_restore_facts() {
     // The ciphertext is intact; only the sidecar's op count is changed. Every monthly comparison
     // used to pass, and the owner would then restore exactly that ciphertext and have the restore

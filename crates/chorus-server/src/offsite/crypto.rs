@@ -111,19 +111,24 @@ pub fn write_identity_file(path: &Path, identity: &str) -> anyhow::Result<()> {
     super::winfs::write_identity(path, format!("{identity}\n").as_bytes())?;
     #[cfg(not(windows))]
     {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(path)?;
+        let mut file = open_new_identity(path)?;
         file.write_all(identity.as_bytes())?;
         file.write_all(b"\n")?;
         file.sync_all()?;
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_new_identity(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 #[cfg(test)]
@@ -230,17 +235,24 @@ mod tests {
     #[test]
     fn an_identity_file_is_owner_only_from_its_creation() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = temp("mode");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("offsite.key");
-        let (secret, _) = keygen();
-        write_identity_file(&path, &secret).unwrap();
-        // The mode is set when the file is opened, not afterwards: a crash between the first write
-        // and a chmod can no longer leave the private key readable by others.
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "the identity file must be created 0600, not chmod'ed to it");
-        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), secret);
-        std::fs::remove_dir_all(&dir).unwrap();
+        const CHILD: &str = "CHORUS_TEST_IDENTITY_MODE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new("sh")
+                .args(["-c", "umask 022; exec \"$@\"", "chorus-mode-test"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "offsite::crypto::tests::an_identity_file_is_owner_only_from_its_creation"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = crate::offsite::Tree(temp("mode"));
+        std::fs::create_dir(&dir.0).unwrap();
+        let file = open_new_identity(&dir.0.join("offsite.key")).unwrap();
+        let metadata = file.metadata().unwrap();
+        assert_eq!(metadata.len(), 0, "inspect the handle before the first write");
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
     }
 
     #[test]
