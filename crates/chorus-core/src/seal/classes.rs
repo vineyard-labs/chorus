@@ -2258,6 +2258,8 @@ mod tests {
                 crate::seal::op::plan(parts("message.send", "space:s1", Some("m1"), "acc", &payload), None).is_err()
             );
             assert_eq!(crate::seal::op::check("message.send", &payload), vec![(String::new(), "bad_input")]);
+            // `op::open` needs the cipher; the default build (`cargo test -p chorus-core --lib`) has none
+            #[cfg(feature = "seal")]
             assert_eq!(
                 crate::seal::op::open(
                     parts("message.send", "space:s1", Some("m1"), "acc", &payload),
