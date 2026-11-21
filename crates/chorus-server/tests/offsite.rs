@@ -688,7 +688,7 @@ async fn the_monthly_check_proves_the_object_is_intact_and_notices_a_changed_one
     let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
     // `upload` alone does not touch the state file; the nightly hook records what it sent, and the
     // check now refuses any object this server did not record uploading.
-    let mut state = offsite::State::read(&cfg);
+    let mut state = offsite::State::read(&cfg).unwrap();
     state.success(
         chorus_server::now_ms(),
         offsite::UploadRecord {
@@ -732,7 +732,7 @@ async fn the_last_run_reaches_metrics_and_health_without_the_secret() {
     let snapshot = backup::create(&cfg, None).unwrap();
 
     offsite::run_nightly(&cfg, &snapshot).await;
-    let state = offsite::State::read(&cfg);
+    let state = offsite::State::read(&cfg).unwrap();
     assert!(state.last_success.is_some(), "a successful night is remembered");
     assert!(state.last_failure.is_none());
     let disk = health::snapshot_disk(&cfg).await.unwrap();
@@ -749,7 +749,7 @@ async fn the_last_run_reaches_metrics_and_health_without_the_secret() {
     cfg.offsite.secret_key_env = "CHORUS_TEST_OFFSITE_MISSING_B".into();
     cfg.offsite.credentials_file = secret_file.to_string_lossy().into_owned();
     offsite::run_nightly(&cfg, &snapshot).await;
-    let state = offsite::State::read(&cfg);
+    let state = offsite::State::read(&cfg).unwrap();
     let failure = state.last_failure.unwrap();
     assert!(failure.reason.as_deref().unwrap_or_default().contains("403"), "{failure:?}");
     let disk = health::snapshot_disk(&cfg).await.unwrap().to_string();
@@ -800,7 +800,7 @@ async fn an_unconfigured_server_skips_quietly() {
     cfg.offsite = Offsite::default();
     let snapshot = backup::create(&cfg, None).unwrap();
     offsite::run_nightly(&cfg, &snapshot).await;
-    assert!(offsite::State::read(&cfg).last_success.is_none());
+    assert!(offsite::State::read(&cfg).unwrap().last_success.is_none());
     assert!(offsite::check(&cfg, None).await.is_err(), "checking without config is an error");
 }
 #[tokio::test]
@@ -1336,7 +1336,7 @@ async fn an_echoed_secret_and_session_token_reach_no_error_state_or_health() {
 
     let state_text = std::fs::read_to_string(offsite::State::path(&cfg)).unwrap();
     let health_text = health::snapshot_disk(&cfg).await.unwrap().to_string();
-    let failure = offsite::State::read(&cfg).last_failure.expect("a failure is recorded");
+    let failure = offsite::State::read(&cfg).unwrap().last_failure.expect("a failure is recorded");
     let reason = failure.reason.clone().unwrap_or_default();
     let all = format!("{reason}\n{state_text}\n{health_text}");
     assert!(!all.contains(secret), "the secret leaked: {all}");
@@ -1779,7 +1779,7 @@ async fn parts_are_hashed_and_the_state_file_saved_on_blocking_threads() {
         "the state read and the state write ran off the worker ({} state jobs)",
         offsite::state_jobs() - jobs_before
     );
-    assert!(offsite::State::read(&cfg).last_success.is_some());
+    assert!(offsite::State::read(&cfg).unwrap().last_success.is_some());
 }
 
 // ─── timeouts, and body reads inside the retry ──────────────────────────────
@@ -1931,7 +1931,7 @@ async fn slow_object_listener(sidecar: Vec<u8>, object: Vec<u8>, chunk: usize, g
 fn check_fixture(dir: &TestPath, base: &str, public: &str, key: &str, sidecar: &[u8], object: &[u8]) -> Config {
     let mut cfg = seeded(dir);
     cfg.offsite = storage_config(base, public, dir);
-    let mut state = offsite::State::read(&cfg);
+    let mut state = offsite::State::read(&cfg).unwrap();
     state.success(
         chorus_server::now_ms(),
         offsite::UploadRecord {
@@ -2023,7 +2023,7 @@ async fn the_check_catches_a_consistent_replacement_of_object_and_manifest() {
     cfg.offsite = storage_config(&stand.base, &public, &dir.0);
     let snapshot = backup::create(&cfg, None).unwrap();
     offsite::run_nightly(&cfg, &snapshot).await;
-    let record = offsite::State::read(&cfg).last_upload.unwrap();
+    let record = offsite::State::read(&cfg).unwrap().last_upload.unwrap();
     assert_eq!(offsite::check(&cfg, None).await.unwrap().object, record.object);
 
     // Someone with bucket access replaces the object and writes a manifest that matches it honestly
@@ -2060,7 +2060,7 @@ async fn no_check_before_an_upload_and_a_failed_check_is_retried_next_night() {
 
     // nothing uploaded yet: the check does not run and does not record a check time
     offsite::run_check(&cfg).await;
-    assert!(offsite::State::read(&cfg).last_check_at.is_none());
+    assert!(offsite::State::read(&cfg).unwrap().last_check_at.is_none());
     assert!(!offsite::check_due(&cfg, chorus_server::now_ms()).await);
     // and the public check refuses without listing the bucket
     let error = offsite::check(&cfg, None).await.unwrap_err();
@@ -2070,10 +2070,10 @@ async fn no_check_before_an_upload_and_a_failed_check_is_retried_next_night() {
     assert!(offsite::check_due(&cfg, chorus_server::now_ms()).await, "uploaded, never checked");
 
     // a failed check is marked, but leaves last_check_at unset so the next night tries again
-    let object = offsite::State::read(&cfg).last_upload.unwrap().object;
+    let object = offsite::State::read(&cfg).unwrap().last_upload.unwrap().object;
     stand.put_raw(&object, b"tampered");
     offsite::run_check(&cfg).await;
-    let state = offsite::State::read(&cfg);
+    let state = offsite::State::read(&cfg).unwrap();
     assert_eq!(state.last_check_ok, Some(false));
     assert!(state.last_check_at.is_none(), "a failed check does not silence the next night");
     assert!(offsite::check_due(&cfg, chorus_server::now_ms()).await);
@@ -2088,7 +2088,7 @@ async fn the_check_verifies_the_recorded_object_not_a_newer_one() {
     cfg.offsite = storage_config(&stand.base, &public, &dir.0);
     let snapshot = backup::create(&cfg, None).unwrap();
     offsite::run_nightly(&cfg, &snapshot).await;
-    let record = offsite::State::read(&cfg).last_upload.unwrap();
+    let record = offsite::State::read(&cfg).unwrap().last_upload.unwrap();
 
     // A newer object appears beside the recorded one, and it is not a backup at all (its name sorts
     // after the recorded object, so "newest" would pick it).
@@ -2097,7 +2097,7 @@ async fn the_check_verifies_the_recorded_object_not_a_newer_one() {
     stand.put_raw("chorus/server/2999-12-31-0badf00d.json", b"{}");
 
     offsite::run_check(&cfg).await;
-    let state = offsite::State::read(&cfg);
+    let state = offsite::State::read(&cfg).unwrap();
     assert_eq!(state.last_check_ok, Some(true), "{:?}", state.last_check_note);
     let note = state.last_check_note.clone().unwrap();
     assert!(note.contains("the recorded backup is intact"), "{note}");
@@ -2124,7 +2124,7 @@ async fn a_removed_recorded_object_fails_the_check_rather_than_verifying_an_olde
     cfg.offsite = storage_config(&stand.base, &public, &dir.0);
     let snapshot = backup::create(&cfg, None).unwrap();
     offsite::run_nightly(&cfg, &snapshot).await;
-    let record = offsite::State::read(&cfg).last_upload.unwrap();
+    let record = offsite::State::read(&cfg).unwrap().last_upload.unwrap();
 
     // An older, honest copy of the same bytes sits in the bucket; the recorded object goes away.
     let manifest_key = format!("{}.json", &record.object[..record.object.len() - 4]);
@@ -2137,7 +2137,7 @@ async fn a_removed_recorded_object_fails_the_check_rather_than_verifying_an_olde
     assert!(stand.remove(&record.object));
 
     offsite::run_check(&cfg).await;
-    let state = offsite::State::read(&cfg);
+    let state = offsite::State::read(&cfg).unwrap();
     assert_eq!(
         state.last_check_ok,
         Some(false),
@@ -2174,7 +2174,7 @@ async fn storage_values_do_not_escape_a_failed_monthly_check() {
     cfg.offsite = storage_config(&stand.base, &public, &dir.0);
     let snapshot = backup::create(&cfg, None).unwrap();
     offsite::run_nightly(&cfg, &snapshot).await;
-    let record = offsite::State::read(&cfg).last_upload.unwrap();
+    let record = offsite::State::read(&cfg).unwrap().last_upload.unwrap();
     assert!(offsite::check(&cfg, None).await.is_ok());
 
     // Change only the stanza of the stored ciphertext, preserving its byte count and sidecar.
@@ -2196,7 +2196,7 @@ async fn storage_values_do_not_escape_a_failed_monthly_check() {
     assert!(log.contains("offsite check failed"), "the failure was logged");
     let state = std::fs::read_to_string(offsite::State::path(&cfg)).unwrap();
     let health = offsite::health(&cfg).await.to_string();
-    assert_eq!(offsite::State::read(&cfg).last_check_ok, Some(false));
+    assert_eq!(offsite::State::read(&cfg).unwrap().last_check_ok, Some(false));
     for (output, text) in [("direct error", format!("{direct:#}")), ("log", log), ("state", state), ("health", health)]
     {
         assert!(!text.contains(marker), "{output} included an untrusted stanza");
@@ -2241,7 +2241,7 @@ async fn monthly_check_rejects_only_a_changed_op_count() {
     cfg.offsite = storage_config(&stand.base, &public, &dir.0);
     let snapshot = backup::create(&cfg, None).unwrap();
     offsite::run_nightly(&cfg, &snapshot).await;
-    let record = offsite::State::read(&cfg).last_upload.unwrap();
+    let record = offsite::State::read(&cfg).unwrap().last_upload.unwrap();
     assert!(offsite::check(&cfg, None).await.is_ok());
 
     let sidecar_key = format!("{}.json", record.object.strip_suffix(".age").unwrap());
@@ -2251,7 +2251,7 @@ async fn monthly_check_rejects_only_a_changed_op_count() {
     stand.put_raw(&sidecar_key, &manifest.to_json().unwrap());
 
     offsite::run_check(&cfg).await;
-    let state = offsite::State::read(&cfg);
+    let state = offsite::State::read(&cfg).unwrap();
     assert_eq!(state.last_check_ok, Some(false), "the changed op count must invalidate the sidecar");
     assert!(state.last_check_note.as_deref().is_some_and(|note| note.contains("sidecar")));
 }
@@ -2268,7 +2268,7 @@ async fn monthly_check_rejects_changed_restore_facts() {
     cfg.offsite = storage_config(&stand.base, &public, &dir.0);
     let snapshot = backup::create(&cfg, None).unwrap();
     offsite::run_nightly(&cfg, &snapshot).await;
-    let record = offsite::State::read(&cfg).last_upload.expect("the upload is recorded");
+    let record = offsite::State::read(&cfg).unwrap().last_upload.expect("the upload is recorded");
     let manifest_key = format!("{}.json", &record.object[..record.object.len() - ".age".len()]);
 
     let mut facts: serde_json::Value = serde_json::from_slice(&stand.object(&manifest_key).unwrap()).unwrap();
@@ -2280,7 +2280,7 @@ async fn monthly_check_rejects_changed_restore_facts() {
     stand.put_raw(&manifest_key, &serde_json::to_vec(&facts).unwrap());
 
     offsite::run_check(&cfg).await;
-    let state = offsite::State::read(&cfg);
+    let state = offsite::State::read(&cfg).unwrap();
     assert_eq!(state.last_check_ok, Some(false), "a changed sidecar is not a verified backup");
     let note = state.last_check_note.unwrap_or_default();
     assert!(note.contains("sidecar"), "the refusal names the sidecar: {note}");
@@ -2434,7 +2434,7 @@ async fn an_oversized_manifest_cannot_upload_or_become_the_last_successful_backu
     assert!(offsite::upload(&cfg, &snapshot).await.is_err(), "upload must reject an over-limit manifest");
     offsite::run_nightly(&cfg, &snapshot).await;
     assert!(stand.keys().is_empty(), "nothing should be uploaded: {:?}", stand.keys());
-    let state = offsite::State::read(&cfg);
+    let state = offsite::State::read(&cfg).unwrap();
     assert!(state.last_upload.is_none(), "over-limit snapshot must not become last_upload");
     assert!(state.last_success.is_none(), "over-limit snapshot must not become last_success");
     assert!(state.last_failure.is_some(), "the nightly failure should be recorded");
@@ -2518,4 +2518,37 @@ async fn both_restore_steps_keep_plaintext_private_under_a_readable_parent() {
         assert_eq!(std::fs::symlink_metadata(&step2).unwrap().mode() & 0o777, 0o700);
         assert_eq!(std::fs::symlink_metadata(step2.join("chorus.db")).unwrap().mode() & 0o777, 0o600);
     }
+}
+
+#[tokio::test]
+async fn corrupted_state_file_is_preserved_by_nightly_check_and_health() {
+    let stand = StandIn::start().await;
+    let dir = test_dir("corrupted-state");
+    let mut cfg = seeded(&dir.0);
+    let (_, public) = crypto::keygen();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let snapshot = backup::create(&cfg, None).unwrap();
+
+    let damaged = b"{\"last_upload\":{\"object\":\"evidence\"";
+    std::fs::write(offsite::State::path(&cfg), damaged).unwrap();
+
+    assert!(offsite::State::read(&cfg).is_err(), "corrupted state must not be silently treated as empty");
+    let check_err = format!("{:#}", offsite::check(&cfg, None).await.unwrap_err());
+    assert!(check_err.contains("unreadable or unrecognized"), "{check_err}");
+    assert!(!offsite::check_due(&cfg, chorus_server::now_ms()).await);
+
+    offsite::run_nightly(&cfg, &snapshot).await;
+    assert_eq!(
+        std::fs::read(offsite::State::path(&cfg)).unwrap(),
+        damaged,
+        "nightly run must preserve recovery evidence when state is damaged"
+    );
+    assert!(stand.keys().is_empty(), "nightly run must not proceed past an unreadable state file");
+
+    offsite::run_check(&cfg).await;
+    assert_eq!(std::fs::read(offsite::State::path(&cfg)).unwrap(), damaged);
+
+    let health = offsite::health(&cfg).await;
+    assert_eq!(health["last_check_ok"], false);
+    assert_eq!(health["last_check_note"], "the offsite state file is unreadable or unrecognized");
 }

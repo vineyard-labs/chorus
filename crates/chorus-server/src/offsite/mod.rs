@@ -38,10 +38,10 @@ pub use nightly::{
     run_nightly, state_jobs, upload,
 };
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
@@ -89,6 +89,18 @@ pub struct UploadRecord {
 /// A version marker for diagnostic text. Older state can carry arbitrary service text. Retain
 /// its routing record and timestamps, while dropping old free-form diagnostic fields on read.
 const DIAGNOSTIC_FORMAT: u8 = 1;
+const MAX_STATE_BYTES: u64 = 1024 * 1024;
+
+const STATE_KEYS: &[&str] = &[
+    "last_success",
+    "last_failure",
+    "last_upload",
+    "last_check_at",
+    "last_check_ok",
+    "last_check_note",
+    "diagnostic_format",
+    "state_version",
+];
 
 #[derive(Default, Deserialize, Serialize)]
 struct StoredState<T> {
@@ -96,6 +108,169 @@ struct StoredState<T> {
     state: T,
     #[serde(default)]
     diagnostic_format: u8,
+    #[serde(default)]
+    state_version: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StateOrigin {
+    id: nightly::EntryId,
+    version: u64,
+    sha256: String,
+}
+
+/// A state read together with the identity and version of the file it came from (or `None` when
+/// no state file existed yet). Saving requires that the destination still matches what was read.
+#[derive(Clone, Debug)]
+pub struct LoadedState {
+    pub state: State,
+    origin: Option<StateOrigin>,
+}
+
+fn read_existing_state(path: &Path) -> anyhow::Result<Option<LoadedState>> {
+    let metadata = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => anyhow::bail!("the offsite state file could not be inspected"),
+    };
+    ensure!(metadata.is_file(), "the offsite state destination is not a regular file");
+    ensure!(metadata.len() <= MAX_STATE_BYTES, "the offsite state file is unreadable or unrecognized");
+
+    let mut file = open_state_readonly(path).map_err(|_| anyhow::anyhow!("the offsite state file could not be read"))?;
+    let id = nightly::EntryId::of_handle(&file)
+        .ok_or_else(|| anyhow::anyhow!("the offsite state destination is not a regular file"))?;
+    let mut bytes = Vec::new();
+    let mut limited = (&mut file).take(MAX_STATE_BYTES + 1);
+    limited.read_to_end(&mut bytes).map_err(|_| anyhow::anyhow!("the offsite state file could not be read"))?;
+    ensure!((bytes.len() as u64) <= MAX_STATE_BYTES, "the offsite state file is unreadable or unrecognized");
+
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow::anyhow!("the offsite state file is unreadable or unrecognized"))?;
+    let Some(map) = value.as_object() else {
+        anyhow::bail!("the offsite state file is unreadable or unrecognized");
+    };
+    ensure!(
+        !map.is_empty() && map.keys().all(|key| STATE_KEYS.contains(&key.as_str())),
+        "the offsite state file is unreadable or unrecognized"
+    );
+    let mut stored: StoredState<State> = serde_json::from_value(value)
+        .map_err(|_| anyhow::anyhow!("the offsite state file is unreadable or unrecognized"))?;
+    if stored.diagnostic_format != DIAGNOSTIC_FORMAT {
+        for run in [&mut stored.state.last_success, &mut stored.state.last_failure].into_iter().flatten() {
+            run.object = None;
+            run.reason = None;
+        }
+        stored.state.last_check_note = None;
+    }
+    let sha256 = s3::sha256_hex(&bytes);
+    Ok(Some(LoadedState {
+        state: stored.state,
+        origin: Some(StateOrigin { id, version: stored.state_version, sha256 }),
+    }))
+}
+
+fn open_state_readonly(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        Ok(open(path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?.into())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::open(path)
+    }
+}
+
+fn publish_state_no_replace(temporary: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        let parent = destination.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let parent_dir = rustix::fs::open(
+            parent,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?;
+        let src = temporary.file_name().ok_or_else(|| std::io::Error::other("missing temp name"))?;
+        let dst = destination.file_name().ok_or_else(|| std::io::Error::other("missing state name"))?;
+        rustix::fs::renameat_with(&parent_dir, src, &parent_dir, dst, rustix::fs::RenameFlags::NOREPLACE)
+            .map_err(std::io::Error::from)
+    }
+    #[cfg(windows)]
+    {
+        let src = winfs::path_text(temporary)?;
+        let dst = winfs::path_text(destination)?;
+        winsafe::MoveFileEx(src, Some(dst), winsafe::co::MOVEFILE::default())
+            .map_err(|error| std::io::Error::from_raw_os_error(error.raw() as i32))
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    {
+        std::fs::hard_link(temporary, destination)?;
+        let _ = std::fs::remove_file(temporary);
+        Ok(())
+    }
+}
+
+impl LoadedState {
+    /// Persist this state only if the destination is still absent (when loaded as missing) or
+    /// still holds the exact owned state file identity, content, and version that were read.
+    pub fn save(&self, cfg: &Config) -> anyhow::Result<()> {
+        let path = State::path(cfg);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let next_version = match &self.origin {
+            Some(expected) => {
+                let current = read_existing_state(&path)?
+                    .ok_or_else(|| anyhow::anyhow!("the offsite state file was removed or replaced"))?;
+                ensure!(
+                    current.origin.as_ref() == Some(expected),
+                    "the offsite state file changed before it could be updated"
+                );
+                expected.version.checked_add(1).context("offsite state version overflow")?
+            }
+            None => {
+                match path.symlink_metadata() {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Ok(_) => anyhow::bail!("the offsite state destination already exists"),
+                    Err(_) => anyhow::bail!("the offsite state file could not be inspected"),
+                }
+                1
+            }
+        };
+
+        let temporary = path.with_extension(format!("json.{:016x}.tmp", rand::random::<u64>()));
+        let mut file = nightly::create_private_file(&temporary)?;
+        let id =
+            nightly::EntryId::of_handle(&file).ok_or_else(|| anyhow::anyhow!("cannot identify the new state file"))?;
+        let result = (|| -> anyhow::Result<()> {
+            let stored =
+                StoredState { state: &self.state, diagnostic_format: DIAGNOSTIC_FORMAT, state_version: next_version };
+            file.write_all(&serde_json::to_vec_pretty(&stored)?)?;
+            file.sync_all()?;
+            drop(file);
+            ensure!(nightly::EntryId::at(&temporary) == Some(id), "the state temporary file was replaced");
+            match &self.origin {
+                Some(expected) => {
+                    let current = read_existing_state(&path)?
+                        .ok_or_else(|| anyhow::anyhow!("the offsite state file was removed or replaced"))?;
+                    ensure!(
+                        current.origin.as_ref() == Some(expected),
+                        "the offsite state file changed before it could be updated"
+                    );
+                    std::fs::rename(&temporary, &path)?;
+                }
+                None => {
+                    publish_state_no_replace(&temporary, &path)
+                        .map_err(|_| anyhow::anyhow!("the offsite state destination appeared before publication"))?;
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() && nightly::EntryId::at(&temporary) == Some(id) {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result
+    }
 }
 
 impl State {
@@ -103,48 +278,22 @@ impl State {
         cfg.server.data_dir.join("offsite-state.json")
     }
 
-    pub fn read(cfg: &Config) -> State {
-        let mut stored: StoredState<State> = std::fs::read(Self::path(cfg))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        if stored.diagnostic_format != DIAGNOSTIC_FORMAT {
-            for run in [&mut stored.state.last_success, &mut stored.state.last_failure].into_iter().flatten() {
-                run.object = None;
-                run.reason = None;
-            }
-            stored.state.last_check_note = None;
-        }
-        stored.state
+    /// Load the state file together with its identity/version token. A missing file returns an
+    /// empty state with no prior origin; an unreadable, non-regular, corrupted, or unrecognized
+    /// file returns an error rather than being silently treated as empty.
+    pub fn load(cfg: &Config) -> anyhow::Result<LoadedState> {
+        Ok(read_existing_state(&Self::path(cfg))?.unwrap_or_else(|| LoadedState { state: State::default(), origin: None }))
     }
 
-    /// Write through a temporary file and rename: a crash mid-write never leaves a broken state.
+    pub fn read(cfg: &Config) -> anyhow::Result<State> {
+        Ok(Self::load(cfg)?.state)
+    }
+
+    /// Write through a temporary file and rename: refuses to overwrite an unreadable, damaged, or
+    /// unrelated file at the destination.
     pub fn write(&self, cfg: &Config) -> anyhow::Result<()> {
-        let path = Self::path(cfg);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        match path.symlink_metadata() {
-            Ok(metadata) => ensure!(metadata.is_file(), "the offsite state destination is not a regular file"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        let temporary = path.with_extension(format!("json.{:016x}.tmp", rand::random::<u64>()));
-        let mut file = nightly::create_private_file(&temporary)?;
-        let id =
-            nightly::EntryId::of_handle(&file).ok_or_else(|| anyhow::anyhow!("cannot identify the new state file"))?;
-        let result = (|| -> anyhow::Result<()> {
-            let stored = StoredState { state: self, diagnostic_format: DIAGNOSTIC_FORMAT };
-            file.write_all(&serde_json::to_vec_pretty(&stored)?)?;
-            file.sync_all()?;
-            ensure!(nightly::EntryId::at(&temporary) == Some(id), "the state temporary file was replaced");
-            std::fs::rename(&temporary, &path)?;
-            Ok(())
-        })();
-        if result.is_err() && nightly::EntryId::at(&temporary) == Some(id) {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        result
+        let loaded = Self::load(cfg)?;
+        LoadedState { state: self.clone(), origin: loaded.origin }.save(cfg)
     }
 
     /// Note a success, keeping the failure history (a run after a failure clears nothing but the
@@ -164,13 +313,20 @@ impl State {
 /// worker, where a slow disk must not pause every other request.
 pub async fn health(cfg: &Config) -> serde_json::Value {
     let for_read = cfg.clone();
-    let state = tokio::task::spawn_blocking(move || {
+    let loaded = tokio::task::spawn_blocking(move || {
         nightly::note_health_job();
-        State::read(&for_read)
+        State::load(&for_read)
     })
-    .await
-    .unwrap_or_default();
-    health_from(cfg, &state)
+    .await;
+    match loaded {
+        Ok(Ok(loaded)) => health_from(cfg, &loaded.state),
+        _ => {
+            let mut value = health_from(cfg, &State::default());
+            value["last_check_ok"] = serde_json::json!(false);
+            value["last_check_note"] = serde_json::json!("the offsite state file is unreadable or unrecognized");
+            value
+        }
+    }
 }
 
 /// The health answer from state already read, for a caller on a blocking thread or a test.
@@ -324,7 +480,7 @@ mod tests {
         std::fs::create_dir(&root.0).unwrap();
         cfg.server.data_dir = root.0.clone();
         std::fs::write(State::path(&cfg), serde_json::to_vec(&state).unwrap()).unwrap();
-        let legacy = State::read(&cfg);
+        let legacy = State::read(&cfg).unwrap();
         assert_eq!(legacy.last_check_ok, Some(false));
         assert_eq!(legacy.last_success.as_ref().unwrap().at, 2);
         legacy.write(&cfg).unwrap();
@@ -344,8 +500,62 @@ mod tests {
         first.write(&cfg).unwrap();
         let second = State { last_check_ok: Some(false), ..State::default() };
         second.write(&cfg).unwrap();
-        assert_eq!(State::read(&cfg).last_check_ok, Some(false));
+        assert_eq!(State::read(&cfg).unwrap().last_check_ok, Some(false));
         assert_eq!(std::fs::read(&previous_temporary).unwrap(), b"someone else's file");
+    }
+
+    #[test]
+    fn state_writer_preserves_preexisting_unrelated_and_corrupted_files_at_final_name() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = Tree(target.join(format!("offsite-state-foreign-{:016x}", rand::random::<u64>())));
+        std::fs::create_dir(&root.0).unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = root.0.clone();
+
+        for (label, contents) in [
+            ("plain text", b"important operator notes".as_slice()),
+            ("corrupted json", b"{\"last_upload\":"),
+            ("unrelated json", br#"{"other_tool":"keep me"}"#),
+            ("empty object", b"{}"),
+        ] {
+            std::fs::write(State::path(&cfg), contents).unwrap();
+            assert!(State::read(&cfg).is_err(), "{label}: invalid state must not be silently treated as empty");
+            let err = State { last_check_ok: Some(true), ..State::default() }.write(&cfg);
+            assert!(err.is_err(), "{label}: writer must refuse to overwrite unrecognized/damaged state");
+            assert_eq!(
+                std::fs::read(State::path(&cfg)).unwrap(),
+                contents,
+                "{label}: preexisting file at final state path must survive untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn state_save_refuses_concurrent_replacement() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = Tree(target.join(format!("offsite-state-concurrent-{:016x}", rand::random::<u64>())));
+        std::fs::create_dir(&root.0).unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = root.0.clone();
+
+        // Case 1: loaded when missing, then another file appears before save.
+        let mut from_missing = State::load(&cfg).unwrap();
+        std::fs::write(State::path(&cfg), b"concurrent foreign file").unwrap();
+        from_missing.state.last_check_ok = Some(true);
+        assert!(from_missing.save(&cfg).is_err(), "must not overwrite a file that appeared after missing load");
+        assert_eq!(std::fs::read(State::path(&cfg)).unwrap(), b"concurrent foreign file");
+
+        // Case 2: two readers load v1; writer A updates to v2; writer B's stale save must fail.
+        std::fs::remove_file(State::path(&cfg)).unwrap();
+        State { last_check_at: Some(1), ..State::default() }.write(&cfg).unwrap();
+        let mut reader_a = State::load(&cfg).unwrap();
+        let mut reader_b = State::load(&cfg).unwrap();
+        reader_a.state.last_check_at = Some(2);
+        reader_a.save(&cfg).unwrap();
+
+        reader_b.state.last_check_at = Some(999);
+        assert!(reader_b.save(&cfg).is_err(), "stale reader must not overwrite a concurrent update");
+        assert_eq!(State::read(&cfg).unwrap().last_check_at, Some(2));
     }
 
     #[test]

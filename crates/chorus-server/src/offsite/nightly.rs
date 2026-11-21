@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::config::Config;
 use crate::offsite::s3::{S3, S3Error, hex};
-use crate::offsite::{Manifest, State, UploadRecord, Uploaded, crypto, object_keys, set};
+use crate::offsite::{LoadedState, Manifest, State, UploadRecord, Uploaded, crypto, object_keys, set};
 
 /// How many jobs have been moved off the async worker (a credential file read, a state read or
 /// write, a part hash, a health state read). Tests assert they rise; production only pays the
@@ -107,23 +107,23 @@ async fn credentials(offsite: &crate::config::Offsite) -> anyhow::Result<crate::
     .context("the credential file could not be read")??)
 }
 
-/// The saved state, read on a blocking thread.
-async fn read_state(cfg: &Config) -> State {
+/// The saved state, read on a blocking thread with its origin identity/version.
+async fn load_state(cfg: &Config) -> anyhow::Result<LoadedState> {
     let cfg = cfg.clone();
     tokio::task::spawn_blocking(move || {
         note_state_job();
-        State::read(&cfg)
+        State::load(&cfg)
     })
     .await
-    .unwrap_or_default()
+    .context("the offsite state file could not be read")?
 }
 
 /// The saved state, written (with its fsync) on a blocking thread.
-async fn write_state(cfg: &Config, state: State) {
+async fn save_state(cfg: &Config, loaded: LoadedState) {
     let cfg = cfg.clone();
     match tokio::task::spawn_blocking(move || {
         note_state_job();
-        state.write(&cfg)
+        loaded.save(&cfg)
     })
     .await
     {
@@ -463,7 +463,7 @@ pub async fn check_with_policy(cfg: &Config, object: Option<&str>, policy: Progr
     // older copy of the same bytes) can be made with the public recipient alone, so only the key,
     // size and hash this server wrote prove the bucket still holds *its* backup. Without a key the
     // record decides which object to read - never the bucket's newest listing.
-    let record = read_state(cfg).await.last_upload.with_context(|| match object {
+    let record = load_state(cfg).await?.state.last_upload.with_context(|| match object {
         Some(_) => "not the object this server uploaded: no upload is recorded".to_string(),
         None => "this server has not uploaded an offsite backup yet".to_string(),
     })?;
@@ -1038,7 +1038,14 @@ pub async fn run_nightly(cfg: &Config, snapshot: &Path) {
         return;
     }
     let started = crate::now_ms();
-    let mut state = read_state(cfg).await;
+    let mut loaded = match load_state(cfg).await {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            tracing::error!(error = %error, "offsite state file could not be read; preserving it");
+            crate::metrics::get().note_offsite_failure(started);
+            return;
+        }
+    };
     match upload(cfg, snapshot).await {
         Ok(uploaded) => {
             tracing::info!(
@@ -1046,7 +1053,7 @@ pub async fn run_nightly(cfg: &Config, snapshot: &Path) {
                 parts = uploaded.manifest.parts,
                 "offsite backup uploaded"
             );
-            state.success(
+            loaded.state.success(
                 started,
                 UploadRecord {
                     object: uploaded.object.clone(),
@@ -1062,11 +1069,11 @@ pub async fn run_nightly(cfg: &Config, snapshot: &Path) {
                 .downcast_ref::<S3Error>()
                 .map_or_else(|| "preparing or streaming the local snapshot failed".into(), ToString::to_string);
             tracing::error!(error = %reason, "offsite backup failed; the local backup is kept");
-            state.failure(started, None, reason);
+            loaded.state.failure(started, None, reason);
             crate::metrics::get().note_offsite_failure(started);
         }
     }
-    write_state(cfg, state).await;
+    save_state(cfg, loaded).await;
 }
 
 /// The monthly hook: check the object this server recorded uploading and record the result. Nothing
@@ -1078,33 +1085,43 @@ pub async fn run_check(cfg: &Config) {
         return;
     }
     let at = crate::now_ms();
-    let mut state = read_state(cfg).await;
-    let Some(record) = state.last_upload.clone() else {
+    let mut loaded = match load_state(cfg).await {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            tracing::error!(error = %error, "offsite state file could not be read; preserving it");
+            crate::metrics::get().note_offsite_check(at, false);
+            return;
+        }
+    };
+    let Some(record) = loaded.state.last_upload.clone() else {
         return;
     };
     match check(cfg, Some(&record.object)).await {
         Ok(found) => {
             tracing::info!("offsite check passed: {}", found.summary());
-            state.last_check_at = Some(at);
-            state.last_check_ok = Some(true);
-            state.last_check_note = Some(found.summary());
+            loaded.state.last_check_at = Some(at);
+            loaded.state.last_check_ok = Some(true);
+            loaded.state.last_check_note = Some(found.summary());
             crate::metrics::get().note_offsite_check(at, true);
         }
         Err(error) => {
             let reason = format!("{error:#}");
             tracing::error!(error = %reason, "offsite check failed; the next night tries again");
-            state.last_check_ok = Some(false);
-            state.last_check_note = Some(reason);
+            loaded.state.last_check_ok = Some(false);
+            loaded.state.last_check_note = Some(reason);
             crate::metrics::get().note_offsite_check(at, false);
         }
     }
-    write_state(cfg, state).await;
+    save_state(cfg, loaded).await;
 }
 
 /// Whether the monthly check is due, from the state file: never before a successful upload, and
 /// `check_days` after the last *completed* check (a failed one is retried the next night).
 pub async fn check_due(cfg: &Config, now: i64) -> bool {
-    let state = read_state(cfg).await;
+    let Ok(loaded) = load_state(cfg).await else {
+        return false;
+    };
+    let state = loaded.state;
     let days = cfg.offsite.check_days.max(1);
     match state.last_check_at {
         Some(at) => i128::from(now) - i128::from(at) >= i128::from(days) * 86_400_000,
