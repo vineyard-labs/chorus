@@ -1196,28 +1196,20 @@ fn walk_query_node(kind: &str, path: &Path, value: &Value, out: &mut Classified)
             "arg" => walk_query_node(kind, &at, child, out)?,
             "from" => {
                 let reference = child.as_object().ok_or_else(|| bad("from is not an object"))?;
-                for (part, inner) in reference {
-                    if !matches!(part.as_str(), "type" | "name") {
-                        return Err(bad(&format!("from does not take {part:?}")));
-                    }
-                    let part_at = at.child(part, Segment::Key(part.clone()));
-                    if !plain_at(kind, part_at.text(), PrefClass::default())
-                        && sealed_rule(kind, part_at.text(), PrefClass::default()).is_none()
-                    {
-                        return Err(format!("{kind}: no class for payload path {}", part_at.text()));
-                    }
-                    if (inner.is_object() || inner.is_array()) && !envelope::looks_sealed(inner) {
-                        return Err(bad(&format!("from.{part} is not a word")));
-                    }
-                    if sealed_rule(kind, part_at.text(), PrefClass::default()).is_some() {
-                        out.seal(part_at.text.clone(), part_at.segments.clone(), KeyRule::Audience("visibility"))?;
-                    } else {
-                        out.mark_plain(part_at.text.clone(), part_at.segments.clone())?;
-                    }
-                }
-                if !reference.get("type").is_some_and(|t| matches!(t.as_str(), Some("name" | "list"))) {
+                if !matches!(reference.get("type").and_then(Value::as_str), Some("name" | "list")) {
                     return Err(bad("from.type is not name or list"));
                 }
+                if !reference.get("name").is_some_and(|name| name.is_string() || envelope::looks_sealed(name)) {
+                    return Err(bad("from.name is not a word"));
+                }
+                if reference.len() != 2 {
+                    return Err(bad("from takes only type and name"));
+                }
+                mark_plain_at(kind, &at.child("type", Segment::Key("type".into())), out)?;
+                let name = at.child("name", Segment::Key("name".into()));
+                let rule = sealed_rule(kind, name.text(), PrefClass::default())
+                    .ok_or_else(|| format!("{kind}: no class for payload path {}", name.text()))?;
+                out.seal(name.text, name.segments, rule)?;
             }
             "at" => {
                 let reference = child.as_object().ok_or_else(|| bad("at is not an object"))?;
@@ -1235,10 +1227,10 @@ fn walk_query_node(kind: &str, path: &Path, value: &Value, out: &mut Classified)
                     out.mark_plain(part_at.text.clone(), part_at.segments.clone())?;
                 }
                 match reference.get("type").and_then(Value::as_str) {
-                    // `feed::TimeRef`: an age is a non-negative millisecond count, a date a string
+                    // `feed::TimeRef`: a signed millisecond count or a date in the query syntax.
                     Some("ago") => {
                         let ms = reference.get("ms").ok_or_else(|| bad("an age needs its ms"))?;
-                        if ms.as_u64().is_none() {
+                        if ms.as_i64().is_none() {
                             return Err(bad("at.ms is not a whole number of milliseconds"));
                         }
                         if reference.contains_key("date") {
@@ -1247,7 +1239,7 @@ fn walk_query_node(kind: &str, path: &Path, value: &Value, out: &mut Classified)
                     }
                     Some("date") => {
                         let date = reference.get("date").ok_or_else(|| bad("a date needs its date"))?;
-                        if !date.is_string() {
+                        if !date.as_str().is_some_and(crate::feed::is_date) {
                             return Err(bad("at.date is not a date"));
                         }
                         if reference.contains_key("ms") {
