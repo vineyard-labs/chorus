@@ -130,8 +130,8 @@ your members" (finding 6). Held, each because the fix would widen a resolver ans
   "a thread with a malformed list is hidden even under a visible parent", a shared-space thread)
   pins `may_speak = false` as the cross-language contract, and clients read it. Only the server
   write site reads D-155 there, and it does so only for a chat whose sole problem is the unreadable
-  list. Making core's `determined` space-aware (`malformed && limits`) changes that fixture and
-  widens what clients allow, so it needs the reviewer's or owner's call, not this lane's.
+  list. Treating malformed lists as indeterminate only in spaces where member lists have effect
+  would change that fixture and widen what clients allow.
 - **Finding 5a, `inseparable` ignores priority — HELD.** `inseparable_classes` unions every row
   whose merged effects say `inseparable: true` (`expand.rs`, `edges`), without §5.3 step 4's
   per-pair priority, so a higher-priority `inseparable: false` does not separate the pair. The only
