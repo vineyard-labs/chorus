@@ -101,6 +101,11 @@ export function wrapAd(what: string, to: string, context: Bytes): Bytes {
   return concat(utf8('chorus-wrap/1'), new Uint8Array([0]), lpText(what), lpText(to), lp(context));
 }
 
+/** An owned copy of a caller's bytes: what a public entry point works on across its awaits. */
+export function owned(bytes: Bytes): Bytes {
+  return new Uint8Array(bytes) as Bytes;
+}
+
 /** A symmetric wrap under a `wrap` key handle: `nonce ‖ AES-256-GCM(key, nonce, secret, wrap AD)`. */
 export async function wrapWith(
   key: CryptoKey,
@@ -111,8 +116,11 @@ export async function wrapWith(
   context: Bytes,
 ): Promise<Bytes> {
   nonce12(nonce);
+  // the frame repeats the nonce after the ciphertext completes, so it must be this call's own copy:
+  // a caller reusing its buffer in between would get a wrap that cannot be opened (F4 A2)
+  const iv = owned(nonce);
   const ad = wrapAd(what, to, context);
-  return concat(nonce, await aesSeal(key, nonce, secret, ad));
+  return concat(iv, await aesSeal(key, iv, secret, ad));
 }
 
 /** The secret of a symmetric wrap, as bytes: the caller decides what to do with it (§4.9). */
