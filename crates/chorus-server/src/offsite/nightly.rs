@@ -660,10 +660,10 @@ const STAGING: &str = "tree";
 
 /// File identity from the OS. Reparse points and symbolic links are never accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct EntryId(u64, u64);
+pub(super) struct EntryId(u64, u64);
 
 impl EntryId {
-    fn at(path: &Path) -> Option<Self> {
+    pub(super) fn at(path: &Path) -> Option<Self> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -674,7 +674,7 @@ impl EntryId {
         Self::of_handle(&open_entry(path).ok()?)
     }
 
-    fn of_handle(file: &File) -> Option<Self> {
+    pub(super) fn of_handle(file: &File) -> Option<Self> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -896,7 +896,7 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
 /// Create a file exclusively with owner-only mode where the platform has modes, and keep it open:
 /// the caller writes and reads through this handle (read+write, so decryption can rewind it), never
 /// through the path again.
-fn create_private_file(path: &Path) -> std::io::Result<File> {
+pub(super) fn create_private_file(path: &Path) -> std::io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create_new(true);
     #[cfg(unix)]

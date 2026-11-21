@@ -101,14 +101,26 @@ impl State {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let temporary = path.with_extension("json.tmp");
-        {
-            let mut file = std::fs::File::create(&temporary)?;
+        match path.symlink_metadata() {
+            Ok(metadata) => ensure!(metadata.is_file(), "the offsite state destination is not a regular file"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let temporary = path.with_extension(format!("json.{:016x}.tmp", rand::random::<u64>()));
+        let mut file = nightly::create_private_file(&temporary)?;
+        let id =
+            nightly::EntryId::of_handle(&file).ok_or_else(|| anyhow::anyhow!("cannot identify the new state file"))?;
+        let result = (|| -> anyhow::Result<()> {
             file.write_all(&serde_json::to_vec_pretty(self)?)?;
             file.sync_all()?;
+            ensure!(nightly::EntryId::at(&temporary) == Some(id), "the state temporary file was replaced");
+            std::fs::rename(&temporary, &path)?;
+            Ok(())
+        })();
+        if result.is_err() && nightly::EntryId::at(&temporary) == Some(id) {
+            let _ = std::fs::remove_file(&temporary);
         }
-        std::fs::rename(&temporary, &path)?;
-        Ok(())
+        result
     }
 
     /// Note a success, keeping the failure history (a run after a failure clears nothing but the
@@ -282,6 +294,23 @@ pub fn snapshot_dir(path: &Path) -> anyhow::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updating_state_never_uses_a_preexisting_temporary_file() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = Tree(target.join(format!("offsite-state-temp-{:016x}", rand::random::<u64>())));
+        std::fs::create_dir(&root.0).unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = root.0.clone();
+        let previous_temporary = State::path(&cfg).with_extension("json.tmp");
+        std::fs::write(&previous_temporary, b"someone else's file").unwrap();
+        let first = State { last_check_ok: Some(true), ..State::default() };
+        first.write(&cfg).unwrap();
+        let second = State { last_check_ok: Some(false), ..State::default() };
+        second.write(&cfg).unwrap();
+        assert_eq!(State::read(&cfg).last_check_ok, Some(false));
+        assert_eq!(std::fs::read(&previous_temporary).unwrap(), b"someone else's file");
+    }
 
     #[test]
     fn a_manifest_parse_error_never_echoes_a_value() {
