@@ -15,6 +15,7 @@ import {
   canonicalSpki,
   ecdhX,
   deriveAesHandle,
+  ECIES_LABEL,
   importExchangePublic,
   importPointEcdh,
   importSigningPublic,
@@ -179,7 +180,7 @@ async function eciesKey(
   let x: Bytes | undefined;
   try {
     x = await ecdhX(privateKey, publicKey);
-    return await deriveAesHandle('content', x, 'chorus/v1/ecies', [usage], salt);
+    return await deriveAesHandle('content', x, ECIES_LABEL, [usage], salt);
   } finally {
     clearBytes(salt, x);
   }

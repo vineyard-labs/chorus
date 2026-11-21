@@ -17,7 +17,11 @@ import { SealError } from './errors';
 import { aesHandle, isAesKey, isHandleOf, keyOf } from './handles';
 import type { ContentHandle, KeyPurpose, PurposeHandle, SealHandle, WrapHandle } from './handles';
 
-/** The labels of §4.9: no others exist, and none is a prefix of another. */
+/**
+ * The saltless labels of §4.9, the ones `seal_hkdf` takes (core's `Label::ALL`). ECIES's label is
+ * not among them: it derives with the salt `E ‖ Q` and has an entry point of its own, so a caller
+ * asking for it here is `unknown_label`, as core answers (lbf4 H2).
+ */
 export const HKDF_LABELS = [
   'chorus/v1/seal',
   'chorus/v1/wrap',
@@ -25,7 +29,6 @@ export const HKDF_LABELS = [
   'chorus/v1/account-private',
   'chorus/v1/keyring',
   'chorus/v1/account-mac',
-  'chorus/v1/ecies',
   'chorus/v1/link',
   'chorus/v1/recovery-code',
   'chorus/v1/approve',
@@ -35,6 +38,9 @@ export const HKDF_LABELS = [
 ] as const;
 
 export type HkdfLabel = (typeof HKDF_LABELS)[number];
+
+/** ECIES's HKDF label (§4.9), used only with its salt `E ‖ Q` and never through [`parseLabel`]. */
+export const ECIES_LABEL = 'chorus/v1/ecies' as const;
 
 const LABELS = new Set<string>(HKDF_LABELS);
 
@@ -49,7 +55,7 @@ export function parseLabel(label: string): HkdfLabel {
  * document entry names (`ephemeral ‖ recipient`), everything else leaves it empty. The input is
  * raw bytes by nature: it is the secret being *derived from*, not a key being used.
  */
-export async function hkdf(input: Bytes, label: HkdfLabel, salt: Bytes = new Uint8Array(0)): Promise<Bytes> {
+export async function hkdf(input: Bytes, label: HkdfLabel | typeof ECIES_LABEL, salt: Bytes = new Uint8Array(0)): Promise<Bytes> {
   const saltBytes = copy(salt);
   try {
     // WebCrypto captures the IKM during importKey. The salt is used after import finishes.
@@ -69,7 +75,7 @@ export async function hkdf(input: Bytes, label: HkdfLabel, salt: Bytes = new Uin
  * its array meanwhile must not change what the key may do.
  */
 export async function deriveAesHandle<P extends KeyPurpose>(
-  purpose: P, input: Bytes, label: HkdfLabel, usages: readonly KeyUsage[], salt?: Bytes,
+  purpose: P, input: Bytes, label: HkdfLabel | typeof ECIES_LABEL, usages: readonly KeyUsage[], salt?: Bytes,
 ): Promise<PurposeHandle<P>> {
   const wanted: KeyUsage[] = [];
   for (let i = 0, n = usages.length; i < n; i++) wanted.push(usages[i]);

@@ -1,0 +1,12 @@
+{
+  "args": [
+    "ERERERERERERERERERERERERERERERERERERERERERE",
+    "chorus/v1/ecies"
+  ],
+  "description": "the ECIES label is not one the saltless HKDF entry point takes: ECIES derives with the salt E || Q (4.9), so seal_hkdf refuses it as unknown_label",
+  "expect": {
+    "error": true,
+    "message": "unknown_label"
+  },
+  "fn": "seal_hkdf"
+}
