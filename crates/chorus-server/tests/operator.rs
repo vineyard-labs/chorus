@@ -961,6 +961,162 @@ async fn existence_oracle_table_is_byte_identical_for_absent_and_private_blobs()
     }
 }
 
+/// R4 Hyd-2: HEAD must recover a crashed verified rename (honouring lowered quotas without
+/// dropping the row/record), and neither HEAD nor drop_upload may orphan `blob_promotion` into a
+/// permanent cross-account 409 lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn head_recovers_crashed_promotion_and_never_orphans_lock() {
+    let client = reqwest::Client::new();
+
+    // 1. Post-rename crash state: `dest` on disk, `blob_upload(received=len)`, `blob_promotion(alice)`, no part.
+    let s = Server::new(quota_config(0)).await;
+    let bytes = content(4096);
+    let h1 = hash(&bytes);
+    let dest = s.state.cfg.blob_dir().join(&h1[..2]).join(&h1[2..4]).join(&h1);
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    std::fs::write(&dest, &bytes).unwrap();
+    {
+        let c = s.conn();
+        c.execute(
+            "INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,'alice',?2,'application/octet-stream',0)",
+            params![h1, bytes.len() as i64],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+             VALUES (?1,'alice',?2,'application/octet-stream',?2,0)",
+            params![h1, bytes.len() as i64],
+        )
+        .unwrap();
+        accounts::set_quota(&c, ALICE, Some(1024), chorus_server::now_ms()).unwrap();
+    }
+    // Over lowered quota: HEAD must return 507 and keep row, promotion record, and dest for retry.
+    let over = client.head(format!("{}/blobs/{h1}", s.base)).bearer_auth(ALICE_TOKEN).send().await.unwrap();
+    assert_eq!(over.status(), 507, "HEAD recovery must honour a lowered quota");
+    {
+        let c = s.conn();
+        let up: i64 = c.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&h1], |r| r.get(0)).unwrap();
+        let promo: i64 =
+            c.query_row("SELECT count(*) FROM blob_promotion WHERE hash = ?1", [&h1], |r| r.get(0)).unwrap();
+        assert_eq!((up, promo), (1, 1), "refused HEAD keeps upload row and promotion record");
+    }
+    assert!(dest.exists(), "verified dest stays on disk");
+
+    // Quota raised: HEAD recovers the promotion (200 + Content-Length), and Bob can then upload/prove it (201).
+    accounts::set_quota(&s.conn(), ALICE, Some(16 * 1024), chorus_server::now_ms()).unwrap();
+    let ok = client.head(format!("{}/blobs/{h1}", s.base)).bearer_auth(ALICE_TOKEN).send().await.unwrap();
+    assert_eq!(ok.status(), 200, "HEAD must recover Alice's crashed promotion");
+    assert_eq!(
+        ok.headers().get("content-length").and_then(|v| v.to_str().ok()),
+        Some(bytes.len().to_string().as_str())
+    );
+    let bob_put = upload(&client, &s.base, BOB_TOKEN, &bytes).await;
+    assert_eq!(bob_put.status(), 201, "Bob must not hit 409 after Alice's HEAD: {}", bob_put.text().await.unwrap());
+
+    // 2. Unrecovered stale row with an existing promotion record (neither part nor dest on disk):
+    //    HEAD drops both `blob_upload` and `blob_promotion`, so Bob can upload freely.
+    let stale_bytes = content(1024);
+    let h_stale = hash(&stale_bytes);
+    {
+        let c = s.conn();
+        c.execute(
+            "INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,'alice',?2,'application/octet-stream',0)",
+            params![h_stale, stale_bytes.len() as i64],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+             VALUES (?1,'alice',?2,'application/octet-stream',?2,0)",
+            params![h_stale, stale_bytes.len() as i64],
+        )
+        .unwrap();
+    }
+    let stale_head = client.head(format!("{}/blobs/{h_stale}", s.base)).bearer_auth(ALICE_TOKEN).send().await.unwrap();
+    assert_eq!(stale_head.status(), 404);
+    let bob_stale = upload(&client, &s.base, BOB_TOKEN, &stale_bytes).await;
+    assert_eq!(
+        bob_stale.status(),
+        201,
+        "Bob must not hit 409 after stale HEAD cleanup: {}",
+        bob_stale.text().await.unwrap()
+    );
+    s.state.shutdown();
+
+    // 3. Pre-0030 upload with received=len and a corrupt `<h2>.part` on disk: migrating through
+    //    0030+0032 creates `blob_promotion(h2, 'alice')`. Alice's HEAD hashes `<h2>.part`, calls
+    //    `drop_upload` on mismatch, and MUST also clear `blob_promotion` so Bob's valid PUT gets 201.
+    let dir = TempDir::new("chorus-hyd2-legacy");
+    let mut cfg = quota_config(0);
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.security.webhook_targets = Some(WebhookTargets::Any);
+    let h2_bytes = content(2048);
+    let h2 = hash(&h2_bytes);
+    let now = chorus_server::now_ms();
+    let mut conn = db::open(&cfg.db_path()).unwrap();
+    let upto = db::MIGRATIONS.iter().position(|(n, _)| *n == "0029_operator_powers").unwrap();
+    for (i, (_, sql)) in db::MIGRATIONS.iter().enumerate().take(upto + 1) {
+        conn.execute_batch(sql).unwrap();
+        db::set_meta(&conn, "schema_version", &(i + 1).to_string()).unwrap();
+    }
+    db::set_meta(&conn, "instance_id", "hyd2-legacy-test").unwrap();
+    for (id, token) in [(ALICE, ALICE_TOKEN), (BOB, BOB_TOKEN)] {
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person',?1,?2)", params![id, now])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at)
+             VALUES (?1,?2,?1,?1,'cli','test',?3)",
+            params![format!("{id}-device"), id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session(token_hash,device_id,created_at,expires_at) VALUES (?1,?2,?3,?4)",
+            params![auth::hash(token), format!("{id}-device"), now, now + 86_400_000],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+         VALUES (?1,?2,'application/octet-stream',?3,'alice',?2,0)",
+        params![h2, h2_bytes.len() as i64, now],
+    )
+    .unwrap();
+    let legacy_part = cfg.blob_dir().join(&h2[..2]).join(&h2[2..4]).join(format!("{h2}.part"));
+    std::fs::create_dir_all(legacy_part.parent().unwrap()).unwrap();
+    std::fs::write(&legacy_part, vec![0xEEu8; h2_bytes.len()]).unwrap();
+    db::migrate(&mut conn).unwrap();
+    let promo_before: i64 = conn
+        .query_row("SELECT count(*) FROM blob_promotion WHERE hash = ?1 AND account_id = 'alice'", [&h2], |r| r.get(0))
+        .unwrap();
+    assert_eq!(promo_before, 1, "0032 seeded blob_promotion for legacy full-received upload");
+
+    let state = app::Shared::new(conn, cfg).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    let router = app::router(state.clone());
+    let serving = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let alice_head = client.head(format!("{base}/blobs/{h2}")).bearer_auth(ALICE_TOKEN).send().await.unwrap();
+    assert_eq!(alice_head.status(), 404, "corrupt legacy part is dropped on HEAD");
+    {
+        let c = state.db.write(chorus_server::metrics::Class::Other);
+        let up: i64 = c.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&h2], |r| r.get(0)).unwrap();
+        let promo: i64 =
+            c.query_row("SELECT count(*) FROM blob_promotion WHERE hash = ?1", [&h2], |r| r.get(0)).unwrap();
+        assert_eq!((up, promo), (0, 0), "drop_upload cleared both blob_upload and blob_promotion");
+    }
+    let bob_valid = upload(&client, &base, BOB_TOKEN, &h2_bytes).await;
+    assert_eq!(
+        bob_valid.status(),
+        201,
+        "Bob must succeed 201 after Alice's corrupt legacy part was dropped: {}",
+        bob_valid.text().await.unwrap()
+    );
+    state.shutdown();
+    serving.abort();
+}
+
 /// Sol-1 / GLM-1: a crash between the verified rename and the `blob` row leaves the file in place
 /// with no row. Only the account that recorded the rename may finish it; another account's stale
 /// row must not adopt a file whose bytes it never sent, in a retry or in the expiry sweep.
