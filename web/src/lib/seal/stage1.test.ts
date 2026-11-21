@@ -554,6 +554,13 @@ describe('a root signature refuses before its keys are decoded', () => {
     ).toBe('bad_input');
   });
 
+  it('decodes the pinned key before it reads the account, as core does (lbf4 H5)', async () => {
+    const bad = { account: 5 as unknown as string, sign_spki: '!' };
+    expect(await codeOfAsync(() => sealFingerprint(bad))).toBe('bad_base64');
+    // a key that decodes but is not canonical is still judged after the account is known to be text
+    expect(await codeOfAsync(() => sealFingerprint({ ...bad, sign_spki: COMPRESSED_X1 }))).toBe('bad_input');
+  });
+
   it('the exchange key is judged before the signing key\'s text is decoded', async () => {
     // a compressed exchange key and a malformed signing-key text: bad_point, not bad_base64
     expect(

@@ -177,10 +177,12 @@ function group4(s: string): string {
 
 /** `"chorus-fingerprint/1" 0x00 lp(account id) lp(SPKI(G))`, hashed by SHA-512 (§4.7). */
 export async function sealFingerprint(o: { account: string; sign_spki: string }): Promise<string[]> {
+  // core's order (`api::seal_fingerprint`): the key's text is decoded, then the account is read as
+  // text, then `root::fingerprint` judges the key (a compressed one is `bad_point` whatever the
+  // account's length) before the account's length (lbf4 H5)
+  const raw = unb64(o.sign_spki);
   checkText(o.account);
-  // the pinned key first, as `root::fingerprint` has it: a compressed key is `bad_point` whatever
-  // the account's length
-  const sign = canonicalSpki(unb64(o.sign_spki));
+  const sign = canonicalSpki(raw);
   const input = concat(utf8('chorus-fingerprint/1'), u8(0), lpText(o.account), lp(sign));
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-512', input));
   const out: string[] = [];

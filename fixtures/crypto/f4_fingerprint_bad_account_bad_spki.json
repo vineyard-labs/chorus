@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"account\":5,\"sign_spki\":\"!\"}"
+  ],
+  "description": "The pinned key's text is decoded before the account is read.",
+  "expect": {
+    "error": true,
+    "message": "bad_base64"
+  },
+  "fn": "seal_fingerprint"
+}

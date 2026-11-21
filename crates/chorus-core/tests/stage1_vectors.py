@@ -1025,6 +1025,9 @@ def stage0_cases():
          "The approve key's code is judged by length before its alphabet.", error("bad_length")),
         ("b64len_device_mac_check_tag", "seal_device_mac_check", [js(dict(DEVICE, kmac=key, tag="!!"))],
          "A tag's length is judged before its alphabet.", error("bad_length")),
+        # lbf4 H5: the fingerprint decodes the pinned key before it reads the account
+        ("fingerprint_bad_account_bad_spki", "seal_fingerprint", [js({"account": 5, "sign_spki": "!"})],
+         "The pinned key's text is decoded before the account is read.", error("bad_base64")),
         ("ad_long_coordinate_bad_bound", "seal_ad",
          [obj(scope="x" * 65536, table="message", row="m1", path="text", bound=[["attachment", True]])],
          "Bound values are read before writing the coordinate lengths.", error("bad_input")),

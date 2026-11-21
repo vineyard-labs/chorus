@@ -11,7 +11,7 @@ import { openKeyring } from './keyring';
 import { readKey } from './keyring-read';
 import { importSecret, open as openPage, seal as sealValue, sealMulti } from './index';
 import type { SealKey } from './keys';
-import { buildAd, open, openK, openW, parseEnvelope, unwrap, SwError } from './sw';
+import { buildAd, open, openK, openW, parseEnvelope, swFixtureApi, unwrap, SwError } from './sw';
 import type { SwHeldKey } from './sw';
 
 const utf8 = (s: string) => new TextEncoder().encode(s);
@@ -325,4 +325,27 @@ it('refuses associated data or a context that is not bytes, as the page and core
   const error = await openW(wEnvelope, [held], detached).catch((e: unknown) => e);
   expect(error).toBeInstanceOf(SwError);
   expect((error as SwError).code).toBe('bad_input');
+});
+
+it('refuses a non-string base64url argument and a missing AD input as bad_input (lbf4 H5)', async () => {
+  const error = (run: () => unknown) => {
+    try {
+      run();
+    } catch (e) {
+      return e;
+    }
+    return undefined;
+  };
+  for (const input of [null, undefined, 5]) {
+    const e = error(() => buildAd(input as never));
+    expect(e).toBeInstanceOf(SwError);
+    expect((e as SwError).code).toBe('bad_input');
+  }
+  const key = 'ERERERERERERERERERERERERERERERERERERERERERE';
+  const held = await importSecret(new Uint8Array(32).fill(0x11));
+  const envelope = await sealValue({ key: held, nonce: new Uint8Array(12).fill(0xa1), ad: new Uint8Array(0), value: 'x' });
+  expect(await swFixtureApi.open(envelope, [key], '')).toBe('x');
+  for (const ad of [123, null]) {
+    expect(await codeOfAsync(() => swFixtureApi.open(envelope, [key], ad as never))).toBe('bad_input');
+  }
 });

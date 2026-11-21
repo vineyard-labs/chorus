@@ -70,6 +70,8 @@ function b64url(bytes: Bytes): string {
 }
 
 function unb64url(text: string): Bytes {
+  // a non-string is no text: `(123).length` would decode as empty bytes (lbf4 H5)
+  if (typeof text !== 'string') throw new SwError('bad_input');
   // checked whole before anything is written, so a refusal leaves no decoded bytes behind
   const n = text.length;
   if (n % 4 === 1) throw new SwError('bad_base64');
@@ -185,6 +187,7 @@ export interface SwAdInput {
 
 /** `AD = "chorus-seal/1" 0x00 lp(scope) lp(table) lp(row) lp(path) u16be(m) ‖ (lp(name) lp(value))×m`. */
 export function buildAd(input: SwAdInput): Bytes {
+  if (input === null || typeof input !== 'object') throw new SwError('bad_input');
   const coordinates = [input.scope, input.table, input.row, input.path].map(swText);
   const bound = input.bound ?? [];
   if (!Array.isArray(bound)) throw new SwError('bad_input');
