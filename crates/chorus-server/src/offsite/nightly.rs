@@ -609,8 +609,8 @@ pub async fn restore_named_with_policy(
         "invalid restore scratch suffix"
     );
     let name = std::ffi::OsString::from(format!("chorus-offsite-{suffix}"));
-    let mut scratch = Scratch::acquire(&parent, &name)
-        .map_err(|_| anyhow::anyhow!("the restore scratch directory is not free"))?;
+    let mut scratch =
+        Scratch::acquire(&parent, &name).map_err(|_| anyhow::anyhow!("the restore scratch directory is not free"))?;
     ensure!(scratch.unchanged(), "the restore scratch directory was replaced");
     let ciphertext_path = scratch.path.join(CIPHERTEXT);
     let mut ciphertext = create_private_file(&ciphertext_path)

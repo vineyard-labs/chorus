@@ -138,10 +138,7 @@ impl Offsite {
     /// given, and the health answer must never echo a URL's secrets.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(self.part_bytes >= 5 * 1024 * 1024, "offsite.part_bytes must be at least 5 MiB");
-        anyhow::ensure!(
-            self.part_bytes.is_multiple_of(64 * 1024),
-            "offsite.part_bytes must be a multiple of 64 KiB"
-        );
+        anyhow::ensure!(self.part_bytes.is_multiple_of(64 * 1024), "offsite.part_bytes must be a multiple of 64 KiB");
         if !self.endpoint.trim().is_empty() {
             let url = reqwest::Url::parse(self.endpoint.trim())
                 .map_err(|_| anyhow::anyhow!("offsite.endpoint is not a valid URL"))?;
@@ -280,7 +277,8 @@ impl Config {
         if !path.exists() {
             return Ok(Config::default());
         }
-        let text = std::fs::read_to_string(path).map_err(|_| anyhow::anyhow!("could not read the configuration file"))?;
+        let text =
+            std::fs::read_to_string(path).map_err(|_| anyhow::anyhow!("could not read the configuration file"))?;
         let mut cfg: Config = toml::from_str(&text).map_err(|error| match error.span() {
             Some(span) => {
                 let (line, column) = toml_line_col(&text, span.start);

@@ -428,13 +428,7 @@ mod tests {
             u64::MAX
         ))
         .unwrap();
-        let set = Set {
-            directory,
-            manifest,
-            blobs: PathBuf::new(),
-            manifest_bytes: 0,
-            manifest_sha256: String::new(),
-        };
+        let set = Set { directory, manifest, blobs: PathBuf::new(), manifest_bytes: 0, manifest_sha256: String::new() };
         assert!(set.totals().is_err());
     }
 
@@ -673,25 +667,16 @@ mod tests {
         std::fs::create_dir_all(&snapshot).unwrap();
         std::fs::write(snapshot.join("chorus.db"), b"db").unwrap();
         let manifest_path = snapshot.join("manifest.json");
-        std::fs::write(
-            &manifest_path,
-            "{\"format\":1,\"created_at_ms\":0,\"database_sha256\":\"x\",\"blobs\":[]}",
-        )
-        .unwrap();
+        std::fs::write(&manifest_path, "{\"format\":1,\"created_at_ms\":0,\"database_sha256\":\"x\",\"blobs\":[]}")
+            .unwrap();
         let set = Set::open(&snapshot).unwrap();
         // Same length, different content, then different length: both must be rejected.
-        std::fs::write(
-            &manifest_path,
-            "{\"format\":2,\"created_at_ms\":0,\"database_sha256\":\"x\",\"blobs\":[]}",
-        )
-        .unwrap();
+        std::fs::write(&manifest_path, "{\"format\":2,\"created_at_ms\":0,\"database_sha256\":\"x\",\"blobs\":[]}")
+            .unwrap();
         let mut tar = Vec::new();
         assert!(write_tar(&set, &mut tar).is_err());
-        std::fs::write(
-            &manifest_path,
-            "{\"format\":1,\"created_at_ms\":0,\"database_sha256\":\"x\",\"blobs\":[]}   ",
-        )
-        .unwrap();
+        std::fs::write(&manifest_path, "{\"format\":1,\"created_at_ms\":0,\"database_sha256\":\"x\",\"blobs\":[]}   ")
+            .unwrap();
         tar.clear();
         assert!(write_tar(&set, &mut tar).is_err());
     }
@@ -783,10 +768,7 @@ mod tests {
         )
         .unwrap();
         let set = Set::open(&snap).unwrap();
-        let entries_err = format!(
-            "{:#}",
-            set.entries().find_map(Result::err).expect("missing blob should error")
-        );
+        let entries_err = format!("{:#}", set.entries().find_map(Result::err).expect("missing blob should error"));
         assert!(!entries_err.contains(&hash), "Set::entries error leaked blob hash: {entries_err}");
         assert!(!entries_err.contains(marker), "Set::entries error leaked path marker: {entries_err}");
     }

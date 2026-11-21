@@ -136,7 +136,8 @@ fn read_existing_state(path: &Path) -> anyhow::Result<Option<LoadedState>> {
     ensure!(metadata.is_file(), "the offsite state destination is not a regular file");
     ensure!(metadata.len() <= MAX_STATE_BYTES, "the offsite state file is unreadable or unrecognized");
 
-    let mut file = open_state_readonly(path).map_err(|_| anyhow::anyhow!("the offsite state file could not be read"))?;
+    let mut file =
+        open_state_readonly(path).map_err(|_| anyhow::anyhow!("the offsite state file could not be read"))?;
     let id = nightly::EntryId::of_handle(&file)
         .ok_or_else(|| anyhow::anyhow!("the offsite state destination is not a regular file"))?;
     let mut bytes = Vec::new();
@@ -282,7 +283,8 @@ impl State {
     /// empty state with no prior origin; an unreadable, non-regular, corrupted, or unrecognized
     /// file returns an error rather than being silently treated as empty.
     pub fn load(cfg: &Config) -> anyhow::Result<LoadedState> {
-        Ok(read_existing_state(&Self::path(cfg))?.unwrap_or_else(|| LoadedState { state: State::default(), origin: None }))
+        Ok(read_existing_state(&Self::path(cfg))?
+            .unwrap_or_else(|| LoadedState { state: State::default(), origin: None }))
     }
 
     pub fn read(cfg: &Config) -> anyhow::Result<State> {

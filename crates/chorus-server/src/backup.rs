@@ -545,9 +545,9 @@ pub async fn run_local_nightly_step(cfg: &Config) -> Option<PathBuf> {
         let (stamp, time) = local_stamp()?;
         let date = &stamp[..8];
         if time >= task_cfg.backup.time
-            && !snapshots(&task_cfg.backup_dir())?.iter().any(|p| {
-                p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("chorus-{date}")))
-            })
+            && !snapshots(&task_cfg.backup_dir())?
+                .iter()
+                .any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("chorus-{date}"))))
         {
             let snapshot = create(&task_cfg, None)?;
             rotate(&task_cfg)?;

@@ -2465,9 +2465,7 @@ async fn both_restore_steps_keep_plaintext_private_under_a_readable_parent() {
             panic!("no user sid");
         };
         let sid = winsafe::ConvertSidToStringSid(user.User.Sid().unwrap()).unwrap();
-        let acl = format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FR;;;AU)")
-            .parse::<LocalBox<SecurityDescriptor>>()
-            .unwrap();
+        let acl = format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FR;;;AU)").parse::<LocalBox<SecurityDescriptor>>().unwrap();
         SetNamedSecurityInfo(
             parent.0.as_os_str(),
             SeObjectType::SE_FILE_OBJECT,
@@ -2500,9 +2498,8 @@ async fn both_restore_steps_keep_plaintext_private_under_a_readable_parent() {
         let readable_by_au = |path: &std::path::Path| {
             let sid: LocalBox<Sid> = "AU".parse().unwrap();
             let trustees: Trustee = sid.as_ref().into();
-            let sd =
-                GetNamedSecurityInfo(path.as_os_str(), SeObjectType::SE_FILE_OBJECT, SecurityInformation::Dacl)
-                    .unwrap();
+            let sd = GetNamedSecurityInfo(path.as_os_str(), SeObjectType::SE_FILE_OBJECT, SecurityInformation::Dacl)
+                .unwrap();
             sd.dacl().unwrap().effective_rights(&trustees).unwrap().contains(AccessRights::Bit0)
         };
         assert!(readable_by_au(&parent.0));
