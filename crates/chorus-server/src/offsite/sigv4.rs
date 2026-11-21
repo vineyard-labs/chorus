@@ -63,7 +63,7 @@ impl Credentials {
 impl std::fmt::Debug for Credentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Credentials")
-            .field("access_key", &self.access_key)
+            .field("access_key", &"<redacted>")
             .field("secret_key", &"<redacted>")
             .field("session_token", &self.session_token.as_ref().map(|_| "<redacted>"))
             .finish()
@@ -119,13 +119,8 @@ impl std::fmt::Debug for Signed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Signed")
             .field("authorization", &format!("{ALGORITHM} <redacted>"))
-            .field("path", &self.path)
-            .field("query", &self.query)
-            .field("headers", &self.headers.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>())
-            .field("canonical_request", &"<redacted>")
-            .field("string_to_sign", &self.string_to_sign)
-            .field("signature", &self.signature)
-            .finish()
+            .field("signed_header_count", &self.headers.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -575,10 +570,21 @@ mod tests {
     }
 
     #[test]
+    fn debug_output_omits_request_routing_values_and_access_key() {
+        let marker = "synthetic-signed-routing-marker";
+        let query = [("uploadId".into(), marker.into())];
+        let path = format!("/{marker}.age");
+        let creds = Credentials::new(marker, "test-secret", None);
+        let signed = sign(&simple(&query, &[], &path, Payload::Bytes(b"")), &creds, "us-east-1", "s3").unwrap();
+        assert!(!format!("{creds:?}").contains(marker));
+        assert!(!format!("{signed:?}").contains(marker));
+    }
+
+    #[test]
     fn authorization_inputs_cannot_contain_line_breaks() {
         let input = simple(&[], &[], "/k", Payload::Bytes(b""));
         for newline in ["\r", "\n"] {
-            let account = Credentials::new(&format!("access{newline}key"), "test-secret", None);
+            let account = Credentials::new(format!("access{newline}key"), "test-secret", None);
             assert_eq!(sign(&input, &account, "us-east-1", "s3").unwrap_err(), SigError::BadHeaderValue);
             assert_eq!(
                 sign(&input, &creds(), &format!("us{newline}east-1"), "s3").unwrap_err(),
