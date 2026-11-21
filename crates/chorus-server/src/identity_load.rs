@@ -99,6 +99,17 @@ pub fn has_exclusions(conn: &Connection, account: &str) -> anyhow::Result<bool> 
     Ok(conn.prepare_cached(HAS_EXCLUSIONS)?.query_row(params![account], |r| r.get(0))?)
 }
 
+/// The shared write shortcut still needs a live channel chain. An unprojected target is an
+/// early reference; a projected one must lead to a live non-thread channel in the same space.
+pub fn shared_write_target_available(
+    conn: &Connection,
+    account: &str,
+    space: &str,
+    channel: &str,
+) -> rusqlite::Result<bool> {
+    conn.prepare_cached(SHARED_WRITE_TARGET)?.query_row(params![account, space, channel], |r| r.get(0))
+}
+
 /// Build the resolver's inputs for `account` at `at` from today's tables. Read-only.
 pub fn load(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Loaded> {
     LOADS.with(|n| n.set(n.get() + 1));
@@ -343,6 +354,20 @@ const PREFS: &str = "SELECT key, value, hlc FROM pref WHERE account_id = ?1 AND 
 const HAS_EXCLUSIONS: &str = "SELECT EXISTS (SELECT 1 FROM pref WHERE account_id = ?1 AND device_id = ''
         AND key >= 'chat_exclude:' AND key < 'chat_exclude;')";
 
+/// Each hop is a primary-key lookup. UNION visits each channel once, even in a cycle.
+const SHARED_WRITE_TARGET: &str = "WITH RECURSIVE chain(id, kind, parent_message_id) AS (
+    SELECT c.id, coalesce(c.kind, 'text'), c.parent_message_id
+    FROM channel c JOIN space s ON s.id = c.space_id
+    WHERE c.id = ?3 AND s.id = ?2 AND s.deleted_at IS NULL
+      AND c.deleted_at IS NULL AND c.archived_at IS NULL
+      AND EXISTS (SELECT 1 FROM scope_access WHERE account_id = ?1 AND scope = 'space:' || ?2)
+    UNION
+    SELECT c.id, coalesce(c.kind, 'text'), c.parent_message_id
+    FROM chain JOIN message m ON m.id = chain.parent_message_id JOIN channel c ON c.id = m.channel_id
+    WHERE chain.kind = 'thread' AND c.space_id = ?2 AND c.deleted_at IS NULL AND c.archived_at IS NULL
+) SELECT NOT EXISTS (SELECT 1 FROM channel WHERE id = ?3)
+     OR EXISTS (SELECT 1 FROM chain WHERE kind <> 'thread')";
+
 /// The account's own spaces come from `scope_access` (primary key `(account_id, scope)`).
 const CHANNELS: &str = "SELECT c.id, c.kind, s.kind, c.member_ids, c.parent_message_id,
         c.archived_at IS NOT NULL, c.deleted_at IS NOT NULL
@@ -373,6 +398,7 @@ pub const STATEMENTS: &[(&str, &str)] = &[
     ("states", STATES),
     ("prefs", PREFS),
     ("has exclusions", HAS_EXCLUSIONS),
+    ("shared write target", SHARED_WRITE_TARGET),
     ("channels", CHANNELS),
     ("thread parent", THREAD_PARENT),
     ("legacy front", LEGACY_FRONT),

@@ -278,3 +278,34 @@ fn empty_authors_cannot_write_into_a_closed_or_kept_dm_chat() {
     assert!(send(&w, &b, &chat).is_some(), "an archived DM refuses an empty author list");
     assert!(perms::write_denied(&w.c, &a, &edit).unwrap().is_some(), "an archived DM refuses a body-only edit");
 }
+
+#[test]
+fn shared_write_answers_do_not_depend_on_unrelated_exclusions() {
+    for damage in ["missing parent", "deleted space"] {
+        let mut w = World::new();
+        let a = w.account("system", "a");
+        let kai = w.member(&a, "Kai");
+        let june = w.member(&a, "June");
+        let space = w.space(&a, "shared", "Shared");
+        let room = w.channel(&a, &space, "text", "room", json!({}));
+        let other = w.channel(&a, &space, "text", "other", json!({}));
+        let parent = w.say(&a, &space, &room, &[&june], "start");
+        let thread = w.channel(&a, &space, "thread", "thread", json!({"parent_message_id": parent}));
+        assert!(denied(&w, &a, &space, &thread, &june).is_none());
+        if damage == "missing parent" {
+            w.c.execute("DELETE FROM message WHERE id = ?1", [&parent]).unwrap();
+        } else {
+            w.op(&a, "space.delete", &format!("space:{space}"), &space, json!({}));
+        }
+        let target = if damage == "missing parent" { &thread } else { &room };
+        let before = denied(&w, &a, &space, target, &june);
+        for pref in [json!([kai]), json!(null)] {
+            w.pref(&a, &format!("chat_exclude:{other}"), pref);
+            assert_eq!(denied(&w, &a, &space, target, &june), before, "{damage}: an unrelated rule changed the answer");
+            if damage == "missing parent" {
+                assert!(denied(&w, &a, &space, &room, &june).is_none(), "the live room remains writable");
+            }
+        }
+        assert!(before.is_some(), "{damage}: an unavailable target must refuse even without exclusions");
+    }
+}

@@ -664,14 +664,16 @@ fn private_chat(
         _ => return Ok(None),
     };
     let Some(channel) = channel else { return Ok(None) };
-    // Where a speaker rule can exist at all: a DM (D-098), or any chat while the account has an
-    // exclusion (D-264). Outside a DM with no `chat_exclude:` row, every path below answers `None`
-    // (no exclusion, not a DM; an unreadable chat has no rule to keep), so one indexed `pref` read
-    // answers it without the cold resolve (D3 r3 finding 2). The keys are exactly the ones the
-    // loader turns into `Config.prefs.chat_exclude`, so `ruled` reads the same either way.
-    let ruled = kind == Some("dm") || crate::identity_load::has_exclusions(conn, author)?;
-    if !ruled {
-        return Ok(None);
+    // D-155/D-264: outside a DM only exclusions can limit speakers in an available chat.
+    // Check availability before consulting the pref index, so an unrelated or cleared pref
+    // cannot change the answer for a broken thread or deleted space.
+    if kind != Some("dm") {
+        if !crate::identity_load::shared_write_target_available(conn, author, space, &channel)? {
+            return Ok(Some(refusal(false)));
+        }
+        if !crate::identity_load::has_exclusions(conn, author)? {
+            return Ok(None);
+        }
     }
     let answer = crate::identity_load::answer(conn, author, crate::now_ms())?;
     let Some(chat) = answer.chats.get(&channel) else {
@@ -683,7 +685,7 @@ fn private_chat(
         let exists: bool = conn
             .prepare_cached("SELECT EXISTS (SELECT 1 FROM channel WHERE id = ?1)")?
             .query_row([&channel], |r| r.get(0))?;
-        return Ok((exists && ruled).then(|| refusal(kind == Some("dm"))));
+        return Ok((exists).then(|| refusal(kind == Some("dm"))));
     };
     let resolved = if chat.kind == chorus_core::identity::access::ChannelKind::Thread {
         match chat.thread_parent_channel.as_ref().and_then(|parent| answer.chats.get(parent)) {
@@ -693,7 +695,7 @@ fn private_chat(
             // `may_speak` is false, so the write path refuses. Legacy allowed this (its coalesce
             // fell back to the thread's own, empty list); the notification path already said
             // `Closed`.
-            None => return Ok(ruled.then(|| refusal(kind == Some("dm")))),
+            None => return Ok(Some(refusal(kind == Some("dm")))),
         }
     } else {
         chat
