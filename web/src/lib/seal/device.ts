@@ -162,14 +162,22 @@ export async function eciesWrapWithKey(
   q: CryptoKey,
   input: { nonce: Bytes; secret: Bytes; what: string; to: string; context: Bytes },
 ): Promise<Bytes> {
-  const qPoint = await pointOfPublic(q);
+  // exported, so its own copies are taken before the first await (lbf4 H4); the nonce's length is
+  // still judged after the recipient, core's order
+  const { what, to } = input;
+  const ephemeral = copy(point);
+  const nonce = copy(input.nonce);
+  const secret = copy(input.secret);
+  const context = copy(input.context);
+  let qPoint: Bytes | undefined;
   try {
-    nonce12(input.nonce);
-    const key = await eciesKey(ephemeralPrivate, q, point, qPoint, 'encrypt');
-    const ct = await aesSeal(key, input.nonce, input.secret, wrapAd(input.what, input.to, input.context));
-    return concat(point, input.nonce, ct);
+    qPoint = await pointOfPublic(q);
+    nonce12(nonce);
+    const key = await eciesKey(ephemeralPrivate, q, ephemeral, qPoint, 'encrypt');
+    const ct = await aesSeal(key, nonce, secret, wrapAd(what, to, context));
+    return concat(ephemeral, nonce, ct);
   } finally {
-    qPoint.fill(0);
+    clearBytes(qPoint, ephemeral, nonce, secret, context);
   }
 }
 

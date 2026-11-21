@@ -7,7 +7,9 @@
 // vectors `envelope_check_version_2p53`/`_2p64`/`_fraction` pin the same rule from the outside.
 
 import { beforeAll, describe, expect, it, vi } from 'vitest';
-import { open, parseEnvelope, seal, sealMulti } from './envelope';
+import { open, parseEnvelope, seal, sealCanonical, sealMulti, sealMultiCanonical } from './envelope';
+import { eciesUnwrapRaw, eciesWrapWithKey, generateExchangeKey } from './device';
+import { importExchangePublic } from './crypto';
 import type { Audience } from './envelope';
 import { SealError } from './errors';
 import { importSecret } from './keys';
@@ -207,4 +209,57 @@ it('clears the private seal buffers after success and rejection (F2 sweep)', asy
   } finally {
     encrypt.mockRestore();
   }
+});
+
+describe('the exported lower-level sealers own their inputs too (lbf4 H4)', () => {
+  const enc = (t: string) => new TextEncoder().encode(t) as Uint8Array<ArrayBuffer>;
+
+  it('sealCanonical and sealMultiCanonical use the bytes they were called with', async () => {
+    const key = await importSecret(new Uint8Array(32).fill(0x11));
+    const nonce = new Uint8Array(12).fill(0xa1);
+    const ad = enc('ad');
+    const value = enc('"x"');
+    const pending = sealCanonical(key, nonce, ad, value);
+    nonce.fill(0);
+    ad.fill(0);
+    value.fill(0x20);
+    const k = await pending;
+    expect(k.n).toBe('oaGhoaGhoaGhoaGh');
+    expect(await open({ envelope: k, keys: [key], ad: enc('ad') })).toBe('x');
+
+    const secret = new Uint8Array(32).fill(0x66);
+    const wNonce = new Uint8Array(12).fill(0xa1);
+    const wAd = enc('ad');
+    const plain = enc('"y"');
+    const wrapNonce = new Uint8Array(12).fill(0xb2);
+    const pendingW = sealMultiCanonical(secret, wNonce, wAd, plain, [{ key, wrapNonce }]);
+    secret.fill(0);
+    wNonce.fill(0);
+    wAd.fill(0);
+    plain.fill(0x20);
+    wrapNonce.fill(0);
+    const w = await pendingW;
+    expect(w.n).toBe('oaGhoaGhoaGhoaGh');
+    expect(await open({ envelope: w, keys: [key], ad: enc('ad') })).toBe('y');
+  });
+
+  it('eciesWrapWithKey frames and wraps the nonce and secret it was called with', async () => {
+    const ephemeral = await generateExchangeKey();
+    const recipient = await generateExchangeKey();
+    const q = await importExchangePublic(recipient.spki);
+    const input = {
+      nonce: new Uint8Array(12).fill(3),
+      secret: new Uint8Array(33).fill(7),
+      what: 'key',
+      to: 'device:d1',
+      context: new Uint8Array(0),
+    };
+    const pending = eciesWrapWithKey(ephemeral.privateKey, ephemeral.publicPoint, q, input);
+    input.nonce.fill(0);
+    input.secret.fill(0);
+    const wrapped = await pending;
+    expect([...wrapped.subarray(65, 77)]).toEqual(new Array(12).fill(3));
+    const opened = await eciesUnwrapRaw({ key: recipient, wrapped, what: 'key', to: 'device:d1' });
+    expect(opened).toEqual(new Uint8Array(33).fill(7));
+  });
 });

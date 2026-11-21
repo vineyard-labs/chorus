@@ -188,13 +188,17 @@ export async function seal(input: SealInput): Promise<EnvelopeK> {
 
 /** Seal already validated canonical JSON bytes under a held key; the padded copy is cleared. */
 export async function sealCanonical(key: SealKey, nonce: Bytes, ad: Bytes, value: Bytes): Promise<EnvelopeK> {
+  // exported, so it takes its own copies before the first await rather than trusting its caller
+  // to own them: the nonce is framed after the cipher yields (lbf4 H4)
   const { kid, seal } = key;
+  const iv = copy(nonce);
+  const context = copy(ad);
   const plain = pad(value);
   try {
-    const ct = await aesSeal(seal, nonce, plain, ad);
-    return { $s: 1, c: b64(ct), k: kid, n: b64(nonce) };
+    const ct = await aesSeal(seal, iv, plain, context);
+    return { $s: 1, c: b64(ct), k: kid, n: b64(iv) };
   } finally {
-    plain.fill(0);
+    clearBytes(iv, context, plain);
   }
 }
 
@@ -248,24 +252,30 @@ export async function sealMultiCanonical(
   audiences: { key: Pick<SealKey, 'kid' | 'wrap'>; wrapNonce: Bytes }[],
 ): Promise<EnvelopeW> {
   if (audiences.length === 0) throw new SealError('bad_input');
-  // the content key is one use, encrypt: it is not an audience key and can wrap nothing
-  const content = await contentKey(secret, 'encrypt');
-  const seen = new Set<string>();
-  const wraps: [string, string][] = [];
-  for (const { key, wrapNonce } of audiences) {
-    if (seen.has(key.kid)) throw new SealError('bad_input');
-    seen.add(key.kid);
-    // §3.5: the envelope AD is also the context of each audience's wrap.
-    const wrap = await wrapWith(key.wrap, wrapNonce, secret, 'env', `key:${key.kid}`, ad);
-    wraps.push([key.kid, b64(wrap)]);
-  }
+  // exported, so it takes its own copies of everything it reads after an await (lbf4 H4): the
+  // list and each audience's key and wrap nonce, the content key, the nonce, the AD and the value
+  const held = audiences.map(({ key, wrapNonce }) => ({ kid: key.kid, wrap: key.wrap, wrapNonce: copy(wrapNonce) }));
+  const contentBytes = copy(secret);
+  const iv = copy(nonce);
+  const context = copy(ad);
   const padded = pad(plain);
   try {
-    const ct = await aesSeal(content, nonce, padded, ad);
+    // the content key is one use, encrypt: it is not an audience key and can wrap nothing
+    const content = await contentKey(contentBytes, 'encrypt');
+    const seen = new Set<string>();
+    const wraps: [string, string][] = [];
+    for (const { kid, wrap: wrapKey, wrapNonce } of held) {
+      if (seen.has(kid)) throw new SealError('bad_input');
+      seen.add(kid);
+      // §3.5: the envelope AD is also the context of each audience's wrap.
+      const wrap = await wrapWith(wrapKey, wrapNonce, contentBytes, 'env', `key:${kid}`, context);
+      wraps.push([kid, b64(wrap)]);
+    }
+    const ct = await aesSeal(content, iv, padded, context);
     wraps.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-    return { $s: 1, c: b64(ct), n: b64(nonce), w: wraps };
+    return { $s: 1, c: b64(ct), n: b64(iv), w: wraps };
   } finally {
-    padded.fill(0);
+    clearBytes(contentBytes, iv, context, padded, ...held.map((a) => a.wrapNonce));
   }
 }
 
