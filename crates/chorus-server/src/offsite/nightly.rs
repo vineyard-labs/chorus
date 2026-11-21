@@ -764,6 +764,14 @@ impl Scratch {
     }
 
     pub(crate) fn publish(&self, target: &Path) -> anyhow::Result<()> {
+        self.publish_with(target, native_move_no_replace)
+    }
+
+    fn publish_with(
+        &self,
+        target: &Path,
+        native_move: impl FnOnce(&File, &File, &Path, &std::ffi::OsStr, &Path) -> std::io::Result<()>,
+    ) -> anyhow::Result<()> {
         let staging = self.path.join(STAGING);
         ensure!(
             self.unchanged() && self.tree.as_ref().is_some_and(|tree| matches_handle(&staging, tree)),
@@ -781,7 +789,7 @@ impl Scratch {
         }
         ensure!(entry_count == self.entries.len(), "unexpected entries are present in the staged restore");
         let name = target.file_name().context("the restore destination has no name")?;
-        publish_no_replace(&self.dir, &self.parent_dir, &staging, name, target)
+        publish_no_replace_with(&self.dir, &self.parent_dir, &staging, name, target, native_move)
     }
 
     fn cleanup(&mut self) {
@@ -917,6 +925,7 @@ pub(crate) fn create_private_file(path: &Path) -> std::io::Result<File> {
 
 /// Publish a staged directory using an exclusive native move. A filesystem that cannot provide
 /// that guarantee leaves the staging tree untouched.
+#[cfg_attr(not(test), allow(dead_code))]
 fn publish_no_replace(
     dir: &File,
     parent_dir: &File,
@@ -924,28 +933,48 @@ fn publish_no_replace(
     name: &std::ffi::OsStr,
     target: &Path,
 ) -> anyhow::Result<()> {
+    publish_no_replace_with(dir, parent_dir, staging, name, target, native_move_no_replace)
+}
+
+fn publish_no_replace_with(
+    dir: &File,
+    parent_dir: &File,
+    staging: &Path,
+    name: &std::ffi::OsStr,
+    target: &Path,
+    native_move: impl FnOnce(&File, &File, &Path, &std::ffi::OsStr, &Path) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
+    let outcome = native_move(dir, parent_dir, staging, name, target);
+    finish_publication(outcome, target)
+}
+
+fn native_move_no_replace(
+    dir: &File,
+    parent_dir: &File,
+    staging: &Path,
+    name: &std::ffi::OsStr,
+    target: &Path,
+) -> std::io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-    let outcome = {
-        let _ = staging;
+    {
+        let _ = (staging, target);
         rustix::fs::renameat_with(dir, STAGING, parent_dir, name, rustix::fs::RenameFlags::NOREPLACE)
             .map_err(std::io::Error::from)
-    };
+    }
 
     #[cfg(windows)]
-    let outcome = {
+    {
         let _ = (dir, parent_dir, name);
         use super::winfs::path_text;
         winsafe::MoveFileEx(path_text(staging)?, Some(path_text(target)?), winsafe::co::MOVEFILE::default())
             .map_err(|error| std::io::Error::from_raw_os_error(error.raw() as i32))
-    };
+    }
 
     #[cfg(not(any(windows, target_os = "linux", target_os = "android", target_vendor = "apple")))]
-    let outcome = {
-        let _ = (dir, parent_dir, name, staging);
+    {
+        let _ = (dir, parent_dir, name, staging, target);
         Err(std::io::ErrorKind::Unsupported.into())
-    };
-
-    finish_publication(outcome, target)
+    }
 }
 
 fn finish_publication(outcome: std::io::Result<()>, target: &Path) -> anyhow::Result<()> {
@@ -1384,14 +1413,30 @@ mod tests {
 
     #[test]
     fn unsupported_exclusive_publication_leaves_the_staging_tree_in_place() {
-        let root = super::super::Tree(temp("unsupported"));
-        let stage = root.0.join("tree");
-        let destination = root.0.join("into");
-        std::fs::create_dir(&stage).unwrap();
-        let error = std::io::Error::from(std::io::ErrorKind::Unsupported);
-        assert!(finish_publication(Err(error), &destination).is_err());
-        assert!(stage.is_dir());
-        assert!(!destination.exists());
+        for kind in [std::io::ErrorKind::Unsupported, std::io::ErrorKind::InvalidInput] {
+            let root = super::super::Tree(temp("unsupported"));
+            let mut scratch = Scratch::acquire(&root.0, std::ffi::OsStr::new("scratch")).unwrap();
+            let stage = scratch.create_tree().unwrap();
+            let staged_file = stage.join("keep.txt");
+            let mut file = File::create_new(&staged_file).unwrap();
+            file.write_all(b"staged").unwrap();
+            scratch.record_entry(&staged_file, Some(&file)).unwrap();
+            drop(file);
+
+            let destination = root.0.join("into");
+            let mut invoked_with_stage = false;
+            let result = scratch.publish_with(&destination, |_dir, _parent, seen_stage, _name, seen_target| {
+                invoked_with_stage = seen_stage == stage && seen_target == destination;
+                Err(std::io::Error::from(kind))
+            });
+            assert!(invoked_with_stage, "publication must invoke the native move with the real staging path");
+            assert!(result.is_err(), "unsupported exclusive move must fail closed");
+            assert!(stage.is_dir(), "staging tree must remain in place rather than falling back to rename");
+            assert_eq!(std::fs::read(&staged_file).unwrap(), b"staged");
+            assert!(!destination.exists(), "no ordinary rename fallback may populate the destination");
+            drop(scratch);
+            assert!(!destination.exists());
+        }
     }
 
     #[test]
