@@ -671,7 +671,27 @@ CREATE TABLE blob_upload (
   size INTEGER NOT NULL, mime TEXT NOT NULL,
   received INTEGER NOT NULL DEFAULT 0,
   stored_at INTEGER NOT NULL,                     -- last chunk received; expiry counts from it
+  legacy INTEGER NOT NULL DEFAULT 0,              -- 1: kept from a pre-0030 `blob` row; its part may
+                                                  -- still be `<hash>.part`, adopted on first touch
   PRIMARY KEY (hash, account_id)
+);
+
+-- A verified upload's rename into the shared path is attributed before it happens (migration 0032,
+-- review round 2 Sol-1): a crash between the rename and the `blob` row leaves this record, and only
+-- its account may finish the promotion. A record whose `blob` row exists is stale.
+CREATE TABLE blob_promotion (
+  hash TEXT PRIMARY KEY, account_id TEXT NOT NULL,
+  size INTEGER NOT NULL, mime TEXT NOT NULL, at INTEGER NOT NULL
+);
+
+-- Part files whose row is gone but whose unlink failed (migration 0034, Sol-7): a purge records its
+-- parts in the commit that deletes the rows, a part made redundant is recorded when its unlink
+-- fails, and the expiry sweep retries them. Only a file name beside the hash's stored path.
+CREATE TABLE blob_cleanup (
+  hash TEXT NOT NULL, account_id TEXT NOT NULL,
+  name TEXT NOT NULL,                             -- `<hash>.<account>.part` or `<hash>.part`
+  at INTEGER NOT NULL,
+  PRIMARY KEY (hash, account_id, name)
 );
 
 CREATE TABLE attachment (
