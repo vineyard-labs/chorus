@@ -344,11 +344,15 @@ export async function hmacSha256(key: CryptoKey, statement: Bytes): Promise<Byte
  * 32 bytes is not the one that was made, so it is `false`, not an error.
  */
 export async function macMatches(key: CryptoKey, statement: Bytes, tag: Bytes): Promise<boolean> {
-  const expected = copy(tag);
+  // core's order: the key, the statement, then the tag. Only a 32-byte tag can match, so only one
+  // is copied; any other length is measured (intrinsically) and answers false without a copy.
+  hmacKey(key);
+  checkedLength(statement);
+  const expected = checkedLength(tag) === 32 ? copy(tag) : undefined;
   let actual: Bytes | undefined;
   try {
     actual = await hmacSha256(key, statement);
-    return bytesEqual(actual, expected);
+    return expected !== undefined && bytesEqual(actual, expected);
   } finally {
     clearBytes(expected, actual);
   }

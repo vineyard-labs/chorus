@@ -7,7 +7,7 @@
 // so nothing has to export a private key at all: a 32-byte non-extractable key survives an
 // IndexedDB clone, and so do the public bytes next to it.
 
-import { clearBytes, concat, copy } from './bytes';
+import { checkedLength, clearBytes, concat, copy } from './bytes';
 import type { Bytes } from './bytes';
 import {
   aesOpen,
@@ -115,7 +115,11 @@ export async function eciesWrap(input: EciesWrapInput): Promise<Bytes> {
 function snapshotWrap({ recipient, nonce, secret, what, to, context }: EciesWrapInput) {
   nonce12(nonce);
   const ad = wrapAd(what, to, context ?? EMPTY);
-  return { recipient: copy(recipient), nonce: copy(nonce), secret: copy(secret), ad };
+  // a recipient is exactly the 91-byte SPKI: measured (intrinsically) before it is copied, so an
+  // oversized one is never duplicated, and its prefix is checked on the copy
+  if (checkedLength(recipient) !== 91) throw new SealError('bad_point');
+  const spki = canonicalSpki(copy(recipient));
+  return { recipient: spki, nonce: copy(nonce), secret: copy(secret), ad };
 }
 
 /** The same wrap with a supplied ephemeral key and point, for a deterministic conformance vector. */

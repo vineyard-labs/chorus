@@ -13,7 +13,7 @@
 // - a handle of another purpose — and any object this module did not make, including a re-tagged
 //   copy of a real handle's key and a structured clone of a handle — is `bad_key`.
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   aesOpen,
   aesSeal,
@@ -30,7 +30,7 @@ import type { ContentHandle, SealHandle, WrapHandle } from './handles';
 import { SealError } from './errors';
 import { open, seal } from './envelope';
 import { importSecret } from './keys';
-import { eciesUnwrap, eciesWrapWith, generateExchangeKey, generateSigningKey, sign, verify } from './device';
+import { eciesUnwrap, eciesWrap, eciesWrapWith, generateExchangeKey, generateSigningKey, sign, verify } from './device';
 
 const nonce = new Uint8Array(12).fill(0xa1);
 const ad = new TextEncoder().encode('chorus-seal/1 crypto test');
@@ -299,5 +299,64 @@ describe('a derived handle keeps the usages it was asked for (F3-A3)', () => {
     const again = deriveAesHandle('content', raw(), 'chorus/v1/seal', emptied);
     emptied.length = 0;
     expect(keyOf(await again)!.usages).toEqual(['encrypt']);
+  });
+});
+
+describe('fixed-size inputs are measured before they are copied (F3-A7)', () => {
+  const HUGE = 1 << 20;
+
+  /** Run `call` while recording the size of every byte array allocated by length. */
+  async function sizes(call: () => Promise<unknown>): Promise<{ result: unknown; made: number[] }> {
+    const Native = Uint8Array;
+    const made: number[] = [];
+    vi.stubGlobal('Uint8Array', new Proxy(Native, {
+      construct(target, args, newTarget) {
+        if (typeof args[0] === 'number') made.push(args[0]);
+        else if (args[0] instanceof Native) made.push(args[0].length);
+        return Reflect.construct(target, args, newTarget);
+      },
+    }));
+    try {
+      let result: unknown;
+      try {
+        result = await call();
+      } catch (e) {
+        result = codeOf(e);
+      }
+      return { result, made };
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  }
+
+  it('refuses an oversized ECIES recipient as bad_point without copying it', async () => {
+    const recipient = await generateExchangeKey();
+    const oversized = new Uint8Array(HUGE);
+    oversized.set(recipient.spki);
+    const input = { nonce, secret: raw(), what: 'w', to: 't' };
+    const { result, made } = await sizes(() => eciesWrap({ ...input, recipient: oversized }));
+    expect(result).toBe('bad_point');
+    expect(Math.max(0, ...made)).toBeLessThan(HUGE);
+    // an own `length` cannot pass it off as 91 bytes
+    Object.defineProperty(oversized, 'length', { value: 91 });
+    expect((await sizes(() => eciesWrap({ ...input, recipient: oversized }))).result).toBe('bad_point');
+  });
+
+  it('answers false for a tag of another length without copying it, after the key checks', async () => {
+    const key = await importHmacKey(raw());
+    const tag = await hmacSha256(key, ad);
+    const oversized = new Uint8Array(HUGE);
+    oversized.set(tag);
+    const { result, made } = await sizes(() => macMatches(key, ad, oversized));
+    expect(result).toBe(false);
+    expect(Math.max(0, ...made)).toBeLessThan(HUGE);
+    expect(await macMatches(key, ad, tag.slice(0, 31))).toBe(false);
+    expect(await macMatches(key, ad, tag)).toBe(true);
+    // a bad key is refused before the tag is looked at, whatever the tag
+    const verifyOnly = await crypto.subtle.importKey('raw', raw(), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+    for (const bad of [oversized, undefined as unknown as Uint8Array<ArrayBuffer>]) {
+      expect(await refusalOf(() => macMatches(verifyOnly, ad, bad))).toBe('bad_key');
+    }
+    expect(await refusalOf(() => macMatches(key, ad, undefined as unknown as Uint8Array<ArrayBuffer>))).toBe('bad_input');
   });
 });
