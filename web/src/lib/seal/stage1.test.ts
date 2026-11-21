@@ -15,9 +15,21 @@ import {
   recoverySecretDecode,
   rootFields,
   rootMacStatement,
+  sealApprove,
+  sealApproveCheck,
+  sealDeviceMac,
+  sealDeviceMacCheck,
   sealFingerprint,
+  sealLinked,
+  sealLinkedCheck,
   sealLinkedStatement,
+  sealProof,
+  sealProofCheck,
   sealRecoveryMac,
+  sealRecoveryMacCheck,
+  sealRequest,
+  sealRequestCheck,
+  sealRootFields,
   sealRootSigCheck,
   sealRootSig,
   sealSealSig,
@@ -348,6 +360,37 @@ describe('answers come from the inputs the call was given', () => {
 
 /** A compressed P-256 point: 33 bytes where the canonical SPKI is 91 (ENCRYPTION 4.9). */
 const COMPRESSED_X1 = b64(concat(new Uint8Array([2]), unb64(X1_SPKI).slice(27, 59)));
+
+describe('statement key validation', () => {
+  const device = { account: 'acc_vayne', device_id: 'x'.repeat(65536), seal_spki: COMPRESSED_X1 };
+  const proof = { ...device, root_kid: 'rk', sign_spki: COMPRESSED_X1 };
+  const recovery = {
+    account: device.account, rid: device.device_id, kind: 'code', public_spki: COMPRESSED_X1, private: 'wrapped',
+  };
+  const kmac = b64(new Uint8Array(32));
+  const tag = kmac;
+  const link_secret = b64(new Uint8Array(16));
+  const a = b64(new Uint8Array(10));
+  const cases: [string, () => Promise<unknown>][] = [
+    ['root fields', () => sealRootFields({ ...ROOT, kid: device.device_id, exchange_spki: COMPRESSED_X1 })],
+    ['device MAC', () => sealDeviceMac({ ...device, kmac })],
+    ['device MAC check', () => sealDeviceMacCheck({ ...device, kmac, tag })],
+    ['linked statement', () => sealLinkedStatement(device)],
+    ['linked tag', () => sealLinked({ ...device, link_secret })],
+    ['linked check', () => sealLinkedCheck({ ...device, link_secret, tag })],
+    ['recovery MAC', () => sealRecoveryMac({ ...recovery, kmac })],
+    ['recovery MAC check', () => sealRecoveryMacCheck({ ...recovery, kmac, tag })],
+    ['approval tag', () => sealApprove({ ...device, a })],
+    ['approval check', () => sealApproveCheck({ ...device, a, tag })],
+    ['request tag', () => sealRequest({ ...device, holder: 'acc_friend', a })],
+    ['request check', () => sealRequestCheck({ ...device, holder: 'acc_friend', a, tag })],
+    ['proof tag', () => sealProof({ ...proof, a })],
+    ['proof check', () => sealProofCheck({ ...proof, a, tag })],
+  ];
+  it.each(cases)('%s validates the public key before length-prefixing the identifier', async (_name, run) => {
+    expect(await codeOfAsync(run)).toBe('bad_point');
+  });
+});
 
 describe("the recovery secret encoder refuses in Rust's order", () => {
   it('checks the signing key before the private half', () => {

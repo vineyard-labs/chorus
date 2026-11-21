@@ -365,6 +365,15 @@ def build():
     bad = dict(ROOT, exchange_spki=compressed)
     put("root_fields_bad_spki.json", "seal_root_fields", [js(bad)],
         "a compressed SPKI is not a key, so it has no statement (ENCRYPTION 4.9)", error("bad_point"))
+    # Every statement builder judges its key before it length-prefixes a text, as core's
+    # `fields()`/`mac_fields()`/`statement()` do (F4 A5). Each case gives two bad arguments at once:
+    # one field past a u16be's 65 535 bytes and a point that is not canonical. `bad_point` is the
+    # answer on both sides, never `too_long`. A 65 536-byte text is the smallest that cannot fit.
+    LONG = "x" * 65536
+    put("root_fields_long_kid_bad_exchange.json", "seal_root_fields",
+        [js(dict(ROOT, kid=LONG, exchange_spki=compressed))],
+        "an overlong kid and a compressed exchange key together are bad_point: the key is judged "
+        "before a text is length-prefixed (ENCRYPTION 4.9)", error("bad_point"))
 
     # §4.9's `root` MAC: the fields, the roster and `revoked` **in the record's own order**,
     # then `lp(below)`, the 43-character mac of the root below, empty at epoch 1 and at a reset
@@ -520,6 +529,13 @@ def build():
         "another Kmac does not make the device MAC: false",
         dev_tag == tag(KMAC2, mac_statement("device", "acc_vayne", lp(b"dev_new") + lp(unb64(DEVICE_SPKI)))))
     put("device_mac_short_kmac.json", "seal_device_mac", [js(dict(DEVICE, kmac=SHORT))], LENGTH, error("bad_length"))
+    put("device_mac_long_id_bad_spki.json", "seal_device_mac",
+        [js(dict(DEVICE, device_id=LONG, seal_spki=compressed, kmac=b64(KMAC)))],
+        "an overlong device id and a compressed seal key together are bad_point, not too_long: "
+        "`mac_fields` judges the key first (ENCRYPTION 4.9, F4 A5)", error("bad_point"))
+    put("device_mac_check_long_id_bad_spki.json", "seal_device_mac_check",
+        [js(dict(DEVICE, device_id=LONG, seal_spki=compressed, kmac=b64(KMAC), tag=dev_tag))],
+        "the same order on the check side (ENCRYPTION 4.9, F4 A5)", error("bad_point"))
     put("device_mac_check_short_tag.json", "seal_device_mac_check",
         [js(dict(DEVICE, kmac=b64(KMAC), tag=SHORT))], LENGTH, error("bad_length"))
 
@@ -543,6 +559,10 @@ def build():
     put("linked_check_short_tag.json", "seal_linked_check",
         [obj(account="acc_vayne", device_id="dev_new", seal_spki=DEVICE_SPKI, link_secret=b64(LINK), tag=SHORT)],
         LENGTH, error("bad_length"))
+    put("linked_long_id_bad_spki.json", "seal_linked",
+        [obj(account="acc_vayne", device_id=LONG, seal_spki=compressed, link_secret=b64(LINK))],
+        "an overlong device id and a compressed seal key together are bad_point, not too_long: "
+        "`LinkTag::statement` judges the key first (ENCRYPTION 4.9, F4 A5)", error("bad_point"))
 
     put("seal_sig_input.json", "seal_seal_sig_input", [obj(device_id="dev_new", seal_spki=DEVICE_SPKI)],
         "the text seal_sig signs: chorus-seal-key, the device id and the seal key, no frame (ENCRYPTION 4.1)",
@@ -600,6 +620,10 @@ def build():
                                            + u8(0) + ls([]))))
     put("recovery_mac_check_short_tag.json", "seal_recovery_mac_check",
         [js(dict(RECOVERY, kmac=b64(KMAC), tag=SHORT))], LENGTH, error("bad_length"))
+    put("recovery_mac_long_rid_bad_spki.json", "seal_recovery_mac",
+        [js(dict(RECOVERY, rid=LONG, public_spki=compressed, kmac=b64(KMAC)))],
+        "an overlong rid and a compressed public key together are bad_point, not too_long: "
+        "`mac_fields` judges the key first (ENCRYPTION 4.9, F4 A5)", error("bad_point"))
     # a threshold is one byte: 258 is refused, not written as 2 (ENCRYPTION 4.9's u8)
     # the writer builds the statement before it reads the Kmac (F3 A6), so a bad record is the
     # statement's code, not the secret's
@@ -713,6 +737,10 @@ def build():
         [js(dict(DEVICE, a=SHORT_CODE, tag=approve))], LENGTH, error("bad_length"))
     put("approve_check_short_tag.json", "seal_approve_check",
         [js(dict(DEVICE, a=b64(CODE), tag=SHORT))], LENGTH, error("bad_length"))
+    put("approve_long_id_bad_spki.json", "seal_approve",
+        [js(dict(DEVICE, device_id=LONG, seal_spki=compressed, a=b64(CODE)))],
+        "an overlong device id and a compressed seal key together are bad_point, not too_long: "
+        "`ApproveTag::statement` judges the key first (ENCRYPTION 4.9, F4 A5)", error("bad_point"))
 
     holder = dict(DEVICE, holder="acc_friend")
     request = tag(ka, request_statement(holder))
@@ -723,6 +751,10 @@ def build():
         "another holder's request does not check under this one: false",
         False)
     put("request_short_code.json", "seal_request", [js(dict(holder, a=SHORT_CODE))], LENGTH, error("bad_length"))
+    put("request_long_id_bad_spki.json", "seal_request",
+        [js(dict(holder, device_id=LONG, seal_spki=compressed, a=b64(CODE)))],
+        "the request's seal key is checked before the overlong device id (ENCRYPTION 4.9)",
+        error("bad_point"))
 
     proof = tag(ka, proof_statement(PROOF))
     put("proof_tag.json", "seal_proof", [js(dict(PROOF, a=b64(CODE)))],
@@ -731,6 +763,10 @@ def build():
         [js(dict(PROOF, a=b64(CODE), tag=tag(ka, proof_statement(dict(PROOF, root_kid=KID(0x71))))))],
         "a proof for another root does not check: false", False)
     put("proof_short_code.json", "seal_proof", [js(dict(PROOF, a=SHORT_CODE))], LENGTH, error("bad_length"))
+    put("proof_long_kid_bad_spki.json", "seal_proof",
+        [js(dict(PROOF, root_kid=LONG, sign_spki=compressed, a=b64(CODE)))],
+        "the proof's signing key is checked before the overlong root kid (ENCRYPTION 4.9)",
+        error("bad_point"))
 
     # The recovery code (\u00a74.9, D-342): twelve BIP-39 English words for 16 secret bytes and a
     # four-bit checksum. The canonical string is lowercase, single ASCII spaces, nothing around it.

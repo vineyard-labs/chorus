@@ -48,15 +48,12 @@ export interface RootInput {
 export function rootFields(o: RootInput): Bytes {
   // §4.8's epochs start at 1: no record at epoch 0 has a statement, and `u32be` covers the rest
   if (o.epoch < 1) throw new SealError('bad_input');
-  return concat(
-    u32be(o.epoch),
-    lpText(o.kid),
-    lpText(o.p),
-    lp(canonicalSpki(unb64(o.exchange_spki))),
-    lp(canonicalSpki(unb64(o.sign_spki))),
-    lpText(o.reason),
-    lpText(o.at),
-  );
+  const epoch = u32be(o.epoch);
+  // Rust's `fields()` judges each key before it length-prefixes a text, so a compressed key and an
+  // overlong kid together are bad_point, not too_long (F4 A5)
+  const exchange = canonicalSpki(unb64(o.exchange_spki));
+  const sign = canonicalSpki(unb64(o.sign_spki));
+  return concat(epoch, lpText(o.kid), lpText(o.p), lp(exchange), lp(sign), lpText(o.reason), lpText(o.at));
 }
 
 /** A roster entry: the name a root is wrapped to and the id of the key its wrap is addressed to. */
@@ -363,11 +360,10 @@ export async function sealDeviceMac(o: {
   seal_spki: string;
   kmac: string;
 }): Promise<string> {
-  const statement = macStatement(
-    'device',
-    o.account,
-    concat(lpText(o.device_id), lp(canonicalSpki(unb64(o.seal_spki)))),
-  );
+  // the seal key before the id's length prefix, as `SealKeyStatement::mac_fields` has it: a
+  // compressed key and an overlong id together are bad_point, not too_long (F4 A5)
+  const seal = canonicalSpki(unb64(o.seal_spki));
+  const statement = macStatement('device', o.account, concat(lpText(o.device_id), lp(seal)));
   return tagOf(kmacOf(o.kmac), statement);
 }
 
@@ -379,23 +375,16 @@ export async function sealDeviceMacCheck(o: {
   kmac: string;
   tag: string;
 }): Promise<boolean> {
-  const statement = macStatement(
-    'device',
-    o.account,
-    concat(lpText(o.device_id), lp(canonicalSpki(unb64(o.seal_spki)))),
-  );
+  const seal = canonicalSpki(unb64(o.seal_spki));
+  const statement = macStatement('device', o.account, concat(lpText(o.device_id), lp(seal)));
   return checkTag(statement, async () => kmacOf(o.kmac), o.tag);
 }
 
 /** The statement the `link` tag covers (§4.9), without the link key. */
 export function linkedStatement(o: { account: string; device_id: string; seal_spki: string }): Bytes {
-  return concat(
-    utf8('chorus-linked/1'),
-    u8(0),
-    lpText(o.account),
-    lpText(o.device_id),
-    lp(canonicalSpki(unb64(o.seal_spki))),
-  );
+  // `LinkTag::statement` judges the seal key before it writes any text (F4 A5)
+  const seal = canonicalSpki(unb64(o.seal_spki));
+  return concat(utf8('chorus-linked/1'), u8(0), lpText(o.account), lpText(o.device_id), lp(seal));
 }
 
 /** `seal_linked_statement`: those bytes, base64url. */
@@ -520,13 +509,16 @@ export function recoveryMacStatement(o: {
     if (sorted.length > 10 || threshold > sorted.length) throw new SealError('bad_input');
     for (let i = 1; i < sorted.length; i++) if (sorted[i] === sorted[i - 1]) throw new SealError('bad_input');
   }
+  // the kind's rules, then the public key, then the id's length prefix: `RecoveryRecord::mac_fields`
+  // judges the key before it writes any text, so the pair is bad_point, not too_long (F4 A5)
+  const publicKey = canonicalSpki(unb64(o.public_spki));
   return macStatement(
     'recovery',
     o.account,
     concat(
       lpText(o.rid),
       lpText(o.kind),
-      lp(canonicalSpki(unb64(o.public_spki))),
+      lp(publicKey),
       lpText(o.private),
       u8(threshold ?? 0),
       ls(sorted),
@@ -605,13 +597,9 @@ async function approveKey(a: string): Promise<Bytes> {
 
 /** The `approve` statement (§4.9). */
 function approveStatement(o: { account: string; device_id: string; seal_spki: string }): Bytes {
-  return concat(
-    utf8('chorus-approve/1'),
-    u8(0),
-    lpText(o.account),
-    lpText(o.device_id),
-    lp(canonicalSpki(unb64(o.seal_spki))),
-  );
+  // the seal key before the texts, as `ApproveTag::statement` has it (F4 A5)
+  const seal = canonicalSpki(unb64(o.seal_spki));
+  return concat(utf8('chorus-approve/1'), u8(0), lpText(o.account), lpText(o.device_id), lp(seal));
 }
 
 /** `seal_approve`: the tag under that code (§4.9). */
@@ -634,12 +622,13 @@ export async function sealApproveCheck(o: {
 
 /** The `request` statement, the holder's account id last (§4.9). */
 function requestStatement(o: { account: string; device_id: string; seal_spki: string; holder: string }): Bytes {
+  const seal = canonicalSpki(unb64(o.seal_spki));
   return concat(
     utf8('chorus-recovery-request/1'),
     u8(0),
     lpText(o.account),
     lpText(o.device_id),
-    lp(canonicalSpki(unb64(o.seal_spki))),
+    lp(seal),
     lpText(o.holder),
   );
 }
@@ -671,13 +660,15 @@ export async function sealRequestCheck(o: {
 
 /** The `proof` statement: the approved root's kid and signing key (§4.9). */
 function proofStatement(o: { account: string; device_id: string; root_kid: string; sign_spki: string }): Bytes {
+  // `ProofTag::statement` judges the signing key before the texts (F4 A5)
+  const sign = canonicalSpki(unb64(o.sign_spki));
   return concat(
     utf8('chorus-approved/1'),
     u8(0),
     lpText(o.account),
     lpText(o.device_id),
     lpText(o.root_kid),
-    lp(canonicalSpki(unb64(o.sign_spki))),
+    lp(sign),
   );
 }
 
