@@ -115,25 +115,38 @@ export function b64(bytes: Bytes): string {
  */
 export function unb64(text: string): Bytes {
   if (typeof text !== 'string') throw new SealError('bad_input');
+  // The whole text is checked before anything is written: a refusal after some bytes were decoded
+  // would leave them in an allocation no caller can reach to clear (the text may be a key).
+  if (!canonicalB64(text)) throw new SealError('bad_base64');
   const n = text.length;
-  const rest = n % 4;
-  if (rest === 1) throw new SealError('bad_base64');
   const out = new Uint8Array(Math.floor((n * 6) / 8));
   let acc = 0;
   let bits = 0;
   let o = 0;
   for (let i = 0; i < n; i++) {
-    const v = VALUES.get(text[i]);
-    if (v === undefined) throw new SealError('bad_base64');
-    acc = (acc << 6) | v;
+    acc = (acc << 6) | VALUES.get(text[i])!;
     bits += 6;
     if (bits >= 8) {
       bits -= 8;
       out[o++] = (acc >> bits) & 0xff;
     }
   }
-  if (bits > 0 && (acc & ((1 << bits) - 1)) !== 0) throw new SealError('bad_base64');
   return out;
+}
+
+/** Whether a text is canonical base64url: a possible length, the alphabet, zero spare low bits. */
+function canonicalB64(text: string): boolean {
+  const n = text.length;
+  if (n % 4 === 1) return false;
+  let last = 0;
+  for (let i = 0; i < n; i++) {
+    const v = VALUES.get(text[i]);
+    if (v === undefined) return false;
+    last = v;
+  }
+  // 6n bits decode to whole bytes and (6n mod 8) spare bits, all of them in the last character
+  const spare = (n * 6) % 8;
+  return (last & ((1 << spare) - 1)) === 0;
 }
 
 export function concat(...parts: Bytes[]): Bytes {
