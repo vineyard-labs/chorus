@@ -291,3 +291,28 @@ it('opens multiple audiences using the original key list and AD (F2 sweep)', asy
   associatedData.fill(0);
   await expect(pending).resolves.toBe('w');
 });
+
+it('refuses associated data or a context that is not bytes, as the page and core do (F3-A1, F3-O1)', async () => {
+  // WebCrypto reads an absent `additionalData` as empty, so an envelope sealed with an empty AD
+  // used to open with none at all; core requires the AD and refuses text that is not base64url.
+  const key = await importSecret(new Uint8Array(32).fill(0x11));
+  const empty = new Uint8Array(0);
+  const envelope = await sealValue({ key, nonce: new Uint8Array(12).fill(0xa1), ad: empty, value: 'k' });
+  const wEnvelope = await sealMulti({
+    content: new Uint8Array(32).fill(0x66),
+    nonce: new Uint8Array(12).fill(0xa1),
+    ad: empty,
+    value: 'w',
+    audiences: [{ key, wrapNonce: new Uint8Array(12).fill(0xb2) }],
+  });
+  const held = await workerKey(key);
+  expect(await open(envelope, [held], empty)).toBe('k');
+  for (const bad of [undefined, new ArrayBuffer(0), 0, [0]] as unknown as Bytes[]) {
+    expect(await codeOfAsync(() => open(envelope, [held], bad))).toBe('bad_input');
+    expect(await codeOfAsync(() => openK(envelope, held, bad))).toBe('bad_input');
+    expect(await codeOfAsync(() => open(wEnvelope, [held], bad))).toBe('bad_input');
+    expect(await codeOfAsync(() => openW(wEnvelope, [held], bad))).toBe('bad_input');
+    expect(await codeOfAsync(() => unwrap(held, new Uint8Array(60), 'env', 'key:x', bad))).toBe('bad_input');
+    await expect(openPage({ envelope, keys: [key], ad: bad })).rejects.toMatchObject({ code: 'bad_input' });
+  }
+});

@@ -51,13 +51,39 @@ export function fromUtf8(bytes: Bytes): string {
   }
 }
 
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype) as object;
+const tagOf = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)!.get!;
+const lengthOf = Object.getOwnPropertyDescriptor(typedArrayPrototype, 'length')!.get!;
+
+/**
+ * The intrinsic length of a real `Uint8Array` (from any realm), or `undefined` for anything else:
+ * an `ArrayBuffer`, another typed array, an array, a number, an object faking the prototype. An own
+ * `length` property cannot change the answer, and a detached view reads as 0.
+ */
+export function bytesLength(value: unknown): number | undefined {
+  if (tagOf.call(value) !== 'Uint8Array') return undefined;
+  return lengthOf.call(value) as number;
+}
+
 /**
  * A fresh copy of a caller's byte string: what an asynchronous function keeps across its awaits.
  * The caller may reuse or change its buffer while an operation is pending, so anything read after
- * the first `await` must be a copy taken before it.
+ * the first `await` must be a copy taken before it, and only the copy is ever cleared.
+ *
+ * Only a `Uint8Array` is bytes: `new Uint8Array(x)` would make a *view* of an `ArrayBuffer` (whose
+ * cleanup would erase the caller's storage), n zero bytes of a number, and nothing of `undefined`,
+ * so anything else is `bad_input` (core refuses a byte argument that is not base64url text).
  */
 export function copy(bytes: Bytes): Bytes {
-  return new Uint8Array(bytes);
+  const n = checkedLength(bytes);
+  const out = new Uint8Array(n);
+  try {
+    out.set(bytes);
+  } catch {
+    // a view detached since its length was read
+    throw new SealError('bad_input');
+  }
+  return out;
 }
 
 /** Clear byte arrays owned by this call when they are no longer needed. */
@@ -116,14 +142,15 @@ export function concat(...parts: Bytes[]): Bytes {
 
 /** [`concat`] over a list: a 65 535-entry one would be too many arguments to spread. */
 export function concatAll(parts: Bytes[]): Bytes {
+  const lengths = parts.map(checkedLength);
   let total = 0;
-  for (const part of parts) total += part.length;
+  for (const n of lengths) total += n;
   const out = new Uint8Array(total);
   let at = 0;
-  for (const part of parts) {
+  parts.forEach((part, i) => {
     out.set(part, at);
-    at += part.length;
-  }
+    at += lengths[i];
+  });
   return out;
 }
 
@@ -141,6 +168,13 @@ export function u8(n: number): Bytes {
   return new Uint8Array([integer(n, 0xff)]);
 }
 
+/** The intrinsic length of a byte argument; `bad_input` for anything that is not a `Uint8Array`. */
+export function checkedLength(bytes: Bytes): number {
+  const n = bytesLength(bytes);
+  if (n === undefined) throw new SealError('bad_input');
+  return n;
+}
+
 export function u16be(n: number): Bytes {
   const v = integer(n, 0xffff);
   return new Uint8Array([v >>> 8, v & 0xff]);
@@ -153,8 +187,9 @@ export function u32be(n: number): Bytes {
 
 /** `lp(x) = u16be(byte length of x) ‖ x`; core never truncates, so a longer part is `too_long`. */
 export function lp(bytes: Bytes): Bytes {
-  if (bytes.length > 0xffff) throw new SealError('too_long');
-  return concat(u16be(bytes.length), bytes);
+  const n = checkedLength(bytes);
+  if (n > 0xffff) throw new SealError('too_long');
+  return concat(u16be(n), bytes);
 }
 
 export function lpText(text: string): Bytes {
@@ -163,8 +198,9 @@ export function lpText(text: string): Bytes {
 
 /** `lp32(x) = u32be(byte length of x) ‖ x` for a payload, which may be up to 256 KiB. */
 export function lp32(bytes: Bytes): Bytes {
-  if (bytes.length > 0xffffffff) throw new SealError('too_long');
-  return concat(u32be(bytes.length), bytes);
+  const n = checkedLength(bytes);
+  if (n > 0xffffffff) throw new SealError('too_long');
+  return concat(u32be(n), bytes);
 }
 
 /** `ls(xs) = u16be(count) ‖ lp(x₁) ‖ …`; the caller sorts where the document says so. */

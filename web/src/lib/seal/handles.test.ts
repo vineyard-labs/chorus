@@ -329,6 +329,38 @@ describe('device keys', () => {
     expect(opened.kid).toBe(await kidOf(secret));
   });
 
+  it('never clears or coerces a caller buffer it was handed (F3-A1, F3-O1)', async () => {
+    const recipient = await generateExchangeKey();
+    const fill = (n: number, v: number) => new Uint8Array(n).fill(v);
+    // resolution: every caller array is as it was after a wrap that succeeds
+    const inputs = { recipient: recipient.spki.slice(), nonce: fill(12, 0xc1), secret: fill(32, 0x33), context: fill(5, 0x44) };
+    const before = structuredClone(inputs);
+    await eciesWrap({ ...inputs, what: 'device:d1', to: 'key:abc' });
+    expect(inputs).toEqual(before);
+    // rejection after the copies were made: an off-curve point is refused by the import
+    const offCurve = concat(recipient.spki.subarray(0, 27), fill(64, 0x01));
+    expect(await codeOf(() => eciesWrap({ ...inputs, recipient: offCurve, what: 'w', to: 't' }))).toBe('bad_point');
+    expect(inputs).toEqual(before);
+    // a plain ArrayBuffer is not a byte view: a view made over it would be the caller's storage,
+    // which the cleanup would erase. It is refused, and its contents survive.
+    const secretBuffer = fill(32, 0x55).buffer;
+    const recipientBuffer = recipient.spki.slice().buffer;
+    const asBytes = (b: ArrayBuffer) => b as unknown as Bytes;
+    for (const bad of [{ secret: asBytes(secretBuffer) }, { recipient: asBytes(recipientBuffer) }]) {
+      expect(await codeOf(() => eciesWrap({ ...inputs, ...bad, what: 'w', to: 't' }))).toBe('bad_input');
+    }
+    expect(new Uint8Array(secretBuffer)).toEqual(fill(32, 0x55));
+    expect(new Uint8Array(recipientBuffer)).toEqual(recipient.spki);
+    // nothing that is not bytes is taken for some: no empty secret, no five zero bytes of AD
+    const coerced = [undefined, 5, '5', [1, 2, 3], { length: 32 }] as unknown as Bytes[];
+    const sealKey = await importSecret(secretA);
+    for (const value of coerced) {
+      expect(await codeOf(() => eciesWrap({ ...inputs, secret: value, what: 'w', to: 't' }))).toBe('bad_input');
+      expect(await codeOf(() => eciesWrap({ ...inputs, context: value ?? asBytes(secretBuffer), what: 'w', to: 't' }))).toBe('bad_input');
+      expect(await codeOf(() => seal({ key: sealKey, nonce, ad: value, value: 'x' }))).toBe('bad_input');
+    }
+  });
+
   it('survives a clone of the exchange key handle', async () => {
     const key = await generateExchangeKey();
     const cloned = structuredClone(key);

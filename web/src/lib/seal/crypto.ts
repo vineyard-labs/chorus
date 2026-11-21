@@ -11,7 +11,7 @@
 // Key material never leaves this module as text except where the API returns it on purpose (a key
 // id, a wrap, a MAC, a signature). Nothing logs a key, a nonce or a plaintext.
 
-import { b64, bytesEqual, clearBytes, concat, copy, lp, lpText, sha256, u32be, utf8 } from './bytes';
+import { b64, bytesEqual, checkedLength, clearBytes, concat, copy, lp, lpText, sha256, u32be, utf8 } from './bytes';
 import type { Bytes } from './bytes';
 import { SealError } from './errors';
 import { aesHandle, isAesKey, isHandleOf, keyOf } from './handles';
@@ -172,6 +172,7 @@ export async function wrapWith(
 ): Promise<Bytes> {
   nonce12(nonce);
   const key = handleKey(handle, ['wrap'], 'encrypt');
+  checkedLength(secret);
   const ad = wrapAd(what, to, context);
   const iv = copy(nonce);
   try {
@@ -190,7 +191,7 @@ export async function unwrapWith(
   to: string,
   context: Bytes,
 ): Promise<Bytes> {
-  if (wrapped.length < 12 + 16) throw new SealError('bad_length');
+  if (checkedLength(wrapped) < 12 + 16) throw new SealError('bad_length');
   const key = handleKey(handle, ['wrap'], 'decrypt');
   const ad = wrapAd(what, to, context);
   try {

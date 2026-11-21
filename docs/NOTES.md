@@ -2191,3 +2191,14 @@ importer. The keyring still treats IndexedDB as trusted local storage.
 During this round a cached Cargo fixture executable reported three old nested-number failures
 against the current fixture files. Updating the source file timestamp forced a rebuild without a
 source change, and the complete Rust fixture runner passed.
+
+### 2026-11-21: b2 F3 encryption review fixes
+
+- **A byte argument is a `Uint8Array`, nothing else (F3-A1, F3-O1).** `new Uint8Array(x)` is not a
+  copy for every `x`: over an `ArrayBuffer` it is a *view* of the caller's storage, so a cleanup
+  that zeroes "its copy" erased the caller's secret; over a number it is that many zero bytes, and
+  over `undefined` it is empty (an ECIES wrap of no secret at all). `bytes.copy`, `lp`, `lp32` and
+  `concat` now read the intrinsic `%TypedArray%` tag and length and refuse anything else with
+  `bad_input` (the worker with its own `SwError`), as core refuses a byte argument that is not
+  base64url text. WebCrypto also reads an absent `additionalData` as empty, so the worker checks the
+  AD and a wrap context before any decrypt.

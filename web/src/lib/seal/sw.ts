@@ -10,7 +10,7 @@
 // The `fixtures.test.ts` run holds every `ad_*`, `envelope_check_*`, `envelope_open_*`,
 // `multi_envelope_open_*` and `wrap_unwrap_*` vector to this file as well as to the main one.
 
-import { clearBytes, copy } from './bytes';
+import { bytesLength, clearBytes, copy } from './bytes';
 import { isReadKey } from './keyring-read';
 import { LONE_SURROGATE, parseOpenedJson } from './opened-json';
 
@@ -108,6 +108,12 @@ function lp(bytes: Bytes): Bytes {
 
 function lpText(text: string): Bytes {
   return lp(utf8(swText(text)));
+}
+
+/** A byte argument as the caller's `Uint8Array`; anything else is `bad_input`, as core refuses it. */
+function swBytes(value: Bytes): Bytes {
+  if (bytesLength(value) === undefined) throw new SwError('bad_input');
+  return value;
 }
 
 /** Refuse a string that is not well-formed UTF-16; core's `String` cannot hold one (§4.9). */
@@ -401,7 +407,7 @@ export async function unwrap(key: SwHeldKey, wrapped: Bytes, what: string, to: s
     throw new SwError('bad_length');
   }
   const held = heldKey(key);
-  const ad = concat([utf8('chorus-wrap/1'), new Uint8Array([0]), lpText(what), lpText(to), lp(context)]);
+  const ad = concat([utf8('chorus-wrap/1'), new Uint8Array([0]), lpText(what), lpText(to), lp(swBytes(context))]);
   try {
     return await aesOpen(held.wrap, ['wrap'], wrapped.subarray(0, NONCE_LEN), wrapped.subarray(NONCE_LEN), ad);
   } finally {
@@ -427,7 +433,7 @@ function openValue(padded: Bytes): unknown {
 export async function openK(envelope: unknown, key: SwHeldKey, ad: Bytes): Promise<unknown> {
   const parsed = parseEnvelope(envelope);
   if (parsed.form !== 'k') throw new SwError('bad_envelope');
-  return openSingle(parsed, heldKey(key), ad);
+  return openSingle(parsed, heldKey(key), swBytes(ad));
 }
 
 async function openSingle(env: Extract<SwEnvelope, { form: 'k' }>, key: SwHeldKey, ad: Bytes): Promise<unknown> {
@@ -440,7 +446,7 @@ async function openSingle(env: Extract<SwEnvelope, { form: 'k' }>, key: SwHeldKe
 export async function openW(envelope: unknown, keys: SwHeldKey[], ad: Bytes): Promise<unknown> {
   const parsed = parseEnvelope(envelope);
   if (parsed.form !== 'w') throw new SwError('bad_envelope');
-  return openWrapped(parsed, heldKeys(keys), ad);
+  return openWrapped(parsed, heldKeys(keys), swBytes(ad));
 }
 
 async function openWrapped(
@@ -478,7 +484,7 @@ async function openWrapped(
 
 /** Open either envelope form with the issued keys the worker holds. */
 export async function open(envelope: unknown, keys: SwHeldKey[], ad: Bytes): Promise<unknown> {
-  return openParsed(parseEnvelope(envelope), heldKeys(keys), ad);
+  return openParsed(parseEnvelope(envelope), heldKeys(keys), swBytes(ad));
 }
 
 async function openParsed(env: SwEnvelope, keys: SwHeldKey[], ad: Bytes): Promise<unknown> {
