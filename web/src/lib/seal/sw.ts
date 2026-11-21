@@ -305,7 +305,7 @@ export interface SwHeldKey {
 }
 
 /** The symmetric unwrap of §4.9, one level: the secret a wrap carries under a held key. */
-export async function unwrap(key: SwHeldKey, wrapped: Bytes, what: string, to: string, context: Bytes): Promise<Bytes> {
+export async function unwrap(key: Pick<SwHeldKey, 'wrap'>, wrapped: Bytes, what: string, to: string, context: Bytes): Promise<Bytes> {
   if (wrapped.length < NONCE_LEN + TAG_LEN) throw new SwError('bad_length');
   const ad = concat([utf8('chorus-wrap/1'), new Uint8Array([0]), lpText(what), lpText(to), lp(context)]);
   return aesOpen(key.wrap, wrapped.slice(0, NONCE_LEN), wrapped.slice(NONCE_LEN), ad);
@@ -331,15 +331,17 @@ export async function openK(envelope: unknown, key: SwHeldKey, ad: Bytes): Promi
 export async function openW(envelope: unknown, keys: SwHeldKey[], ad: Bytes): Promise<unknown> {
   const e = parseEnvelope(envelope);
   if (e.form !== 'w') throw new SwError('bad_envelope');
+  const held = keys.map(({ kid, wrap }) => ({ kid, wrap }));
+  const context = new Uint8Array(ad);
   let named = false;
   for (const wrap of e.wraps) {
-    const candidates = keys.filter((k) => k.kid === wrap.kidText);
+    const candidates = held.filter((k) => k.kid === wrap.kidText);
     if (candidates.length === 0) continue;
     named = true;
     for (const key of candidates) {
       let content: Bytes;
       try {
-        content = await unwrap(key, wrap.wrap, 'env', `key:${wrap.kidText}`, ad);
+        content = await unwrap(key, wrap.wrap, 'env', `key:${wrap.kidText}`, context);
       } catch (err) {
         if (err instanceof SwError && err.code === 'open_failed') continue;
         throw err;
@@ -347,7 +349,7 @@ export async function openW(envelope: unknown, keys: SwHeldKey[], ad: Bytes): Pr
       // a wrap that opens but carries no 32-byte content key is skipped, as core does
       if (content.length !== 32) continue;
       const k = await importAes(await hkdfLabel(content, 'chorus/v1/seal'));
-      return openValue(await aesOpen(k, e.nonce, e.ct, ad));
+      return openValue(await aesOpen(k, e.nonce, e.ct, context));
     }
   }
   throw new SwError(named ? 'open_failed' : 'no_key');

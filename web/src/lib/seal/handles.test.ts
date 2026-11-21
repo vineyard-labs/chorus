@@ -82,6 +82,18 @@ describe('a held key is a handle, not bytes', () => {
 });
 
 describe('seal and open with handles', () => {
+  it('frames a k envelope with its original key id and nonce', async () => {
+    const key = await importSecret(secretA);
+    const input = { key, nonce: nonce.slice(), ad, value: 'original' };
+    const pending = seal(input);
+    input.key = { ...key, kid: 'changed' };
+    input.nonce.fill(0);
+    const envelope = await pending;
+    expect(envelope.k).toBe(key.kid);
+    expect(envelope.n).toBe(b64(nonce));
+    await expect(open({ envelope, keys: [key], ad })).resolves.toBe('original');
+  });
+
   it('round-trips a value and refuses the codes core refuses', async () => {
     const key = await importSecret(secretA);
     const other = await importSecret(secretB);
@@ -127,6 +139,14 @@ describe('seal and open with handles', () => {
       ] as [string, string][],
     };
     expect(await codeOf(() => open({ envelope: both, keys: [a, b], ad }))).toBe('open_failed');
+
+    const context = ad.slice();
+    const keys = [{ ...a }, { ...b }];
+    const pending = open({ envelope: corruptFirst, keys, ad: context });
+    for (const key of keys) key.kid = 'changed';
+    keys.length = 0;
+    context.fill(0);
+    await expect(pending).resolves.toBe('shared');
   });
 
   it('refuses a w envelope with no audience or a repeated one', async () => {

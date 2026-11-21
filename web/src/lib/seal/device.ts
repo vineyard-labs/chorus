@@ -116,11 +116,11 @@ export async function eciesWrap(input: EciesWrapInput): Promise<Bytes> {
  * Everything else — the ECDH x, the `E ‖ Q` salt, the HKDF label, the AES-GCM — is the same code.
  */
 export async function eciesWrapWith(ephemeralPrivate: CryptoKey, ephemeralPoint: Bytes, input: EciesWrapInput): Promise<Bytes> {
-  const owned = ownEciesInput(input);
+  const snapshot = ownEciesInput(input);
   try {
-    return await eciesWrapOwned(ephemeralPrivate, ephemeralPoint, owned);
+    return await eciesWrapOwned(ephemeralPrivate, owned(ephemeralPoint), snapshot);
   } finally {
-    owned.secret.fill(0);
+    snapshot.secret.fill(0);
   }
 }
 
@@ -168,16 +168,19 @@ export interface EciesUnwrapInput {
 
 /** Open an ECIES wrap with the device's exchange key; `bad_point` for an `E` off the curve. */
 export async function eciesUnwrap(input: EciesUnwrapInput): Promise<Bytes> {
-  const wrapped = input.wrapped;
+  const { key, wrapped, what, to, context } = input;
   if (wrapped.length < 65 + 12 + 16) throw new SealError('bad_length');
   const point = wrapped.slice(0, 65);
   const nonce = wrapped.slice(65, 77);
   const ct = wrapped.slice(77);
+  const privateKey = key.privateKey;
+  const publicPoint = owned(key.publicPoint);
+  const contextBytes = context === undefined ? EMPTY : owned(context);
   const e = await importPointEcdh(point);
-  const qPoint = point65(input.key.publicPoint);
-  const x = await ecdhX(input.key.privateKey, e);
+  const qPoint = point65(publicPoint);
+  const x = await ecdhX(privateKey, e);
   const k = await importAesKey(await hkdf(x, 'chorus/v1/ecies', concat(point, qPoint)), ['decrypt']);
-  return aesOpen(k, nonce, ct, wrapAd(input.what, input.to, input.context ?? EMPTY));
+  return aesOpen(k, nonce, ct, wrapAd(what, to, contextBytes));
 }
 
 /** The empty context of a wrap that has none. */
@@ -205,8 +208,11 @@ export interface VerifyInput {
  * `bad_point` for a key that is not canonical and `bad_signature` for a malformed signature (§4.9).
  */
 export async function verify(input: VerifyInput): Promise<boolean> {
-  const key = input.key instanceof CryptoKey ? input.key : await importSigningPublic(input.key);
-  return verifyWith(key, input.statement, input.signature);
+  const { key, statement, signature } = input;
+  if (key instanceof CryptoKey) return verifyWith(key, statement, signature);
+  const message = owned(statement);
+  const sig = owned(signature);
+  return verifyWith(await importSigningPublic(key), message, sig);
 }
 
 /** A public key handle from a canonical SPKI, for a caller that verifies many statements. */

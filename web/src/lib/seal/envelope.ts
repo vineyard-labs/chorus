@@ -147,10 +147,12 @@ export interface SealInput {
 
 /** Seal a JSON value under one held key: the `k` envelope of §3.1. */
 export async function seal(input: SealInput): Promise<EnvelopeK> {
-  const nonce = nonce12(input.nonce);
-  const plain = pad(canonicalBytes(input.value));
-  const ct = await aesSeal(input.key.seal, nonce, plain, input.ad);
-  return { $s: 1, c: b64(ct), k: input.key.kid, n: b64(nonce) };
+  const { key, ad, value } = input;
+  const { kid, seal } = key;
+  const nonce = owned(nonce12(input.nonce));
+  const plain = pad(canonicalBytes(value));
+  const ct = await aesSeal(seal, nonce, plain, ad);
+  return { $s: 1, c: b64(ct), k: kid, n: b64(nonce) };
 }
 
 /** One audience of a `w` envelope: the key that may open it and the nonce of its wrap (§3.5). */
@@ -224,15 +226,17 @@ export async function open(input: OpenInput): Promise<unknown> {
   }
 
   // §3.5: the first wrap under a key we hold that opens decides; a failed one is skipped
+  const keys = input.keys.map(({ kid, wrap }) => ({ kid, wrap }));
+  const ad = owned(input.ad);
   let anyNamed = false;
   for (const wrap of env.wraps) {
-    const candidates = input.keys.filter((k) => k.kid === wrap.kidText);
+    const candidates = keys.filter((k) => k.kid === wrap.kidText);
     if (candidates.length === 0) continue;
     anyNamed = true;
     for (const key of candidates) {
       let secret: Bytes;
       try {
-        secret = await unwrapWith(key.wrap, wrap.wrap, 'env', `key:${wrap.kidText}`, input.ad);
+        secret = await unwrapWith(key.wrap, wrap.wrap, 'env', `key:${wrap.kidText}`, ad);
       } catch (e) {
         if (e instanceof SealError && e.code === 'open_failed') continue;
         throw e;
@@ -241,7 +245,7 @@ export async function open(input: OpenInput): Promise<unknown> {
       if (secret.length !== KEY_LEN) continue;
       // the opener needs the content key's seal key only: one HKDF and one import, not a whole handle
       const content = await sealKeyOf(secret);
-      return decodeValue(await aesOpen(content, env.nonce, env.ct, input.ad));
+      return decodeValue(await aesOpen(content, env.nonce, env.ct, ad));
     }
   }
   throw new SealError(anyNamed ? 'open_failed' : 'no_key');

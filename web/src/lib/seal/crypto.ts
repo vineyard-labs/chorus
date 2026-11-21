@@ -47,8 +47,9 @@ export function parseLabel(label: string): HkdfLabel {
  * raw bytes by nature: it is the secret being *derived from*, not a key being used.
  */
 export async function hkdf(input: Bytes, label: HkdfLabel, salt: Bytes = new Uint8Array(0)): Promise<Bytes> {
+  const params = { name: 'HKDF', hash: 'SHA-256', salt: owned(salt), info: utf8(label) };
   const base = await crypto.subtle.importKey('raw', input, 'HKDF', false, ['deriveBits']);
-  const bits = await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info: utf8(label) }, base, 256);
+  const bits = await crypto.subtle.deriveBits(params, base, 256);
   return new Uint8Array(bits);
 }
 

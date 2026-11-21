@@ -4,7 +4,7 @@
 // (F4 A2).
 
 import { describe, expect, it } from 'vitest';
-import { eciesUnwrap, eciesWrap, generateExchangeKey } from './device';
+import { eciesUnwrap, eciesWrap, eciesWrapWith, generateExchangeKey, generateSigningKey, sign, verify } from './device';
 
 const WHAT = 'key';
 const TO = 'device:d1';
@@ -35,4 +35,46 @@ describe('eciesWrap', () => {
     expect([...wrapped.subarray(65, 77)]).toEqual(new Array(12).fill(3));
     expect(await eciesUnwrap({ key: recipient, wrapped, what: WHAT, to: TO })).toEqual(new Uint8Array(32).fill(5));
   });
+});
+
+it('wraps with a snapshot of the supplied ephemeral point', async () => {
+  const recipient = await generateExchangeKey();
+  const ephemeral = await generateExchangeKey();
+  const point = ephemeral.publicPoint.slice();
+  const secret = new Uint8Array(32).fill(5);
+  const pending = eciesWrapWith(ephemeral.privateKey, point, {
+    recipient: recipient.spki, nonce: new Uint8Array(12).fill(3), secret, what: WHAT, to: TO,
+  });
+  point.fill(0);
+  const wrapped = await pending;
+  expect(wrapped.slice(0, 65)).toEqual(ephemeral.publicPoint);
+  await expect(eciesUnwrap({ key: recipient, wrapped, what: WHAT, to: TO })).resolves.toEqual(secret);
+});
+
+it('unwraps with the recipient point and associated data passed at call time', async () => {
+  const recipient = await generateExchangeKey();
+  const other = await generateExchangeKey();
+  const context = new Uint8Array([1, 2, 3]);
+  const secret = new Uint8Array(32).fill(5);
+  const wrapped = await eciesWrap({
+    recipient: recipient.spki, nonce: new Uint8Array(12).fill(3), secret, what: WHAT, to: TO, context,
+  });
+  const key = { ...recipient, publicPoint: recipient.publicPoint.slice() };
+  const input = { key, wrapped, what: WHAT, to: TO, context };
+  const pending = eciesUnwrap(input);
+  key.publicPoint.fill(0);
+  key.privateKey = other.privateKey;
+  context.fill(0);
+  input.to = 'other';
+  await expect(pending).resolves.toEqual(secret);
+});
+
+it('verifies the supplied statement and signature across a public key import', async () => {
+  const key = await generateSigningKey();
+  const statement = new Uint8Array([1, 2, 3]);
+  const signature = await sign({ key, statement });
+  const pending = verify({ key: key.spki, statement, signature });
+  statement.fill(0);
+  signature.fill(0);
+  await expect(pending).resolves.toBe(true);
 });

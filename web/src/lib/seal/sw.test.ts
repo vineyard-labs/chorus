@@ -5,7 +5,7 @@
 
 import { beforeAll, describe, expect, it } from 'vitest';
 import { aesSeal } from './crypto';
-import { importSecret } from './index';
+import { importSecret, sealMulti } from './index';
 import type { SealKey } from './keys';
 import { buildAd, open, parseEnvelope, SwError } from './sw';
 
@@ -166,4 +166,24 @@ describe('open: a padded plaintext that pad could not have produced', () => {
       expect(await codeOfAsync(() => open(envelope, [held], ad))).toBe('bad_padding');
     }
   });
+});
+
+it('opens a w envelope using the keys and associated data present at call time', async () => {
+  const a = await importSecret(new Uint8Array(32).fill(1));
+  const b = await importSecret(new Uint8Array(32).fill(2));
+  const ad = new Uint8Array([1, 2, 3]);
+  const envelope = await sealMulti({
+    content: new Uint8Array(32).fill(3),
+    nonce: new Uint8Array(12).fill(4),
+    ad,
+    value: 'shared',
+    audiences: [{ key: a, wrapNonce: new Uint8Array(12).fill(5) }, { key: b, wrapNonce: new Uint8Array(12).fill(6) }],
+  });
+  const [first, second] = [a, b].sort((x, y) => x.kid < y.kid ? -1 : 1);
+  const keys = [{ ...first, wrap: second.wrap }, { ...second }];
+  const pending = open(envelope, keys, ad);
+  keys[1].wrap = first.wrap;
+  keys.length = 0;
+  ad.fill(0);
+  await expect(pending).resolves.toBe('shared');
 });

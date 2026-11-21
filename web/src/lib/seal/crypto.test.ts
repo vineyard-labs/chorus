@@ -3,11 +3,20 @@
 // reuses its nonce buffer in between would get a wrap that cannot be opened (F4 A2).
 
 import { describe, expect, it } from 'vitest';
-import { wrapWith, unwrapWith } from './crypto';
+import { hkdf, wrapWith, unwrapWith } from './crypto';
 import { importSecret } from './keys';
 
 const WHAT = 'env';
 const TO = 'key:kidDkidDkidDkidD';
+
+it('derives with the salt passed to HKDF before key import', async () => {
+  const secret = new Uint8Array(32).fill(7);
+  const salt = new Uint8Array(16).fill(1);
+  const expected = await hkdf(secret, 'chorus/v1/ecies', salt);
+  const pending = hkdf(secret, 'chorus/v1/ecies', salt);
+  salt.fill(0);
+  await expect(pending).resolves.toEqual(expected);
+});
 
 describe('wrapWith', () => {
   it('frames the nonce it encrypted under, even if the caller reuses the buffer', async () => {
