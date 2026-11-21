@@ -504,3 +504,38 @@ fn a_malformed_list_in_a_shared_space_does_not_close_it() {
         assert_eq!(delivered(&s.w, &a, "mention").len(), n + 1, "D-155: the mention still rings in {channel}");
     }
 }
+
+#[test]
+fn a_closed_nested_dm_thread_queues_no_notification() {
+    for damage in ["archived", "deleted", "malformed", "cycle"] {
+        let mut w = World::new();
+        let a = w.account("system", "a");
+        let b = w.account("person", "b");
+        let (space, _) = dm(&mut w, &a, &b);
+        let kai = w.member(&a, "Kai");
+        let robin = w.member(&b, "Robin");
+        let chat = w.private_channel(&a, &space, "Kai", &[&kai]);
+        let first = w.say(&a, &space, &chat, &[&kai], "start");
+        let thread = w.channel(&a, &space, "thread", "first", json!({"parent_message_id": first}));
+        let second = w.say(&a, &space, &thread, &[&kai], "continue");
+        let nested = w.channel(&a, &space, "thread", "second", json!({"parent_message_id": second}));
+        match damage {
+            "archived" | "deleted" => {
+                let kind = if damage == "archived" { "channel.archive" } else { "channel.delete" };
+                w.op(&a, kind, &format!("space:{space}"), &chat, json!({}));
+            }
+            "malformed" => {
+                w.c.execute("UPDATE channel SET member_ids = '{}' WHERE id = ?1", [&chat]).unwrap();
+            }
+            "cycle" => {
+                w.c.execute("UPDATE channel SET parent_message_id = ?2 WHERE id = ?1", [&thread, &second]).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let at = w.at();
+        chorus_server::activity::on_op(&w.c, &message_op(&b, &space, &nested, &robin, at), at).unwrap();
+        for kind in ["dm", "member_dm", "message", "mention"] {
+            assert!(delivered(&w, &a, kind).is_empty(), "{damage}: closed nested thread queued {kind}");
+        }
+    }
+}

@@ -494,25 +494,25 @@ pub enum Kept {
 /// D-098's kept set as stage 4 answers it, with the three-state outcome above. Read-only.
 pub fn kept_answer(conn: &Connection, account: &str, channel: &str) -> anyhow::Result<Kept> {
     let answer = crate::identity_load::answer(conn, account, crate::now_ms())?;
-    let Some(chat) = answer.chats.get(channel) else { return Ok(Kept::Closed) };
-    if chat.archived || chat.deleted {
-        return Ok(Kept::Closed);
-    }
-    let resolved = if chat.kind == chorus_core::identity::access::ChannelKind::Thread {
-        match chat.thread_parent_channel.as_ref().and_then(|parent| answer.chats.get(parent)) {
-            Some(parent) if !parent.archived && !parent.deleted => parent,
-            _ => return Ok(Kept::Closed),
+    use chorus_core::identity::access::{ChannelKind, SpaceKind};
+
+    let mut next = channel;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut malformed = false;
+    let resolved = loop {
+        let Some(chat) = answer.chats.get(next) else { return Ok(Kept::Closed) };
+        if !seen.insert(next) || chat.archived || chat.deleted {
+            return Ok(Kept::Closed);
         }
-    } else {
-        chat
+        malformed |= chat.listed.is_err();
+        if chat.kind != ChannelKind::Thread {
+            break chat;
+        }
+        let Some(parent) = chat.thread_parent_channel.as_deref() else { return Ok(Kept::Closed) };
+        next = parent;
     };
-    // An unreadable `member_ids` (the chat's own or its parent's) closes a DM or internal chat. In
-    // a shared space the field has no effect (D-155), so it closes nothing there (D3 r3 finding 4).
-    let shared = matches!(
-        resolved.space,
-        chorus_core::identity::access::SpaceKind::Shared | chorus_core::identity::access::SpaceKind::Other
-    );
-    if !shared && (chat.listed.is_err() || resolved.listed.is_err()) {
+    // D-155: only a DM or internal chat uses its stored member list.
+    if malformed && matches!(resolved.space, SpaceKind::Dm | SpaceKind::Internal) {
         return Ok(Kept::Closed);
     }
     // §5.7/D-264: outside our own space an excluded member who is here hides the chat, and a hidden
