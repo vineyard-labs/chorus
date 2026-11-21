@@ -29,6 +29,19 @@ class ChangedBaseTests(unittest.TestCase):
                     verify.main()
                 changed.assert_called_once_with(base)
 
+    def test_every_run_includes_the_script_tests(self):
+        # lbf4 opus 2: these tests guard verify.py's own argument parsing, so every run, even a
+        # docs-only one, must run them; otherwise a regression comes back with a green gate
+        with (
+            patch.object(sys, "argv", ["verify.py", "--changed=main"]),
+            patch.object(verify, "changed_paths", return_value=["docs/NOTES.md"]),
+            patch.object(verify, "run") as run,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            verify.main()
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertIn([sys.executable, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"], commands)
+
 
 if __name__ == "__main__":
     unittest.main()

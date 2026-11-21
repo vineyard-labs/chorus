@@ -157,6 +157,8 @@ def main():
             run(['npm', 'test'], cwd=editor)
     run([sys.executable, 'scripts/projection-check.py'])
     run([sys.executable, 'scripts/api-check.py'])
+    # this script's own tests (its argument parsing, scripts/test_verify.py): cheap, so every run
+    run([sys.executable, '-m', 'unittest', 'discover', '-s', 'scripts', '-p', 'test_*.py'])
     if 'rust' in stages:
         run(['cargo', 'fmt', '--all', '--check'])
         run(['cargo', 'clippy', '--workspace', '--all-targets', '--', '-D', 'warnings'])
