@@ -519,8 +519,11 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
 - Web: `generateKey({name: 'ECDH', namedCurve: 'P-256'}, false, ['deriveBits'])`, kept in
   IndexedDB like the device key.
 - Android: a software key (`KeyPairGenerator("EC")`, as `WebPushCrypto` does), its PKCS#8 bytes
-  wrapped by a non-exportable Keystore AES-GCM key `chorus-seal-wrap-v1` in `noBackupFilesDir`,
-  the pattern of `DatabaseKey`; erased with the copy (D-152). ECDH runs in core through UniFFI.
+  wrapped by a non-exportable Keystore AES-GCM key `chorus_seal_wrap` and stored in
+  `noBackupFilesDir`. Both are erased with the copy (D-152). Loading the seal key never generates
+  one. A missing or unreadable key on a registered device requires explicit re-approval. A new
+  enrollment can create a key when no wrapped file, marker or wrapping alias exists. ECDH runs
+  in core through UniFFI.
 - Registered by `PUT /devices/seal-key {seal_key, seal_sig, approve?}` (`device.seal_key`,
   `device.seal_sig`; `approve` the tag of a device waiting to be approved, §4.9, shown to the
   account's devices beside the seal key; the call may be made again with the same seal key to add

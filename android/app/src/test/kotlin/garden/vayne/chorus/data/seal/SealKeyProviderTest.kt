@@ -34,7 +34,12 @@ class SealKeyProviderTest {
         var erased = false
             private set
 
+        private var present = false
+
+        override fun exists(): Boolean = present
+
         override fun seal(plain: ByteArray): ByteArray {
+            present = true
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, key)
             return cipher.iv + cipher.doFinal(plain)
@@ -60,12 +65,15 @@ class SealKeyProviderTest {
         }
 
         override fun erase() {
+            present = false
             erased = true
         }
     }
 
     /** A [WrappingKey] whose Keystore key is gone: `getKey(alias, null) == null` on a device. */
     private class MissingWrapper : WrappingKey {
+        override fun exists(): Boolean = false
+
         override fun seal(plain: ByteArray): ByteArray = throw IllegalStateException("no wrapping key to seal with")
 
         override fun open(ivAndCiphertext: ByteArray): ByteArray = throw SealKeyLostException(AndroidWrappingKey.LOST)
@@ -95,7 +103,7 @@ class SealKeyProviderTest {
     @Test fun theFirstCallCreatesWrapsAndSavesTheKeyAndTheSecondReadsItBack() {
         val directory = directory()
         val (provider, generated) = provider(directory, FakeWrapper())
-        val (pkcs8, spki) = provider.material()
+        val (pkcs8, spki) = provider.createForEnrollment()
         assertEquals(1, generated.count)
         assertEquals(SPKI_LEN, spki.size)
         // the file is one byte of version, then iv ‖ ciphertext ‖ tag: never the plaintext
@@ -125,7 +133,7 @@ class SealKeyProviderTest {
         val threads = (1..8).map {
             thread {
                 val instance = SealKeyProvider(File(directory, "chorus-seal-key-v1"), { wrapper }, generated::next)
-                pairs.add(instance.material())
+                pairs.add(instance.createForEnrollment())
             }
         }
         threads.forEach { it.join() }
@@ -141,7 +149,7 @@ class SealKeyProviderTest {
         val directory = directory()
         val generated = Generated()
         val first = SealKeyProvider(File(directory, "chorus-seal-key-v1"), { FakeWrapper() }, generated::next)
-        first.material()
+        first.createForEnrollment()
         assertEquals(1, generated.count)
         val file = File(directory, "chorus-seal-key-v1")
         val saved = file.readBytes()
@@ -160,15 +168,17 @@ class SealKeyProviderTest {
         val directory = directory()
         val generated = Generated()
         val first = SealKeyProvider(File(directory, "chorus-seal-key-v1"), { FakeWrapper() }, generated::next)
-        first.material()
+        first.createForEnrollment()
         val file = File(directory, "chorus-seal-key-v1")
         val saved = file.readBytes()
+        assertTrue(first.marker.delete())
 
         // the wrapped file is still there but the Keystore has no key under the alias (a restored
         // app-private copy without the Keystore, or a hardware reset): typed, never a new pair
         val after = SealKeyProvider(File(directory, "chorus-seal-key-v1"), { MissingWrapper() }, generated::next)
         val lost = assertThrows(SealKeyLostException::class.java) { after.material() }
         assertTrue(lost.message!!.contains("approved again"))
+        assertThrows(SealKeyLostException::class.java) { after.createForEnrollment() }
         assertEquals(1, generated.count)
         assertArrayEquals(saved, file.readBytes())
     }
@@ -176,7 +186,7 @@ class SealKeyProviderTest {
     @Test fun aDamagedFileIsTypedAndNeverReplaced() {
         val directory = directory()
         val (provider, generated) = provider(directory, FakeWrapper())
-        provider.material()
+        provider.createForEnrollment()
         val file = File(directory, "chorus-seal-key-v1")
         // a version this build does not know
         val bytes = file.readBytes()
@@ -188,6 +198,7 @@ class SealKeyProviderTest {
         val truncated = byteArrayOf(SealKeyProvider.VERSION, 1, 2, 3)
         file.writeBytes(truncated)
         assertThrows(SealKeyLostException::class.java) { provider.material() }
+        assertThrows(SealKeyLostException::class.java) { provider.createForEnrollment() }
         assertArrayEquals(truncated, file.readBytes())
         assertEquals(1, generated.count)
     }
@@ -199,7 +210,7 @@ class SealKeyProviderTest {
         val stale = File(directory, SealKeyProvider.TEMP_PREFIX + "stale.tmp")
         stale.writeBytes(byteArrayOf(7, 7, 7))
         val (provider, generated) = provider(directory, FakeWrapper())
-        val (pkcs8, spki) = provider.material()
+        val (pkcs8, spki) = provider.createForEnrollment()
         assertEquals(1, generated.count)
         assertTrue(pkcs8.isNotEmpty())
         assertEquals(SPKI_LEN, spki.size)
@@ -210,7 +221,7 @@ class SealKeyProviderTest {
         val directory = directory()
         val generated = Generated()
         val first = SealKeyProvider(File(directory, "chorus-seal-key-v1"), { FakeWrapper() }, generated::next)
-        first.material()
+        first.createForEnrollment()
         assertEquals(1, generated.count)
         assertTrue("a registration leaves its marker", first.marker.exists())
         // the wrapped file is gone (a restored app-private copy without the Keystore, a wiped
@@ -220,22 +231,73 @@ class SealKeyProviderTest {
         val after = SealKeyProvider(File(directory, "chorus-seal-key-v1"), { FakeWrapper() }, generated::next)
         val lost = assertThrows(SealKeyLostException::class.java) { after.material() }
         assertTrue(lost.message!!.contains("approved again"))
+        assertThrows(SealKeyLostException::class.java) { after.createForEnrollment() }
         assertEquals("the generator must not run on a lost registered key", 1, generated.count)
         assertFalse(File(directory, "chorus-seal-key-v1").exists())
     }
 
-    @Test fun eraseForgetsTheFileAndTheWrappingKeyAndALaterCallStartsAgain() {
+    @Test fun readingALegacyKeyRestoresTheRegistrationMarkerBeforeReturningIt() {
         val directory = directory()
         val wrapper = FakeWrapper()
         val (provider, generated) = provider(directory, wrapper)
-        val first = provider.material()
+        val original = provider.createForEnrollment()
+        assertTrue(provider.marker.delete())
+        val reopened = SealKeyProvider(File(directory, "chorus-seal-key-v1"), { wrapper }, generated::next)
+        assertArrayEquals(original.second, reopened.material().second)
+        assertTrue("a readable legacy file regains its marker", reopened.marker.exists())
+
+        assertTrue(File(directory, "chorus-seal-key-v1").delete())
+        assertThrows(SealKeyLostException::class.java) { reopened.material() }
+        assertEquals(1, generated.count)
+    }
+
+    @Test fun lossOfKeyFileAndMarkerWithTheAliasStillPresentRequiresReapproval() {
+        val directory = directory()
+        val wrapper = FakeWrapper()
+        val (provider, generated) = provider(directory, wrapper)
+        provider.createForEnrollment()
+        val keyFile = File(directory, "chorus-seal-key-v1")
+        assertTrue(keyFile.delete())
+        assertTrue(provider.marker.delete())
+
+        val reopened = SealKeyProvider(keyFile, { wrapper }, generated::next)
+        assertThrows(SealKeyLostException::class.java) { reopened.material() }
+        assertThrows(SealKeyLostException::class.java) { reopened.createForEnrollment() }
+        assertFalse(keyFile.exists())
+        assertEquals(1, generated.count)
+    }
+
+    @Test fun lossOfAllLocalEvidenceNeverGeneratesDuringOrdinaryUse() {
+        val directory = directory()
+        val (provider, generated) = provider(directory, FakeWrapper())
+        provider.createForEnrollment()
+        val keyFile = File(directory, "chorus-seal-key-v1")
+        assertTrue(keyFile.delete())
+        assertTrue(provider.marker.delete())
+
+        val reopened = SealKeyProvider(keyFile, { MissingWrapper() }, generated::next)
+        assertThrows(SealKeyLostException::class.java) { reopened.material() }
+        assertFalse(keyFile.exists())
+        assertEquals(1, generated.count)
+    }
+
+    @Test fun eraseForgetsTheFileAndTheWrappingKeyBeforeTheNextEnrollment() {
+        val directory = directory()
+        val wrapper = FakeWrapper()
+        val (provider, generated) = provider(directory, wrapper)
+        val first = provider.createForEnrollment()
+        val stale = File(directory, SealKeyProvider.TEMP_PREFIX + "stale.tmp")
+        stale.writeBytes(byteArrayOf(1))
         provider.eraseAll()
         assertFalse(File(directory, "chorus-seal-key-v1").exists())
         assertTrue(wrapper.erased)
-        // a new key on the next call
+        assertFalse(provider.marker.exists())
+        assertFalse(stale.exists())
+        assertThrows(SealKeyLostException::class.java) { provider.material() }
+        // A new enrollment can now install a key.
         val nextWrapper = FakeWrapper()
         val next = SealKeyProvider(File(directory, "chorus-seal-key-v1"), { nextWrapper }, generated::next)
-        val second = next.material()
+        val second = next.createForEnrollment()
         assertEquals(2, generated.count)
         assertNotEquals(first.second.toList(), second.second.toList())
         assertArrayEquals(second.second, next.material().second)

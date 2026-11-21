@@ -1573,11 +1573,12 @@ pad once. The JSON reader allows for the containers around a sealed leaf, includ
 states and quoted attachments. The shared parser bounds nesting before deserialization, so
 decrypted plaintext is capped at the leaf limit without serde_json refusing the last valid level.
 
-Android, the seal key (ENCRYPTION 4.1, 4.10): `SealKeyProvider` holds the file, one process-wide
-lock and the typed failure. `SealKeyLostException` is thrown for exactly one meaning — a key that
-exists and cannot be unwrapped (a Keystore key that is missing, was invalidated or will not unwrap
-the file, or a damaged file) — and never comes with a new key: a fresh pair would strand every wrap
-addressed to the old SPKI. Callers should send the person through approving a new seal key (5.2).
+Android, the seal key (ENCRYPTION 4.1, 4.10): `SealKeyProvider` uses one process-wide lock. Reads
+return the saved key or raise `SealKeyLostException`, even when all local evidence has vanished.
+A readable legacy file regains its marker before returning the key. New-device enrollment checks
+both the marker and the wrapping alias before generating. On a registered device, key loss goes
+through explicit re-approval (5.2). Sign-out erases the wrapped file, marker and alias. Its pending
+flag lets deletion failures retry after a restart.
 
 What the JVM tests do and do not prove: `SealKeyProviderTest` runs the file, the one-time creation
 under the shared lock, the unique temporary name, the typed loss for a *changed* wrapping key (the

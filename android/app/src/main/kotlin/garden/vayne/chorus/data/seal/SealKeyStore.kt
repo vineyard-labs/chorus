@@ -11,11 +11,11 @@ import java.util.Base64
  * This device's seal key (ENCRYPTION.md §4.1, §4.10): the P-256 key pair ECDH runs with in core.
  *
  * The private half is PKCS#8 wrapped by a non-exportable Android Keystore AES-256-GCM key
- * (`chorus_seal_wrap`, made on first use) and kept in `noBackupFilesDir`, the pattern of
+ * (`chorus_seal_wrap`, made during enrollment) and kept in `noBackupFilesDir`, the pattern of
  * `DatabaseKey`; the public half rides with it as its 91-byte SPKI, and the wrapped plaintext is
  * `PKCS#8 ‖ SPKI`, so the two can never disagree. [`SealKeyProvider`] holds the file, the lock and
- * the typed failure; this object is the app's entry point. Nothing here is called yet: the keyring
- * and the sync engine come later, and sign-out erases it with the copy (D-152, [eraseAll]).
+ * the typed failure; this object is the app's entry point. Sign-out erases the key with the copy
+ * (D-152, [eraseAll]).
  *
  * §4.1's `seal_sig` is made by the existing device key ([DeviceKey]): the harness signs
  * `"chorus-seal-key\n" + device_id + "\n" + b64(SPKI(seal key))`, the Keystore answers DER, and
@@ -25,6 +25,12 @@ internal object SealKeyStore {
     /** The Keystore key that wraps the seal key's PKCS#8 (§4.1). */
     private const val ALIAS = "chorus_seal_wrap"
     private const val FILE = "chorus-seal-key-v1"
+
+    /**
+     * Prepare the SPKI during new-device enrollment. For an existing device, use [spki] and
+     * handle key loss through explicit re-approval.
+     */
+    fun createForEnrollment(context: Context): ByteArray = provider(context).createForEnrollment().second
 
     /** The seal key's private half, PKCS#8, for core's ECIES unwrap (`seal_ecies_unwrap`). */
     fun pkcs8(context: Context): ByteArray = provider(context).material().first
@@ -46,7 +52,7 @@ internal object SealKeyStore {
     }
 
     /**
-     * Forget the seal key and its wrapper (D-152's erase). A later run makes a new pair. Throws
+     * Forget the seal key and its wrapper (D-152's erase). Throws
      * nothing for a key that does not exist.
      */
     fun eraseAll(context: Context) {
