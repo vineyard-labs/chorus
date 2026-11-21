@@ -3,7 +3,7 @@
 // depth is either inexpressible there or already refused by Rust's parser. Core refuses the same
 // values (`envelope::canonical_value`), so this pins the web half of that rule.
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { canonicalJson, MAX_DEPTH } from './json';
 import { SealError } from './errors';
 import { buildAd, SwError } from './sw';
@@ -94,5 +94,24 @@ describe('canonical JSON: depth', () => {  const nest = (depth: number): unknown
     expect(canonicalJson(nest(MAX_DEPTH))).toBe('['.repeat(MAX_DEPTH) + 'null' + ']'.repeat(MAX_DEPTH));
     expect(codeOf(() => canonicalJson(nest(MAX_DEPTH + 1)))).toBe('bad_input');
     expect(codeOf(() => canonicalJson(nest(5000)))).toBe('bad_input');
+  });
+});
+
+describe('member names sort in UTF-8 byte order without byte copies (F3-A6)', () => {
+  it('orders names as their UTF-8 bytes, which is code point order, not UTF-16 order', () => {
+    // UTF-16 puts the surrogate pair of U+10000 (D800 DC00) before U+E000 and U+FFFF; UTF-8 and
+    // code points put it after them (F0 90 80 80 > EF BF BF > EE 80 80)
+    const value = { '\u{10000}': 1, '￿': 2, '': 3, z: 4, 'é': 5, a: 6, ab: 7, '': 8 };
+    expect(canonicalJson(value)).toBe('{"":8,"a":6,"ab":7,"z":4,"é":5,"":3,"￿":2,"\u{10000}":1}');
+  });
+
+  it('encodes no name to bytes while it sorts', () => {
+    const encode = vi.spyOn(TextEncoder.prototype, 'encode');
+    try {
+      canonicalJson({ secret: 1, another: 2, third: { nested: 3, inner: 4 } });
+      expect(encode).not.toHaveBeenCalled();
+    } finally {
+      encode.mockRestore();
+    }
   });
 });

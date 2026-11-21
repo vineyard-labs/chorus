@@ -15,7 +15,6 @@ import { LONE_SURROGATE, MAX_DEPTH } from './opened-json';
 
 export { MAX_DEPTH };
 
-const encoder = new TextEncoder();
 
 /** Refuse a string that is not well-formed UTF-16; `bad_input`, as core refuses the text. */
 function text(s: string): string {
@@ -30,15 +29,27 @@ function numberText(n: number): string {
   return String(n);
 }
 
+/**
+ * Byte order of the names' UTF-8, compared on the UTF-16 code units without encoding either name
+ * (a byte copy of a member name would outlive the seal that clears its plaintext). For well-formed
+ * text UTF-8 order is code point order, and UTF-16 order differs from it only where a surrogate
+ * (an astral character) meets U+E000–U+FFFF: lifting the surrogates above that range restores it.
+ * A name with a lone surrogate is refused after the sort, so its place in the order never matters.
+ */
 function compareText(a: string, b: string): number {
-  if (a === b) return 0;
-  const ab = encoder.encode(a);
-  const bb = encoder.encode(b);
-  const n = Math.min(ab.length, bb.length);
+  const n = Math.min(a.length, b.length);
   for (let i = 0; i < n; i++) {
-    if (ab[i] !== bb[i]) return ab[i] - bb[i];
+    const x = a.charCodeAt(i);
+    const y = b.charCodeAt(i);
+    if (x !== y) return codePointRank(x) - codePointRank(y);
   }
-  return ab.length - bb.length;
+  return a.length - b.length;
+}
+
+function codePointRank(unit: number): number {
+  if (unit >= 0xd800 && unit <= 0xdfff) return unit + 0x2000;
+  if (unit >= 0xe000) return unit - 0x800;
+  return unit;
 }
 
 function inner(value: unknown, depth: number): string {
