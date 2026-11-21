@@ -137,19 +137,14 @@ impl Offsite {
     /// endpoint may not carry credentials or a query/fragment: this client signs the path it is
     /// given, and the health answer must never echo a URL's secrets.
     pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.part_bytes >= 5 * 1024 * 1024,
-            "offsite.part_bytes must be at least 5 MiB (it is {})",
-            self.part_bytes
-        );
+        anyhow::ensure!(self.part_bytes >= 5 * 1024 * 1024, "offsite.part_bytes must be at least 5 MiB");
         anyhow::ensure!(
             self.part_bytes.is_multiple_of(64 * 1024),
-            "offsite.part_bytes must be a multiple of 64 KiB (it is {})",
-            self.part_bytes
+            "offsite.part_bytes must be a multiple of 64 KiB"
         );
         if !self.endpoint.trim().is_empty() {
             let url = reqwest::Url::parse(self.endpoint.trim())
-                .map_err(|error| anyhow::anyhow!("offsite.endpoint is not a URL: {error}"))?;
+                .map_err(|_| anyhow::anyhow!("offsite.endpoint is not a valid URL"))?;
             anyhow::ensure!(
                 url.username().is_empty() && url.password().is_none(),
                 "offsite.endpoint must not carry a username or password"
@@ -285,8 +280,14 @@ impl Config {
         if !path.exists() {
             return Ok(Config::default());
         }
-        let text = std::fs::read_to_string(path)?;
-        let mut cfg: Config = toml::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        let text = std::fs::read_to_string(path).map_err(|_| anyhow::anyhow!("could not read the configuration file"))?;
+        let mut cfg: Config = toml::from_str(&text).map_err(|error| match error.span() {
+            Some(span) => {
+                let (line, column) = toml_line_col(&text, span.start);
+                anyhow::anyhow!("invalid configuration TOML at line {line}, column {column}")
+            }
+            None => anyhow::anyhow!("invalid configuration TOML"),
+        })?;
         cfg.offsite.validate()?;
         cfg.source = Some(path.to_path_buf());
         Ok(cfg)
@@ -312,6 +313,23 @@ impl Config {
     pub fn backup_dir(&self) -> PathBuf {
         self.backup.dir.clone().unwrap_or_else(|| self.server.data_dir.join("backups"))
     }
+}
+
+fn toml_line_col(text: &str, byte_offset: usize) -> (usize, usize) {
+    let mut line = 1usize;
+    let mut column = 1usize;
+    for (index, ch) in text.char_indices() {
+        if index >= byte_offset {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    (line, column)
 }
 
 #[cfg(test)]
@@ -340,6 +358,28 @@ mod tests {
         let limits = c.security.sync_limits();
         assert_eq!((limits.per_account, limits.per_address), (20, 30));
         assert_eq!((limits.frame_burst, limits.frames_per_second), (200.0, 50.0));
+    }
+
+    #[test]
+    fn config_load_errors_omit_source_lines_values_and_paths() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let path_marker = "synthetic-cfg-path-marker";
+        let value_marker = "synthetic-cfg-secret-value";
+        let root = crate::offsite::Tree(target.join(format!("cfg-{path_marker}-{:016x}", rand::random::<u64>())));
+        std::fs::create_dir(&root.0).unwrap();
+
+        let bad_type = root.0.join("bad-type.toml");
+        std::fs::write(&bad_type, format!("[offsite]\npart_bytes = \"{value_marker}\"\n")).unwrap();
+        let error = format!("{:#}", Config::load(Some(&bad_type)).unwrap_err());
+        assert!(!error.contains(value_marker), "config parse error echoed raw value: {error}");
+        assert!(!error.contains(path_marker), "config parse error echoed path: {error}");
+        assert!(error.contains("line 2"), "config parse error should report location: {error}");
+
+        let bad_syntax = root.0.join("bad-syntax.toml");
+        std::fs::write(&bad_syntax, format!("[offsite]\nrecipient = \"{value_marker}\n")).unwrap();
+        let error = format!("{:#}", Config::load(Some(&bad_syntax)).unwrap_err());
+        assert!(!error.contains(value_marker), "config syntax error echoed raw source line: {error}");
+        assert!(!error.contains(path_marker), "config syntax error echoed path: {error}");
     }
 }
 

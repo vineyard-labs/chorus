@@ -65,7 +65,16 @@ pub fn snapshot_db(conn: &Connection, connected_devices: usize) -> anyhow::Resul
         [],
         |r| r.get(0),
     )?;
-    let last_error = db::meta(conn, "last_error")?.and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let last_error = db::meta(conn, "last_error")?.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).map(
+        |raw| {
+            let (source, message) = match raw.get("source").and_then(Value::as_str) {
+                Some("backup") => ("backup", "local nightly backup failed"),
+                _ => ("internal", "an internal server error occurred"),
+            };
+            let at = raw.get("at").and_then(Value::as_i64);
+            json!({"source": source, "at": at, "message": message})
+        },
+    );
     Ok(json!({
         "op_count": op_count,
         "connected_devices": connected_devices,

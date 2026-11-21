@@ -28,7 +28,7 @@ pub(crate) struct Manifest<B = Vec<BlobEntry>> {
 }
 
 fn digest(path: &Path) -> anyhow::Result<(String, u64)> {
-    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut file = File::open(path).context("opening backup file")?;
     let mut hasher = Sha256::new();
     let mut size = 0u64;
     let mut buf = [0u8; 64 * 1024];
@@ -72,7 +72,7 @@ fn safe_remove_snapshot(root: &Path, snapshot: &Path) -> anyhow::Result<()> {
 /// Create one self-describing snapshot directory inside `to` (or configured `backup.dir`).
 /// The DB copy is made through SQLite's online backup API; blobs are copied by content hash.
 pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
-    ensure!(cfg.db_path().is_file(), "database does not exist: {}", cfg.db_path().display());
+    ensure!(cfg.db_path().is_file(), "the server database does not exist");
     let root = to.map(Path::to_path_buf).unwrap_or_else(|| cfg.backup_dir());
     fs::create_dir_all(&root)?;
     let (stamp, _) = local_stamp()?;
@@ -92,24 +92,16 @@ pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
             let source = blob_path(&cfg.blob_dir(), &entry.hash)?;
             let target = blob_path(&root.join("blobs"), &entry.hash)?;
             let (actual_hash, actual_size) = digest(&source)?;
-            ensure!(actual_hash == entry.hash && actual_size == entry.size, "source blob mismatch: {}", entry.hash);
+            ensure!(actual_hash == entry.hash && actual_size == entry.size, "source blob mismatch");
             if target.exists() {
                 let (existing_hash, existing_size) = digest(&target)?;
-                ensure!(
-                    existing_hash == entry.hash && existing_size == entry.size,
-                    "backup blob mismatch: {}",
-                    entry.hash
-                );
+                ensure!(existing_hash == entry.hash && existing_size == entry.size, "backup blob mismatch");
             } else {
                 fs::create_dir_all(target.parent().unwrap())?;
                 let part = target.with_extension(format!("part-{:08x}", rand::random::<u32>()));
                 fs::copy(&source, &part)?;
                 let (copied_hash, copied_size) = digest(&part)?;
-                ensure!(
-                    copied_hash == entry.hash && copied_size == entry.size,
-                    "blob changed during backup: {}",
-                    entry.hash
-                );
+                ensure!(copied_hash == entry.hash && copied_size == entry.size, "blob changed during backup");
                 fs::rename(part, target)?;
             }
             blobs.push(entry);
@@ -546,48 +538,59 @@ pub fn rotate(cfg: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Run one local nightly backup check/snapshot/rotation step with redacted logging and health state.
+pub async fn run_local_nightly_step(cfg: &Config) -> Option<PathBuf> {
+    let task_cfg = cfg.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let (stamp, time) = local_stamp()?;
+        let date = &stamp[..8];
+        if time >= task_cfg.backup.time
+            && !snapshots(&task_cfg.backup_dir())?.iter().any(|p| {
+                p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("chorus-{date}")))
+            })
+        {
+            let snapshot = create(&task_cfg, None)?;
+            rotate(&task_cfg)?;
+            return Ok::<_, anyhow::Error>(Some(snapshot));
+        }
+        Ok(None)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.into()));
+
+    match result {
+        Ok(Some(snapshot)) => {
+            tracing::info!("nightly backup complete");
+            Some(snapshot)
+        }
+        Ok(None) => None,
+        Err(_) => {
+            tracing::error!(category = "local_backup", "nightly backup failed");
+            if let Ok(conn) = db::open(&cfg.db_path()) {
+                let detail = serde_json::json!({
+                    "source": "backup",
+                    "at": now_ms(),
+                    "message": "local nightly backup failed",
+                });
+                let _ = db::set_meta(&conn, "last_error", &detail.to_string());
+            }
+            None
+        }
+    }
+}
+
 /// Check once a minute; missed backup time is caught up when `serve` starts later that day.
 pub fn start_nightly(cfg: Config) -> anyhow::Result<()> {
     ensure!(valid_time(&cfg.backup.time), "backup.time must be HH:MM");
     tokio::spawn(async move {
         loop {
-            let cfg = cfg.clone();
-            let error_cfg = cfg.clone();
-            let task_cfg = cfg.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                let (stamp, time) = local_stamp()?;
-                let date = &stamp[..8];
-                if time >= task_cfg.backup.time
-                    && !snapshots(&task_cfg.backup_dir())?.iter().any(|p| {
-                        p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("chorus-{date}")))
-                    })
-                {
-                    let snapshot = create(&task_cfg, None)?;
-                    tracing::info!(backup = %snapshot.display(), "nightly backup complete");
-                    rotate(&task_cfg)?;
-                    return Ok::<_, anyhow::Error>(Some(snapshot));
-                }
-                Ok(None)
-            })
-            .await
-            .unwrap_or_else(|e| Err(e.into()));
-            match result {
-                Ok(Some(snapshot)) => {
-                    // D-165: after the local snapshot is finished and closed, encrypt and upload it
-                    // offsite; once a month (check_days) also re-read the object it uploaded. Both run
-                    // here, off the async worker for file work and after the DB writer is done.
-                    crate::offsite::run_nightly(&cfg, &snapshot).await;
-                    if cfg.offsite.configured() && crate::offsite::check_due(&cfg, now_ms()).await {
-                        crate::offsite::run_check(&cfg).await;
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::error!(error = %error, "nightly backup failed");
-                    if let Ok(conn) = db::open(&error_cfg.db_path()) {
-                        let detail = serde_json::json!({"source":"backup","at":now_ms(),"message":error.to_string()});
-                        let _ = db::set_meta(&conn, "last_error", &detail.to_string());
-                    }
+            if let Some(snapshot) = run_local_nightly_step(&cfg).await {
+                // D-165: after the local snapshot is finished and closed, encrypt and upload it
+                // offsite; once a month (check_days) also re-read the object it uploaded. Both run
+                // here, off the async worker for file work and after the DB writer is done.
+                crate::offsite::run_nightly(&cfg, &snapshot).await;
+                if cfg.offsite.configured() && crate::offsite::check_due(&cfg, now_ms()).await {
+                    crate::offsite::run_check(&cfg).await;
                 }
             }
             tokio::time::sleep(Duration::from_secs(60)).await;

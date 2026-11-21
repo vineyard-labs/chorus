@@ -142,3 +142,99 @@ async fn restore_window_shows_in_health_and_closes_for_admins_only() {
     drop(client);
     common::release(state, &test_dir).await;
 }
+
+#[tokio::test]
+async fn failed_local_backup_and_health_omit_paths_and_raw_errors() {
+    use std::sync::{Arc, Mutex};
+    use tracing::Instrument;
+    use tracing::instrument::WithSubscriber;
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Capture;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let marker = "synthetic-local-backup-marker";
+    let mut cfg = Config::default();
+    cfg.server.data_dir = common::http_test_dir(&format!("health-{marker}"));
+    cfg.backup.time = "00:00".into();
+    let test_dir = cfg.server.data_dir.clone();
+
+    // Missing database must not echo its path.
+    let missing_err = format!("{:#}", chorus_server::backup::create(&cfg, None).unwrap_err());
+    assert!(!missing_err.contains(marker), "missing db error leaked path: {missing_err}");
+
+    let mut conn = db::open(&cfg.db_path()).unwrap();
+    db::migrate(&mut conn).unwrap();
+    let hash = "ab".repeat(32);
+    conn.execute(
+        "INSERT INTO blob(hash, size, mime, stored_at, uploaded_by, is_complete) VALUES (?1, 4, 'text/plain', 0, 'u', 1)",
+        [&hash],
+    )
+    .unwrap();
+    let missing_blob_err = format!("{:#}", chorus_server::backup::create(&cfg, None).unwrap_err());
+    assert!(!missing_blob_err.contains(marker), "missing blob error leaked path: {missing_blob_err}");
+
+    // Exercise the local nightly hook on failure and capture its tracing logs + complete health output.
+    let fail_logs = Capture::default();
+    let fail_subscriber = tracing_subscriber::fmt().with_writer(fail_logs.clone()).with_ansi(false).finish();
+    let outcome = chorus_server::backup::run_local_nightly_step(&cfg)
+        .instrument(tracing::info_span!("test"))
+        .with_subscriber(fail_subscriber)
+        .await;
+    assert!(outcome.is_none());
+    let fail_log_text = String::from_utf8_lossy(&fail_logs.0.lock().unwrap()).into_owned();
+    assert!(fail_log_text.contains("nightly backup failed"), "{fail_log_text}");
+    assert!(!fail_log_text.contains(marker), "nightly failure log leaked path: {fail_log_text}");
+    assert!(!fail_log_text.contains(&hash), "nightly failure log leaked blob hash: {fail_log_text}");
+
+    let health = chorus_server::health::snapshot(&conn, &cfg, 0).await.unwrap();
+    let health_text = health.to_string();
+    assert!(!health_text.contains(marker), "health response leaked path: {health_text}");
+    assert!(!health_text.contains(&hash), "health response leaked blob hash: {health_text}");
+    assert_eq!(health["last_error"]["source"], "backup");
+    assert_eq!(health["last_error"]["message"], "local nightly backup failed");
+
+    // Legacy raw server_meta.last_error with a path marker must also be sanitized by health.
+    db::set_meta(
+        &conn,
+        "last_error",
+        &serde_json::json!({"source":"backup","at":99,"message":format!("opening /{marker}/chorus.db")}).to_string(),
+    )
+    .unwrap();
+    let legacy_health = chorus_server::health::snapshot(&conn, &cfg, 0).await.unwrap();
+    let legacy_text = legacy_health.to_string();
+    assert!(!legacy_text.contains(marker), "health response leaked legacy last_error: {legacy_text}");
+    assert_eq!(legacy_health["last_error"]["source"], "backup");
+    assert_eq!(legacy_health["last_error"]["at"], 99);
+    assert_eq!(legacy_health["last_error"]["message"], "local nightly backup failed");
+
+    // Exercise the local nightly hook on success and confirm the snapshot path is omitted from logs.
+    conn.execute("DELETE FROM blob", []).unwrap();
+    drop(conn);
+    let ok_logs = Capture::default();
+    let ok_subscriber = tracing_subscriber::fmt().with_writer(ok_logs.clone()).with_ansi(false).finish();
+    let snapshot = chorus_server::backup::run_local_nightly_step(&cfg)
+        .instrument(tracing::info_span!("test"))
+        .with_subscriber(ok_subscriber)
+        .await;
+    assert!(snapshot.is_some());
+    let ok_log_text = String::from_utf8_lossy(&ok_logs.0.lock().unwrap()).into_owned();
+    assert!(ok_log_text.contains("nightly backup complete"), "{ok_log_text}");
+    assert!(!ok_log_text.contains(marker), "nightly success log leaked path: {ok_log_text}");
+
+    let _ = std::fs::remove_dir_all(&test_dir);
+}
