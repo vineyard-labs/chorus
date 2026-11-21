@@ -417,7 +417,7 @@ describe("the recovery secret encoder refuses in Rust's order", () => {
         recoverySecret({ account: 'acc_vayne', anchor_epoch: 5, sign_spki: COMPRESSED_X1, private_pkcs8: 'not!b64' }),
       ),
     ).toBe('bad_point');
-    // and a string that is not an integer is no epoch either, whatever its value
+    // and a number that is not an integer (1.5) is no epoch either, whatever the other fields hold
     expect(
       codeOf(() => recoverySecret({ account: 'acc_vayne', anchor_epoch: 1.5, sign_spki: G5_SPKI, private_pkcs8: G5_PKCS8 })),
     ).toBe('bad_input');
