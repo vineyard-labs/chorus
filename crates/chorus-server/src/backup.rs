@@ -135,7 +135,7 @@ pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
 pub fn verify_snapshot(snapshot: &Path) -> anyhow::Result<usize> {
     let bytes = fs::read(snapshot.join("manifest.json"))
         .with_context(|| format!("the snapshot has no manifest.json ({})", snapshot.display()))?;
-    let manifest: Manifest =
+    let mut manifest: Manifest =
         serde_json::from_slice(&bytes).context("the snapshot's manifest is not the expected JSON")?;
     ensure!(manifest.format == 1, "unsupported snapshot manifest format {}", manifest.format);
     let (database_digest, _) = digest(&snapshot.join("chorus.db"))
@@ -153,6 +153,21 @@ pub fn verify_snapshot(snapshot: &Path) -> anyhow::Result<usize> {
             digest(&path).with_context(|| format!("the snapshot's manifest lists a missing blob: {}", blob.hash))?;
         ensure!(hash == blob.hash && size == blob.size, "blob {} does not match the snapshot manifest", blob.hash);
     }
+    // Compare with the database as well as the file contents. Otherwise a manifest with a
+    // removed entry could verify an incomplete restore. Both walks are sorted and stream one
+    // database row at a time.
+    manifest.blobs.sort_unstable_by(|a, b| a.hash.cmp(&b.hash));
+    let database = Connection::open_with_flags(snapshot.join("chorus.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut statement = database.prepare("SELECT hash, size FROM blob WHERE is_complete = 1 ORDER BY hash")?;
+    let mut rows = statement.query([])?;
+    let mismatch = "the snapshot manifest's blob inventory differs from the complete blobs in its database";
+    for blob in &manifest.blobs {
+        let row = rows.next()?.context(mismatch)?;
+        let hash = row.get_ref(0)?.as_str()?;
+        let size = u64::try_from(row.get::<_, i64>(1)?).ok();
+        ensure!(hash == blob.hash && size == Some(blob.size), "{mismatch}");
+    }
+    ensure!(rows.next()?.is_none(), "{mismatch}");
     Ok(manifest.blobs.len())
 }
 
@@ -363,6 +378,33 @@ pub fn start_nightly(cfg: Config) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_verified_snapshot_cannot_omit_a_complete_database_blob() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::offsite::Tree(target.join(format!("backup-inventory-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+        let snapshot = root.0.join("snapshot");
+        fs::create_dir(&snapshot).unwrap();
+        let database = snapshot.join("chorus.db");
+        let contents = b"attachment";
+        let hash = format!("{:x}", Sha256::digest(contents));
+        let conn = Connection::open(&database).unwrap();
+        conn.execute_batch("CREATE TABLE blob (hash TEXT UNIQUE, size INTEGER, is_complete INTEGER)").unwrap();
+        conn.execute("INSERT INTO blob VALUES (?1, ?2, 1)", (&hash, contents.len() as i64)).unwrap();
+        drop(conn);
+        let mut manifest =
+            Manifest { format: 1, created_at_ms: 0, database_sha256: digest(&database).unwrap().0, blobs: vec![] };
+        fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(verify_snapshot(&snapshot).is_err(), "the complete attachment is absent from the backup set");
+
+        let path = blob_path(&root.0.join("blobs"), &hash).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+        manifest.blobs.push(BlobEntry { hash, size: contents.len() as u64 });
+        fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert_eq!(verify_snapshot(&snapshot).unwrap(), 1);
+    }
 
     #[test]
     fn rotation_keeps_configured_daily_count_and_never_touches_blob_pool() {
