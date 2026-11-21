@@ -2046,7 +2046,7 @@ async fn the_check_catches_a_consistent_replacement_of_object_and_manifest() {
     stand.put_raw(&manifest_key, &original_sidecar);
     let error = offsite::check(&cfg, None).await.unwrap_err();
     let text = format!("{error:#}");
-    assert!(text.contains("the manifest says") || text.contains("SHA-256"), "{text}");
+    assert!(text.contains("size does not match its manifest") || text.contains("SHA-256"), "{text}");
 }
 
 #[tokio::test]
