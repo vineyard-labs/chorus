@@ -576,6 +576,7 @@ impl S3 {
             query.push(("prefix".to_string(), prefix.to_string()));
         }
         if let Some(token) = token {
+            check_token_limit(token)?;
             query.push(("continuation-token".to_string(), token.to_string()));
         }
         let body = self
@@ -595,6 +596,7 @@ impl S3 {
                         .into(),
                 ));
             }
+            check_token_limit(&token)?;
             Some(token)
         } else {
             None
@@ -605,7 +607,12 @@ impl S3 {
     /// The token for the page after `pages`, refusing one this traversal already followed and
     /// bounding the number of pages at all: a broken service must fail the call, not loop forever
     /// (and grow the listing without bound).
-    fn advance(&self, next: Option<String>, seen: &mut Vec<String>, pages: usize) -> Result<Option<String>, S3Error> {
+    fn advance(
+        &self,
+        next: Option<String>,
+        seen: &mut std::collections::HashSet<[u8; 32]>,
+        pages: usize,
+    ) -> Result<Option<String>, S3Error> {
         let Some(next) = next else {
             return Ok(None);
         };
@@ -614,12 +621,12 @@ impl S3 {
                 "the listing did not end after {MAX_PAGES} pages; refusing to follow it further"
             )));
         }
-        if seen.iter().any(|earlier| earlier == &next) {
+        check_token_limit(&next)?;
+        if !seen.insert(Sha256::digest(next.as_bytes()).into()) {
             return Err(S3Error::Xml(format!(
                 "the listing repeated a continuation token after {pages} pages; refusing to loop"
             )));
         }
-        seen.push(next.clone());
         Ok(Some(next))
     }
 
@@ -643,7 +650,7 @@ impl S3 {
         F: FnMut(&[Object]) -> Result<(), S3Error>,
     {
         let mut token: Option<String> = None;
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut pages = 0usize;
         loop {
             pages += 1;
@@ -663,7 +670,7 @@ impl S3 {
     pub async fn newest(&self, prefix: &str) -> Result<Option<Object>, S3Error> {
         let mut best: Option<Object> = None;
         let mut token: Option<String> = None;
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut pages = 0usize;
         let mut pending: Option<(String, Object)> = None;
         loop {
@@ -693,6 +700,14 @@ impl S3 {
 /// million keys: far beyond any bucket this client is pointed at, and low enough that a service
 /// which never stops handing out tokens fails the call instead of running forever.
 const MAX_PAGES: usize = 1024;
+const MAX_CONTINUATION_TOKEN_BYTES: usize = 16 * 1024;
+
+fn check_token_limit(token: &str) -> Result<(), S3Error> {
+    if token.len() > MAX_CONTINUATION_TOKEN_BYTES {
+        return Err(S3Error::Xml("the continuation token exceeds the byte limit".into()));
+    }
+    Ok(())
+}
 
 /// Judge a CompleteMultipartUpload answer: a `<Error>` (even under HTTP 200) is a failure; the codes
 /// AWS documents as retryable become a 5xx so `with_retry` retries them; anything else is terminal.
@@ -825,6 +840,17 @@ mod tests {
         assert_eq!(objects[1].key, "chorus/b.age");
         assert_eq!(objects[0].size, 12);
         assert_eq!(objects[1].last_modified, "");
+    }
+
+    #[test]
+    fn listing_refuses_an_oversized_continuation_token() {
+        let offsite =
+            Offsite { endpoint: "http://127.0.0.1:1".into(), bucket: "test-bucket".into(), ..Offsite::default() };
+        let client = S3::new(&offsite, Credentials::new("test", "test", None)).unwrap();
+        let mut seen = Default::default();
+        let result = client.advance(Some("a".repeat(32 * 1024)), &mut seen, 1);
+        assert!(matches!(result, Err(S3Error::Xml(detail)) if detail.contains("continuation token")));
+        assert!(seen.is_empty());
     }
 
     #[tokio::test]
