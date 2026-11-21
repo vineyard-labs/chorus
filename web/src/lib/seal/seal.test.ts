@@ -13,20 +13,27 @@ import { chunkPlan, filePlan } from './file';
 import { isPaddedLen, pad, paddedLen, unpad } from './pad';
 import {
   eciesWrap,
+  generateExchangeKey,
   importPublicKey,
+  importSecret,
   sealAd,
   sealEnvelopeCheck,
   sealFilePlan,
   sealIsPaddedLen,
   sealKidPublic,
+  sealMacStatement,
   sealPad,
   sealPaddedLen,
   sealShamirCombine,
   sealShamirSplit,
   sealSigStatement,
   sealUnpad,
+  sealWrapAd,
+  unwrap,
   verify,
+  wrap,
 } from './index';
+import { macStatement, sigStatement } from './crypto';
 import type { SealAdInput } from './index';
 import { SealError } from './errors';
 import { checkEnvelope as pageCheck } from './envelope';
@@ -271,4 +278,62 @@ it('combines the shares received before the core await (F2 sweep)', async () => 
   const pending = sealShamirCombine(shares);
   shares.length = 0;
   await expect(pending).resolves.toBe(secret);
+});
+
+describe('a string that is not well-formed UTF-16 is refused, never replaced (F3-O2)', () => {
+  // wasm-bindgen and TextEncoder write U+FFFD for a lone surrogate, so '\uD800' would collide with
+  // '�'; the worker and core refuse it as bad_input, and so does the page now
+  const lone = ['\uD800', 'a\uDC00', '\uDBFF\uDBFF'];
+  const b = b64(new Uint8Array(16).fill(1));
+
+  it('in the layout wrappers, before the core is awaited', async () => {
+    for (const s of lone) {
+      const calls: (() => Promise<unknown>)[] = [
+        () => sealWrapAd(s, 't', ''),
+        () => sealWrapAd('w', s, ''),
+        () => sealWrapAd('w', 't', s),
+        () => sealMacStatement(s, 'a', ''),
+        () => sealMacStatement('p', s, ''),
+        () => sealSigStatement(s, 'a', 1, ''),
+        () => sealSigStatement('p', s, 1, ''),
+        () => sealKidPublic(s),
+        () => sealShamirSplit(s, 2, 3, b),
+        () => sealShamirSplit(b, 2, 3, s),
+        () => sealShamirCombine([s, b]),
+        () => sealPad(s),
+        () => sealUnpad(s),
+      ];
+      for (const call of calls) expect(await codeOf(call)).toBe('bad_input');
+    }
+    // the replacement character itself is a well-formed string, and is taken
+    await expect(sealWrapAd('�', 't', '')).resolves.toEqual(expect.any(String));
+  });
+
+  it('never reads an argument that is not a string', async () => {
+    let reads = 0;
+    const sneaky = { get length() { reads++; return 1; }, charCodeAt: () => { reads++; return 0x61; } };
+    const s = sneaky as unknown as string;
+    for (const call of [() => sealWrapAd(s, 't', ''), () => sealKidPublic(s), () => sealMacStatement(s, 'a', '')]) {
+      expect(await codeOf(call)).toBe('bad_input');
+    }
+    expect(await codeOf(() => sealShamirCombine(5 as unknown as string[]))).toBe('bad_input');
+    expect(reads).toBe(0);
+  });
+
+  it('in the page wraps and statements', async () => {
+    const key = await importSecret(new Uint8Array(32).fill(0x11));
+    const recipient = await generateExchangeKey();
+    const nonce = new Uint8Array(12).fill(1);
+    const secret = new Uint8Array(32).fill(2);
+    for (const s of [...lone, undefined as unknown as string]) {
+      expect(await codeOf(() => wrap({ key, nonce, secret, what: s, to: 't' }))).toBe('bad_input');
+      expect(await codeOf(() => wrap({ key, nonce, secret, what: 'w', to: s }))).toBe('bad_input');
+      expect(await codeOf(() => eciesWrap({ recipient: recipient.spki, nonce, secret, what: s, to: 't' }))).toBe('bad_input');
+      expect(() => macStatement(s, 'a', new Uint8Array(0))).toThrow(SealError);
+      expect(() => sigStatement('p', s, 1, new Uint8Array(0))).toThrow(SealError);
+    }
+    // the replacement character itself is a well-formed string and still wraps
+    const wrapped = await wrap({ key, nonce, secret: new Uint8Array(33), what: '�', to: 't' });
+    expect(await codeOf(() => unwrap({ key, wrapped, what: '\uD800', to: 't' }))).toBe('bad_input');
+  });
 });

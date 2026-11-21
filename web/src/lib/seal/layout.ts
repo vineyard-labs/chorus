@@ -13,14 +13,17 @@
 // into 0 and NaN, an infinity, `undefined` or a hole into `null` (a valid bound value). So an epoch
 // or a count that is not a `u32` is `bad_input`, a file length that is not one is `bad_size` (as
 // `filePlan` and core's `file::plan` refuse it), a padding length past 2^32 takes `./pad`'s copy of
-// core's arithmetic, and the AD input is checked as the worker's `buildAd` checks it.
+// core's arithmetic, and the AD input is checked as the worker's `buildAd` checks it. A string
+// argument must be a primitive string with no lone surrogate (`bad_input`), checked before the core
+// is awaited: wasm-bindgen would write a lone surrogate as U+FFFD.
 
 import { loadCore } from '../core';
 import * as wasm from '../core/pkg/chorus_wasm.js';
-import { checkText } from './bytes';
 import { snapshotEnvelope, type EnvelopeCheck } from './envelope';
 import { SealError, toSealError } from './errors';
 import type { SealCode } from './errors';
+import { jsonElements } from './elements';
+import { LONE_SURROGATE } from './opened-json';
 import { isPaddedLen, paddedLen } from './pad';
 
 // Each wrapper computes everything it hands to wasm *before* `call`; a closure that reads the
@@ -48,6 +51,17 @@ function u32(n: unknown, code: SealCode = 'bad_input'): number {
 function length(n: unknown): number {
   if (typeof n !== 'number' || !Number.isSafeInteger(n) || Object.is(n, -0) || n < 0) throw new SealError('bad_input');
   return n;
+}
+
+/**
+ * A string argument passed to the binding as is: a primitive string with no lone surrogate, or
+ * `bad_input`, checked before the core is awaited. wasm-bindgen would read a non-string's `length`
+ * and characters after that await and write a lone surrogate as U+FFFD, where core and the worker
+ * refuse it.
+ */
+function text(value: unknown): string {
+  if (typeof value !== 'string' || LONE_SURROGATE.test(value)) throw new SealError('bad_input');
+  return value;
 }
 
 /** A string (one with a lone surrogate reaches core as a JSON escape, which core refuses). */
@@ -133,12 +147,14 @@ export async function sealIsPaddedLen(n: number): Promise<boolean> {
 
 /** Padded bytes, base64url in and out: the plaintext, `0x80`, then `0x00` (§3.4). */
 export async function sealPad(plainB64: string): Promise<string> {
-  return call(() => wasm.sealPad(plainB64), json<string>);
+  const plain = text(plainB64);
+  return call(() => wasm.sealPad(plain), json<string>);
 }
 
 /** The plaintext of padded bytes, base64url in and out; `bad_padding` otherwise (§3.4). */
 export async function sealUnpad(paddedB64: string): Promise<string> {
-  return call(() => wasm.sealUnpad(paddedB64), json<string>);
+  const padded = text(paddedB64);
+  return call(() => wasm.sealUnpad(padded), json<string>);
 }
 
 /** The associated data of §3.3, base64url: each bound value taken as its canonical JSON text. */
@@ -155,43 +171,44 @@ export async function sealEnvelopeCheck(envelope: unknown): Promise<EnvelopeChec
 
 /** A wrap's associated data (§4.9), base64url. */
 export async function sealWrapAd(what: string, to: string, contextB64: string): Promise<string> {
-  // the text becomes bytes inside wasm-bindgen's glue, which writes U+FFFD for a lone surrogate:
-  // refuse it here, as `utf8` does for everything else, so two texts cannot become one statement
-  checkText(what);
-  checkText(to);
-  return call(() => wasm.sealWrapAd(what, to, contextB64), json<string>);
+  const [w, t, context] = [text(what), text(to), text(contextB64)];
+  return call(() => wasm.sealWrapAd(w, t, context), json<string>);
 }
 
 /** A MAC statement (§4.9), base64url. */
 export async function sealMacStatement(purpose: string, account: string, fieldsB64: string): Promise<string> {
-  checkText(purpose);
-  checkText(account);
-  return call(() => wasm.sealMacStatement(purpose, account, fieldsB64), json<string>);
+  const [p, a, fields] = [text(purpose), text(account), text(fieldsB64)];
+  return call(() => wasm.sealMacStatement(p, a, fields), json<string>);
 }
 
 /** A signature statement (§4.9), base64url. */
 export async function sealSigStatement(purpose: string, account: string, e: number, fieldsB64: string): Promise<string> {
-  checkText(purpose);
-  checkText(account);
+  const [p, a] = [text(purpose), text(account)];
   const epoch = u32(e);
-  return call(() => wasm.sealSigStatement(purpose, account, epoch, fieldsB64), json<string>);
+  const fields = text(fieldsB64);
+  return call(() => wasm.sealSigStatement(p, a, epoch, fields), json<string>);
 }
 
 /** `kid(Q)` = the first 16 bytes of SHA-256(SPKI) (§4.9). */
 export async function sealKidPublic(spkiB64: string): Promise<string> {
-  return call(() => wasm.sealKidPublic(spkiB64), json<string>);
+  const spki = text(spkiB64);
+  return call(() => wasm.sealKidPublic(spki), json<string>);
 }
 
 /** Shamir's split of a 32-byte secret into `n` shares, any `t` of which recover it (§4.9). */
 export async function sealShamirSplit(secretB64: string, t: number, n: number, randomB64: string): Promise<string[]> {
+  const secret = text(secretB64);
   const [threshold, count] = [u32(t), u32(n)];
-  return call(() => wasm.sealShamirSplit(secretB64, threshold, count, randomB64), json<string[]>);
+  const random = text(randomB64);
+  return call(() => wasm.sealShamirSplit(secret, threshold, count, random), json<string[]>);
 }
 
 /** Shamir's combine over exactly the shares given (§4.9). */
 export async function sealShamirCombine(shares: string[]): Promise<string> {
-  const text = JSON.stringify(shares);
-  return call(() => wasm.sealShamirCombine(text), json<string>);
+  const list = jsonElements(shares);
+  if (!list) throw new SealError('bad_input');
+  const input = JSON.stringify(list.map(text));
+  return call(() => wasm.sealShamirCombine(input), json<string>);
 }
 
 export interface SealFilePlanChunk {

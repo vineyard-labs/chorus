@@ -3,6 +3,7 @@
 // value that is not canonical base64url is `bad_base64` and never silently accepted.
 
 import { SealError } from './errors';
+import { LONE_SURROGATE } from './opened-json';
 
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 const VALUES = new Map<string, number>([...ALPHABET].map((c, i) => [c, i]));
@@ -205,7 +206,13 @@ export function lp(bytes: Bytes): Bytes {
   return concat(u16be(n), bytes);
 }
 
+/**
+ * `lp` of a string's UTF-8. A value that is not a string, or a string with a lone surrogate, is
+ * `bad_input`: `TextEncoder` would write `undefined` as nothing and a lone surrogate as U+FFFD
+ * (colliding with the real U+FFFD), where the worker and core refuse both.
+ */
 export function lpText(text: string): Bytes {
+  if (typeof text !== 'string' || LONE_SURROGATE.test(text)) throw new SealError('bad_input');
   return lp(utf8(text));
 }
 

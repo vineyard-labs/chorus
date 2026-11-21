@@ -2219,3 +2219,8 @@ source change, and the complete Rust fixture runner passed.
   `JSON.stringify` (and so the wasm check and core) reads the indexed elements. The page, the worker
   and the wasm wrapper now read the wrap list and each pair through `elements.ts`'s
   `jsonElements`: own data elements, each read once, a hole or an accessor refused.
+- **A lone surrogate is refused on the page as in the worker and core (F3-O2).** `TextEncoder`
+  and wasm-bindgen's string passing both write U+FFFD for an unpaired surrogate, so a wrap `what`
+  of `'\uD800'` collided with `'�'` on the page while the worker refused it. The page's `lpText`
+  and every string argument of the layout wrappers now refuse a non-string or a lone surrogate with
+  `bad_input` before anything awaits.
