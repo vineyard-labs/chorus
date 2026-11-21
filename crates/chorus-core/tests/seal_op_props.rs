@@ -695,6 +695,59 @@ fn whole_ops_open_leaves_at_the_nesting_limit() {
     }
 }
 
+/// b3-r3 A2: a plan the JSON entry points accept must be one they can finish, check and open in
+/// either envelope form. A feed's word operand can sit as deep in `query_ast` as the op parser
+/// allows; sealing replaces it with an envelope, which is up to three containers (`w`: the object,
+/// its wrap list and a `[kid, wrap]` pair), so a plan that left no room for it produced an op that
+/// `seal_op_check` and `seal_op_open` then refused as too deep.
+#[test]
+fn every_accepted_feed_plan_finishes_checks_and_opens_in_both_forms() {
+    let key = [0x11; 32];
+    let keys = json!({"private": [enc::b64(&key)], "audience": [enc::b64(&key)],
+        "audience:visibility": [enc::b64(&key)]})
+    .to_string();
+    let mut accepted = 0;
+    for levels in 120..=136 {
+        // `not` nodes add one container each: op > payload > query_ast > levels × not > the tag node
+        let mut node = json!({"op": "tag", "value": "deep"});
+        for _ in 0..levels {
+            node = json!({"op": "not", "arg": node});
+        }
+        let op = json!({"account_id": "acc", "entity_id": "f1", "kind": "feed.set", "scope": "account:acc",
+            "payload": {"name": "n", "visibility": {"mode": "private"}, "query_ast": node}});
+        let text = op.to_string();
+        let Ok(plan) = api::seal_op_plan(&text, "") else { continue };
+        accepted += 1;
+        let plan: Vec<Value> = serde_json::from_str(&plan).unwrap();
+        for form in ["k", "w"] {
+            let sealed: Vec<_> = plan
+                .iter()
+                .enumerate()
+                .map(|(i, slot)| {
+                    let ad = enc::unb64(slot["ad"].as_str().unwrap(), "ad").unwrap();
+                    let canonical = enc::unb64(slot["canonical"].as_str().unwrap(), "canonical").unwrap();
+                    let envelope = if form == "k" {
+                        cipher::seal_k(&key, &[i as u8; 12], &ad, &canonical).unwrap().to_value()
+                    } else {
+                        let wrap_nonce = [i as u8 + 1; 12];
+                        let audiences = [cipher::Audience { key: &key, wrap_nonce: &wrap_nonce }];
+                        cipher::seal_w(&[0x99; 32], &[i as u8; 12], &audiences, &ad, &canonical).unwrap().to_value()
+                    };
+                    json!({"path": slot["path"], "envelope": envelope})
+                })
+                .collect();
+            let finished = api::seal_op_finish(&text, &json!(sealed).to_string())
+                .unwrap_or_else(|e| panic!("{levels} levels, {form}: finish {e}"));
+            let checked = api::seal_op_check(&finished).unwrap_or_else(|e| panic!("{levels} levels, {form}: check {e}"));
+            assert_eq!(checked, json!({"ok": true, "failures": []}).to_string(), "{levels} levels, {form}");
+            let opened =
+                api::seal_op_open(&finished, "", &keys).unwrap_or_else(|e| panic!("{levels} levels, {form}: open {e}"));
+            assert_eq!(opened, json!({"ok": true, "op": op}).to_string(), "{levels} levels, {form}");
+        }
+    }
+    assert!(accepted > 0, "no depth in the range planned at all");
+}
+
 #[test]
 fn single_values_round_trip_at_the_nesting_limit() {
     let limit = envelope::MAX_DEPTH;

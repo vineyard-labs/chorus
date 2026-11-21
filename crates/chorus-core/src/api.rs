@@ -928,9 +928,9 @@ fn class_op(json: &str) -> Result<Value, String> {
     Ok(o)
 }
 
-/// The op object, the payload object, and up to five containers within the payload (for
-/// example, around `quote.items.<i>.attachments.<id>.filename`).
-const OP_WRAPPER_DEPTH: usize = 7;
+/// The op object, the payload object, and up to five containers within the payload; the planner
+/// keeps the same number so every op it plans can be read back here once sealed.
+use crate::seal::op::OP_WRAPPER_DEPTH;
 
 fn bounded_json(text: &str, max_depth: usize) -> Result<Value, String> {
     envelope::parse_bounded(text.as_bytes(), max_depth).map_err(code_err)

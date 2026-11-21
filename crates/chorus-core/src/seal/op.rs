@@ -65,13 +65,34 @@ fn present<'a>(kind: &str, classified: &classes::Classified, payload: &'a Value)
     Ok(out)
 }
 
+/// The containers the op entry points (`api::seal_op_*`) allow around a sealed value, on top of the
+/// value's own [`envelope::MAX_DEPTH`]: the op object, the payload object and up to five within the
+/// payload (for example around `quote.items.<i>.attachments.<id>.filename`).
+pub const OP_WRAPPER_DEPTH: usize = 7;
+
+/// How deeply a whole op's JSON may nest where the op entry points read it.
+pub const OP_DEPTH: usize = envelope::MAX_DEPTH + OP_WRAPPER_DEPTH;
+
+/// The containers an envelope occupies where its value stood: a `w` envelope's object, its wrap
+/// list and one `[kid, wrap]` pair (a `k` envelope needs only the first).
+const ENVELOPE_DEPTH: usize = 3;
+
 /// What to seal in this op: a slot for every sealed path present (§3.3). `created` is the op that
 /// created the item for an edit, whose values its envelopes bind ([`classes::bound_values_opt`]).
+///
+/// A sealed path must leave room for its envelope: the op the caller finishes is read again by
+/// `finish`, `check` and `open` within [`OP_DEPTH`], so a value whose position (the op object, the
+/// payload and every container on its path) plus a `w` envelope would pass that bound is refused
+/// here, before anything is sealed, rather than sealed into an op no reader accepts (b3-r3 A2).
 pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Vec<Slot>, String> {
     let classified = classes::classify(op.kind, op.payload)?;
     let mut slots = Vec::with_capacity(classified.sealed.len());
     for sealed in present(op.kind, &classified, op.payload)? {
         let path = sealed.path;
+        let position = 1 + classified.segments(&path).map_or(0, <[_]>::len);
+        if position + ENVELOPE_DEPTH > OP_DEPTH {
+            return Err(format!("{}: {path}: bad_input (no room for its envelope within {OP_DEPTH})", op.kind));
+        }
         let coordinates = classes::coordinates(op, &path)?;
         let bound = classes::bound_values_opt(op.kind, op.account_id, op.payload, &path, created)?;
         let ad = ad::ad(&coordinates.borrow(), &bound).map_err(|e| e.code().to_string())?;
