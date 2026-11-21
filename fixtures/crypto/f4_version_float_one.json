@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":1.0,\"n\":\"!\"}"
+  ],
+  "description": "An integer-valued float version is that integer: 1.0 reads as 1 and the nonce answers.",
+  "expect": {
+    "error": true,
+    "message": "bad_base64"
+  },
+  "fn": "seal_envelope_check"
+}

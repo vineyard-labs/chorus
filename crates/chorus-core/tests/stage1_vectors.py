@@ -1028,6 +1028,15 @@ def stage0_cases():
         # lbf4 H5: the fingerprint decodes the pinned key before it reads the account
         ("fingerprint_bad_account_bad_spki", "seal_fingerprint", [js({"account": 5, "sign_spki": "!"})],
          "The pinned key's text is decoded before the account is read.", error("bad_base64")),
+        # lbf4 opus 1: forms of `$s` a JS reader cannot tell apart from their integer read alike on
+        # every reader (`1.0` is 1, `2.0` is 2, u64::MAX rounds to 2^64 in JS and is newer either way)
+        ("version_float_one", "seal_envelope_check", ['{"$s":1.0,"n":"!"}'],
+         "An integer-valued float version is that integer: 1.0 reads as 1 and the nonce answers.",
+         error("bad_base64")),
+        ("version_float_two", "seal_envelope_check", ['{"$s":2.0,"n":"!"}'],
+         "2.0 is a newer version, as 2 is.", error("newer_version")),
+        ("version_u64_max", "seal_envelope_check", ['{"$s":18446744073709551615,"n":"!"}'],
+         "The largest u64 is a newer version on every reader (JS rounds it to 2^64).", error("newer_version")),
         ("ad_long_coordinate_bad_bound", "seal_ad",
          [obj(scope="x" * 65536, table="message", row="m1", path="text", bound=[["attachment", True]])],
          "Bound values are read before writing the coordinate lengths.", error("bad_input")),
