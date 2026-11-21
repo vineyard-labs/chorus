@@ -1212,21 +1212,37 @@ struct RootArgs {
 }
 
 impl RootArgs {
-    fn read(o: &Value) -> Result<RootArgs, String> {
+    /// The epoch alone: §4.8's epochs start at 1, and a signature's signer is checked against the
+    /// epoch before any key text is decoded (F3 H2, F4 A3). A bad epoch and a bad SPKI together
+    /// therefore give one code on both sides.
+    fn epoch(o: &Value) -> Result<u32, String> {
         let epoch =
             o.get("epoch").and_then(Value::as_u64).filter(|e| *e <= u64::from(u32::MAX)).ok_or_else(bad_input)?;
-        // §4.8's epochs start at 1. Refused here, before the keys' text is decoded, so that a bad
-        // epoch and a bad SPKI together give the same code on both sides (F3 H2).
         if epoch == 0 {
             return Err(bad_input());
         }
+        Ok(epoch as u32)
+    }
+
+    /// A root SPKI: canonical base64url of a canonical SPKI, checked as it is read and in the
+    /// fields' order — the exchange key before the signing key — so a compressed key and malformed
+    /// text together give the web's code rather than the other field's (F4 A3).
+    fn spki(o: &Value, key: &'static str) -> Result<Vec<u8>, String> {
+        let raw = enc::unb64(&text(o, key)?, key).map_err(code_err)?;
+        if !crate::keys::code::is_canonical_spki(&raw) {
+            return Err(code_err(crate::seal::Error::BadPoint));
+        }
+        Ok(raw)
+    }
+
+    fn read(o: &Value, epoch: u32) -> Result<RootArgs, String> {
         Ok(RootArgs {
             account: text(o, "account")?,
-            epoch: epoch as u32,
+            epoch,
             kid: text(o, "kid")?,
             p: text(o, "p")?,
-            exchange_spki: enc::unb64(&text(o, "exchange_spki")?, "exchange_spki").map_err(code_err)?,
-            sign_spki: enc::unb64(&text(o, "sign_spki")?, "sign_spki").map_err(code_err)?,
+            exchange_spki: Self::spki(o, "exchange_spki")?,
+            sign_spki: Self::spki(o, "sign_spki")?,
             reason: text(o, "reason")?,
             at: text(o, "at")?,
         })
@@ -1276,7 +1292,7 @@ fn tag_arg(v: &Value, key: &str) -> Result<String, String> {
 /// The root fields of §4.9, the statement `self`, `chain` and the MAC all cover first.
 pub fn seal_root_fields(input_json: &str) -> Result<String, String> {
     let o = in_obj(input_json)?;
-    let a = RootArgs::read(&o)?;
+    let a = RootArgs::read(&o, RootArgs::epoch(&o)?)?;
     Ok(js(&enc::b64(&a.record().fields().map_err(code_err)?)))
 }
 
@@ -1681,7 +1697,7 @@ mod seal_crypto_api {
     /// A `key.root`'s `mac`: the root's object plus `kmac`, `roster`, `revoked` and `below` (§4.9).
     pub fn seal_root_mac(input_json: &str) -> Result<String, String> {
         let o = in_obj(input_json)?;
-        let a = RootArgs::read(&o)?;
+        let a = RootArgs::read(&o, RootArgs::epoch(&o)?)?;
         let (r, rev) = (roster(&o, "roster")?, texts(&o, "revoked")?);
         let below = below_arg(&o)?;
         let rec = a.record();
@@ -1695,7 +1711,7 @@ mod seal_crypto_api {
     /// key, or a reordered roster (§4.9).
     pub fn seal_root_mac_check(input_json: &str) -> Result<String, String> {
         let o = in_obj(input_json)?;
-        let a = RootArgs::read(&o)?;
+        let a = RootArgs::read(&o, RootArgs::epoch(&o)?)?;
         let (r, rev) = (roster(&o, "roster")?, texts(&o, "revoked")?);
         let below = below_arg(&o)?;
         let rec = a.record();
@@ -1709,8 +1725,12 @@ mod seal_crypto_api {
     /// and epoch, so `chain` states `epoch - 1` (and has none at epoch 1).
     pub fn seal_root_sig(input_json: &str) -> Result<String, String> {
         let o = in_obj(input_json)?;
-        let a = RootArgs::read(&o)?;
+        let epoch = RootArgs::epoch(&o)?;
         let signer = signer_arg(&o)?;
+        // the signer's epoch rule before any key's text is decoded, as the web's `signerPurpose`:
+        // a chain at epoch 1 is bad_input whatever the keys say (F4 A3)
+        signer.epoch(epoch).map_err(code_err)?;
+        let a = RootArgs::read(&o, epoch)?;
         let rec = a.record();
         let statement = rec.sig_statement_for(signer).map_err(code_err)?;
         let key = bytes(&o, "signing_pkcs8")?;
@@ -1723,8 +1743,10 @@ mod seal_crypto_api {
     /// key is compared.
     pub fn seal_root_sig_check(input_json: &str) -> Result<String, String> {
         let o = in_obj(input_json)?;
-        let a = RootArgs::read(&o)?;
+        let epoch = RootArgs::epoch(&o)?;
         let signer = signer_arg(&o)?;
+        signer.epoch(epoch).map_err(code_err)?;
+        let a = RootArgs::read(&o, epoch)?;
         // the key stays text here: `sig_verifies` decodes it after the statement and the signature
         let spki = text(&o, "signing_spki")?;
         let sig = tag_arg(&o, "sig")?;

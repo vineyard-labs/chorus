@@ -19,6 +19,7 @@ import {
   sealLinkedStatement,
   sealRecoveryMac,
   sealRootSigCheck,
+  sealRootSig,
   sealSealSig,
   sealSealSigCheck,
   sealSealSigInput,
@@ -466,6 +467,51 @@ describe('the seal_sig text and the fingerprint input', () => {
     // are bad_point, not the account's too_long
     expect(
       await codeOfAsync(() => sealFingerprint({ account: 'a'.repeat(65536), sign_spki: COMPRESSED_X1 })),
+    ).toBe('bad_point');
+  });
+});
+
+/**
+ * A root signature's refusals in one order on both sides (F4 A3): the signer and the epoch it needs,
+ * then the root's keys in the fields' order (exchange, then signing), and only then the signature or
+ * key the entry point names. The four vectors `root_sig_chain_epoch1_bad_exchange*` and
+ * `root_sig_bad_exchange_bad_sign_spki*` pin the same pairs through Rust.
+ */
+describe('a root signature refuses before its keys are decoded', () => {
+  const chainAtOne = { ...ROOT, epoch: 1, reason: 'setup', signer: 'chain' as const };
+  const otherSig = 'hWYoJZg0p6aKfwCvN8Wi_MwV1atwcxsEnNQW2D_-yVlGWUsSi2BHz0F4zgXp8Q6-Bk_D3ThoJ699miVV1zWRxQ';
+
+  it('a chain at epoch 1 is bad_input, not an exchange key\'s bad_base64', async () => {
+    expect(
+      await codeOfAsync(() =>
+        sealRootSig({ ...chainAtOne, exchange_spki: 'not!b64', signing_pkcs8: G5_PKCS8 }),
+      ),
+    ).toBe('bad_input');
+    expect(
+      await codeOfAsync(() =>
+        sealRootSigCheck({ ...chainAtOne, exchange_spki: 'not!b64', signing_spki: G4_SPKI, sig: otherSig }),
+      ),
+    ).toBe('bad_input');
+  });
+
+  it('the exchange key is judged before the signing key\'s text is decoded', async () => {
+    // a compressed exchange key and a malformed signing-key text: bad_point, not bad_base64
+    expect(
+      await codeOfAsync(() =>
+        sealRootSig({ ...ROOT, exchange_spki: COMPRESSED_X1, sign_spki: 'not!b64', signer: 'self', signing_pkcs8: G5_PKCS8 }),
+      ),
+    ).toBe('bad_point');
+    expect(
+      await codeOfAsync(() =>
+        sealRootSigCheck({
+          ...ROOT,
+          exchange_spki: COMPRESSED_X1,
+          sign_spki: 'not!b64',
+          signer: 'self',
+          signing_spki: G5_SPKI,
+          sig: otherSig,
+        }),
+      ),
     ).toBe('bad_point');
   });
 });

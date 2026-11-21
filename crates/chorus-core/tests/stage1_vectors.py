@@ -465,6 +465,25 @@ def build():
         {"statement": chain_st, "sig": ""}, partial=True)
     put("root_chain_epoch1.json", "seal_root_sig", [js(dict(ROOT1, signer="chain", signing_pkcs8=G4_PKCS8))],
         "epoch 1 has no previous signing key, so no chain (ENCRYPTION 4.8)", error("bad_input"))
+    # One refusal order for a root signature on both sides (F4 A3): the signer and the epoch it
+    # needs, then each root key in the fields' order (exchange before signing), then the signature
+    # and the key it names. Each pair gives two bad arguments at once.
+    put("root_sig_chain_epoch1_bad_exchange.json", "seal_root_sig",
+        [js(dict(ROOT1, signer="chain", exchange_spki="not!b64", signing_pkcs8=G4_PKCS8))],
+        "a chain at epoch 1 has no previous signing key, refused before the exchange key's text is "
+        "decoded (ENCRYPTION 4.8)", error("bad_input"))
+    put("root_sig_chain_epoch1_bad_exchange_check.json", "seal_root_sig_check",
+        [js(dict(ROOT1, signer="chain", exchange_spki="not!b64", signing_spki=G4_SPKI, sig=OTHER_KEY_SIG))],
+        "the same order on the check side: bad_input, not the key's bad_base64 (ENCRYPTION 4.8)",
+        error("bad_input"))
+    put("root_sig_bad_exchange_bad_sign_spki.json", "seal_root_sig",
+        [js(dict(ROOT, exchange_spki=compressed, sign_spki="not!b64", signer="self", signing_pkcs8=G5_PKCS8))],
+        "the exchange key is validated before the signing key's text is decoded: bad_point, not "
+        "bad_base64 (ENCRYPTION 4.9)", error("bad_point"))
+    put("root_sig_bad_exchange_bad_sign_spki_check.json", "seal_root_sig_check",
+        [js(dict(ROOT, exchange_spki=compressed, sign_spki="not!b64", signer="self",
+                 signing_spki=G5_SPKI, sig=OTHER_KEY_SIG))],
+        "the same key order on the check side (ENCRYPTION 4.9)", error("bad_point"))
     put("root_self_check.json", "seal_root_sig_check",
         [js(dict(ROOT, signer="self", signing_spki=G5_SPKI, sig="SIG_ROOT_SELF"))],
         "a self signature verifies under G-e (ENCRYPTION 4.9)", True, ecdsa=True)
