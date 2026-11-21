@@ -29,6 +29,8 @@ import {
 } from './index';
 import type { SealAdInput } from './index';
 import { SealError } from './errors';
+import { checkEnvelope as pageCheck } from './envelope';
+import { checkEnvelope as workerCheck, SwError } from './sw';
 
 async function codeOf(run: () => Promise<unknown>): Promise<string> {
   try {
@@ -209,6 +211,56 @@ describe('the wasm envelope check snapshots a strict envelope (F2-A7)', () => {
     const pending = sealEnvelopeCheck(envelope);
     envelope.k = 'changed';
     await expect(pending).resolves.toEqual({ form: 'k', kids: [good.k], nonce: good.n, ct_len: 16 });
+  });
+});
+
+describe('every envelope check reads the wrap list as JSON does (F3-A4)', () => {
+  const kid = (fill: number) => b64(new Uint8Array(16).fill(fill));
+  const wrap = b64(new Uint8Array(60).fill(5));
+  const base = { $s: 1, n: b64(new Uint8Array(12)), c: b64(new Uint8Array(16)) };
+  const expected = (...fills: number[]) => ({ form: 'w', kids: fills.map(kid) });
+
+  /** Each checker's answer: the report, or the refusal code. */
+  async function checks(envelope: unknown): Promise<unknown[]> {
+    const answer = async (run: () => unknown) => {
+      try {
+        return await run();
+      } catch (e) {
+        if (e instanceof SealError || e instanceof SwError) return e.code;
+        throw e;
+      }
+    };
+    return Promise.all([answer(() => pageCheck(envelope)), answer(() => workerCheck(envelope)), answer(() => sealEnvelopeCheck(envelope))]);
+  }
+
+  /** An array whose iteration yields `iterated`, whatever its indexed elements are. */
+  function iteratingAs<T>(indexed: T[], iterated: unknown[]): T[] {
+    Object.defineProperty(indexed, Symbol.iterator, { value: () => iterated[Symbol.iterator]() });
+    return indexed;
+  }
+
+  it('checks the indexed entries, not what the list or a pair iterates', async () => {
+    // JSON.stringify writes [[123,…]]: malformed, however valid the iteration looks
+    const hidden = { ...base, w: iteratingAs([[123, wrap]], [[kid(1), wrap]]) };
+    expect(await checks(hidden)).toEqual(['bad_envelope', 'bad_envelope', 'bad_envelope']);
+    const pair = iteratingAs([kid(1), 'x'], [kid(1), wrap]);
+    expect(await checks({ ...base, w: [pair] })).toEqual(['bad_base64', 'bad_base64', 'bad_base64']);
+    // and the other way round: valid indexed data is what is reported
+    const valid = { ...base, w: iteratingAs([[kid(1), wrap], [kid(2), wrap]], [[kid(9), wrap]]) };
+    expect(await checks(valid)).toEqual([expected(1, 2), expected(1, 2), expected(1, 2)]);
+  });
+
+  it('refuses a hole or an accessor in the list or a pair', async () => {
+    const list = [[kid(1), wrap]] as unknown[];
+    Object.defineProperty(list, 0, { get: () => [kid(1), wrap], enumerable: true });
+    const pair = [kid(1), wrap];
+    Object.defineProperty(pair, 1, { get: () => wrap, enumerable: true });
+    const holed = [kid(1), wrap];
+    delete holed[1];
+    // eslint-disable-next-line no-sparse-arrays
+    for (const w of [list, [pair], [holed], [, [kid(1), wrap]]]) {
+      expect(await checks({ ...base, w })).toEqual(['bad_envelope', 'bad_envelope', 'bad_envelope']);
+    }
   });
 });
 

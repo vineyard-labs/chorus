@@ -12,6 +12,7 @@
 import { b64, clearBytes, copy, fromUtf8, unb64 } from './bytes';
 import type { Bytes } from './bytes';
 import { canonicalBytes } from './json';
+import { jsonElements } from './elements';
 import { parseOpenedJson } from './opened-json';
 import { aesOpen, aesSeal, key32, nonce12, unwrapWith, wrapWith } from './crypto';
 import type { SealKey } from './keys';
@@ -117,13 +118,15 @@ export function parseEnvelope(value: unknown): ParsedEnvelope {
     if (kid.length !== KID_LEN) throw new SealError('bad_length');
     return { form: 'k', nonce, ct, kid };
   }
-  const list = o.w;
-  if (!Array.isArray(list)) throw new SealError('bad_envelope');
+  // the list and each pair as JSON text carries them: own indexed data, never their iteration
+  const list = jsonElements(o.w);
+  if (!list) throw new SealError('bad_envelope');
   if (list.length === 0) throw new SealError('bad_envelope');
   const wraps: EnvelopeWrap[] = [];
   let prev: string | null = null;
-  for (const item of list) {
-    if (!Array.isArray(item) || item.length !== 2) throw new SealError('bad_envelope');
+  for (let i = 0; i < list.length; i++) {
+    const item = jsonElements(list[i]);
+    if (!item || item.length !== 2) throw new SealError('bad_envelope');
     const kidText: unknown = item[0];
     const wrapText: unknown = item[1];
     if (typeof kidText !== 'string' || typeof wrapText !== 'string') throw new SealError('bad_envelope');

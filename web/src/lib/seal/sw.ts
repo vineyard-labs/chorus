@@ -2,7 +2,7 @@
 //
 // A service worker cannot load or instantiate the wasm core, so this file is plain TypeScript
 // with its own base64url, canonical JSON for bound values, padding check and envelope parse. It
-// shares a few byte helpers, the plaintext parser and the IndexedDB reader. It stays small
+// shares a few byte helpers, the JSON array reader, the plaintext parser and the IndexedDB reader. It stays small
 // because it ships inside the worker. Its job: build the associated data of §3.3, parse an envelope (§3.1), open a
 // `k` envelope under the key it holds, and open a `w` envelope by unwrapping the content key under
 // one of the audience keys it holds (or, for a sync replay, unwrap that one level alone).
@@ -11,6 +11,7 @@
 // `multi_envelope_open_*` and `wrap_unwrap_*` vector to this file as well as to the main one.
 
 import { bytesLength, clearBytes, copy } from './bytes';
+import { jsonElements } from './elements';
 import { isReadKey } from './keyring-read';
 import { LONE_SURROGATE, parseOpenedJson } from './opened-json';
 
@@ -275,13 +276,15 @@ export function parseEnvelope(value: unknown): SwEnvelope {
     if (kid.length !== KID_LEN) throw new SwError('bad_length');
     return { form: 'k', nonce, ct, kid: b64url(kid) };
   }
-  const list = o.w;
-  if (!Array.isArray(list)) throw new SwError('bad_envelope');
+  // the list and each pair as JSON text carries them: own indexed data, never their iteration
+  const list = jsonElements(o.w);
+  if (!list) throw new SwError('bad_envelope');
   if (list.length === 0) throw new SwError('bad_envelope');
   const wraps: SwWrap[] = [];
   let prev: string | null = null;
-  for (const item of list) {
-    if (!Array.isArray(item) || item.length !== 2) throw new SwError('bad_envelope');
+  for (let i = 0; i < list.length; i++) {
+    const item = jsonElements(list[i]);
+    if (!item || item.length !== 2) throw new SwError('bad_envelope');
     const kidText: unknown = item[0];
     const wrapText: unknown = item[1];
     if (typeof kidText !== 'string' || typeof wrapText !== 'string') throw new SwError('bad_envelope');

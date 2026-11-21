@@ -2214,3 +2214,8 @@ source change, and the complete Rust fixture runner passed.
   the page and the worker; their `expect` is written in ryu's float form so the Rust runner compares
   a float with a float. If serde_json is bumped or `float_roundtrip` is enabled, re-derive
   `serdeNumber` and these vectors.
+- **A JSON array is its own indexed data (F3-A4).** `for…of` reads an array through
+  `Symbol.iterator`, which an own property or a patched prototype can point at other values, while
+  `JSON.stringify` (and so the wasm check and core) reads the indexed elements. The page, the worker
+  and the wasm wrapper now read the wrap list and each pair through `elements.ts`'s
+  `jsonElements`: own data elements, each read once, a hole or an accessor refused.
