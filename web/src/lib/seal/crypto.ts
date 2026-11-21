@@ -63,13 +63,19 @@ export async function hkdf(input: Bytes, label: HkdfLabel, salt: Bytes = new Uin
   }
 }
 
-/** Derive an AES handle and clear the temporary derived key bytes after importing them. */
+/**
+ * Derive an AES handle and clear the temporary derived key bytes after importing them. The usage
+ * list is read before the derivation yields: the import runs after it, and a caller that reuses
+ * its array meanwhile must not change what the key may do.
+ */
 export async function deriveAesHandle<P extends KeyPurpose>(
-  purpose: P, input: Bytes, label: HkdfLabel, usages: KeyUsage[], salt?: Bytes,
+  purpose: P, input: Bytes, label: HkdfLabel, usages: readonly KeyUsage[], salt?: Bytes,
 ): Promise<PurposeHandle<P>> {
+  const wanted: KeyUsage[] = [];
+  for (let i = 0, n = usages.length; i < n; i++) wanted.push(usages[i]);
   const bits = await hkdf(input, label, salt);
   try {
-    return await aesHandle(purpose, bits, usages);
+    return await aesHandle(purpose, bits, wanted);
   } finally {
     bits.fill(0);
   }

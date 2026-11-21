@@ -17,6 +17,7 @@ import { describe, expect, it } from 'vitest';
 import {
   aesOpen,
   aesSeal,
+  deriveAesHandle,
   hkdf,
   hmacSha256,
   importHmacKey,
@@ -282,5 +283,21 @@ describe('pending crypto uses the original arguments (F2 sweep)', () => {
     recipient.publicPoint.fill(0);
     wrapped.fill(0);
     await expect(opening).resolves.toEqual(new Uint8Array(33).fill(7));
+  });
+});
+
+describe('a derived handle keeps the usages it was asked for (F3-A3)', () => {
+  it('ignores a change to the usage list while the derivation is pending', async () => {
+    const usages: KeyUsage[] = ['decrypt'];
+    const pending = deriveAesHandle('content', raw(), 'chorus/v1/seal', usages);
+    usages[0] = 'encrypt';
+    usages.push('wrapKey');
+    const handle = await pending;
+    expect(keyOf(handle)!.usages).toEqual(['decrypt']);
+    // and an emptied list cannot make the import fail after the call was accepted
+    const emptied: KeyUsage[] = ['encrypt'];
+    const again = deriveAesHandle('content', raw(), 'chorus/v1/seal', emptied);
+    emptied.length = 0;
+    expect(keyOf(await again)!.usages).toEqual(['encrypt']);
   });
 });
