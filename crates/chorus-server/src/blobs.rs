@@ -107,6 +107,7 @@ pub const MAX_OPEN_UPLOADS: i64 = 16;
 /// begins at the start, which costs one extra pass over the oldest rows.
 static EXPIRY_CURSOR: std::sync::Mutex<Option<(i64, String, String)>> = std::sync::Mutex::new(None);
 static HOLDER_EXPIRY_CURSOR: std::sync::Mutex<Option<(i64, String, String)>> = std::sync::Mutex::new(None);
+static CLEANUP_CURSOR: std::sync::Mutex<Option<(i64, String, String, String)>> = std::sync::Mutex::new(None);
 
 /// Hashes whose abandoned `.part` could not be removed yet, so the warning is logged once per file
 /// rather than every sweep (the sweep retries them each time and keeps their rows).
@@ -194,6 +195,11 @@ pub fn expire_uploads(
             && *received == *size
             && dest.metadata().is_ok_and(|m| m.len() == (*size).max(0) as u64)
         {
+            // A suspended account writes nothing: defer promotion until resume, keeping the row,
+            // its record and the file, just as `claim_chunk` and `head_lookup` do (R4 Hyd-4).
+            if crate::accounts::suspended(conn, account)? {
+                continue;
+            }
             // the bytes are the stored file: a crash after the rename, not an abandoned upload. A
             // lowered quota still applies to the finish, as it does to the last PUT and to HEAD
             // (review round 2, Sol-5): refused, the row, its record and the file stay for a later
@@ -394,12 +400,31 @@ fn sweep_cleanup(
     open: &std::sync::Mutex<std::collections::HashSet<(String, String)>>,
     max: usize,
 ) -> anyhow::Result<()> {
+    let after = CLEANUP_CURSOR.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut st = conn.prepare_cached(
-        "SELECT hash, account_id, name FROM blob_cleanup ORDER BY at, hash, account_id, name LIMIT ?1",
+        "SELECT at, hash, account_id, name FROM blob_cleanup
+         WHERE ?1 = 0 OR (at, hash, account_id, name) > (?2, ?3, ?4, ?5)
+         ORDER BY at, hash, account_id, name LIMIT ?6",
     )?;
-    let rows: Vec<(String, String, String)> =
-        st.query_map([max as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
-    for (hash, account, name) in rows {
+    let rows: Vec<(i64, String, String, String)> = st
+        .query_map(
+            params![
+                after.is_some() as i64,
+                after.as_ref().map(|a| a.0).unwrap_or(0),
+                after.as_ref().map(|a| a.1.clone()).unwrap_or_default(),
+                after.as_ref().map(|a| a.2.clone()).unwrap_or_default(),
+                after.as_ref().map(|a| a.3.clone()).unwrap_or_default(),
+                max as i64,
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?
+        .collect::<Result<_, _>>()?;
+    let next = if rows.len() < max {
+        None
+    } else {
+        rows.last().map(|(at, hash, account, name)| (*at, hash.clone(), account.clone(), name.clone()))
+    };
+    for (_, hash, account, name) in rows {
         let forget = || {
             conn.execute(
                 "DELETE FROM blob_cleanup WHERE hash = ?1 AND account_id = ?2 AND name = ?3",
@@ -440,6 +465,7 @@ fn sweep_cleanup(
             Err(_) => {}
         }
     }
+    *CLEANUP_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = next;
     Ok(())
 }
 
@@ -1592,6 +1618,7 @@ mod tests {
         let guard = SWEEPS.lock().unwrap_or_else(|e| e.into_inner());
         *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *HOLDER_EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *CLEANUP_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
         guard
     }
 
@@ -2558,5 +2585,105 @@ mod tests {
         assert_eq!(rows_after, 0, "now-removable legacy part is swept");
         assert!(!old_part.exists());
         assert!(!part_for(&dest, "a").exists());
+    }
+
+    /// R4 Hyd-4 (first half): 200 stuck `blob_cleanup` rows must not starve cleanup of the 201st
+    /// entry — `sweep_cleanup` advances a keyset cursor across calls.
+    #[test]
+    fn a_stuck_cleanup_head_does_not_starve_the_cleanup_sweep() {
+        let _sweep = sweep_lock();
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-hyd4-cleanup-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+
+        for i in 1..=200u32 {
+            let hash = format!("{:064x}", i);
+            let part = part_for(&sharded(&cfg.blob_dir(), &hash), "a");
+            std::fs::create_dir_all(&part).unwrap();
+            std::fs::write(part.join("held"), b"x").unwrap();
+            let name = part.file_name().unwrap().to_string_lossy().into_owned();
+            conn.execute(
+                "INSERT INTO blob_cleanup(hash,account_id,name,at) VALUES (?1,'a',?2,1)",
+                rusqlite::params![hash, name],
+            )
+            .unwrap();
+        }
+        let victim = format!("{:064x}", 999u32);
+        let victim_part = part_for(&sharded(&cfg.blob_dir(), &victim), "a");
+        std::fs::create_dir_all(victim_part.parent().unwrap()).unwrap();
+        std::fs::write(&victim_part, b"removable").unwrap();
+        let victim_name = victim_part.file_name().unwrap().to_string_lossy().into_owned();
+        conn.execute(
+            "INSERT INTO blob_cleanup(hash,account_id,name,at) VALUES (?1,'a',?2,2)",
+            rusqlite::params![victim, victim_name],
+        )
+        .unwrap();
+
+        let now = 10 * 86_400_000;
+        expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
+        assert!(victim_part.exists(), "first page covered the 200 stuck entries");
+        expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
+        assert!(!victim_part.exists(), "second page moved past the 200 stuck entries and removed the 201st");
+        let remaining: i64 =
+            conn.query_row("SELECT count(*) FROM blob_cleanup WHERE hash = ?1", [&victim], |r| r.get(0)).unwrap();
+        assert_eq!(remaining, 0, "the 201st cleanup record was cleared");
+    }
+
+    /// R4 Hyd-4 (second half): `expire_uploads` must not promote a crashed rename while the
+    /// uploading account is suspended; it keeps the row, record and file until resume.
+    #[test]
+    fn expiry_does_not_promote_a_crashed_rename_for_a_suspended_account() {
+        let _sweep = sweep_lock();
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-hyd4-suspend-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+
+        let now = 10 * 86_400_000;
+        let old = now - UPLOAD_TTL_MS - 1;
+        let hash = format!("{:064x}", 92u32);
+        let size = 4096u64;
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, vec![7u8; size as usize]).unwrap();
+        conn.execute(
+            "INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,'a',?2,'image/png',0)",
+            rusqlite::params![hash, size as i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+             VALUES (?1,'a',?2,'image/png',?2,?3)",
+            rusqlite::params![hash, size as i64, old],
+        )
+        .unwrap();
+        crate::accounts::suspend(&conn, "a", "hyd4-test", now).unwrap();
+
+        expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
+        let blob: i64 = conn.query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        let up: i64 =
+            conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        let promo: i64 =
+            conn.query_row("SELECT count(*) FROM blob_promotion WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!((blob, up, promo), (0, 1, 1), "suspended account: deferred without dropping row or record");
+        assert!(dest.exists(), "verified file stays on disk until resume");
+
+        crate::accounts::resume(&conn, "a", now).unwrap();
+        expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
+        let blob_after: i64 = conn
+            .query_row("SELECT count(*) FROM blob WHERE hash = ?1 AND is_complete = 1", [&hash], |r| r.get(0))
+            .unwrap();
+        let up_after: i64 =
+            conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        let promo_after: i64 =
+            conn.query_row("SELECT count(*) FROM blob_promotion WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!((blob_after, up_after, promo_after), (1, 0, 0), "after resume, expiry finishes the promotion");
+        assert!(dest.exists());
     }
 }
