@@ -537,7 +537,6 @@ impl ClientEngine {
         let mut hard = self.unaccepted_creates();
         let creates = store.pending_creates();
         let soft: BTreeSet<String> = crate::sort::set(creates.iter().map(|(_, entity)| entity.clone()));
-        let waiting: BTreeSet<String> = crate::sort::set(creates.into_iter().map(|(id, _)| id));
         // An entry stays while the entity it waits on is still an unreached creator. The op it
         // belongs to need not be a creator itself: a reaction or a read mark waiting on a pending
         // message is exactly the case this map exists for, and requiring the blocked op's own id to

@@ -581,7 +581,6 @@ pub async fn head_blob(
     };
     // 2. no writer, no lane permit: hash the finished part, which is disk time (a HEAD that finds a
     // crash after the last byte would otherwise hold the writer for the whole file)
-    let dest = path(&s, &hash)?;
     let verify = {
         let (part, hash) = (part.clone(), hash.clone());
         tokio::task::spawn_blocking(move || file_matches(&part, &hash)).await.map_err(|e| internal(format!("{e:#}")))?
