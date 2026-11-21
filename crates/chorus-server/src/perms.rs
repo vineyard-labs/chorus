@@ -259,7 +259,7 @@ pub fn write_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
     }
     // private chats (D-098) are a DM's only (D-155), but an exclusion is hard in any chat outside
     // our own space (D-264): `private_chat` still leaves `member_ids` alone outside a DM.
-    if kind.as_deref() != Some("internal")
+    if !matches!(kind.as_deref(), None | Some("internal"))
         && let Some(why) = private_chat(conn, author, o, space, kind.as_deref())?
     {
         return Ok(Some(why));

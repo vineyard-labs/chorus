@@ -309,3 +309,18 @@ fn shared_write_answers_do_not_depend_on_unrelated_exclusions() {
         assert!(before.is_some(), "{damage}: an unavailable target must refuse even without exclusions");
     }
 }
+
+#[test]
+fn a_null_space_kind_uses_the_internal_write_rules() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let kai = w.member(&a, "Kai");
+    let space = w.space(&a, "internal", "Internal");
+    let room = w.channel(&a, &space, "text", "room", json!({}));
+    w.pref(&a, &format!("chat_exclude:{room}"), json!([kai]));
+    w.op(&a, "space.delete", &format!("space:{space}"), &space, json!({}));
+    let internal = denied_loads(&w, &a, &space, &room, &kai);
+    w.c.execute("UPDATE space SET kind = NULL WHERE id = ?1", [&space]).unwrap();
+    assert_eq!(denied_loads(&w, &a, &space, &room, &kai), internal);
+    assert_eq!(internal, (None, 0), "internal spaces never enforce a hard chat exclusion");
+}
