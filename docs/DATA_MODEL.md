@@ -659,6 +659,8 @@ CREATE TABLE blob_holder (                        -- sent a stored blob's bytes 
   hash TEXT NOT NULL, account_id TEXT NOT NULL,
   received INTEGER NOT NULL DEFAULT 0, matches INTEGER NOT NULL DEFAULT 1,
   is_complete INTEGER NOT NULL DEFAULT 0,
+  size INTEGER NOT NULL DEFAULT 0,                -- caller-declared total while unfinished (0035)
+  stored_at INTEGER NOT NULL DEFAULT 0,           -- last chunk received; expiry counts from it (0035)
   PRIMARY KEY (hash, account_id)
 );
 

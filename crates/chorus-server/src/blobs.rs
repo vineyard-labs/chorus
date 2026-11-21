@@ -106,6 +106,7 @@ pub const MAX_OPEN_UPLOADS: i64 = 16;
 /// finding 4). The sweep continues after the cursor and starts over after a short page; a restart
 /// begins at the start, which costs one extra pass over the oldest rows.
 static EXPIRY_CURSOR: std::sync::Mutex<Option<(i64, String, String)>> = std::sync::Mutex::new(None);
+static HOLDER_EXPIRY_CURSOR: std::sync::Mutex<Option<(i64, String, String)>> = std::sync::Mutex::new(None);
 
 /// Hashes whose abandoned `.part` could not be removed yet, so the warning is logged once per file
 /// rather than every sweep (the sweep retries them each time and keeps their rows).
@@ -228,7 +229,55 @@ pub fn expire_uploads(
         }
     }
     *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = next;
-    Ok(stale.len())
+    let expired_holders = sweep_expired_holders(conn, cutoff, open, EXPIRY_MAX)?;
+    Ok(stale.len() + expired_holders)
+}
+
+/// Drop abandoned unfinished proofs in `blob_holder` (R4 Hyd-1): without this, interrupted proofs
+/// would hold quota reservations and `MAX_OPEN_UPLOADS` slots for ever.
+fn sweep_expired_holders(
+    conn: &rusqlite::Connection,
+    cutoff: i64,
+    open: &std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    max: usize,
+) -> anyhow::Result<usize> {
+    let after = HOLDER_EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut st = conn.prepare_cached(
+        "SELECT hash, account_id, stored_at FROM blob_holder
+         WHERE NOT is_complete AND stored_at < ?1
+           AND (?2 = 0 OR (stored_at, hash, account_id) > (?3, ?4, ?5))
+         ORDER BY stored_at, hash, account_id LIMIT ?6",
+    )?;
+    let page: Vec<(String, String, i64)> = st
+        .query_map(
+            params![
+                cutoff,
+                after.is_some() as i64,
+                after.as_ref().map(|a| a.0).unwrap_or(0),
+                after.as_ref().map(|a| a.1.clone()).unwrap_or_default(),
+                after.as_ref().map(|a| a.2.clone()).unwrap_or_default(),
+                max as i64,
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?
+        .collect::<Result<_, _>>()?;
+    let next = if page.len() < max {
+        None
+    } else {
+        page.last().map(|(hash, account, at)| (*at, hash.clone(), account.clone()))
+    };
+    let mut dropped = 0usize;
+    for (hash, account, _) in page {
+        if open.lock().unwrap_or_else(|e| e.into_inner()).contains(&(hash.clone(), account.clone())) {
+            continue;
+        }
+        dropped += conn.execute(
+            "DELETE FROM blob_holder WHERE hash = ?1 AND account_id = ?2 AND NOT is_complete",
+            params![hash, account],
+        )?;
+    }
+    *HOLDER_EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    Ok(dropped)
 }
 
 /// Where an account's unfinished upload of `hash` lives: `<hash>.<account>.part` beside the file.
@@ -458,9 +507,10 @@ fn promote(
         conn.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get(0)).map_err(internal)?;
     if exists {
         conn.execute(
-            "INSERT INTO blob_holder(hash, account_id, received, matches, is_complete) VALUES (?1, ?2, ?3, 1, 1)
-             ON CONFLICT(hash, account_id) DO UPDATE SET received = ?3, matches = 1, is_complete = 1",
-            params![hash, account, size as i64],
+            "INSERT INTO blob_holder(hash, account_id, size, received, matches, is_complete, stored_at)
+             VALUES (?1, ?2, ?3, ?3, 1, 1, ?4)
+             ON CONFLICT(hash, account_id) DO UPDATE SET size = ?3, received = ?3, matches = 1, is_complete = 1, stored_at = ?4",
+            params![hash, account, size as i64, now],
         )
         .map_err(internal)?;
     } else {
@@ -647,8 +697,11 @@ fn settle_prove(
     }
     let done = end + 1 == total;
     if done && !matches {
-        conn.execute("DELETE FROM blob_holder WHERE hash = ?1 AND account_id = ?2", params![hash, account])
-            .map_err(internal)?;
+        conn.execute(
+            "DELETE FROM blob_holder WHERE hash = ?1 AND account_id = ?2 AND NOT is_complete",
+            params![hash, account],
+        )
+        .map_err(internal)?;
         return Err(bad("hash_mismatch"));
     }
     if done {
@@ -666,19 +719,24 @@ fn settle_prove(
         }
         // the same final quota check as an upload (D-167): two proofs may have started under the
         // limit, and a quota may have been lowered while this one ran (review of the D1 range,
-        // finding 3)
-        if !crate::accounts::fits_uploading(&conn, &s.cfg, account, total, None).map_err(internal)? {
-            conn.execute("DELETE FROM blob_holder WHERE hash = ?1 AND account_id = ?2", params![hash, account])
-                .map_err(internal)?;
+        // finding 3). `Some(hash)` excludes this proof's own unfinished reservation.
+        if !crate::accounts::fits_uploading(&conn, &s.cfg, account, total, Some(hash)).map_err(internal)? {
+            conn.execute(
+                "DELETE FROM blob_holder WHERE hash = ?1 AND account_id = ?2 AND NOT is_complete",
+                params![hash, account],
+            )
+            .map_err(internal)?;
             return Err(quota());
         }
     }
+    let now = now_ms();
     // `WHERE NOT is_complete`: a slower request cannot reopen a proof that has already finished
     conn.execute(
-        "INSERT INTO blob_holder(hash, account_id, received, matches, is_complete) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(hash, account_id) DO UPDATE SET received = ?3, matches = ?4, is_complete = ?5
+        "INSERT INTO blob_holder(hash, account_id, size, received, matches, is_complete, stored_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(hash, account_id) DO UPDATE SET size = ?3, received = ?4, matches = ?5, is_complete = ?6, stored_at = ?7
          WHERE NOT blob_holder.is_complete",
-        params![hash, account, (end + 1) as i64, matches, done],
+        params![hash, account, total as i64, (end + 1) as i64, matches, done, now],
     )
     .map_err(internal)?;
     if done {
@@ -827,20 +885,41 @@ fn head_lookup(s: &AppState, hash: &str, h: &HeaderMap) -> Result<HeadStep, Blob
                 return Ok(HeadStep::Answer(StatusCode::NOT_FOUND.into_response()));
             }
             // part way through sending the bytes of someone else's file (`prove`): resume like any
-            // upload, from zero when the row claims the end (its last chunk was never settled)
-            let sent: Option<i64> = conn
+            // upload, clamped against the caller's declared `size` (never `r.size`, D-119 / R4 Hyd-1)
+            let held: Option<(i64, i64)> = conn
                 .query_row(
-                    "SELECT received FROM blob_holder WHERE hash = ?1 AND account_id = ?2 AND NOT is_complete",
+                    "SELECT received, size FROM blob_holder WHERE hash = ?1 AND account_id = ?2 AND NOT is_complete",
                     params![hash, me.account_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
                 .map_err(internal)?;
-            let offset = sent.filter(|n| *n >= 0 && (*n as u64) < r.size).unwrap_or(0);
-            return Ok(HeadStep::Answer(match sent {
-                Some(_) => (StatusCode::PARTIAL_CONTENT, [("upload-offset", offset.to_string())]).into_response(),
-                None => StatusCode::NOT_FOUND.into_response(),
-            }));
+            let Some((received, declared_size)) = held else {
+                return Ok(HeadStep::Answer(StatusCode::NOT_FOUND.into_response()));
+            };
+            let offset = if declared_size > 0 && received > 0 && (received as u64) < (declared_size as u64) {
+                received as u64
+            } else {
+                0
+            };
+            let Some(_claim) = s.claim_upload(hash, &me.account_id) else {
+                return Ok(HeadStep::Answer(
+                    (StatusCode::PARTIAL_CONTENT, [("upload-offset", offset.to_string())]).into_response(),
+                ));
+            };
+            if received <= 0 {
+                // nothing settled yet (e.g. a cancelled first chunk): drop the stale row just as
+                // `blob_upload` drops a row with 0 bytes on disk
+                conn.execute(
+                    "DELETE FROM blob_holder WHERE hash = ?1 AND account_id = ?2 AND NOT is_complete",
+                    params![hash, me.account_id],
+                )
+                .map_err(internal)?;
+                return Ok(HeadStep::Answer(StatusCode::NOT_FOUND.into_response()));
+            }
+            return Ok(HeadStep::Answer(
+                (StatusCode::PARTIAL_CONTENT, [("upload-offset", offset.to_string())]).into_response(),
+            ));
         }
         if dest.is_file() {
             return Ok(HeadStep::Answer(
@@ -963,6 +1042,19 @@ enum Chunk {
     Prove { start: u64, end: u64, total: u64, matches: bool, claim: UploadClaim },
 }
 
+/// Total open uploads for `account` across both `blob_upload` and unfinished `blob_holder` proofs.
+/// Counting both in one pool stops the open-upload cap from revealing whether a hash is privately
+/// held by another account (D-119, R4 Hyd-1).
+fn open_upload_count(conn: &rusqlite::Connection, account: &str) -> Result<i64, BlobError> {
+    conn.query_row(
+        "SELECT (SELECT count(*) FROM blob_upload WHERE account_id = ?1)
+              + (SELECT count(*) FROM blob_holder WHERE account_id = ?1 AND NOT is_complete)",
+        [account],
+        |r| r.get(0),
+    )
+    .map_err(internal)
+}
+
 /// Phase 1, on the writer: who may write, what is on disk, and the claim on this range. Holds no
 /// file work - the bytes are written afterwards with no guard and no lane permit (finding 2).
 fn claim_chunk(
@@ -991,50 +1083,67 @@ fn claim_chunk(
         if r.uploader == me.account_id || holds(&conn, hash, &me.account_id)? {
             return Ok((me.account_id, Chunk::Answer(StatusCode::OK.into_response())));
         }
-        // A proof is charged at what the caller declares until the bytes are verified: the stored
-        // file's true size must not decide this answer before it is proved, or a 507 here and a 202
-        // for an absent hash would tell the caller that a private file exists (and how big it is).
-        // The proof only finishes when `total` equals the stored size (matches), so a small lie never
-        // stores anything; the settle checks the quota again (review round 2, Sol-4).
-        if !crate::accounts::fits_uploading(&conn, &s.cfg, &me.account_id, total, None).map_err(internal)? {
-            return Err(quota());
-        }
-        // A proof of someone else's file: the offset and how much has matched so far are the
-        // holder row (database state), so the bytes themselves can be compared off the writer.
-        let held: Option<(i64, bool)> = conn
-            .query_row(
-                "SELECT received, matches FROM blob_holder WHERE hash = ?1 AND account_id = ?2",
-                params![hash, me.account_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(internal)?;
-        // starting again from the beginning is always allowed, as for a new upload
-        let (received, matches) = held.filter(|_| start != 0).map_or((0, true), |(r, m)| (r as u64, m));
-        if start != received {
-            return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
-        }
-        // the open-item cap applies to a proof's unfinished holder rows as it does to unfinished
-        // uploads: a caller cannot keep more than MAX_OPEN_UPLOADS of either kind (review round 2,
-        // Sol-4)
-        if start == 0 && held.is_none() {
-            let open: i64 = conn
-                .query_row(
-                    "SELECT count(*) FROM blob_holder WHERE account_id = ?1 AND NOT is_complete",
-                    [&me.account_id],
-                    |r| r.get(0),
-                )
-                .map_err(internal)?;
-            if open >= MAX_OPEN_UPLOADS {
-                return Err(BlobError(StatusCode::TOO_MANY_REQUESTS, "too_many_uploads"));
-            }
-        }
-        // one request per (hash, account) from here to the settle: two proofs writing the one holder
-        // row would race (review of the D1 range, finding 3)
+        // one request per (hash, account) from here to the settle: checked first, matching the
+        // `blob_upload` path so concurrent-request conflicts behave identically too
         let Some(claim) = s.claim_upload(hash, &me.account_id) else {
             return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
         };
-        return Ok((me.account_id, Chunk::Prove { start, end, total, matches: matches && total == r.size, claim }));
+        // A proof of someone else's file must mirror `blob_upload` in every observable check —
+        // declared-total consistency, offset order, quota reservation, open-upload cap and expiry —
+        // so an unreadable stored blob cannot be distinguished from an absent hash (D-119, R4 Hyd-1).
+        let held: Option<(u64, bool, u64)> = conn
+            .query_row(
+                "SELECT received, matches, size FROM blob_holder WHERE hash = ?1 AND account_id = ?2 AND NOT is_complete",
+                params![hash, me.account_id],
+                |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get(1)?, r.get::<_, i64>(2)?.max(0) as u64)),
+            )
+            .optional()
+            .map_err(internal)?;
+        let now = now_ms();
+        let prev_matches = if let Some((received, matches, declared_size)) = held {
+            // Existing unfinished proof: a changed total is a conflict even on a restart from 0,
+            // matching `blob_upload` (`u.size != total`). A legacy pre-0035 row (`declared_size == 0`)
+            // only allows a clean restart from 0.
+            if (declared_size > 0 && declared_size != total) || (declared_size == 0 && start != 0) {
+                return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
+            }
+            if start != 0 && start != received {
+                return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
+            }
+            // Renew the expiry clock (and populate size on a legacy row restart from 0), matching
+            // `blob_upload`'s continuation update.
+            conn.execute(
+                "UPDATE blob_holder SET size = ?3, stored_at = ?4 WHERE hash = ?1 AND account_id = ?2 AND NOT is_complete",
+                params![hash, me.account_id, total as i64, now],
+            )
+            .map_err(internal)?;
+            if start == 0 { true } else { matches }
+        } else {
+            // New proof: same order as `blob_upload` — start offset, then quota on declared total,
+            // then combined open-upload cap.
+            if start != 0 {
+                return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
+            }
+            if !crate::accounts::fits_uploading(&conn, &s.cfg, &me.account_id, total, None).map_err(internal)? {
+                return Err(quota());
+            }
+            if open_upload_count(&conn, &me.account_id)? >= MAX_OPEN_UPLOADS {
+                return Err(BlobError(StatusCode::TOO_MANY_REQUESTS, "too_many_uploads"));
+            }
+            // Record the declared reservation and open slot immediately in phase 1 (like
+            // `blob_upload`), so concurrent uploads see it before phase 4 settles.
+            conn.execute(
+                "INSERT INTO blob_holder(hash, account_id, size, received, matches, is_complete, stored_at)
+                 VALUES (?1, ?2, ?3, 0, 1, 0, ?4)",
+                params![hash, me.account_id, total as i64, now],
+            )
+            .map_err(internal)?;
+            true
+        };
+        return Ok((
+            me.account_id,
+            Chunk::Prove { start, end, total, matches: prev_matches && total == r.size, claim },
+        ));
     }
     // No stored file: this account's own upload. Two accounts may be sending the same hash at once
     // and each has its own row, part file and reservation (D1 review, finding 3).
@@ -1112,10 +1221,7 @@ fn claim_chunk(
     // claim this range before the bytes are written: another request for it (a second tab, a
     // resumed upload, a retry) finds the offset taken and answers 409 instead of writing over
     if current.is_none() {
-        let open: i64 = conn
-            .query_row("SELECT count(*) FROM blob_upload WHERE account_id = ?1", [&me.account_id], |r| r.get(0))
-            .map_err(internal)?;
-        if open >= MAX_OPEN_UPLOADS {
+        if open_upload_count(&conn, &me.account_id)? >= MAX_OPEN_UPLOADS {
             return Err(BlobError(StatusCode::TOO_MANY_REQUESTS, "too_many_uploads"));
         }
         conn.execute(
@@ -1440,6 +1546,7 @@ mod tests {
         static SWEEPS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let guard = SWEEPS.lock().unwrap_or_else(|e| e.into_inner());
         *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *HOLDER_EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
         guard
     }
 

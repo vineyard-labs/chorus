@@ -601,6 +601,366 @@ async fn unreadable_and_absent_blobs_have_identical_upload_responses() {
     s.state.shutdown();
 }
 
+/// R4 Hyd-1 (Sol-4): an unreadable stored blob must stay indistinguishable from an absent hash
+/// across follow-up HEADs, changed-total PUTs, quota reservations, open-upload cap limits, and
+/// abandoned-proof expiry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unreadable_and_absent_blobs_stay_indistinguishable_across_followups() {
+    let client = reqwest::Client::new();
+    let small = content(512);
+    let h_small = hash(&small);
+    let big = content(4096);
+    let h_big = hash(&big);
+    let h_absent = hash(b"hyd1-absent-blob-nobody-holds");
+    let h_other = hash(b"hyd1-fresh-followup-blob");
+
+    // 1. For each of H_small (512B), H_big (4096B) and H_absent on a clean server with Alice quota 2048:
+    //    PUT bytes 0-511/1024, then (a) HEAD, (b) PUT bytes 0-511/2048, (c) PUT /blobs/{other} bytes 0-1535/1536.
+    let mut results = Vec::new();
+    for target in [&h_small, &h_big, &h_absent] {
+        let s = Server::new(quota_config(0)).await;
+        assert_eq!(upload(&client, &s.base, BOB_TOKEN, &small).await.status(), 201);
+        assert_eq!(upload(&client, &s.base, BOB_TOKEN, &big).await.status(), 201);
+        accounts::set_quota(&s.conn(), ALICE, Some(2048), chorus_server::now_ms()).unwrap();
+
+        let put1 = client
+            .put(format!("{}/blobs/{target}", s.base))
+            .bearer_auth(ALICE_TOKEN)
+            .header("content-range", "bytes 0-511/1024")
+            .header("content-type", "application/octet-stream")
+            .body(content(512))
+            .send()
+            .await
+            .unwrap();
+        let put1_sig = (
+            put1.status().as_u16(),
+            put1.headers().get("upload-offset").and_then(|v| v.to_str().ok()).map(str::to_string),
+        );
+
+        let head = client.head(format!("{}/blobs/{target}", s.base)).bearer_auth(ALICE_TOKEN).send().await.unwrap();
+        let head_sig = (
+            head.status().as_u16(),
+            head.headers().get("upload-offset").and_then(|v| v.to_str().ok()).map(str::to_string),
+        );
+
+        let changed_total = client
+            .put(format!("{}/blobs/{target}", s.base))
+            .bearer_auth(ALICE_TOKEN)
+            .header("content-range", "bytes 0-511/2048")
+            .header("content-type", "application/octet-stream")
+            .body(content(512))
+            .send()
+            .await
+            .unwrap();
+        let changed_sig = (changed_total.status().as_u16(), changed_total.text().await.unwrap());
+
+        let other = client
+            .put(format!("{}/blobs/{h_other}", s.base))
+            .bearer_auth(ALICE_TOKEN)
+            .header("content-range", "bytes 0-1535/1536")
+            .header("content-type", "application/octet-stream")
+            .body(content(1536))
+            .send()
+            .await
+            .unwrap();
+        let other_sig = (other.status().as_u16(), other.text().await.unwrap());
+
+        results.push((put1_sig, head_sig, changed_sig, other_sig));
+        s.state.shutdown();
+    }
+    let expected = &results[2]; // H_absent
+    assert_eq!(expected.0, (202, Some("512".to_string())), "first chunk");
+    assert_eq!(expected.1, (206, Some("512".to_string())), "HEAD resumes at declared offset");
+    assert_eq!(expected.2.0, 409, "changed total is a conflict");
+    assert_eq!(expected.3.0, 507, "reserved 1024 + 1536 exceeds 2048 quota");
+    assert_eq!(&results[0], expected, "H_small (512B private) must match H_absent byte-for-byte");
+    assert_eq!(&results[1], expected, "H_big (4096B private) must match H_absent byte-for-byte");
+
+    // 2. Open-upload cap split: 16 blob_upload partials must block a 17th PUT equally for H_big and H_absent.
+    let s = Server::new(quota_config(0)).await;
+    assert_eq!(upload(&client, &s.base, BOB_TOKEN, &big).await.status(), 201);
+    for i in 0..blobs::MAX_OPEN_UPLOADS {
+        let r = first_chunk(&client, &s.base, ALICE_TOKEN, 8192, i as u8 + 1).await;
+        assert_eq!(r.status(), 202, "open slot {i}");
+    }
+    let probe = |target: &str| {
+        client
+            .put(format!("{}/blobs/{target}", s.base))
+            .bearer_auth(ALICE_TOKEN)
+            .header("content-range", "bytes 0-0/1")
+            .header("content-type", "application/octet-stream")
+            .body(vec![1u8])
+    };
+    let absent_cap = probe(&h_absent).send().await.unwrap();
+    let absent_cap_sig = (absent_cap.status().as_u16(), absent_cap.text().await.unwrap());
+    let private_cap = probe(&h_big).send().await.unwrap();
+    let private_cap_sig = (private_cap.status().as_u16(), private_cap.text().await.unwrap());
+    assert_eq!(absent_cap_sig.0, 429, "17th absent upload hits open-upload cap");
+    assert_eq!(private_cap_sig, absent_cap_sig, "17th private-blob probe must match 429");
+    s.state.shutdown();
+
+    // 3. Abandoned incomplete proofs must expire so they cannot leak open-upload slots for ever.
+    let s = Server::new(quota_config(0)).await;
+    let mut private_hashes = Vec::new();
+    for i in 0..blobs::MAX_OPEN_UPLOADS {
+        let mut data = content(64);
+        data[0] = i as u8 + 10;
+        let h = hash(&data);
+        assert_eq!(upload(&client, &s.base, BOB_TOKEN, &data).await.status(), 201);
+        let r = client
+            .put(format!("{}/blobs/{h}", s.base))
+            .bearer_auth(ALICE_TOKEN)
+            .header("content-range", "bytes 0-15/64")
+            .header("content-type", "application/octet-stream")
+            .body(vec![0u8; 16])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 202, "open proof slot {i}");
+        private_hashes.push(h);
+    }
+    let blocked = first_chunk(&client, &s.base, ALICE_TOKEN, 8192, 99).await;
+    assert_eq!(blocked.status(), 429, "16 open proofs fill the shared open-upload cap");
+    let swept = blobs::expire_uploads(
+        &s.conn(),
+        &s.state.cfg,
+        chorus_server::now_ms() + blobs::UPLOAD_TTL_MS + 1_000,
+        blobs::UPLOAD_TTL_MS,
+        &std::sync::Mutex::new(std::collections::HashSet::new()),
+    )
+    .unwrap();
+    assert_eq!(swept, blobs::MAX_OPEN_UPLOADS as usize, "all 16 abandoned proofs expired");
+    let unblocked = first_chunk(&client, &s.base, ALICE_TOKEN, 8192, 99).await;
+    assert_eq!(unblocked.status(), 202, "expiry freed the open-upload slots");
+    s.state.shutdown();
+}
+
+/// R4 Hyd-1 table-driven existence-oracle suite: drives every upload route (PUT first chunk,
+/// PUT later chunk, PUT with a changed total, HEAD, GET, quota responses, open-upload cap,
+/// suspension, expiry) against (a) a hash nobody holds and (b) private blobs of three different
+/// real sizes held only by Bob, asserting byte-identical status, headers and bodies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn existence_oracle_table_is_byte_identical_for_absent_and_private_blobs() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct Wire {
+        status: u16,
+        headers: Vec<(String, Vec<u8>)>,
+        body: Vec<u8>,
+    }
+    async fn capture(resp: reqwest::Response) -> Wire {
+        let status = resp.status().as_u16();
+        let mut headers: Vec<(String, Vec<u8>)> = resp
+            .headers()
+            .iter()
+            .filter(|(k, _)| k.as_str() != "date")
+            .map(|(k, v)| (k.as_str().to_string(), v.as_bytes().to_vec()))
+            .collect();
+        headers.sort();
+        let body = resp.bytes().await.unwrap().to_vec();
+        Wire { status, headers, body }
+    }
+    async fn put_chunk(
+        client: &reqwest::Client,
+        base: &str,
+        target: &str,
+        start: usize,
+        end: usize,
+        total: usize,
+        fill: u8,
+    ) -> Wire {
+        let resp = client
+            .put(format!("{base}/blobs/{target}"))
+            .bearer_auth(ALICE_TOKEN)
+            .header("content-range", format!("bytes {start}-{end}/{total}"))
+            .header("content-type", "application/octet-stream")
+            .body(vec![fill; end - start + 1])
+            .send()
+            .await
+            .unwrap();
+        capture(resp).await
+    }
+    async fn head_req(client: &reqwest::Client, base: &str, target: &str) -> Wire {
+        let resp = client.head(format!("{base}/blobs/{target}")).bearer_auth(ALICE_TOKEN).send().await.unwrap();
+        capture(resp).await
+    }
+    async fn get_req(client: &reqwest::Client, base: &str, target: &str) -> Wire {
+        let resp = client.get(format!("{base}/blobs/{target}")).bearer_auth(ALICE_TOKEN).send().await.unwrap();
+        capture(resp).await
+    }
+
+    #[derive(Clone, Copy)]
+    enum Case {
+        HeadAndGetBeforePut,
+        PutFirstChunkAndHead,
+        PutStartNonZeroOverQuota,
+        PutFirstChunkOverQuota,
+        PutSingleChunkWrongBytesReleasesQuota,
+        PutLaterChunksRestartAndFinal,
+        PutChangedTotalVariants,
+        PutContinuationAfterQuotaLowered,
+        QuotaReservationFollowup,
+        OpenUploadCapAt16,
+        OpenUploadCapMixedAndContinuation,
+        SuspendedHeadAndPut,
+        ExpiryFreesReservationAndSlot,
+    }
+    const CASES: &[(&str, Case)] = &[
+        ("head_and_get_before_put", Case::HeadAndGetBeforePut),
+        ("put_first_chunk_and_head", Case::PutFirstChunkAndHead),
+        ("put_start_nonzero_over_quota", Case::PutStartNonZeroOverQuota),
+        ("put_first_chunk_over_quota", Case::PutFirstChunkOverQuota),
+        ("put_single_chunk_wrong_bytes_releases_quota", Case::PutSingleChunkWrongBytesReleasesQuota),
+        ("put_later_chunks_restart_and_final", Case::PutLaterChunksRestartAndFinal),
+        ("put_changed_total_variants", Case::PutChangedTotalVariants),
+        ("put_continuation_after_quota_lowered", Case::PutContinuationAfterQuotaLowered),
+        ("quota_reservation_followup", Case::QuotaReservationFollowup),
+        ("open_upload_cap_at_16", Case::OpenUploadCapAt16),
+        ("open_upload_cap_mixed_and_continuation", Case::OpenUploadCapMixedAndContinuation),
+        ("suspended_head_and_put", Case::SuspendedHeadAndPut),
+        ("expiry_frees_reservation_and_slot", Case::ExpiryFreesReservationAndSlot),
+    ];
+
+    let client = reqwest::Client::new();
+    let tiny = content(100);
+    let small = content(512);
+    let big = content(4096);
+    let h_absent = hash(b"oracle-table-absent-hash");
+    let h_other = hash(b"oracle-table-other-hash");
+    let targets = [
+        ("absent", h_absent.clone()),
+        ("private_100B", hash(&tiny)),
+        ("private_512B", hash(&small)),
+        ("private_4096B", hash(&big)),
+    ];
+
+    for &(case_name, case) in CASES {
+        let mut baseline: Option<Vec<Wire>> = None;
+        for (label, target) in &targets {
+            let s = Server::new(quota_config(0)).await;
+            for blob in [&tiny, &small, &big] {
+                assert_eq!(upload(&client, &s.base, BOB_TOKEN, blob).await.status(), 201);
+            }
+            let mut trace = Vec::new();
+            match case {
+                Case::HeadAndGetBeforePut => {
+                    trace.push(head_req(&client, &s.base, target).await);
+                    trace.push(get_req(&client, &s.base, target).await);
+                }
+                Case::PutFirstChunkAndHead => {
+                    accounts::set_quota(&s.conn(), ALICE, Some(2048), chorus_server::now_ms()).unwrap();
+                    trace.push(put_chunk(&client, &s.base, target, 0, 511, 1024, 1).await);
+                    trace.push(head_req(&client, &s.base, target).await);
+                    trace.push(get_req(&client, &s.base, target).await);
+                }
+                Case::PutStartNonZeroOverQuota => {
+                    accounts::set_quota(&s.conn(), ALICE, Some(100), chorus_server::now_ms()).unwrap();
+                    trace.push(put_chunk(&client, &s.base, target, 50, 199, 200, 2).await);
+                    assert_eq!(trace[0].status, 409, "{case_name} ({label})");
+                }
+                Case::PutFirstChunkOverQuota => {
+                    accounts::set_quota(&s.conn(), ALICE, Some(512), chorus_server::now_ms()).unwrap();
+                    trace.push(put_chunk(&client, &s.base, target, 0, 511, 1024, 3).await);
+                    assert_eq!(trace[0].status, 507, "{case_name} ({label})");
+                }
+                Case::PutSingleChunkWrongBytesReleasesQuota => {
+                    accounts::set_quota(&s.conn(), ALICE, Some(2048), chorus_server::now_ms()).unwrap();
+                    trace.push(put_chunk(&client, &s.base, target, 0, 511, 512, 4).await);
+                    trace.push(head_req(&client, &s.base, target).await);
+                    trace.push(put_chunk(&client, &s.base, &h_other, 0, 1535, 1536, 5).await);
+                    assert_eq!(trace[0].status, 400);
+                    assert_eq!(trace[1].status, 404);
+                    assert_eq!(trace[2].status, 400);
+                }
+                Case::PutLaterChunksRestartAndFinal => {
+                    accounts::set_quota(&s.conn(), ALICE, Some(2048), chorus_server::now_ms()).unwrap();
+                    trace.push(put_chunk(&client, &s.base, target, 0, 255, 1024, 6).await);
+                    trace.push(put_chunk(&client, &s.base, target, 256, 511, 1024, 6).await);
+                    trace.push(head_req(&client, &s.base, target).await);
+                    trace.push(put_chunk(&client, &s.base, target, 256, 511, 1024, 6).await); // wrong offset
+                    trace.push(put_chunk(&client, &s.base, target, 0, 127, 1024, 6).await); // restart from 0
+                    trace.push(head_req(&client, &s.base, target).await);
+                    trace.push(put_chunk(&client, &s.base, target, 128, 1023, 1024, 6).await); // final wrong bytes
+                    trace.push(head_req(&client, &s.base, target).await);
+                }
+                Case::PutChangedTotalVariants => {
+                    accounts::set_quota(&s.conn(), ALICE, Some(4096), chorus_server::now_ms()).unwrap();
+                    trace.push(put_chunk(&client, &s.base, target, 0, 511, 1024, 7).await);
+                    trace.push(put_chunk(&client, &s.base, target, 512, 1023, 2048, 7).await);
+                    trace.push(put_chunk(&client, &s.base, target, 0, 511, 2048, 7).await);
+                    trace.push(put_chunk(&client, &s.base, target, 0, 511, 768, 7).await);
+                    trace.push(head_req(&client, &s.base, target).await);
+                    assert_eq!((trace[1].status, trace[2].status, trace[3].status), (409, 409, 409));
+                }
+                Case::PutContinuationAfterQuotaLowered => {
+                    accounts::set_quota(&s.conn(), ALICE, Some(2048), chorus_server::now_ms()).unwrap();
+                    trace.push(put_chunk(&client, &s.base, target, 0, 255, 1024, 8).await);
+                    accounts::set_quota(&s.conn(), ALICE, Some(512), chorus_server::now_ms()).unwrap();
+                    trace.push(put_chunk(&client, &s.base, target, 256, 511, 1024, 8).await);
+                    trace.push(head_req(&client, &s.base, target).await);
+                    trace.push(put_chunk(&client, &s.base, target, 512, 1023, 1024, 8).await);
+                    assert_eq!((trace[1].status, trace[2].status, trace[3].status), (202, 206, 400));
+                }
+                Case::QuotaReservationFollowup => {
+                    accounts::set_quota(&s.conn(), ALICE, Some(2048), chorus_server::now_ms()).unwrap();
+                    trace.push(put_chunk(&client, &s.base, target, 0, 511, 1024, 9).await);
+                    trace.push(put_chunk(&client, &s.base, &h_other, 0, 1535, 1536, 9).await);
+                    trace.push(put_chunk(&client, &s.base, &h_other, 0, 511, 1024, 9).await);
+                    assert_eq!((trace[0].status, trace[1].status, trace[2].status), (202, 507, 202));
+                }
+                Case::OpenUploadCapAt16 => {
+                    for i in 0..blobs::MAX_OPEN_UPLOADS {
+                        let filler = hash(format!("oracle-cap-slot-{i}").as_bytes());
+                        assert_eq!(put_chunk(&client, &s.base, &filler, 0, 0, 2, 10).await.status, 202);
+                    }
+                    trace.push(put_chunk(&client, &s.base, target, 0, 0, 1, 10).await);
+                    accounts::set_quota(&s.conn(), ALICE, Some(100), chorus_server::now_ms()).unwrap();
+                    trace.push(put_chunk(&client, &s.base, target, 0, 0, 1024, 10).await);
+                    assert_eq!((trace[0].status, trace[1].status), (429, 507));
+                }
+                Case::OpenUploadCapMixedAndContinuation => {
+                    for i in 0..(blobs::MAX_OPEN_UPLOADS - 1) {
+                        let filler = hash(format!("oracle-mixed-slot-{i}").as_bytes());
+                        assert_eq!(put_chunk(&client, &s.base, &filler, 0, 0, 2, 11).await.status, 202);
+                    }
+                    trace.push(put_chunk(&client, &s.base, target, 0, 255, 1024, 11).await);
+                    trace.push(put_chunk(&client, &s.base, &h_other, 0, 0, 2, 11).await);
+                    trace.push(put_chunk(&client, &s.base, target, 256, 511, 1024, 11).await);
+                    assert_eq!((trace[0].status, trace[1].status, trace[2].status), (202, 429, 202));
+                }
+                Case::SuspendedHeadAndPut => {
+                    accounts::set_quota(&s.conn(), ALICE, Some(2048), chorus_server::now_ms()).unwrap();
+                    trace.push(put_chunk(&client, &s.base, target, 0, 511, 1024, 12).await);
+                    accounts::suspend(&s.conn(), ALICE, "oracle-test", chorus_server::now_ms()).unwrap();
+                    trace.push(head_req(&client, &s.base, target).await);
+                    trace.push(put_chunk(&client, &s.base, target, 512, 1023, 1024, 12).await);
+                    assert_eq!((trace[1].status, trace[2].status), (404, 403));
+                }
+                Case::ExpiryFreesReservationAndSlot => {
+                    accounts::set_quota(&s.conn(), ALICE, Some(2048), chorus_server::now_ms()).unwrap();
+                    trace.push(put_chunk(&client, &s.base, target, 0, 511, 1024, 13).await);
+                    blobs::expire_uploads(
+                        &s.conn(),
+                        &s.state.cfg,
+                        chorus_server::now_ms() + blobs::UPLOAD_TTL_MS + 1_000,
+                        blobs::UPLOAD_TTL_MS,
+                        &std::sync::Mutex::new(std::collections::HashSet::new()),
+                    )
+                    .unwrap();
+                    trace.push(head_req(&client, &s.base, target).await);
+                    trace.push(put_chunk(&client, &s.base, &h_other, 0, 1535, 1536, 13).await);
+                    assert_eq!((trace[1].status, trace[2].status), (404, 400));
+                }
+            }
+            if let Some(expected) = &baseline {
+                assert_eq!(&trace, expected, "case {case_name}: private target {label} diverged from absent hash");
+            } else {
+                baseline = Some(trace);
+            }
+            s.state.shutdown();
+        }
+    }
+}
+
 /// Sol-1 / GLM-1: a crash between the verified rename and the `blob` row leaves the file in place
 /// with no row. Only the account that recorded the rename may finish it; another account's stale
 /// row must not adopt a file whose bytes it never sent, in a retry or in the expiry sweep.
