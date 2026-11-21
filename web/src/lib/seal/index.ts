@@ -87,6 +87,7 @@ export type {
   SealCoordinates,
   SealFilePlan,
   SealFilePlanChunk,
+  SealCreatedOp,
   SealOpInput,
 } from './layout';
 

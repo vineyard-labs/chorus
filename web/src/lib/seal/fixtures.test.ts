@@ -97,7 +97,7 @@ const table: Record<string, Entry> = {
       seal.sealBound(
         JSON.parse(String(f.args[0])) as seal.SealOpInput,
         f.args[1] as string,
-        String(f.args[2]) === '' ? null : (JSON.parse(String(f.args[2])) as Record<string, unknown>),
+        String(f.args[2]) === '' ? null : (JSON.parse(String(f.args[2])) as seal.SealCreatedOp),
       ),
   },
 

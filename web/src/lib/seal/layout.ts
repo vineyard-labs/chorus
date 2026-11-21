@@ -288,13 +288,24 @@ export async function sealCoordinates(op: SealOpInput, path: string): Promise<Se
 }
 
 /**
- * The plain values the envelope at `path` binds, in §3.3's order. `created` is the creating op's
- * payload for an edit, which supplies the item's values; absent or `null` when the op binds its own.
+ * The creating op an edit's envelopes bind to (§3.3): `{account_id, payload}`, as core's JSON entry
+ * points take it. The account is the creator's, not the editor's, and the payload supplies the
+ * item's values.
+ */
+export interface SealCreatedOp {
+  account_id: string;
+  payload: unknown;
+}
+
+/**
+ * The plain values the envelope at `path` binds, in §3.3's order. `created` is the creating op,
+ * `{account_id, payload}` ([`SealCreatedOp`]): an edit requires it, and its envelopes bind the
+ * creator's account and the created item's values; absent or `null` when the op binds its own.
  */
 export async function sealBound(
   op: SealOpInput,
   path: string,
-  created?: Record<string, unknown> | null,
+  created?: SealCreatedOp | null,
 ): Promise<[string, BoundValue][]> {
   const opJson = JSON.stringify(op);
   const createdJson = created === undefined || created === null ? '' : JSON.stringify(created);
