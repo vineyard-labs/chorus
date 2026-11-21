@@ -108,6 +108,16 @@ pub fn check(conn: &Connection, target: &Target) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// An unfinished upload's part files: the per-account name, and the pre-0030 one for a legacy row.
+fn part_paths(cfg: &Config, account: &str, hash: &str, legacy: bool) -> Vec<std::path::PathBuf> {
+    let dest = crate::blobs::sharded(&cfg.blob_dir(), hash);
+    let mut paths = vec![crate::blobs::part_for(&dest, account)];
+    if legacy {
+        paths.push(dest.with_extension("part"));
+    }
+    paths
+}
+
 /// The server-side records of an account that no op carries.
 fn drop_account_rows(conn: &Connection, account: &str) -> anyhow::Result<()> {
     let devices = "(SELECT id FROM device WHERE account_id = ?1)";
@@ -164,6 +174,16 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
             }
         }
         if let Target::Account(account) = target {
+            // every part is recorded for cleanup in the same commit that forgets its row: a file
+            // that will not unlink below is then retried by the expiry sweep instead of being
+            // orphaned (review round 2, Sol-7 / GLM-4)
+            for (hash, legacy) in &parts {
+                if crate::blobs::valid_hash(hash) {
+                    for part in part_paths(cfg, account, hash, *legacy) {
+                        crate::blobs::remember_cleanup(&tx, hash, account, &part)?;
+                    }
+                }
+            }
             // (the space ids are needed for scope_access, so before the rebuild drops them)
             drop_account_rows(&tx, account)?;
             // and its export bundles: they hold everything the purge removes
@@ -175,22 +195,20 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
     if let Target::Account(account) = target {
         for (hash, legacy) in &parts {
             if crate::blobs::valid_hash(hash) {
-                let dest = crate::blobs::sharded(&cfg.blob_dir(), hash);
-                let mut paths = vec![crate::blobs::part_for(&dest, account)];
-                if *legacy {
-                    paths.push(dest.with_extension("part"));
-                }
                 // the rows are already committed gone: a file that will not unlink (Windows, a
                 // directory, a racing sweep) must not abort the rest of the purge, its blobs and its
-                // log (second review of the D1 range, finding 3)
-                for part in paths {
+                // log (second review of the D1 range, finding 3). Its cleanup record stays for the
+                // sweep; one that went is forgotten.
+                for part in part_paths(cfg, account, hash, *legacy) {
                     match std::fs::remove_file(&part) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Ok(()) => crate::blobs::cleanup_done(conn, hash, account, &part)?,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            crate::blobs::cleanup_done(conn, hash, account, &part)?
+                        }
                         Err(e) => tracing::warn!(
                             blob = %hash,
                             error = %e,
-                            "purge: an unfinished upload's part cannot be removed; the row is gone, the file stays"
+                            "purge: an unfinished upload's part cannot be removed yet; the expiry sweep retries it"
                         ),
                     }
                 }

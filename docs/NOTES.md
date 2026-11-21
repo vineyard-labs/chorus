@@ -2726,3 +2726,20 @@ the measurements of both kept-seed shapes under the machine-wide lock.
   possible while suspended, because it only removes access (a suspended owner can still secure the
   account after losing a phone; 7c6e74c1), and `a_suspended_account_reads_and_exports_but_writes_nothing`
   pins it. Changing that is a user-visible rule for the owner.
+- A part that will not unlink is never forgotten (review round 2, Sol-7 and GLM-4). The expiry sweep
+  only walks `blob_upload` rows, so a cleanup that deleted the row after a failed unlink orphaned the
+  file for good, and released its quota while it still used the disk. Now: a refused last chunk or
+  HEAD (mismatch, quota) uses `drop_upload`, which keeps the row while the part is still there, so
+  the reservation and the sweep's next try stay; HEAD's failed rename keeps the row of the verified
+  part it could not move. Where the row must go anyway - a part made redundant by another account's
+  stored file, a purged account's parts, expiry's legacy `<hash>.part` - the file goes into
+  `blob_cleanup(hash, account_id, name, at)` (migration 0034, number provisional): purge writes a
+  record for every part in the commit that deletes the rows and forgets the ones it then unlinks;
+  the others write one when the unlink fails. Each expiry sweep retries up to 200 records first. A
+  record names only a file beside a valid hash (`<hash>.<account>.part` or `<hash>.part`), and one
+  whose file a live upload of the same account tracks again is that upload's: the record is dropped
+  (or, for a legacy row, left for the row's own expiry). Test:
+  `blobs::tests::failed_part_cleanup_is_retried_after_reopen` (a purge, a proof and a refused last
+  chunk over held parts; the records survive a reopen and the sweep removes the files once they can
+  go, leaving the part its row still tracks; on the previous code the refused chunk's row was
+  dropped).

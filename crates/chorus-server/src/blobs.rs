@@ -138,6 +138,7 @@ pub fn expire_uploads(
     open: &std::sync::Mutex<std::collections::HashSet<(String, String)>>,
 ) -> anyhow::Result<usize> {
     const EXPIRY_MAX: usize = 200;
+    sweep_cleanup(conn, cfg, open, EXPIRY_MAX)?;
     let cutoff = now.saturating_sub(max_age_ms);
     let after = EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut st = conn.prepare_cached(
@@ -217,7 +218,7 @@ pub fn expire_uploads(
             // the pre-0030 name, in case the adoption above could not rename it
             let old = dest.with_extension("part");
             if old != part {
-                let _ = std::fs::remove_file(old);
+                discard_part(conn, hash, account, &old).map_err(|e| anyhow::anyhow!("blob expiry: {}", e.1))?;
             }
         }
         conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])?;
@@ -252,6 +253,126 @@ fn part_for_upload(dest: &std::path::Path, account: &str, legacy: bool) -> PathB
         Ok(()) => part,
         Err(_) => old,
     }
+}
+
+/// Drop this account's unfinished upload: its part, then its row. A part that will not unlink keeps
+/// its row - and so its reservation and the expiry sweep's next try - because the row is what
+/// tracks those bytes (review round 2, Sol-7).
+fn drop_upload(conn: &rusqlite::Connection, hash: &str, account: &str, part: &std::path::Path) -> Result<(), BlobError> {
+    match fs::remove_file(part) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            note_unremoved(&format!("{hash}:{account}"), &e);
+            return Ok(());
+        }
+    }
+    conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+        .map_err(internal)?;
+    Ok(())
+}
+
+/// Remove a part file whose row is going away anyway (it became redundant, or its account is being
+/// purged). One that will not unlink is recorded in `blob_cleanup`, which the expiry sweep retries:
+/// without the record nothing would ever walk to that file again (review round 2, Sol-7, GLM-4).
+fn discard_part(conn: &rusqlite::Connection, hash: &str, account: &str, part: &std::path::Path) -> Result<(), BlobError> {
+    match fs::remove_file(part) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => {
+            tracing::warn!(blob = %hash, error = %e, "a part file cannot be removed yet; recorded for the sweep");
+            remember_cleanup(conn, hash, account, part).map_err(internal)
+        }
+    }
+}
+
+/// Record that `part` (beside `hash`'s stored path) must be removed. Only the file name is kept: the
+/// blob directory is the configured one when the sweep runs.
+pub(crate) fn remember_cleanup(
+    conn: &rusqlite::Connection,
+    hash: &str,
+    account: &str,
+    part: &std::path::Path,
+) -> rusqlite::Result<()> {
+    let name = part.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    conn.execute(
+        "INSERT INTO blob_cleanup(hash, account_id, name, at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(hash, account_id, name) DO NOTHING",
+        params![hash, account, name, crate::now_ms()],
+    )?;
+    Ok(())
+}
+
+/// Forget a cleanup record once its file is gone (purge does this after its own unlink).
+pub(crate) fn cleanup_done(
+    conn: &rusqlite::Connection,
+    hash: &str,
+    account: &str,
+    part: &std::path::Path,
+) -> rusqlite::Result<()> {
+    let name = part.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    conn.execute(
+        "DELETE FROM blob_cleanup WHERE hash = ?1 AND account_id = ?2 AND name = ?3",
+        params![hash, account, name],
+    )?;
+    Ok(())
+}
+
+/// Retry the recorded part files (at most `max`), part of the expiry sweep. A record whose file is
+/// tracked again by a live upload of the same account is that upload's, not the sweep's: it is
+/// dropped (or, for a legacy row that may still use the old name, left for the row's own expiry).
+fn sweep_cleanup(
+    conn: &rusqlite::Connection,
+    cfg: &crate::config::Config,
+    open: &std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    max: usize,
+) -> anyhow::Result<()> {
+    let mut st =
+        conn.prepare_cached("SELECT hash, account_id, name FROM blob_cleanup ORDER BY at, hash, account_id, name LIMIT ?1")?;
+    let rows: Vec<(String, String, String)> =
+        st.query_map([max as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+    for (hash, account, name) in rows {
+        let forget = || {
+            conn.execute(
+                "DELETE FROM blob_cleanup WHERE hash = ?1 AND account_id = ?2 AND name = ?3",
+                params![hash, account, name],
+            )
+        };
+        // only ever a part beside a valid hash: never a path a record could steer elsewhere
+        if !valid_hash(&hash) || (name != format!("{hash}.{account}.part") && name != format!("{hash}.part")) {
+            forget()?;
+            continue;
+        }
+        if open.lock().unwrap_or_else(|e| e.into_inner()).contains(&(hash.clone(), account.clone())) {
+            continue;
+        }
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        let live: Option<bool> = conn
+            .query_row(
+                "SELECT legacy FROM blob_upload WHERE hash = ?1 AND account_id = ?2",
+                params![hash, account],
+                |r| Ok(r.get::<_, i64>(0)? != 0),
+            )
+            .optional()?;
+        match live {
+            Some(true) => continue,
+            Some(false) if name == format!("{hash}.{account}.part") => {
+                forget()?;
+                continue;
+            }
+            _ => {}
+        }
+        match fs::remove_file(dest.with_file_name(&name)) {
+            Ok(()) => {
+                forget()?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                forget()?;
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(())
 }
 
 /// One account's upload in progress.
@@ -723,6 +844,7 @@ fn head_lookup(s: &AppState, hash: &str, h: &HeaderMap) -> Result<HeadStep, Blob
 /// Phase 3 of a HEAD, on the writer with the claim held: rename the verified part into place (or
 /// drop it, when another account stored the same bytes meanwhile) and record it; a part that does
 /// not hash to its name is dropped, so the next attempt starts clean.
+#[allow(clippy::too_many_arguments)] // the phase's whole state, carried from phases 1 and 2
 fn head_settle(
     s: &AppState,
     hash: &str,
@@ -742,45 +864,43 @@ fn head_settle(
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
     if !matches {
-        let _ = fs::remove_file(&part);
-        conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
-            .map_err(internal)?;
+        drop_upload(&conn, hash, account, part)?;
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
     // the same final check as the last PUT (D-167): a quota lowered while this upload ran, or
     // another upload that finished first, must not be exceeded by a HEAD (review of the D1 range,
     // finding 2)
     if !crate::accounts::fits_uploading(&conn, &s.cfg, account, size, Some(hash)).map_err(internal)? {
-        let _ = fs::remove_file(&part);
-        conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
-            .map_err(internal)?;
+        drop_upload(&conn, hash, account, part)?;
         return Err(quota());
     }
     let stored: bool =
         conn.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get(0)).map_err(internal)?;
     if stored {
         // another account stored the same bytes: this upload is a proof of them
-        let _ = fs::remove_file(&part);
+        discard_part(&conn, hash, account, part)?;
     } else if dest.exists() {
         // destination without a blob row: the crash window after a verified rename. Only the account
         // that recorded it may finish it (review round 2, Sol-1 / GLM-1).
         if promotion_owner(&conn, hash)?.as_deref() != Some(account) {
             return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
         }
-        let _ = fs::remove_file(&part);
+        discard_part(&conn, hash, account, part)?;
     } else {
         if !begin_promotion(&conn, hash, account, size, mime, now_ms())? {
             return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
         }
-        if let Err(e) = fs::rename(&part, &dest) {
-            conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
-                .map_err(internal)?;
+        if let Err(e) = fs::rename(part, &dest) {
             conn.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])
                 .map_err(internal)?;
             if e.kind() == std::io::ErrorKind::NotFound {
                 // a cancelled request or the sweep took it: the next request starts again
+                conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+                    .map_err(internal)?;
                 return Ok(StatusCode::NOT_FOUND.into_response());
             }
+            // the verified part is still there: its row keeps tracking it, and the next HEAD tries the
+            // rename again (review round 2, Sol-7)
             return Err(internal(e));
         }
     }
@@ -1065,9 +1185,7 @@ fn settle_chunk(s: &AppState, hash: &str, total: u64, matches: bool, account: &s
     }
     let part = part_for_upload(&dest, account, legacy);
     if !matches {
-        let _ = fs::remove_file(&part);
-        conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
-            .map_err(internal)?;
+        drop_upload(&conn, hash, account, &part)?;
         return Err(bad("hash_mismatch"));
     }
     // D-167 once more, now that the size is final: a quota lowered while this upload ran, or two
@@ -1076,9 +1194,7 @@ fn settle_chunk(s: &AppState, hash: &str, total: u64, matches: bool, account: &s
     // half of the sum, or they would be charged twice. The partial is not a stored file - it is
     // removed and the account is told why - and nothing else is touched.
     if !crate::accounts::fits_uploading(&conn, &s.cfg, account, total, Some(hash)).map_err(internal)? {
-        let _ = fs::remove_file(&part);
-        conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
-            .map_err(internal)?;
+        drop_upload(&conn, hash, account, &part)?;
         return Err(quota());
     }
     let exists: bool =
@@ -1094,7 +1210,7 @@ fn settle_chunk(s: &AppState, hash: &str, total: u64, matches: bool, account: &s
     } else {
         // another account promoted the same bytes while this upload ran: this one is a proof of
         // them, and the shared file already holds exactly those bytes
-        let _ = fs::remove_file(&part);
+        discard_part(&conn, hash, account, &part)?;
     }
     promote(&conn, hash, account, total, mime.as_deref().unwrap_or("application/octet-stream"), now_ms())?;
     Ok(StatusCode::CREATED.into_response())
@@ -1879,6 +1995,105 @@ mod tests {
             HeadStep::Answer(r) => assert_eq!(r.status(), StatusCode::NOT_FOUND, "a suspended account resumes nothing"),
             HeadStep::Verify { .. } => panic!("nothing of hers is on disk"),
         }
+    }
+
+    /// Sol-7 and GLM-4: a part that will not unlink is never forgotten. A purge records it before
+    /// its row goes; a proof that makes the part redundant records it before the row goes; a refused
+    /// last chunk keeps its row (and so its reservation) instead. The records survive a restart, and
+    /// a sweep removes the files once they can go.
+    #[test]
+    fn failed_part_cleanup_is_retried_after_reopen() {
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-cleanup-reopen-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let held = |part: &std::path::Path| {
+            std::fs::create_dir_all(part).unwrap();
+            std::fs::write(part.join("held"), b"x").unwrap();
+        };
+        let release = |part: &std::path::Path| {
+            std::fs::remove_dir_all(part).unwrap();
+            std::fs::write(part, b"stale").unwrap();
+        };
+        let purged = format!("{:064x}", 81u32);
+        let proved = vec![4u8; 1024];
+        let proved_hash = format!("{:x}", Sha256::digest(&proved));
+        let refused = format!("{:064x}", 83u32);
+        let purged_part = part_for(&sharded(&cfg.blob_dir(), &purged), "x");
+        let proved_part = part_for(&sharded(&cfg.blob_dir(), &proved_hash), "a");
+        let refused_part = part_for(&sharded(&cfg.blob_dir(), &refused), "a");
+
+        // a purge whose part will not unlink
+        {
+            let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+            crate::db::migrate(&mut conn).unwrap();
+            for who in ["x", "a", "b"] {
+                conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person',?1,0)", [who])
+                    .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at) VALUES (?1,'x',8,'image/png',3,0)",
+                [&purged],
+            )
+            .unwrap();
+            held(&purged_part);
+            crate::purge::run(&cfg, &mut conn, &crate::purge::Target::Account("x".to_string()), "test").unwrap();
+        }
+        // a proof that makes a held part redundant, and a refused last chunk over a held part
+        {
+            let conn = crate::db::open(&cfg.db_path()).unwrap();
+            let now = crate::now_ms();
+            let dest = sharded(&cfg.blob_dir(), &proved_hash);
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::write(&dest, &proved).unwrap();
+            conn.execute(
+                "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+                 VALUES (?1,1024,'image/png',0,'b',1024,1)",
+                [&proved_hash],
+            )
+            .unwrap();
+            for (hash, size) in [(&proved_hash, 1024), (&refused, 4096)] {
+                conn.execute(
+                    "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+                     VALUES (?1,'a',?2,'image/png',?2,?3)",
+                    rusqlite::params![hash, size, now],
+                )
+                .unwrap();
+            }
+            held(&proved_part);
+            held(&refused_part);
+            let s = crate::app::Shared::new(conn, cfg.clone()).unwrap();
+            assert_eq!(settle_chunk(&s, &proved_hash, 1024, true, "a").unwrap().status(), StatusCode::CREATED);
+            crate::accounts::set_quota(&s.db.write(crate::metrics::Class::Other), "a", Some(1), now).unwrap();
+            match settle_chunk(&s, &refused, 4096, true, "a") {
+                Err(e) => assert_eq!((e.0.as_u16(), e.1), (507, "quota")),
+                Ok(_) => panic!("over the quota"),
+            }
+            let kept: i64 = s
+                .db
+                .write(crate::metrics::Class::Other)
+                .query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1 AND account_id = 'a'", [&refused], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(kept, 1, "a refused part that will not unlink keeps its row and its reservation");
+            s.shutdown();
+        }
+
+        // a restart; the files can go now
+        let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let pending: i64 = conn.query_row("SELECT count(*) FROM blob_cleanup", [], |r| r.get(0)).unwrap();
+        assert_eq!(pending, 2, "the purged and the redundant part are remembered across the restart");
+        for part in [&purged_part, &proved_part, &refused_part] {
+            release(part);
+        }
+        expire_uploads(&conn, &cfg, crate::now_ms(), UPLOAD_TTL_MS, &open_set()).unwrap();
+        assert!(!purged_part.exists(), "the purged account's part is removed");
+        assert!(!proved_part.exists(), "and the redundant one");
+        let pending: i64 = conn.query_row("SELECT count(*) FROM blob_cleanup", [], |r| r.get(0)).unwrap();
+        assert_eq!(pending, 0);
+        assert!(refused_part.exists(), "a part its row still tracks is the upload's, not the sweep's");
     }
 
     /// A part file that will not unlink does not abort the purge: the rows are already committed
