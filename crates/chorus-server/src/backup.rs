@@ -166,6 +166,43 @@ fn read_inner_manifest(snapshot: &Path) -> anyhow::Result<Manifest<CheckedBlobs>
     result.map_err(|_| anyhow::anyhow!("the snapshot's manifest is not the expected JSON"))
 }
 
+/// Open a standalone snapshot database strictly read-only without creating `-wal` or `-shm`
+/// sidecar files beside it (even when the copied database header still records WAL mode).
+pub(crate) fn open_immutable_readonly(path: &Path) -> rusqlite::Result<Connection> {
+    let raw = path.to_str().ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
+    let mut normalized = raw.replace('\\', "/");
+    let prefix = if let Some(rest) = normalized.strip_prefix("//?/UNC/") {
+        normalized = rest.to_string();
+        "file://"
+    } else if let Some(rest) = normalized.strip_prefix("//?/") {
+        normalized = rest.to_string();
+        "file:///"
+    } else if let Some(rest) = normalized.strip_prefix("//") {
+        normalized = rest.to_string();
+        "file://"
+    } else if normalized.as_bytes().get(1) == Some(&b':')
+        && normalized.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+    {
+        "file:///"
+    } else if normalized.starts_with('/') {
+        "file://"
+    } else {
+        "file:"
+    };
+    let mut uri = String::with_capacity(prefix.len() + normalized.len() + 24);
+    uri.push_str(prefix);
+    for ch in normalized.chars() {
+        match ch {
+            '%' => uri.push_str("%25"),
+            '?' => uri.push_str("%3F"),
+            '#' => uri.push_str("%23"),
+            other => uri.push(other),
+        }
+    }
+    uri.push_str("?mode=ro&immutable=1");
+    Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
+}
+
 /// Verify a finished snapshot directory read-only: its own manifest is present and parseable, the
 /// database matches the digest the manifest records, and every blob the manifest lists is present
 /// with the recorded size and SHA-256. Returns the number of blobs checked. The offsite restore uses
@@ -194,7 +231,7 @@ pub fn verify_snapshot(snapshot: &Path) -> anyhow::Result<usize> {
     // removed entry could verify an incomplete restore. Both walks are sorted and stream one
     // database row at a time.
     blobs.sort_unstable_by(|a, b| a.hash.cmp(&b.hash));
-    let database = Connection::open_with_flags(snapshot.join("chorus.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let database = open_immutable_readonly(&snapshot.join("chorus.db"))?;
     let mut statement = database.prepare("SELECT hash, size FROM blob WHERE is_complete = 1 ORDER BY hash")?;
     let mut rows = statement.query([])?;
     let mismatch = "the snapshot manifest's blob inventory differs from the complete blobs in its database";
@@ -441,6 +478,33 @@ mod tests {
         manifest.blobs.push(BlobEntry { hash, size: contents.len() as u64 });
         fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         assert_eq!(verify_snapshot(&snapshot).unwrap(), 1);
+    }
+
+    #[test]
+    fn verifying_a_wal_mode_snapshot_creates_no_sidecar_files() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::offsite::Tree(target.join(format!("backup-wal-ro-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+        let source_path = root.0.join("live.db");
+        let source = db::open(&source_path).unwrap();
+        source.execute_batch("CREATE TABLE blob (hash TEXT UNIQUE, size INTEGER, is_complete INTEGER)").unwrap();
+        let snapshot = root.0.join("snapshot");
+        fs::create_dir(&snapshot).unwrap();
+        let database = snapshot.join("chorus.db");
+        db::backup_to(&source, &database).unwrap();
+        drop(source);
+        let manifest = Manifest {
+            format: 1,
+            created_at_ms: 0,
+            database_sha256: digest(&database).unwrap().0,
+            blobs: Vec::<BlobEntry>::new(),
+        };
+        fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert_eq!(verify_snapshot(&snapshot).unwrap(), 0);
+        let mut names: Vec<_> =
+            fs::read_dir(&snapshot).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, vec!["chorus.db", "manifest.json"]);
     }
 
     #[test]

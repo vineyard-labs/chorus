@@ -778,6 +778,17 @@ impl Scratch {
             self.unchanged() && self.tree.as_ref().is_some_and(|tree| matches_handle(&staging, tree)),
             "the restore scratch directory or staged tree was replaced"
         );
+        let count = |directory: &Path| -> std::io::Result<usize> {
+            std::fs::read_dir(directory)?.try_fold(0, |count, entry| entry.map(|_| count + 1))
+        };
+        let mut entry_count = count(&staging)?;
+        for entry in &self.entries {
+            ensure!(EntryId::at(&entry.path) == Some(entry.id), "an extracted entry was replaced");
+            if entry.directory {
+                entry_count += count(&entry.path)?;
+            }
+        }
+        ensure!(entry_count == self.entries.len(), "unexpected entries are present in the staged restore");
         let name = target.file_name().context("the restore destination has no name")?;
         publish_no_replace(&self.dir, &self.parent_dir, &staging, name, target)
     }
@@ -966,8 +977,7 @@ fn restore_file(
     lines.push(format!("the snapshot's manifest and database verify, and its {blobs} blobs match their digests"));
     let database = snapshot.join("chorus.db");
     ensure!(database.is_file(), "the archive has no snapshot/chorus.db");
-    let conn = rusqlite::Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .context("opening the restored database read-only")?;
+    let conn = crate::backup::open_immutable_readonly(&database).context("opening the restored database read-only")?;
     let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     ensure!(integrity == "ok", "the restored database's integrity_check says {integrity}");
     let max_seq: i64 = conn.query_row("SELECT coalesce(max(seq),0) FROM op", [], |r| r.get(0))?;
@@ -1362,6 +1372,20 @@ mod tests {
         assert!(stage.is_dir());
     }
 
+    #[test]
+    fn an_unrecorded_entry_inside_the_staging_tree_prevents_publication() {
+        let root = super::super::Tree(temp("unrecorded-publish"));
+        let mut scratch = Scratch::acquire(&root.0, std::ffi::OsStr::new("scratch")).unwrap();
+        let stage = scratch.create_tree().unwrap();
+        let foreign = stage.join("sentinel");
+        std::fs::write(&foreign, b"existing data").unwrap();
+        let target = root.0.join("into");
+        assert!(scratch.publish(&target).is_err());
+        drop(scratch);
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"existing data");
+    }
+
     /// The ordinary path is unchanged: the tree is published, and nothing of the run's own is left.
     #[test]
     fn a_published_tree_leaves_no_scratch_behind() {
@@ -1369,7 +1393,11 @@ mod tests {
         let name = std::ffi::OsString::from("chorus-offsite-0badf00d");
         let mut scratch = Scratch::acquire(&root, &name).unwrap();
         let tree = scratch.create_tree().unwrap();
-        std::fs::write(tree.join("keep.txt"), b"keep").unwrap();
+        let kept = tree.join("keep.txt");
+        let mut file = File::create_new(&kept).unwrap();
+        file.write_all(b"keep").unwrap();
+        scratch.record_entry(&kept, Some(&file)).unwrap();
+        drop(file);
         let ciphertext = create_private_file(&scratch.path.join(CIPHERTEXT)).unwrap();
         scratch.ciphertext_created(&ciphertext);
         let into = root.join("into");
