@@ -87,6 +87,74 @@ impl KeyRule {
     }
 }
 
+/// The audience a member profile part is sealed for (D-260, D-101, D-126), from the member's
+/// authenticated profile state (`visibility` and `field_visibility`, as `member.create`/`member.set`
+/// carry them). `part` is the part key: `name`, `pronouns`, `description`, `birthday`, `banner`.
+///
+/// A viewer may read a part only if they may open the profile **and** the part (`profiles.rs`), so
+/// the part is sealed for the narrower of the two audiences:
+///
+/// - a missing or null override is the profile's audience (the complete `name`: private, D-126);
+/// - an explicit override inside the profile's audience is the override; a profile inside the
+///   override (a part shared more widely than the profile) is the profile — the profile stays the
+///   first gate, and a wider key would let that wider audience read the part;
+/// - followers and following meet in friends (mutual follows, D-129);
+/// - anything else the two audiences do not order — and any audience or map that is malformed —
+///   is private: fail closed, never a key wider than both gates.
+pub fn member_part_audience(member: &Value, part: &str) -> Value {
+    let private = || serde_json::json!({"mode": "private"});
+    let profile = audience_or_private(member.get("visibility"));
+    let own = match member.get("field_visibility") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => map.get(part).filter(|a| !a.is_null()).map(|a| audience_or_private(Some(a))),
+        Some(_) => Some(private()),
+    };
+    match own {
+        None if part == "name" => private(),
+        None => profile,
+        Some(own) if audience_within(&own, &profile) => own,
+        Some(own) if audience_within(&profile, &own) => profile,
+        Some(own) => {
+            let modes = (own["mode"].as_str(), profile["mode"].as_str());
+            if matches!(modes, (Some("followers"), Some("following")) | (Some("following"), Some("followers"))) {
+                serde_json::json!({"mode": "friends"})
+            } else {
+                private()
+            }
+        }
+    }
+}
+
+/// An audience as [`member_part_audience`] reads it: one of the post rule's modes (with
+/// `bucket_ids` for `buckets`), else private.
+fn audience_or_private(audience: Option<&Value>) -> Value {
+    let known = audience.and_then(|a| a.get("mode")).and_then(Value::as_str).is_some_and(|mode| match mode {
+        "private" | "friends" | "followers" | "following" | "server" => true,
+        "buckets" => audience.and_then(|a| a.get("bucket_ids")).and_then(Value::as_array).is_some(),
+        _ => false,
+    });
+    if known { audience.cloned().unwrap_or(Value::Null) } else { serde_json::json!({"mode": "private"}) }
+}
+
+/// Whether everyone in audience `a` is in audience `b` (both read by [`audience_or_private`]),
+/// following `profiles.rs`'s `Viewer::allows`: private is in every audience, every audience is in
+/// server, friends are followers and following, a bucket member is a follower.
+fn audience_within(a: &Value, b: &Value) -> bool {
+    let (Some(x), Some(y)) = (a["mode"].as_str(), b["mode"].as_str()) else { return false };
+    match (x, y) {
+        ("private", _) | (_, "server") => true,
+        ("friends", "followers" | "following") | ("buckets", "followers") => true,
+        ("buckets", "buckets") => {
+            let ids = |v: &Value| -> Vec<String> {
+                v["bucket_ids"].as_array().map(|ids| ids.iter().filter_map(|i| i.as_str().map(String::from)).collect()).unwrap_or_default()
+            };
+            let outer = ids(b);
+            ids(a).iter().all(|id| outer.contains(id))
+        }
+        _ => x == y,
+    }
+}
+
 /// The sealed payload paths, by kind (ENCRYPTION §2.2). A pattern's `*` is an array element.
 ///
 /// Kinds with no sealed path (`account.set`, `reaction.*`, `emoji.*`, the tombstones…) are absent.
@@ -2502,6 +2570,36 @@ mod tests {
         let c = classify("pref.set", &legacy).unwrap();
         let sealed: Vec<&str> = c.sealed.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(sealed, vec!["value.note", "value.tags", "value.text"]);
+    }
+
+    #[test]
+    fn a_member_part_is_sealed_for_the_narrower_of_its_two_gates() {
+        let audience = |visibility: Value, parts: Value, part: &str| {
+            member_part_audience(&json!({"visibility": visibility, "field_visibility": parts}), part)
+        };
+        let m = |mode: &str| json!({"mode": mode});
+        // missing, null and absent maps follow the profile; the complete name is private (D-126)
+        assert_eq!(audience(m("followers"), json!({}), "pronouns"), m("followers"));
+        assert_eq!(audience(m("followers"), json!({"pronouns": null}), "pronouns"), m("followers"));
+        assert_eq!(audience(m("followers"), Value::Null, "pronouns"), m("followers"));
+        assert_eq!(audience(m("server"), json!({}), "name"), m("private"));
+        assert_eq!(audience(m("friends"), json!({"name": m("server")}), "name"), m("friends"));
+        // an override inside the profile wins; a wider one is held to the profile
+        assert_eq!(audience(m("followers"), json!({"pronouns": m("friends")}), "pronouns"), m("friends"));
+        assert_eq!(audience(m("friends"), json!({"pronouns": m("server")}), "pronouns"), m("friends"));
+        assert_eq!(audience(m("private"), json!({"pronouns": m("server")}), "pronouns"), m("private"));
+        let buckets = |ids: &[&str]| json!({"mode": "buckets", "bucket_ids": ids});
+        assert_eq!(audience(m("followers"), json!({"birthday": buckets(&["b1"])}), "birthday"), buckets(&["b1"]));
+        assert_eq!(audience(buckets(&["b1", "b2"]), json!({"birthday": buckets(&["b1"])}), "birthday"), buckets(&["b1"]));
+        // followers and following meet in friends; anything else unordered is private
+        assert_eq!(audience(m("following"), json!({"pronouns": m("followers")}), "pronouns"), m("friends"));
+        assert_eq!(audience(m("following"), json!({"pronouns": buckets(&["b1"])}), "pronouns"), m("private"));
+        assert_eq!(audience(buckets(&["b1"]), json!({"pronouns": buckets(&["b2"])}), "pronouns"), m("private"));
+        // malformed state fails closed
+        assert_eq!(audience(m("everyone"), json!({}), "pronouns"), m("private"));
+        assert_eq!(audience(m("server"), json!([1]), "pronouns"), m("private"));
+        assert_eq!(audience(m("server"), json!({"pronouns": {"mode": 3}}), "pronouns"), m("private"));
+        assert_eq!(audience(m("server"), json!({"pronouns": {"mode": "buckets"}}), "pronouns"), m("private"));
     }
 
     #[test]

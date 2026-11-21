@@ -722,42 +722,86 @@ mod tests {
 
     #[test]
     fn member_profile_parts_use_their_existing_audiences() {
-        const PRIVATE: [u8; 32] = [0x11; 32];
-        const FRIENDS: [u8; 32] = [0x22; 32];
-        let payload = json!({
-            "pronouns":"they/them", "description":"Quiet mornings.", "description_entities":[],
-            "birthday":"1990-01-01", "visibility":{"mode":"friends"},
-            "field_visibility":{"birthday":{"mode":"private"}},
-        });
-        // The device resolves the requested field using its authenticated profile state. Here
-        // pronouns and description inherit the profile's friends audience, while birthday overrides it.
-        let profile_key = |field| match field {
-            Some("field_visibility.pronouns" | "field_visibility.description") => Some(FRIENDS),
-            Some("field_visibility.birthday") => Some(PRIVATE),
-            _ => None,
-        };
-        for kind in ["member.create", "member.set"] {
-            let slots = plan(parts(kind, "account:acc", Some("mem_kai"), &payload), None).unwrap();
-            assert_eq!(slots.len(), 4);
-            let envelopes: Vec<_> = slots
-                .iter()
-                .enumerate()
-                .map(|(index, slot)| {
-                    if slot.path == "description_entities" {
-                        assert_eq!(slot.rule, KeyRule::Audience("field_visibility.description"));
+        // b3-r3 A3: the key is resolved from the member's authenticated profile state by
+        // `classes::member_part_audience`, not assumed by the test. One audience, one key.
+        fn key_of(audience: &Value) -> [u8; 32] {
+            match audience["mode"].as_str() {
+                Some("private") => [0x11; 32],
+                Some("friends") => [0x22; 32],
+                Some("followers") => [0x33; 32],
+                Some("server") => [0x44; 32],
+                other => panic!("no test key for {other:?}"),
+            }
+        }
+        let cases = [
+            // a missing override inherits the profile; an explicit narrower one wins
+            (json!({"mode":"friends"}), json!({"birthday":{"mode":"private"}}), [("pronouns", "friends"),
+                ("description", "friends"), ("birthday", "private")]),
+            // a null override is missing too
+            (json!({"mode":"followers"}), json!({"pronouns":null,"description":{"mode":"friends"}}),
+                [("pronouns", "followers"), ("description", "friends"), ("birthday", "followers")]),
+            // a profile narrower than a part's override still gates it: the part is sealed for the profile
+            (json!({"mode":"friends"}), json!({"pronouns":{"mode":"server"},"birthday":{"mode":"followers"}}),
+                [("pronouns", "friends"), ("description", "friends"), ("birthday", "friends")]),
+            // no override map at all
+            (json!({"mode":"server"}), Value::Null, [("pronouns", "server"), ("description", "server"),
+                ("birthday", "server")]),
+        ];
+        for (visibility, field_visibility, want) in cases {
+            let payload = json!({
+                "pronouns":"they/them", "description":"Quiet mornings.", "description_entities":[],
+                "birthday":"1990-01-01", "visibility":visibility, "field_visibility":field_visibility,
+            });
+            for (part, mode) in want {
+                let audience = classes::member_part_audience(&payload, part);
+                assert_eq!(audience["mode"], json!(mode), "{part} under {visibility} / {field_visibility}");
+            }
+            // the device's resolver: the authenticated profile state, here the payload itself
+            let profile_key = |field: Option<&str>| {
+                let part = field?.strip_prefix("field_visibility.")?;
+                Some(key_of(&classes::member_part_audience(&payload, part)))
+            };
+            for kind in ["member.create", "member.set"] {
+                let slots = plan(parts(kind, "account:acc", Some("mem_kai"), &payload), None).unwrap();
+                assert_eq!(slots.len(), 4);
+                let envelopes: Vec<_> = slots
+                    .iter()
+                    .enumerate()
+                    .map(|(index, slot)| {
+                        if slot.path == "description_entities" {
+                            assert_eq!(slot.rule, KeyRule::Audience("field_visibility.description"));
+                        }
+                        let key = profile_key(slot.rule.field()).unwrap_or_else(|| panic!("{kind}: {slot:?}"));
+                        let envelope = cipher::seal_k(&key, &[index as u8; 12], &slot.ad, &slot.canonical)
+                            .expect("a test key seals");
+                        (slot.path.clone(), envelope.to_value())
+                    })
+                    .collect();
+                let sealed = finish(kind, &payload, &envelopes).unwrap();
+                let op = parts(kind, "account:acc", Some("mem_kai"), &sealed);
+                let owner = open(op, None, |_, field, _| profile_key(field).into_iter().collect()).unwrap();
+                assert_eq!(owner, payload);
+                // a reader holding only the friends key opens exactly the parts resolved to friends
+                let friends = key_of(&json!({"mode":"friends"}));
+                let friend = open(op, None, |_, field, _| profile_key(field).filter(|k| *k == friends).into_iter().collect());
+                let mut closed: Vec<String> = ["birthday", "description", "description_entities", "pronouns"]
+                    .into_iter()
+                    .filter(|path| {
+                        let part = if *path == "description_entities" { "description" } else { path };
+                        classes::member_part_audience(&payload, part)["mode"] != json!("friends")
+                    })
+                    .map(String::from)
+                    .collect();
+                closed.sort();
+                match friend {
+                    Ok(_) => assert!(closed.is_empty(), "{kind}: opened {closed:?} without their keys"),
+                    Err(failures) => {
+                        let mut got: Vec<String> = failures.into_iter().map(|(path, _)| path).collect();
+                        got.sort();
+                        assert_eq!(got, closed, "{kind}");
                     }
-                    let key = profile_key(slot.rule.field()).unwrap_or_else(|| panic!("{kind}: {slot:?}"));
-                    let envelope = cipher::seal_k(&key, &[index as u8; 12], &slot.ad, &slot.canonical).expect("a test key seals");
-                    (slot.path.clone(), envelope.to_value())
-                })
-                .collect();
-            let sealed = finish(kind, &payload, &envelopes).unwrap();
-            let op = parts(kind, "account:acc", Some("mem_kai"), &sealed);
-            let owner = open(op, None, |_, field, _| profile_key(field).into_iter().collect()).unwrap();
-            assert_eq!(owner, payload);
-            let friend =
-                open(op, None, |_, field, _| profile_key(field).filter(|key| *key == FRIENDS).into_iter().collect());
-            assert_eq!(friend.unwrap_err(), vec![("birthday".to_string(), "no_key")]);
+                }
+            }
         }
     }
 
