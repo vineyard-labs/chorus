@@ -79,3 +79,46 @@ it('verifies the supplied statement and signature across a public key import', a
   signature.fill(0);
   await expect(pending).resolves.toBe(true);
 });
+
+describe('ECIES unwrap and verify measure their arguments before copying or awaiting (b2-f3 H4)', () => {
+  const codeOf = async (run: () => Promise<unknown>): Promise<string> => {
+    const error = await run().then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    if (error === undefined) throw new Error('expected a refusal');
+    return (error as { code?: string }).code ?? String(error);
+  };
+
+  it('refuses a wrap that is not bytes as bad_input, and builds its AD before the first await', async () => {
+    const recipient = await generateExchangeKey();
+    const input = { key: recipient, what: WHAT, to: TO };
+    expect(await codeOf(() => eciesUnwrap({ ...input, wrapped: undefined as unknown as Uint8Array<ArrayBuffer> }))).toBe('bad_input');
+    const lookalike = { length: 200 } as unknown as Uint8Array<ArrayBuffer>;
+    expect(await codeOf(() => eciesUnwrap({ ...input, wrapped: lookalike }))).toBe('bad_input');
+    // an `E` off the curve and a lone surrogate in `what`: the text is refused first, as core reads it
+    const offCurve = new Uint8Array(65 + 12 + 16 + 33);
+    offCurve[0] = 0x04;
+    expect(await codeOf(() => eciesUnwrap({ ...input, what: '\uD800', wrapped: offCurve }))).toBe('bad_input');
+    // a recipient point that is not 65 bytes is bad_point before anything is copied or awaited
+    const longPoint = { ...recipient, publicPoint: new Uint8Array(66).fill(4) };
+    expect(await codeOf(() => eciesUnwrap({ key: longPoint, what: WHAT, to: TO, wrapped: offCurve }))).toBe('bad_point');
+  });
+
+  it('refuses a verify argument that is not bytes as bad_input, never a TypeError', async () => {
+    const key = await generateSigningKey();
+    const statement = new Uint8Array([1, 2, 3]);
+    const signature = await sign({ key, statement });
+    const handle = await crypto.subtle.importKey('spki', key.spki, { name: 'ECDSA', namedCurve: 'P-256' }, false, [
+      'verify',
+    ]);
+    const none = undefined as unknown as Uint8Array<ArrayBuffer>;
+    expect(await codeOf(() => verify({ key: none, statement, signature }))).toBe('bad_input');
+    expect(await codeOf(() => verify({ key: key.spki, statement: none, signature }))).toBe('bad_input');
+    expect(await codeOf(() => verify({ key: key.spki, statement, signature: none }))).toBe('bad_input');
+    expect(await codeOf(() => verify({ key: handle, statement: none, signature }))).toBe('bad_input');
+    expect(await codeOf(() => verify({ key: handle, statement, signature: none }))).toBe('bad_input');
+    expect(await codeOf(() => verify({ key: new Uint8Array(90), statement, signature }))).toBe('bad_point');
+    expect(await verify({ key: handle, statement, signature })).toBe(true);
+  });
+});

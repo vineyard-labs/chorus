@@ -203,17 +203,24 @@ export interface EciesUnwrapInput {
  */
 export async function eciesUnwrapRaw(input: EciesUnwrapInput): Promise<Bytes> {
   const { key: { privateKey, publicPoint }, wrapped, what, to, context } = input;
-  if (wrapped.length < 65 + 12 + 16) throw new SealError('bad_length');
-  const qPoint = copy(publicPoint);
-  const snapshot = copy(wrapped);
+  // measured before anything is copied: not bytes is `bad_input`, a short wrap `bad_length`, a
+  // recipient point of another size `bad_point` (b2-f3 H4)
+  if (checkedLength(wrapped) < 65 + 12 + 16) throw new SealError('bad_length');
+  if (checkedLength(publicPoint) !== 65) throw new SealError('bad_point');
   const contextBytes = copy(context ?? EMPTY);
   let ad: Bytes | undefined;
+  let qPoint: Bytes | undefined;
+  let snapshot: Bytes | undefined;
   try {
+    // the AD, and so the checks of `what` and `to`, before the first await: core reads its text
+    // arguments before it touches the point
+    ad = wrapAd(what, to, contextBytes);
+    qPoint = copy(publicPoint);
+    snapshot = copy(wrapped);
     const point = snapshot.subarray(0, 65);
     const e = await importPointEcdh(point);
     point65(qPoint);
     const key = await eciesKey(privateKey, e, point, qPoint, 'decrypt');
-    ad = wrapAd(what, to, contextBytes);
     return await aesOpen(key, snapshot.subarray(65, 77), snapshot.subarray(77), ad);
   } finally {
     clearBytes(qPoint, snapshot, contextBytes, ad);
@@ -274,6 +281,15 @@ export interface VerifyInput {
  */
 export async function verify(input: VerifyInput): Promise<boolean> {
   const { key, statement, signature } = input;
+  // every argument measured before anything is copied or awaited (b2-f3 H4): the key (when it is
+  // an SPKI, its canonical form) first, as core reads it first, then that the statement and the
+  // signature are bytes; the signature's shape is judged after the key's point, in `verifyWith`
+  if (!(key instanceof CryptoKey)) {
+    checkedLength(key);
+    canonicalSpki(key);
+  }
+  checkedLength(statement);
+  checkedLength(signature);
   if (key instanceof CryptoKey) return verifyWith(key, statement, signature);
 
   const statementBytes = copy(statement);
