@@ -146,7 +146,10 @@ fn audience_within(a: &Value, b: &Value) -> bool {
         ("friends", "followers" | "following") | ("buckets", "followers") => true,
         ("buckets", "buckets") => {
             let ids = |v: &Value| -> Vec<String> {
-                v["bucket_ids"].as_array().map(|ids| ids.iter().filter_map(|i| i.as_str().map(String::from)).collect()).unwrap_or_default()
+                v["bucket_ids"]
+                    .as_array()
+                    .map(|ids| ids.iter().filter_map(|i| i.as_str().map(String::from)).collect())
+                    .unwrap_or_default()
             };
             let outer = ids(b);
             ids(a).iter().all(|id| outer.contains(id))
@@ -2590,7 +2593,10 @@ mod tests {
         assert_eq!(audience(m("private"), json!({"pronouns": m("server")}), "pronouns"), m("private"));
         let buckets = |ids: &[&str]| json!({"mode": "buckets", "bucket_ids": ids});
         assert_eq!(audience(m("followers"), json!({"birthday": buckets(&["b1"])}), "birthday"), buckets(&["b1"]));
-        assert_eq!(audience(buckets(&["b1", "b2"]), json!({"birthday": buckets(&["b1"])}), "birthday"), buckets(&["b1"]));
+        assert_eq!(
+            audience(buckets(&["b1", "b2"]), json!({"birthday": buckets(&["b1"])}), "birthday"),
+            buckets(&["b1"])
+        );
         // followers and following meet in friends; anything else unordered is private
         assert_eq!(audience(m("following"), json!({"pronouns": m("followers")}), "pronouns"), m("friends"));
         assert_eq!(audience(m("following"), json!({"pronouns": buckets(&["b1"])}), "pronouns"), m("private"));

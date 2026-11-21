@@ -735,17 +735,29 @@ mod tests {
         }
         let cases = [
             // a missing override inherits the profile; an explicit narrower one wins
-            (json!({"mode":"friends"}), json!({"birthday":{"mode":"private"}}), [("pronouns", "friends"),
-                ("description", "friends"), ("birthday", "private")]),
+            (
+                json!({"mode":"friends"}),
+                json!({"birthday":{"mode":"private"}}),
+                [("pronouns", "friends"), ("description", "friends"), ("birthday", "private")],
+            ),
             // a null override is missing too
-            (json!({"mode":"followers"}), json!({"pronouns":null,"description":{"mode":"friends"}}),
-                [("pronouns", "followers"), ("description", "friends"), ("birthday", "followers")]),
+            (
+                json!({"mode":"followers"}),
+                json!({"pronouns":null,"description":{"mode":"friends"}}),
+                [("pronouns", "followers"), ("description", "friends"), ("birthday", "followers")],
+            ),
             // a profile narrower than a part's override still gates it: the part is sealed for the profile
-            (json!({"mode":"friends"}), json!({"pronouns":{"mode":"server"},"birthday":{"mode":"followers"}}),
-                [("pronouns", "friends"), ("description", "friends"), ("birthday", "friends")]),
+            (
+                json!({"mode":"friends"}),
+                json!({"pronouns":{"mode":"server"},"birthday":{"mode":"followers"}}),
+                [("pronouns", "friends"), ("description", "friends"), ("birthday", "friends")],
+            ),
             // no override map at all
-            (json!({"mode":"server"}), Value::Null, [("pronouns", "server"), ("description", "server"),
-                ("birthday", "server")]),
+            (
+                json!({"mode":"server"}),
+                Value::Null,
+                [("pronouns", "server"), ("description", "server"), ("birthday", "server")],
+            ),
         ];
         for (visibility, field_visibility, want) in cases {
             let payload = json!({
@@ -783,7 +795,8 @@ mod tests {
                 assert_eq!(owner, payload);
                 // a reader holding only the friends key opens exactly the parts resolved to friends
                 let friends = key_of(&json!({"mode":"friends"}));
-                let friend = open(op, None, |_, field, _| profile_key(field).filter(|k| *k == friends).into_iter().collect());
+                let friend =
+                    open(op, None, |_, field, _| profile_key(field).filter(|k| *k == friends).into_iter().collect());
                 let mut closed: Vec<String> = ["birthday", "description", "description_entities", "pronouns"]
                     .into_iter()
                     .filter(|path| {

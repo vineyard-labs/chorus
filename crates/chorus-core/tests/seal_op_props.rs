@@ -738,7 +738,8 @@ fn every_accepted_feed_plan_finishes_checks_and_opens_in_both_forms() {
                 .collect();
             let finished = api::seal_op_finish(&text, &json!(sealed).to_string())
                 .unwrap_or_else(|e| panic!("{levels} levels, {form}: finish {e}"));
-            let checked = api::seal_op_check(&finished).unwrap_or_else(|e| panic!("{levels} levels, {form}: check {e}"));
+            let checked =
+                api::seal_op_check(&finished).unwrap_or_else(|e| panic!("{levels} levels, {form}: check {e}"));
             assert_eq!(checked, json!({"ok": true, "failures": []}).to_string(), "{levels} levels, {form}");
             let opened =
                 api::seal_op_open(&finished, "", &keys).unwrap_or_else(|e| panic!("{levels} levels, {form}: open {e}"));
@@ -771,7 +772,8 @@ fn single_values_round_trip_at_the_nesting_limit() {
     assert_eq!(api::seal_seal(&args.to_string()), Err("bad_input".into()));
     assert_eq!(api::seal_seal_multi(&multi.to_string()), Err("bad_input".into()));
     // A sender with a valid key can still make a ciphertext deeper than the writer allows.
-    let over_depth = cipher::seal_k(&key, &[2; 12], ad, too_deep.to_string().as_bytes()).expect("a test key seals").to_value();
+    let over_depth =
+        cipher::seal_k(&key, &[2; 12], ad, too_deep.to_string().as_bytes()).expect("a test key seals").to_value();
     let open_args = json!({"envelope": over_depth, "keys": [args["key"]], "ad": args["ad"]});
     assert_eq!(api::seal_open(&open_args.to_string()), Err("bad_input".into()));
 }
