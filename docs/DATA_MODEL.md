@@ -225,7 +225,7 @@ Merge column: **LWW-F** = field-level last-writer-wins by HLC · **SET** = LWW e
 | `front.change` | `{action, ...}`; independent presence, Resume or own-history controls, with optional `effective_at`/`history_only` on presence (FRONTS.md) | TL + write-ordered controls |
 | `space.create` / `space.set` / `space.delete` | | LWW-F |
 | `space.join` / `space.leave` / `space.set_role` | `{account_id, role}` | SET / LWW-F |
-| `channel.create` / `channel.set` / `channel.archive` / `channel.delete` / `channel.restore` | `special?: handover or notes` is create-only (D-132): only in an `internal` space, by its owner, one live channel of each per space (§4.5) | LWW-F |
+| `channel.create` / `channel.set` / `channel.archive` / `channel.delete` / `channel.restore` | `special?: handover or notes` is create-only (D-132): only in an `internal` space, by its owner, one live channel of each per space (§4.5). D-271: outside an internal space an archived or deleted channel, every thread under it, and a thread whose parent message is gone take no `message.send`/`forward`/`edit` or `reaction.*` (acked `chat_read_only`) | LWW-F |
 | `handover.ack` | `{message_id, member_id}` — entity = the handover message (`message_id` repeats it); in its `space:` scope; the system's own live member took it (D-132, §4.5) | LWW per (message, member) on `acked_at` |
 | `checklist.set` | `{message_id, item_id, done: bool, member_id}` — entity = the handover message; `item_id` is one of its checklist's (D-132, §4.5) | LWW per (message, item) |
 | `channel.set_permission` | `{target_type: role or account, target_id, allow:[…], deny:[…]}`; lists of channel permissions (§4.4; not `invite`/`history`) | LWW-F per (channel, target) |

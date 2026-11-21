@@ -24,6 +24,9 @@ use serde_json::json;
 
 const KEPT: &str = "this private chat is kept to some of your members";
 const EXCLUDED: &str = "this chat is closed to some of your members";
+/// D-271: the code a write into an archived or deleted chat, a deleted space or an erased thread
+/// parent is refused with (it lands in Sync issues with the reason).
+const READ_ONLY: &str = "chat_read_only";
 
 fn send_op(space: &str, channel: &str, member: &str, at: i64) -> Op {
     Op {
@@ -84,11 +87,14 @@ fn an_archived_or_deleted_dm_chat_refuses_speakers() {
         let chat = w.private_channel(&a, &space, "Kept", &[kai.as_str()]);
         let scope = format!("space:{space}");
         w.op(&a, if archived { "channel.archive" } else { "channel.delete" }, &scope, &chat, json!({}));
+        // D-271: read-only for everyone, with its own reason rather than D-098's
+        let text = if archived { "This channel was archived" } else { "This channel was deleted" };
         for member in [&kai, &rin] {
             let why = denied(&w, &a, &space, &chat, member);
-            assert!(
-                why.as_deref().is_some_and(|w| w.contains(KEPT)),
-                "archived={archived}: a flagged chat refuses its speakers (unlisted included): {why:?}"
+            assert_eq!(
+                why.as_deref(),
+                Some(text),
+                "archived={archived}: a flagged chat refuses its speakers (unlisted included)"
             );
         }
     }
@@ -146,9 +152,10 @@ fn a_dm_chat_in_a_deleted_space_refuses_speakers() {
     w.op(&a, "space.delete", &format!("space:{space}"), &space, json!({}));
     for member in [&kai, &rin] {
         let why = denied(&w, &a, &space, &chat, member);
-        assert!(
-            why.as_deref().is_some_and(|w| w.contains(KEPT)),
-            "a chat in a deleted DM space is closed: {member} must be refused: {why:?}"
+        assert_eq!(
+            why.as_deref(),
+            Some("This space was deleted"),
+            "a chat in a deleted DM space is closed (D-271): {member} must be refused"
         );
     }
 }
@@ -174,9 +181,10 @@ fn a_dm_thread_whose_parent_is_gone_refuses_speakers() {
     w.c.execute("DELETE FROM message WHERE id = ?1", [&parent]).unwrap();
     for member in [&kai, &rin] {
         let why = denied(&w, &a, &space, &thread, member);
-        assert!(
-            why.as_deref().is_some_and(|w| w.contains(KEPT)),
-            "a DM thread with no parent is closed: {member} must be refused: {why:?}"
+        assert_eq!(
+            why.as_deref(),
+            Some("The message this thread belongs to was deleted"),
+            "a DM thread with no parent is closed (D-271): {member} must be refused"
         );
     }
 }
@@ -632,4 +640,80 @@ fn a_nested_shared_thread_keeps_its_root_channels_denial() {
     };
     assert_eq!(total(&w, &denied_account), 0, "no notification for the denied account");
     assert_eq!(w.queued(&allowed_account, "mention").len(), 1, "control: the allowed account is mentioned");
+}
+
+/// D-271 (owner, 2026-11-22; Opus r5 M1): an archived or deleted channel, a deleted space and a
+/// thread whose parent message was erased are read-only for everyone, a write that raced the change
+/// included. The refusal has its own code and says what happened, never the exclusion text, in
+/// both write paths: an account with no exclusion (the shortcut) and one with an unrelated one.
+#[test]
+fn a_closed_chat_is_read_only_for_everyone_with_its_reason() {
+    const ARCHIVED: &str = "This channel was archived";
+    const DELETED: &str = "This channel was deleted";
+    const SPACE: &str = "This space was deleted";
+    const PARENT: &str = "The message this thread belongs to was deleted";
+    for damage in ["archived", "deleted", "deleted space", "erased parent"] {
+        let mut w = World::new();
+        let owner = w.account("system", "owner");
+        let person = w.account("person", "person");
+        let space = w.space(&owner, "shared", "Shared");
+        w.join(&owner, &space, &person);
+        let ivy = w.member(&owner, "Ivy");
+        let pat = w.member(&person, "Pat");
+        let scope = format!("space:{space}");
+        let room = w.channel(&owner, &space, "text", "room", json!({}));
+        let other = w.channel(&owner, &space, "text", "other", json!({}));
+        // the owner's write takes the resolving path: an exclusion elsewhere
+        w.pref(&owner, &format!("chat_exclude:{other}"), json!([ivy]));
+        let first = w.say(&person, &space, &room, &[&pat], "start");
+        let thread = w.channel(&owner, &space, "thread", "first", json!({"parent_message_id": first}));
+        let second = w.say(&person, &space, &thread, &[&pat], "continue");
+        let nested = w.channel(&owner, &space, "thread", "second", json!({"parent_message_id": second}));
+        let (targets, text) = match damage {
+            "archived" => {
+                w.op(&owner, "channel.archive", &scope, &room, json!({}));
+                (vec![&room, &thread, &nested], ARCHIVED)
+            }
+            "deleted" => {
+                w.op(&owner, "channel.delete", &scope, &room, json!({}));
+                (vec![&room, &thread, &nested], DELETED)
+            }
+            "deleted space" => {
+                w.op(&owner, "space.delete", &scope, &space, json!({}));
+                (vec![&room, &thread, &nested], SPACE)
+            }
+            "erased parent" => {
+                w.c.execute("DELETE FROM message WHERE id = ?1", [&first]).unwrap();
+                (vec![&thread, &nested], PARENT)
+            }
+            _ => unreachable!(),
+        };
+        for (account, member) in [(&owner, &ivy), (&person, &pat)] {
+            for target in &targets {
+                let id = w.id();
+                let (code, why) = w.refusal(
+                    account,
+                    "message.send",
+                    &scope,
+                    &id,
+                    json!({"channel_id": target, "authors": [member], "text": "late", "entities": []}),
+                );
+                assert_eq!((code.as_str(), why.as_str()), (READ_ONLY, text), "{damage}: a send into {target}");
+            }
+        }
+        if damage != "erased parent" {
+            // an edit and a reaction on a message already there are refused the same way
+            let edit = json!({"message_id": second, "text": "changed", "entities": [], "authors": [pat]});
+            let (code, why) = w.refusal(&person, "message.edit", &scope, &second, edit);
+            assert_eq!((code.as_str(), why.as_str()), (READ_ONLY, text), "{damage}: an edit");
+            let reaction = json!({"target_type": "message", "target_id": second, "emoji": "heart", "member_id": pat});
+            let (code, why) = w.refusal(&person, "reaction.add", &scope, &second, reaction);
+            assert_eq!((code.as_str(), why.as_str()), (READ_ONLY, text), "{damage}: a reaction");
+        }
+        if damage != "deleted space" {
+            // control: the space's other room still takes writes
+            let id = w.id();
+            w.op(&person, "message.send", &scope, &id, json!({"channel_id": other, "authors": [pat], "text": "ok"}));
+        }
+    }
 }

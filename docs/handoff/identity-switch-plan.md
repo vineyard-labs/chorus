@@ -158,7 +158,10 @@ message. Its title uses the first kept member. An inline reply suggestion requir
 The resolver visits the full parent chain. Missing, archived, deleted, cross-space and cyclic
 ancestors stop the policy. A shared write without exclusion preferences skips the cold resolve but
 still checks the same channel availability through indexed lookups. This refuses broken shared
-threads and deleted shared spaces even when the account has no exclusions. D-155's shared-space
+threads and deleted shared spaces even when the account has no exclusions. D-271 (owner,
+2026-11-22) makes this the rule for every account in DM and shared spaces, with its own ack code
+(`chat_read_only`) and a reason naming what happened; `perms::read_only` answers it first at
+ingest, so neither path gives the exclusion text for an archived or deleted chat. D-155's shared-space
 policy still applies to valid chains, and the strict device fixture for malformed lists stays in
 force. A nested malformed shared thread with an applicable exclusion keeps its narrower server
 speaker policy.

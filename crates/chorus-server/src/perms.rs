@@ -288,6 +288,11 @@ pub fn write_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
     {
         return Ok(Some("only its author can edit a message".into()));
     }
+    // D-271: an archived or deleted chat, a deleted space or an erased thread parent is read-only
+    // for everyone, with its own reason (ingest asks `read_only` first, for its code)
+    if let Some(why) = read_only(conn, o)? {
+        return Ok(Some(why));
+    }
     // private chats (D-098) are a DM's only (D-155), but an exclusion is hard in any chat outside
     // our own space (D-264): `private_chat` still leaves `member_ids` alone outside a DM.
     if !matches!(kind.as_deref(), None | Some("internal"))
@@ -608,26 +613,14 @@ fn private_chat(
         }
         return Ok(None);
     }
-    let target = |id: Option<&str>| -> rusqlite::Result<Option<String>> {
-        Ok(match id {
-            Some(m) => message_channel(conn, m)?.map(|(c, _)| c),
-            None => None,
-        })
-    };
-    let channel = match k {
-        "message.send" | "message.forward" => str_of(p, "channel_id").map(str::to_string),
-        "message.edit" => target(message_target(o))?,
-        "reaction.add" | "reaction.remove" => {
-            target(str_of(p, "target_id").or_else(|| str_of(p, "message_id")).or_else(|| o.entity()))?
-        }
-        _ => return Ok(None),
-    };
-    let Some(channel) = channel else { return Ok(None) };
+    let Some(channel) = chat_target(conn, o)? else { return Ok(None) };
     let dm = kind == Some("dm");
     if !dm && !crate::identity_load::has_exclusions(conn, author)? {
-        // D-155/D-264: an available shared chat without exclusions has no speaker rule.
+        // D-155/D-264: an available shared chat without exclusions has no speaker rule. A chat
+        // that is not available was answered by `read_only` first (D-271); what is left is a chain
+        // `read_only` could not read, which is closed too.
         let available = crate::identity_load::shared_write_target_available(conn, author, space, &channel)?;
-        return Ok((!available).then(|| refusal(false)));
+        return Ok((!available).then(|| GONE.to_string()));
     }
     let policy = crate::identity_load::chat_policy(conn, author, crate::now_ms(), &channel)?;
     if matches!(policy.speakers, Speakers::Closed) {
@@ -677,6 +670,93 @@ fn attribution(o: &Op) -> Vec<Vec<String>> {
         }
         "reaction.add" | "reaction.remove" => vec![str_of(p, "member_id").map(str::to_string).into_iter().collect()],
         _ => Vec::new(),
+    }
+}
+
+/// The chat a speaking write (`message.send`/`forward`/`edit`, `reaction.*`) goes into: the send's
+/// channel, or the channel of the message an edit or reaction changes. `None` for other ops, and
+/// for a message not projected yet (an early reference).
+fn chat_target(conn: &Connection, o: &Op) -> rusqlite::Result<Option<String>> {
+    let p = &o.payload;
+    let target = |id: Option<&str>| -> rusqlite::Result<Option<String>> {
+        Ok(match id {
+            Some(m) => message_channel(conn, m)?.map(|(c, _)| c),
+            None => None,
+        })
+    };
+    match o.kind.as_str() {
+        "message.send" | "message.forward" => Ok(str_of(p, "channel_id").map(str::to_string)),
+        "message.edit" => target(message_target(o)),
+        "reaction.add" | "reaction.remove" => {
+            target(str_of(p, "target_id").or_else(|| str_of(p, "message_id")).or_else(|| o.entity()))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// D-271's refusal code: the chat is read-only for everyone. The op lands in Sync issues with the
+/// reason, so a message written offline before the change is never silently lost.
+pub const READ_ONLY: &str = "chat_read_only";
+const ARCHIVED: &str = "This channel was archived";
+const DELETED: &str = "This channel was deleted";
+const SPACE_DELETED: &str = "This space was deleted";
+const PARENT_ERASED: &str = "The message this thread belongs to was deleted";
+const GONE: &str = "This thread's chat can't be found";
+
+/// D-271 (owner, 2026-11-22): why a speaking write is refused because its chat is read-only, for
+/// every account, in a DM or shared space (an internal space is the account's own and keeps its
+/// rules). The chat is read-only when its space is deleted, when it or a channel above it (a
+/// thread's parent channel, up to the root) is archived or deleted, or when a thread's parent
+/// message was erased. A chain that leaves the space or loops is closed too, with its own text.
+/// An unprojected target is an early reference and is left alone, as is a target in another
+/// space (`foreign_space` refuses that). Each hop is a primary-key lookup.
+pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<String>> {
+    let Some(space) = o.scope.strip_prefix("space:") else { return Ok(None) };
+    let row: Option<(Option<String>, bool)> = conn
+        .prepare_cached("SELECT kind, deleted_at IS NOT NULL FROM space WHERE id = ?1")?
+        .query_row([space], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((kind, space_deleted)) = row else { return Ok(None) };
+    if matches!(kind.as_deref(), None | Some("internal")) {
+        return Ok(None);
+    }
+    let Some(mut channel) = chat_target(conn, o)? else { return Ok(None) };
+    type Hop = (Option<String>, Option<String>, Option<String>, bool, bool);
+    let mut st = conn.prepare_cached(
+        "SELECT space_id, kind, parent_message_id, archived_at IS NOT NULL, deleted_at IS NOT NULL
+         FROM channel WHERE id = ?1",
+    )?;
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        let first = seen.is_empty();
+        let hop: Option<Hop> =
+            st.query_row([&channel], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()?;
+        let Some((home, channel_kind, parent, archived, deleted)) = hop else {
+            return Ok((!first).then(|| GONE.into()));
+        };
+        if home.as_deref() != Some(space) {
+            return Ok((!first).then(|| GONE.into()));
+        }
+        if space_deleted {
+            return Ok(Some(SPACE_DELETED.into()));
+        }
+        if deleted {
+            return Ok(Some(DELETED.into()));
+        }
+        if archived {
+            return Ok(Some(ARCHIVED.into()));
+        }
+        if channel_kind.as_deref() != Some("thread") {
+            return Ok(None);
+        }
+        if !seen.insert(channel.clone()) {
+            return Ok(Some(GONE.into()));
+        }
+        let Some(parent) = parent else { return Ok(Some(GONE.into())) };
+        match message_channel(conn, &parent)? {
+            Some((up, _)) => channel = up,
+            None => return Ok(Some(PARENT_ERASED.into())),
+        }
     }
 }
 
