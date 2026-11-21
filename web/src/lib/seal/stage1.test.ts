@@ -362,6 +362,23 @@ describe("the recovery secret encoder refuses in Rust's order", () => {
       codeOf(() => recoverySecret({ account: 'acc_vayne', anchor_epoch: 5, sign_spki: G5_SPKI, private_pkcs8: '' })),
     ).toBe('bad_length');
   });
+
+  it('checks the epoch, the key and then the private half\'s text, as api.rs does (F4 A4)', () => {
+    // a negative epoch cannot be written as u32be: bad_input before the key's text, as core's api
+    expect(
+      codeOf(() => recoverySecret({ account: 'acc_vayne', anchor_epoch: -1, sign_spki: COMPRESSED_X1, private_pkcs8: G5_PKCS8 })),
+    ).toBe('bad_input');
+    // the decoded key before the private half's base64url: bad_point, not bad_base64
+    expect(
+      codeOf(() =>
+        recoverySecret({ account: 'acc_vayne', anchor_epoch: 5, sign_spki: COMPRESSED_X1, private_pkcs8: 'not!b64' }),
+      ),
+    ).toBe('bad_point');
+    // and a string that is not an integer is no epoch either, whatever its value
+    expect(
+      codeOf(() => recoverySecret({ account: 'acc_vayne', anchor_epoch: 1.5, sign_spki: G5_SPKI, private_pkcs8: G5_PKCS8 })),
+    ).toBe('bad_input');
+  });
 });
 
 describe('the seal_sig check refuses in the same order as Rust', () => {

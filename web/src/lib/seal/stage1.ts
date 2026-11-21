@@ -181,8 +181,10 @@ export function recoverySecret(o: {
   sign_spki: string;
   private_pkcs8: string;
 }): string {
-  // Rust's `RecoverySecret::encode` order: the account and epoch, then the signing key (bad_point),
-  // then the private half (bad_length when empty), then the frame
+  // Rust's `api::seal_recovery_secret`: the anchor epoch first (a value `u32be` cannot write is
+  // bad_input), then the signing key (bad_point), then the private half (bad_length when empty),
+  // then the frame (F4 A4)
+  const epoch = u32be(o.anchor_epoch);
   const sign = canonicalSpki(unb64(o.sign_spki));
   const pkcs8 = unb64(o.private_pkcs8);
   if (pkcs8.length === 0) throw new SealError('bad_length');
@@ -191,7 +193,7 @@ export function recoverySecret(o: {
       utf8('chorus-recovery-key/1'),
       u8(0),
       lpText(o.account),
-      u32be(o.anchor_epoch),
+      epoch,
       lp(sign),
       lp(pkcs8),
     ),

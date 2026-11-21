@@ -668,6 +668,16 @@ def build():
         [js(dict(SECRET, sign_spki=compressed, private_pkcs8=""))],
         "the signing key is refused before the private half: a compressed SPKI with no PKCS#8 is "
         "bad_point (ENCRYPTION 4.9)", error("bad_point"))
+    # F4 A4: the epoch before both keys' text, then the decoded signing key before the private
+    # half's text. Each gives two bad arguments at once.
+    put("recovery_secret_negative_epoch_bad_spki.json", "seal_recovery_secret",
+        [js(dict(SECRET, anchor_epoch=-1, sign_spki=compressed))],
+        "a negative anchor epoch is refused before the signing key is read (ENCRYPTION 4.9)",
+        error("bad_input"))
+    put("recovery_secret_bad_spki_bad_pkcs8.json", "seal_recovery_secret",
+        [js(dict(SECRET, sign_spki=compressed, private_pkcs8="not!b64"))],
+        "a compressed signing key is refused before the private half's text is decoded: bad_point, "
+        "not bad_base64 (ENCRYPTION 4.9)", error("bad_point"))
     # U+FEFF is a character, not a byte-order mark to strip: Rust's `from_utf8` keeps it, so a web
     # decoder that strips it returns another account than the one the record was made for
     bom = dict(SECRET, account="\ufeffacc_vayne")

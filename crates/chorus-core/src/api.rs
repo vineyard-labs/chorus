@@ -1319,13 +1319,18 @@ pub fn seal_seal_sig_input(input_json: &str) -> Result<String, String> {
 /// lp(SPKI(G_e₀)) lp(PKCS#8)`, base64url out.
 pub fn seal_recovery_secret(input_json: &str) -> Result<String, String> {
     let o = in_obj(input_json)?;
+    // the anchor epoch first, as the web's encoder has it: a value `u32be` cannot write is
+    // bad_input before either key's text (F4 A4)
     let epoch =
         o.get("anchor_epoch").and_then(Value::as_u64).filter(|e| *e <= u64::from(u32::MAX)).ok_or_else(bad_input)?;
-    let (account, sign_spki, private_pkcs8) = (
-        text(&o, "account")?,
-        enc::unb64(&text(&o, "sign_spki")?, "sign_spki").map_err(code_err)?,
-        enc::unb64(&text(&o, "private_pkcs8")?, "private_pkcs8").map_err(code_err)?,
-    );
+    let account = text(&o, "account")?;
+    let sign_spki = enc::unb64(&text(&o, "sign_spki")?, "sign_spki").map_err(code_err)?;
+    // the decoded signing key before the private half's text: a compressed key and malformed
+    // PKCS#8 text together are bad_point, not bad_base64 (F4 A4)
+    if !crate::keys::code::is_canonical_spki(&sign_spki) {
+        return Err(code_err(crate::seal::Error::BadPoint));
+    }
+    let private_pkcs8 = enc::unb64(&text(&o, "private_pkcs8")?, "private_pkcs8").map_err(code_err)?;
     let s = recovery::RecoverySecret {
         account: &account,
         anchor_epoch: epoch as u32,
