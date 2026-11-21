@@ -6,10 +6,9 @@
 // `file_plan_*`, `file_seal_*` and `file_open_*` vectors hold this to the same bytes as core, and
 // `seal.test.ts` compares the plan with the wasm export for the same inputs.
 
-import { b64, u32be, unb64, utf8 } from './bytes';
+import { b64, clearBytes, u32be, unb64, utf8 } from './bytes';
 import type { Bytes } from './bytes';
-import { aesOpen, aesSeal, hkdf, key32, sha256Text } from './crypto';
-import { aesHandle } from './handles';
+import { aesOpen, aesSeal, deriveAesHandle, key32, sha256Text } from './crypto';
 import { isPaddedLen, MAX_PADDED, pad, paddedLen, unpad } from './pad';
 import { SealError } from './errors';
 
@@ -91,24 +90,34 @@ export interface FileSealed {
 
 /** Seal a whole file: pad, chunk, encrypt; `hash` is the SHA-256 of the blob (§3.6). */
 export async function fileSeal(input: FileSealInput): Promise<FileSealed> {
-  const key = key32(unb64(input.file_key));
-  const { thumb } = input;
-  if (typeof thumb !== 'boolean') throw new SealError('bad_input');
-  const prefix = unb64(input.prefix);
-  if (prefix.length !== PREFIX_LEN) throw new SealError('bad_length');
-  const plain = unb64(input.plain);
-  const plan = filePlan(plain.length, prefix);
-  const k = await aesHandle('content', await hkdf(key, thumb ? 'chorus/v1/thumb' : 'chorus/v1/file'), ['encrypt']);
-  const padded = pad(plain);
-  // one buffer of the plan's size: a chunk count is never spread into a call
-  const blob = new Uint8Array(plan.blob_len);
-  blob.set(MAGIC, 0);
-  blob.set(prefix, MAGIC.length);
-  for (const chunk of plan.chunks) {
-    const ct = await aesSeal(k, chunk.nonce, padded.slice(chunk.plain[0], chunk.plain[1]), MAGIC);
-    blob.set(ct, chunk.blob[0]);
+  const { file_key, thumb, prefix: prefixB64, plain: plainB64 } = input;
+  const key = unb64(file_key);
+  let plain: Bytes | undefined;
+  let padded: Bytes | undefined;
+  try {
+    key32(key);
+    // the thumbnail flag is read before the next input is decoded (F4 stage 0, core's order)
+    if (typeof thumb !== 'boolean') throw new SealError('bad_input');
+    const prefix = unb64(prefixB64);
+    if (prefix.length !== PREFIX_LEN) throw new SealError('bad_length');
+    plain = unb64(plainB64);
+    const plan = filePlan(plain.length, prefix);
+    const k = await deriveAesHandle('content', key, thumb ? 'chorus/v1/thumb' : 'chorus/v1/file', ['encrypt']);
+    key.fill(0);
+    padded = pad(plain);
+    plain.fill(0);
+    plain = undefined;
+    const blob = new Uint8Array(plan.blob_len);
+    blob.set(MAGIC, 0);
+    blob.set(prefix, MAGIC.length);
+    for (const chunk of plan.chunks) {
+      const ct = await aesSeal(k, chunk.nonce, padded.subarray(chunk.plain[0], chunk.plain[1]), MAGIC);
+      blob.set(ct, chunk.blob[0]);
+    }
+    return { blob: b64(blob), size: blob.length, hash: await sha256Text(blob) };
+  } finally {
+    clearBytes(key, plain, padded);
   }
-  return { blob: b64(blob), size: blob.length, hash: await sha256Text(blob) };
 }
 
 export interface FileOpenInput {
@@ -136,17 +145,27 @@ function parseBlob(blob: Bytes): { prefix: Bytes; plan: FilePlan } {
 
 /** Open a whole file: `open_failed` when a chunk does not open (§3.6). */
 export async function fileOpen(input: FileOpenInput): Promise<string> {
-  const key = key32(unb64(input.file_key));
-  const { thumb } = input;
-  if (typeof thumb !== 'boolean') throw new SealError('bad_input');
-  const blob = unb64(input.blob);
-  const { plan } = parseBlob(blob);
-  const k = await aesHandle('content', await hkdf(key, thumb ? 'chorus/v1/thumb' : 'chorus/v1/file'), ['decrypt']);
-  // one buffer of the padded length: a chunk count is never spread into a call
-  const padded = new Uint8Array(plan.padded_len);
-  for (const chunk of plan.chunks) {
-    const plain = await aesOpen(k, chunk.nonce, blob.slice(chunk.blob[0], chunk.blob[1]), MAGIC);
-    padded.set(plain, chunk.plain[0]);
+  const { file_key, thumb, blob: blobB64 } = input;
+  const key = unb64(file_key);
+  let padded: Bytes | undefined;
+  let plain: Bytes | undefined;
+  try {
+    key32(key);
+    // the thumbnail flag is read before the next input is decoded (F4 stage 0, core's order)
+    if (typeof thumb !== 'boolean') throw new SealError('bad_input');
+    const blob = unb64(blobB64);
+    const { plan } = parseBlob(blob);
+    const k = await deriveAesHandle('content', key, thumb ? 'chorus/v1/thumb' : 'chorus/v1/file', ['decrypt']);
+    key.fill(0);
+    padded = new Uint8Array(plan.padded_len);
+    for (const chunk of plan.chunks) {
+      const chunkPlain = await aesOpen(k, chunk.nonce, blob.subarray(chunk.blob[0], chunk.blob[1]), MAGIC);
+      padded.set(chunkPlain, chunk.plain[0]);
+      chunkPlain.fill(0);
+    }
+    plain = unpad(padded);
+    return b64(plain);
+  } finally {
+    clearBytes(key, padded, plain);
   }
-  return b64(unpad(padded));
 }

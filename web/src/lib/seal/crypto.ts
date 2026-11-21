@@ -11,11 +11,11 @@
 // Key material never leaves this module as text except where the API returns it on purpose (a key
 // id, a wrap, a MAC, a signature). Nothing logs a key, a nonce or a plaintext.
 
-import { b64, bytesEqual, concat, copy, lp, lpText, sha256, u32be, utf8 } from './bytes';
+import { b64, bytesEqual, clearBytes, concat, copy, lp, lpText, sha256, u32be, utf8 } from './bytes';
 import type { Bytes } from './bytes';
 import { SealError } from './errors';
-import { isAesKey, isHandleOf, keyOf } from './handles';
-import type { ContentHandle, KeyPurpose, SealHandle, WrapHandle } from './handles';
+import { aesHandle, isAesKey, isHandleOf, keyOf } from './handles';
+import type { ContentHandle, KeyPurpose, PurposeHandle, SealHandle, WrapHandle } from './handles';
 
 /** The labels of §4.9: no others exist, and none is a prefix of another. */
 export const HKDF_LABELS = [
@@ -50,27 +50,50 @@ export function parseLabel(label: string): HkdfLabel {
  * raw bytes by nature: it is the secret being *derived from*, not a key being used.
  */
 export async function hkdf(input: Bytes, label: HkdfLabel, salt: Bytes = new Uint8Array(0)): Promise<Bytes> {
-  const params = { name: 'HKDF', hash: 'SHA-256', salt: owned(salt), info: utf8(label) };
-  const base = await crypto.subtle.importKey('raw', input, 'HKDF', false, ['deriveBits']);
-  const bits = await crypto.subtle.deriveBits(params, base, 256);
-  return new Uint8Array(bits);
+  const saltBytes = copy(salt);
+  try {
+    // WebCrypto captures the IKM during importKey. The salt is used after import finishes.
+    const base = await crypto.subtle.importKey('raw', input, 'HKDF', false, ['deriveBits']);
+    const bits = await crypto.subtle.deriveBits(
+      { name: 'HKDF', hash: 'SHA-256', salt: saltBytes, info: utf8(label) }, base, 256,
+    );
+    return new Uint8Array(bits);
+  } finally {
+    saltBytes.fill(0);
+  }
 }
 
-/** `kid(S)` = the first 16 bytes of HKDF(S, "chorus/v1/kid"), base64url (22 characters). `S` is a
- * 32-byte secret, as everywhere a key is taken: another length is `bad_length`. */
+/** Derive an AES handle and clear the temporary derived key bytes after importing them. */
+export async function deriveAesHandle<P extends KeyPurpose>(
+  purpose: P, input: Bytes, label: HkdfLabel, usages: KeyUsage[], salt?: Bytes,
+): Promise<PurposeHandle<P>> {
+  const bits = await hkdf(input, label, salt);
+  try {
+    return await aesHandle(purpose, bits, usages);
+  } finally {
+    bits.fill(0);
+  }
+}
+
+/** The first 16 bytes of HKDF(S, "chorus/v1/kid"), base64url (§4.9). */
 export async function kidSecret(secret: Bytes): Promise<string> {
-  return b64((await hkdf(key32(secret), 'chorus/v1/kid')).slice(0, 16));
+  const bits = await hkdf(key32(secret), 'chorus/v1/kid');
+  try {
+    return b64(bits.subarray(0, 16));
+  } finally {
+    bits.fill(0);
+  }
 }
 
 /** A key argument: exactly 32 bytes, `bad_length` otherwise (core's `crypto::key32`). */
 export function key32(raw: Bytes): Bytes {
-  if (raw.length !== 32) throw new SealError('bad_length');
+  if (!(raw instanceof Uint8Array) || raw.length !== 32) throw new SealError('bad_length');
   return raw;
 }
 
 /** A nonce argument: exactly 12 bytes, `bad_length` otherwise. */
 export function nonce12(raw: Bytes): Bytes {
-  if (raw.length !== 12) throw new SealError('bad_length');
+  if (!(raw instanceof Uint8Array) || raw.length !== 12) throw new SealError('bad_length');
   return raw;
 }
 
@@ -147,11 +170,16 @@ export async function wrapWith(
   to: string,
   context: Bytes,
 ): Promise<Bytes> {
-  // one copy for the cipher and the prefix (F2-A2): the prefix is written after the await, and the
-  // caller may have reused its buffer by then
-  const iv = copy(nonce12(nonce));
+  nonce12(nonce);
   const key = handleKey(handle, ['wrap'], 'encrypt');
-  return concat(iv, await gcmSeal(key, iv, secret, wrapAd(what, to, context)));
+  const ad = wrapAd(what, to, context);
+  const iv = copy(nonce);
+  try {
+    // WebCrypto consumes the secret synchronously. The private IV also supplies the prefix.
+    return concat(iv, await gcmSeal(key, iv, secret, ad));
+  } finally {
+    clearBytes(iv, ad);
+  }
 }
 
 /** The secret of a symmetric wrap, as bytes: the caller decides what to do with it (§4.9). */
@@ -164,7 +192,12 @@ export async function unwrapWith(
 ): Promise<Bytes> {
   if (wrapped.length < 12 + 16) throw new SealError('bad_length');
   const key = handleKey(handle, ['wrap'], 'decrypt');
-  return gcmOpen(key, wrapped.slice(0, 12), wrapped.slice(12), wrapAd(what, to, context));
+  const ad = wrapAd(what, to, context);
+  try {
+    return await gcmOpen(key, wrapped.subarray(0, 12), wrapped.subarray(12), ad);
+  } finally {
+    ad.fill(0);
+  }
 }
 
 // ---- P-256 keys ----
@@ -304,8 +337,14 @@ export async function hmacSha256(key: CryptoKey, statement: Bytes): Promise<Byte
  * 32 bytes is not the one that was made, so it is `false`, not an error.
  */
 export async function macMatches(key: CryptoKey, statement: Bytes, tag: Bytes): Promise<boolean> {
-  const expected = owned(tag);
-  return bytesEqual(await hmacSha256(key, statement), expected);
+  const expected = copy(tag);
+  let actual: Bytes | undefined;
+  try {
+    actual = await hmacSha256(key, statement);
+    return bytesEqual(actual, expected);
+  } finally {
+    clearBytes(expected, actual);
+  }
 }
 
 /** ECDSA P-256/SHA-256: `r ‖ s`, 64 bytes, which is WebCrypto's own signature format. */

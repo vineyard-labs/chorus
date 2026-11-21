@@ -115,6 +115,15 @@ describe('the IndexedDB keyring', () => {
     expect(Object.isFrozen(right.wrap)).toBe(true);
   });
 
+  it('stores the pin as it was given before the database await (F2 sweep)', async () => {
+    const keyring = await openKeyring();
+    const pin = { nested: new Uint8Array([1, 2, 3]) };
+    const pending = keyring.putPin('account', pin);
+    pin.nested.fill(0);
+    await pending;
+    expect(await keyring.getPin('account')).toEqual({ nested: new Uint8Array([1, 2, 3]) });
+  });
+
   it('skips a record another writer left behind', async () => {
     const a = await importSecret(secretA);
     await (await openKeyring()).putKey({ kid: a.kid, key: a, role: 'root' });

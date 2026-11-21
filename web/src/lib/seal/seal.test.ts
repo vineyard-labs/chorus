@@ -21,6 +21,7 @@ import {
   sealKidPublic,
   sealPad,
   sealPaddedLen,
+  sealShamirCombine,
   sealShamirSplit,
   sealSigStatement,
   sealUnpad,
@@ -209,4 +210,13 @@ describe('the wasm envelope check snapshots a strict envelope (F2-A7)', () => {
     envelope.k = 'changed';
     await expect(pending).resolves.toEqual({ form: 'k', kids: [good.k], nonce: good.n, ct_len: 16 });
   });
+});
+
+it('combines the shares received before the core await (F2 sweep)', async () => {
+  const secret = b64(new Uint8Array(32).fill(7));
+  const random = b64(new Uint8Array(32).fill(9));
+  const shares = await sealShamirSplit(secret, 2, 3, random);
+  const pending = sealShamirCombine(shares);
+  shares.length = 0;
+  await expect(pending).resolves.toBe(secret);
 });

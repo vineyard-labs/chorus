@@ -29,6 +29,7 @@ import type { ContentHandle, SealHandle, WrapHandle } from './handles';
 import { SealError } from './errors';
 import { open, seal } from './envelope';
 import { importSecret } from './keys';
+import { eciesUnwrap, eciesWrapWith, generateExchangeKey, generateSigningKey, sign, verify } from './device';
 
 const nonce = new Uint8Array(12).fill(0xa1);
 const ad = new TextEncoder().encode('chorus-seal/1 crypto test');
@@ -234,5 +235,52 @@ describe('wrapWith', () => {
     secret.fill(0);
     const wrapped = await pending;
     expect(await unwrapWith(key.wrap, wrapped, WHAT, TO, new Uint8Array(0))).toEqual(new Uint8Array(32).fill(9));
+  });
+});
+
+describe('pending crypto uses the original arguments (F2 sweep)', () => {
+  it('uses the HKDF salt and MAC tag it was called with', async () => {
+    const salt = raw(1);
+    const expected = await hkdf(raw(), 'chorus/v1/ecies', salt);
+    const derive = hkdf(raw(), 'chorus/v1/ecies', salt);
+    salt.fill(2);
+    await expect(derive).resolves.toEqual(expected);
+
+    const key = await importHmacKey(raw());
+    const tag = await hmacSha256(key, ad);
+    const check = macMatches(key, ad, tag);
+    tag.fill(0);
+    await expect(check).resolves.toBe(true);
+  });
+
+  it('uses the statement and signature present before importing the verifier', async () => {
+    const key = await generateSigningKey();
+    const statement = ad.slice();
+    const signature = await sign({ key, statement });
+    const pending = verify({ key: key.spki, statement, signature });
+    statement.fill(0);
+    signature.fill(0);
+    await expect(pending).resolves.toBe(true);
+  });
+
+  it('uses the original ECIES point, secret and context while wrapping and opening', async () => {
+    const ephemeral = await generateExchangeKey();
+    const recipient = await generateExchangeKey();
+    const point = ephemeral.publicPoint.slice();
+    const secret = new Uint8Array(33).fill(7);
+    const context = ad.slice();
+    const pending = eciesWrapWith(ephemeral.privateKey, point, {
+      recipient: recipient.spki, nonce, secret, context, what: 'test', to: 'recipient',
+    });
+    point.fill(0);
+    secret.fill(0);
+    context.fill(0);
+    const wrapped = await pending;
+    const opening = eciesUnwrap({
+      key: recipient, wrapped, what: 'test', to: 'recipient', context: ad,
+    });
+    recipient.publicPoint.fill(0);
+    wrapped.fill(0);
+    await expect(opening).resolves.toEqual(new Uint8Array(33).fill(7));
   });
 });

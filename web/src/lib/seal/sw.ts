@@ -2,14 +2,15 @@
 //
 // A service worker cannot load or instantiate the wasm core, so this file is plain TypeScript
 // with its own base64url, canonical JSON for bound values, padding check and envelope parse. It
-// shares the plaintext parser and IndexedDB reader, and stays small because it ships
-// inside the worker. Its job: build the associated data of §3.3, parse an envelope (§3.1), open a
+// shares a few byte helpers, the plaintext parser and the IndexedDB reader. It stays small
+// because it ships inside the worker. Its job: build the associated data of §3.3, parse an envelope (§3.1), open a
 // `k` envelope under the key it holds, and open a `w` envelope by unwrapping the content key under
 // one of the audience keys it holds (or, for a sync replay, unwrap that one level alone).
 //
 // The `fixtures.test.ts` run holds every `ad_*`, `envelope_check_*`, `envelope_open_*`,
 // `multi_envelope_open_*` and `wrap_unwrap_*` vector to this file as well as to the main one.
 
+import { clearBytes, copy } from './bytes';
 import { isReadKey } from './keyring-read';
 import { LONE_SURROGATE, parseOpenedJson } from './opened-json';
 
@@ -274,16 +275,17 @@ export function parseEnvelope(value: unknown): SwEnvelope {
   const wraps: SwWrap[] = [];
   let prev: string | null = null;
   for (const item of list) {
-    if (!Array.isArray(item) || item.length !== 2 || typeof item[0] !== 'string' || typeof item[1] !== 'string') {
-      throw new SwError('bad_envelope');
-    }
-    const kid = unb64url(item[0]);
+    if (!Array.isArray(item) || item.length !== 2) throw new SwError('bad_envelope');
+    const kidText: unknown = item[0];
+    const wrapText: unknown = item[1];
+    if (typeof kidText !== 'string' || typeof wrapText !== 'string') throw new SwError('bad_envelope');
+    const kid = unb64url(kidText);
     if (kid.length !== KID_LEN) throw new SwError('bad_length');
-    if (prev !== null && prev >= item[0]) throw new SwError('bad_envelope');
-    prev = item[0];
-    const wrap = unb64url(item[1]);
+    if (prev !== null && prev >= kidText) throw new SwError('bad_envelope');
+    prev = kidText;
+    const wrap = unb64url(wrapText);
     if (wrap.length !== KEY_WRAP_LEN) throw new SwError('bad_length');
-    wraps.push({ kidText: item[0], wrap });
+    wraps.push({ kidText, wrap });
   }
   return { form: 'w', nonce, ct, wraps };
 }
@@ -332,11 +334,25 @@ function aesKey(handle: { purpose?: unknown; key?: unknown } | null | undefined,
   return key;
 }
 
-/** An AES-GCM handle from its 32 derived bytes; the worker only ever decrypts. */
-async function importAes<P extends 'seal' | 'wrap' | 'content'>(raw: Bytes, purpose: P): Promise<SwHandle<P>> {
-  if (raw.length !== 32) throw new SwError('bad_length');
-  const key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']);
-  return { purpose, key };
+async function deriveHandle<P extends 'seal' | 'wrap' | 'content'>(
+  secret: Bytes, label: string, purpose: P,
+): Promise<SwHandle<P>> {
+  const bits = await hkdfLabel(secret, label);
+  try {
+    const key = await crypto.subtle.importKey('raw', bits, 'AES-GCM', false, ['decrypt']);
+    return Object.freeze({ purpose, key });
+  } finally {
+    bits.fill(0);
+  }
+}
+
+async function deriveKid(secret: Bytes): Promise<string> {
+  const bits = await hkdfLabel(secret, 'chorus/v1/kid');
+  try {
+    return b64url(bits.subarray(0, 16));
+  } finally {
+    bits.fill(0);
+  }
 }
 
 async function aesOpen(
@@ -384,83 +400,92 @@ export async function unwrap(key: SwHeldKey, wrapped: Bytes, what: string, to: s
   if (!(wrapped instanceof Uint8Array) || wrapped.length < NONCE_LEN + TAG_LEN) {
     throw new SwError('bad_length');
   }
-  const ad = concat([utf8('chorus-wrap/1'), new Uint8Array([0]), lpText(what), lpText(to), lp(context)]);
-  return aesOpen(heldKey(key).wrap, ['wrap'], wrapped.slice(0, NONCE_LEN), wrapped.slice(NONCE_LEN), ad);
-}
-
-async function openValue(padded: Bytes): Promise<unknown> {
-  const plain = unpad(padded);
-  try {
-    return parseOpenedJson(decoder.decode(plain));
-  } catch {
-    throw new SwError('bad_input');
-  }
-}
-
-/**
- * Open a `k` envelope under one held key: the value (§3.1), or `bad_padding`/`open_failed`. The key
- * must be the one the envelope names, as `open` selects it: a held key with another id is `no_key`
- * (as core and the page answer), never an attempt under a key the envelope does not name.
- */
-export async function openK(envelope: unknown, key: SwHeldKey, ad: Bytes): Promise<unknown> {
-  const e = parseEnvelope(envelope);
-  if (e.form !== 'k') throw new SwError('bad_envelope');
   const held = heldKey(key);
-  if (held.kid !== e.kid) throw new SwError('no_key');
-  return openValue(await aesOpen(held.seal, ['seal'], e.nonce, e.ct, ad));
+  const ad = concat([utf8('chorus-wrap/1'), new Uint8Array([0]), lpText(what), lpText(to), lp(context)]);
+  try {
+    return await aesOpen(held.wrap, ['wrap'], wrapped.subarray(0, NONCE_LEN), wrapped.subarray(NONCE_LEN), ad);
+  } finally {
+    ad.fill(0);
+  }
 }
 
-/** Open a `w` envelope: the content key under the first held audience key that unwraps (§3.5). */
-export async function openW(envelope: unknown, keys: SwHeldKey[], ad: Bytes): Promise<unknown> {
-  const e = parseEnvelope(envelope);
-  if (e.form !== 'w') throw new SwError('bad_envelope');
-  return openWraps(e, keys, ad);
-}
-
-async function openWraps(e: Extract<SwEnvelope, { form: 'w' }>, keys: SwHeldKey[], ad: Bytes): Promise<unknown> {
-  // the issued keys, read once into a list of this call's own before the first await (`no_key` for
-  // a key list that is not a list, never a TypeError), and an owned copy of the context
-  const held = heldKeys(keys);
-  const context = new Uint8Array(ad);
-  let named = false;
-  for (const wrap of e.wraps) {
-    const candidates = held.filter((k) => k.kid === wrap.kidText);
-    if (candidates.length === 0) continue;
-    named = true;
-    for (const key of candidates) {
-      let content: Bytes;
-      try {
-        content = await unwrap(key, wrap.wrap, 'env', `key:${wrap.kidText}`, context);
-      } catch (err) {
-        if (err instanceof SwError && err.code === 'open_failed') continue;
-        throw err;
-      }
-      // a wrap that opens but carries no 32-byte content key is skipped, as core does
-      if (content.length !== 32) continue;
-      const k = await importAes(await hkdfLabel(content, 'chorus/v1/seal'), 'content');
-      return openValue(await aesOpen(k, ['content'], e.nonce, e.ct, context));
+function openValue(padded: Bytes): unknown {
+  let plain: Bytes | undefined;
+  try {
+    plain = unpad(padded);
+    try {
+      return parseOpenedJson(decoder.decode(plain));
+    } catch {
+      throw new SwError('bad_input');
     }
+  } finally {
+    clearBytes(padded, plain);
   }
-  throw new SwError(named ? 'open_failed' : 'no_key');
 }
 
-/**
- * Open either form with any key held, the way the worker opens a pushed copy. The keys are handles,
- * so nothing is derived here: a miss is one comparison against the ids the envelope names.
- */
+/** Open a single-key envelope under the issued key it names (§3.1). */
+export async function openK(envelope: unknown, key: SwHeldKey, ad: Bytes): Promise<unknown> {
+  const parsed = parseEnvelope(envelope);
+  if (parsed.form !== 'k') throw new SwError('bad_envelope');
+  return openSingle(parsed, heldKey(key), ad);
+}
+
+async function openSingle(env: Extract<SwEnvelope, { form: 'k' }>, key: SwHeldKey, ad: Bytes): Promise<unknown> {
+  // WebCrypto captures the buffers synchronously for the only decrypt in this path.
+  if (key.kid !== env.kid) throw new SwError('no_key');
+  return openValue(await aesOpen(key.seal, ['seal'], env.nonce, env.ct, ad));
+}
+
+/** Open a multi-audience envelope with a held audience key (§3.5). */
+export async function openW(envelope: unknown, keys: SwHeldKey[], ad: Bytes): Promise<unknown> {
+  const parsed = parseEnvelope(envelope);
+  if (parsed.form !== 'w') throw new SwError('bad_envelope');
+  return openWrapped(parsed, heldKeys(keys), ad);
+}
+
+async function openWrapped(
+  env: Extract<SwEnvelope, { form: 'w' }>, keys: SwHeldKey[], ad: Bytes,
+): Promise<unknown> {
+  const associatedData = copy(ad);
+  let named = false;
+  try {
+    for (const wrap of env.wraps) {
+      const candidates = keys.filter((k) => k.kid === wrap.kidText);
+      if (candidates.length === 0) continue;
+      named = true;
+      for (const key of candidates) {
+        let content: Bytes;
+        try {
+          content = await unwrap(key, wrap.wrap, 'env', `key:${wrap.kidText}`, associatedData);
+        } catch (err) {
+          if (err instanceof SwError && err.code === 'open_failed') continue;
+          throw err;
+        }
+        try {
+          if (content.length !== 32) continue;
+          const k = await deriveHandle(content, 'chorus/v1/seal', 'content');
+          return openValue(await aesOpen(k, ['content'], env.nonce, env.ct, associatedData));
+        } finally {
+          content.fill(0);
+        }
+      }
+    }
+    throw new SwError(named ? 'open_failed' : 'no_key');
+  } finally {
+    associatedData.fill(0);
+  }
+}
+
+/** Open either envelope form with the issued keys the worker holds. */
 export async function open(envelope: unknown, keys: SwHeldKey[], ad: Bytes): Promise<unknown> {
-  return openParsed(parseEnvelope(envelope), keys, ad);
+  return openParsed(parseEnvelope(envelope), heldKeys(keys), ad);
 }
 
-async function openParsed(e: SwEnvelope, keys: SwHeldKey[], ad: Bytes): Promise<unknown> {
-  // only issued key tuples (F2-A4), read once into a list of this call's own
-  const held = heldKeys(keys);
-  if (e.form === 'k') {
-    const key = held.find((k) => k.kid === e.kid);
-    if (!key) throw new SwError('no_key');
-    return openValue(await aesOpen(key.seal, ['seal'], e.nonce, e.ct, ad));
-  }
-  return openWraps(e, held, ad);
+async function openParsed(env: SwEnvelope, keys: SwHeldKey[], ad: Bytes): Promise<unknown> {
+  if (env.form === 'w') return openWrapped(env, keys, ad);
+  const key = keys.find((k) => k.kid === env.kid);
+  if (!key) throw new SwError('no_key');
+  return openSingle(env, key, ad);
 }
 
 /**
@@ -475,18 +500,18 @@ function secretOf(secretB64: string): Bytes {
 }
 
 async function handleFromSecret(secret: Bytes): Promise<SwHeldKey> {
-  const [sealBits, wrapBits, kidBits] = await Promise.all([
-    hkdfLabel(secret, 'chorus/v1/seal'),
-    hkdfLabel(secret, 'chorus/v1/wrap'),
-    hkdfLabel(secret, 'chorus/v1/kid'),
-  ]);
-  const held = Object.freeze({
-    kid: b64url(kidBits.subarray(0, 16)),
-    seal: Object.freeze(await importAes(sealBits, 'seal')),
-    wrap: Object.freeze(await importAes(wrapBits, 'wrap')),
-  });
-  fixtureKeys.add(held);
-  return held;
+  try {
+    const [seal, wrap, kid] = await Promise.all([
+      deriveHandle(secret, 'chorus/v1/seal', 'seal'),
+      deriveHandle(secret, 'chorus/v1/wrap', 'wrap'),
+      deriveKid(secret),
+    ]);
+    const held = Object.freeze({ kid, seal, wrap });
+    fixtureKeys.add(held);
+    return held;
+  } finally {
+    secret.fill(0);
+  }
 }
 
 // The functions the fixture run needs, with the module's base64url interface.
@@ -495,19 +520,27 @@ export const swFixtureApi = {
   checkEnvelope: (envelope: unknown) => checkEnvelope(envelope),
   open: async (envelope: unknown, keysB64: string[], adB64: string): Promise<unknown> => {
     const parsed = parseEnvelope(envelope);
+    // every key is decoded and checked before the associated data, as core's `seal_open` reads them
     if (!Array.isArray(keysB64)) throw new SwError('bad_input');
     const secrets = keysB64.map(secretOf);
     const ad = unb64url(adB64);
-    return openParsed(parsed, await Promise.all(secrets.map(handleFromSecret)), ad);
+    try {
+      const keys = await Promise.all(secrets.map(handleFromSecret));
+      return await openParsed(parsed, keys, ad);
+    } finally {
+      ad.fill(0);
+    }
   },
-  unwrap: async (keyB64: string, wrappedB64: string, what: string, to: string, contextB64: string): Promise<string> =>
-    b64url(
-      await unwrap(
-        await handleFromSecret(secretOf(keyB64)),
-        unb64url(wrappedB64),
-        what,
-        to,
-        contextB64 === '' ? new Uint8Array(0) : unb64url(contextB64),
-      ),
-    ),
+  unwrap: async (keyB64: string, wrappedB64: string, what: string, to: string, contextB64: string): Promise<string> => {
+    const key = await handleFromSecret(secretOf(keyB64));
+    const wrapped = unb64url(wrappedB64);
+    const context = contextB64 === '' ? new Uint8Array(0) : unb64url(contextB64);
+    let secret: Bytes | undefined;
+    try {
+      secret = await unwrap(key, wrapped, what, to, context);
+      return b64url(secret);
+    } finally {
+      clearBytes(context, secret);
+    }
+  },
 };

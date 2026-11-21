@@ -8,10 +8,9 @@
 // (§4.10) and rebuilds the handle on every read, because a structured clone of a handle is a handle
 // no constructor made.
 
-import { b64 } from './bytes';
 import type { Bytes } from './bytes';
-import { hkdf, key32 } from './crypto';
-import { aesHandle, issueHeld } from './handles';
+import { deriveAesHandle, kidSecret, key32 } from './crypto';
+import { issueHeld } from './handles';
 import type { ContentHandle, SealHandle, WrapHandle } from './handles';
 
 /**
@@ -43,16 +42,12 @@ export interface SealKey {
  */
 export async function importSecret(secret: Bytes): Promise<SealKey> {
   key32(secret);
-  const [sealBits, wrapBits, kidBits] = await Promise.all([
-    hkdf(secret, 'chorus/v1/seal'),
-    hkdf(secret, 'chorus/v1/wrap'),
-    hkdf(secret, 'chorus/v1/kid'),
+  const [seal, wrap, kid] = await Promise.all([
+    deriveAesHandle('seal', secret, 'chorus/v1/seal', ['encrypt', 'decrypt']),
+    deriveAesHandle('wrap', secret, 'chorus/v1/wrap', ['encrypt', 'decrypt']),
+    kidSecret(secret),
   ]);
-  const [seal, wrap] = await Promise.all([
-    aesHandle('seal', sealBits, ['encrypt', 'decrypt']),
-    aesHandle('wrap', wrapBits, ['encrypt', 'decrypt']),
-  ]);
-  return issueHeld(b64(kidBits.slice(0, 16)), seal, wrap);
+  return issueHeld(kid, seal, wrap);
 }
 
 /**
@@ -61,7 +56,7 @@ export async function importSecret(secret: Bytes): Promise<SealKey> {
  * opener that used `importSecret` would derive a kid and a wrap key it never reads.
  */
 export async function sealKeyOf(secret: Bytes, usage: 'encrypt' | 'decrypt' = 'decrypt'): Promise<SealHandle> {
-  return aesHandle('seal', await hkdf(key32(secret), 'chorus/v1/seal'), [usage]);
+  return deriveAesHandle('seal', key32(secret), 'chorus/v1/seal', [usage]);
 }
 
 /**
@@ -70,7 +65,7 @@ export async function sealKeyOf(secret: Bytes, usage: 'encrypt' | 'decrypt' = 'd
  * it can neither be listed as one nor wrap anything.
  */
 export async function contentKey(secret: Bytes, usage: 'encrypt' | 'decrypt'): Promise<ContentHandle> {
-  return aesHandle('content', await hkdf(key32(secret), 'chorus/v1/seal'), [usage]);
+  return deriveAesHandle('content', key32(secret), 'chorus/v1/seal', [usage]);
 }
 
 /**
@@ -78,5 +73,5 @@ export async function contentKey(secret: Bytes, usage: 'encrypt' | 'decrypt'): P
  * here either (`kid` is public by design, §4.9).
  */
 export async function kidOf(secret: Bytes): Promise<string> {
-  return b64((await hkdf(key32(secret), 'chorus/v1/kid')).slice(0, 16));
+  return kidSecret(secret);
 }

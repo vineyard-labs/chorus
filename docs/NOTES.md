@@ -2171,3 +2171,23 @@ found five blocking issues; each was checked against the code, given a regressio
   Before it, `cargo test -p chorus-core --features seal --test fixtures` passed with the new vectors,
   and the web seal suite and `npm run check` are clean. Next: run the full gate once more while the
   machine is quiet, then drop the `wip:`.
+
+
+### 2026-11-21: b2 F2 encryption review fixes
+
+The page and service-worker readers share the plaintext parser. Rust checks the syntax of every
+source member before duplicate names collapse, with a 127-container source limit. The 126-container
+sealed-value limit applies to the surviving object. Rust's default serde_json number parser rounds
+its integer significand before scaling, so JavaScript's Number conversion can overflow where Rust
+is finite, and vice versa. Shared vectors exercise both directions, overwritten strings and
+numbers, and the two source nesting boundaries.
+
+WebCrypto captures BufferSource arguments when a native operation starts. Any argument the module
+needs for a later operation or for serialization must be captured before yielding. The page and
+worker clear their temporary byte buffers when finished, including when a crypto operation rejects.
+The worker accepts only frozen tuples issued by the validated IndexedDB reader or its fixture
+importer. The keyring still treats IndexedDB as trusted local storage.
+
+During this round a cached Cargo fixture executable reported three old nested-number failures
+against the current fixture files. Updating the source file timestamp forced a rebuild without a
+source change, and the complete Rust fixture runner passed.

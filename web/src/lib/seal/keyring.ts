@@ -32,7 +32,7 @@ import {
   signWith,
   verifyWith,
 } from './crypto';
-import { bytesEqual } from './bytes';
+import { bytesEqual, clearBytes } from './bytes';
 import { KEYRING_DB, closeKeysDb, openKeysDb, readKey, readKeys, storedKey, wantedKids } from './keyring-read';
 import type { KeyringStoreName, StoredKey } from './keyring-read';
 import type { Bytes } from './bytes';
@@ -182,7 +182,9 @@ function snapshot(value: unknown, length: number, first?: number): Bytes | undef
     if (typedArrayLength.call(value) !== length) return undefined;
     const copy = new Uint8Array(length);
     copy.set(value);
-    return first === undefined || copy[0] === first ? copy : undefined;
+    if (first === undefined || copy[0] === first) return copy;
+    copy.fill(0);
+    return undefined;
   } catch {
     return undefined;
   }
@@ -222,8 +224,10 @@ export async function deviceRecords(value: unknown): Promise<DeviceRecords | und
   const point = snapshot(exchangePoint, 65, 0x04);
   const spki = snapshot(exchangeSpki, 91);
   const signingKey = snapshot(signingSpki, 91);
-  if (!point || !spki || !signingKey) return undefined;
-  if (!(await halvesBelong(exchangePrivate, point, spki, signingPrivate, signingKey))) return undefined;
+  if (!point || !spki || !signingKey || !(await halvesBelong(exchangePrivate, point, spki, signingPrivate, signingKey))) {
+    clearBytes(point, spki, signingKey);
+    return undefined;
+  }
   return {
     exchange: { privateKey: exchangePrivate, publicPoint: point, spki },
     signing: { privateKey: signingPrivate, spki: signingKey },
@@ -250,15 +254,19 @@ async function halvesBelong(
     // the one canonical encoding, then the point: WebCrypto refuses an off-curve or malformed one
     const exchangePublic = await importExchangePublic(canonicalSpki(exchangeSpki));
     if (!bytesEqual(await pointOfPublic(exchangePublic), exchangePoint)) return false;
-    // d·E must equal e·Q: true only when Q is d·G, so the private half belongs to the public one
+    // ECDH exposes only x, so this proof matches the public point up to its sign.
     const ephemeral = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, [
       'deriveBits',
     ])) as CryptoKeyPair;
-    const [left, right] = await Promise.all([
+    const [left, right] = await Promise.allSettled([
       ecdhX(exchangePrivate, ephemeral.publicKey),
       ecdhX(ephemeral.privateKey, exchangePublic),
     ]);
-    if (!bytesEqual(left, right)) return false;
+    try {
+      if (left.status !== 'fulfilled' || right.status !== 'fulfilled' || !bytesEqual(left.value, right.value)) return false;
+    } finally {
+      clearBytes(left.status === 'fulfilled' ? left.value : undefined, right.status === 'fulfilled' ? right.value : undefined);
+    }
     // the signing half: a statement signed with the private key must verify under the SPKI
     const signingPublic = await importSigningPublic(canonicalSpki(signingSpki));
     const signature = await signWith(signingPrivate, DEVICE_PROOF);
@@ -304,14 +312,19 @@ export function indexedDbBackend(): KeyringBackend {
     },
     async putDevice(records) {
       // a store again: `openKeyring` checks the record; this copies it (bytes included) before the
-      // first await, so a caller's later change cannot reach the stored record
+      // first await, so a caller's later change cannot reach the stored record, and clears the
+      // copy's public bytes once IndexedDB has cloned them
       let snapshot: DeviceRecords;
       try {
         snapshot = structuredClone(records);
       } catch {
         throw new SealError('bad_input');
       }
-      await (await openKeysDb()).put('device', snapshot, 'device');
+      try {
+        await (await openKeysDb()).put('device', snapshot, 'device');
+      } finally {
+        clearBytes(snapshot.exchange.publicPoint, snapshot.exchange.spki, snapshot.signing.spki);
+      }
     },
     async getDevice() {
       return (await (await openKeysDb()).get('device', 'device')) as DeviceRecords | undefined;

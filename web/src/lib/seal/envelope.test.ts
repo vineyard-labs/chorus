@@ -6,7 +6,7 @@
 // integer in core (serde keeps it as an `f64`), so both answer `newer_version` there too — the
 // vectors `envelope_check_version_2p53`/`_2p64`/`_fraction` pin the same rule from the outside.
 
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { open, parseEnvelope, seal, sealMulti } from './envelope';
 import type { Audience } from './envelope';
 import { SealError } from './errors';
@@ -168,4 +168,43 @@ describe('sealMulti seals to the recipients and content it was called with (F2-A
     expect(envelope.n).toBe('oaGhoaGhoaGhoaGh');
     expect(await open({ envelope, keys: [a], ad })).toBe('one key');
   });
+});
+
+it('opens a multi-audience envelope with the original associated data (F2 sweep)', async () => {
+  const associatedData = new Uint8Array([1, 2, 3]);
+  const key = await importSecret(new Uint8Array(32).fill(0x12));
+  const envelope = await sealMulti({
+    content: new Uint8Array(32).fill(0x70),
+    nonce: new Uint8Array(12).fill(0xa1),
+    ad: associatedData,
+    value: 'sealed',
+    audiences: [{ key, wrapNonce: new Uint8Array(12).fill(0xbb) }],
+  });
+  const pending = open({ envelope, keys: [key], ad: associatedData });
+  associatedData.fill(0);
+  await expect(pending).resolves.toBe('sealed');
+});
+
+it('clears the private seal buffers after success and rejection (F2 sweep)', async () => {
+  const key = await importSecret(new Uint8Array(32).fill(0x12));
+  const content = new Uint8Array(32).fill(0x70);
+  const input = {
+    content, nonce: new Uint8Array(12).fill(0xa1), ad: new Uint8Array([1, 2, 3]),
+    value: 'sealed', audiences: [{ key, wrapNonce: new Uint8Array(12).fill(0xbb) }],
+  };
+  const encrypt = vi.spyOn(crypto.subtle, 'encrypt');
+  try {
+    await sealMulti(input);
+    expect(encrypt.mock.calls).toHaveLength(2);
+    for (const [, , bytes] of encrypt.mock.calls) expect((bytes as Uint8Array).every((byte) => byte === 0)).toBe(true);
+    encrypt.mockClear();
+    encrypt.mockRejectedValueOnce(new Error('cipher failed'));
+    await expect(sealMulti(input)).rejects.toThrow('cipher failed');
+    expect(encrypt.mock.calls).toHaveLength(1);
+    expect((encrypt.mock.calls[0][2] as Uint8Array).every((byte) => byte === 0)).toBe(true);
+    expect(content).toEqual(new Uint8Array(32).fill(0x70));
+    expect(input.nonce).toEqual(new Uint8Array(12).fill(0xa1));
+  } finally {
+    encrypt.mockRestore();
+  }
 });

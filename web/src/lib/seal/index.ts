@@ -147,7 +147,11 @@ export interface UnwrapInput {
 export async function unwrap(input: UnwrapInput): Promise<SealKey> {
   const { wrap } = heldKey(input.key);
   const secret = await unwrapWith(wrap, input.wrapped, input.what, input.to, input.context ?? EMPTY);
-  return importSecret(secret);
+  try {
+    return await importSecret(secret);
+  } finally {
+    secret.fill(0);
+  }
 }
 
 /**
@@ -159,7 +163,10 @@ export async function unwrap(input: UnwrapInput): Promise<SealKey> {
 export async function unwrapSecret(input: UnwrapInput): Promise<Bytes> {
   const { wrap } = heldKey(input.key);
   const secret = await unwrapWith(wrap, input.wrapped, input.what, input.to, input.context ?? EMPTY);
-  if (secret.length === 32) throw new SealError('bad_length');
+  if (secret.length === 32) {
+    secret.fill(0);
+    throw new SealError('bad_length');
+  }
   return secret;
 }
 

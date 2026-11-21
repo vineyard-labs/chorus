@@ -273,3 +273,21 @@ describe('openK opens only under the key the envelope names (B5)', () => {
     await expect(openPage({ envelope: relabelled, keys: [b], ad })).rejects.toMatchObject({ code: 'no_key' });
   });
 });
+
+it('opens multiple audiences using the original key list and AD (F2 sweep)', async () => {
+  const a = await importSecret(new Uint8Array(32).fill(0x11));
+  const b = await importSecret(new Uint8Array(32).fill(0x22));
+  const associatedData = new Uint8Array([1, 2, 3]);
+  const envelope = await sealMulti({
+    content: new Uint8Array(32).fill(0x66),
+    nonce: new Uint8Array(12).fill(0xa1),
+    ad: associatedData,
+    value: 'w',
+    audiences: [{ key: b, wrapNonce: new Uint8Array(12).fill(0xb2) }],
+  });
+  const keys = [await workerKey(a), await workerKey(b)];
+  const pending = openW(envelope, keys, associatedData);
+  keys.length = 0;
+  associatedData.fill(0);
+  await expect(pending).resolves.toBe('w');
+});

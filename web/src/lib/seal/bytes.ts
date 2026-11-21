@@ -60,6 +60,11 @@ export function copy(bytes: Bytes): Bytes {
   return new Uint8Array(bytes);
 }
 
+/** Clear byte arrays owned by this call when they are no longer needed. */
+export function clearBytes(...buffers: (Bytes | undefined)[]): void {
+  for (const buffer of buffers) buffer?.fill(0);
+}
+
 export function b64(bytes: Bytes): string {
   let out = '';
   let i = 0;

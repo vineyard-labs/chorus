@@ -7,19 +7,18 @@
 // so nothing has to export a private key at all: a 32-byte non-extractable key survives an
 // IndexedDB clone, and so do the public bytes next to it.
 
-import { concat } from './bytes';
+import { clearBytes, concat, copy } from './bytes';
 import type { Bytes } from './bytes';
 import {
   aesOpen,
   aesSeal,
   canonicalSpki,
   ecdhX,
-  hkdf,
+  deriveAesHandle,
   importExchangePublic,
   importPointEcdh,
   importSigningPublic,
   nonce12,
-  owned,
   point65,
   pointOfPublic,
   signWith,
@@ -27,7 +26,7 @@ import {
   verifyWith,
   wrapAd,
 } from './crypto';
-import { aesHandle } from './handles';
+import type { ContentHandle } from './handles';
 import { importSecret } from './keys';
 import type { SealKey } from './keys';
 import { SealError } from './errors';
@@ -100,72 +99,86 @@ export interface EciesWrapInput {
  * get the wrap of the key it passed (F4 A2).
  */
 export async function eciesWrap(input: EciesWrapInput): Promise<Bytes> {
-  const owned = ownEciesInput(input);
+  const held = snapshotWrap(input);
+  let point: Bytes | undefined;
   try {
     const pair = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: P256 }, false, [
       'deriveBits',
     ])) as CryptoKeyPair;
-    const point = await pointOfPublic(pair.publicKey);
-    return await eciesWrapOwned(pair.privateKey, point, owned);
+    point = await pointOfPublic(pair.publicKey);
+    return await wrapPrepared(pair.privateKey, point, held);
   } finally {
-    owned.secret.fill(0);
+    clearBytes(point, held.recipient, held.nonce, held.secret, held.ad);
+  }
+}
+
+function snapshotWrap({ recipient, nonce, secret, what, to, context }: EciesWrapInput) {
+  nonce12(nonce);
+  const ad = wrapAd(what, to, context ?? EMPTY);
+  return { recipient: copy(recipient), nonce: copy(nonce), secret: copy(secret), ad };
+}
+
+/** The same wrap with a supplied ephemeral key and point, for a deterministic conformance vector. */
+export async function eciesWrapWith(ephemeralPrivate: CryptoKey, ephemeralPoint: Bytes, input: EciesWrapInput): Promise<Bytes> {
+  point65(ephemeralPoint);
+  const held = snapshotWrap(input);
+  const point = copy(ephemeralPoint);
+  try {
+    return await wrapPrepared(ephemeralPrivate, point, held);
+  } finally {
+    clearBytes(point, held.recipient, held.nonce, held.secret, held.ad);
+  }
+}
+
+async function wrapPrepared(
+  ephemeralPrivate: CryptoKey,
+  point: Bytes,
+  { recipient, nonce, secret, ad }: ReturnType<typeof snapshotWrap>,
+): Promise<Bytes> {
+  const q = await importExchangePublic(recipient);
+  const qPoint = await pointOfPublic(q);
+  try {
+    const key = await eciesKey(ephemeralPrivate, q, point, qPoint, 'encrypt');
+    const ct = await aesSeal(key, nonce, secret, ad);
+    return concat(point, nonce, ct);
+  } finally {
+    qPoint.fill(0);
   }
 }
 
 /**
- * The wrap under a caller's own ephemeral key. `eciesWrap` is this with a generated pair; a caller
- * that must fix `E` (a conformance vector pins the ephemeral scalar) supplies the key and its point.
- * Everything else — the ECDH x, the `E ‖ Q` salt, the HKDF label, the AES-GCM — is the same code.
+ * The vector adapter's form (`raw.ts`): the wrap under a supplied ephemeral key and an already
+ * imported recipient, with input bytes the adapter decoded itself. The recipient is imported before
+ * the nonce is checked, which is the order core's `seal_ecies_wrap` refuses them in (F4 stage 0).
  */
-export async function eciesWrapWith(ephemeralPrivate: CryptoKey, ephemeralPoint: Bytes, input: EciesWrapInput): Promise<Bytes> {
-  const snapshot = ownEciesInput(input);
-  try {
-    return await eciesWrapOwned(ephemeralPrivate, owned(ephemeralPoint), snapshot);
-  } finally {
-    snapshot.secret.fill(0);
-  }
-}
-
-/** A wrap input's own bytes: what the awaits below read, never the caller's buffers. */
-interface OwnedEciesWrap {
-  recipient: Bytes;
-  nonce: Bytes;
-  secret: Bytes;
-  what: string;
-  to: string;
-  context: Bytes;
-}
-
-function ownEciesInput(input: EciesWrapInput): OwnedEciesWrap {
-  return {
-    recipient: owned(input.recipient),
-    nonce: owned(input.nonce),
-    secret: owned(input.secret),
-    what: input.what,
-    to: input.to,
-    context: input.context === undefined ? EMPTY : owned(input.context),
-  };
-}
-
-async function eciesWrapOwned(ephemeralPrivate: CryptoKey, ephemeralPoint: Bytes, input: OwnedEciesWrap): Promise<Bytes> {
-  const point = point65(ephemeralPoint);
-  const q = await importExchangePublic(input.recipient);
-  return eciesWrapWithKey(ephemeralPrivate, point, q, input);
-}
-
-/** Wrap using an already imported recipient and owned input bytes. */
 export async function eciesWrapWithKey(
   ephemeralPrivate: CryptoKey,
   point: Bytes,
   q: CryptoKey,
-  input: Omit<OwnedEciesWrap, 'recipient'>,
+  input: { nonce: Bytes; secret: Bytes; what: string; to: string; context: Bytes },
 ): Promise<Bytes> {
   const qPoint = await pointOfPublic(q);
-  nonce12(input.nonce);
-  const x = await ecdhX(ephemeralPrivate, q);
-  const k = await aesHandle('content', await hkdf(x, 'chorus/v1/ecies', concat(point, qPoint)), ['encrypt']);
-  const ct = await aesSeal(k, input.nonce, input.secret, wrapAd(input.what, input.to, input.context));
-  return concat(point, input.nonce, ct);
+  try {
+    nonce12(input.nonce);
+    const key = await eciesKey(ephemeralPrivate, q, point, qPoint, 'encrypt');
+    const ct = await aesSeal(key, input.nonce, input.secret, wrapAd(input.what, input.to, input.context));
+    return concat(point, input.nonce, ct);
+  } finally {
+    qPoint.fill(0);
+  }
+}
+
+async function eciesKey(
+  privateKey: CryptoKey, publicKey: CryptoKey, ephemeral: Bytes, recipient: Bytes, usage: 'encrypt' | 'decrypt',
+): Promise<ContentHandle> {
+  const salt = concat(ephemeral, recipient);
+  let x: Bytes | undefined;
+  try {
+    x = await ecdhX(privateKey, publicKey);
+    return await deriveAesHandle('content', x, 'chorus/v1/ecies', [usage], salt);
+  } finally {
+    clearBytes(salt, x);
+  }
 }
 
 export interface EciesUnwrapInput {
@@ -184,19 +197,22 @@ export interface EciesUnwrapInput {
  * [`eciesUnwrapKey`] and the vector adapter (`raw.ts`) use.
  */
 export async function eciesUnwrapRaw(input: EciesUnwrapInput): Promise<Bytes> {
-  const { key, wrapped, what, to, context } = input;
+  const { key: { privateKey, publicPoint }, wrapped, what, to, context } = input;
   if (wrapped.length < 65 + 12 + 16) throw new SealError('bad_length');
-  const point = wrapped.slice(0, 65);
-  const nonce = wrapped.slice(65, 77);
-  const ct = wrapped.slice(77);
-  const privateKey = key.privateKey;
-  const publicPoint = owned(key.publicPoint);
-  const contextBytes = context === undefined ? EMPTY : owned(context);
-  const e = await importPointEcdh(point);
-  const qPoint = point65(publicPoint);
-  const x = await ecdhX(privateKey, e);
-  const k = await aesHandle('content', await hkdf(x, 'chorus/v1/ecies', concat(point, qPoint)), ['decrypt']);
-  return aesOpen(k, nonce, ct, wrapAd(what, to, contextBytes));
+  const qPoint = copy(publicPoint);
+  const snapshot = copy(wrapped);
+  const contextBytes = copy(context ?? EMPTY);
+  let ad: Bytes | undefined;
+  try {
+    const point = snapshot.subarray(0, 65);
+    const e = await importPointEcdh(point);
+    point65(qPoint);
+    const key = await eciesKey(privateKey, e, point, qPoint, 'decrypt');
+    ad = wrapAd(what, to, contextBytes);
+    return await aesOpen(key, snapshot.subarray(65, 77), snapshot.subarray(77), ad);
+  } finally {
+    clearBytes(qPoint, snapshot, contextBytes, ad);
+  }
 }
 
 /**
@@ -207,7 +223,10 @@ export async function eciesUnwrapRaw(input: EciesUnwrapInput): Promise<Bytes> {
  */
 export async function eciesUnwrap(input: EciesUnwrapInput): Promise<Bytes> {
   const secret = await eciesUnwrapRaw(input);
-  if (secret.length === 32) throw new SealError('bad_length');
+  if (secret.length === 32) {
+    secret.fill(0);
+    throw new SealError('bad_length');
+  }
   return secret;
 }
 
@@ -217,8 +236,11 @@ export async function eciesUnwrap(input: EciesUnwrapInput): Promise<Bytes> {
  */
 export async function eciesUnwrapKey(input: EciesUnwrapInput): Promise<SealKey> {
   const secret = await eciesUnwrapRaw(input);
-  if (secret.length !== 32) throw new SealError('bad_length');
-  return importSecret(secret);
+  try {
+    return await importSecret(secret);
+  } finally {
+    secret.fill(0);
+  }
 }
 
 /** The empty context of a wrap that has none. */
@@ -248,9 +270,15 @@ export interface VerifyInput {
 export async function verify(input: VerifyInput): Promise<boolean> {
   const { key, statement, signature } = input;
   if (key instanceof CryptoKey) return verifyWith(key, statement, signature);
-  const message = owned(statement);
-  const sig = owned(signature);
-  return verifyWith(await importSigningPublic(key), message, sig);
+
+  const statementBytes = copy(statement);
+  const signatureBytes = copy(signature);
+  try {
+    const publicKey = await importSigningPublic(key);
+    return await verifyWith(publicKey, statementBytes, signatureBytes);
+  } finally {
+    clearBytes(statementBytes, signatureBytes);
+  }
 }
 
 /** A public key handle from a canonical SPKI, for a caller that verifies many statements. */
