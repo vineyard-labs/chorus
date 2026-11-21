@@ -644,13 +644,29 @@ fn private_chat(
     };
     let Some(channel) = channel else { return Ok(None) };
     let answer = crate::identity_load::answer(conn, author, crate::now_ms())?;
-    // A channel (or a thread's parent) the projection has not seen yet is left alone, like every
-    // other early reference: nothing is refused on a chat we cannot read.
-    let Some(chat) = answer.chats.get(&channel) else { return Ok(None) };
+    // Where a speaker rule can exist without the resolver's answer: a DM (D-098), or any chat
+    // while the account has an exclusion (D-264). Elsewhere an unreadable chat has no rule to keep.
+    let ruled = kind == Some("dm") || !answer.config.prefs.chat_exclude.is_empty();
+    let Some(chat) = answer.chats.get(&channel) else {
+        // A channel the projection has not seen yet is left alone, like every other early
+        // reference. One whose row exists but which the loader did not load (its space is
+        // soft-deleted, so `CHANNELS` leaves it out, while `scope_access` survives `space.delete`)
+        // is closed, never open: `kept_answer` calls it `Closed` and legacy `listed_in` refused
+        // the unlisted there (D3 r3 finding 1).
+        let exists: bool = conn
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM channel WHERE id = ?1)")?
+            .query_row([&channel], |r| r.get(0))?;
+        return Ok((exists && ruled).then(closed));
+    };
     let resolved = if chat.kind == chorus_core::identity::access::ChannelKind::Thread {
         match chat.thread_parent_channel.as_ref().and_then(|parent| answer.chats.get(parent)) {
             Some(parent) => parent,
-            None => return Ok(None),
+            // A thread whose parent cannot be resolved (its message purged, or the parent channel
+            // not loaded) has nothing to be as private as: stage 4 answers it undetermined and
+            // `may_speak` is false, so the write path refuses. Legacy allowed this (its coalesce
+            // fell back to the thread's own, empty list); the notification path already said
+            // `Closed`.
+            None => return Ok(ruled.then(closed)),
         }
     } else {
         chat
@@ -670,8 +686,12 @@ fn private_chat(
     speakers.extend(str_of(p, "member_id").map(str::to_string));
     let may_speak =
         |m: &str| chorus_core::identity::access::may_speak(&answer.config, &answer.counted, &answer.chats, &channel, m);
-    Ok((!speakers.iter().all(|s| may_speak(s)))
-        .then(|| "this private chat is kept to some of your members: only they can speak here".into()))
+    Ok((!speakers.iter().all(|s| may_speak(s))).then(closed))
+}
+
+/// D-098's refusal: the chat is kept to some of the author's members, or cannot be read at all.
+fn closed() -> String {
+    "this private chat is kept to some of your members: only they can speak here".into()
 }
 
 /// What `o` refers to in a space other than `space` ("channel" or "message"), if anything.

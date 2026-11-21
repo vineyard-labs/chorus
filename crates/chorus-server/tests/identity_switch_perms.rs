@@ -121,3 +121,57 @@ fn a_shared_chat_exclusion_refuses_the_excluded_author() {
     assert!(why.as_deref().is_some_and(|w| w.contains(KEPT)), "D-264 in a shared space: {why:?}");
     assert!(denied(&w, &a, &shared, &room, &june).is_none(), "D-264: everyone else of ours may still speak");
 }
+
+/// D3 r3 finding 1: the loader leaves out every channel of a soft-deleted space (`CHANNELS` filters
+/// `s.deleted_at IS NULL`), and `space.delete` keeps `scope_access`, so the write gate still lets a
+/// device push into it. A chat the resolver did not load but whose row exists is closed, never
+/// open: legacy `listed_in` read the row and refused the unlisted member, and `kept_answer` calls
+/// the same state `Closed`. After a restore the message would otherwise sit in Kai's chat.
+#[test]
+fn a_dm_chat_in_a_deleted_space_refuses_speakers() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let (space, _general) = dm(&mut w, &a, &b);
+    let kai = w.member(&a, "Kai");
+    let rin = w.member(&a, "Rin");
+    let chat = w.private_channel(&a, &space, "Kept", &[kai.as_str()]);
+    assert!(denied(&w, &a, &space, &chat, &kai).is_none(), "control: Kai speaks in Kai's chat");
+    assert!(denied(&w, &a, &space, &chat, &rin).is_some(), "control: Rin is refused while the space is live");
+    w.op(&a, "space.delete", &format!("space:{space}"), &space, json!({}));
+    for member in [&kai, &rin] {
+        let why = denied(&w, &a, &space, &chat, member);
+        assert!(
+            why.as_deref().is_some_and(|w| w.contains(KEPT)),
+            "a chat in a deleted DM space is closed: {member} must be refused: {why:?}"
+        );
+    }
+}
+
+/// D3 r3 finding 1, the thread variant: a thread whose parent message is gone has no parent to be
+/// as private as, so stage 4 answers it undetermined (`may_speak` is false) and the write path
+/// refuses. Legacy allowed it (its coalesce fell back to the thread's own, empty list); this is the
+/// fail-closed reading the notification path (`Kept::Closed`) already had.
+#[test]
+fn a_dm_thread_whose_parent_is_gone_refuses_speakers() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let (space, _general) = dm(&mut w, &a, &b);
+    let kai = w.member(&a, "Kai");
+    let rin = w.member(&a, "Rin");
+    let chat = w.private_channel(&a, &space, "Kept", &[kai.as_str()]);
+    let parent = w.say(&a, &space, &chat, &[kai.as_str()], "start");
+    let thread = w.channel(&a, &space, "thread", "t", json!({"parent_message_id": parent}));
+    assert!(denied(&w, &a, &space, &thread, &kai).is_none(), "control: Kai speaks in Kai's thread");
+    assert!(denied(&w, &a, &space, &thread, &rin).is_some(), "control: Rin is refused in Kai's thread");
+    // a purge leaves the thread row with a parent that no longer resolves
+    w.c.execute("DELETE FROM message WHERE id = ?1", [&parent]).unwrap();
+    for member in [&kai, &rin] {
+        let why = denied(&w, &a, &space, &thread, member);
+        assert!(
+            why.as_deref().is_some_and(|w| w.contains(KEPT)),
+            "a DM thread with no parent is closed: {member} must be refused: {why:?}"
+        );
+    }
+}
