@@ -9,7 +9,7 @@
 // `newer_version` whatever else the object holds), then the keys, then the nonce and ciphertext,
 // then the sealer — so this module answers with the same codes as `seal_envelope_check`.
 
-import { b64, fromUtf8, unb64 } from './bytes';
+import { b64, copy, fromUtf8, unb64 } from './bytes';
 import type { Bytes } from './bytes';
 import { checkOpened, canonicalBytes } from './json';
 import { aesOpen, aesSeal, key32, nonce12, owned, unwrapWith, wrapWith } from './crypto';
@@ -194,20 +194,21 @@ export interface SealMultiInput {
 
 /** Seal a JSON value for several audiences: the `w` envelope of §3.5, its list sorted by kid. */
 export async function sealMulti(input: SealMultiInput): Promise<EnvelopeW> {
-  const nonce = owned(nonce12(input.nonce));
-  // §3.5: at least one audience, and no key twice (core's `cipher::seal_w` refuses both)
-  if (!Array.isArray(input.audiences) || input.audiences.length === 0) throw new SealError('bad_input');
-  const secret = owned(key32(input.content));
+  if (!input || typeof input !== 'object') throw new SealError('bad_input');
+  // Everything this sealer reads after its first `await` is a copy taken before it (F2-A1): the list
+  // of recipients, the content key, the nonce and the associated data are all the caller's objects,
+  // and a caller that reuses one while the seal is pending must not change who can open the result
+  // or leave every audience holding a different secret from the one that encrypted the value.
+  const audiences = snapshotAudiences(input.audiences);
+  const nonce = copy(nonce12(input.nonce));
+  const ad = copy(input.ad);
+  const secret = copy(key32(input.content));
   try {
-    const ad = owned(input.ad);
     const plain = canonicalBytes(input.value);
-    const audiences = input.audiences.map((audience) => {
-      // each audience key is the tuple importSecret issued (B1)
-      const key = heldKey(audience?.key);
-      return { key: { kid: key.kid, wrap: key.wrap }, wrapNonce: owned(audience.wrapNonce) };
-    });
-    return await sealMultiCanonical(secret, nonce, ad, plain, audiences);
+    const keys = audiences.map(({ key, wrapNonce }) => ({ key: { kid: key.kid, wrap: key.wrap }, wrapNonce }));
+    return await sealMultiCanonical(secret, nonce, ad, plain, keys);
   } finally {
+    // the sealer's own copy of the content key is dropped once every wrap holds it
     secret.fill(0);
   }
 }
@@ -235,6 +236,31 @@ export async function sealMultiCanonical(
   const ct = await aesSeal(content, nonce, pad(plain), ad);
   wraps.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   return { $s: 1, c: b64(ct), n: b64(nonce), w: wraps };
+}
+
+/** One audience as the sealer keeps it: the issued key, and a copy of its wrap nonce. */
+interface SnapshotAudience {
+  readonly key: ReturnType<typeof heldKey>;
+  readonly wrapNonce: Bytes;
+}
+
+/**
+ * The audience list read once, before the seal awaits: at least one audience, no key twice (core's
+ * `cipher::seal_w` refuses both), and each wrap nonce copied.
+ */
+function snapshotAudiences(value: unknown): SnapshotAudience[] {
+  if (!Array.isArray(value) || value.length === 0) throw new SealError('bad_input');
+  const out: SnapshotAudience[] = [];
+  const seen = new Set<string>();
+  // an index loop: the array is read here, not after an await
+  for (let i = 0; i < value.length; i++) {
+    const audience = value[i] as Audience | undefined;
+    const key = heldKey(audience?.key);
+    if (seen.has(key.kid)) throw new SealError('bad_input');
+    seen.add(key.kid);
+    out.push({ key, wrapNonce: copy(nonce12(audience?.wrapNonce as Bytes)) });
+  }
+  return out;
 }
 
 export interface OpenInput {

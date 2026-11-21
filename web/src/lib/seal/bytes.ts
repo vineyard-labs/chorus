@@ -51,6 +51,15 @@ export function fromUtf8(bytes: Bytes): string {
   }
 }
 
+/**
+ * A fresh copy of a caller's byte string: what an asynchronous function keeps across its awaits.
+ * The caller may reuse or change its buffer while an operation is pending, so anything read after
+ * the first `await` must be a copy taken before it.
+ */
+export function copy(bytes: Bytes): Bytes {
+  return new Uint8Array(bytes);
+}
+
 export function b64(bytes: Bytes): string {
   let out = '';
   let i = 0;

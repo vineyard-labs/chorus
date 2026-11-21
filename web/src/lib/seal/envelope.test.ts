@@ -6,9 +6,12 @@
 // integer in core (serde keeps it as an `f64`), so both answer `newer_version` there too — the
 // vectors `envelope_check_version_2p53`/`_2p64`/`_fraction` pin the same rule from the outside.
 
-import { describe, expect, it } from 'vitest';
-import { parseEnvelope } from './envelope';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { open, parseEnvelope, sealMulti } from './envelope';
+import type { Audience } from './envelope';
 import { SealError } from './errors';
+import { importSecret } from './keys';
+import type { SealKey } from './keys';
 import { SwError, parseEnvelope as swParseEnvelope } from './sw';
 
 const CT = 'AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB';
@@ -80,5 +83,79 @@ describe('the version is classified before the keys, as core reads it', () => {
     // ... and the same envelope without it is still read
     expect(parseEnvelope(parsed(kEnvelope)).form).toBe('k');
     expect(swParseEnvelope(parsed(kEnvelope)).form).toBe('k');
+  });
+});
+
+describe('sealMulti seals to the recipients and content it was called with (F2-A1)', () => {
+  // The sealer is asynchronous (one HKDF and one wrap per audience), so everything it was given is
+  // read from the caller's objects across awaits. A caller that reuses a list or a buffer while the
+  // seal is pending must not change who receives the value, or leave every audience holding a
+  // different secret from the one that encrypted it.
+  const ad = new TextEncoder().encode('chorus-seal/1 custom test');
+  const nonce = () => new Uint8Array(12).fill(0xa1);
+  const wrapNonce = (fill: number) => new Uint8Array(12).fill(fill);
+  const content = () => new Uint8Array(32).fill(0x66);
+
+  let a: SealKey;
+  let b: SealKey;
+  let c: SealKey;
+  beforeAll(async () => {
+    a = await importSecret(new Uint8Array(32).fill(0x11));
+    b = await importSecret(new Uint8Array(32).fill(0x22));
+    c = await importSecret(new Uint8Array(32).fill(0x33));
+  });
+
+  it('keeps the audience list it was given when the caller empties it while the seal is pending', async () => {
+    const audiences: Audience[] = [
+      { key: a, wrapNonce: wrapNonce(0xb1) },
+      { key: b, wrapNonce: wrapNonce(0xb2) },
+    ];
+    const pending = sealMulti({ content: content(), nonce: nonce(), ad, value: 'both', audiences });
+    audiences.length = 0;
+    const envelope = await pending;
+    expect(envelope.w).toHaveLength(2);
+    expect(await open({ envelope, keys: [a], ad })).toBe('both');
+    expect(await open({ envelope, keys: [b], ad })).toBe('both');
+  });
+
+  it('keeps the audiences it was given when the caller replaces one while the seal is pending', async () => {
+    const audiences: Audience[] = [
+      { key: a, wrapNonce: wrapNonce(0xb1) },
+      { key: b, wrapNonce: wrapNonce(0xb2) },
+    ];
+    const pending = sealMulti({ content: content(), nonce: nonce(), ad, value: 'the first list', audiences });
+    audiences[0] = { key: c, wrapNonce: wrapNonce(0xb3) };
+    const envelope = await pending;
+    // the original audience can open it, and the replacement it was swapped for cannot
+    expect(await open({ envelope, keys: [a], ad })).toBe('the first list');
+    await expect(open({ envelope, keys: [c], ad })).rejects.toMatchObject({ code: 'no_key' });
+  });
+
+  it('wraps and seals under the content key it was given, not a later reuse of its buffer', async () => {
+    const bytes = content();
+    const pending = sealMulti({
+      content: bytes,
+      nonce: nonce(),
+      ad,
+      value: 'content',
+      audiences: [{ key: a, wrapNonce: wrapNonce(0xb1) }],
+    });
+    bytes.fill(0x99);
+    const envelope = await pending;
+    expect(await open({ envelope, keys: [a], ad })).toBe('content');
+  });
+
+  it('wraps and seals under the associated data it was given, not a later change to it', async () => {
+    const bytes = ad.slice();
+    const pending = sealMulti({
+      content: content(),
+      nonce: nonce(),
+      ad: bytes,
+      value: 'ad',
+      audiences: [{ key: a, wrapNonce: wrapNonce(0xb1) }],
+    });
+    bytes.fill(0x21);
+    const envelope = await pending;
+    expect(await open({ envelope, keys: [a], ad: new TextEncoder().encode('chorus-seal/1 custom test') })).toBe('ad');
   });
 });
