@@ -640,3 +640,61 @@ fn a_poll_nudge_in_a_hidden_chat_rings_nothing() {
     assert_eq!(got.len(), 1, "control: Kai is");
     assert_eq!(got[0]["title"], "Kai nudged Kai");
 }
+
+/// D3 r5 Astra 5: a chat notification is queued with the message's words in it, and the worker
+/// delivers it later. If the chat closes in between (here: the member an exclusion hides it from
+/// starts fronting), delivering would show the words anyway, so the worker asks the chat's policy
+/// again and cancels the row: no push leaves, and the row is never delivered.
+#[test]
+fn a_queued_chat_notification_is_cancelled_when_the_chat_closes() {
+    use chorus_server::push;
+    use p256::elliptic_curve::sec1::ToSec1Point;
+    let mut s = shared();
+    let (a, b, kai, june, robin) = (s.a.clone(), s.b.clone(), s.kai.clone(), s.june.clone(), s.robin.clone());
+    let room = s.general.clone();
+    // a's phone has a push endpoint, so a delivered row would leave as a push
+    s.w.c
+        .execute(
+            "INSERT INTO device (id, account_id, short_id, name, platform, public_key, created_at)
+             VALUES ('a-phone', ?1, 'aabbccdd', 'Phone', 'android', 'k', 0)",
+            [&a],
+        )
+        .unwrap();
+    let ua = p256::SecretKey::from_slice(&[5; 32]).unwrap();
+    let reg = push::Registration {
+        endpoint: "https://ntfy.example/upA?up=1".into(),
+        p256dh: push::b64url(ua.public_key().to_sec1_point(false).as_bytes()),
+        auth: push::b64url(&[8; 16]),
+    };
+    push::register(&s.w.c, "a-phone", &reg).unwrap();
+    s.w.pref(&a, &format!("notify_channel:{room}"), json!("all"));
+    s.w.pref(&a, &format!("chat_exclude:{room}"), json!([kai]));
+    let front = |w: &mut World, member: &str| {
+        w.legacy_switch(&a, json!([{"subject_type": "member", "subject_id": member, "level": "front"}]));
+    };
+    let pending = |w: &World| {
+        w.count(
+            "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND delivered_at IS NULL
+               AND cancelled_at IS NULL",
+            &[&a],
+        )
+    };
+    let delivered_rows = |w: &World| {
+        w.count("SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND delivered_at IS NOT NULL", &[&a])
+    };
+
+    // control: Kai stays away, the queued row is delivered as one push
+    front(&mut s.w, &june);
+    s.w.say(&b, &s.space, &room, &[&robin], "hi");
+    assert_eq!(pending(&s.w), 1);
+    assert_eq!(s.w.due().pushes.len(), 1, "control: delivered while the room is open");
+    assert_eq!(delivered_rows(&s.w), 1);
+
+    // Kai arrives between the queue and the worker
+    s.w.say(&b, &s.space, &room, &[&robin], "secret");
+    assert_eq!(pending(&s.w), 1, "queued while Kai was away");
+    front(&mut s.w, &kai);
+    assert!(s.w.due().pushes.is_empty(), "no push leaves for a chat that closed");
+    assert_eq!(delivered_rows(&s.w), 1, "the row queued before Kai arrived is never delivered");
+    assert_eq!(pending(&s.w), 0, "it is cancelled, not left to deliver later");
+}

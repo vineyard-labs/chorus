@@ -1073,6 +1073,16 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
             conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
             continue;
         }
+        // A chat notification carries the message's words. The chat may have closed since it was
+        // queued (archived, deleted, or hidden by an exclusion whose member is now here: D-264), so
+        // the policy is asked again now and a closed chat's row is cancelled, never delivered
+        // (D3 r5 Astra 5).
+        if let Some(channel) = p.get("channel_id").and_then(Value::as_str).filter(|c| !c.is_empty())
+            && matches!(crate::perms::kept_answer(conn, &recipient, channel)?, Kept::Closed)
+        {
+            conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
+            continue;
+        }
         if p.get("t").and_then(Value::as_str) == Some("own_switch") {
             let Some((title, text)) = own_switch_text(conn, &recipient, &p)? else {
                 conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
