@@ -271,13 +271,19 @@ timestamp is 0.
 `chorus-server offsite list` prints every `.age` object and its size;
 `chorus-server offsite restore --identity offsite.key --into D:\chorus-restore-<date>` (or
 `--object <key>`) downloads the newest (or named) object while it keeps making progress, verifies its hash against the manifest,
-decrypts, unpacks, opens the database read-only, runs `PRAGMA integrity_check`, compares `max(seq)`
-and the op count with the manifest, and prints a one-paragraph verdict. It refuses an existing
-directory and the server's data directory, and removes everything it wrote if any check fails. It
-downloads with a deadline scaled to the object's size; if the destination appears while the restore
-is unpacking it refuses and leaves that directory untouched (the only residual window is a
-directory created in the instant between that check and the final rename - its contents are never
-merged). The unpacked `snapshot/` is then a normal snapshot: `chorus-server restore --from
+decrypts and unpacks the snapshot, verifies the database digest and checks that the manifest covers
+every complete database attachment. It also checks each blob's size and digest, runs
+`PRAGMA integrity_check` read-only, and compares `max(seq)` and the op count with the sidecar.
+The inner manifest is limited to 64 MiB and 500,000 blob entries.
+
+Choose a trusted destination parent outside the server's data directory. Restore publishes the
+verified tree in one exclusive move on Windows, Linux, and macOS. If a destination already exists,
+appears during restore, or the filesystem cannot perform the exclusive move, publication fails.
+Cleanup removes only entries the restore can still identify as its own. A replaced directory or
+an unexpected file is left for the operator to inspect. Windows requires a volume that supports
+persistent ACLs. The private key and recovered tree are created with protected, owner-only ACLs.
+
+The unpacked `snapshot/` is then a normal snapshot: `chorus-server restore --from
 <that>/snapshot --into <new data dir>` applies it with the usual checks and epoch bump (§5). With
 the `age` tool alone, the same recovery is `age -d -i offsite.key -o set.tar <object>.age` then
 `tar -xf set.tar`; the tar holds `snapshot/` and `blobs/` so no Chorus build is needed to get the
@@ -315,9 +321,10 @@ server has not uploaded an offsite backup yet". That is deliberate: an object th
 account for is never called verified. Copy `offsite-state.json` along with the data directory when
 moving a server, or accept one night's upload before the monthly check has something it trusts.
 
-**Space needed to restore.** A restore downloads the whole ciphertext beside the destination
-(`chorus-offsite-<id>.age`), then unpacks the staging directory next to it, then renames it into
-place: allow about twice the object's size free on that volume, plus the unpacked `snapshot/`.
+**Space needed to restore.** Restore downloads into the private `chorus-offsite-<id>/` scratch
+directory beside the destination. It holds `ciphertext.age` and the unpacked `tree/` until
+verification finishes. Allow space on that volume for the ciphertext and the full unpacked tree
+at the same time. Publication moves `tree/` into place without copying it.
 
 
 ## 6. Deploy / update

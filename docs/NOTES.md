@@ -1971,3 +1971,9 @@ settled which side was wrong.
 - **A virtual-host list signs the bucket host but must also address it.** With `path_style = false`
   the listing request went to the endpoint host while the signature named `bucket.endpoint`; the
   client now builds the wire target from `signed.path` and sends the signed `Host` in both styles.
+- **Windows metadata-only handles do not pin directories.** Restore opens the canonical ancestors
+  with directory-list access and omits delete sharing. It checks the immediate parent's ACL for
+  delete-child grants that could override the scratch directory's own ACL. The key and staged tree
+  get protected ACLs from the native creation calls. An NTFS alternate stream would use the ACL of
+  its existing file, so it is refused as a key destination. Cleanup uses the native volume/file
+  identity, which is independent of timestamps.
