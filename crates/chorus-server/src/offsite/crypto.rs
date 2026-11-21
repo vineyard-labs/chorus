@@ -55,8 +55,8 @@ pub fn decrypt(identity: &age::x25519::Identity, input: &mut dyn Read, out: &mut
     let mut reader = decryptor
         .decrypt(std::iter::once(identity as &dyn age::Identity))
         .map_err(|_| anyhow::anyhow!("this identity cannot open the backup"))?;
-    Ok(std::io::copy(&mut reader, out)
-        .map_err(|_| anyhow::anyhow!("the encrypted stream could not be decrypted or authenticated"))?)
+    std::io::copy(&mut reader, out)
+        .map_err(|_| anyhow::anyhow!("the encrypted stream could not be decrypted or authenticated"))
 }
 
 /// A `Read` of the decrypted stream, for a caller that unpacks while it reads (the CLI restore).
