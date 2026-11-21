@@ -3,10 +3,12 @@
 // that is not plain JSON, a bound value outside §3.3's four kinds, an over-full bound list, a
 // padded plaintext that `pad` could not have produced, and the byte order of wrap key ids.
 
+import 'fake-indexeddb/auto';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Bytes } from './bytes';
 import { aesSeal } from './crypto';
-import { keyOf } from './handles';
+import { openKeyring } from './keyring';
+import { readKey } from './keyring-read';
 import { importSecret, open as openPage, seal as sealValue, sealMulti } from './index';
 import type { SealKey } from './keys';
 import { buildAd, open, openK, openW, parseEnvelope, unwrap, SwError } from './sw';
@@ -133,17 +135,16 @@ describe('buildAd: the bound values of §3.3', () => {
   });
 });
 
+async function workerKey(key: SealKey): Promise<SwHeldKey> {
+  await (await openKeyring()).putKey({ kid: key.kid, key, role: 'test' });
+  return (await readKey(key.kid))!.key;
+}
+
 describe('open: a padded plaintext that pad could not have produced', () => {
   // A `k` envelope we seal here with the module's own handle, so the padding itself can be wrong:
   // 1, 17 and 36 byte plaintexts, one that is all zeros, and one of marker-looking bytes.
   const ad = new Uint8Array(0);
   let held: SealKey;
-  /** The worker's view of a held key: the record's halves, as the page would have stored them. */
-  const workerKey = (key: SealKey): SwHeldKey => ({
-    kid: key.kid,
-    seal: { purpose: 'seal', key: keyOf(key.seal)! },
-    wrap: { purpose: 'wrap', key: keyOf(key.wrap)! },
-  });
   beforeAll(async () => {
     held = await importSecret(new Uint8Array(32).fill(0x11));
   });
@@ -159,7 +160,7 @@ describe('open: a padded plaintext that pad could not have produced', () => {
     padded.set(plain);
     padded[plain.length] = 0x80;
     const envelope = await seal(padded);
-    expect(await open(envelope, [workerKey(held)], ad)).toBe(null);
+    expect(await open(envelope, [await workerKey(held)], ad)).toBe(null);
   });
 
   it('refuses a leading BOM in the opened JSON bytes', async () => {
@@ -168,7 +169,8 @@ describe('open: a padded plaintext that pad could not have produced', () => {
     padded.set(plain);
     padded[plain.length] = 0x80;
     const envelope = await seal(padded);
-    expect(await codeOfAsync(() => open(envelope, [workerKey(held)], ad))).toBe('bad_input');
+    const workerHeld = await workerKey(held);
+    expect(await codeOfAsync(() => open(envelope, [workerHeld], ad))).toBe('bad_input');
   });
 
   it('refuses a short, non-Padmé, over-padded or unterminated plaintext', async () => {
@@ -179,9 +181,10 @@ describe('open: a padded plaintext that pad could not have produced', () => {
       [...new Array(32).fill(0)], // 32 zeros: no marker at all
       [...new Array(32).fill(0x22)], // 32 marker-looking bytes
     ];
+    const workerHeld = await workerKey(held);
     for (const bytes of cases) {
       const envelope = await seal(new Uint8Array(bytes));
-      expect(await codeOfAsync(() => open(envelope, [workerKey(held)], ad))).toBe('bad_padding');
+      expect(await codeOfAsync(() => open(envelope, [workerHeld], ad))).toBe('bad_padding');
     }
   });
 });
@@ -197,15 +200,12 @@ it('opens a w envelope using the keys and associated data present at call time',
     value: 'shared',
     audiences: [{ key: a, wrapNonce: new Uint8Array(12).fill(5) }, { key: b, wrapNonce: new Uint8Array(12).fill(6) }],
   });
-  const [first, second] = [a, b].sort((x, y) => x.kid < y.kid ? -1 : 1);
-  const held = (key: SealKey): SwHeldKey => ({
-    kid: key.kid,
-    seal: { purpose: 'seal', key: keyOf(key.seal)! },
-    wrap: { purpose: 'wrap', key: keyOf(key.wrap)! },
-  });
-  const keys: { -readonly [K in keyof SwHeldKey]: SwHeldKey[K] }[] = [{ ...held(first), wrap: held(second).wrap }, held(second)];
+  // the worker takes only issued key tuples (F2-A4), so the caller can only swap or drop entries
+  const [first, second] = [await workerKey(a), await workerKey(b)];
+  const keys = [first, second];
   const pending = open(envelope, keys, ad);
-  keys[1].wrap = held(first).wrap;
+  keys[0] = second;
+  keys[1] = first;
   keys.length = 0;
   ad.fill(0);
   await expect(pending).resolves.toBe('shared');
@@ -225,11 +225,7 @@ describe('a key the worker cannot use is refused before any crypto', () => {
   it('refuses a lookalike key object and a page handle as bad_key', async () => {
     const key = await importSecret(new Uint8Array(32).fill(0x11));
     const envelope = await sealValue({ key, nonce: new Uint8Array(12).fill(0xa1), ad, value: 'x' });
-    const record: SwHeldKey = {
-      kid: key.kid,
-      seal: { purpose: 'seal', key: keyOf(key.seal)! },
-      wrap: { purpose: 'wrap', key: keyOf(key.wrap)! },
-    };
+    const record = await workerKey(key);
     expect(await open(envelope, [record], ad)).toBe('x');
 
     const forged: SwHeldKey = { ...record, seal: { purpose: 'seal', key: lookalike } };
@@ -262,17 +258,12 @@ describe('a key the worker cannot use is refused before any crypto', () => {
 describe('openK opens only under the key the envelope names (B5)', () => {
   const ad = new Uint8Array(0);
   const nonce = new Uint8Array(12).fill(0xa1);
-  const workerKey = (key: SealKey): SwHeldKey => ({
-    kid: key.kid,
-    seal: { purpose: 'seal', key: keyOf(key.seal)! },
-    wrap: { purpose: 'wrap', key: keyOf(key.wrap)! },
-  });
 
   it('answers no_key, as open, the page and core do, when the envelope names another key', async () => {
     const a = await importSecret(new Uint8Array(32).fill(0x11));
     const b = await importSecret(new Uint8Array(32).fill(0x22));
     const envelope = await sealValue({ key: b, nonce, ad, value: 'for b' });
-    const heldB = workerKey(b);
+    const heldB = await workerKey(b);
     expect(await openK(envelope, heldB, ad)).toBe('for b');
     // the same nonce, ciphertext and associated data, with only `k` changed to another key's id
     const relabelled = { ...envelope, k: a.kid };

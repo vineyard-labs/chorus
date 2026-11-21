@@ -176,10 +176,27 @@ export async function closeKeysDb(): Promise<void> {
   if (pending) (await pending).close();
 }
 
+const readHandles = new WeakSet<StoredKeyHandle>();
+
+/** Whether this exact key tuple came from the validated IndexedDB reader. */
+export function isReadKey(value: unknown): value is StoredKeyHandle {
+  return typeof value === 'object' && value !== null && readHandles.has(value as StoredKeyHandle);
+}
+
+function readRecord(value: unknown): StoredKey | undefined {
+  const record = storedKey(value);
+  if (record) {
+    Object.freeze(record.key.seal);
+    Object.freeze(record.key.wrap);
+    readHandles.add(Object.freeze(record.key));
+  }
+  return record;
+}
+
 /** One key by id, or `undefined`: a corrupt record is a cache miss, not an error (§4.10). */
 export async function readKey(kid: string): Promise<StoredKey | undefined> {
   if (typeof kid !== 'string' || kid.length === 0) return undefined;
-  return storedKey(await (await openKeysDb()).get('keys', kid));
+  return readRecord(await (await openKeysDb()).get('keys', kid));
 }
 
 /**
@@ -196,7 +213,7 @@ export async function readKeys(kids: readonly string[]): Promise<StoredKey[]> {
   const rows = await Promise.all(wanted.map((kid) => store.get(kid) as Promise<unknown>));
   await tx.done;
   return rows.flatMap((row) => {
-    const record = storedKey(row);
+    const record = readRecord(row);
     return record ? [record] : [];
   });
 }

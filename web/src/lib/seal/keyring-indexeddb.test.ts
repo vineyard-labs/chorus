@@ -11,9 +11,10 @@ import 'fake-indexeddb/auto';
 import { openDB } from 'idb';
 import type { IDBPDatabase } from 'idb';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { importSecret, open, seal } from './index';
+import { importSecret, open, seal, sealMulti, wrap } from './index';
 import { closeKeysDb, openKeysDb, readKey, readKeys, storedKey } from './keyring-read';
 import { keyOf } from './handles';
+import { open as openWorker, openK, openW, unwrap } from './sw';
 import { KEYRING_DB, KEYRING_VERSION, eraseAll, indexedDbBackend, openKeyring } from './keyring';
 
 const utf8 = (s: string) => new TextEncoder().encode(s);
@@ -82,6 +83,36 @@ describe('the IndexedDB keyring', () => {
     // a bad id is dropped rather than throwing an IndexedDB DataError
     expect(await readKeys([undefined as unknown as string, ''])).toEqual([]);
     expect(await readKey('')).toBeUndefined();
+  });
+
+  it('accepts stored keys in the worker only as the tuples the reader issued (F2-A4)', async () => {
+    const a = await importSecret(secretA);
+    const b = await importSecret(secretB);
+    const keyring = await openKeyring();
+    await keyring.putKey({ kid: a.kid, key: a, role: 'root' });
+    await keyring.putKey({ kid: b.kid, key: b, role: 'root' });
+    const [left, right] = (await readKeys([a.kid, b.kid])).map((row) => row.key);
+    const envelope = await seal({ key: b, nonce, ad, value: 'for b' });
+    expect(await openWorker(envelope, [right], ad)).toBe('for b');
+
+    const relabelled = { ...envelope, k: a.kid };
+    const mixed = { ...left, seal: right.seal };
+    await expect(openWorker(relabelled, [mixed], ad)).rejects.toMatchObject({ code: 'bad_key' });
+    await expect(openK(relabelled, mixed, ad)).rejects.toMatchObject({ code: 'bad_key' });
+    const callable = Object.assign(() => {}, right);
+    await expect(openK(relabelled, callable, ad)).rejects.toMatchObject({ code: 'bad_key' });
+
+    const mixedWrap = { ...right, wrap: left.wrap };
+    const wrapped = await wrap({ key: a, nonce, secret: secretB, what: 'env', to: 'test', context: ad });
+    await expect(unwrap(mixedWrap, wrapped, 'env', 'test', ad)).rejects.toMatchObject({ code: 'bad_key' });
+    const multi = await sealMulti({
+      content: secretA, nonce, ad, value: 'audience b', audiences: [{ key: b, wrapNonce: nonce }],
+    });
+    expect(await openW(multi, [right], ad)).toBe('audience b');
+    await expect(openW(multi, [mixedWrap], ad)).rejects.toMatchObject({ code: 'bad_key' });
+    expect(Object.isFrozen(right)).toBe(true);
+    expect(Object.isFrozen(right.seal)).toBe(true);
+    expect(Object.isFrozen(right.wrap)).toBe(true);
   });
 
   it('skips a record another writer left behind', async () => {
