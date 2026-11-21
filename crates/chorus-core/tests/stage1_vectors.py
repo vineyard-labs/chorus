@@ -3,9 +3,9 @@
 
 This is the independent anchor for `fixtures/crypto/`'s stage 1 cases: the statement bytes, the
 MACs, the tags, the proofs, the fingerprints, the recovery secret's framing and the comparison
-code's text, all built here from the document with nothing but the standard library. It cannot do
-ECDSA, so a signature's `sig` member is the one part of a vector it does not check; it checks the
-statement the signature covers, and `crates/chorus-core/tests/stage1_vectors.rs` checks the rest.
+code's text, all built here from the document with nothing but the standard library. ECDSA
+signatures are pinned below so regeneration preserves them. This script computes the signed
+statements independently, and the cross-language fixture runners exercise the signatures.
 
     python crates/chorus-core/tests/stage1_vectors.py            # print what it computes (JSON)
     python crates/chorus-core/tests/stage1_vectors.py --check    # compare with the files, exit 1 on a difference
@@ -25,6 +25,11 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURES = os.path.abspath(os.path.join(HERE, "..", "..", "..", "fixtures", "crypto"))
+
+# Device-produced P-256 signatures over this script's independently computed statements.
+ROOT_SELF_SIG = "hH9WFkFnQZnwdNczV0SZGjcA359B77joAlk6THIW6ztSxGNTePEKvvHI03vOJ2uwuPGhWfMKdZhpuvouyWZScg"
+ROOT_CHAIN_SIG = "HnlWGnAzPYALC1hxwzHHB0J5mBvtkEsd42jb6kol8KcU5Po9xg60crvOVxR-rCqd7j8UZJqNbhWTl7yyF2YuKA"
+DEVICE_SIG = "SvwQ-aeUA8j5nRHsdbSsGU1MEIBRQzMEJJerIFZIPwxgNj3A3ZL-2iv8b05N_zMF6Pj9pXMt1o6ywSQBXXNXRQ"
 
 # G4's signature (scalar 3, the key of `root_chain.json`) over ROOT's root-self statement: a valid
 # signature that is not by ROOT's own signing key. It came from the web build once (`seal_sign` over
@@ -467,11 +472,11 @@ def build():
     self_st = root_sig(ROOT, "self", G5_PKCS8)
     put("root_self.json", "seal_root_sig", [js(dict(ROOT, signer="self", signing_pkcs8=G5_PKCS8))],
         "self: a signature by G-e with e = the epoch over the root fields (ENCRYPTION 4.9)",
-        {"statement": self_st, "sig": ""}, partial=True)
+        {"statement": self_st, "sig": ROOT_SELF_SIG}, partial=True)
     chain_st = root_sig(ROOT, "chain", G4_PKCS8)
     put("root_chain.json", "seal_root_sig", [js(dict(ROOT, signer="chain", signing_pkcs8=G4_PKCS8))],
         "chain: a signature by G-e-1 with e one below, over the same fields (ENCRYPTION 4.9)",
-        {"statement": chain_st, "sig": ""}, partial=True)
+        {"statement": chain_st, "sig": ROOT_CHAIN_SIG}, partial=True)
     put("root_chain_epoch1.json", "seal_root_sig", [js(dict(ROOT1, signer="chain", signing_pkcs8=G4_PKCS8))],
         "epoch 1 has no previous signing key, so no chain (ENCRYPTION 4.8)", error("bad_input"))
     # One refusal order for a root signature on both sides (F4 A3): the signer and the epoch it
@@ -494,10 +499,10 @@ def build():
                  signing_spki=G5_SPKI, sig=OTHER_KEY_SIG))],
         "the same key order on the check side (ENCRYPTION 4.9)", error("bad_point"))
     put("root_self_check.json", "seal_root_sig_check",
-        [js(dict(ROOT, signer="self", signing_spki=G5_SPKI, sig="SIG_ROOT_SELF"))],
+        [js(dict(ROOT, signer="self", signing_spki=G5_SPKI, sig=ROOT_SELF_SIG))],
         "a self signature verifies under G-e (ENCRYPTION 4.9)", True, ecdsa=True)
     put("root_self_check_wrong_key.json", "seal_root_sig_check",
-        [js(dict(ROOT, signer="self", signing_spki=G4_SPKI, sig="SIG_ROOT_SELF"))],
+        [js(dict(ROOT, signer="self", signing_spki=G4_SPKI, sig=ROOT_SELF_SIG))],
         "the same signature under G-e-1 does not verify: false", False, ecdsa=True)
     # G4's own signature over ROOT's root-self statement (ROOT's sign_spki is G5): well formed and
     # valid, but not by the key the record names, so it is not this root's `self` (§4.7, §4.9)
@@ -570,7 +575,7 @@ def build():
     put("seal_sig.json", "seal_seal_sig",
         [obj(device_id="dev_new", seal_spki=DEVICE_SPKI, device_pkcs8=DEVICE_PKCS8)],
         "seal_sig: ECDSA by the device key over that text (ENCRYPTION 4.1)",
-        {"statement": seal_sig_input(dict(DEVICE, device_id="dev_new")), "sig": ""}, partial=True)
+        {"statement": seal_sig_input(dict(DEVICE, device_id="dev_new")), "sig": DEVICE_SIG}, partial=True)
     # One refusal order for the signature checks on both sides (F3 H2): the statement, then the
     # signature's own shape, then the signing key's text and point, then the `self` rule. Each pair
     # below gives two bad arguments at once.
@@ -583,7 +588,7 @@ def build():
         "a malformed device key text is behind the signature's own check too (ENCRYPTION 4.1)",
         error("bad_signature"))
     put("seal_sig_check_wrong_device.json", "seal_seal_sig_check",
-        [obj(device_id="dev_other", seal_spki=DEVICE_SPKI, device_spki=DEVICE_SPKI, sig="SIG_SEAL_SIG")],
+        [obj(device_id="dev_other", seal_spki=DEVICE_SPKI, device_spki=DEVICE_SPKI, sig=DEVICE_SIG)],
         "a seal_sig for another device id does not verify: false", False, ecdsa=True)
 
     tok_tag = tag(KMAC, mac_statement("token", "acc_vayne", lpt("tok_1") + lpt(RK5) + lpt(TOKEN["ring"]) + u8(0)))
@@ -971,17 +976,10 @@ def main():
         if have.get("fn") != want["fn"]:
             problems.append(f"{name}: fn differs from the case this script computes")
             continue
-        if case["_ecdsa"]:
-            continue  # ECDSA: the file's sig and its answer come from the device, not from here
         if have.get("args") != want["args"]:
             problems.append(f"{name}: args differ from the case this script computes")
             continue
-        if case["_partial"]:
-            for key in case["_computes"]:
-                if have["expect"].get(key) != want["expect"][key]:
-                    problems.append(
-                        f"{name}: {key} differs (python {want['expect'][key]!r}, vector {have['expect'].get(key)!r})")
-        elif have["expect"] != want["expect"]:
+        if have["expect"] != want["expect"]:
             problems.append(f"{name}: python {want['expect']!r}, vector {have['expect']!r}")
 
     # a stage 1 vector this script does not know would be one that is only pinned by Rust
