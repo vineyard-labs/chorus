@@ -2713,3 +2713,16 @@ the measurements of both kept-seed shapes under the machine-wide lock.
   then 200 once raised; on the previous code the first retry answered 200) and
   `blobs::tests::expiry_recovery_honours_a_lowered_quota` (not promoted over the limit, promoted
   under it; on the previous code it promoted at once).
+- An upload's settle re-checks the suspension (review round 2, Sol-6). The claim checked it before
+  the bytes were written, hashed or compared, which takes seconds for a large file; a suspension
+  that landed meanwhile still stored the file or granted the holder. `settle_chunk` and
+  `settle_prove` now answer `403 suspended` and `head_settle` answers `404` (as HEAD's phase 1 does
+  for a suspended account), all under the writer, and none of them drops anything: the part and its
+  row stay, so after a resume a HEAD finishes the upload. Test:
+  `blobs::tests::suspending_between_upload_claim_and_settle_blocks_promotion` (all three settles
+  store and grant nothing while suspended; after the resume the kept upload finishes; on the
+  previous code the last PUT stored the file). The review's second half - a suspended device may
+  not revoke another device - does not hold: DATA_MODEL.md §4.1a says signing a device out stays
+  possible while suspended, because it only removes access (a suspended owner can still secure the
+  account after losing a phone; 7c6e74c1), and `a_suspended_account_reads_and_exports_but_writes_nothing`
+  pins it. Changing that is a user-visible rule for the owner.

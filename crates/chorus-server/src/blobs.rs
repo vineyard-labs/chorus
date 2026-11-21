@@ -46,6 +46,11 @@ fn internal(e: impl std::fmt::Display) -> BlobError {
     BlobError(StatusCode::INTERNAL_SERVER_ERROR, "internal")
 }
 
+/// D-167: a suspended account writes nothing; the client sets the file aside until a resume.
+fn suspended() -> BlobError {
+    BlobError(StatusCode::FORBIDDEN, "suspended")
+}
+
 /// The account's file quota is full (D-167). 507 is the HTTP answer for "no room for this"; the
 /// response marks it not retryable, because waiting will not free anything.
 fn quota() -> BlobError {
@@ -503,6 +508,11 @@ fn settle_prove(
 ) -> Result<Response, BlobError> {
     let _claim = claim;
     let conn = s.db.write(crate::metrics::current_class());
+    // a suspension while the bytes were compared must not grant the holder: the claim's check was
+    // before the read (review round 2, Sol-6). The holder row is left as it was.
+    if crate::accounts::suspended(&conn, account).map_err(internal)? {
+        return Err(suspended());
+    }
     let done = end + 1 == total;
     if done && !matches {
         conn.execute("DELETE FROM blob_holder WHERE hash = ?1 AND account_id = ?2", params![hash, account])
@@ -726,6 +736,11 @@ fn head_settle(
     let _claim = claim;
     let dest = path(s, hash)?;
     let conn = s.db.write(crate::metrics::current_class());
+    // suspended while the part was hashed: answer as phase 1 does for a suspended account, and keep
+    // the part and its row so a HEAD after a resume finishes them (review round 2, Sol-6)
+    if crate::accounts::suspended(&conn, account).map_err(internal)? {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
     if !matches {
         let _ = fs::remove_file(&part);
         conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
@@ -831,7 +846,7 @@ fn claim_chunk(
     // D-167: a suspended account's devices read and export, but write nothing (the op log says so
     // in `ingest`; this is the file side of the same rule).
     if crate::accounts::suspended(&conn, &me.account_id).map_err(internal)? {
-        return Err(BlobError(StatusCode::FORBIDDEN, "suspended"));
+        return Err(suspended());
     }
     // this account's own upload in progress comes first: a file another account promoted while it
     // ran must not turn her continuation into a proof of bytes she has not sent yet (finding 3)
@@ -1042,6 +1057,12 @@ fn settle_chunk(s: &AppState, hash: &str, total: u64, matches: bool, account: &s
         .optional()
         .map_err(internal)?;
     let (mime, legacy) = row.map_or((None, false), |(mime, legacy)| (Some(mime), legacy));
+    // The claim checked the suspension before the bytes were written and hashed; one that landed
+    // since must still stop this from storing a file (review round 2, Sol-6). Nothing is dropped:
+    // the part and its row stay, and a HEAD after a resume finishes them.
+    if crate::accounts::suspended(&conn, account).map_err(internal)? {
+        return Err(suspended());
+    }
     let part = part_for_upload(&dest, account, legacy);
     if !matches {
         let _ = fs::remove_file(&part);
@@ -1363,6 +1384,78 @@ mod tests {
         assert_eq!(upload(&unrecorded), None, "no record of the rename: the row is not adopted");
         assert_eq!(file(&unrecorded), None, "and no blob row is invented");
         assert!(stranger.exists(), "the file stays for an operator, never attributed by absence");
+    }
+
+    /// Sol-6: a suspension that lands while the bytes are written, hashed or compared must still stop
+    /// the settle from storing a file or granting a holder. The claim's check was a moment earlier; each
+    /// settle re-checks under the writer. Nothing is dropped: after a resume the same upload finishes.
+    #[test]
+    fn suspending_between_upload_claim_and_settle_blocks_promotion() {
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-suspend-settle-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let s = shared_for_a(&cfg);
+        let count = |sql: &str, hash: &str| -> i64 {
+            s.db.write(crate::metrics::Class::Other).query_row(sql, [hash], |r| r.get(0)).unwrap()
+        };
+        let bytes = vec![9u8; 4096];
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        let part = part_for(&dest, "a");
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::fs::write(&part, &bytes).unwrap();
+        {
+            let conn = s.db.write(crate::metrics::Class::Other);
+            conn.execute(
+                "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+                 VALUES (?1,'a',4096,'image/png',4096,?2)",
+                rusqlite::params![hash, crate::now_ms()],
+            )
+            .unwrap();
+            crate::accounts::suspend(&conn, "a", "test", crate::now_ms()).unwrap();
+        }
+
+        // the last PUT's settle
+        match settle_chunk(&s, &hash, 4096, true, "a") {
+            Err(e) => assert_eq!((e.0.as_u16(), e.1), (403, "suspended")),
+            Ok(_) => panic!("a suspended account stored a file after its claim"),
+        }
+        assert_eq!(count("SELECT count(*) FROM blob WHERE hash = ?1", &hash), 0, "nothing stored");
+        assert!(part.exists() && !dest.exists(), "and the part is kept for after a resume");
+        assert_eq!(count("SELECT count(*) FROM blob_upload WHERE hash = ?1", &hash), 1, "with its row");
+
+        // HEAD's settle of the same complete part
+        let claim = s.claim_upload(&hash, "a").unwrap();
+        let r = head_settle(&s, &hash, "a", 4096, "image/png", &part, true, claim).unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "a suspended HEAD finishes nothing");
+        assert_eq!(count("SELECT count(*) FROM blob WHERE hash = ?1", &hash), 0);
+        assert!(part.exists());
+
+        // a proof's settle of another account's file
+        let theirs = vec![5u8; 2048];
+        let other = format!("{:x}", Sha256::digest(&theirs));
+        {
+            let conn = s.db.write(crate::metrics::Class::Other);
+            conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('b','person','b',0)", []).unwrap();
+            conn.execute(
+                "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+                 VALUES (?1,2048,'image/png',0,'b',2048,1)",
+                [&other],
+            )
+            .unwrap();
+        }
+        let claim = s.claim_upload(&other, "a").unwrap();
+        match settle_prove(&s, &other, "a", (0, 2047, 2048), true, claim) {
+            Err(e) => assert_eq!((e.0.as_u16(), e.1), (403, "suspended")),
+            Ok(_) => panic!("a suspended account was granted a holder after its claim"),
+        }
+        assert_eq!(count("SELECT count(*) FROM blob_holder WHERE hash = ?1 AND is_complete", &other), 0);
+
+        // resumed: the kept upload finishes
+        crate::accounts::resume(&s.db.write(crate::metrics::Class::Other), "a", crate::now_ms()).unwrap();
+        settle_chunk(&s, &hash, 4096, true, "a").unwrap();
+        assert_eq!(count("SELECT count(*) FROM blob WHERE hash = ?1 AND is_complete", &hash), 1);
     }
 
     /// Sol-5: the expiry sweep's finish of a crashed rename stores a file, so it owes the quota. Over
