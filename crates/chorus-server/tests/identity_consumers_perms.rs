@@ -5,8 +5,8 @@
 //! | `perms::listed_in` | the members of the **speaking** account named in a channel's `member_ids`, in list order, and only when the channel's space is a `dm` space (a thread uses its parent message's channel). A listed id whose member row belongs to another account, or does not exist, is dropped; archived and deleted members are **not** dropped here. Stored JSON that is not valid reads as an empty list, i.e. no restriction at all. |
 //! | `perms::with_parts` (`pub(crate)`, now reached only from `search_view`) | every listed member who is a subsystem (pref `member_subsystem:<id>` → a live `subsystem` group) includes that group's present, live, non-archived members, to any depth, in member-id order, each once. Never upward: a listed part does not include its subsystem. |
 //! | `perms::kept_answer` | (Batch 1 Site 1) stage 4's explicit open, members, or closed notification policy. |
-//! | `perms::private_chat` | (Batch 1 Site 2) stage 4's `may_speak` for every speaker in the op (authors, each segment's authors, `member_id`) in a DM chat or a chat with an exclusion (D-264); the `member_ids` editing rule stays, only in a `dm` space (D-155). |
-//! | `perms::write_denied` | calls `private_chat` for every non-internal space (D-264); `member_ids` in a shared space is still an ordinary channel. |
+//! | `perms::private_chat` | (Batch 1 Site 2) stage 4's `ChatPolicy.speakers` for each attribution the op's projector stores (a message's authors and each segment's, after an edit's fold over the stored rows; a reaction's `member_id`) in a DM chat or a chat with an exclusion (D-264); the `member_ids` editing rule stays, only in a `dm` space (D-155). |
+//! | `perms::write_denied` | answers `read_only` first (D-271: an archived or deleted chain, a deleted space, an erased thread parent), then calls `private_chat` for every non-internal space (D-264); `member_ids` in a shared space is still an ordinary channel. |
 //!
 //! The rewiring (`IDENTITY.md` §2: stage 4 `ChatAccess.kept`, "lineage-read list, reached back
 //! through `see`") must not change any answer below. Every case goes through the real ingest

@@ -66,6 +66,10 @@ pub struct Loaded {
 
 /// Resolve one account's chat policy at `at`. Server consumers receive the stage 4 decision
 /// without having to interpret missing chats or empty member lists.
+///
+/// Each call is a cold resolve (about 2 ms on §13's world) until `identity_cache` (§3.3) exists:
+/// `activity::on_op` and `queue` pay one per recipient of a message, the delivery worker one per
+/// chat notification it delivers, and a write one when it needs the speaker rule.
 pub fn chat_policy(conn: &Connection, account: &str, at: i64, channel: &str) -> anyhow::Result<access::ChatPolicy> {
     let loaded = load(conn, account, at)?;
     let moment = chorus_core::identity::Moment { at, presence: &loaded.presence, reader: None };

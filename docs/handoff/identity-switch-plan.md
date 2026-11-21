@@ -6,8 +6,8 @@ the test that pins it, and the order. Core call sites (§2's `front_system`, `sp
 `notify`, `poll`, `front_history`, `handles` rows) and the Android/web rows are not server switches;
 clients are separate work.
 
-**How a switch is made.** `identity_load::answer(conn, account, at)` builds `Config`, `Chats` and
-stage 3 once for a call, and the site keeps every non-identity rule it already has (space
+**How a switch is made.** `identity_load::chat_policy(conn, account, at, channel)` builds `Config`,
+`Chats` and stage 3 once for a call and returns stage 4's typed `ChatPolicy`, and the site keeps every non-identity rule it already has (space
 permissions, message visibility, the create-only `member_ids` rule, delivery ceilings) while the
 identity question is answered by stage 3/4. Nothing new is stored.
 
