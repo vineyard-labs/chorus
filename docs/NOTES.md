@@ -2267,3 +2267,21 @@ source change, and the complete Rust fixture runner passed.
   of `'\uD800'` collided with `'�'` on the page while the worker refused it. The page's `lpText`
   and every string argument of the layout wrappers now refuse a non-string or a lone surrogate with
   `bad_input` before anything awaits.
+
+### 2026-11-22: b2 and b3 integrated into lane E; one nesting limit again
+
+Lane E now carries b2 (`t3/e1-seal-fixes` to `3241a107`) and b3 (`t3/seal-payload-classes` to
+`f4bf188c`), cherry-picked with `-x`; each conflict resolution is its own `integrate:` commit that
+says which side's fix it kept (usually both).
+
+**The nesting limit is 128 containers, counted on the source.** b2 had lowered `MAX_DEPTH` to 126
+because serde_json's own recursion limit (128) refused `{"value": …}` around a deeper value before
+the check could answer, and its web reader copied serde's budget (127 source containers, 126 for the
+surviving value). b3 then gave core its own bounded reader (`envelope::parse_bounded`, serde's
+`unbounded_depth` feature with the limit disabled after counting), so serde no longer decides, and
+ENCRYPTION §3.4 and D-305 both say 128. Every reader now counts the plaintext's source brackets,
+overwritten duplicate members included, and refuses the 129th container: core (`parse_bounded`,
+`check_depth`, `canonical_value`) and the page and worker (`opened-json.ts`). The shared vectors are
+`envelope_{seal,open}_depth_{limit,over}` (128 and 129) and `envelope_open_duplicate_depth_*` (128
+and 129 source containers). The Rust fixture runner reads vector files without serde's limit, since
+a 128-deep answer sits one container deeper in its file.

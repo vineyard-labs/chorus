@@ -1,8 +1,8 @@
 {
   "args": [
-    "{\"ad\":\"Y2hvcnVzLXNlYWwvMSBwbGFpbnRleHQgdGVzdA\",\"envelope\":{\"$s\":1,\"c\":\"p9e-ZoHU_oezZqiZd47pHVvG84ZODJPgDs0UGoRQoZV3NKUN-MJUSC3VJ4K9xqw8zYX9bSKQ2NZnDQI8EwbzhWeipKqCGJq0oe3vRfZ_J27amjxI8600dXD4gC3QzTFvsFmJBZi2_eVklSr_eWeuFVDZ9OTSfwhaD9rnxPrPk_f-p_mzdHLpwl9rIlBpft9088jtMuwrWqIlrVQAfUzSe9mpZMBnT3gjtPqvwRZ8nnwoa1lxMA_WpMTrGctVGvK_ni--bDTyYv-P24LtFqSu9Mz1J-9DUN5oH82Ih6HMhzWcANNQv-lyxHi0JMid1PcBBOa297JUM5cZPNwaPYvLo0H8KfU1wP_OOCrwcLzooMg0DrqFnYqzlpU5fekjR2jI\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"w8PDw8PDw8PDw8PD\"},\"keys\":[\"ERERERERERERERERERERERERERERERERERERERERERE\"]}"
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMSBwbGFpbnRleHQgdGVzdA\",\"envelope\":{\"$s\":1,\"c\":\"u9105TqGb_3b9jwa316nRt0zAB8FHersQ1F6acS4XE8YJyIeW3vRwK_7xivv2uQXUXnphLLJc0Yk0mm8ejozopxQ_Xw2lwU8iq6ikhIHEp4jmronsXaYdJAu1zEA3KF1ERjv-MMseylGj3P83hYSE5cdSAr3OxyKsDxtxwA6fjfhzyA6Y6vnA4XD_LV7Kre_G_nbjyQ0mapXjFcS2ithn8V0g0cUBdbqOBDA5xbYNQmzHsnKGhJspyCsvzWv5MoXzPHTct40noeJb9_7Q9x-M_ntTvRrk6fTCyM3rKhADJp3E6t2ZgV14NJDJfB9Xlg6XwpQrx5t56YxH7JAp0tnWiO71l-r1oo20WnOiMcFiosIbHd4OJ_DEaOMaaA7lCjXE4jkuLKAkqzf8bfE9hQodw\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"wsLCwsLCwsLCwsLC\"},\"keys\":[\"ERERERERERERERERERERERERERERERERERERERERERE\"]}"
   ],
-  "description": "serde_json rejects 128 source containers even when the member would be overwritten",
+  "description": "a plaintext whose source nests 129 containers is bad_input even when that member would be overwritten",
   "expect": {
     "error": true,
     "message": "bad_input"

@@ -163,14 +163,14 @@ pub fn canonical(v: &Value) -> String {
 /// the largest integer every platform holds exactly.
 pub const MAX_INT: i64 = 9_007_199_254_740_991;
 
-/// How deeply a sealed value may nest (§3.4): 126 containers.
+/// How deeply a sealed value may nest (§3.4, D-305): 128 containers.
 ///
-/// The number is not free: `serde_json` refuses a JSON text nested more than 128 containers deep,
-/// and `api`'s entry points parse the value inside one more (`{"value": …}`), so a value may hold
-/// 126 and no more if this check, not the parser, is to be the one that answers. Every reader uses
-/// this number: the writer (`canonical_value`), the opener (`check_depth`) and the web, which has
-/// no such parser limit but must give the same answer.
-pub const MAX_DEPTH: usize = 126;
+/// Every reader uses this number: the writer (`canonical_value`), the opener (`parse_bounded` over
+/// the plaintext's source, then `check_depth`), and the web's page and worker, which count the same
+/// source brackets. `serde_json`'s own 128-container recursion limit no longer decides anything:
+/// the api parses with [`parse_bounded`], which disables it (the `unbounded_depth` feature) after
+/// counting, so `{"value": …}` around a 128-deep value is read and this check answers.
+pub const MAX_DEPTH: usize = 128;
 
 /// The caller's depth limit applies before serde builds the recursive value. Brackets in
 /// strings are skipped, including strings containing escaped quotes.
@@ -417,11 +417,10 @@ mod tests {
 
     #[test]
     fn one_nesting_limit_for_the_writer_and_the_opener() {
-        // 126 containers: the writer seals it and an opener accepts it
+        // 128 containers: the writer seals it and an opener accepts it
         assert!(canonical_value(&nest(MAX_DEPTH)).is_ok());
         assert!(check_depth(&nest(MAX_DEPTH)).is_ok());
-        // one more is refused by this check, not by serde's own 128-container parser limit: the
-        // api's `{"value": …}` wrapper is the container the difference pays for
+        // one more is refused by this check
         assert_eq!(canonical_value(&nest(MAX_DEPTH + 1)).unwrap_err().code(), "bad_input");
         assert_eq!(check_depth(&nest(MAX_DEPTH + 1)).unwrap_err().code(), "bad_input");
         assert_eq!(check_depth(&nest(MAX_DEPTH + 2)).unwrap_err().code(), "bad_input");
@@ -430,8 +429,13 @@ mod tests {
         assert_eq!(check_depth(&deep).unwrap_err().code(), "bad_input");
         deep = json!({"v": nest(MAX_DEPTH - 1)});
         assert!(check_depth(&deep).is_ok());
-        // the depth the api can parse: one wrapper plus MAX_DEPTH containers is inside serde's 128
-        assert!(serde_json::from_str::<Value>(&format!(r#"{{"value":{}}}"#, canonical(&nest(MAX_DEPTH)))).is_ok());
+        // the api reads one wrapper plus MAX_DEPTH containers (past serde's default 128), and the
+        // opener's source bound answers one container past the limit, as the web's readers do
+        let wrapped = format!(r#"{{"value":{}}}"#, canonical(&nest(MAX_DEPTH)));
+        assert!(parse_bounded(wrapped.as_bytes(), MAX_DEPTH + 1).is_ok());
+        assert!(parse_bounded(canonical(&nest(MAX_DEPTH)).as_bytes(), MAX_DEPTH).is_ok());
+        let over = canonical(&nest(MAX_DEPTH + 1));
+        assert_eq!(parse_bounded(over.as_bytes(), MAX_DEPTH).unwrap_err().code(), "bad_input");
     }
 
     #[test]

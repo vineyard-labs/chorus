@@ -1,5 +1,7 @@
 // JSON plaintext is shared by the page and worker. Keep this file independent of the app and wasm.
-export const MAX_DEPTH = 126;
+// §3.4 (D-305): a sealed value nests at most 128 containers, counted on the plaintext's source as
+// core's `parse_bounded` counts them, so a member a later duplicate overwrites counts too.
+export const MAX_DEPTH = 128;
 export const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 export function parseOpenedJson(source: string): unknown {
@@ -29,8 +31,8 @@ export function parseOpenedJson(source: string): unknown {
       }
       case '[':
       case '{':
-        // serde_json starts with a budget of 128 and refuses a container that exhausts it.
-        if (++depth > MAX_DEPTH + 1) throw new SyntaxError('JSON recursion limit');
+        // core counts the source's brackets before serde reads it (`parse_bounded`)
+        if (++depth > MAX_DEPTH) throw new SyntaxError('JSON nests too deep');
         break;
       case ']':
       case '}':

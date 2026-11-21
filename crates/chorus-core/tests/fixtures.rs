@@ -264,7 +264,18 @@ fn call(f: &str, a: &[Value]) -> Result<String, String> {
 }
 
 fn is_json(s: &str) -> Option<Value> {
-    serde_json::from_str(s).ok()
+    unbounded(s).ok()
+}
+
+/// A JSON text read without serde's 128-container recursion limit: a depth vector holds a value
+/// nested exactly as deep as §3.4 allows (128) inside its own file and answer.
+fn unbounded(s: &str) -> serde_json::Result<Value> {
+    use serde::Deserialize;
+    let mut parser = serde_json::Deserializer::from_str(s);
+    parser.disable_recursion_limit();
+    let value = Value::deserialize(&mut parser)?;
+    parser.end()?;
+    Ok(value)
 }
 
 #[test]
@@ -287,7 +298,7 @@ fn fixtures_pass() {
     let mut failures = Vec::new();
     for path in &files {
         let text = std::fs::read_to_string(path).expect("read");
-        let mut case: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let mut case: Value = unbounded(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let f = case["fn"].as_str().unwrap_or_default().to_string();
         if !cfg!(feature = "seal") && SEAL_ONLY.contains(&f.as_str()) {
             continue; // not compiled without the feature: not run, not blessed, not failed

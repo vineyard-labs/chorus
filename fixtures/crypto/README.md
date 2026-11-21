@@ -133,11 +133,11 @@ A key that is not 32 bytes is `bad_length` everywhere a key is an argument, befo
 never as `no_key` or `open_failed`: a held key (`envelope_open_key16`), a wrap key
 (`wrap_unwrap_key16`), `Kmac` (`mac_key16`) and the secret a kid is taken of (`kid_secret_short`).
 
-A sealed value nests at most 126 containers, and every reader answers `bad_input` one past it:
-`envelope_seal_depth_limit` / `envelope_open_depth_limit` are the deepest a compliant writer seals
-(the value is 126 arrays around `null`), and `_depth_over` is 127. The number is 128 (the container
-limit of Rust's JSON parser) less the one wrapper the api entry points put the value in, so this
-check, not the parser, is what answers.
+A sealed value nests at most 128 containers (§3.4, D-305), and every reader answers `bad_input` one
+past it: `envelope_seal_depth_limit` / `envelope_open_depth_limit` are the deepest a compliant writer
+seals (the value is 128 arrays around `null`), and `_depth_over` is 129. Core reads its JSON with its
+own source bound (`envelope::parse_bounded`), not serde's 128-container recursion limit, so the api's
+`{"value": …}` wrapper costs nothing, and the runners read these files without that limit too.
 
 An opened plaintext must be a value core's parser accepts, not only one `JSON.parse` does:
 `envelope_open_bom` (a UTF-8 byte order mark, then `null`), `envelope_open_lone_surrogate` and
@@ -148,8 +148,9 @@ control: an escaped pair is one character and opens. Each is authenticated under
 so only the plaintext bytes differ.
 The duplicate-member vectors check raw tokens before their values are replaced: an overwritten
 lone surrogate or overflowing number is still rejected, and a valid duplicate keeps its last value.
-The `_duplicate_depth_accepted` and `_duplicate_depth_rejected` vectors distinguish the Rust parser's
-127-container source limit from the sealed-value limit of 126 applied to the surviving value.
+The `_duplicate_depth_accepted` and `_duplicate_depth_rejected` vectors pin that the limit counts the
+plaintext's source, overwritten members included: 128 source containers open (the surviving value is
+`{"v":0}`), 129 are `bad_input` even though the deep member is replaced.
 The `_number_rounded_overflow` and `_number_rounded_finite` vectors pin both directions of the
 rounding difference near the largest finite double.
 
