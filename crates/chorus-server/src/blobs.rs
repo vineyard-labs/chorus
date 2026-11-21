@@ -1370,30 +1370,21 @@ fn settle_chunk(s: &AppState, hash: &str, total: u64, matches: bool, account: &s
         conn.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get(0)).map_err(internal)?;
     if !exists {
         let mime = mime.as_deref().unwrap_or("application/octet-stream");
-        if dest.exists() {
-            // destination without a blob row: the crash window after a verified rename. Only the
-            // account that recorded it may finish it (review round 2, Sol-1 / GLM-1).
-            if promotion_owner(&conn, hash)?.as_deref() != Some(account) {
-                return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
-            }
-            discard_part(&conn, hash, account, &part)?;
-        } else {
-            if !begin_promotion(&conn, hash, account, total, mime, now_ms())? {
-                // another account's verified rename owns this hash (in flight, or crashed and waiting to
-                // be recovered): keep our part and let the retry find their blob row and become a holder
-                return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
-            }
-            if let Err(e) = fs::rename(&part, &dest) {
-                conn.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+        if !begin_promotion(&conn, hash, account, total, mime, now_ms())? {
+            // another account's verified rename owns this hash (in flight, or crashed and waiting to
+            // be recovered): keep our part and let the retry find their blob row and become a holder
+            return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
+        }
+        if let Err(e) = fs::rename(&part, &dest) {
+            conn.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+                .map_err(internal)?;
+            if e.kind() == std::io::ErrorKind::NotFound {
+                // a cancelled request or the sweep took it: clear the row and let the client restart
+                conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
                     .map_err(internal)?;
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    // a cancelled request or the sweep took it: clear the row and let the client restart
-                    conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
-                        .map_err(internal)?;
-                    return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
-                }
-                return Err(internal(e));
+                return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
             }
+            return Err(internal(e));
         }
     } else {
         // another account promoted the same bytes while this upload ran: this one is a proof of
