@@ -478,7 +478,7 @@ fn valid_time(time: &str) -> bool {
 }
 
 fn day_number(date: &str) -> Option<i64> {
-    if date.len() != 8 {
+    if date.len() != 8 || !date.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let y: i64 = date[..4].parse().ok()?;
@@ -733,6 +733,30 @@ mod tests {
         assert!(root.join("chorus-20260104-040000-00000001").exists());
         assert_eq!(fs::read(root.join("blobs/keep")).unwrap(), b"immutable");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rotation_ignores_unicode_directory_names_without_panicking() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::offsite::Tree(target.join(format!("backup-rotation-unicode-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+        // "202é010" is 8 UTF-8 bytes (`name.get(7..15)` succeeds), with byte 4 inside 'é'.
+        let unicode_dir = root.0.join("chorus-202\u{00e9}010-040000-00000001");
+        fs::create_dir(&unicode_dir).unwrap();
+        fs::write(unicode_dir.join("manifest.json"), b"{}").unwrap();
+
+        let ordinary = root.0.join("chorus-20260104-040000-00000001");
+        fs::create_dir(&ordinary).unwrap();
+        fs::write(ordinary.join("manifest.json"), b"{}").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.backup.dir = Some(root.0.clone());
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        rotate(&cfg).unwrap();
+        assert!(unicode_dir.exists(), "non-date Unicode directory must be ignored, not deleted or panicked on");
+        assert!(ordinary.exists(), "ordinary snapshot must remain kept");
     }
 
     #[test]
