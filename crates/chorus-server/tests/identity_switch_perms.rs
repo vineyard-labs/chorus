@@ -175,3 +175,46 @@ fn a_dm_thread_whose_parent_is_gone_refuses_speakers() {
         );
     }
 }
+
+/// What `write_denied` answers for `member`'s send, and how many cold resolves it paid.
+fn denied_loads(w: &World, viewer: &str, space: &str, channel: &str, member: &str) -> (Option<String>, u64) {
+    let before = chorus_server::identity_load::loads_on_this_thread();
+    let why = denied(w, viewer, space, channel, member);
+    (why, chorus_server::identity_load::loads_on_this_thread() - before)
+}
+
+/// D3 r3 finding 2: outside a DM the speaker rule is only D-264's, which needs a `chat_exclude:`
+/// pref. With none, the write path answers from one indexed `pref` lookup and never runs the
+/// loader; the answer is the one the full path gives (no exclusion and not a DM: `None`), so the
+/// shortcut changes no decision. A DM, or an account with any exclusion, still pays the resolve.
+#[test]
+fn a_shared_write_without_an_exclusion_skips_the_resolve() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let kai = w.member(&a, "Kai");
+    let june = w.member(&a, "June");
+    let shared = w.space(&a, "shared", "Shared");
+    let room = w.channel(&a, &shared, "text", "room", json!({}));
+    let other = w.channel(&a, &shared, "text", "other", json!({}));
+    // a shared channel whose stored list would be a D-098 limit in a DM has none here (D-155)
+    let listed = w.channel(&a, &shared, "member_dm", "listed", json!({"member_ids": [kai]}));
+    for channel in [&room, &listed] {
+        for member in [&kai, &june] {
+            assert_eq!(denied_loads(&w, &a, &shared, channel, member), (None, 0), "no exclusion: no resolve");
+        }
+    }
+    // a DM's private chat always has a rule to read
+    let (dm_space, _general) = dm(&mut w, &a, &b);
+    let chat = w.private_channel(&a, &dm_space, "Kept", &[kai.as_str()]);
+    assert_eq!(denied_loads(&w, &a, &dm_space, &chat, &kai), (None, 1), "a DM resolves");
+    assert_eq!(denied_loads(&w, &a, &dm_space, &chat, &june).1, 1, "a DM resolves");
+    // an exclusion anywhere turns the resolve on for every non-internal write of this account
+    w.pref(&a, &format!("chat_exclude:{other}"), json!([kai]));
+    assert_eq!(denied_loads(&w, &a, &shared, &room, &kai), (None, 1), "an exclusion elsewhere: resolved, allowed");
+    let (why, loads) = denied_loads(&w, &a, &shared, &other, &kai);
+    assert!(why.is_some() && loads == 1, "the excluded author is refused after one resolve: {why:?} {loads}");
+    // a cleared exclusion is still a row: the conservative reading keeps resolving
+    w.pref(&a, &format!("chat_exclude:{other}"), json!(null));
+    assert_eq!(denied_loads(&w, &a, &shared, &other, &kai), (None, 1), "a cleared exclusion: resolved, allowed");
+}

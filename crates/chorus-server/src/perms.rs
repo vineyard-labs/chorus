@@ -643,10 +643,16 @@ fn private_chat(
         _ => return Ok(None),
     };
     let Some(channel) = channel else { return Ok(None) };
+    // Where a speaker rule can exist at all: a DM (D-098), or any chat while the account has an
+    // exclusion (D-264). Outside a DM with no `chat_exclude:` row, every path below answers `None`
+    // (no exclusion, not a DM; an unreadable chat has no rule to keep), so one indexed `pref` read
+    // answers it without the cold resolve (D3 r3 finding 2). The keys are exactly the ones the
+    // loader turns into `Config.prefs.chat_exclude`, so `ruled` reads the same either way.
+    let ruled = kind == Some("dm") || crate::identity_load::has_exclusions(conn, author)?;
+    if !ruled {
+        return Ok(None);
+    }
     let answer = crate::identity_load::answer(conn, author, crate::now_ms())?;
-    // Where a speaker rule can exist without the resolver's answer: a DM (D-098), or any chat
-    // while the account has an exclusion (D-264). Elsewhere an unreadable chat has no rule to keep.
-    let ruled = kind == Some("dm") || !answer.config.prefs.chat_exclude.is_empty();
     let Some(chat) = answer.chats.get(&channel) else {
         // A channel the projection has not seen yet is left alone, like every other early
         // reference. One whose row exists but which the loader did not load (its space is

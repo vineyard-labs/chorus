@@ -81,8 +81,27 @@ pub fn answer(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Answe
     Ok(Answer { config: loaded.config, chats: loaded.chats, counted: resolution.counted.value().clone() })
 }
 
+thread_local! {
+    static LOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times [`load`] ran on this thread. The write-path tests pin which writes pay a cold
+/// resolve (D3 r3 finding 2); nothing else reads it.
+#[doc(hidden)]
+pub fn loads_on_this_thread() -> u64 {
+    LOADS.with(std::cell::Cell::get)
+}
+
+/// Whether `account` has any `chat_exclude:` pref (cleared ones included: a row with a null value
+/// still counts, which only makes a caller resolve when it need not). One range read of `pref`'s
+/// primary key; the exact keys the loader turns into `Config.prefs.chat_exclude`.
+pub fn has_exclusions(conn: &Connection, account: &str) -> anyhow::Result<bool> {
+    Ok(conn.prepare_cached(HAS_EXCLUSIONS)?.query_row(params![account], |r| r.get(0))?)
+}
+
 /// Build the resolver's inputs for `account` at `at` from today's tables. Read-only.
 pub fn load(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Loaded> {
+    LOADS.with(|n| n.set(n.get() + 1));
     // ── prefs ────────────────────────────────────────────────────────────────
     let mut prefs = Prefs::default();
     let mut member_subsystem = BTreeMap::new();
@@ -319,6 +338,11 @@ const STATES: &str = "SELECT id, deleted_at IS NOT NULL FROM custom_state WHERE 
 /// Keyed `(account_id, device_id, key)`: one account's own preferences.
 const PREFS: &str = "SELECT key, value, hlc FROM pref WHERE account_id = ?1 AND device_id = '' ORDER BY key";
 
+/// The same rows as `PREFS`'s `chat_exclude:` keys: `':'` is followed by `';'` in byte order, so the
+/// range is exactly the prefix, served by the primary key `(account_id, device_id, key)`.
+const HAS_EXCLUSIONS: &str = "SELECT EXISTS (SELECT 1 FROM pref WHERE account_id = ?1 AND device_id = ''
+        AND key >= 'chat_exclude:' AND key < 'chat_exclude;')";
+
 /// The account's own spaces come from `scope_access` (primary key `(account_id, scope)`).
 const CHANNELS: &str = "SELECT c.id, c.kind, s.kind, c.member_ids, c.parent_message_id,
         c.archived_at IS NOT NULL, c.deleted_at IS NOT NULL
@@ -348,6 +372,7 @@ pub const STATEMENTS: &[(&str, &str)] = &[
     ("group members", GROUP_MEMBERS),
     ("states", STATES),
     ("prefs", PREFS),
+    ("has exclusions", HAS_EXCLUSIONS),
     ("channels", CHANNELS),
     ("thread parent", THREAD_PARENT),
     ("legacy front", LEGACY_FRONT),
