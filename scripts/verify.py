@@ -133,12 +133,12 @@ def main():
     quick = '--quick' in sys.argv
     android = '--android' in sys.argv
     stages = set(EVERYTHING)
-    # `--changed REF` and `--changed=REF` are the same thing; the space form used to fall back to
-    # `main` because only the `=` form was read
+    # The bare flag defaults to main. A following option belongs to the gate, not the revision.
     changed = None
     if '--changed' in sys.argv:
         at = sys.argv.index('--changed')
-        if at + 1 < len(sys.argv):
+        changed = '--changed='
+        if at + 1 < len(sys.argv) and not sys.argv[at + 1].startswith('-'):
             changed = '--changed=' + sys.argv[at + 1]
     if changed is None:
         changed = next((a for a in sys.argv if a.startswith('--changed=')), None)
