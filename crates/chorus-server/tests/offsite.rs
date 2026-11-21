@@ -2552,3 +2552,44 @@ async fn corrupted_state_file_is_preserved_by_nightly_check_and_health() {
     assert_eq!(health["last_check_ok"], false);
     assert_eq!(health["last_check_note"], "the offsite state file is unreadable or unrecognized");
 }
+
+#[tokio::test]
+async fn restore_rejects_a_corrupted_final_age_chunk_after_intact_tar_terminator() {
+    let stand = StandIn::start().await;
+    let dir = test_dir("age-tail-auth");
+    let mut cfg = seeded(&dir.0);
+    let identity = dir.0.join("offsite.key");
+    let public = offsite::keygen(&identity).unwrap();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let snapshot = backup::create(&cfg, None).unwrap();
+
+    // Do a normal upload first so we have a valid sidecar template and object key.
+    let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
+
+    // Build an archive with intact files + tar terminator followed by another full 64 KiB age chunk
+    // of zero padding, encrypt it, then corrupt the final age chunk's authentication tag.
+    let set = offsite::set::Set::open(&snapshot).unwrap();
+    let recipient = crypto::recipient(&public).unwrap();
+    let mut ciphertext = Vec::new();
+    let mut tar_bytes = 0u64;
+    crypto::encrypt(&recipient, &mut ciphertext, |out| {
+        tar_bytes = offsite::set::write_tar(&set, out)?;
+        out.write_all(&vec![0u8; 64 * 1024])?;
+        Ok(())
+    })
+    .unwrap();
+    let last = ciphertext.len() - 1;
+    ciphertext[last] ^= 0xff;
+
+    let mut forged_manifest = uploaded.manifest.clone();
+    forged_manifest.tar_bytes = tar_bytes + 64 * 1024;
+    forged_manifest.ciphertext_bytes = ciphertext.len() as u64;
+    forged_manifest.ciphertext_sha256 = offsite::s3::sha256_hex(&ciphertext);
+    stand.put_raw(&uploaded.object, &ciphertext);
+    stand.put_raw(&uploaded.manifest_object, &forged_manifest.to_json().unwrap());
+
+    let into = dir.0.join("restored");
+    let verdict = offsite::restore(&cfg, &identity, &into, Some(&uploaded.object)).await.unwrap();
+    assert!(!verdict.ok, "corrupted final age chunk must fail restore: {}", verdict.paragraph());
+    assert!(!into.exists(), "target must stay absent when age authentication fails on the final chunk");
+}

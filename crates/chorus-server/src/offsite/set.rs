@@ -274,9 +274,24 @@ pub(super) fn read_tar_recording(
     loop {
         let mut block = [0u8; BLOCK];
         if !read_exact(&mut input, &mut block)? {
-            break;
+            anyhow::bail!("the archive ended before its end-of-archive blocks");
         }
         if block.iter().all(|b| *b == 0) {
+            let mut second = [0u8; BLOCK];
+            read_exact_or_fail(&mut input, &mut second)?;
+            ensure!(second.iter().all(|b| *b == 0), "the archive end-of-archive blocks are malformed");
+            // Consume the rest of the stream to authenticated EOF (so age verifies the final chunk
+            // before restore trusts or publishes any extracted file).
+            let mut tail = [0u8; 8 * 1024];
+            loop {
+                let n = input
+                    .read(&mut tail)
+                    .map_err(|_| anyhow::anyhow!("the backup archive stream could not be read or authenticated"))?;
+                if n == 0 {
+                    break;
+                }
+                ensure!(tail[..n].iter().all(|b| *b == 0), "unexpected trailing data after the archive terminator");
+            }
             break;
         }
         let leaf = field(&block[0..100]);
@@ -343,7 +358,9 @@ fn octal(bytes: &[u8]) -> Option<u64> {
 fn read_exact(input: &mut impl Read, block: &mut [u8; BLOCK]) -> anyhow::Result<bool> {
     let mut filled = 0;
     while filled < BLOCK {
-        let n = input.read(&mut block[filled..])?;
+        let n = input
+            .read(&mut block[filled..])
+            .map_err(|_| anyhow::anyhow!("the backup archive stream could not be read or authenticated"))?;
         if n == 0 {
             if filled == 0 {
                 return Ok(false);
@@ -358,7 +375,9 @@ fn read_exact(input: &mut impl Read, block: &mut [u8; BLOCK]) -> anyhow::Result<
 fn read_exact_or_fail(input: &mut impl Read, bytes: &mut [u8]) -> anyhow::Result<()> {
     let mut filled = 0;
     while filled < bytes.len() {
-        let n = input.read(&mut bytes[filled..])?;
+        let n = input
+            .read(&mut bytes[filled..])
+            .map_err(|_| anyhow::anyhow!("the backup archive stream could not be read or authenticated"))?;
         if n == 0 {
             anyhow::bail!("the archive ends in the middle of a file");
         }
@@ -674,5 +693,29 @@ mod tests {
         .unwrap();
         tar.clear();
         assert!(write_tar(&set, &mut tar).is_err());
+    }
+
+    #[test]
+    fn read_tar_requires_two_zero_terminator_blocks_and_clean_eof() {
+        let valid = raw_tar(&[("snapshot/chorus.db", b"db")]);
+        // Truncated before any zero terminator block (clean EOF right after file data).
+        let no_terminator = &valid[..valid.len() - BLOCK * 2];
+        let root = crate::offsite::Tree(temp("tar-term"));
+        let into_a = root.0.join("a");
+        std::fs::create_dir_all(&into_a).unwrap();
+        assert!(read_tar_into(no_terminator, &into_a).is_err(), "EOF without terminator blocks must fail");
+
+        // Only one zero terminator block instead of two.
+        let one_zero = &valid[..valid.len() - BLOCK];
+        let into_b = root.0.join("b");
+        std::fs::create_dir_all(&into_b).unwrap();
+        assert!(read_tar_into(one_zero, &into_b).is_err(), "a single zero block must fail");
+
+        // Trailing non-zero data after the two zero terminator blocks.
+        let mut trailing_junk = valid.clone();
+        trailing_junk.extend_from_slice(b"junk");
+        let into_c = root.0.join("c");
+        std::fs::create_dir_all(&into_c).unwrap();
+        assert!(read_tar_into(&trailing_junk[..], &into_c).is_err(), "trailing non-zero bytes must fail");
     }
 }
