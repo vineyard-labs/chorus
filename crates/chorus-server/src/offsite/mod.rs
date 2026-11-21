@@ -86,13 +86,36 @@ pub struct UploadRecord {
     pub manifest_sha256: String,
 }
 
+/// A version marker for diagnostic text. Older state can carry arbitrary service text. Retain
+/// its routing record and timestamps, while dropping old free-form diagnostic fields on read.
+const DIAGNOSTIC_FORMAT: u8 = 1;
+
+#[derive(Default, Deserialize, Serialize)]
+struct StoredState<T> {
+    #[serde(flatten)]
+    state: T,
+    #[serde(default)]
+    diagnostic_format: u8,
+}
+
 impl State {
     pub fn path(cfg: &Config) -> PathBuf {
         cfg.server.data_dir.join("offsite-state.json")
     }
 
     pub fn read(cfg: &Config) -> State {
-        std::fs::read(Self::path(cfg)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+        let mut stored: StoredState<State> = std::fs::read(Self::path(cfg))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        if stored.diagnostic_format != DIAGNOSTIC_FORMAT {
+            for run in [&mut stored.state.last_success, &mut stored.state.last_failure].into_iter().flatten() {
+                run.object = None;
+                run.reason = None;
+            }
+            stored.state.last_check_note = None;
+        }
+        stored.state
     }
 
     /// Write through a temporary file and rename: a crash mid-write never leaves a broken state.
@@ -111,7 +134,8 @@ impl State {
         let id =
             nightly::EntryId::of_handle(&file).ok_or_else(|| anyhow::anyhow!("cannot identify the new state file"))?;
         let result = (|| -> anyhow::Result<()> {
-            file.write_all(&serde_json::to_vec_pretty(self)?)?;
+            let stored = StoredState { state: self, diagnostic_format: DIAGNOSTIC_FORMAT };
+            file.write_all(&serde_json::to_vec_pretty(&stored)?)?;
             file.sync_all()?;
             ensure!(nightly::EntryId::at(&temporary) == Some(id), "the state temporary file was replaced");
             std::fs::rename(&temporary, &path)?;
@@ -126,7 +150,7 @@ impl State {
     /// Note a success, keeping the failure history (a run after a failure clears nothing but the
     /// "last success" pointer).
     pub fn success(&mut self, at: i64, record: UploadRecord) {
-        self.last_success = Some(LastRun { at, object: Some(record.object.clone()), reason: None });
+        self.last_success = Some(LastRun { at, object: None, reason: None });
         self.last_upload = Some(record);
     }
 
@@ -149,48 +173,28 @@ pub async fn health(cfg: &Config) -> serde_json::Value {
     health_from(cfg, &state)
 }
 
-/// The endpoint as the health answer may show it: scheme, host, port and path only. A URL carrying
-/// userinfo, a query or a fragment is not one this client supports (config validation refuses it),
-/// and whatever it carried is never echoed.
-pub fn public_endpoint(endpoint: &str) -> Option<String> {
-    let url = reqwest::Url::parse(endpoint.trim()).ok()?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return None;
-    }
-    let host = url.host_str()?;
-    let mut out = format!("{}://{host}", url.scheme());
-    if let Some(port) = url.port() {
-        out.push_str(&format!(":{port}"));
-    }
-    let path = url.path().trim_end_matches('/');
-    if !path.is_empty() {
-        out.push_str(path);
-    }
-    Some(out)
-}
-
 /// The health answer from state already read, for a caller on a blocking thread or a test.
 pub fn health_from(cfg: &Config, state: &State) -> serde_json::Value {
     let o = &cfg.offsite;
-    // Only values that are known to be public: an age1 recipient (never a pasted identity, which
-    // would otherwise be echoed in full) and an endpoint without userinfo or a query.
+    // Routing settings can contain accidentally pasted secrets. The recipient is exposed only
+    // after decoding it as an age public key. Synthesize notes from status, including for older
+    // state files whose free-form diagnostics may still carry sensitive text.
     let recipient = crypto::recipient(&o.recipient).ok().map(|recipient| recipient.to_string());
-    let endpoint = public_endpoint(&o.endpoint);
     serde_json::json!({
         "configured": o.configured(),
-        "endpoint": if o.configured() { endpoint } else { None },
-        "bucket": if o.configured() { Some(o.bucket.trim()) } else { None },
-        "prefix": o.prefix.trim_matches('/'),
         "recipient": if o.configured() { recipient } else { None },
         "path_style": o.path_style,
         "part_bytes": o.part_size().min(nightly::MAX_BUFFERED),
         "last_success_at": state.last_success.as_ref().map(|r| r.at),
-        "last_success_object": state.last_success.as_ref().and_then(|r| r.object.clone()),
         "last_failure_at": state.last_failure.as_ref().map(|r| r.at),
-        "last_failure": state.last_failure.as_ref().and_then(|r| r.reason.clone()),
+        "last_failure": state.last_failure.as_ref().map(|_| "an offsite upload failed"),
         "last_check_at": state.last_check_at,
         "last_check_ok": state.last_check_ok,
-        "last_check_note": state.last_check_note,
+        "last_check_note": state.last_check_ok.map(|ok| if ok {
+            "the recorded offsite backup verified"
+        } else {
+            "the recorded offsite backup did not verify"
+        }),
     })
 }
 
@@ -294,6 +298,38 @@ pub fn snapshot_dir(path: &Path) -> anyhow::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_omits_raw_routing_values_and_legacy_diagnostics() {
+        let marker = "synthetic-health-routing-marker";
+        let mut cfg = Config::default();
+        cfg.offsite.endpoint = format!("https://storage.example/{marker}");
+        cfg.offsite.bucket = marker.into();
+        cfg.offsite.prefix = marker.into();
+        cfg.offsite.recipient = crypto::keygen().1;
+        let state = State {
+            last_check_ok: Some(false),
+            last_check_note: Some(marker.into()),
+            last_failure: Some(LastRun { at: 1, object: None, reason: Some(marker.into()) }),
+            last_success: Some(LastRun { at: 2, object: Some(marker.into()), reason: None }),
+            ..State::default()
+        };
+        let health = health_from(&cfg, &state);
+        assert_eq!(health["last_check_ok"], false);
+        assert_eq!(health["last_success_at"], 2);
+        assert!(!health.to_string().contains(marker));
+
+        let root = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = Tree(root.join(format!("offsite-legacy-state-{:016x}", rand::random::<u64>())));
+        std::fs::create_dir(&root.0).unwrap();
+        cfg.server.data_dir = root.0.clone();
+        std::fs::write(State::path(&cfg), serde_json::to_vec(&state).unwrap()).unwrap();
+        let legacy = State::read(&cfg);
+        assert_eq!(legacy.last_check_ok, Some(false));
+        assert_eq!(legacy.last_success.as_ref().unwrap().at, 2);
+        legacy.write(&cfg).unwrap();
+        assert!(!std::fs::read_to_string(State::path(&cfg)).unwrap().contains(marker));
+    }
 
     #[test]
     fn updating_state_never_uses_a_preexisting_temporary_file() {

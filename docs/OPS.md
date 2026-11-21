@@ -243,8 +243,9 @@ peer that trickles a byte at a time cannot hold the backup loop. A failure never
 snapshot: the error is logged without secrets, the last failure is recorded, and the next night
 tries again.
 When `check_days` has passed, the same run downloads the object it recorded uploading (never simply
-the newest object), compares its size and SHA-256 with the manifest beside it **and with the size
-and hash recorded when this server uploaded it**, checks the manifest's recipient and the age
+the newest object), verifies the sidecar digest against the upload record, compares the object's
+size and SHA-256 with the sidecar **and with the size and hash recorded when this server uploaded
+it**, checks the manifest's recipient and the age
 header's `X25519` stanza, and records pass or fail. An object this server never uploaded is never
 reported as verified.
 
@@ -258,8 +259,9 @@ object by it.
 `chorus_offsite_last_success_timestamp`, `chorus_offsite_last_failure_timestamp` (seconds since the
 epoch; 0 = never), `chorus_offsite_check_timestamp` and `chorus_offsite_check_ok` (1 passed, 0
 failed, −1 not run yet). `GET /admin/health` has an `offsite` object with whether it is configured,
-the endpoint, bucket, prefix and recipient, and the last success, failure and check with their
-reasons. The same record lives in `<data_dir>/offsite-state.json`, so a restart does not forget it.
+the public recipient, and the last success, failure, and check status. The server log and
+`<data_dir>/offsite-state.json` also record the failure reason. The state file holds the object
+key the next check needs, so a restart can verify the same upload.
 Nothing in either carries a credential; test `the_last_run_reaches_metrics_and_health_without_the_secret`
 holds that. The check runs only after this server has uploaded once. A failed check sets
 `chorus_offsite_check_ok` to 0 and advances `chorus_offsite_check_timestamp` (so a failure is
@@ -299,9 +301,9 @@ uploads after a day. Some gateways want
 `UNSIGNED-PAYLOAD` for streamed bodies; this client hashes each part instead, which needs no
 special permission.
 
-**When the monthly check fails.** `GET /admin/health` shows `last_check_ok: false` with the reason
-and the object it tried (`last_check_note`); `/metrics` shows `chorus_offsite_check_ok 0` and the
-time of the failure. A failure is retried on the next nightly run, so one bad night heals itself.
+**When the monthly check fails.** `GET /admin/health` shows `last_check_ok: false`.
+`/metrics` shows `chorus_offsite_check_ok 0` and the time of the failure. The server log and
+the state file's `last_check_note` give the failure reason. A failure is retried on the next nightly run, so one bad night heals itself.
 If it persists: (1) list the bucket under the prefix and compare with
 `offsite-state.json`'s `last_upload.object` - a lifecycle rule that expired the object the server
 recorded is the common cause; (2) if the object is gone, the nightly upload replaces it (the local

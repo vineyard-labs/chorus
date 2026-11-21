@@ -24,8 +24,7 @@
 //! decrypts. (D-165 asks the server to "restore and check"; the server holds only the public half, so
 //! the second half is [`restore`], the CLI the owner runs where the key is.)
 //!
-//! Secrets never appear in a message from this module: `S3Error` scrubs them, and the state file's
-//! reason is that error's text.
+//! Remote response text is excluded from diagnostics, including notes persisted to state.
 
 use std::fs::File;
 use std::io::{Seek, Write};
@@ -40,7 +39,7 @@ use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::config::Config;
-use crate::offsite::s3::{S3, hex};
+use crate::offsite::s3::{S3, S3Error, hex};
 use crate::offsite::{Manifest, State, UploadRecord, Uploaded, crypto, object_keys, set};
 
 /// How many jobs have been moved off the async worker (a credential file read, a state read or
@@ -148,10 +147,9 @@ pub struct Check {
 }
 
 impl Check {
-    /// One sentence for the health answer and the log. It uses only what this run measured and the
-    /// object key: nothing quoted from the sidecar reaches persistent diagnostics.
+    /// One sentence for the log and state file, using the measured byte count and digest.
     pub fn summary(&self) -> String {
-        format!("{} is intact: {} bytes, SHA-256 {}", self.object, self.ciphertext_bytes, self.ciphertext_sha256)
+        format!("the recorded backup is intact: {} bytes, SHA-256 {}", self.ciphertext_bytes, self.ciphertext_sha256)
     }
 }
 
@@ -466,15 +464,15 @@ pub async fn check_with_policy(cfg: &Config, object: Option<&str>, policy: Progr
     // size and hash this server wrote prove the bucket still holds *its* backup. Without a key the
     // record decides which object to read - never the bucket's newest listing.
     let record = read_state(cfg).await.last_upload.with_context(|| match object {
-        Some(key) => format!("{key} is not the object this server uploaded: no upload is recorded"),
+        Some(_) => "not the object this server uploaded: no upload is recorded".to_string(),
         None => "this server has not uploaded an offsite backup yet".to_string(),
     })?;
     let key = match object {
         Some(key) => key.to_string(),
         None => record.object.clone(),
     };
-    ensure!(key.ends_with(".age"), "not an offsite backup object: {key}");
-    ensure!(record.object == key, "{key} is not the object this server uploaded (it recorded {})", record.object);
+    ensure!(key.ends_with(".age"), "not an offsite backup object");
+    ensure!(record.object == key, "not the object this server uploaded");
     let manifest_key = format!("{}.json", &key[..key.len() - ".age".len()]);
     let manifest_bytes = client.get_bytes(&manifest_key).await?;
     // Authenticate the sidecar before interpreting it: its exact bytes were hashed at upload, so a
@@ -483,26 +481,25 @@ pub async fn check_with_policy(cfg: &Config, object: Option<&str>, policy: Progr
     // and says so.
     ensure!(
         !record.manifest_sha256.is_empty(),
-        "the upload record predates sidecar digests, so the monthly check cannot verify {key}; \
+        "the upload record predates sidecar digests, so the monthly check cannot verify the recorded backup; \
          the next nightly upload records one"
     );
     let manifest_digest = crate::offsite::s3::sha256_hex(&manifest_bytes);
     ensure!(
         manifest_digest == record.manifest_sha256,
-        "the sidecar of {key} changed since this server wrote it (its SHA-256 differs from the recorded upload)"
+        "the sidecar changed since this server wrote it (its SHA-256 differs from the recorded upload)"
     );
     let manifest = Manifest::from_json(&manifest_bytes)?;
-    ensure!(manifest.object == key, "the sidecar of {key} describes a different object than the one the record names");
-    ensure!(manifest.recipient.trim() == offsite.recipient.trim(), "the sidecar of {key} names a different recipient");
+    ensure!(manifest.object == key, "the sidecar describes a different object than the one the record names");
+    ensure!(manifest.recipient.trim() == offsite.recipient.trim(), "the sidecar names a different recipient");
     // The local record owns the size and the deadline: the remote sidecar may not enlarge either.
     ensure!(
         manifest.ciphertext_bytes == record.bytes,
-        "the sidecar of {key} claims a size the upload record does not (it recorded {} bytes)",
+        "the sidecar claims a size the upload record does not (it recorded {} bytes)",
         record.bytes
     );
 
-    let mut response =
-        client.get(&key).await.with_context(|| format!("reading the recorded object {key}, which the check needs"))?;
+    let mut response = client.get(&key).await.context("reading the recorded backup object")?;
     let mut hasher = Sha256::new();
     let mut head: Vec<u8> = Vec::with_capacity(4096);
     let bytes = stream_object(&mut response, record.bytes, policy, |chunk| {
@@ -1036,7 +1033,6 @@ pub async fn run_nightly(cfg: &Config, snapshot: &Path) {
     match upload(cfg, snapshot).await {
         Ok(uploaded) => {
             tracing::info!(
-                object = %uploaded.object,
                 bytes = uploaded.manifest.ciphertext_bytes,
                 parts = uploaded.manifest.parts,
                 "offsite backup uploaded"
@@ -1053,9 +1049,11 @@ pub async fn run_nightly(cfg: &Config, snapshot: &Path) {
             crate::metrics::get().note_offsite_success(started);
         }
         Err(error) => {
-            let reason = format!("{error:#}");
-            tracing::error!(object = %snapshot.display(), error = %reason, "offsite backup failed; the local backup is kept");
-            state.failure(started, Some(snapshot.display().to_string()), reason);
+            let reason = error
+                .downcast_ref::<S3Error>()
+                .map_or_else(|| "preparing or streaming the local snapshot failed".into(), ToString::to_string);
+            tracing::error!(error = %reason, "offsite backup failed; the local backup is kept");
+            state.failure(started, None, reason);
             crate::metrics::get().note_offsite_failure(started);
         }
     }
@@ -1077,7 +1075,7 @@ pub async fn run_check(cfg: &Config) {
     };
     match check(cfg, Some(&record.object)).await {
         Ok(found) => {
-            tracing::info!(object = %found.object, "offsite check passed: {}", found.summary());
+            tracing::info!("offsite check passed: {}", found.summary());
             state.last_check_at = Some(at);
             state.last_check_ok = Some(true);
             state.last_check_note = Some(found.summary());

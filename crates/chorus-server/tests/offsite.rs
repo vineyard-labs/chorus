@@ -776,7 +776,7 @@ async fn health_never_echoes_a_pasted_identity_or_endpoint_secrets() {
     }
     assert_eq!(answer["configured"], true, "still reported as configured (it is), without the values");
     assert_eq!(answer["recipient"], serde_json::Value::Null, "an unparseable recipient is not echoed");
-    assert_eq!(answer["endpoint"], "https://storage.example/prefix", "the endpoint is sanitized");
+    assert!(answer.get("endpoint").is_none(), "the endpoint is only used for routing");
 }
 
 #[tokio::test]
@@ -2100,7 +2100,7 @@ async fn the_check_verifies_the_recorded_object_not_a_newer_one() {
     let state = offsite::State::read(&cfg);
     assert_eq!(state.last_check_ok, Some(true), "{:?}", state.last_check_note);
     let note = state.last_check_note.clone().unwrap();
-    assert!(note.contains(&record.object), "the check read the recorded object: {note}");
+    assert!(note.contains("the recorded backup is intact"), "{note}");
 
     // An object this server never recorded is never reported as verified, even by an explicit ask.
     let error = offsite::check(&cfg, Some(newer)).await.unwrap_err();
@@ -2145,7 +2145,10 @@ async fn a_removed_recorded_object_fails_the_check_rather_than_verifying_an_olde
         state.last_check_note
     );
     assert!(state.last_check_at.is_none(), "a failed check does not silence the next night");
-    assert!(state.last_check_note.as_deref().unwrap_or_default().contains(&record.object), "{state:?}");
+    assert!(
+        state.last_check_note.as_deref().unwrap_or_default().contains("reading the recorded backup object"),
+        "{state:?}"
+    );
 }
 
 #[derive(Clone, Default)]
@@ -2379,11 +2382,7 @@ async fn the_admin_health_answer_reads_the_offsite_state_off_the_async_worker() 
     drop(conn);
 
     // The state file the answer must reflect; reading it is filesystem work for the async worker.
-    let state = offsite::State {
-        last_check_ok: Some(true),
-        last_check_note: Some("read from the state file".into()),
-        ..offsite::State::default()
-    };
+    let state = offsite::State { last_check_ok: Some(true), last_check_at: Some(42), ..offsite::State::default() };
     state.write(&cfg).unwrap();
 
     let shared = chorus_server::app::Shared::new(db::open(&cfg.db_path()).unwrap(), cfg.clone()).unwrap();
@@ -2397,7 +2396,8 @@ async fn the_admin_health_answer_reads_the_offsite_state_off_the_async_worker() 
     let body: serde_json::Value = response.json().await.unwrap();
     server.abort();
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["offsite"]["last_check_note"], "read from the state file", "the answer read the state: {body}");
+    assert_eq!(body["offsite"]["last_check_at"], 42, "the answer read the state: {body}");
+    assert_eq!(body["offsite"]["last_check_note"], "the recorded offsite backup verified");
     // A dedicated counter: only an offsite health answer bumps it, so a concurrent nightly run
     // cannot make this pass.
     assert!(
