@@ -9,7 +9,8 @@
 //!   account, for a role, or for the role `everyone` (every member of the space). The most
 //!   specific level that says anything about a permission decides: account, then the account's
 //!   role, then `everyone`, then the role's base. At one level, deny beats allow.
-//! - **Every permission needs `view`.** A thread has its parent message's channel's permissions.
+//! - **Every permission needs `view`.** A thread has its root channel's permissions: its parent
+//!   message's channel's, up through every thread above it ([`root_sql`]).
 //! - **Guests.** An account override that allows `view` works for an account that isn't in the
 //!   space at all: that is how one internal channel is shared with a partner. The server grants
 //!   such a guest the space's scope ([`refresh_guest`]) and the sync rule
@@ -100,9 +101,8 @@ fn one_sql(account: &str, channel: &str, perm: &str) -> String {
           FROM channel perm_c JOIN space perm_s ON perm_s.id = perm_c.space_id
           LEFT JOIN space_member perm_sm
             ON perm_sm.space_id = perm_s.id AND perm_sm.account_id = {account} AND perm_sm.is_present
-          WHERE perm_c.id = coalesce((SELECT perm_pm.channel_id FROM channel perm_t
-                                      JOIN message perm_pm ON perm_pm.id = perm_t.parent_message_id
-                                      WHERE perm_t.id = {channel} AND perm_t.kind = 'thread'), {channel})), 0)",
+          WHERE perm_c.id = {root}), 0)",
+        root = root_sql(channel),
         acct_deny = ch("deny", "account", account),
         acct_allow = ch("allow", "account", account),
         sp_acct_deny = sp("deny", "account", account),
@@ -116,6 +116,28 @@ fn one_sql(account: &str, channel: &str, perm: &str) -> String {
         sp_all_deny = sp("deny", "role", "'everyone'"),
         sp_all_allow = sp("allow", "role", "'everyone'"),
         base = base_sql("perm_sm.role", "perm_s.roles", perm),
+    )
+}
+
+/// SQL: the channel whose permissions the channel (an SQL expression) has. A channel that is not
+/// a thread has its own; a thread has its root channel's, however deeply it is nested (D3 r5
+/// Astra 3: following one parent gave a thread under a thread the first thread's own row, losing
+/// the root's overrides). Every hop stays in the thread's space. A chain that never reaches a
+/// non-thread channel (a parent message that is gone, one in another space, a cycle, or deeper
+/// than 32) has no root: NULL, so the permission is refused, as a thread whose parent hasn't
+/// arrived is already hidden (`visibility::visible_channel_sql`).
+fn root_sql(channel: &str) -> String {
+    format!(
+        "(SELECT CASE WHEN coalesce(perm_k.kind, 'text') <> 'thread' THEN perm_k.id ELSE (
+            WITH RECURSIVE perm_up(id, kind, parent, space, depth) AS (
+              SELECT perm_k.id, 'thread', perm_k.parent_message_id, perm_k.space_id, 0
+              UNION ALL
+              SELECT perm_n.id, coalesce(perm_n.kind, 'text'), perm_n.parent_message_id, perm_n.space_id, perm_up.depth + 1
+              FROM perm_up JOIN message perm_m ON perm_m.id = perm_up.parent
+                JOIN channel perm_n ON perm_n.id = perm_m.channel_id
+              WHERE perm_up.kind = 'thread' AND perm_n.space_id = perm_up.space AND perm_up.depth < 32)
+            SELECT perm_up.id FROM perm_up WHERE perm_up.kind <> 'thread' LIMIT 1) END
+          FROM channel perm_k WHERE perm_k.id = {channel})"
     )
 }
 

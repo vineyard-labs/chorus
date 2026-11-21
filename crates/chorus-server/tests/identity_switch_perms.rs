@@ -576,3 +576,60 @@ fn only_the_attribution_a_projector_reads_counts_as_a_speaker() {
     assert_eq!(code, "forbidden", "{why}");
     assert_eq!(w.count("SELECT count(*) FROM message WHERE id = ?1", &[&id]), 0);
 }
+
+/// D3 r5 Astra 3: a thread has its root channel's permissions however deep it is nested. The
+/// permission SQL followed one parent, so a thread under a thread fell back to the first thread's
+/// own row and the root's account deny was lost, both for writing and for who a message there may
+/// notify (the recipient filter uses the same rule).
+#[test]
+fn a_nested_shared_thread_keeps_its_root_channels_denial() {
+    let mut w = World::new();
+    let owner = w.account("system", "owner");
+    let denied_account = w.account("person", "denied");
+    let allowed_account = w.account("person", "allowed");
+    let space = w.space(&owner, "shared", "Shared");
+    w.join(&owner, &space, &denied_account);
+    w.join(&owner, &space, &allowed_account);
+    let speaker = w.member(&owner, "Ivy");
+    let dee = w.member(&denied_account, "Dee");
+    let al = w.member(&allowed_account, "Al");
+    let scope = format!("space:{space}");
+    let root = w.channel(&owner, &space, "text", "root", json!({}));
+    w.op(
+        &owner,
+        "channel.set_permission",
+        &scope,
+        &root,
+        json!({"target_type": "account", "target_id": denied_account, "allow": [], "deny": ["view"]}),
+    );
+    let first = w.say(&owner, &space, &root, &[&speaker], "start");
+    let thread = w.channel(&owner, &space, "thread", "first", json!({"parent_message_id": first}));
+    let second = w.say(&owner, &space, &thread, &[&speaker], "continue");
+    let nested = w.channel(&owner, &space, "thread", "second", json!({"parent_message_id": second}));
+    for channel in [&root, &thread, &nested] {
+        for perm in ["view", "send"] {
+            assert!(!perms::can(&w.c, &denied_account, channel, perm).unwrap(), "{perm} in {channel}: root deny");
+            assert!(perms::can(&w.c, &allowed_account, channel, perm).unwrap(), "{perm} in {channel}: control");
+        }
+    }
+    let why = denied(&w, &denied_account, &space, &nested, &dee);
+    assert!(why.as_deref().is_some_and(|w| w.contains("permission")), "a denied write: {why:?}");
+    assert_eq!(denied(&w, &allowed_account, &space, &nested, &al), None, "the allowed account writes");
+    // a message in the nested thread mentioning both accounts' members notifies only the allowed one
+    let message = w.id();
+    let mut al_mention = World::mention(&al);
+    al_mention["offset"] = json!(5);
+    w.op(
+        &owner,
+        "message.send",
+        &scope,
+        &message,
+        json!({"channel_id": nested, "authors": [speaker], "text": "@Dee @Al",
+               "entities": [World::mention(&dee), al_mention]}),
+    );
+    let total = |w: &World, account: &str| {
+        w.count("SELECT count(*) FROM notification WHERE recipient_account_id = ?1", &[&account.to_string()])
+    };
+    assert_eq!(total(&w, &denied_account), 0, "no notification for the denied account");
+    assert_eq!(w.queued(&allowed_account, "mention").len(), 1, "control: the allowed account is mentioned");
+}
