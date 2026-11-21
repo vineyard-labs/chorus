@@ -213,7 +213,7 @@ pub fn verify_snapshot(snapshot: &Path) -> anyhow::Result<usize> {
     let CheckedBlobs(mut blobs) = manifest.blobs;
     ensure!(manifest.format == 1, "unsupported snapshot manifest format {}", manifest.format);
     let (database_digest, _) = digest(&snapshot.join("chorus.db"))
-        .with_context(|| format!("the snapshot has no chorus.db ({})", snapshot.display()))?;
+        .map_err(|_| anyhow::anyhow!("the snapshot's database could not be read"))?;
     ensure!(
         database_digest == manifest.database_sha256,
         "the snapshot's database does not match its manifest's digest"
@@ -224,24 +224,26 @@ pub fn verify_snapshot(snapshot: &Path) -> anyhow::Result<usize> {
     for blob in &blobs {
         let path = blob_path(&pool, &blob.hash)?;
         let (hash, size) =
-            digest(&path).with_context(|| format!("the snapshot's manifest lists a missing blob: {}", blob.hash))?;
-        ensure!(hash == blob.hash && size == blob.size, "blob {} does not match the snapshot manifest", blob.hash);
+            digest(&path).map_err(|_| anyhow::anyhow!("a blob listed in the snapshot manifest could not be read"))?;
+        ensure!(hash == blob.hash && size == blob.size, "a blob does not match the snapshot manifest");
     }
     // Compare with the database as well as the file contents. Otherwise a manifest with a
     // removed entry could verify an incomplete restore. Both walks are sorted and stream one
     // database row at a time.
     blobs.sort_unstable_by(|a, b| a.hash.cmp(&b.hash));
-    let database = open_immutable_readonly(&snapshot.join("chorus.db"))?;
-    let mut statement = database.prepare("SELECT hash, size FROM blob WHERE is_complete = 1 ORDER BY hash")?;
-    let mut rows = statement.query([])?;
+    let unreadable = |_| anyhow::anyhow!("could not read the restored database's blob inventory");
+    let database = open_immutable_readonly(&snapshot.join("chorus.db")).map_err(unreadable)?;
+    let mut statement =
+        database.prepare("SELECT hash, size FROM blob WHERE is_complete = 1 ORDER BY hash").map_err(unreadable)?;
+    let mut rows = statement.query([]).map_err(unreadable)?;
     let mismatch = "the snapshot manifest's blob inventory differs from the complete blobs in its database";
     for blob in &blobs {
-        let row = rows.next()?.context(mismatch)?;
-        let hash = row.get_ref(0)?.as_str()?;
-        let size = u64::try_from(row.get::<_, i64>(1)?).ok();
+        let row = rows.next().map_err(unreadable)?.context(mismatch)?;
+        let hash = row.get_ref(0).map_err(unreadable)?.as_str().map_err(|_| anyhow::anyhow!("{mismatch}"))?;
+        let size = u64::try_from(row.get::<_, i64>(1).map_err(unreadable)?).ok();
         ensure!(hash == blob.hash && size == Some(blob.size), "{mismatch}");
     }
-    ensure!(rows.next()?.is_none(), "{mismatch}");
+    ensure!(rows.next().map_err(unreadable)?.is_none(), "{mismatch}");
     Ok(blobs.len())
 }
 
@@ -478,6 +480,45 @@ mod tests {
         manifest.blobs.push(BlobEntry { hash, size: contents.len() as u64 });
         fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         assert_eq!(verify_snapshot(&snapshot).unwrap(), 1);
+    }
+
+    #[test]
+    fn verify_snapshot_errors_omit_paths_hashes_and_sqlite_details() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let path_marker = "synthetic-snapshot-path-marker";
+        let root =
+            crate::offsite::Tree(target.join(format!("backup-err-{path_marker}-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+        let snapshot = root.0.join("snapshot");
+        fs::create_dir(&snapshot).unwrap();
+        let missing_db_manifest =
+            Manifest { format: 1, created_at_ms: 0, database_sha256: "0".repeat(64), blobs: Vec::<BlobEntry>::new() };
+        fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&missing_db_manifest).unwrap()).unwrap();
+        let error = format!("{:#}", verify_snapshot(&snapshot).unwrap_err());
+        assert!(!error.contains(path_marker), "{error}");
+
+        let database = snapshot.join("chorus.db");
+        let conn = Connection::open(&database).unwrap();
+        conn.execute_batch("CREATE TABLE other (id INTEGER)").unwrap();
+        drop(conn);
+        let db_digest = digest(&database).unwrap().0;
+        let hash_marker = format!("{}{}", "deadbeef", "0".repeat(56));
+        let missing_blob_manifest = Manifest {
+            format: 1,
+            created_at_ms: 0,
+            database_sha256: db_digest.clone(),
+            blobs: vec![BlobEntry { hash: hash_marker.clone(), size: 4 }],
+        };
+        fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&missing_blob_manifest).unwrap()).unwrap();
+        let error = format!("{:#}", verify_snapshot(&snapshot).unwrap_err());
+        assert!(!error.contains(&hash_marker), "{error}");
+
+        let no_blob_table =
+            Manifest { format: 1, created_at_ms: 0, database_sha256: db_digest, blobs: Vec::<BlobEntry>::new() };
+        fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&no_blob_table).unwrap()).unwrap();
+        let error = format!("{:#}", verify_snapshot(&snapshot).unwrap_err());
+        assert!(!error.contains("no such table"), "{error}");
+        assert_eq!(error, "could not read the restored database's blob inventory");
     }
 
     #[test]

@@ -41,11 +41,10 @@ pub struct Set {
 
 impl Set {
     pub fn open(snapshot: &Path) -> anyhow::Result<Set> {
-        ensure!(snapshot.is_dir(), "the backup snapshot is not a directory: {}", snapshot.display());
-        let bytes = std::fs::read(snapshot.join("manifest.json"))
-            .with_context(|| format!("reading {}", snapshot.join("manifest.json").display()))?;
-        let manifest: LocalManifest =
-            serde_json::from_slice(&bytes).context("the snapshot manifest is not the expected JSON")?;
+        ensure!(snapshot.is_dir(), "the backup snapshot is not a directory");
+        let bytes = std::fs::read(snapshot.join("manifest.json")).context("reading the snapshot manifest")?;
+        let manifest: LocalManifest = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("the snapshot manifest is not the expected JSON"))?;
         ensure!(snapshot.join("chorus.db").is_file(), "the snapshot has no chorus.db");
         let blobs = snapshot.parent().unwrap_or_else(|| Path::new(".")).join("blobs");
         Ok(Set { directory: snapshot.to_path_buf(), manifest, blobs })
@@ -232,7 +231,7 @@ pub(super) fn read_tar_recording(
         let leaf = field(&block[0..100]);
         let prefix = field(&block[345..500]);
         let name = if prefix.is_empty() { leaf } else { format!("{prefix}/{leaf}") };
-        ensure!(allowed_name(&name), "a tar entry has a name this restore does not accept: {name:?}");
+        ensure!(allowed_name(&name), "a tar entry has a name this restore does not accept");
         ensure!(seen.insert(name.clone()), "a tar entry is a duplicate: {name}");
         let size = octal(&block[124..136]).context("a tar entry has a bad size")?;
         let kind = block[156];
@@ -321,6 +320,30 @@ mod tests {
     fn temp(name: &str) -> PathBuf {
         let root = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         root.join(format!("offsite-set-{name}-{:016x}", rand::random::<u64>()))
+    }
+
+    #[test]
+    fn set_and_tar_errors_omit_paths_json_and_untrusted_entry_names() {
+        let marker = "synthetic-set-tar-marker";
+        let root = crate::offsite::Tree(temp(&format!("err-{marker}")));
+        let missing_dir_err = format!("{:#}", Set::open(&root.0).err().unwrap());
+        assert!(!missing_dir_err.contains(marker), "{missing_dir_err}");
+
+        std::fs::create_dir(&root.0).unwrap();
+        let missing_manifest_err = format!("{:#}", Set::open(&root.0).err().unwrap());
+        assert!(!missing_manifest_err.contains(marker), "{missing_manifest_err}");
+
+        std::fs::write(root.0.join("manifest.json"), format!("{{\"bad\":\"{marker}\"}}")).unwrap();
+        let bad_json_err = format!("{:#}", Set::open(&root.0).err().unwrap());
+        assert!(!bad_json_err.contains(marker), "{bad_json_err}");
+        assert_eq!(bad_json_err, "the snapshot manifest is not the expected JSON");
+
+        let tar = raw_tar(&[(&format!("../{marker}"), b"payload")]);
+        let into = root.0.join("into");
+        std::fs::create_dir(&into).unwrap();
+        let tar_err = format!("{:#}", read_tar_into(&tar[..], &into).unwrap_err());
+        assert!(!tar_err.contains(marker), "{tar_err}");
+        assert_eq!(tar_err, "a tar entry has a name this restore does not accept");
     }
 
     #[test]

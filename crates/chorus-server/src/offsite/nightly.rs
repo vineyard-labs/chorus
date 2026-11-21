@@ -979,10 +979,13 @@ fn restore_file(
     let database = snapshot.join("chorus.db");
     ensure!(database.is_file(), "the archive has no snapshot/chorus.db");
     let conn = crate::backup::open_immutable_readonly(&database).context("opening the restored database read-only")?;
-    let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-    ensure!(integrity == "ok", "the restored database's integrity_check says {integrity}");
-    let max_seq: i64 = conn.query_row("SELECT coalesce(max(seq),0) FROM op", [], |r| r.get(0))?;
-    let op_count: i64 = conn.query_row("SELECT count(*) FROM op", [], |r| r.get(0))?;
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .map_err(|_| anyhow::anyhow!("could not check restored database integrity"))?;
+    ensure!(integrity == "ok", "the restored database failed its integrity check");
+    let (max_seq, op_count): (i64, i64) = conn
+        .query_row("SELECT coalesce(max(seq),0), count(*) FROM op", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|_| anyhow::anyhow!("could not read the restored database's operation counts"))?;
     lines.push(format!("integrity_check ok, {op_count} ops (max seq {max_seq})"));
     ensure!(
         max_seq == manifest.max_seq && op_count == manifest.op_count,
@@ -1392,6 +1395,66 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(EntryId::at(&destination), Some(original));
         assert!(stage.is_dir());
+    }
+
+    #[test]
+    fn restore_database_errors_omit_sqlite_and_integrity_details() {
+        let root = super::super::Tree(temp("restore-db-err"));
+        let source = root.0.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let db_path = source.join("chorus.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE blob (hash TEXT UNIQUE, size INTEGER, is_complete INTEGER)").unwrap();
+        drop(conn);
+        let db_bytes = std::fs::read(&db_path).unwrap();
+        let db_sha = crate::offsite::s3::sha256_hex(&db_bytes);
+        let inner = serde_json::json!({
+            "format": 1,
+            "created_at_ms": 0,
+            "database_sha256": db_sha,
+            "blobs": [],
+        });
+        std::fs::write(source.join("manifest.json"), serde_json::to_vec(&inner).unwrap()).unwrap();
+
+        let (identity_text, public) = crypto::keygen();
+        let identity = crypto::identity(&identity_text).unwrap();
+        let recipient = crypto::recipient(&public).unwrap();
+        let set = set::Set::open(&source).unwrap();
+        let mut scratch = Scratch::acquire(&root.0, std::ffi::OsStr::new("scratch")).unwrap();
+        let mut ciphertext = create_private_file(&scratch.path.join(CIPHERTEXT)).unwrap();
+        scratch.ciphertext_created(&ciphertext);
+        crypto::encrypt(&recipient, &mut ciphertext, |out| {
+            set::write_tar(&set, out)?;
+            Ok(())
+        })
+        .unwrap();
+        ciphertext.seek(std::io::SeekFrom::Start(0)).unwrap();
+
+        let stage = scratch.create_tree().unwrap();
+        let manifest = Manifest {
+            format: 1,
+            backup_id: "test".into(),
+            server_id: "server".into(),
+            created_at_ms: 0,
+            recipient: public,
+            database_bytes: db_bytes.len() as u64,
+            blob_bytes: 0,
+            tar_bytes: 0,
+            ciphertext_bytes: 0,
+            ciphertext_sha256: String::new(),
+            schema_version: 1,
+            epoch: 1,
+            max_seq: 0,
+            op_count: 0,
+            server_version: "0".into(),
+            parts: 1,
+            uploaded_at_ms: 0,
+            object: "test.age".into(),
+        };
+        let mut lines = Vec::new();
+        let error = format!("{:#}", restore_file(&identity, ciphertext, &stage, &manifest, &mut lines, &mut scratch).unwrap_err());
+        assert!(!error.contains("no such table"), "{error}");
+        assert_eq!(error, "could not read the restored database's operation counts");
     }
 
     #[test]

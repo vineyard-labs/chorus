@@ -51,10 +51,10 @@ pub fn encrypt(
 
 /// Decrypt `input` (an age stream) into `out` with one identity.
 pub fn decrypt(identity: &age::x25519::Identity, input: &mut dyn Read, out: &mut dyn Write) -> anyhow::Result<u64> {
-    let decryptor = age::Decryptor::new(input).context("this is not an age file")?;
+    let decryptor = age::Decryptor::new(input).map_err(|_| anyhow::anyhow!("this is not an age file"))?;
     let mut reader = decryptor
         .decrypt(std::iter::once(identity as &dyn age::Identity))
-        .context("this identity cannot open the backup")?;
+        .map_err(|_| anyhow::anyhow!("this identity cannot open the backup"))?;
     Ok(std::io::copy(&mut reader, out)?)
 }
 
@@ -63,10 +63,10 @@ pub fn decrypt_reader<'a>(
     identity: &'a age::x25519::Identity,
     input: Box<dyn Read + 'a>,
 ) -> anyhow::Result<Box<dyn Read + 'a>> {
-    let decryptor = age::Decryptor::new(input).context("this is not an age file")?;
+    let decryptor = age::Decryptor::new(input).map_err(|_| anyhow::anyhow!("this is not an age file"))?;
     let reader = decryptor
         .decrypt(std::iter::once(identity as &dyn age::Identity))
-        .context("this identity cannot open the backup")?;
+        .map_err(|_| anyhow::anyhow!("this identity cannot open the backup"))?;
     Ok(Box::new(reader))
 }
 
@@ -253,6 +253,38 @@ mod tests {
         let metadata = file.metadata().unwrap();
         assert_eq!(metadata.len(), 0, "inspect the handle before the first write");
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn decrypt_errors_omit_underlying_age_details() {
+        let (secret, public) = keygen();
+        let (other, _) = keygen();
+        let secret = identity(&secret).unwrap();
+        let other = identity(&other).unwrap();
+        let recipient = recipient(&public).unwrap();
+        let mut ciphertext = Vec::new();
+        encrypt(&recipient, &mut ciphertext, |out| {
+            out.write_all(b"payload")?;
+            Ok(())
+        })
+        .unwrap();
+
+        let mut out = Vec::new();
+        let bad_header = format!("{:#}", decrypt(&secret, &mut &b"not-an-age-header"[..], &mut out).unwrap_err());
+        assert_eq!(bad_header, "this is not an age file");
+        let bad_stream = match decrypt_reader(&secret, Box::new(&b"not-an-age-header"[..])) {
+            Ok(_) => panic!("non-age bytes should fail"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert_eq!(bad_stream, "this is not an age file");
+
+        let wrong_key = format!("{:#}", decrypt(&other, &mut &ciphertext[..], &mut out).unwrap_err());
+        assert_eq!(wrong_key, "this identity cannot open the backup");
+        let wrong_stream = match decrypt_reader(&other, Box::new(ciphertext.as_slice())) {
+            Ok(_) => panic!("wrong key should fail"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert_eq!(wrong_stream, "this identity cannot open the backup");
     }
 
     #[test]
