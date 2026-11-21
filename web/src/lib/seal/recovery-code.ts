@@ -79,6 +79,12 @@ export async function decodeRecoveryCode(typed: string): Promise<Bytes> {
   }
   // the checksum's four bits are the last four of the twelfth word
   const digest = await sha256(secret);
-  if (digest[0] >> 4 !== (indices[RECOVERY_WORDS - 1] & 0xf)) throw new SealError('typo');
+  if (digest[0] >> 4 !== (indices[RECOVERY_WORDS - 1] & 0xf)) {
+    // a code that fails its checksum is not handed back, so its secret is cleared here (lbf4 H3)
+    secret.fill(0);
+    digest.fill(0);
+    throw new SealError('typo');
+  }
+  digest.fill(0);
   return secret;
 }

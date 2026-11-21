@@ -10,7 +10,7 @@
 // Nothing here keeps a key: the caller passes the key it holds (32 raw bytes for a MAC's key, the
 // PKCS#8 of a signing key for a signature), and the module derives what it needs per call.
 
-import { b64, checkText, concat, concatAll, fromUtf8, lp, lpText, ls, u16be, u32be, u8, unb64, unb64Len, utf8 } from './bytes';
+import { b64, checkText, clearBytes, concat, concatAll, fromUtf8, lp, lpText, ls, u16be, u32be, u8, unb64, unb64Len, utf8 } from './bytes';
 import type { Bytes } from './bytes';
 import {
   canonicalSpki,
@@ -282,7 +282,13 @@ function sealSigText(deviceId: string, sealSpki: Bytes): string {
 
 /** The tag of a statement under an HMAC key, 43 characters. */
 async function tagOf(key: Bytes, statement: Bytes): Promise<string> {
-  return b64(await hmacSha256(await importHmacKey(key), statement));
+  // `key` is always this module's own buffer (a decoded `Kmac` or an HKDF output): cleared once
+  // WebCrypto has imported it (lbf4 H3)
+  try {
+    return b64(await hmacSha256(await importHmacKey(key), statement));
+  } finally {
+    key.fill(0);
+  }
 }
 
 /**
@@ -293,7 +299,33 @@ async function tagOf(key: Bytes, statement: Bytes): Promise<string> {
 async function checkTag(statement: Bytes, key: () => Promise<Bytes>, tagB64: string): Promise<boolean> {
   // a tag is judged by its text's length before its alphabet, as core's `unb64_arr` (lbf4 H1)
   const tag = unb64Len(tagB64, 32);
-  return macMatches(await importHmacKey(await key()), statement, tag);
+  let secret: Bytes | undefined;
+  try {
+    secret = await key();
+    return await macMatches(await importHmacKey(secret), statement, tag);
+  } finally {
+    clearBytes(secret, tag);
+  }
+}
+
+/** `HKDF(L, "chorus/v1/link")` from a Link secret's text; the decoded secret is cleared. */
+async function linkKey(text: string): Promise<Bytes> {
+  const secret = linkSecretOf(text);
+  try {
+    return await hkdf(secret, 'chorus/v1/link');
+  } finally {
+    secret.fill(0);
+  }
+}
+
+/** A signing key from a PKCS#8's text; the decoded private key is cleared once imported. */
+async function signingKeyOf(text: string): Promise<CryptoKey> {
+  const pkcs8 = unb64(text);
+  try {
+    return await importSigningPrivate(pkcs8);
+  } finally {
+    pkcs8.fill(0);
+  }
 }
 
 /** A 32-byte `Kmac` argument, `bad_length` otherwise (not a shorter secret). */
@@ -352,7 +384,7 @@ export async function sealRootSig(
 ): Promise<{ statement: string; sig: string }> {
   const { purpose, e } = signerPurpose(o.signer, o.epoch);
   const statement = sigStatement(purpose, o.account, e, rootFields(o));
-  const key = await importSigningPrivate(unb64(o.signing_pkcs8));
+  const key = await signingKeyOf(o.signing_pkcs8);
   return { statement: b64(statement), sig: b64(await signWith(key, statement)) };
 }
 
@@ -433,7 +465,7 @@ export async function sealLinked(o: {
   link_secret: string;
 }): Promise<string> {
   const statement = linkedStatement(o);
-  return tagOf(await hkdf(linkSecretOf(o.link_secret), 'chorus/v1/link'), statement);
+  return tagOf(await linkKey(o.link_secret), statement);
 }
 
 /** `seal_linked_check`: whether that Link secret made the tag. */
@@ -445,7 +477,7 @@ export async function sealLinkedCheck(o: {
   tag: string;
 }): Promise<boolean> {
   const statement = linkedStatement(o);
-  return checkTag(statement, async () => hkdf(linkSecretOf(o.link_secret), 'chorus/v1/link'), o.tag);
+  return checkTag(statement, () => linkKey(o.link_secret), o.tag);
 }
 
 /** `seal_seal_sig_input`: the text the device key signs (§4.1). */
@@ -460,7 +492,7 @@ export async function sealSealSig(o: {
   device_pkcs8: string;
 }): Promise<{ statement: string; sig: string }> {
   const statement = sealSigInput(o);
-  const key = await importSigningPrivate(unb64(o.device_pkcs8));
+  const key = await signingKeyOf(o.device_pkcs8);
   return { statement, sig: b64(await signWith(key, utf8(statement))) };
 }
 
@@ -639,7 +671,11 @@ export async function sealApproveCodeDecode(typed: string): Promise<string> {
 /** `Ka = HKDF(a, "chorus/v1/approve")` (§4.9), where `a` is the code's 10 bytes. */
 async function approveKey(a: string): Promise<Bytes> {
   const code = unb64Len(a, 10);
-  return hkdf(code, 'chorus/v1/approve');
+  try {
+    return await hkdf(code, 'chorus/v1/approve');
+  } finally {
+    code.fill(0);
+  }
 }
 
 /** The `approve` statement (§4.9). */
