@@ -7,7 +7,7 @@
 // vectors `envelope_check_version_2p53`/`_2p64`/`_fraction` pin the same rule from the outside.
 
 import { beforeAll, describe, expect, it } from 'vitest';
-import { open, parseEnvelope, sealMulti } from './envelope';
+import { open, parseEnvelope, seal, sealMulti } from './envelope';
 import type { Audience } from './envelope';
 import { SealError } from './errors';
 import { importSecret } from './keys';
@@ -157,5 +157,15 @@ describe('sealMulti seals to the recipients and content it was called with (F2-A
     bytes.fill(0x21);
     const envelope = await pending;
     expect(await open({ envelope, keys: [a], ad: new TextEncoder().encode('chorus-seal/1 custom test') })).toBe('ad');
+  });
+
+  it('serialises the nonce it encrypted under in a single-key envelope', async () => {
+    // AES-GCM captures the nonce when encryption starts; the envelope's `n` is written afterwards
+    const bytes = nonce();
+    const pending = seal({ key: a, nonce: bytes, ad, value: 'one key' });
+    bytes.fill(0xb2);
+    const envelope = await pending;
+    expect(envelope.n).toBe('oaGhoaGhoaGhoaGh');
+    expect(await open({ envelope, keys: [a], ad })).toBe('one key');
   });
 });

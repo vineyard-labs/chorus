@@ -316,6 +316,19 @@ describe('device keys', () => {
     expect(again).not.toEqual(wrapped);
   });
 
+  it('carries the nonce it was given, not a later reuse of its buffer (F2-A2)', async () => {
+    const recipient = await generateExchangeKey();
+    const secret = new Uint8Array(32).fill(0x33);
+    const bytes = new Uint8Array(12).fill(0xb1);
+    const pending = eciesWrap({ recipient: recipient.spki, nonce: bytes, secret, what: 'device:d1', to: 'key:abc', context: ad });
+    bytes.fill(0xb2);
+    const wrapped = await pending;
+    // E (65) then the nonce the ciphertext was made with, so the wrap opens
+    expect(wrapped.slice(65, 77)).toEqual(new Uint8Array(12).fill(0xb1));
+    const opened = await eciesUnwrapKey({ key: recipient, wrapped, what: 'device:d1', to: 'key:abc', context: ad });
+    expect(opened.kid).toBe(await kidOf(secret));
+  });
+
   it('survives a clone of the exchange key handle', async () => {
     const key = await generateExchangeKey();
     const cloned = structuredClone(key);

@@ -144,6 +144,19 @@ describe('a handle is opaque: only this module makes one', () => {
   });
 });
 
+describe('a symmetric wrap carries the nonce it encrypted under (F2-A2)', () => {
+  it('writes the nonce it was given as the prefix, not a later reuse of its buffer', async () => {
+    const key = await importSecret(raw());
+    const bytes = new Uint8Array(12).fill(0xb1);
+    const pending = wrapWith(key.wrap, bytes, plain, 'what', 'to:key', ad);
+    bytes.fill(0xb2);
+    const wrapped = await pending;
+    // the prefix is the nonce the ciphertext was made with, and the wrap opens under it
+    expect(wrapped.slice(0, 12)).toEqual(new Uint8Array(12).fill(0xb1));
+    expect(await unwrapWith(key.wrap, wrapped, 'what', 'to:key', ad)).toEqual(plain);
+  });
+});
+
 describe('HMAC keys are Kmac: a real 32-byte signing key', () => {
   it('refuses a 16-byte, empty or non-HMAC key as bad_length, and anything else as bad_key', async () => {
     for (const length of [0, 16, 31, 33]) {

@@ -11,7 +11,7 @@
 // Key material never leaves this module as text except where the API returns it on purpose (a key
 // id, a wrap, a MAC, a signature). Nothing logs a key, a nonce or a plaintext.
 
-import { b64, bytesEqual, concat, lp, lpText, sha256, u32be, utf8 } from './bytes';
+import { b64, bytesEqual, concat, copy, lp, lpText, sha256, u32be, utf8 } from './bytes';
 import type { Bytes } from './bytes';
 import { SealError } from './errors';
 import { isAesKey, isHandleOf, keyOf } from './handles';
@@ -147,13 +147,11 @@ export async function wrapWith(
   to: string,
   context: Bytes,
 ): Promise<Bytes> {
-  nonce12(nonce);
+  // one copy for the cipher and the prefix (F2-A2): the prefix is written after the await, and the
+  // caller may have reused its buffer by then
+  const iv = copy(nonce12(nonce));
   const key = handleKey(handle, ['wrap'], 'encrypt');
-  // the frame repeats the nonce after the ciphertext completes, so it must be this call's own copy:
-  // a caller reusing its buffer in between would get a wrap that cannot be opened (F4 A2)
-  const iv = owned(nonce);
-  const ad = wrapAd(what, to, context);
-  return concat(iv, await gcmSeal(key, iv, secret, ad));
+  return concat(iv, await gcmSeal(key, iv, secret, wrapAd(what, to, context)));
 }
 
 /** The secret of a symmetric wrap, as bytes: the caller decides what to do with it (§4.9). */

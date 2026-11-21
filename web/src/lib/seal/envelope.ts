@@ -163,7 +163,10 @@ export interface SealInput {
 export async function seal(input: SealInput): Promise<EnvelopeK> {
   // the key is the tuple importSecret issued (B1), read before the first await
   const key = heldKey(input.key);
-  return sealCanonical(key, owned(nonce12(input.nonce)), input.ad, canonicalBytes(input.value));
+  // copies are what both the cipher and the serialised `n` use (F2-A2): AES-GCM captures the nonce
+  // when encryption starts, so a caller that reuses its buffer while the seal is pending would
+  // otherwise get an envelope naming a nonce its ciphertext was not made with
+  return sealCanonical(key, copy(nonce12(input.nonce)), copy(input.ad), canonicalBytes(input.value));
 }
 
 /** Seal already validated canonical JSON bytes under a held key. */
