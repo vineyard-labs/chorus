@@ -151,7 +151,10 @@ your members" (finding 6). Held, each because the fix would widen a resolver ans
 The server loader returns `ChatPolicy` to both switched sites. `Kept` distinguishes open,
 non-empty member membership and closed. `Speakers` distinguishes open, a non-empty exclusion set,
 a non-empty allowlist and closed. An unattributed send, forward or reaction needs an open speaker
-policy. An edit with no attribution fields can preserve the existing speakers of a live message.
+policy. An edit is judged by the attribution the message has after it: what it names, and the
+stored `message_author`/segment speakers for what it leaves out, so a text-only edit is refused when
+the stored speakers may no longer speak there (Opus r5 M2). Attribution is read per op kind exactly
+as each projector reads it (Astra r5 2).
 The notification queue checks closure for every recipient, including the author of an internal
 message. Its title uses the first kept member. An inline reply suggestion requires an allowed speaker.
 

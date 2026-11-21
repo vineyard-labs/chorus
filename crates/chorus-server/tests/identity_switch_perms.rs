@@ -717,3 +717,51 @@ fn a_closed_chat_is_read_only_for_everyone_with_its_reason() {
         }
     }
 }
+
+/// D3 r5 Opus M2: a text-only edit keeps the message's stored attribution, so it puts new words
+/// under whoever the message is by. Those members must still be allowed to speak in the chat: an
+/// edit of Kai's message in a room Kai is excluded from (D-264), or of June's in a chat re-kept to
+/// Kai alone (D-098), would otherwise show new words under a member the chat refuses.
+#[test]
+fn a_body_edit_cannot_put_words_under_a_refused_member() {
+    // D-264: a shared room with Kai excluded after Kai wrote there
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let kai = w.member(&a, "Kai");
+    let june = w.member(&a, "June");
+    let space = w.space(&a, "shared", "Shared");
+    let room = w.channel(&a, &space, "text", "room", json!({}));
+    let by_kai = w.say(&a, &space, &room, &[&kai], "kai's words");
+    let by_june = w.say(&a, &space, &room, &[&june], "june's words");
+    w.pref(&a, &format!("chat_exclude:{room}"), json!([kai]));
+    let scope = format!("space:{space}");
+    let body = |message: &str| json!({"message_id": message, "text": "new words", "entities": []});
+    let why = w.refused(&a, "message.edit", &scope, &by_kai, body(&by_kai));
+    assert!(why.contains(EXCLUDED), "D-264: new words under excluded Kai: {why}");
+    assert_eq!(stored(&w, &by_kai).0, "kai's words");
+    w.op(&a, "message.edit", &scope, &by_june, body(&by_june));
+    assert_eq!(stored(&w, &by_june).0, "new words", "control: June may still fix her typo");
+
+    // D-098: a DM chat re-kept from [Kai, June] to [Kai]
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let (space, _general) = dm(&mut w, &a, &b);
+    let kai = w.member(&a, "Kai");
+    let june = w.member(&a, "June");
+    let chat = w.private_channel(&a, &space, "Kept", &[&kai, &june]);
+    let by_kai = w.say(&a, &space, &chat, &[&kai], "kai's words");
+    let by_june = w.say(&a, &space, &chat, &[&june], "june's words");
+    let scope = format!("space:{space}");
+    w.op(&a, "channel.set", &scope, &chat, json!({"member_ids": [kai]}));
+    let why = w.refused(&a, "message.edit", &scope, &by_june, body(&by_june));
+    assert!(why.contains(KEPT), "D-098: new words under June in Kai's chat: {why}");
+    assert_eq!(stored(&w, &by_june).0, "june's words");
+    w.op(&a, "message.edit", &scope, &by_kai, body(&by_kai));
+    assert_eq!(stored(&w, &by_kai).0, "new words", "control: Kai may still edit Kai's message");
+    // a segment-only edit keeps the stored authors too: Kai's segment can't keep June's name on top
+    let segments = json!({"message_id": by_june, "text": "new words", "entities": [],
+        "segments": [{"offset": 0, "length": 9, "authors": [kai]}]});
+    let why = w.refused(&a, "message.edit", &scope, &by_june, segments);
+    assert!(why.contains(KEPT), "the stored authors [June] are still the message's: {why}");
+}

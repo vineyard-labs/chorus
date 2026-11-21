@@ -631,12 +631,9 @@ fn private_chat(
             .query_row([&channel], |r| r.get(0))?;
         return Ok(exists.then(|| refusal(dm)));
     }
-    let units = attribution(o);
+    let units = attribution(conn, o)?;
     let allowed = if units.is_empty() {
-        // Text-only edits preserve attribution. An explicit empty author or segment list is a
-        // change of attribution, just like an unattributed send or reaction.
-        (k == "message.edit" && p.get("authors").is_none() && p.get("segments").is_none())
-            || policy.speakers.allows(None)
+        policy.speakers.allows(None)
     } else {
         units.iter().all(|unit| match unit.as_slice() {
             [] => policy.speakers.allows(None),
@@ -654,23 +651,62 @@ fn private_chat(
 /// - A reaction (the `reaction` set's key): its `member_id`.
 ///
 /// A field the projector ignores is never read, so it can't turn a refusal into an acceptance.
-/// An edit names only what it changes: an empty answer there means it leaves attribution as it is.
-fn attribution(o: &Op) -> Vec<Vec<String>> {
+///
+/// An edit is judged by the attribution the message has after it (D3 r5 Opus M2): the projector
+/// folds the edit over the stored fields, so what the edit leaves out keeps the stored message's
+/// attribution (`message_author`, and its segments' `message_segment_author`), and a text-only
+/// edit puts its new words under exactly those members. An edit naming new `authors` but no
+/// `segments` is judged with the stored segments' speakers too: they may keep attributing text.
+fn attribution(conn: &Connection, o: &Op) -> rusqlite::Result<Vec<Vec<String>>> {
     let p = &o.payload;
-    match o.kind.as_str() {
-        "message.send" | "message.forward" | "message.edit" => {
-            let mut units = Vec::new();
-            if o.kind != "message.edit" || p.get("authors").is_some() {
-                units.push(string_list(p.get("authors")));
-            }
+    Ok(match o.kind.as_str() {
+        "message.send" | "message.forward" => {
+            let mut units = vec![string_list(p.get("authors"))];
             for segment in p.get("segments").and_then(Value::as_array).into_iter().flatten() {
                 units.push(string_list(segment.get("authors")));
             }
             units
         }
+        "message.edit" => {
+            let id = message_target(o).unwrap_or_default();
+            let mut units = vec![match p.get("authors") {
+                Some(authors) => string_list(Some(authors)),
+                None => conn
+                    .prepare_cached("SELECT member_id FROM message_author WHERE message_id = ?1 ORDER BY position")?
+                    .query_map([id], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?,
+            }];
+            match p.get("segments") {
+                Some(segments) => {
+                    for segment in segments.as_array().into_iter().flatten() {
+                        units.push(string_list(segment.get("authors")));
+                    }
+                }
+                None => {
+                    let mut st = conn.prepare_cached(
+                        "SELECT s.idx, sa.member_id FROM message_segment s
+                           LEFT JOIN message_segment_author sa ON sa.message_id = s.message_id AND sa.idx = s.idx
+                         WHERE s.message_id = ?1 ORDER BY s.idx, sa.position",
+                    )?;
+                    let rows = st.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)))?;
+                    let mut last = None;
+                    for row in rows {
+                        let (idx, member) = row?;
+                        if last != Some(idx) {
+                            units.push(Vec::new());
+                            last = Some(idx);
+                        }
+                        if let (Some(unit), Some(member)) = (units.last_mut(), member) {
+                            unit.push(member);
+                        }
+                    }
+                }
+            }
+            units
+        }
         "reaction.add" | "reaction.remove" => vec![str_of(p, "member_id").map(str::to_string).into_iter().collect()],
         _ => Vec::new(),
-    }
+    })
 }
 
 /// The chat a speaking write (`message.send`/`forward`/`edit`, `reaction.*`) goes into: the send's
