@@ -6,7 +6,7 @@
 //! | stored `member_ids` that is not a list refuses every speaker | UI11b / §1.2: malformed is never unrestricted, and the resolver fails closed |
 //! | an archived or deleted DM chat refuses its speakers | §2 `CurrentView`/stage 4: a chat with the channel's flags is hidden, so nobody speaks |
 //! | an exclusion refuses the excluded author in a DM | D-264 / §5.7: exclusions are hard outside our own space |
-//! | an exclusion refuses the excluded author in a shared space | D-264: the explicit exclusion rule is our `chat_exclude:` pref, whichever non-internal space |
+//! | an exclusion refuses the excluded author in a shared space | D-264: the explicit exclusion rule is our `chat_exclude:` pref, whichever non-internal space (with its own refusal text: a shared room is not a private chat) |
 //!
 //! Each of these answered "allowed" before the switch (the old code kept the malformed chat
 //! unrestricted, ignored the channel flags, and never looked at `chat_exclude:`); the tests would
@@ -23,6 +23,7 @@ use common::identity::{World, dm};
 use serde_json::json;
 
 const KEPT: &str = "this private chat is kept to some of your members";
+const EXCLUDED: &str = "this chat is closed to some of your members";
 
 fn send_op(space: &str, channel: &str, member: &str, at: i64) -> Op {
     Op {
@@ -118,7 +119,11 @@ fn a_shared_chat_exclusion_refuses_the_excluded_author() {
     let room = w.channel(&a, &shared, "text", "room", json!({}));
     w.pref(&a, &format!("chat_exclude:{room}"), json!([kai]));
     let why = denied(&w, &a, &shared, &room, &kai);
-    assert!(why.as_deref().is_some_and(|w| w.contains(KEPT)), "D-264 in a shared space: {why:?}");
+    // D3 r3 finding 6: a shared room is not a private chat, so D-098's sentence would be false here
+    assert!(
+        why.as_deref().is_some_and(|w| w.contains(EXCLUDED) && !w.contains(KEPT)),
+        "D-264 in a shared space: {why:?}"
+    );
     assert!(denied(&w, &a, &shared, &room, &june).is_none(), "D-264: everyone else of ours may still speak");
 }
 

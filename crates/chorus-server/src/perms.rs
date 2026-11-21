@@ -683,7 +683,7 @@ fn private_chat(
         let exists: bool = conn
             .prepare_cached("SELECT EXISTS (SELECT 1 FROM channel WHERE id = ?1)")?
             .query_row([&channel], |r| r.get(0))?;
-        return Ok((exists && ruled).then(closed));
+        return Ok((exists && ruled).then(|| refusal(kind == Some("dm"))));
     };
     let resolved = if chat.kind == chorus_core::identity::access::ChannelKind::Thread {
         match chat.thread_parent_channel.as_ref().and_then(|parent| answer.chats.get(parent)) {
@@ -693,7 +693,7 @@ fn private_chat(
             // `may_speak` is false, so the write path refuses. Legacy allowed this (its coalesce
             // fell back to the thread's own, empty list); the notification path already said
             // `Closed`.
-            None => return Ok(ruled.then(closed)),
+            None => return Ok(ruled.then(|| refusal(kind == Some("dm")))),
         }
     } else {
         chat
@@ -732,12 +732,19 @@ fn private_chat(
             chorus_core::identity::access::may_speak(&answer.config, &answer.counted, &answer.chats, &channel, m)
         }
     };
-    Ok((!speakers.iter().all(|s| may_speak(s))).then(closed))
+    Ok((!speakers.iter().all(|s| may_speak(s))).then(|| refusal(dm)))
 }
 
-/// D-098's refusal: the chat is kept to some of the author's members, or cannot be read at all.
-fn closed() -> String {
-    "this private chat is kept to some of your members: only they can speak here".into()
+/// The refusal text. In a DM it is D-098's (§5.7 reuses it for an exclusion there): the chat is
+/// kept to some of the author's members, or cannot be read at all. Outside a DM the only speaker
+/// rule is D-264's exclusion, and a shared room is not a private chat, so D-098's sentence would be
+/// false there (D3 r3 finding 6).
+fn refusal(dm: bool) -> String {
+    if dm {
+        "this private chat is kept to some of your members: only they can speak here".into()
+    } else {
+        "this chat is closed to some of your members: they can't speak here".into()
+    }
 }
 
 /// What `o` refers to in a space other than `space` ("channel" or "message"), if anything.

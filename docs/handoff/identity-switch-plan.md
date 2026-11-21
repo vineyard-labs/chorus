@@ -116,6 +116,36 @@ whose answer needs a time-dependent reading cannot be switched yet:
   query.** Those rules are pinned by Rust unit tests only (`lineage.rs`, `notify.rs`, the
   composition defaults); adding runner vectors and query kinds is remaining fixture work.
 
+## Round-three re-review (opus, 2026-11-21): fixed and held
+
+Fixed at the switched sites (rows 1 and 2): a chat the loader did not load, or a thread with no
+resolvable parent, is refused on the write path (finding 1); a shared write with no `chat_exclude:`
+row skips the resolve (finding 2); a chat an exclusion hides queues no notification (finding 3);
+an unreadable `member_ids` in a shared space closes no notification and refuses only the excluded
+(finding 4); a shared-space exclusion has its own refusal text, "this chat is closed to some of
+your members" (finding 6). Held, each because the fix would widen a resolver answer:
+
+- **Finding 4, core half — HELD.** Stage 4's `may_speak` stays fail-closed for a malformed list in
+  any space, a shared one included. The Astra-10 fixture (`fixtures/identity/access/private_chats.json`,
+  "a thread with a malformed list is hidden even under a visible parent", a shared-space thread)
+  pins `may_speak = false` as the cross-language contract, and clients read it. Only the server
+  write site reads D-155 there, and it does so only for a chat whose sole problem is the unreadable
+  list. Making core's `determined` space-aware (`malformed && limits`) changes that fixture and
+  widens what clients allow, so it needs the reviewer's or owner's call, not this lane's.
+- **Finding 5a, `inseparable` ignores priority — HELD.** `inseparable_classes` unions every row
+  whose merged effects say `inseparable: true` (`expand.rs`, `edges`), without §5.3 step 4's
+  per-pair priority, so a higher-priority `inseparable: false` does not separate the pair. The only
+  consumer is `access::exclusions`, where a larger class excludes more members, so today's error
+  narrows. Resolving it through `resolve_claims` would shrink some exclusions, which widens, and
+  the loader supplies no relation rows yet (record side, I1/I4). This lands with the I4 relation
+  records and their fixture.
+- **Finding 5b, a non-directional `reciprocal` row never stands alone — HELD.** `reciprocal_kept`
+  short-circuits on `row.symmetric` only. A non-directional, non-symmetric row lists both
+  directions itself, yet it is dropped unless another row of the same unit exists. Self-completing
+  it (`symmetric || !directional`) would grant effects that are refused today, which widens, and no
+  template is reciprocal and no relation row is loaded. Fix it with I4, with a fixture naming the
+  unit rule.
+
 ## What batch 1 does not do
 
 - No `identity_cache`; the hot sites (#6-#9) stay on the SQL path.
