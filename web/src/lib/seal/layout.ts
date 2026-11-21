@@ -10,7 +10,7 @@
 
 import { loadCore } from '../core';
 import * as wasm from '../core/pkg/chorus_wasm.js';
-import { checkText } from './bytes';
+import { checkText, u32be } from './bytes';
 import type { EnvelopeCheck } from './envelope';
 import { toSealError } from './errors';
 
@@ -91,6 +91,7 @@ export async function sealMacStatement(purpose: string, account: string, fieldsB
 export async function sealSigStatement(purpose: string, account: string, e: number, fieldsB64: string): Promise<string> {
   checkText(purpose);
   checkText(account);
+  u32be(e);
   return call(() => wasm.sealSigStatement(purpose, account, e, fieldsB64), json<string>);
 }
 

@@ -8,7 +8,10 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { loadCore } from '../core';
+import { b64, unb64 } from './bytes';
+import { sigStatement } from './crypto';
 import { SealError } from './errors';
+import { sealSigStatement as publicSigStatement } from './index';
 import {
   sealFingerprint,
   sealLinkedStatement,
@@ -23,6 +26,18 @@ import {
 
 beforeAll(async () => {
   await loadCore(readFileSync(fileURLToPath(new URL('../core/pkg/chorus_wasm_bg.wasm', import.meta.url))));
+});
+
+describe('public signature statement epoch', () => {
+  it.each([1.5, 0x1_0000_0000, 0x1_0000_0001])('refuses %s before wasm coerces it to u32', async (epoch) => {
+    expect(await codeOf(() => publicSigStatement('root-self', 'acc_vayne', epoch, ''))).toBe('bad_input');
+  });
+
+  it('encodes the maximum u32 exactly', async () => {
+    const fields = 'AQ';
+    const expected = b64(sigStatement('root-self', 'acc_vayne', 0xffff_ffff, unb64(fields)));
+    await expect(publicSigStatement('root-self', 'acc_vayne', 0xffff_ffff, fields)).resolves.toBe(expected);
+  });
 });
 
 /** The code the call refused with; fails the test if it did not refuse. */
