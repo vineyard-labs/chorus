@@ -2755,3 +2755,13 @@ the measurements of both kept-seed shapes under the machine-wide lock.
   connection and listener, retries with the opposite choice answer 204 with the original time and
   choice, and each device's renewal learns exactly those) - it passes on the previous code too, as
   D-352's storage was already durable.
+- A spool is counted until its delivery ends (review round 2, Sol-9). The round-3 gauge fix released
+  `chorus_catchup_spooled_files`/`_bytes` as delivery began, but a slow socket keeps the spool's
+  handle - and its unlinked file's disk bytes - open for as long as the delivery waits, so both
+  gauges read zero while the disk was still in use. `Prefix::deliver` now reads through a second
+  handle (`try_clone`) and keeps the prefix alive until the future ends; its `Drop` releases the
+  gauges once, whether the delivery finished, failed or was cancelled. Test:
+  `app::paged::tests::a_spool_is_counted_while_the_sink_is_blocked` (a sink that never takes a
+  frame parks the delivery; the gauges still show the spool; cancelling gives both back; on the
+  previous code they read `(0, 0)` while it waited). The two gauge tests take turns on a lock, as
+  the gauges are process-wide.

@@ -101,10 +101,10 @@ impl Prefix {
         Ok(())
     }
 
-    /// Release this prefix's spool accounting: its file and exactly the bytes added for it. Called
-    /// before the file is taken (delivery and the test reader) and on drop, so a delivered prefix
-    /// gives the gauges back and a discarded one never subtracts bytes it did not add (review of the
-    /// D1 range, round 3).
+    /// Release this prefix's spool accounting: its file and exactly the bytes added for it. Called on
+    /// drop - after a delivery ends (sent, failed or cancelled) or for a discarded prefix - and by the
+    /// test reader before it takes the file, so the gauges are given back once and a discarded
+    /// prefix never subtracts bytes it did not add (review of the D1 range, round 3).
     fn release_spool(&mut self) {
         if self.file.is_some() {
             SPOOLED_FILES.fetch_sub(1, Relaxed);
@@ -136,9 +136,12 @@ impl Prefix {
     {
         use futures_util::SinkExt;
         use tokio::io::AsyncReadExt;
-        self.release_spool();
-        if let Some(file) = self.file.take() {
-            let mut file = tokio::fs::File::from_std(file);
+        // The spool stays counted until its handle closes: a slow socket can hold this delivery - and
+        // the file's disk bytes - for minutes, and the gauges must show that (review round 2, Sol-9).
+        // `self` lives until this future ends, delivered, failed or cancelled, and its drop releases
+        // the gauges; the reader is a second handle on the same file.
+        if let Some(file) = &self.file {
+            let mut file = tokio::fs::File::from_std(file.try_clone().map_err(|_| ())?);
             for _ in 0..self.records {
                 let length = file.read_u64_le().await.map_err(|_| ())?;
                 let mut bytes = vec![0; usize::try_from(length).map_err(|_| ())?];
@@ -546,8 +549,13 @@ mod tests {
     /// The spooled gauges follow the spool's real life (review of the D1 range, round 3): a
     /// delivered prefix gives back its file and bytes, and dropping one before delivery never
     /// subtracts bytes it did not add (which wrapped `chorus_catchup_spooled_bytes` to ~u64::MAX).
+    /// The spool gauges are process-wide and the tests run in parallel: the two that compare them with
+    /// a baseline take turns.
+    static GAUGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn the_spooled_gauges_are_released() {
+        let _gauges = GAUGES.lock().await;
         use std::pin::Pin;
         use std::task::{Context, Poll};
 
@@ -591,6 +599,57 @@ mod tests {
         assert_eq!(spooled().0, before.0 + 1);
         drop(discarded);
         assert_eq!(spooled(), before, "a discarded spool releases exactly what it added, never underflows");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sol-9 (review round 2): a spool keeps its file handle and its bytes on the disk until its
+    /// delivery ends, so the gauges must count it until then - not from the moment delivery starts. A
+    /// socket that stops reading parks the delivery; the gauges still show the spool; cancelling the
+    /// delivery gives both back.
+    #[tokio::test]
+    async fn a_spool_is_counted_while_the_sink_is_blocked() {
+        let _gauges = GAUGES.lock().await;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        /// A socket that never takes another frame.
+        struct Blocked;
+        impl futures_util::Sink<Message> for Blocked {
+            type Error = ();
+            fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                Poll::Pending
+            }
+            fn start_send(self: Pin<&mut Self>, _: Message) -> Result<(), ()> {
+                Ok(())
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("chorus-spool-blocked-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let frame = || Frame::Scope { add: vec!["x".repeat(40_000)], remove: Vec::new() };
+        let before = spooled();
+        let mut prefix = Prefix::new();
+        prefix.push(&dir, frame()).unwrap();
+        prefix.push(&dir, frame()).unwrap();
+        prefix.rewind().unwrap();
+        let counted = spooled();
+        assert_eq!(counted.0, before.0 + 1);
+
+        let mut sink = Blocked;
+        {
+            let delivery = prefix.deliver(&mut sink);
+            tokio::pin!(delivery);
+            let parked = tokio::time::timeout(std::time::Duration::from_millis(200), delivery.as_mut()).await;
+            assert!(parked.is_err(), "the delivery waits on the socket");
+            assert_eq!(spooled(), counted, "while it waits, its file and bytes are still counted");
+        }
+        assert_eq!(spooled(), before, "a cancelled delivery gives both back");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
