@@ -148,6 +148,10 @@ control: an escaped pair is one character and opens. Each is authenticated under
 so only the plaintext bytes differ.
 The duplicate-member vectors check raw tokens before their values are replaced: an overwritten
 lone surrogate or overflowing number is still rejected, and a valid duplicate keeps its last value.
+The `_duplicate_depth_accepted` and `_duplicate_depth_rejected` vectors distinguish the Rust parser's
+127-container source limit from the sealed-value limit of 126 applied to the surviving value.
+The `_number_rounded_overflow` and `_number_rounded_finite` vectors pin both directions of the
+rounding difference near the largest finite double.
 
 `kid_public_off_curve` is the one rule for a public key that is not a point: `kid(Q)` is a hash of
 the canonical 91 bytes, so the encoding has a kid (`FhPubfxu6YoU7IG0Hq45pQ`, computed with node's

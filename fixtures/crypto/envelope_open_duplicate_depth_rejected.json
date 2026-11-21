@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMSBwbGFpbnRleHQgdGVzdA\",\"envelope\":{\"$s\":1,\"c\":\"p9e-ZoHU_oezZqiZd47pHVvG84ZODJPgDs0UGoRQoZV3NKUN-MJUSC3VJ4K9xqw8zYX9bSKQ2NZnDQI8EwbzhWeipKqCGJq0oe3vRfZ_J27amjxI8600dXD4gC3QzTFvsFmJBZi2_eVklSr_eWeuFVDZ9OTSfwhaD9rnxPrPk_f-p_mzdHLpwl9rIlBpft9088jtMuwrWqIlrVQAfUzSe9mpZMBnT3gjtPqvwRZ8nnwoa1lxMA_WpMTrGctVGvK_ni--bDTyYv-P24LtFqSu9Mz1J-9DUN5oH82Ih6HMhzWcANNQv-lyxHi0JMid1PcBBOa297JUM5cZPNwaPYvLo0H8KfU1wP_OOCrwcLzooMg0DrqFnYqzlpU5fekjR2jI\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"w8PDw8PDw8PDw8PD\"},\"keys\":[\"ERERERERERERERERERERERERERERERERERERERERERE\"]}"
+  ],
+  "description": "serde_json rejects 128 source containers even when the member would be overwritten",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_open"
+}
