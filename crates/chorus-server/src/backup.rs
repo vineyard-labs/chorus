@@ -14,17 +14,17 @@ use sha2::{Digest, Sha256};
 use crate::{config::Config, db, now_ms, project};
 
 #[derive(Debug, Serialize, Deserialize)]
-struct BlobEntry {
-    hash: String,
-    size: u64,
+pub(crate) struct BlobEntry {
+    pub(crate) hash: String,
+    pub(crate) size: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct Manifest<B = Vec<BlobEntry>> {
-    format: u32,
-    created_at_ms: i64,
-    database_sha256: String,
-    blobs: B,
+pub(crate) struct Manifest<B = Vec<BlobEntry>> {
+    pub(crate) format: u32,
+    pub(crate) created_at_ms: i64,
+    pub(crate) database_sha256: String,
+    pub(crate) blobs: B,
 }
 
 fn digest(path: &Path) -> anyhow::Result<(String, u64)> {
@@ -127,8 +127,14 @@ pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
     Ok(snapshot)
 }
 
-const MAX_INNER_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_INNER_MANIFEST_BLOBS: usize = 500_000;
+pub(crate) const MAX_INNER_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_INNER_MANIFEST_BLOBS: usize = 500_000;
+
+pub(crate) struct BoundedManifest {
+    pub(crate) manifest: Manifest,
+    pub(crate) bytes: u64,
+    pub(crate) sha256: String,
+}
 
 #[derive(Deserialize)]
 struct CheckedBlobs(#[serde(deserialize_with = "read_checked_blobs")] Vec<BlobEntry>);
@@ -156,14 +162,54 @@ fn read_checked_blobs<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Ve
     decoder.deserialize_seq(BlobVisitor)
 }
 
-fn read_inner_manifest(snapshot: &Path) -> anyhow::Result<Manifest<CheckedBlobs>> {
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+    bytes: u64,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.bytes += n as u64;
+        }
+        Ok(n)
+    }
+}
+
+pub(crate) fn read_bounded_manifest(snapshot: &Path) -> anyhow::Result<BoundedManifest> {
     let file = File::open(snapshot.join("manifest.json")).context("the snapshot has no manifest.json")?;
     let oversize = "the snapshot manifest exceeds the byte limit";
     ensure!(file.metadata()?.len() <= MAX_INNER_MANIFEST_BYTES, "{oversize}");
-    let mut reader = std::io::BufReader::new(file).take(MAX_INNER_MANIFEST_BYTES + 1);
-    let result = serde_json::from_reader(&mut reader);
-    ensure!(reader.limit() > 0, "{oversize}");
-    result.map_err(|_| anyhow::anyhow!("the snapshot's manifest is not the expected JSON"))
+    let mut reader = HashingReader {
+        inner: std::io::BufReader::new(file).take(MAX_INNER_MANIFEST_BYTES + 1),
+        hasher: Sha256::new(),
+        bytes: 0,
+    };
+    let parsed: Result<Manifest<CheckedBlobs>, _> = serde_json::from_reader(&mut reader);
+    // Drain any remaining bytes up to the cap so the byte count and digest cover the whole file.
+    let mut sink = [0u8; 8 * 1024];
+    while reader.bytes <= MAX_INNER_MANIFEST_BYTES {
+        if reader.read(&mut sink)? == 0 {
+            break;
+        }
+    }
+    ensure!(reader.bytes <= MAX_INNER_MANIFEST_BYTES, "{oversize}");
+    let manifest = parsed.map_err(|_| anyhow::anyhow!("the snapshot manifest is not the expected JSON"))?;
+    ensure!(manifest.format == 1, "unsupported snapshot manifest format");
+    let sha256 = format!("{:x}", reader.hasher.finalize());
+    Ok(BoundedManifest {
+        manifest: Manifest {
+            format: manifest.format,
+            created_at_ms: manifest.created_at_ms,
+            database_sha256: manifest.database_sha256,
+            blobs: manifest.blobs.0,
+        },
+        bytes: reader.bytes,
+        sha256,
+    })
 }
 
 /// Open a standalone snapshot database strictly read-only without creating `-wal` or `-shm`
@@ -209,9 +255,8 @@ pub(crate) fn open_immutable_readonly(path: &Path) -> rusqlite::Result<Connectio
 /// this before it publishes anything, so a restore that "verifies" cannot contain a snapshot the
 /// ordinary restore would then reject.
 pub fn verify_snapshot(snapshot: &Path) -> anyhow::Result<usize> {
-    let manifest = read_inner_manifest(snapshot)?;
-    let CheckedBlobs(mut blobs) = manifest.blobs;
-    ensure!(manifest.format == 1, "unsupported snapshot manifest format {}", manifest.format);
+    let manifest = read_bounded_manifest(snapshot)?.manifest;
+    let mut blobs = manifest.blobs;
     let (database_digest, _) = digest(&snapshot.join("chorus.db"))
         .map_err(|_| anyhow::anyhow!("the snapshot's database could not be read"))?;
     ensure!(
@@ -296,8 +341,7 @@ pub fn restore(from: &Path, into: &Path) -> anyhow::Result<()> {
     let staging = parent.join(format!("chorus-restore-{:08x}", rand::random::<u32>()));
     fs::create_dir(&staging)?;
     let result = (|| -> anyhow::Result<()> {
-        let manifest: Manifest = serde_json::from_slice(&fs::read(from.join("manifest.json"))?)?;
-        ensure!(manifest.format == 1, "unsupported backup manifest format");
+        let manifest = read_bounded_manifest(from)?.manifest;
         let source_db = from.join("chorus.db");
         ensure!(digest(&source_db)?.0 == manifest.database_sha256, "database checksum mismatch");
         let database = staging.join("chorus.db");

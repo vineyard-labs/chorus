@@ -2406,3 +2406,37 @@ async fn the_admin_health_answer_reads_the_offsite_state_off_the_async_worker() 
         offsite::health_jobs() - before
     );
 }
+
+#[tokio::test]
+async fn an_oversized_manifest_cannot_upload_or_become_the_last_successful_backup() {
+    let stand = StandIn::start().await;
+    let dir = test_dir("oversized-manifest-upload");
+    let mut cfg = seeded(&dir.0);
+    let (_, public) = crypto::keygen();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let snapshot = backup::create(&cfg, None).unwrap();
+
+    // Pad the valid manifest with trailing spaces just past the 64 MiB restore limit.
+    let manifest_path = snapshot.join("manifest.json");
+    let mut file = std::fs::OpenOptions::new().append(true).open(&manifest_path).unwrap();
+    let current = file.metadata().unwrap().len();
+    let pad_bytes = (64 * 1024 * 1024 + 1) - current;
+    let chunk = vec![b' '; 64 * 1024];
+    let mut left = pad_bytes;
+    while left > 0 {
+        let n = (left as usize).min(chunk.len());
+        std::io::Write::write_all(&mut file, &chunk[..n]).unwrap();
+        left -= n as u64;
+    }
+    file.sync_all().unwrap();
+    drop(file);
+
+    assert!(offsite::upload(&cfg, &snapshot).await.is_err(), "upload must reject an over-limit manifest");
+    offsite::run_nightly(&cfg, &snapshot).await;
+    assert!(stand.keys().is_empty(), "nothing should be uploaded: {:?}", stand.keys());
+    let state = offsite::State::read(&cfg);
+    assert!(state.last_upload.is_none(), "over-limit snapshot must not become last_upload");
+    assert!(state.last_success.is_none(), "over-limit snapshot must not become last_success");
+    assert!(state.last_failure.is_some(), "the nightly failure should be recorded");
+    assert!(offsite::check(&cfg, None).await.is_err(), "monthly check must not succeed");
+}

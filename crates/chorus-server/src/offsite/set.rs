@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, ensure};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 const BLOCK: usize = 512;
 
@@ -37,17 +38,34 @@ pub struct Set {
     pub manifest: LocalManifest,
     /// The shared blob pool (`<backup.dir>/blobs`), a sibling of the snapshot.
     pub blobs: PathBuf,
+    /// Exact byte length and SHA-256 of the validated `manifest.json` bytes that must be packed.
+    manifest_bytes: u64,
+    manifest_sha256: String,
 }
 
 impl Set {
     pub fn open(snapshot: &Path) -> anyhow::Result<Set> {
         ensure!(snapshot.is_dir(), "the backup snapshot is not a directory");
-        let bytes = std::fs::read(snapshot.join("manifest.json")).context("reading the snapshot manifest")?;
-        let manifest: LocalManifest = serde_json::from_slice(&bytes)
-            .map_err(|_| anyhow::anyhow!("the snapshot manifest is not the expected JSON"))?;
+        let bounded = crate::backup::read_bounded_manifest(snapshot)?;
+        let manifest = LocalManifest {
+            created_at_ms: bounded.manifest.created_at_ms,
+            database_sha256: bounded.manifest.database_sha256,
+            blobs: bounded
+                .manifest
+                .blobs
+                .into_iter()
+                .map(|blob| LocalBlob { hash: blob.hash, size: blob.size })
+                .collect(),
+        };
         ensure!(snapshot.join("chorus.db").is_file(), "the snapshot has no chorus.db");
         let blobs = snapshot.parent().unwrap_or_else(|| Path::new(".")).join("blobs");
-        Ok(Set { directory: snapshot.to_path_buf(), manifest, blobs })
+        Ok(Set {
+            directory: snapshot.to_path_buf(),
+            manifest,
+            blobs,
+            manifest_bytes: bounded.bytes,
+            manifest_sha256: bounded.sha256,
+        })
     }
 
     /// The snapshot's own id: the random suffix of `chorus-YYYYMMDD-HHMMSS-xxxxxxxx`.
@@ -96,13 +114,46 @@ impl Set {
 /// Write the set as a tar stream; returns the number of bytes written. Walks the set with
 /// [`Set::entries`], so one blob is opened and copied at a time.
 pub fn write_tar(set: &Set, out: &mut dyn Write) -> anyhow::Result<u64> {
+    struct HashingWriter<'a> {
+        inner: &'a mut dyn Write,
+        hasher: Sha256,
+    }
+    impl Write for HashingWriter<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = self.inner.write(buf)?;
+            self.hasher.update(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
     let mut written = 0u64;
     for entry in set.entries() {
         let (name, path, size) = entry?;
+        if name == "snapshot/manifest.json" {
+            ensure!(
+                size <= crate::backup::MAX_INNER_MANIFEST_BYTES && size == set.manifest_bytes,
+                "the snapshot manifest changed before it was packed"
+            );
+        }
         written += header(out, &name, size)?;
         let mut file = File::open(&path).with_context(|| format!("reading {}", path.display()))?;
-        let copied = std::io::copy(&mut file, out)?;
-        ensure!(copied == size, "{} changed size while it was being backed up", path.display());
+        let copied = if name == "snapshot/manifest.json" {
+            let mut hashed = HashingWriter { inner: out, hasher: Sha256::new() };
+            let copied = std::io::copy(&mut file, &mut hashed)?;
+            let digest = format!("{:x}", hashed.hasher.finalize());
+            ensure!(
+                copied == set.manifest_bytes && digest == set.manifest_sha256,
+                "the snapshot manifest changed while it was being backed up"
+            );
+            copied
+        } else {
+            let copied = std::io::copy(&mut file, out)?;
+            ensure!(copied == size, "{} changed size while it was being backed up", path.display());
+            copied
+        };
         written += copied;
         written += pad(out, copied)?;
     }
@@ -234,6 +285,9 @@ pub(super) fn read_tar_recording(
         ensure!(allowed_name(&name), "a tar entry has a name this restore does not accept");
         ensure!(seen.insert(name.clone()), "a tar entry is a duplicate: {name}");
         let size = octal(&block[124..136]).context("a tar entry has a bad size")?;
+        if name == "snapshot/manifest.json" {
+            ensure!(size <= crate::backup::MAX_INNER_MANIFEST_BYTES, "the snapshot manifest exceeds the byte limit");
+        }
         let kind = block[156];
         ensure!(kind == b'0' || kind == 0, "a tar entry is not a regular file: {name}");
         let relative = Path::new(&name);
@@ -354,7 +408,13 @@ mod tests {
             u64::MAX
         ))
         .unwrap();
-        let set = Set { directory, manifest, blobs: PathBuf::new() };
+        let set = Set {
+            directory,
+            manifest,
+            blobs: PathBuf::new(),
+            manifest_bytes: 0,
+            manifest_sha256: String::new(),
+        };
         assert!(set.totals().is_err());
     }
 
@@ -573,5 +633,46 @@ mod tests {
         let set = Set::open(&snapshot).unwrap();
         assert_eq!(set.manifest.blobs.len(), 100_000);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn read_tar_refuses_an_oversized_manifest_header_before_writing_to_disk() {
+        let root = crate::offsite::Tree(temp("oversized-tar-manifest"));
+        let into = root.0.join("into");
+        std::fs::create_dir_all(&into).unwrap();
+        let header = raw_header("snapshot/manifest.json", 64 * 1024 * 1024 + 1);
+        let error = read_tar_into(&header[..], &into).unwrap_err();
+        assert!(format!("{error:#}").contains("manifest exceeds the byte limit"), "{error:#}");
+        assert!(!into.join("snapshot/manifest.json").exists(), "oversized manifest must not be written to disk");
+    }
+
+    #[test]
+    fn write_tar_refuses_manifest_that_changed_after_open() {
+        let root = crate::offsite::Tree(temp("manifest-changed"));
+        let snapshot = root.0.join("chorus-20261117-040000-00c0ffee");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("chorus.db"), b"db").unwrap();
+        let manifest_path = snapshot.join("manifest.json");
+        std::fs::write(
+            &manifest_path,
+            "{\"format\":1,\"created_at_ms\":0,\"database_sha256\":\"x\",\"blobs\":[]}",
+        )
+        .unwrap();
+        let set = Set::open(&snapshot).unwrap();
+        // Same length, different content, then different length: both must be rejected.
+        std::fs::write(
+            &manifest_path,
+            "{\"format\":2,\"created_at_ms\":0,\"database_sha256\":\"x\",\"blobs\":[]}",
+        )
+        .unwrap();
+        let mut tar = Vec::new();
+        assert!(write_tar(&set, &mut tar).is_err());
+        std::fs::write(
+            &manifest_path,
+            "{\"format\":1,\"created_at_ms\":0,\"database_sha256\":\"x\",\"blobs\":[]}   ",
+        )
+        .unwrap();
+        tar.clear();
+        assert!(write_tar(&set, &mut tar).is_err());
     }
 }
