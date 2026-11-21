@@ -37,6 +37,17 @@ fn python() -> String {
 }
 
 /// The script's answer: `{"files": {name: expected}, "ecdsa_only": [name], "fns": [fn]}`.
+/// A vector file read without serde's 128-container recursion limit: the depth vectors hold a value
+/// nested exactly as deep as §3.4 allows (128) one container inside their own file.
+fn read_case(text: &str) -> serde_json::Result<Value> {
+    use serde::Deserialize;
+    let mut parser = serde_json::Deserializer::from_str(text);
+    parser.disable_recursion_limit();
+    let value = Value::deserialize(&mut parser)?;
+    parser.end()?;
+    Ok(value)
+}
+
 fn anchor() -> Value {
     let out = Command::new(python()).arg(script()).output().expect("run the stage 1 anchor");
     assert!(
@@ -55,7 +66,7 @@ fn the_anchor_outside_the_crate_agrees_with_every_stage_1_vector() {
 
     for (name, want) in files {
         let text = std::fs::read_to_string(fixtures().join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let case: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let case: Value = read_case(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
         let have = &case["expect"];
         match want {
             // a signature's vector: the anchor computes the statement, the device adds the rest
@@ -85,7 +96,7 @@ fn every_stage_1_vector_is_one_the_anchor_covers() {
             continue;
         }
         let text = std::fs::read_to_string(&path).expect("read");
-        let case: Value = serde_json::from_str(&text).expect("json");
+        let case: Value = read_case(&text).expect("json");
         let Some(fn_name) = case["fn"].as_str() else { continue };
         if !known.contains(fn_name) {
             continue;
