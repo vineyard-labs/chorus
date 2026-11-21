@@ -167,6 +167,13 @@ chorus-server migrate                   # run pending schema migrations (also au
 
 ### Offsite encrypted backups (D-165)
 
+**Threat model (D-424).** In scope: a hostile or broken storage provider (any response, body,
+listing, redirect, size or timing), leaked or misconfigured credentials,
+corrupted/oversized/truncated/forged data, crashes and power loss at any step, operator mistakes
+(wrong or existing destination, re-running a command, odd but valid paths, malformed config), and
+other OS users on the same machine (file permissions). Out of scope: a hostile process running as
+the same OS user as the server or the operator (it can already read the data and keys directly).
+
 The local snapshots above stay. In addition, once offsite is configured, the nightly job hands the
 finished snapshot set to an `age`-encrypted upload and a monthly job re-reads the object it uploaded.
 
