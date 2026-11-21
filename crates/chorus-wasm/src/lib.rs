@@ -479,6 +479,26 @@ pub fn seal_bound(op_json: &str, path: &str, created_json: &str) -> Result<Strin
     wrap(api::seal_bound(op_json, path, created_json))
 }
 
+/// What to seal in one op (§3.3): `[{path, rule, field, coordinates, bound, ad, canonical}]`.
+/// `created_json` is the creating op `{account_id, payload}` for an edit, or empty.
+#[wasm_bindgen(js_name = sealOpPlan)]
+pub fn seal_op_plan(op_json: &str, created_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_op_plan(op_json, created_json))
+}
+
+/// The op with each envelope put back at its planned path: `[{path, envelope}]` in, the op out.
+#[wasm_bindgen(js_name = sealOpFinish)]
+pub fn seal_op_finish(op_json: &str, slots_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_op_finish(op_json, slots_json))
+}
+
+/// The server's keyless view of a sealed op (§8.2): `{ok, failures: [[path, code], …]}`. Opening an
+/// op needs the cipher, which this build leaves to WebCrypto, so `seal_op_open` is not exported.
+#[wasm_bindgen(js_name = sealOpCheck)]
+pub fn seal_op_check(op_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_op_check(op_json))
+}
+
 // ---- stage 1's statements (docs/ENCRYPTION.md §4.1, §4.2, §4.8, §4.9) ----
 //
 // Only the ones that need no cipher: the statements themselves, the recovery secret's framing, the

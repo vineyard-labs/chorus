@@ -66,6 +66,9 @@ export {
   sealKidPublic,
   sealLinkedStatement,
   sealMacStatement,
+  sealOpCheck,
+  sealOpFinish,
+  sealOpPlan,
   sealPad,
   sealPaddedLen,
   sealRecoverySecret,
@@ -89,6 +92,7 @@ export type {
   SealFilePlanChunk,
   SealCreatedOp,
   SealOpInput,
+  SealOpSlot,
 } from './layout';
 
 // Stage 1's MACs, signatures and tags, in WebCrypto (§4.1, §4.2, §4.8, §4.9).

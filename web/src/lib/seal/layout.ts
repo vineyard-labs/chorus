@@ -314,6 +314,40 @@ export async function sealBound(
   return call(() => wasm.sealBound(opJson, path, createdJson), json<[string, BoundValue][]>);
 }
 
+/** One slot of an op's seal plan (§3.3): what to seal at `path`, its AD and its canonical text. */
+export interface SealOpSlot {
+  path: string;
+  rule: string;
+  field: string | null;
+  coordinates: SealCoordinates;
+  bound: [string, BoundValue][];
+  ad: string;
+  canonical: string;
+}
+
+/**
+ * What to seal in one op (§3.3), sorted by path. `created` is the creating op `{account_id,
+ * payload}` an edit requires; absent or `null` for an op that binds its own values.
+ */
+export async function sealOpPlan(op: unknown, created?: SealCreatedOp | null): Promise<SealOpSlot[]> {
+  const opJson = JSON.stringify(op);
+  const createdJson = created === undefined || created === null ? '' : JSON.stringify(created);
+  return call(() => wasm.sealOpPlan(opJson, createdJson), json<SealOpSlot[]>);
+}
+
+/** The op with each envelope put back at its planned path; the slots must be exactly the plan's. */
+export async function sealOpFinish(op: unknown, slots: { path: string; envelope: unknown }[]): Promise<unknown> {
+  const opJson = JSON.stringify(op);
+  const slotsJson = JSON.stringify(slots);
+  return call(() => wasm.sealOpFinish(opJson, slotsJson), json<unknown>);
+}
+
+/** The server's keyless view of a sealed op (§8.2): `{ok, failures: [[path, code], …]}`. */
+export async function sealOpCheck(op: unknown): Promise<{ ok: boolean; failures: [string, string][] }> {
+  const opJson = JSON.stringify(op);
+  return call(() => wasm.sealOpCheck(opJson), json<{ ok: boolean; failures: [string, string][] }>);
+}
+
 // ---- stage 1's statements (ENCRYPTION.md §4.1, §4.2, §4.8, §4.9) ----
 //
 // The ones that need no cipher, from the wasm export of `chorus_core::api`: the statements, the

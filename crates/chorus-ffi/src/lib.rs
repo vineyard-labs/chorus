@@ -347,6 +347,32 @@ pub fn seal_bound(op_json: String, path: String, created_json: String) -> Result
     wrap(api::seal_bound(&op_json, &path, &created_json))
 }
 
+/// What to seal in one op (§3.3): `[{path, rule, field, coordinates, bound, ad, canonical}]`.
+/// `created_json` is the creating op `{account_id, payload}` for an edit, or empty.
+#[uniffi::export]
+pub fn seal_op_plan(op_json: String, created_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_op_plan(&op_json, &created_json))
+}
+
+/// The op with each envelope put back at its planned path: `[{path, envelope}]` in, the op out.
+#[uniffi::export]
+pub fn seal_op_finish(op_json: String, slots_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_op_finish(&op_json, &slots_json))
+}
+
+/// Every sealed value of an op opened with the caller's keys (§8.3): `{ok: true, op}` or
+/// `{ok: false, failures}`; `keys_json` maps a rule (or `audience:<field>`) to base64url keys.
+#[uniffi::export]
+pub fn seal_op_open(op_json: String, created_json: String, keys_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_op_open(&op_json, &created_json, &keys_json))
+}
+
+/// The server's keyless view of a sealed op (§8.2): `{ok, failures: [[path, code], …]}`.
+#[uniffi::export]
+pub fn seal_op_check(op_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_op_check(&op_json))
+}
+
 /// A root's one statement: epoch, kid, p, both SPKIs, reason and at (§4.9), base64url.
 #[uniffi::export]
 pub fn seal_root_fields(input_json: String) -> Result<String, CoreError> {

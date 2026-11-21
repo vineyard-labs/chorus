@@ -162,17 +162,32 @@ const table: Record<string, Entry> = {
   seal_proof: { impl: 'webcrypto', run: (f) => seal.sealProof(obj(f) as never) },
   seal_proof_check: { impl: 'webcrypto', run: (f) => seal.sealProofCheck(obj(f) as never) },
   seal_fingerprint: { impl: 'wasm', run: (f) => seal.sealFingerprint(obj(f) as never) },
+  // §3.3 and §8.2's whole-op entry points (b3-r3 A4): planning, finishing and the keyless check
+  // need no cipher, so wasm exports them
+  seal_op_plan: {
+    impl: 'wasm',
+    run: (f) =>
+      seal.sealOpPlan(
+        JSON.parse(String(f.args[0])),
+        String(f.args[1]) === '' ? null : (JSON.parse(String(f.args[1])) as seal.SealCreatedOp),
+      ),
+  },
+  seal_op_finish: {
+    impl: 'wasm',
+    run: (f) =>
+      seal.sealOpFinish(JSON.parse(String(f.args[0])), JSON.parse(String(f.args[1])) as { path: string; envelope: unknown }[]),
+  },
+  seal_op_check: { impl: 'wasm', run: (f) => seal.sealOpCheck(JSON.parse(String(f.args[0]))) },
 };
 
 /**
- * `fn`s the web module has no entry point for yet: `seal_op_plan`, `seal_op_finish`, `seal_op_open`
- * and `seal_op_check` (ENCRYPTION.md §3.3, §8.2) are core-only so far — their wasm and FFI exports
- * come with E1d. The Rust run (`cargo test -p chorus-core --features seal --test fixtures`) is the
- * contract for them until then; this list keeps a new vector from slipping in unnoticed, and goes
- * away with the exports. The `classes_` layouts were on it too, and came off it when this branch
- * exported them (`sealClasses`, `sealClassify`, `sealCoordinates`, `sealBound`).
+ * `fn`s the web module has no entry point for yet: `seal_op_open` (ENCRYPTION.md §8.3) opens every
+ * value of an op with the cipher, which the wasm build leaves to WebCrypto, and the web's own op
+ * opener is E1d integration work. The Rust run and Android (`SealConformanceTest`, through UniFFI)
+ * execute its vectors; this list keeps a new vector from slipping in unnoticed. Plan, finish and
+ * check came off it when wasm exported them (b3-r3 A4), as the `classes_` layouts did before.
  */
-const RUST_ONLY = new Set(['seal_op_plan', 'seal_op_finish', 'seal_op_open', 'seal_op_check']);
+const RUST_ONLY = new Set(['seal_op_open']);
 
 const swTable: Record<string, (fixture: Fixture) => Promise<unknown> | unknown> = {
   seal_ad: (f) => swFixtureApi.ad(obj(f) as unknown as Parameters<typeof swFixtureApi.ad>[0]),

@@ -170,10 +170,10 @@ FFI and WebCrypto-adjacent entry points, so every runner executes them: the web 
 through the whole seal/open path: `ops_plan_<case>` (what to seal, its AD and canonical text),
 `ops_finish_<case>` (the envelopes put back), `ops_check_<case>` (the server's keyless check, with
 the refusals for a plain sealed path, an envelope at a plain path and an unpadded ciphertext) and
-`ops_open_<case>` (opened with the keys each rule names; a wrong key fails every path). Those four
-entry points have no wasm or FFI export yet (E1d adds them), so until then only the Rust run
-executes them: the web suite names them in `RUST_ONLY` rather than skipping them silently, except
-`seal_op_open`, which needs the `seal` feature and is skipped without it. The
+`ops_open_<case>` (opened with the keys each rule names; a wrong key fails every path). Rust and
+Android (UniFFI, which has the cipher) run all four; the web runs plan, finish and check through
+wasm and names `seal_op_open` in `RUST_ONLY`, because the wasm build has no cipher and the web's own
+op opener is E1d work. The Rust run skips `seal_op_open` without the `seal` feature. The
 `sig_verify_wrong_statement` case is `false`
 rather than an error: a signature that parses but does not verify is an answer, not a refusal.
 `shamir_combine_too_few` shows that combine cannot know a threshold: one share alone gives a value
