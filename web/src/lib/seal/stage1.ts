@@ -46,13 +46,26 @@ export interface RootInput {
 
 /** `u32be(epoch) lp(kid) lp(p) lp(SPKI(Xₑ)) lp(SPKI(Gₑ)) lp(reason) lp(at)`. */
 export function rootFields(o: RootInput): Bytes {
+  return encodeRootFields(o, readRootFields(o));
+}
+
+function readRootFields(o: RootInput): { epoch: Bytes; exchange: Bytes; sign: Bytes } {
   // §4.8's epochs start at 1: no record at epoch 0 has a statement, and `u32be` covers the rest
   if (o.epoch < 1) throw new SealError('bad_input');
   const epoch = u32be(o.epoch);
+  checkText(o.account);
+  checkText(o.kid);
+  checkText(o.p);
   // Rust's `fields()` judges each key before it length-prefixes a text, so a compressed key and an
   // overlong kid together are bad_point, not too_long (F4 A5)
   const exchange = canonicalSpki(unb64(o.exchange_spki));
   const sign = canonicalSpki(unb64(o.sign_spki));
+  checkText(o.reason);
+  checkText(o.at);
+  return { epoch, exchange, sign };
+}
+
+function encodeRootFields(o: RootInput, { epoch, exchange, sign }: ReturnType<typeof readRootFields>): Bytes {
   return concat(epoch, lpText(o.kid), lpText(o.p), lp(exchange), lp(sign), lpText(o.reason), lpText(o.at));
 }
 
@@ -68,9 +81,16 @@ export type Roster = [string, string][];
  * with a revocation left out is another text.
  */
 export function rootMacStatement(o: RootInput, roster: Roster, revoked: string[], below?: string | null): Bytes {
-  // the record's own public shape first (epoch, both SPKIs), then the lists, then the chain — the
-  // same order as Rust's `mac_statement_for`, so a doubly-bad input gives one code on both sides
-  const fields = rootFields(o);
+  const root = readRootFields(o);
+  if (!Array.isArray(roster) || !Array.isArray(revoked)) throw new SealError('bad_input');
+  for (const pair of roster) {
+    if (!Array.isArray(pair) || pair.length !== 2) throw new SealError('bad_input');
+    checkText(pair[0]);
+    checkText(pair[1]);
+  }
+  for (const name of revoked) checkText(name);
+  if (below != null) checkText(below);
+  const fields = encodeRootFields(o, root);
   // §4.9's count is u16be, so a longer roster is `too_long`, never a wrapped count of 0
   if (roster.length > 0xffff) throw new SealError('too_long');
   const entries = roster.map(([to, kid]) => concat(lpText(to), lpText(kid)));
@@ -157,6 +177,7 @@ function group4(s: string): string {
 
 /** `"chorus-fingerprint/1" 0x00 lp(account id) lp(SPKI(G))`, hashed by SHA-512 (§4.7). */
 export async function sealFingerprint(o: { account: string; sign_spki: string }): Promise<string[]> {
+  checkText(o.account);
   // the pinned key first, as `root::fingerprint` has it: a compressed key is `bad_point` whatever
   // the account's length
   const sign = canonicalSpki(unb64(o.sign_spki));
@@ -182,6 +203,7 @@ export function recoverySecret(o: {
   // bad_input), then the signing key (bad_point), then the private half (bad_length when empty),
   // then the frame (F4 A4)
   const epoch = u32be(o.anchor_epoch);
+  checkText(o.account);
   const sign = canonicalSpki(unb64(o.sign_spki));
   const pkcs8 = unb64(o.private_pkcs8);
   if (pkcs8.length === 0) throw new SealError('bad_length');
@@ -248,13 +270,12 @@ export function recoverySecretDecode(secretB64: string): {
 }
 
 /** The text `seal_sig` signs (§4.1): `"chorus-seal-key\n" + device_id + "\n" + b64(SPKI(seal key))`. */
-/** The text `seal_sig` signs (§4.1): `"chorus-seal-key\n" + device_id + "\n" + b64(SPKI(seal key))`. */
 export function sealSigInput(o: { device_id: string; seal_spki: string }): string {
-  // the device id becomes the signed text's bytes, so it must be text at all (Rust refuses a lone
-  // surrogate when it parses the JSON); the seal key is checked as canonical here too
-  checkText(o.device_id);
-  const spki = canonicalSpki(unb64(o.seal_spki));
-  return `chorus-seal-key\n${o.device_id}\n${b64(spki)}`;
+  return sealSigText(checkText(o.device_id), unb64(o.seal_spki));
+}
+
+function sealSigText(deviceId: string, sealSpki: Bytes): string {
+  return `chorus-seal-key\n${deviceId}\n${b64(canonicalSpki(sealSpki))}`;
 }
 
 /** The tag of a statement under an HMAC key, 43 characters. */
@@ -337,17 +358,19 @@ export async function sealRootSigCheck(
   o: RootInput & { signer: Signer; signing_spki: string; sig: string },
 ): Promise<boolean> {
   const { purpose, e } = signerPurpose(o.signer, o.epoch);
-  const statement = sigStatement(purpose, o.account, e, rootFields(o));
+  const root = readRootFields(o);
   // everything the answer depends on is read before the first `await`: the caller may reuse its
   // object while a key import is pending, and that must not change the answer for this statement
-  const signingSpki = o.signing_spki;
+  const signingSpki = checkText(o.signing_spki);
+  const sigText = checkText(o.sig);
+  const statement = sigStatement(purpose, o.account, e, encodeRootFields(o, root));
   // §4.7: `self` is a signature by the record's own signing key, so another key — however valid
   // its signature — is not this root's `self`
   const otherKey = o.signer === 'self' && signingSpki !== o.sign_spki;
   // one refusal order, as Rust's `sig_verifies`: the statement, then the signature's own shape,
   // then the key (canonical, and importable — so a point off the curve is `bad_point`), and only
   // then the `self` rule. A malformed signature or key is never answered `false`.
-  const sig = signatureShape(unb64(o.sig));
+  const sig = signatureShape(unb64(sigText));
   const key = await importSigningPublic(canonicalSpki(unb64(signingSpki)));
   if (otherKey) return false;
   return verifyWith(key, statement, sig);
@@ -362,8 +385,7 @@ export async function sealDeviceMac(o: {
 }): Promise<string> {
   // the seal key before the id's length prefix, as `SealKeyStatement::mac_fields` has it: a
   // compressed key and an overlong id together are bad_point, not too_long (F4 A5)
-  const seal = canonicalSpki(unb64(o.seal_spki));
-  const statement = macStatement('device', o.account, concat(lpText(o.device_id), lp(seal)));
+  const statement = deviceMacStatement(o);
   return tagOf(kmacOf(o.kmac), statement);
 }
 
@@ -375,13 +397,21 @@ export async function sealDeviceMacCheck(o: {
   kmac: string;
   tag: string;
 }): Promise<boolean> {
-  const seal = canonicalSpki(unb64(o.seal_spki));
-  const statement = macStatement('device', o.account, concat(lpText(o.device_id), lp(seal)));
+  const statement = deviceMacStatement(o);
   return checkTag(statement, async () => kmacOf(o.kmac), o.tag);
+}
+
+function deviceMacStatement(o: { account: string; device_id: string; seal_spki: string }): Bytes {
+  checkText(o.account);
+  checkText(o.device_id);
+  const seal = canonicalSpki(unb64(o.seal_spki));
+  return macStatement('device', o.account, concat(lpText(o.device_id), lp(seal)));
 }
 
 /** The statement the `link` tag covers (§4.9), without the link key. */
 export function linkedStatement(o: { account: string; device_id: string; seal_spki: string }): Bytes {
+  checkText(o.account);
+  checkText(o.device_id);
   // `LinkTag::statement` judges the seal key before it writes any text (F4 A5)
   const seal = canonicalSpki(unb64(o.seal_spki));
   return concat(utf8('chorus-linked/1'), u8(0), lpText(o.account), lpText(o.device_id), lp(seal));
@@ -440,9 +470,13 @@ export async function sealSealSigCheck(o: {
 }): Promise<boolean> {
   // Rust's `SealSig::verifies` order, as `sealRootSigCheck` has it: the text (which refuses a bad
   // seal key is `bad_point`), then the signature's own shape, then the device key's text and point
-  const statement = utf8(sealSigInput(o));
-  const sig = signatureShape(unb64(o.sig));
-  const key = await importSigningPublic(canonicalSpki(unb64(o.device_spki)));
+  const deviceId = checkText(o.device_id);
+  const sealSpki = unb64(o.seal_spki);
+  const deviceSpki = checkText(o.device_spki);
+  const sigText = checkText(o.sig);
+  const statement = utf8(sealSigText(deviceId, sealSpki));
+  const sig = signatureShape(unb64(sigText));
+  const key = await importSigningPublic(unb64(deviceSpki));
   return verifyWith(key, statement, sig);
 }
 
@@ -454,6 +488,11 @@ export function tokenMacStatement(o: {
   ring: string;
   revoked: boolean;
 }): Bytes {
+  checkText(o.account);
+  checkText(o.token_id);
+  checkText(o.root);
+  checkText(o.ring);
+  if (typeof o.revoked !== 'boolean') throw new SealError('bad_input');
   return macStatement('token', o.account, concat(lpText(o.token_id), lpText(o.root), lpText(o.ring), u8(o.revoked ? 1 : 0)));
 }
 
@@ -498,6 +537,8 @@ export function recoveryMacStatement(o: {
   if (o.kind !== 'code' && o.kind !== 'shares') throw new SealError('bad_input');
   const holders = o.holders ?? [];
   const threshold = o.threshold ?? null;
+  if (threshold !== null) u8(threshold);
+  if (!Array.isArray(holders)) throw new SealError('bad_input');
   const sorted = sortedTexts(holders);
   // §4.8's rules for the kind, as core's `RecoveryRecord::check_kind`: a code has no threshold and
   // no holders; a split has 2 <= threshold <= holders <= 10, and distinct holders — one account
@@ -511,7 +552,11 @@ export function recoveryMacStatement(o: {
   }
   // the kind's rules, then the public key, then the id's length prefix: `RecoveryRecord::mac_fields`
   // judges the key before it writes any text, so the pair is bad_point, not too_long (F4 A5)
-  const publicKey = canonicalSpki(unb64(o.public_spki));
+  checkText(o.account);
+  checkText(o.rid);
+  const spki = unb64(o.public_spki);
+  checkText(o.private);
+  const publicKey = canonicalSpki(spki);
   return macStatement(
     'recovery',
     o.account,
@@ -597,6 +642,8 @@ async function approveKey(a: string): Promise<Bytes> {
 
 /** The `approve` statement (§4.9). */
 function approveStatement(o: { account: string; device_id: string; seal_spki: string }): Bytes {
+  checkText(o.account);
+  checkText(o.device_id);
   // the seal key before the texts, as `ApproveTag::statement` has it (F4 A5)
   const seal = canonicalSpki(unb64(o.seal_spki));
   return concat(utf8('chorus-approve/1'), u8(0), lpText(o.account), lpText(o.device_id), lp(seal));
@@ -622,6 +669,9 @@ export async function sealApproveCheck(o: {
 
 /** The `request` statement, the holder's account id last (§4.9). */
 function requestStatement(o: { account: string; device_id: string; seal_spki: string; holder: string }): Bytes {
+  checkText(o.account);
+  checkText(o.device_id);
+  checkText(o.holder);
   const seal = canonicalSpki(unb64(o.seal_spki));
   return concat(
     utf8('chorus-recovery-request/1'),
@@ -660,6 +710,9 @@ export async function sealRequestCheck(o: {
 
 /** The `proof` statement: the approved root's kid and signing key (§4.9). */
 function proofStatement(o: { account: string; device_id: string; root_kid: string; sign_spki: string }): Bytes {
+  checkText(o.account);
+  checkText(o.device_id);
+  checkText(o.root_kid);
   // `ProofTag::statement` judges the signing key before the texts (F4 A5)
   const sign = canonicalSpki(unb64(o.sign_spki));
   return concat(

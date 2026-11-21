@@ -379,6 +379,9 @@ def build():
         [js(dict(ROOT, kid=LONG, exchange_spki=compressed))],
         "an overlong kid and a compressed exchange key together are bad_point: the key is judged "
         "before a text is length-prefixed (ENCRYPTION 4.9)", error("bad_point"))
+    put("root_mac_long_kid_bad_roster.json", "seal_root_mac",
+        [js(dict(ROOT, kid=LONG, roster=[["device:d1"]], revoked=[], kmac=b64(KMAC)))],
+        "The roster shape is checked before writing the root's fields.", error("bad_input"))
 
     # §4.9's `root` MAC: the fields, the roster and `revoked` **in the record's own order**,
     # then `lp(below)`, the 43-character mac of the root below, empty at epoch 1 and at a reset
@@ -587,6 +590,9 @@ def build():
         [obj(device_id="dev_new", seal_spki=DEVICE_SPKI, device_spki="not!b64", sig=SHORT)],
         "a malformed device key text is behind the signature's own check too (ENCRYPTION 4.1)",
         error("bad_signature"))
+    put("seal_sig_check_missing_key_short_sig.json", "seal_seal_sig_check",
+        [obj(device_id="dev_new", seal_spki=DEVICE_SPKI, sig=SHORT)],
+        "A missing verification key is an invalid argument before signature bytes are read.", error("bad_input"))
     put("seal_sig_check_wrong_device.json", "seal_seal_sig_check",
         [obj(device_id="dev_other", seal_spki=DEVICE_SPKI, device_spki=DEVICE_SPKI, sig=DEVICE_SIG)],
         "a seal_sig for another device id does not verify: false", False, ecdsa=True)
@@ -600,6 +606,9 @@ def build():
         tok_tag == tag(KMAC, mac_statement("token", "acc_vayne", lpt("tok_1") + lpt(RK5) + lpt(TOKEN["ring"]) + u8(1))))
     put("token_mac_check_short_tag.json", "seal_token_mac_check",
         [js(dict(TOKEN, kmac=b64(KMAC), tag=SHORT))], LENGTH, error("bad_length"))
+    put("token_mac_bad_revoked_long_id.json", "seal_token_mac",
+        [js(dict(TOKEN, revoked="false", token_id=LONG, kmac=b64(KMAC)))],
+        "The revoked flag must be a Boolean before the token id is length-prefixed.", error("bad_input"))
 
     rec_tag = tag(KMAC, mac_statement("recovery", "acc_vayne",
                                       lpt("rid_1") + lpt("code") + lp(unb64(G5_SPKI)) + lpt(RECOVERY["private"]) + u8(0) + ls([])))
@@ -629,6 +638,12 @@ def build():
         [js(dict(RECOVERY, rid=LONG, public_spki=compressed, kmac=b64(KMAC)))],
         "an overlong rid and a compressed public key together are bad_point, not too_long: "
         "`mac_fields` judges the key first (ENCRYPTION 4.9, F4 A5)", error("bad_point"))
+    put("recovery_mac_fractional_threshold_bad_spki.json", "seal_recovery_mac",
+        [js(dict(RECOVERY_SHARES, threshold=2.5, public_spki=compressed, kmac=b64(KMAC)))],
+        "A non-integer threshold is refused before the recovery key is read.", error("bad_input"))
+    put("recovery_mac_check_fractional_threshold_bad_spki.json", "seal_recovery_mac_check",
+        [js(dict(RECOVERY_SHARES, threshold=2.5, public_spki=compressed, kmac=b64(KMAC), tag=shares_tag))],
+        "A recovery check also refuses the threshold before reading the recovery key.", error("bad_input"))
     # a threshold is one byte: 258 is refused, not written as 2 (ENCRYPTION 4.9's u8)
     # the writer builds the statement before it reads the Kmac (F3 A6), so a bad record is the
     # statement's code, not the secret's

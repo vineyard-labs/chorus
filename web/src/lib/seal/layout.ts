@@ -41,11 +41,13 @@ export interface SealAdInput {
 
 /** The padded length of a plaintext of `len` bytes (§3.4). */
 export async function sealPaddedLen(len: number): Promise<number> {
+  u32be(len);
   return call(() => wasm.sealPaddedLen(len), json<number>);
 }
 
 /** Whether `n` is a length padding can produce (§3.4). */
 export async function sealIsPaddedLen(n: number): Promise<boolean> {
+  u32be(n);
   return call(() => wasm.sealIsPaddedLen(n), json<boolean>);
 }
 
@@ -102,6 +104,8 @@ export async function sealKidPublic(spkiB64: string): Promise<string> {
 
 /** Shamir's split of a 32-byte secret into `n` shares, any `t` of which recover it (§4.9). */
 export async function sealShamirSplit(secretB64: string, t: number, n: number, randomB64: string): Promise<string[]> {
+  u32be(t);
+  u32be(n);
   return call(() => wasm.sealShamirSplit(secretB64, t, n, randomB64), json<string[]>);
 }
 
@@ -127,6 +131,7 @@ export interface SealFilePlan {
 
 /** The chunk plan of a plain file of `len` bytes with a 7-byte prefix (§3.6). */
 export async function sealFilePlan(len: number, prefixB64: string): Promise<SealFilePlan> {
+  u32be(len);
   return call(() => wasm.sealFilePlan(len, prefixB64), json<SealFilePlan>);
 }
 

@@ -11,7 +11,9 @@ import { loadCore } from '../core';
 import { b64, unb64 } from './bytes';
 import { sigStatement } from './crypto';
 import { SealError } from './errors';
-import { sealSigStatement as publicSigStatement } from './index';
+import {
+  sealFilePlan, sealIsPaddedLen, sealPaddedLen, sealShamirSplit, sealSigStatement as publicSigStatement,
+} from './index';
 import {
   sealFingerprint,
   sealLinkedStatement,
@@ -38,6 +40,17 @@ describe('public signature statement epoch', () => {
     const expected = b64(sigStatement('root-self', 'acc_vayne', 0xffff_ffff, unb64(fields)));
     await expect(publicSigStatement('root-self', 'acc_vayne', 0xffff_ffff, fields)).resolves.toBe(expected);
   });
+});
+
+it('refuses numeric layout arguments that wasm would silently truncate', async () => {
+  const secret = b64(new Uint8Array(32));
+  const prefix = b64(new Uint8Array(7));
+  const random = b64(new Uint8Array(32));
+  expect(await codeOf(() => sealPaddedLen(0x1_0000_0000))).toBe('bad_input');
+  expect(await codeOf(() => sealIsPaddedLen(32.5))).toBe('bad_input');
+  expect(await codeOf(() => sealFilePlan(0x1_0000_0001, prefix))).toBe('bad_input');
+  expect(await codeOf(() => sealShamirSplit(secret, 2.5, 3, random))).toBe('bad_input');
+  expect(await codeOf(() => sealShamirSplit(secret, 2, 0x1_0000_0003, random))).toBe('bad_input');
 });
 
 /** The code the call refused with; fails the test if it did not refuse. */

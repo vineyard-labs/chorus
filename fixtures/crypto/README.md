@@ -165,12 +165,11 @@ implementation, and never blessed:
 - Every stage 1 vector (`root_`, `device_`, `linked_`, `seal_sig_`, `token_`, `recovery_`,
   `approve_`, `request_`, `proof_`, `fingerprint_`): `crates/chorus-core/tests/stage1_vectors.py`
   builds the same bytes from §4.1, §4.2, §4.8 and §4.9 with nothing but Python's standard library,
-  and `tests/stage1_vectors.rs` holds the folder to its answer. `--write` regenerates the files, so
-  the anchor is not the Rust output. The one exception is ECDSA, which Python has no arithmetic
-  for: a signature's bytes and a signature check's answer come from the device (`seal_sign`,
-  `seal_root_sig`, `seal_seal_sig` and their checks), as `sig_sign`'s always have; the script still
-  computes the statement a signature covers, and `seal_root_sig_check.json`,
-  `root_self_check_wrong_key.json` and `seal_sig_check_wrong_device.json` are declared ECDSA only.
+  and `tests/stage1_vectors.rs` holds the folder to its answer. The script pins the
+  device-produced ECDSA signatures and computes their statements independently. `--write`
+  preserves the signature bytes and verification inputs, and `--check` compares them.
+- The `f4_` vectors use the same script. They check which error wins when several stage 0
+  inputs are invalid and pin the result of using an empty HMAC key.
 
 **Anchored only by having been produced by the Rust code and reproduced by the web.** Every other
 `expect` in this folder: the composed envelope, wrap, ECIES and file ciphertexts, the `kid` and

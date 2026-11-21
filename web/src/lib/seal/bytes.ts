@@ -24,6 +24,7 @@ const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
  * becomes bytes — here or across the wasm boundary — is checked with this first.
  */
 export function checkText(text: string): string {
+  if (typeof text !== 'string') throw new SealError('bad_input');
   for (let i = 0; i < text.length; i++) {
     const unit = text.charCodeAt(i);
     if (unit >= 0xd800 && unit <= 0xdbff) {
@@ -73,6 +74,7 @@ export function b64(bytes: Bytes): string {
  * low bits of the last character zero (`bad_base64` otherwise). A length of 4n+1 is impossible.
  */
 export function unb64(text: string): Bytes {
+  if (typeof text !== 'string') throw new SealError('bad_input');
   const n = text.length;
   const rest = n % 4;
   if (rest === 1) throw new SealError('bad_base64');

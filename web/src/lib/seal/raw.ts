@@ -7,7 +7,7 @@
 // a private key to be exportable and say so: `eciesUnwrap` learns the public point of a vector's
 // PKCS#8 (the app keeps its exchange key's point beside the handle), and nothing else does.
 
-import { b64, unb64 } from './bytes';
+import { b64, checkText, unb64 } from './bytes';
 import type { Bytes } from './bytes';
 import {
   hkdf,
@@ -83,10 +83,10 @@ export async function sealMulti(input: SealMultiInput): Promise<EnvelopeW> {
     const ad = unb64(input.ad);
     const plain = canonicalBytes(input.value);
     if (!Array.isArray(input.audiences)) throw new SealError('bad_input');
-    const raw = input.audiences.map(({ key, wrap_nonce }) => ({
-      secret: key32(unb64(key)),
-      wrapNonce: nonce12(unb64(wrap_nonce)),
-    }));
+    const raw = input.audiences.map((audience) => {
+      if (audience === null || typeof audience !== 'object') throw new SealError('bad_input');
+      return { secret: key32(unb64(audience.key)), wrapNonce: nonce12(unb64(audience.wrap_nonce)) };
+    });
     const audiences = await Promise.all(raw.map(async ({ secret, wrapNonce }) => ({
       key: await importSecret(secret),
       wrapNonce,
@@ -134,7 +134,8 @@ export async function wrap(input: WrapInput): Promise<string> {
   const rawKey = key32(unb64(input.key));
   const nonce = nonce12(unb64(input.nonce));
   const secret = unb64(input.secret);
-  const { what, to } = input;
+  const what = checkText(input.what);
+  const to = checkText(input.to);
   const context = contextBytes(input.context);
   const key = await importSecret(rawKey);
   return b64(await wrapWith(key.wrap, nonce, secret, what, to, context));
@@ -144,7 +145,8 @@ export async function wrap(input: WrapInput): Promise<string> {
 export async function unwrap(input: UnwrapInput): Promise<string> {
   const rawKey = key32(unb64(input.key));
   const wrapped = unb64(input.wrapped);
-  const { what, to } = input;
+  const what = checkText(input.what);
+  const to = checkText(input.to);
   const context = contextBytes(input.context);
   const key = await importSecret(rawKey);
   return b64(await unwrapWith(key.wrap, wrapped, what, to, context));
@@ -189,8 +191,8 @@ export async function eciesWrap(input: EciesWrapInput): Promise<string> {
   const wrapped = await eciesWrapWithKey(privateKey, point, recipient, {
     nonce: nonce12(unb64(nonce)),
     secret: unb64(secret),
-    what,
-    to,
+    what: checkText(what),
+    to: checkText(to),
     context: contextBytes(context),
   });
   return b64(wrapped);
@@ -204,8 +206,8 @@ export async function eciesUnwrap(input: EciesUnwrapInput): Promise<string> {
   const secret = await eciesUnwrapHandle({
     key: { privateKey, publicPoint },
     wrapped: unb64(wrapped),
-    what,
-    to,
+    what: checkText(what),
+    to: checkText(to),
     context: contextBytes(context),
   });
   return b64(secret);
