@@ -844,7 +844,7 @@ fn closed_nested_shared_chats_refuse_each_access_consumer() {
             }
             _ => unreachable!(),
         }
-        let read_only = closed_reason(damage, "") != "";
+        let read_only = !closed_reason(damage, "").is_empty();
         let at = w.at();
         // the policy consumers
         for account in [&a, &b] {
