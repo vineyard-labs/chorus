@@ -279,13 +279,13 @@ impl S3 {
         content_type: Option<&str>,
         prehashed: Option<&str>,
     ) -> Result<reqwest::Response, S3Error> {
-        self.send_on(&self.http, method, path, query, body, content_type, prehashed, None).await
+        let response = self.send_on(&self.http, method, path, query, body, content_type, prehashed).await?;
+        self.expect_success(response).await
     }
 
     /// Sign and send one request. `path` is decoded (the signer encodes it, and the wire target is
     /// built from that encoding, never from a second one); `content_type` is signed and sent once.
-    /// `total` optionally bounds this one request end to end (a caller that wants a hard limit);
-    /// `None` leaves the client's own deadline.
+    /// This returns the response after headers so the caller can bound the body it reads.
     #[allow(clippy::too_many_arguments)]
     async fn send_on(
         &self,
@@ -296,7 +296,6 @@ impl S3 {
         body: Bytes,
         content_type: Option<&str>,
         prehashed: Option<&str>,
-        total: Option<Duration>,
     ) -> Result<reqwest::Response, S3Error> {
         let host = self.object_host();
         let mut headers: Vec<(String, String)> = Vec::new();
@@ -329,14 +328,10 @@ impl S3 {
         }
         let mut request =
             http.request(method, target).header("authorization", &signed.authorization).header("host", &host);
-        if let Some(total) = total {
-            request = request.timeout(total);
-        }
         for (name, value) in &signed.headers {
             request = request.header(name, value);
         }
-        let response = request.body(body).send().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))?;
-        self.expect_success(response).await
+        request.body(body).send().await.map_err(|e| S3Error::Http(self.scrub(e.to_string())))
     }
 
     /// Replace the secret with `<redacted>`, in case a service ever echoes what it was sent.
@@ -546,10 +541,17 @@ impl S3 {
     /// bounds progress while it reads.
     pub async fn get(&self, key: &str) -> Result<reqwest::Response, S3Error> {
         let path = self.object_path(key);
-        let sign = |path: String| async move {
-            self.send_on(&self.http_download, Method::GET, path, vec![], Bytes::new(), None, None, None).await
-        };
-        self.with_retry(|| sign(path.clone())).await
+        self.with_retry(|| async {
+            let response =
+                self.send_on(&self.http_download, Method::GET, path.clone(), vec![], Bytes::new(), None, None).await?;
+            if response.status().is_success() {
+                return Ok(response);
+            }
+            // The download client has no total deadline. An error body must never bypass
+            // the progress policy that applies to a successful object body.
+            Err(S3Error::Status { status: response.status().as_u16(), detail: None })
+        })
+        .await
     }
 
     /// The whole object for a caller that needs it in memory (a small manifest). A control request:
@@ -823,6 +825,34 @@ mod tests {
         assert_eq!(objects[1].key, "chorus/b.age");
         assert_eq!(objects[0].size, 12);
         assert_eq!(objects[1].last_modified, "");
+    }
+
+    #[tokio::test]
+    async fn a_failed_object_get_does_not_wait_for_its_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&chunk[..read]);
+            }
+            stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 20\r\n\r\n").await.unwrap();
+            // Keep the connection open with no body so it cannot be read before the control window.
+            let _ = stream.read(&mut chunk).await;
+        });
+        let offsite = Offsite { endpoint, bucket: "test-bucket".into(), ..Offsite::default() };
+        let mut client = S3::new(&offsite, Credentials::new("test", "test", None)).unwrap();
+        client.set_timeouts(Duration::from_millis(300), Duration::from_secs(10));
+        let result = tokio::time::timeout(Duration::from_secs(2), client.get("test.age")).await;
+        server.abort();
+        let error = result.expect("a failed object GET should return after the status line").unwrap_err();
+        assert!(matches!(error, S3Error::Status { status: 403, .. }));
     }
 
     #[test]
