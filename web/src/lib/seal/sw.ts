@@ -136,6 +136,18 @@ function swBytes(value: Bytes): Bytes {
 }
 
 /** Refuse a string that is not well-formed UTF-16; core's `String` cannot hold one (§4.9). */
+/**
+ * The worker's own copy of a byte argument: the shared `copy` answers a view detached since it was
+ * measured with the page's `SealError`, and the worker's vocabulary is `SwError` (b2-f3 H3).
+ */
+function swCopy(bytes: Bytes): Bytes {
+  try {
+    return copy(bytes);
+  } catch {
+    throw new SwError('bad_input');
+  }
+}
+
 function swText(s: string): string {
   if (typeof s !== 'string' || LONE_SURROGATE.test(s)) throw new SwError('bad_input');
   return s;
@@ -420,9 +432,11 @@ function heldKeys(keys: SwHeldKey[]): SwHeldKey[] {
 
 /** The symmetric unwrap of §4.9, one level: the secret a wrap carries under a held key. */
 export async function unwrap(key: SwHeldKey, wrapped: Bytes, what: string, to: string, context: Bytes): Promise<Bytes> {
-  if (!(wrapped instanceof Uint8Array) || wrapped.length < NONCE_LEN + TAG_LEN) {
-    throw new SwError('bad_length');
-  }
+  // measured by its intrinsic length, as the page's `unwrapWith` is: not bytes is `bad_input`
+  // (a cross-realm Uint8Array counts as bytes, a lookalike with its prototype does not)
+  const n = bytesLength(wrapped);
+  if (n === undefined) throw new SwError('bad_input');
+  if (n < NONCE_LEN + TAG_LEN) throw new SwError('bad_length');
   const held = heldKey(key);
   const ad = concat([utf8('chorus-wrap/1'), new Uint8Array([0]), lpText(what), lpText(to), lp(swBytes(context))]);
   try {
@@ -469,7 +483,7 @@ export async function openW(envelope: unknown, keys: SwHeldKey[], ad: Bytes): Pr
 async function openWrapped(
   env: Extract<SwEnvelope, { form: 'w' }>, keys: SwHeldKey[], ad: Bytes,
 ): Promise<unknown> {
-  const associatedData = copy(ad);
+  const associatedData = swCopy(ad);
   let named = false;
   try {
     for (const wrap of env.wraps) {

@@ -250,8 +250,11 @@ describe('a key the worker cannot use is refused before any crypto', () => {
     });
     expect(await codeOfAsync(() => openW(wEnvelope, undefined as unknown as SwHeldKey[], ad))).toBe('no_key');
     expect(await codeOfAsync(() => openW(wEnvelope, [undefined as unknown as SwHeldKey], ad))).toBe('no_key');
-    // and a wrap that is not bytes is a length error, not a TypeError
-    expect(await codeOfAsync(() => unwrap(record, undefined as unknown as Bytes, 'env', 'key:x', ad))).toBe('bad_length');
+    // and a wrap that is not bytes is `bad_input`, as the page's `unwrapWith` answers, never a
+    // TypeError: a lookalike with Uint8Array's prototype is measured by its intrinsic length too
+    expect(await codeOfAsync(() => unwrap(record, undefined as unknown as Bytes, 'env', 'key:x', ad))).toBe('bad_input');
+    const fakeWrap = Object.create(Uint8Array.prototype, { length: { value: 60 } }) as Bytes;
+    expect(await codeOfAsync(() => unwrap(record, fakeWrap, 'env', 'key:x', ad))).toBe('bad_input');
   });
 });
 
@@ -315,4 +318,11 @@ it('refuses associated data or a context that is not bytes, as the page and core
     expect(await codeOfAsync(() => unwrap(held, new Uint8Array(60), 'env', 'key:x', bad))).toBe('bad_input');
     await expect(openPage({ envelope, keys: [key], ad: bad })).rejects.toMatchObject({ code: 'bad_input' });
   }
+  // an AD whose buffer was detached is the worker's own `bad_input` (an SwError), not the page's
+  // SealError from the shared copy helper (b2-f3 H3)
+  const detached = new Uint8Array(4);
+  structuredClone(detached.buffer, { transfer: [detached.buffer] });
+  const error = await openW(wEnvelope, [held], detached).catch((e: unknown) => e);
+  expect(error).toBeInstanceOf(SwError);
+  expect((error as SwError).code).toBe('bad_input');
 });
