@@ -134,7 +134,7 @@ describe('the layout wrappers refuse a number the binding would change (B3)', ()
   const prefix = 'BwcHBwcHBw';
 
   it('plans no file for a length that is not a byte count, as filePlan and core refuse it', async () => {
-    for (const len of [2 ** 32, 2 ** 32 + 10, 2 ** 53, 1.5, -1, Number.NaN, Infinity]) {
+    for (const len of [2 ** 32, 2 ** 32 + 10, 2 ** 53, 1.5, -1, -0, Number.NaN, Infinity]) {
       expect(await codeOf(() => sealFilePlan(len, prefix))).toBe('bad_size');
       expect(await codeOf(async () => filePlan(len, unb64(prefix)))).toBe('bad_size');
     }
@@ -148,7 +148,7 @@ describe('the layout wrappers refuse a number the binding would change (B3)', ()
     // past 2^32 the answer is core's arithmetic (pad.rs pins the same numbers), never the low 32 bits
     expect(await sealPaddedLen(2 ** 32 + 5)).toBe(paddedLen(2 ** 32 + 5));
     expect(await sealPaddedLen(2 ** 32 + 5)).not.toBe(32);
-    for (const n of [1.5, -1, Number.NaN, Infinity, 2 ** 53]) {
+    for (const n of [1.5, -1, -0, Number.NaN, Infinity, 2 ** 53]) {
       expect(await codeOf(() => sealPaddedLen(n))).toBe('bad_input');
       expect(await codeOf(() => sealIsPaddedLen(n))).toBe('bad_input');
     }
@@ -159,7 +159,7 @@ describe('the layout wrappers refuse a number the binding would change (B3)', ()
     const random = b64(new Uint8Array(32).fill(9));
     expect(await sealSigStatement('p', 'a', 1, '')).toBeTypeOf('string');
     expect((await sealShamirSplit(secret, 2, 3, random)).length).toBe(3);
-    for (const bad of [2 ** 32, 2 ** 32 + 1, 1.5, -1, Number.NaN]) {
+    for (const bad of [2 ** 32, 2 ** 32 + 1, 1.5, -1, -0, Number.NaN]) {
       expect(await codeOf(() => sealSigStatement('p', 'a', bad, ''))).toBe('bad_input');
       expect(await codeOf(() => sealShamirSplit(secret, bad, 3, random))).toBe('bad_input');
       expect(await codeOf(() => sealShamirSplit(secret, 2, bad, random))).toBe('bad_input');

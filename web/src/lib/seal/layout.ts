@@ -40,13 +40,13 @@ const U32_MAX = 0xffffffff;
 
 /** `n` when it is an integer a wasm `u32` parameter carries unchanged, or `code`. */
 function u32(n: unknown, code: SealCode = 'bad_input'): number {
-  if (typeof n !== 'number' || !Number.isInteger(n) || n < 0 || n > U32_MAX) throw new SealError(code);
+  if (typeof n !== 'number' || !Number.isInteger(n) || Object.is(n, -0) || n < 0 || n > U32_MAX) throw new SealError(code);
   return n;
 }
 
 /** `n` when it is a length: a non-negative safe integer, or `bad_input`. */
 function length(n: unknown): number {
-  if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) throw new SealError('bad_input');
+  if (typeof n !== 'number' || !Number.isSafeInteger(n) || Object.is(n, -0) || n < 0) throw new SealError('bad_input');
   return n;
 }
 

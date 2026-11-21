@@ -72,7 +72,7 @@ export function chunkPlan(padded: number, prefix: Bytes): FilePlan {
 export function filePlan(len: number, prefix: Bytes): FilePlan {
   // a plain-file length is a count of bytes: a negative, fractional or NaN length is `bad_size`,
   // not a request to plan a 32-byte file (padding a negative length would round it up to 32)
-  if (!Number.isSafeInteger(len) || len < 0) throw new SealError('bad_size');
+  if (!Number.isSafeInteger(len) || Object.is(len, -0) || len < 0) throw new SealError('bad_size');
   return chunkPlan(paddedLen(len), prefix);
 }
 
