@@ -1002,6 +1002,29 @@ def stage0_cases():
          "A newer version is reported before a malformed nonce.", error("newer_version")),
         ("envelope_unknown_proto_member", "seal_envelope_check", [js(dict(envelope, __proto__=None))],
          "Every unknown member, including __proto__, is refused.", error("bad_envelope")),
+        # lbf4 H1: a fixed-length base64url argument is judged by its length (from the text's length)
+        # before its alphabet, as core's `enc::unb64_len` does: "!!" is one byte, so bad_length
+        ("b64len_envelope_nonce", "seal_envelope_check", [js({"$s": 1, "n": "!!", "c": b64(bytes(16)), "k": RK5})],
+         "A fixed-length field's length is judged from its text before its alphabet.", error("bad_length")),
+        ("b64len_envelope_kid", "seal_envelope_check", [js({"$s": 1, "n": nonce, "c": b64(bytes(16)), "k": "!!"})],
+         "The key id's length is judged before its alphabet.", error("bad_length")),
+        ("b64len_envelope_wrap_kid", "seal_envelope_check",
+         [js({"$s": 1, "n": nonce, "c": b64(bytes(16)), "w": [["!!", b64(bytes(60))]]})],
+         "A wrap's key id's length is judged before its alphabet.", error("bad_length")),
+        ("b64len_envelope_wrap", "seal_envelope_check",
+         [js({"$s": 1, "n": nonce, "c": b64(bytes(16)), "w": [[RK5, "!!"]]})],
+         "A wrap's length is judged before its alphabet.", error("bad_length")),
+        ("b64len_open_nonce", "seal_open",
+         [obj(envelope={"$s": 1, "n": "!!", "c": b64(bytes(16)), "k": RK5}, keys=[key], ad="")],
+         "The opener judges the nonce's length before its alphabet.", error("bad_length")),
+        ("b64len_file_prefix", "seal_file_seal", [obj(file_key=key, thumb=False, prefix="!!", plain="")],
+         "A file prefix's length is judged before its alphabet.", error("bad_length")),
+        ("b64len_approve_code", "seal_approve_code", [obj(a="!!")],
+         "The comparison code's length is judged before its alphabet.", error("bad_length")),
+        ("b64len_approve", "seal_approve", [js(dict(DEVICE, a="!!"))],
+         "The approve key's code is judged by length before its alphabet.", error("bad_length")),
+        ("b64len_device_mac_check_tag", "seal_device_mac_check", [js(dict(DEVICE, kmac=key, tag="!!"))],
+         "A tag's length is judged before its alphabet.", error("bad_length")),
         ("ad_long_coordinate_bad_bound", "seal_ad",
          [obj(scope="x" * 65536, table="message", row="m1", path="text", bound=[["attachment", True]])],
          "Bound values are read before writing the coordinate lengths.", error("bad_input")),
@@ -1051,7 +1074,8 @@ def main():
 
     # a stage 1 vector this script does not know would be one that is only pinned by Rust
     for name in stage1_files():
-        if name not in cases:
+        # a stage 0 case may use a stage 1 `fn` (the b64len cases): it is compared below instead
+        if name not in cases and name not in stage0:
             problems.append(f"{name}: a stage 1 vector this script cannot compute")
     for name, want in stage0.items():
         path = os.path.join(FIXTURES, name)
@@ -1070,7 +1094,8 @@ def main():
         print(f"{len(computed)} stage 1 and {len(stage0)} stage 0 vectors agree with this script; "
               f"{len(ecdsa_only)} are ECDSA only")
         return 0
-    json.dump({"files": computed, "ecdsa_only": ecdsa_only, "fns": sorted({c["fn"] for c in cases.values()})},
+    json.dump({"files": computed, "ecdsa_only": ecdsa_only, "stage0": sorted(stage0),
+               "fns": sorted({c["fn"] for c in cases.values()})},
               sys.stdout, indent=2, sort_keys=True)
     print()
     return 0

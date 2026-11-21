@@ -6,7 +6,7 @@
 // `file_plan_*`, `file_seal_*` and `file_open_*` vectors hold this to the same bytes as core, and
 // `seal.test.ts` compares the plan with the wasm export for the same inputs.
 
-import { b64, clearBytes, u32be, unb64, utf8 } from './bytes';
+import { b64, clearBytes, u32be, unb64, unb64Len, utf8 } from './bytes';
 import type { Bytes } from './bytes';
 import { aesOpen, aesSeal, deriveAesHandle, key32, sha256Text } from './crypto';
 import { isPaddedLen, MAX_PADDED, pad, paddedLen, unpad } from './pad';
@@ -98,8 +98,8 @@ export async function fileSeal(input: FileSealInput): Promise<FileSealed> {
     key32(key);
     // the thumbnail flag is read before the next input is decoded (F4 stage 0, core's order)
     if (typeof thumb !== 'boolean') throw new SealError('bad_input');
-    const prefix = unb64(prefixB64);
-    if (prefix.length !== PREFIX_LEN) throw new SealError('bad_length');
+    // judged by its text's length before its alphabet, as core's `unb64_arr` (lbf4 H1)
+    const prefix = unb64Len(prefixB64, PREFIX_LEN);
     plain = unb64(plainB64);
     const plan = filePlan(plain.length, prefix);
     const k = await deriveAesHandle('content', key, thumb ? 'chorus/v1/thumb' : 'chorus/v1/file', ['encrypt']);

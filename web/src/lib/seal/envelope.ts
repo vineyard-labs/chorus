@@ -9,7 +9,7 @@
 // `newer_version` whatever else the object holds), then the keys, then the nonce and ciphertext,
 // then the sealer — so this module answers with the same codes as `seal_envelope_check`.
 
-import { b64, clearBytes, copy, fromUtf8, unb64 } from './bytes';
+import { b64, clearBytes, copy, fromUtf8, unb64, unb64Len } from './bytes';
 import type { Bytes } from './bytes';
 import { canonicalBytes } from './json';
 import { jsonElements } from './elements';
@@ -105,8 +105,9 @@ export function parseEnvelope(value: unknown): ParsedEnvelope {
     if (typeof v !== 'string') throw new SealError('bad_envelope');
     return v;
   };
-  const nonce = unb64(text('n'));
-  if (nonce.length !== NONCE_LEN) throw new SealError('bad_length');
+  // fixed-length fields are judged by their text's length before their alphabet, as core's
+  // `unb64_arr` does (lbf4 H1)
+  const nonce = unb64Len(text('n'), NONCE_LEN);
   const ct = unb64(text('c'));
   if (ct.length < TAG_LEN) throw new SealError('bad_length');
   const hasK = Object.hasOwn(o, 'k');
@@ -114,8 +115,7 @@ export function parseEnvelope(value: unknown): ParsedEnvelope {
   if (hasK && hasW) throw new SealError('bad_envelope');
   if (!hasK && !hasW) throw new SealError('bad_envelope');
   if (hasK) {
-    const kid = unb64(text('k'));
-    if (kid.length !== KID_LEN) throw new SealError('bad_length');
+    const kid = unb64Len(text('k'), KID_LEN);
     return { form: 'k', nonce, ct, kid };
   }
   // the list and each pair as JSON text carries them: own indexed data, never their iteration
@@ -130,13 +130,11 @@ export function parseEnvelope(value: unknown): ParsedEnvelope {
     const kidText: unknown = item[0];
     const wrapText: unknown = item[1];
     if (typeof kidText !== 'string' || typeof wrapText !== 'string') throw new SealError('bad_envelope');
-    const kid = unb64(kidText);
-    if (kid.length !== KID_LEN) throw new SealError('bad_length');
+    const kid = unb64Len(kidText, KID_LEN);
     // sorted by the kid's text, strictly: a duplicate or an unsorted list is refused
     if (prev !== null && prev >= kidText) throw new SealError('bad_envelope');
     prev = kidText;
-    const wrap = unb64(wrapText);
-    if (wrap.length !== KEY_WRAP_LEN) throw new SealError('bad_length');
+    const wrap = unb64Len(wrapText, KEY_WRAP_LEN);
     wraps.push({ kid, kidText, wrap });
   }
   return { form: 'w', nonce, ct, wraps };

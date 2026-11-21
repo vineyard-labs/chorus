@@ -43,7 +43,11 @@ describe('a refused base64url text leaves no decoded bytes behind (F3-A5)', () =
 
   it('in the worker', () => {
     for (const text of late) {
-      const { error, made } = allocations(() => parseEnvelope({ $s: 1, n: text, c: 'AAAA', k: 'AAAA' }));
+      // the ciphertext, which has no fixed length: a fixed-length field is refused by its length
+      // first (`bad_length`, core's order, lbf4 H1) and never reaches the decoder with such a text
+      const { error, made } = allocations(() =>
+        parseEnvelope({ $s: 1, n: 'AAAAAAAAAAAAAAAA', c: text, k: 'AAAAAAAAAAAAAAAAAAAAAA' }),
+      );
       expect(error).toBeInstanceOf(SwError);
       expect((error as SwError).code).toBe('bad_base64');
       for (const bytes of made) expect(bytes.every((b) => b === 0)).toBe(true);

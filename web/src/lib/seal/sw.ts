@@ -95,6 +95,18 @@ function unb64url(text: string): Bytes {
   return out;
 }
 
+/**
+ * [`unb64url`] for a field of a fixed byte length, in core's order (`enc::unb64_len`): an impossible
+ * text length is `bad_base64`, then a text length that decodes to another byte count is
+ * `bad_length`, and only then the alphabet (lbf4 H1).
+ */
+function unb64urlLen(text: string, len: number): Bytes {
+  const n = text.length;
+  if (n % 4 === 1) throw new SwError('bad_base64');
+  if (Math.floor(n / 4) * 3 + Math.max(0, (n % 4) - 1) !== len) throw new SwError('bad_length');
+  return unb64url(text);
+}
+
 /** Concatenate a list of byte strings into one buffer; no argument-count limit can be hit. */
 function concat(parts: Bytes[]): Bytes {
   let total = 0;
@@ -269,8 +281,7 @@ export function parseEnvelope(value: unknown): SwEnvelope {
     if (typeof v !== 'string') throw new SwError('bad_envelope');
     return v;
   };
-  const nonce = unb64url(text('n'));
-  if (nonce.length !== NONCE_LEN) throw new SwError('bad_length');
+  const nonce = unb64urlLen(text('n'), NONCE_LEN);
   const ct = unb64url(text('c'));
   if (ct.length < TAG_LEN) throw new SwError('bad_length');
   const hasK = Object.hasOwn(o, 'k');
@@ -278,8 +289,7 @@ export function parseEnvelope(value: unknown): SwEnvelope {
   if (hasK && hasW) throw new SwError('bad_envelope');
   if (!hasK && !hasW) throw new SwError('bad_envelope');
   if (hasK) {
-    const kid = unb64url(text('k'));
-    if (kid.length !== KID_LEN) throw new SwError('bad_length');
+    const kid = unb64urlLen(text('k'), KID_LEN);
     return { form: 'k', nonce, ct, kid: b64url(kid) };
   }
   // the list and each pair as JSON text carries them: own indexed data, never their iteration
@@ -294,12 +304,10 @@ export function parseEnvelope(value: unknown): SwEnvelope {
     const kidText: unknown = item[0];
     const wrapText: unknown = item[1];
     if (typeof kidText !== 'string' || typeof wrapText !== 'string') throw new SwError('bad_envelope');
-    const kid = unb64url(kidText);
-    if (kid.length !== KID_LEN) throw new SwError('bad_length');
+    unb64urlLen(kidText, KID_LEN); // checked for its length and alphabet; the text is what is kept
     if (prev !== null && prev >= kidText) throw new SwError('bad_envelope');
     prev = kidText;
-    const wrap = unb64url(wrapText);
-    if (wrap.length !== KEY_WRAP_LEN) throw new SwError('bad_length');
+    const wrap = unb64urlLen(wrapText, KEY_WRAP_LEN);
     wraps.push({ kidText, wrap });
   }
   return { form: 'w', nonce, ct, wraps };

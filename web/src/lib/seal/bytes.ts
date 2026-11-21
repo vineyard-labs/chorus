@@ -136,6 +136,20 @@ export function unb64(text: string): Bytes {
 }
 
 /** Whether a text is canonical base64url: a possible length, the alphabet, zero spare low bits. */
+/**
+ * [`unb64`] for an argument of a fixed byte length, in core's order (`enc::unb64_len`): a text
+ * length no base64url has is `bad_base64`, then the byte count that length decodes to is
+ * `bad_length` when it is not `len`, and only then is the alphabet read (`bad_base64`). So `"!!"`
+ * for a 12-byte nonce is `bad_length` here as in core, not `bad_base64`.
+ */
+export function unb64Len(text: string, len: number): Bytes {
+  if (typeof text !== 'string') throw new SealError('bad_input');
+  const n = text.length;
+  if (n % 4 === 1) throw new SealError('bad_base64');
+  if (Math.floor(n / 4) * 3 + Math.max(0, (n % 4) - 1) !== len) throw new SealError('bad_length');
+  return unb64(text);
+}
+
 function canonicalB64(text: string): boolean {
   const n = text.length;
   if (n % 4 === 1) return false;

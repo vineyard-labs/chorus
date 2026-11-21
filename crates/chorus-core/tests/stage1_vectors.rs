@@ -88,6 +88,9 @@ fn every_stage_1_vector_is_one_the_anchor_covers() {
     let computed: BTreeSet<String> = answer["files"].as_object().expect("files").keys().cloned().collect();
     let ecdsa: BTreeSet<String> =
         answer["ecdsa_only"].as_array().expect("ecdsa_only").iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    // stage 0 cases the script also writes and compares (`stage0_cases`), some with a stage 1 `fn`
+    let stage0: BTreeSet<String> =
+        answer["stage0"].as_array().expect("stage0").iter().map(|v| v.as_str().unwrap().to_string()).collect();
 
     let mut seen = 0;
     for entry in std::fs::read_dir(fixtures()).expect("fixtures/crypto") {
@@ -101,8 +104,11 @@ fn every_stage_1_vector_is_one_the_anchor_covers() {
         if !known.contains(fn_name) {
             continue;
         }
-        seen += 1;
         let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if stage0.contains(&name) {
+            continue; // compared by the script's own stage 0 check
+        }
+        seen += 1;
         assert!(
             computed.contains(&name) || ecdsa.contains(&name),
             "{name} uses a stage 1 `fn` the anchor does not compute or declare ECDSA only, so only Rust pins it"

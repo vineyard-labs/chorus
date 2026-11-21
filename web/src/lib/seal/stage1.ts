@@ -10,7 +10,7 @@
 // Nothing here keeps a key: the caller passes the key it holds (32 raw bytes for a MAC's key, the
 // PKCS#8 of a signing key for a signature), and the module derives what it needs per call.
 
-import { b64, checkText, concat, concatAll, fromUtf8, lp, lpText, ls, u16be, u32be, u8, unb64, utf8 } from './bytes';
+import { b64, checkText, concat, concatAll, fromUtf8, lp, lpText, ls, u16be, u32be, u8, unb64, unb64Len, utf8 } from './bytes';
 import type { Bytes } from './bytes';
 import {
   canonicalSpki,
@@ -289,7 +289,8 @@ async function tagOf(key: Bytes, statement: Bytes): Promise<string> {
  * statement that cannot be built, never reaches an HKDF or an HMAC with a secret.
  */
 async function checkTag(statement: Bytes, key: () => Promise<Bytes>, tagB64: string): Promise<boolean> {
-  const tag = key32(unb64(tagB64));
+  // a tag is judged by its text's length before its alphabet, as core's `unb64_arr` (lbf4 H1)
+  const tag = unb64Len(tagB64, 32);
   return macMatches(await importHmacKey(await key()), statement, tag);
 }
 
@@ -625,7 +626,7 @@ export async function sealRecoverySecretDecode(secretB64: string): Promise<{
 
 /** `seal_approve_code`: the 10 secret bytes as a person reads them (§4.9). */
 export async function sealApproveCode(o: { a: string }): Promise<string> {
-  return codeText(unb64(o.a));
+  return codeText(unb64Len(o.a, 10));
 }
 
 /** `seal_approve_code_decode`: a typed code back to its bytes. */
@@ -635,8 +636,7 @@ export async function sealApproveCodeDecode(typed: string): Promise<string> {
 
 /** `Ka = HKDF(a, "chorus/v1/approve")` (§4.9), where `a` is the code's 10 bytes. */
 async function approveKey(a: string): Promise<Bytes> {
-  const code = unb64(a);
-  if (code.length !== 10) throw new SealError('bad_length');
+  const code = unb64Len(a, 10);
   return hkdf(code, 'chorus/v1/approve');
 }
 
