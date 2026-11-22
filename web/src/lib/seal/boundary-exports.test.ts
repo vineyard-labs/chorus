@@ -652,7 +652,7 @@ spec(sw.swFixtureApi.unwrap, {
 
 // ---- the modules, enumerated ----
 
-const ALL_MODULES: [string, Record<string, unknown>, typeof SealError | typeof sw.SwError][] = [
+const MODULES: [string, Record<string, unknown>, typeof SealError | typeof sw.SwError][] = [
   ['page', page as Record<string, unknown>, SealError],
   ['layout', layout as Record<string, unknown>, SealError],
   ['envelope', envelope as Record<string, unknown>, SealError],
@@ -660,9 +660,6 @@ const ALL_MODULES: [string, Record<string, unknown>, typeof SealError | typeof s
   ['raw', raw as Record<string, unknown>, SealError],
   ['sw', sw as Record<string, unknown>, sw.SwError],
 ];
-/** The modules moved onto the boundary so far; the rest follow one commit each (laneB F5). */
-const MOVED = new Set(['envelope', 'device', 'layout', 'page', 'raw']);
-const MODULES = ALL_MODULES.filter(([name]) => MOVED.has(name));
 
 /** Every function a module exports, with the functions of an exported object of functions. */
 function functionsOf(module: Record<string, unknown>): [string, Fn][] {
@@ -686,7 +683,7 @@ describe('every export of the seal modules reads its input through the boundary 
   });
 
   it('enumerated the modules, not an empty list', () => {
-    const count = ALL_MODULES.reduce((n, [, exports]) => n + functionsOf(exports).length, 0);
+    const count = MODULES.reduce((n, [, exports]) => n + functionsOf(exports).length, 0);
     expect(count).toBeGreaterThan(100);
   });
 

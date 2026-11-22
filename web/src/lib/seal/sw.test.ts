@@ -238,8 +238,9 @@ describe('a key the worker cannot use is refused before any crypto', () => {
     // openK is exported too: a missing key is `bad_key`, not a TypeError on `key.seal`
     expect(await codeOfAsync(() => openK(envelope, undefined as unknown as SwHeldKey, ad))).toBe('bad_key');
 
-    // a key list that is not a list, or holds nothing, is `no_key` — never a TypeError
-    expect(await codeOfAsync(() => open(envelope, undefined as unknown as SwHeldKey[], ad))).toBe('no_key');
+    // a key list that is not a list is the boundary's `bad_input`, as the page's `open` answers
+    // (laneB F5); one that holds nothing is `no_key` — never a TypeError
+    expect(await codeOfAsync(() => open(envelope, undefined as unknown as SwHeldKey[], ad))).toBe('bad_input');
     expect(await codeOfAsync(() => open(envelope, [undefined as unknown as SwHeldKey], ad))).toBe('no_key');
     const wEnvelope = await sealMulti({
       content: new Uint8Array(32).fill(0x66),
@@ -248,7 +249,7 @@ describe('a key the worker cannot use is refused before any crypto', () => {
       value: 'w',
       audiences: [{ key, wrapNonce: new Uint8Array(12).fill(0xb2) }],
     });
-    expect(await codeOfAsync(() => openW(wEnvelope, undefined as unknown as SwHeldKey[], ad))).toBe('no_key');
+    expect(await codeOfAsync(() => openW(wEnvelope, undefined as unknown as SwHeldKey[], ad))).toBe('bad_input');
     expect(await codeOfAsync(() => openW(wEnvelope, [undefined as unknown as SwHeldKey], ad))).toBe('no_key');
     // and a wrap that is not bytes is `bad_input`, as the page's `unwrapWith` answers, never a
     // TypeError: a lookalike with Uint8Array's prototype is measured by its intrinsic length too
@@ -325,6 +326,18 @@ it('refuses associated data or a context that is not bytes, as the page and core
   const error = await openW(wEnvelope, [held], detached).catch((e: unknown) => e);
   expect(error).toBeInstanceOf(SwError);
   expect((error as SwError).code).toBe('bad_input');
+  // and on every other path (Hydrogen 3): openK and open with a `k` envelope answered open_failed
+  // (WebCrypto's TypeError caught as a failed decrypt), unwrap's context threw a raw TypeError
+  for (const run of [
+    () => openK(envelope, held, detached),
+    () => open(envelope, [held], detached),
+    () => open(wEnvelope, [held], detached),
+    () => unwrap(held, new Uint8Array(60), 'env', 'key:x', detached),
+  ]) {
+    const refused = await run().catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(SwError);
+    expect((refused as SwError).code).toBe('bad_input');
+  }
 });
 
 it('refuses a non-string base64url argument and a missing AD input as bad_input (lbf4 H5)', async () => {
