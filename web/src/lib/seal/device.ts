@@ -8,7 +8,7 @@
 // IndexedDB clone, and so do the public bytes next to it.
 
 import { clearBytes, concat } from './bytes';
-import { inputs } from './boundary';
+import { inputs, isCryptoKey } from './boundary';
 import type { Inputs } from './boundary';
 import type { Bytes } from './bytes';
 import {
@@ -186,9 +186,12 @@ export async function eciesWrapWithKey(
   }
 }
 
-/** A `CryptoKey` argument, or `bad_key`: an object that is not a key is no key. */
+/**
+ * A `CryptoKey` argument, or `bad_key`: an object that is not a key is no key, and neither is a
+ * Proxy, whatever its traps do (`isCryptoKey` runs none).
+ */
 function cryptoKeyOf(value: unknown): CryptoKey {
-  if (!(value instanceof CryptoKey)) throw new SealError('bad_key');
+  if (!isCryptoKey(value)) throw new SealError('bad_key');
   return value;
 }
 
@@ -313,7 +316,8 @@ export async function verify(input: VerifyInput): Promise<boolean> {
     // signature are bytes. A signature that is not 64 bytes is never copied (Astra 9); it is
     // `bad_signature` once the key's point has been judged, which core does first
     let spki: Bytes | undefined;
-    if (!(o.key instanceof CryptoKey)) {
+    // a Proxy is neither a key handle nor bytes: `bad_input` from `measure`, no trap run
+    if (!isCryptoKey(o.key)) {
       if (i.measure(o.key) !== 91) throw new SealError('bad_point');
       spki = canonicalSpki(i.bytes(o.key));
     }

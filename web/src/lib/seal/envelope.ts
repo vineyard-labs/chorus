@@ -93,8 +93,21 @@ function plainObject(value: unknown): Record<string, unknown> {
   return out;
 }
 
-/** Parse a JSON value as an envelope (§3.1); throws the documented code on a refusal. */
+/**
+ * Parse a JSON value as an envelope (§3.1); throws the documented code on a refusal. Every reflective
+ * read of the value (its prototype, keys, members, the wrap list) is inside: a Proxy trap that throws,
+ * or a revoked Proxy, is `bad_envelope`, never its own error (laneB F6, Opus 4, Hydrogen 1).
+ */
 export function parseEnvelope(value: unknown): ParsedEnvelope {
+  try {
+    return parseEnvelopeValue(value);
+  } catch (e) {
+    if (e instanceof SealError) throw e;
+    throw new SealError('bad_envelope');
+  }
+}
+
+function parseEnvelopeValue(value: unknown): ParsedEnvelope {
   const o = plainObject(value);
   const version = o['$s'];
   // `$s` is a JSON integer; 1 is this version, anything greater is "needs a newer Chorus",

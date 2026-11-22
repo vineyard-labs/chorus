@@ -795,6 +795,82 @@ describe('every export of the seal modules reads its input through the boundary 
   }
 });
 
+// ---- Proxies whose traps throw ----
+
+const TRAPS = ['getPrototypeOf', 'ownKeys', 'getOwnPropertyDescriptor', 'get', 'has', 'revoked'] as const;
+
+/** A Proxy over `target` whose `trap` throws (`fired` notes that it ran), or a revoked Proxy. */
+function throwingProxy(target: object, trap: (typeof TRAPS)[number], fired: () => void): unknown {
+  if (trap === 'revoked') {
+    const { proxy, revoke } = Proxy.revocable(target, {});
+    revoke();
+    return proxy;
+  }
+  return new Proxy(target, {
+    [trap]: () => {
+      fired();
+      throw new Error(`the ${trap} trap`);
+    },
+  });
+}
+
+describe('Proxies at the boundary (laneB F6, Opus 4, Hydrogen 1)', () => {
+  it("refuses a Proxy whose reflective trap throws with the module error", async () => {
+    // every slot of every export, each trap in turn, over the valid argument (a real CryptoKey, an
+    // envelope, a record...): a trap's error must never escape, and a trap that ran (or a revoked
+    // Proxy, on which every reflective step throws) must end in the slot's own refusal. A Proxy whose
+    // trap is never consulted may answer; a real CryptoKey behind a Proxy is still no CryptoKey, since
+    // WebCrypto refuses it with its own TypeError
+    const failures: string[] = [];
+    const covered = new Set<string>();
+    for (const [module, exports, ErrorClass] of MODULES) {
+      for (const [name, fn] of functionsOf(exports)) {
+        const entry = SPECS.get(fn);
+        if (!entry || 'none' in entry) continue;
+        for (const slot of entry.slots) {
+          for (const trap of TRAPS) {
+            const args = entry.args();
+            const valid = at(args, slot.path);
+            let ran = trap === 'revoked';
+            const target = typeof valid === 'object' && valid !== null ? valid : {};
+            setAt(args, slot.path, throwingProxy(target, trap, () => (ran = true)));
+            const outcome = await settle(() => fn(...args));
+            const want = codeFor(slot, 'a Proxy');
+            const where = `${module}.${name} ${JSON.stringify(slot.path)} (${slot.kind}) ${trap}`;
+            if (slot.kind === 'envelope' || slot.kind === 'cryptoKey') covered.add(`${module}.${name} ${slot.kind}`);
+            if (!outcome.ok && !(outcome.error instanceof ErrorClass)) {
+              failures.push(`${where}: threw ${String(outcome.error)}, want ${ErrorClass.name}(${want})`);
+            } else if (ran && outcome.ok) {
+              failures.push(`${where}: answered, want ${want}`);
+            } else if (ran && (outcome as { error: SealError }).error.code !== want) {
+              failures.push(`${where}: ${(outcome as { error: SealError }).error.code}, want ${want}`);
+            }
+          }
+        }
+      }
+    }
+    expect(failures).toEqual([]);
+    // every envelope entry point (page 2, layout 1, envelope 4, raw 1, worker 7) and every function
+    // with a CryptoKey parameter (page 3, device 6) was among them
+    expect([...covered].filter((c) => c.endsWith(' envelope')).length).toBe(15);
+    expect([...covered].filter((c) => c.endsWith(' cryptoKey')).length).toBe(9);
+  });
+
+  it("verify takes a Proxy where a CryptoKey or an SPKI goes for neither: bad_input, the trap's error never escapes", async () => {
+    const statement = utf8('statement');
+    const publicKey = await device.importPublicKey(signing.spki.slice());
+    // the key itself verifies, so only the Proxy can be what is refused
+    expect(await device.verify({ key: publicKey, statement, signature: signature.slice() })).toBe(true);
+    for (const trap of TRAPS) {
+      const key = throwingProxy(publicKey, trap, () => {});
+      await expect(device.verify({ key: key as CryptoKey, statement, signature: signature.slice() })).rejects.toMatchObject({
+        name: 'SealError',
+        code: 'bad_input',
+      });
+    }
+  });
+});
+
 describe('utf8Length counts what core counts (laneB F5, Astra 5)', () => {
   it.each([
     ['', 0],

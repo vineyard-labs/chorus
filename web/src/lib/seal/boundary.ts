@@ -25,7 +25,8 @@
 //   would not be the one the caller passed (Astra 3).
 //
 // A refusal is the module's own `bad_input` (`SealError` on the page, `SwError` in the worker). A
-// trap of a Proxy that throws is a refusal too, never an uncaught error.
+// trap of a Proxy that throws is a refusal too, never an uncaught error: the envelope parsers answer
+// `bad_envelope` for one, and a `CryptoKey` argument is judged by `isCryptoKey`, which runs no trap.
 
 import { SealError } from './errors';
 import type { Bytes } from './bytes';
@@ -121,6 +122,25 @@ export function utf8Length(text: string): number {
 }
 
 const isLow = (unit: number): boolean => unit >= 0xdc00 && unit <= 0xdfff;
+
+// WebIDL's `type` getter checks the receiver's internal slot: a real key answers, anything else
+// throws, and a Proxy (even over a real key) is anything else without a single trap being run.
+// `instanceof` asks the Proxy's `getPrototypeOf` trap instead, which may throw, and it passes a Proxy
+// over a real key that WebCrypto then refuses with its own TypeError (laneB F6, Opus 4, Hydrogen 1).
+const cryptoKeyTypeOf = (typeof CryptoKey === 'function'
+  ? Object.getOwnPropertyDescriptor(CryptoKey.prototype, 'type')?.get
+  : undefined) as ((this: unknown) => unknown) | undefined;
+
+/** Whether `value` is a real `CryptoKey` (any realm): never a Proxy, and no trap is ever run. */
+export function isCryptoKey(value: unknown): value is CryptoKey {
+  if (typeof value !== 'object' || value === null || !cryptoKeyTypeOf) return false;
+  try {
+    cryptoKeyTypeOf.call(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** The intrinsic length of an attached `Uint8Array` from any realm; `undefined` for anything else. */
 export function attachedLength(value: unknown): number | undefined {

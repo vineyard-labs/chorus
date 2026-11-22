@@ -280,8 +280,20 @@ function plainObject(value: unknown): Record<string, unknown> {
   return out;
 }
 
-/** Parse an envelope (§3.1), in core's order: version, keys, nonce, ciphertext, sealer. */
+/**
+ * Parse an envelope (§3.1), in core's order: version, keys, nonce, ciphertext, sealer. A Proxy trap
+ * that throws while the value is read, or a revoked Proxy, is `bad_envelope` (laneB F6, Opus 4).
+ */
 export function parseEnvelope(value: unknown): SwEnvelope {
+  try {
+    return parseEnvelopeValue(value);
+  } catch (e) {
+    if (e instanceof SwError) throw e;
+    throw new SwError('bad_envelope');
+  }
+}
+
+function parseEnvelopeValue(value: unknown): SwEnvelope {
   const o = plainObject(value);
   const version = o['$s'];
   // `$s` is a JSON integer: 1 is this version, greater is `newer_version`, anything else is

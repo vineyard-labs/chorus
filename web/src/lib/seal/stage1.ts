@@ -51,8 +51,10 @@ export function rootFields(o: RootInput): Bytes {
 }
 
 function readRootFields(o: RootInput): { epoch: Bytes; exchange: Bytes; sign: Bytes } {
-  // §4.8's epochs start at 1: no record at epoch 0 has a statement, and `u32be` covers the rest
-  if (o.epoch < 1) throw new SealError('bad_input');
+  // §4.8's epochs start at 1: no record at epoch 0 has a statement, and `u32be` covers the rest. A
+  // non-number is refused before it is compared: the JSON snapshot of an object is a null-prototype
+  // copy, which `<` cannot convert (a raw TypeError, laneB F6)
+  if (typeof o.epoch !== 'number' || o.epoch < 1) throw new SealError('bad_input');
   const epoch = u32be(o.epoch);
   checkText(o.account);
   checkText(o.kid);
