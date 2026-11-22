@@ -7,7 +7,7 @@
 // vectors `envelope_check_version_2p53`/`_2p64`/`_fraction` pin the same rule from the outside.
 
 import { beforeAll, describe, expect, it, vi } from 'vitest';
-import { open, openParsed, parseEnvelope, seal, sealCanonical, sealMulti, sealMultiCanonical } from './envelope';
+import { open, parseEnvelope, seal, sealMulti } from './envelope';
 import { eciesUnwrapRaw, eciesWrapWithKey, generateExchangeKey } from './device';
 import { importExchangePublic } from './crypto';
 import type { Audience } from './envelope';
@@ -214,51 +214,22 @@ it('clears the private seal buffers after success and rejection (F2 sweep)', asy
 describe('the exported lower-level sealers own their inputs too (lbf4 H4)', () => {
   const enc = (t: string) => new TextEncoder().encode(t) as Uint8Array<ArrayBuffer>;
 
-  it('sealCanonical and sealMultiCanonical use the bytes they were called with', async () => {
+  it('the envelope module exports only its checked entry points (laneB F5, Astra 4 and 2)', async () => {
+    // sealCanonical, sealMultiCanonical and openParsed took a key's parts (or a bare kid and wrap
+    // handle) without the issued-tuple check, and openParsed read the caller's AD after its wrap
+    // opened; they are internal now, and raw.ts seals and opens through the checked entry points
+    const envelopeModule = (await import('./envelope')) as Record<string, unknown>;
+    const functions = Object.keys(envelopeModule).filter((k) => typeof envelopeModule[k] === 'function').sort();
+    expect(functions).toEqual(['checkEnvelope', 'open', 'parseEnvelope', 'seal', 'sealMulti', 'snapshotEnvelope']);
     const key = await importSecret(new Uint8Array(32).fill(0x11));
-    const nonce = new Uint8Array(12).fill(0xa1);
-    const ad = enc('ad');
-    const value = enc('"x"');
-    const pending = sealCanonical(key, nonce, ad, value);
-    nonce.fill(0);
-    ad.fill(0);
-    value.fill(0x20);
-    const k = await pending;
-    expect(k.n).toBe('oaGhoaGhoaGhoaGh');
-    expect(await open({ envelope: k, keys: [key], ad: enc('ad') })).toBe('x');
-
-    const secret = new Uint8Array(32).fill(0x66);
-    const wNonce = new Uint8Array(12).fill(0xa1);
-    const wAd = enc('ad');
-    const plain = enc('"y"');
-    const wrapNonce = new Uint8Array(12).fill(0xb2);
-    const pendingW = sealMultiCanonical(secret, wNonce, wAd, plain, [{ key, wrapNonce }]);
-    secret.fill(0);
-    wNonce.fill(0);
-    wAd.fill(0);
-    plain.fill(0x20);
-    wrapNonce.fill(0);
-    const w = await pendingW;
-    expect(w.n).toBe('oaGhoaGhoaGhoaGh');
-    expect(await open({ envelope: w, keys: [key], ad: enc('ad') })).toBe('y');
-  });
-
-  it('openParsed opens a multi-audience envelope with the associated data it was called with (laneB F5, Astra 2)', async () => {
-    // lane E's `owned(ad)` at this exported boundary (f97f4bde) was lost in the integration: the wrap
-    // opened under the original AD and the content decrypt then read the caller's reused buffer
-    const key = await importSecret(new Uint8Array(32).fill(0x12));
-    const other = await importSecret(new Uint8Array(32).fill(0x13));
-    const envelope = await sealMulti({
-      content: new Uint8Array(32).fill(0x70),
-      nonce: new Uint8Array(12).fill(0xa1),
-      ad: enc('ad'),
-      value: 'parsed',
-      audiences: [{ key, wrapNonce: new Uint8Array(12).fill(0xbb) }, { key: other, wrapNonce: new Uint8Array(12).fill(0xbc) }],
-    });
-    const ad = enc('ad');
-    const pending = openParsed(parseEnvelope(envelope), [key], ad);
-    ad.fill(0);
-    await expect(pending).resolves.toBe('parsed');
+    const other = await importSecret(new Uint8Array(32).fill(0x22));
+    const mixed = { kid: key.kid, seal: other.seal, wrap: key.wrap } as SealKey;
+    const input = { nonce: new Uint8Array(12).fill(0xa1), ad: enc('ad'), value: 'x' };
+    await expect(seal({ ...input, key: { ...key } })).rejects.toMatchObject({ code: 'bad_key' });
+    await expect(seal({ ...input, key: mixed })).rejects.toMatchObject({ code: 'bad_key' });
+    await expect(
+      sealMulti({ ...input, content: new Uint8Array(32).fill(0x66), audiences: [{ key: mixed, wrapNonce: new Uint8Array(12) }] }),
+    ).rejects.toMatchObject({ code: 'bad_key' });
   });
 
   it('eciesWrapWithKey frames and wraps the nonce and secret it was called with', async () => {

@@ -27,7 +27,8 @@ import {
   wrapWith,
 } from './crypto';
 import { eciesUnwrapRaw, eciesWrapWithKey, sign as signHandle } from './device';
-import { openParsed, parseEnvelope, sealCanonical, sealMultiCanonical } from './envelope';
+import { open as openHandle, seal as sealHandle, sealMulti as sealMultiHandle, snapshotEnvelope } from './envelope';
+import { inputs } from './boundary';
 import type { EnvelopeK, EnvelopeW } from './envelope';
 import { canonicalBytes } from './json';
 import { importSecret } from './keys';
@@ -101,18 +102,19 @@ export interface SealInput {
 
 /** The `k` envelope of §3.1, from a base64url key, nonce and associated data. */
 export async function seal(input: SealInput): Promise<EnvelopeK> {
-  // decoded in core's order into this adapter's own buffers, which are cleared afterwards (F2 sweep)
-  const secret = key32(unb64(input.key));
-  let nonce: Bytes | undefined;
-  let ad: Bytes | undefined;
-  let plain: Bytes | undefined;
+  // decoded in core's order into this adapter's own buffers, which are cleared afterwards (F2
+  // sweep); the value is judged here too (its canonical text), then sealed by the checked page
+  // entry point, which takes an issued key only (Astra 4)
+  const i = inputs();
   try {
-    nonce = nonce12(unb64(input.nonce));
-    ad = unb64(input.ad);
-    plain = canonicalBytes(input.value);
-    return await sealCanonical(await importSecret(secret), nonce, ad, plain);
+    const secret = key32(i.own(unb64(input.key)));
+    const nonce = nonce12(i.own(unb64(input.nonce)));
+    const ad = i.own(unb64(input.ad));
+    const value = i.json(input.value);
+    i.own(canonicalBytes(value));
+    return await sealHandle({ key: await importSecret(secret), nonce, ad, value });
   } finally {
-    clearBytes(secret, nonce, ad, plain);
+    i.clear();
   }
 }
 
@@ -128,28 +130,25 @@ export interface SealMultiInput {
 export async function sealMulti(input: SealMultiInput): Promise<EnvelopeW> {
   // every buffer this adapter decodes is its own and is cleared, on success and on any refusal:
   // the content key, each audience's secret once imported, and the rest (b2's `useDecoded`)
-  const decoded: Bytes[] = [];
-  const own = (bytes: Bytes): Bytes => {
-    decoded.push(bytes);
-    return bytes;
-  };
+  const i = inputs();
   try {
-    const content = key32(own(unb64(input.content_key)));
-    const nonce = nonce12(own(unb64(input.nonce)));
-    const ad = own(unb64(input.ad));
-    const plain = own(canonicalBytes(input.value));
+    const content = key32(i.own(unb64(input.content_key)));
+    const nonce = nonce12(i.own(unb64(input.nonce)));
+    const ad = i.own(unb64(input.ad));
+    const value = i.json(input.value);
+    i.own(canonicalBytes(value));
     if (!Array.isArray(input.audiences)) throw new SealError('bad_input');
     const raw = input.audiences.map((audience) => {
       if (audience === null || typeof audience !== 'object') throw new SealError('bad_input');
-      return { secret: key32(own(unb64(audience.key))), wrapNonce: nonce12(own(unb64(audience.wrap_nonce))) };
+      return { secret: key32(i.own(unb64(audience.key))), wrapNonce: nonce12(i.own(unb64(audience.wrap_nonce))) };
     });
     const audiences = await Promise.all(raw.map(async ({ secret, wrapNonce }) => ({
       key: await importSecret(secret),
       wrapNonce,
     })));
-    return await sealMultiCanonical(content, nonce, ad, plain, audiences);
+    return await sealMultiHandle({ content, nonce, ad, value, audiences });
   } finally {
-    clearBytes(...decoded);
+    i.clear();
   }
 }
 
@@ -161,15 +160,17 @@ export interface OpenInput {
 }
 
 export async function open(input: OpenInput): Promise<unknown> {
-  const envelope = parseEnvelope(input.envelope);
-  if (!Array.isArray(input.keys)) throw new SealError('bad_input');
-  const secrets = input.keys.map((key) => key32(unb64(key)));
-  let ad: Bytes | undefined;
+  const i = inputs();
   try {
-    ad = unb64(input.ad);
-    return await openParsed(envelope, await Promise.all(secrets.map(importSecret)), ad);
+    // the envelope first, as core reads it, kept as the validated plain data it snapshots to
+    const envelope = snapshotEnvelope(input.envelope);
+    if (!Array.isArray(input.keys)) throw new SealError('bad_input');
+    const secrets = input.keys.map((key) => key32(i.own(unb64(key))));
+    const ad = i.own(unb64(input.ad));
+    const keys = await Promise.all(secrets.map(importSecret));
+    return await openHandle({ envelope, keys, ad });
   } finally {
-    clearBytes(ad, ...secrets);
+    i.clear();
   }
 }
 

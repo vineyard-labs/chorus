@@ -9,7 +9,9 @@
 // `newer_version` whatever else the object holds), then the keys, then the nonce and ciphertext,
 // then the sealer — so this module answers with the same codes as `seal_envelope_check`.
 
-import { b64, clearBytes, copy, fromUtf8, unb64, unb64Len } from './bytes';
+import { b64, clearBytes, fromUtf8, unb64, unb64Len } from './bytes';
+import { inputs } from './boundary';
+import type { Inputs } from './boundary';
 import type { Bytes } from './bytes';
 import { canonicalBytes } from './json';
 import { jsonElements } from './elements';
@@ -18,6 +20,7 @@ import { aesOpen, aesSeal, key32, nonce12, unwrapWith, wrapWith } from './crypto
 import type { SealKey } from './keys';
 import { contentKey, sealKeyOf } from './keys';
 import { heldKey } from './handles';
+import type { HeldParts } from './handles';
 import { pad, unpad } from './pad';
 import { SealError } from './errors';
 
@@ -169,36 +172,33 @@ export interface SealInput {
   value: unknown;
 }
 
+
 /** Seal a JSON value under one held key: the `k` envelope of §3.1. */
 export async function seal(input: SealInput): Promise<EnvelopeK> {
-  // the key is the tuple importSecret issued (B1), read before the first await
-  const key = heldKey(input.key);
-  // copies are what both the cipher and the serialised `n` use (F2-A2), and they are cleared once
-  // the envelope is written (F2 sweep)
-  const nonce = copy(nonce12(input.nonce));
-  const ad = copy(input.ad);
-  let plain: Bytes | undefined;
+  // every argument is read through the boundary before the first await (laneB F5): the key is the
+  // tuple importSecret issued (B1), and the nonce and AD are this call's copies, which both the
+  // cipher and the serialised `n` use (F2-A2) and which are cleared once the envelope is written
+  const i = inputs();
   try {
-    plain = canonicalBytes(input.value);
-    return await sealCanonical(key, nonce, ad, plain);
+    const o = i.record(input, ['key', 'nonce', 'ad', 'value']);
+    const key = heldKey(o.key);
+    const nonce = nonce12(i.bytes(o.nonce));
+    const ad = i.bytes(o.ad);
+    const plain = i.own(canonicalBytes(i.json(o.value)));
+    return await sealOwned(key, nonce, ad, plain);
   } finally {
-    clearBytes(nonce, ad, plain);
+    i.clear();
   }
 }
 
-/** Seal already validated canonical JSON bytes under a held key; the padded copy is cleared. */
-export async function sealCanonical(key: SealKey, nonce: Bytes, ad: Bytes, value: Bytes): Promise<EnvelopeK> {
-  // exported, so it takes its own copies before the first await rather than trusting its caller
-  // to own them: the nonce is framed after the cipher yields (lbf4 H4)
-  const { kid, seal } = key;
-  const iv = copy(nonce);
-  const context = copy(ad);
+/** Seal canonical JSON bytes this module owns under an issued key; the padded copy is cleared. */
+async function sealOwned(key: HeldParts, nonce: Bytes, ad: Bytes, value: Bytes): Promise<EnvelopeK> {
   const plain = pad(value);
   try {
-    const ct = await aesSeal(seal, iv, plain, context);
-    return { $s: 1, c: b64(ct), k: kid, n: b64(iv) };
+    const ct = await aesSeal(key.seal, nonce, plain, ad);
+    return { $s: 1, c: b64(ct), k: key.kid, n: b64(nonce) };
   } finally {
-    clearBytes(iv, context, plain);
+    plain.fill(0);
   }
 }
 
@@ -223,89 +223,70 @@ export interface SealMultiInput {
 
 /** Seal a JSON value for several audiences: the `w` envelope of §3.5, its list sorted by kid. */
 export async function sealMulti(input: SealMultiInput): Promise<EnvelopeW> {
-  if (!input || typeof input !== 'object') throw new SealError('bad_input');
-  const audiences = snapshotAudiences(input.audiences);
-  let nonce: Bytes | undefined;
-  let ad: Bytes | undefined;
-  let secret: Bytes | undefined;
-  let plain: Bytes | undefined;
+  const i = inputs();
   try {
-    nonce = copy(nonce12(input.nonce));
-    ad = copy(input.ad);
-    secret = copy(key32(input.content));
-    plain = canonicalBytes(input.value);
-    const keys = audiences.map(({ key, wrapNonce }) => ({ key: { kid: key.kid, wrap: key.wrap }, wrapNonce }));
-    // the same owned secret derives the content handle and is wrapped for each audience
-    return await sealMultiCanonical(secret, nonce, ad, plain, keys);
+    const o = i.record(input, ['content', 'nonce', 'ad', 'value', 'audiences']);
+    // the audiences first, as before: the list, each issued key and each wrap nonce (F2-A1)
+    const audiences = snapshotAudiences(i, o.audiences);
+    const nonce = nonce12(i.bytes(o.nonce));
+    const ad = i.bytes(o.ad);
+    // the content key is a secret: copied inside this `try`, so any refusal after it clears it
+    const secret = key32(i.bytes(o.content));
+    const plain = i.own(canonicalBytes(i.json(o.value)));
+    return await sealMultiOwned(secret, nonce, ad, plain, audiences);
   } finally {
-    clearBytes(nonce, ad, secret, plain);
-    for (const audience of audiences) audience.wrapNonce.fill(0);
+    i.clear();
   }
 }
 
-/** Seal already validated canonical JSON bytes. The caller owns the input buffers. */
-export async function sealMultiCanonical(
-  secret: Bytes,
-  nonce: Bytes,
-  ad: Bytes,
-  plain: Bytes,
-  audiences: { key: Pick<SealKey, 'kid' | 'wrap'>; wrapNonce: Bytes }[],
-): Promise<EnvelopeW> {
-  if (audiences.length === 0) throw new SealError('bad_input');
-  // exported, so it takes its own copies of everything it reads after an await (lbf4 H4): the
-  // list and each audience's key and wrap nonce, the content key, the nonce, the AD and the value
-  const held = audiences.map(({ key, wrapNonce }) => ({ kid: key.kid, wrap: key.wrap, wrapNonce: copy(wrapNonce) }));
-  const contentBytes = copy(secret);
-  const iv = copy(nonce);
-  const context = copy(ad);
-  const padded = pad(plain);
-  try {
-    // the content key is one use, encrypt: it is not an audience key and can wrap nothing
-    const content = await contentKey(contentBytes, 'encrypt');
-    const seen = new Set<string>();
-    const wraps: [string, string][] = [];
-    for (const { kid, wrap: wrapKey, wrapNonce } of held) {
-      if (seen.has(kid)) throw new SealError('bad_input');
-      seen.add(kid);
-      // §3.5: the envelope AD is also the context of each audience's wrap.
-      const wrap = await wrapWith(wrapKey, wrapNonce, contentBytes, 'env', `key:${kid}`, context);
-      wraps.push([kid, b64(wrap)]);
-    }
-    const ct = await aesSeal(content, iv, padded, context);
-    wraps.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-    return { $s: 1, c: b64(ct), n: b64(iv), w: wraps };
-  } finally {
-    clearBytes(contentBytes, iv, context, padded, ...held.map((a) => a.wrapNonce));
-  }
-}
-
-/** One audience as the sealer keeps it: the issued key, and a copy of its wrap nonce. */
-interface SnapshotAudience {
-  readonly key: ReturnType<typeof heldKey>;
+/** One audience as the sealer keeps it: the issued key, and the call's copy of its wrap nonce. */
+interface OwnedAudience {
+  readonly key: HeldParts;
   readonly wrapNonce: Bytes;
 }
 
 /**
- * The audience list read once, before the seal awaits: at least one audience, no key twice (core's
- * `cipher::seal_w` refuses both), and each wrap nonce copied.
+ * The audience list read once, before the seal awaits: at least one audience, each an issued key
+ * (`bad_key`), no key twice (core's `cipher::seal_w` refuses both), and each wrap nonce copied into
+ * the call's scope.
  */
-function snapshotAudiences(value: unknown): SnapshotAudience[] {
-  if (!Array.isArray(value) || value.length === 0) throw new SealError('bad_input');
-  const out: SnapshotAudience[] = [];
+function snapshotAudiences(i: Inputs, value: unknown): OwnedAudience[] {
+  const list = i.list(value);
+  if (list.length === 0) throw new SealError('bad_input');
+  const out: OwnedAudience[] = [];
   const seen = new Set<string>();
+  for (const item of list) {
+    const audience = i.record(item, ['key', 'wrapNonce']);
+    const key = heldKey(audience.key);
+    if (seen.has(key.kid)) throw new SealError('bad_input');
+    seen.add(key.kid);
+    out.push({ key, wrapNonce: nonce12(i.bytes(audience.wrapNonce)) });
+  }
+  return out;
+}
+
+/**
+ * Seal canonical JSON bytes this module owns for audiences it checked: not exported, so every
+ * caller has been through the boundary and every key is an issued tuple (Astra 4).
+ */
+async function sealMultiOwned(
+  secret: Bytes, nonce: Bytes, ad: Bytes, plain: Bytes, audiences: OwnedAudience[],
+): Promise<EnvelopeW> {
+  const padded = pad(plain);
   try {
-    for (let i = 0; i < value.length; i++) {
-      const audience = value[i] as Audience | undefined;
-      if (!audience) throw new SealError('bad_key');
-      const key = heldKey(audience.key);
-      if (seen.has(key.kid)) throw new SealError('bad_input');
-      seen.add(key.kid);
-      out.push({ key, wrapNonce: copy(nonce12(audience.wrapNonce)) });
+    // the content key is one use, encrypt: it is not an audience key and can wrap nothing
+    const content = await contentKey(secret, 'encrypt');
+    const wraps: [string, string][] = [];
+    for (const { key, wrapNonce } of audiences) {
+      // §3.5: the envelope AD is also the context of each audience's wrap.
+      const wrap = await wrapWith(key.wrap, wrapNonce, secret, 'env', `key:${key.kid}`, ad);
+      wraps.push([key.kid, b64(wrap)]);
     }
-    return out;
-  } catch (error) {
-    for (const audience of out) audience.wrapNonce.fill(0);
-    throw error;
+    const ct = await aesSeal(content, nonce, padded, ad);
+    wraps.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return { $s: 1, c: b64(ct), n: b64(nonce), w: wraps };
+  } finally {
+    padded.fill(0);
   }
 }
 
@@ -318,35 +299,26 @@ export interface OpenInput {
 
 /** Open an envelope with any held key: the value itself; `no_key`/`open_failed` otherwise. */
 export async function open(input: OpenInput): Promise<unknown> {
-  const env = parseEnvelope(input.envelope);
-  const supplied = input.keys;
-  if (!Array.isArray(supplied)) throw new SealError('bad_input');
-  // every key given must be a held key as it was issued, not only the one the envelope names
-  const keys = Array.from(supplied, heldKey);
-  const ad = copy(input.ad);
+  const i = inputs();
   try {
+    const o = i.record(input, ['envelope', 'keys', 'ad']);
+    // the envelope first (core reads it first), into bytes this call owns
+    const env = parseEnvelope(o.envelope);
+    // every key given must be a held key as it was issued, not only the one the envelope names
+    const keys = i.list(o.keys).map(heldKey);
+    const ad = i.bytes(o.ad);
     return await openOwned(env, keys, ad);
   } finally {
-    ad.fill(0);
+    i.clear();
   }
 }
 
 /**
- * Open an envelope already parsed. Exported, so it takes its own copy of the associated data before
- * the first await and clears it afterwards (lane E's `owned(ad)`, restored in laneB F5, Astra 2): a
- * `w` envelope reads it again after its wrap opens.
+ * Open a parsed envelope with issued keys, on an AD this module owns. Not exported: the AD snapshot
+ * lane E took at this boundary (`owned(ad)`, Astra 2) is now `open`'s, and the keys are checked
+ * there (Astra 4).
  */
-export async function openParsed(env: ParsedEnvelope, keys: SealKey[], ad: Bytes): Promise<unknown> {
-  const context = copy(ad);
-  try {
-    return await openOwned(env, keys, context);
-  } finally {
-    context.fill(0);
-  }
-}
-
-/** [`openParsed`] on an associated data buffer this module owns. */
-async function openOwned(env: ParsedEnvelope, keys: SealKey[], ad: Bytes): Promise<unknown> {
+async function openOwned(env: ParsedEnvelope, keys: HeldParts[], ad: Bytes): Promise<unknown> {
   if (env.form === 'w') return openWrapped(env, keys, ad);
   const kid = encodeKid(env.kid);
   const key = keys.find((k) => k.kid === kid);
@@ -354,22 +326,17 @@ async function openOwned(env: ParsedEnvelope, keys: SealKey[], ad: Bytes): Promi
   return decodeValue(await aesOpen(key.seal, env.nonce, env.ct, ad));
 }
 
-async function openWrapped(
-  env: Extract<ParsedEnvelope, { form: 'w' }>, keys: ReturnType<typeof heldKey>[], ad: Bytes,
-): Promise<unknown> {
+async function openWrapped(env: Extract<ParsedEnvelope, { form: 'w' }>, keys: HeldParts[], ad: Bytes): Promise<unknown> {
   // §3.5: the first wrap under a key we hold that opens decides; a failed one is skipped
-  // the keys read once, before the first await; `ad` is this module's own copy (open, openParsed)
-  const held = keys.map(({ kid, wrap }) => ({ kid, wrap }));
-  const context = ad;
   let anyNamed = false;
   for (const wrap of env.wraps) {
-    const candidates = held.filter((k) => k.kid === wrap.kidText);
+    const candidates = keys.filter((k) => k.kid === wrap.kidText);
     if (candidates.length === 0) continue;
     anyNamed = true;
     for (const key of candidates) {
       let secret: Bytes;
       try {
-        secret = await unwrapWith(key.wrap, wrap.wrap, 'env', `key:${wrap.kidText}`, context);
+        secret = await unwrapWith(key.wrap, wrap.wrap, 'env', `key:${wrap.kidText}`, ad);
       } catch (e) {
         if (e instanceof SealError && e.code === 'open_failed') continue;
         throw e;
@@ -379,7 +346,7 @@ async function openWrapped(
         if (secret.length !== KEY_LEN) continue;
         // the opener needs the content key's seal key only: one HKDF and one import, not a whole handle
         const content = await sealKeyOf(secret);
-        return decodeValue(await aesOpen(content, env.nonce, env.ct, context));
+        return decodeValue(await aesOpen(content, env.nonce, env.ct, ad));
       } finally {
         secret.fill(0);
       }

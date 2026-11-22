@@ -1,0 +1,246 @@
+// The one input boundary of the seal modules (laneB F5, B).
+//
+// Every exported function of the page module (`index.ts` and what it re-exports: `envelope`,
+// `device`, `layout`, `stage1`, `keys`), the worker (`sw.ts`) and the vector adapter (`raw.ts`)
+// reads its arguments through an `Inputs` scope, synchronously, before its first `await`. Each
+// review round before this one closed the wrappers it listed and the next found more with the same
+// gaps; so the rules live here once, and `boundary-exports.test.ts` calls every export of those
+// modules with the same adversarial table:
+//
+// - **text** is a primitive string with no lone surrogate. wasm-bindgen and `TextEncoder` write a
+//   lone surrogate as U+FFFD, and a non-string's `length` and characters would be read after the
+//   first await.
+// - **bytes** are a real `Uint8Array` (any realm), not detached, copied into a buffer the scope owns:
+//   the caller may reuse, change or detach its buffer while the call is pending, and two arguments
+//   may share one. Only the copy is ever read after an await, and the scope clears every copy.
+// - **a secret** is bytes too; the rule is where it is copied: inside the `try` whose `finally`
+//   calls `clear()`, so a refusal of a later argument still zeroes it. A buffer the module makes
+//   from an argument (a decoded key) is registered with `own` for the same cleanup.
+// - **a record** (an options object) is a plain object whose listed members are own data members,
+//   each read once. An accessor is refused rather than called, so nothing is computed late.
+// - **a JSON value** is snapshotted: `null`, booleans, finite numbers other than -0, well-formed
+//   strings, arrays without holes and plain objects of own enumerable data members. `undefined`,
+//   NaN, an infinity, -0, a BigInt, a symbol, a function, a cycle, a class instance and an accessor
+//   are refused: `JSON.stringify` would drop, change or throw on each, so the value core receives
+//   would not be the one the caller passed (Astra 3).
+//
+// A refusal is the module's own `bad_input` (`SealError` on the page, `SwError` in the worker). A
+// trap of a Proxy that throws is a refusal too, never an uncaught error.
+
+import { SealError } from './errors';
+import type { Bytes } from './bytes';
+
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype) as object;
+const getter = (target: object, key: PropertyKey): ((this: unknown) => unknown) =>
+  Object.getOwnPropertyDescriptor(target, key)!.get! as (this: unknown) => unknown;
+const tagOf = getter(typedArrayPrototype, Symbol.toStringTag);
+const lengthOf = getter(typedArrayPrototype, 'length');
+const bufferOf = getter(typedArrayPrototype, 'buffer');
+// ES2024; a runtime without it reads a detached view as empty, which is what it is
+const detachedOf = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached')?.get as
+  | ((this: unknown) => boolean)
+  | undefined;
+
+/**
+ * How deep a JSON argument may nest here. Far past every limit core applies (128 for a sealed
+ * value, 135 for a whole op): core judges depth itself and answers for it, and this bound only keeps
+ * a pathological value from exhausting the stack before core is reached.
+ */
+export const JSON_SAFETY_DEPTH = 1024;
+
+/** Whether a well-formed UTF-16 string: every surrogate is half of a pair. */
+export function wellFormed(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const low = text.charCodeAt(i + 1);
+      if (!(low >= 0xdc00 && low <= 0xdfff)) return false;
+      i++;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** The intrinsic length of an attached `Uint8Array` from any realm; `undefined` for anything else. */
+export function attachedLength(value: unknown): number | undefined {
+  if (tagOf.call(value) !== 'Uint8Array') return undefined;
+  if (detachedOf) {
+    const buffer = bufferOf.call(value);
+    try {
+      if (detachedOf.call(buffer)) return undefined;
+    } catch {
+      // a view of a SharedArrayBuffer, which cannot be detached
+    }
+  }
+  return lengthOf.call(value) as number;
+}
+
+/** One call's reading of its arguments, and the buffers it owns until `clear`. */
+export class Inputs {
+  readonly #fail: () => Error;
+  readonly #owned: Uint8Array[] = [];
+
+  constructor(fail: () => Error) {
+    this.#fail = fail;
+  }
+
+  /** The module's `bad_input`, to throw. */
+  fail(): Error {
+    return this.#fail();
+  }
+
+  /** A primitive, well-formed string. */
+  text(value: unknown): string {
+    if (typeof value !== 'string' || !wellFormed(value)) throw this.#fail();
+    return value;
+  }
+
+  /** A primitive boolean. */
+  bool(value: unknown): boolean {
+    if (typeof value !== 'boolean') throw this.#fail();
+    return value;
+  }
+
+  /** A primitive number, unchanged: the caller judges its range in core's order and code. */
+  number(value: unknown): number {
+    if (typeof value !== 'number') throw this.#fail();
+    return value;
+  }
+
+  /** The length of a byte argument, without copying it (a size can be judged before a copy). */
+  measure(value: unknown): number {
+    const n = attachedLength(value);
+    if (n === undefined) throw this.#fail();
+    return n;
+  }
+
+  /** An owned copy of a byte argument, cleared by `clear`. */
+  bytes(value: unknown): Bytes {
+    const n = this.measure(value);
+    const out = new Uint8Array(n);
+    try {
+      // a typed array source is read through its internal slots, never its own properties
+      out.set(value as Uint8Array);
+    } catch {
+      throw this.#fail();
+    }
+    this.#owned.push(out);
+    return out;
+  }
+
+  /** A byte argument that may be absent (`undefined`): the empty bytes then. */
+  optBytes(value: unknown): Bytes {
+    return value === undefined ? this.own(new Uint8Array(0)) : this.bytes(value);
+  }
+
+  /** A buffer this call made (a decoded secret, a derived key), cleared by `clear` with the copies. */
+  own<T extends Uint8Array>(bytes: T): T {
+    this.#owned.push(bytes);
+    return bytes;
+  }
+
+  /**
+   * An options object's members, each read once: a plain object (prototype `Object.prototype` or
+   * `null`) whose listed members are absent (`undefined`) or own data members. Other members are
+   * not read.
+   */
+  record<K extends string>(value: unknown, keys: readonly K[]): { [key in K]: unknown } {
+    return this.#guard(() => {
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) throw this.#fail();
+      const proto = Object.getPrototypeOf(value) as object | null;
+      if (proto !== Object.prototype && proto !== null) throw this.#fail();
+      const out = Object.create(null) as { [key in K]: unknown };
+      for (const key of keys) {
+        const d = Object.getOwnPropertyDescriptor(value, key);
+        if (d === undefined) continue;
+        if (!('value' in d)) throw this.#fail();
+        out[key] = d.value;
+      }
+      return out;
+    });
+  }
+
+  /** A list's elements, each an own indexed data element read once: no hole, no accessor. */
+  list(value: unknown): unknown[] {
+    return this.#guard(() => {
+      if (!Array.isArray(value)) throw this.#fail();
+      const n = (value as unknown[]).length;
+      const out: unknown[] = [];
+      for (let i = 0; i < n; i++) {
+        const d = Object.getOwnPropertyDescriptor(value, i);
+        if (!d || !('value' in d)) throw this.#fail();
+        out.push(d.value);
+      }
+      return out;
+    });
+  }
+
+  /** A snapshot of a JSON value (see the file comment); plain data the caller can no longer reach. */
+  json(value: unknown): unknown {
+    return this.#guard(() => this.#json(value, 0, new Set()));
+  }
+
+  /** The JSON text of a JSON value's snapshot: exactly the value that was checked. */
+  jsonText(value: unknown): string {
+    return JSON.stringify(this.json(value));
+  }
+
+  /** Zero every buffer this call copied or registered. */
+  clear(): void {
+    for (const buffer of this.#owned) buffer.fill(0);
+    this.#owned.length = 0;
+  }
+
+  #json(value: unknown, depth: number, ancestors: Set<object>): unknown {
+    switch (typeof value) {
+      case 'string':
+        return this.text(value);
+      case 'boolean':
+        return value;
+      case 'number':
+        if (!Number.isFinite(value) || Object.is(value, -0)) throw this.#fail();
+        return value;
+      case 'object':
+        if (value === null) return null;
+        break;
+      default:
+        // undefined, a BigInt, a symbol, a function
+        throw this.#fail();
+    }
+    const object = value as object;
+    if (depth >= JSON_SAFETY_DEPTH || ancestors.has(object)) throw this.#fail();
+    ancestors.add(object);
+    try {
+      if (Array.isArray(object)) return this.list(object).map((item) => this.#json(item, depth + 1, ancestors));
+      const proto = Object.getPrototypeOf(object) as object | null;
+      if (proto !== Object.prototype && proto !== null) throw this.#fail();
+      if (Object.getOwnPropertySymbols(object).length > 0) throw this.#fail();
+      const out = Object.create(null) as Record<string, unknown>;
+      for (const key of Object.getOwnPropertyNames(object)) {
+        const d = Object.getOwnPropertyDescriptor(object, key);
+        if (!d || !('value' in d) || !d.enumerable) throw this.#fail();
+        out[this.text(key)] = this.#json(d.value, depth + 1, ancestors);
+      }
+      return out;
+    } finally {
+      ancestors.delete(object);
+    }
+  }
+
+  /** Run a read that may meet a Proxy: a trap that throws is this module's refusal. */
+  #guard<T>(read: () => T): T {
+    try {
+      return read();
+    } catch {
+      // this scope's own refusal, or a trap's error: one answer either way
+      throw this.#fail();
+    }
+  }
+}
+
+/** The page module's scope: a refusal is `SealError('bad_input')`. */
+export function inputs(): Inputs {
+  return new Inputs(() => new SealError('bad_input'));
+}
