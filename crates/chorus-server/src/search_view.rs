@@ -43,15 +43,34 @@ impl<'a> CurrentView<'a> {
         self.channel(id, &mut HashSet::new())
     }
     pub fn message(&mut self, id: &str) -> Result<bool, DataError> {
-        self.message_inner(id, &mut HashSet::new())
+        self.message_inner(id, false, &mut HashSet::new())
     }
-    fn message_inner(&mut self, id: &str, seen: &mut HashSet<String>) -> Result<bool, DataError> {
+    fn message_inner(&mut self, id: &str, allow_deleted: bool, seen: &mut HashSet<String>) -> Result<bool, DataError> {
         if !seen.insert(format!("m:{id}")) {
             return Ok(false);
         }
-        let Some((channel, owner, visibility, at)) = self.conn.query_row(
-            "SELECT channel_id, account_id, visibility, occurred_at FROM message WHERE id=?1 AND deleted_at IS NULL", [id],
-            |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,i64>(3)?))).optional()? else { return Ok(false) };
+        let Some((channel, owner, visibility, at, deleted)) = self
+            .conn
+            .query_row(
+                "SELECT channel_id, account_id, visibility, occurred_at, deleted_at IS NOT NULL FROM message WHERE id=?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, bool>(4)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        if deleted && !allow_deleted {
+            return Ok(false);
+        }
         if !self.p.is_device() && owner != self.p.account_id {
             return Ok(false);
         }
@@ -149,7 +168,7 @@ impl<'a> CurrentView<'a> {
                               WHERE m.id = ?1 AND c.space_id = ?2)",
                         )?
                         .query_row(params![&p, &space_id], |r| r.get(0))?;
-                    same_space && self.message_inner(&p, seen)?
+                    same_space && self.message_inner(&p, true, seen)?
                 }
                 None => false,
             };

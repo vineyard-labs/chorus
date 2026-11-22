@@ -9,7 +9,6 @@ All questions from the 2026-09-23 spec round are answered (D-045 to D-054). Q14 
 
 | # | Question | Default until answered |
 | --- | --- | --- |
-| Q29 | **D-273 (reserved, D3 r7 Group F / Astra 9):** When a thread's parent message is soft-deleted (`message.delete` setting `deleted_at`, restorable from Trash), should the thread become read-only (`chat_read_only`, `"The message this thread belongs to was deleted"`) and stop notifying until the parent is restored (`message.restore`), or stay open unless the parent is physically purged? | **Closed until restored** (safer default: soft-deleted parent closes the thread for writes and notifications just like a purged parent, and `message.restore` reopens it). |
 
 Q18 (past-history corrections while following) was answered 2026-10-25: keep following (D-083).
 Q19 (additional-front follower access) was answered 2026-10-25: explicit grants are required (D-084).

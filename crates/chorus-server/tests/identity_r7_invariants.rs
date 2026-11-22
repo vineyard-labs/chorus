@@ -1350,17 +1350,19 @@ fn group_e_refusal_order_matrix() {
     assert_eq!((bcode.as_str(), bmsg.as_str()), (READ_ONLY, "The message this thread belongs to was deleted"));
 }
 
-/// Group F: (1) soft-deleted thread parent (`message.delete` setting `deleted_at`) closes threads
-/// like a purged parent across `read_only`, `identity_load`, and notifications, and `message.restore`
-/// reopens them; (2) persisted pre-upgrade `scope_digest` rows are never served under the new
-/// visibility rules and are recomputed cleanly after upgrade.
+/// Group F: (1) per owner decision D-273 (2026-11-22), a soft-deleted thread parent (`message.delete`
+/// setting `deleted_at`) leaves its threads OPEN across `read_only`, `identity_load`, notifications,
+/// and `search_view`, while physical erasure closes them (`chat_read_only` / `Kept::Closed` /
+/// `Speakers::Closed` / notification cancelled / hidden in search); (2) persisted pre-upgrade
+/// `scope_digest` rows are never served under the new visibility rules and are recomputed cleanly
+/// after upgrade.
 #[test]
 fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
     const READ_ONLY: &str = "chat_read_only";
     const PARENT_DELETED: &str = "The message this thread belongs to was deleted";
 
-    // 1. Soft delete + restore of thread parent in BOTH shared space (resolving + shortcut + hidden
-    //    viewer) and DM space (Astra 9).
+    // 1. Soft delete leaves threads OPEN (D-273), while physical erasure closes them (D-271),
+    //    in BOTH shared space (resolving + shortcut + hidden viewer) and DM space.
     for is_dm in [false, true] {
         let mut w = World::new();
         let a = w.account("system", "a");
@@ -1397,7 +1399,7 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
         let m1 = w.say(&a, &space, &t1, &[&june], "middle");
         let t2 = w.channel(&a, &space, "thread", "t2", json!({"parent_message_id": m1}));
         let m2_b = w.say(&b, &space, &t2, &[&robin], "reply before delete");
-        // Queue a mention notification in T2 for `b` BEFORE deleting M0
+        // Queue a mention notification in T2 for `b` BEFORE soft-deleting M0
         let m_ping = w.id();
         w.op(
             &a,
@@ -1418,58 +1420,64 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
             w.c.query_row("SELECT deleted_at FROM message WHERE id = ?1", [&m0], |r| r.get(0)).unwrap();
         assert!(deleted_at.is_some(), "is_dm={is_dm}: M0 must remain as a soft-deleted row");
 
-        // All speaking writes into T1 and T2 get D-271 `chat_read_only` for both `a` and `b`
+        // D-273: threads under a soft-deleted parent remain OPEN for writes, policy, notifications, and search
         for (writer, member) in [(&a, &june), (&b, &robin)] {
             for ch in [&t1, &t2] {
                 let id = w.id();
-                let (code, why) = w.refusal(
+                w.op(
                     writer,
                     "message.send",
                     &scope,
                     &id,
-                    json!({"channel_id": ch, "authors": [member], "text": "after delete", "entities": []}),
+                    json!({"channel_id": ch, "authors": [member], "text": "after soft delete", "entities": []}),
                 );
-                assert_eq!((code.as_str(), why.as_str()), (READ_ONLY, PARENT_DELETED), "is_dm={is_dm}: send");
             }
         }
-        let (ecode, ewhy) = w.refusal(
+        w.op(
             &b,
             "message.edit",
             &scope,
             &m2_b,
-            json!({"message_id": m2_b, "text": "edited", "authors": [robin], "entities": []}),
+            json!({"message_id": m2_b, "text": "edited after soft delete", "authors": [robin], "entities": []}),
         );
-        assert_eq!((ecode.as_str(), ewhy.as_str()), (READ_ONLY, PARENT_DELETED), "is_dm={is_dm}: edit");
-        let (rcode, rwhy) = w.refusal(
+        let react_id = w.id();
+        w.op(
             &b,
             "reaction.add",
             &scope,
-            &m2_b,
+            &react_id,
             json!({"target_type": "message", "target_id": m2_b, "member_id": robin, "emoji": "heart"}),
         );
-        assert_eq!((rcode.as_str(), rwhy.as_str()), (READ_ONLY, PARENT_DELETED), "is_dm={is_dm}: react");
 
-        // Identity loader / chat policy / shortcut all report closed
         let at = w.at();
         for ch in [&t1, &t2] {
             for acct in [&a, &b] {
                 let pol = identity_load::chat_policy(&w.c, acct, at, ch).unwrap();
-                assert_eq!(pol.kept, perms::Kept::Closed, "is_dm={is_dm}: kept closed on soft-deleted parent");
-                assert_eq!(
+                assert_ne!(pol.kept, perms::Kept::Closed, "is_dm={is_dm}: kept stays open on soft-deleted parent");
+                assert_ne!(
                     pol.speakers,
                     chorus_core::identity::access::Speakers::Closed,
-                    "is_dm={is_dm}: speakers closed"
+                    "is_dm={is_dm}: speakers stays open on soft-deleted parent"
                 );
             }
             if !is_dm {
                 assert!(
-                    !identity_load::shared_write_target_available(&w.c, &b, &space, ch).unwrap(),
-                    "shortcut must treat soft-deleted parent as unavailable"
+                    identity_load::shared_write_target_available(&w.c, &b, &space, ch).unwrap(),
+                    "shortcut must treat soft-deleted parent as available"
                 );
             }
         }
 
-        // Hidden viewer still gets `forbidden` (never `chat_read_only`) when root is hidden
+        // Search finds messages in T1 and T2 under soft-deleted M0, while M0 itself is hidden
+        for acct in [&a, &b] {
+            let p = Principal::owner(acct);
+            let mut view = search_view::CurrentView::new(&w.c, &p).unwrap();
+            assert!(!view.message(&m0).unwrap(), "is_dm={is_dm}: soft-deleted M0 itself stays hidden in search");
+            assert!(view.message(&m1).unwrap(), "is_dm={is_dm}: M1 in T1 under soft-deleted M0 must be searchable");
+            assert!(view.message(&m2_b).unwrap(), "is_dm={is_dm}: M2 in T2 under soft-deleted M0 must be searchable");
+        }
+
+        // Hidden viewer still gets `forbidden` and cannot see T2 in search
         if let (Some(c), Some(cm)) = (hidden_account.as_deref(), hidden_member.as_deref()) {
             let cid = w.id();
             let (ccode, _) = w.refusal(
@@ -1479,32 +1487,110 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
                 &cid,
                 json!({"channel_id": t2, "authors": [cm], "text": "probe", "entities": []}),
             );
-            assert_eq!(ccode, "forbidden", "denied viewer must not learn soft-deleted parent state");
+            assert_eq!(ccode, "forbidden", "denied viewer still gets forbidden on open thread");
+            let pc = Principal::owner(c);
+            let mut view_c = search_view::CurrentView::new(&w.c, &pc).unwrap();
+            assert!(!view_c.message(&m2_b).unwrap(), "denied viewer cannot search T2 under soft-deleted M0");
         }
 
-        // Queued notification in T2 is cancelled at delivery because M0 is soft-deleted
+        // Queued notification in T2 is DELIVERED because soft-deleted M0 leaves T2 open
         let _ = w.due();
-        let delivered_b: i64 =
+        let delivered_ping: i64 =
             w.c.query_row(
-                "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND delivered_at IS NOT NULL",
-                [&b],
+                "SELECT count(*) FROM notification
+                 WHERE recipient_account_id = ?1
+                   AND json_extract(payload, '$.message_id') = ?2
+                   AND delivered_at IS NOT NULL",
+                rusqlite::params![&b, &m_ping],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(delivered_b, 0, "is_dm={is_dm}: queued T2 notification cancelled when parent M0 soft-deleted");
+        assert_eq!(delivered_ping, 1, "is_dm={is_dm}: queued T2 notification must deliver while M0 is only soft-deleted");
 
-        // Normal `message.restore` of M0 reopens T1 and T2 cleanly!
-        w.op(&a, "message.restore", &scope, &m0, json!({}));
-        let at2 = w.at();
-        assert_ne!(identity_load::chat_policy(&w.c, &a, at2, &t2).unwrap().kept, perms::Kept::Closed);
-        let ok_id = w.id();
-        w.op(&b, "message.send", &scope, &ok_id, json!({"channel_id": t2, "authors": [robin], "text": "reopened"}));
+        // Queue a second notification in T2, then physically ERASE M0 (purge) -> T1/T2 CLOSE (D-271)
+        let m_ping2 = w.id();
         w.op(
+            &a,
+            "message.send",
+            &scope,
+            &m_ping2,
+            json!({
+                "channel_id": t2,
+                "authors": [june],
+                "text": "@b before purge",
+                "entities": [{"type": "mention", "offset": 0, "length": 2, "target_type": "account", "target_id": b}],
+            }),
+        );
+        w.c.execute("DELETE FROM message WHERE id = ?1", [&m0]).unwrap();
+
+        for (writer, member) in [(&a, &june), (&b, &robin)] {
+            for ch in [&t1, &t2] {
+                let id = w.id();
+                let (code, why) = w.refusal(
+                    writer,
+                    "message.send",
+                    &scope,
+                    &id,
+                    json!({"channel_id": ch, "authors": [member], "text": "after erase", "entities": []}),
+                );
+                assert_eq!((code.as_str(), why.as_str()), (READ_ONLY, PARENT_DELETED), "is_dm={is_dm}: send after erase");
+            }
+        }
+        let (ecode, ewhy) = w.refusal(
             &b,
             "message.edit",
             &scope,
             &m2_b,
-            json!({"message_id": m2_b, "text": "edited ok", "authors": [robin], "entities": []}),
+            json!({"message_id": m2_b, "text": "edited after erase", "authors": [robin], "entities": []}),
+        );
+        assert_eq!((ecode.as_str(), ewhy.as_str()), (READ_ONLY, PARENT_DELETED), "is_dm={is_dm}: edit after erase");
+        let (rcode, rwhy) = w.refusal(
+            &b,
+            "reaction.add",
+            &scope,
+            &m2_b,
+            json!({"target_type": "message", "target_id": m2_b, "member_id": robin, "emoji": "heart"}),
+        );
+        assert_eq!((rcode.as_str(), rwhy.as_str()), (READ_ONLY, PARENT_DELETED), "is_dm={is_dm}: react after erase");
+
+        let at2 = w.at();
+        for ch in [&t1, &t2] {
+            for acct in [&a, &b] {
+                let pol = identity_load::chat_policy(&w.c, acct, at2, ch).unwrap();
+                assert_eq!(pol.kept, perms::Kept::Closed, "is_dm={is_dm}: kept closed on erased parent");
+                assert_eq!(
+                    pol.speakers,
+                    chorus_core::identity::access::Speakers::Closed,
+                    "is_dm={is_dm}: speakers closed on erased parent"
+                );
+            }
+            if !is_dm {
+                assert!(
+                    !identity_load::shared_write_target_available(&w.c, &b, &space, ch).unwrap(),
+                    "shortcut must treat erased parent as unavailable"
+                );
+            }
+        }
+        for acct in [&a, &b] {
+            let p = Principal::owner(acct);
+            let mut view = search_view::CurrentView::new(&w.c, &p).unwrap();
+            assert!(!view.message(&m1).unwrap(), "is_dm={is_dm}: erased M0 hides T1 in search");
+            assert!(!view.message(&m2_b).unwrap(), "is_dm={is_dm}: erased M0 hides T2 in search");
+        }
+        let _ = w.due();
+        let (delivered_ping2, cancelled_ping2): (i64, i64) =
+            w.c.query_row(
+                "SELECT count(delivered_at), count(cancelled_at) FROM notification
+                 WHERE recipient_account_id = ?1
+                   AND json_extract(payload, '$.message_id') = ?2",
+                rusqlite::params![&b, &m_ping2],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (delivered_ping2, cancelled_ping2),
+            (0, 1),
+            "is_dm={is_dm}: second T2 notification must be cancelled once M0 is erased"
         );
     }
 

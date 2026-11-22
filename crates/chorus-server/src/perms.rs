@@ -364,8 +364,9 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             ))));
         }
     }
-    // D-271: an archived or deleted chat, a deleted space or a deleted/erased thread parent is
-    // read-only for everyone who can see the chat, with its own code (`chat_read_only`) and reason.
+    // D-271 / D-273: an archived or deleted chat, a deleted space or an erased (purged) thread
+    // parent is read-only for everyone who can see the chat, with its own code (`chat_read_only`)
+    // and reason. A soft-deleted (restorable) parent leaves the thread open.
     if let Some(why) = read_only(conn, o)? {
         return Ok(Some(WriteDenial::read_only(why)));
     }
@@ -831,13 +832,13 @@ pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<String>> {
             return Ok(Some(GONE.into()));
         }
         let Some(parent) = parent else { return Ok(Some(GONE.into())) };
-        let parent_row: Option<(String, bool)> = conn
-            .prepare_cached("SELECT channel_id, deleted_at IS NOT NULL FROM message WHERE id = ?1")?
-            .query_row([&parent], |r| Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get(1)?)))
+        let parent_row: Option<String> = conn
+            .prepare_cached("SELECT channel_id FROM message WHERE id = ?1")?
+            .query_row([&parent], |r| Ok(r.get::<_, Option<String>>(0)?.unwrap_or_default()))
             .optional()?;
         match parent_row {
-            Some((up, false)) => channel = up,
-            Some((_, true)) | None => return Ok(Some(PARENT_ERASED.into())),
+            Some(up) => channel = up,
+            None => return Ok(Some(PARENT_ERASED.into())),
         }
     }
 }

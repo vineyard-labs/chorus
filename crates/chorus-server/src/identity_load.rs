@@ -359,7 +359,7 @@ const SHARED_WRITE_TARGET: &str = "WITH RECURSIVE chain(id, kind, parent_message
       AND EXISTS (SELECT 1 FROM scope_access WHERE account_id = ?1 AND scope = 'space:' || ?2)
     UNION
     SELECT c.id, coalesce(c.kind, 'text'), c.parent_message_id
-    FROM chain JOIN message m ON m.id = chain.parent_message_id AND m.deleted_at IS NULL JOIN channel c ON c.id = m.channel_id
+    FROM chain JOIN message m ON m.id = chain.parent_message_id JOIN channel c ON c.id = m.channel_id
     WHERE chain.kind = 'thread' AND c.space_id = ?2 AND c.deleted_at IS NULL AND c.archived_at IS NULL
 ) SELECT NOT EXISTS (SELECT 1 FROM channel WHERE id = ?3)
      OR EXISTS (SELECT 1 FROM chain WHERE kind <> 'thread')";
@@ -372,10 +372,10 @@ const CHANNELS: &str = "SELECT c.id, c.kind, s.kind, c.member_ids, c.parent_mess
           AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?1 AND sa.scope = 'space:' || s.id)
         ORDER BY c.id";
 
-/// A primary-key lookup, never a scan. Soft-deleted parents (`deleted_at IS NOT NULL`) close
-/// the thread like a purged parent until restored (D-273, D3 r7 Group F / Astra 9).
+/// A primary-key lookup, never a scan. Per D-273, a soft-deleted (restorable) parent message
+/// leaves the thread open; only physical erasure (no row in `message`) closes the thread.
 const THREAD_PARENT: &str = "SELECT m.channel_id FROM message m JOIN channel c ON c.id = m.channel_id
-        WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.space_id = ?2";
+        WHERE m.id = ?1 AND c.space_id = ?2";
 
 /// `fi_account_end` / `fi_account_time` cover these rows.
 const LEGACY_FRONT: &str = "SELECT subject_type, subject_id, level, is_primary FROM front_interval
