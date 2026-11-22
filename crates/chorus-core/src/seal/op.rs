@@ -86,6 +86,11 @@ const ENVELOPE_DEPTH: usize = 3;
 /// here, before anything is sealed, rather than sealed into an op no reader accepts (b3-r3 A2).
 pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Vec<Slot>, String> {
     let classified = classes::classify(op.kind, op.payload)?;
+    // a plain value shaped like an envelope is what `check` and `open` refuse (`bad_envelope`,
+    // §3.1): refused here, by the same test, before anything is sealed around it (laneB F5, Astra 8)
+    if let Some(path) = plain_envelopes(&classified, op.payload).first() {
+        return Err(format!("{}: {path}: bad_envelope (a plain value shaped like an envelope)", op.kind));
+    }
     let mut slots = Vec::with_capacity(classified.sealed.len());
     for sealed in present(op.kind, &classified, op.payload)? {
         let path = sealed.path;
@@ -222,10 +227,8 @@ fn open_classified(
         }
     }
     // §3.1: a plain value must not look sealed; the server refuses such an op as a new write
-    for path in &classified.plain {
-        if classified.segments(path).and_then(|s| at(op.payload, s)).is_some_and(envelope::looks_sealed) {
-            failures.push((path.clone(), "bad_envelope"));
-        }
+    for path in plain_envelopes(classified, op.payload) {
+        failures.push((path, "bad_envelope"));
     }
     if !failures.is_empty() {
         crate::sort::by(&mut failures, |a, b| a.0.cmp(&b.0));
@@ -286,13 +289,23 @@ fn check_classified(kind: &str, classified: &classes::Classified, payload: &Valu
             Ok(_) => {}
         }
     }
-    for path in &classified.plain {
-        if classified.segments(path).and_then(|s| at(payload, s)).is_some_and(envelope::looks_sealed) {
-            failures.push((path.clone(), "bad_envelope"));
-        }
+    for path in plain_envelopes(classified, payload) {
+        failures.push((path, "bad_envelope"));
     }
     crate::sort::by(&mut failures, |a, b| a.0.cmp(&b.0));
     failures
+}
+
+/// The plain paths of this payload whose value looks like an envelope (§3.1: an object with `$s`).
+/// One definition for [`plan`], which refuses the op, and [`check`] and [`open`], which report each
+/// as `bad_envelope`: a plan can never produce an op its checker or reader rejects (Astra 8).
+fn plain_envelopes(classified: &classes::Classified, payload: &Value) -> Vec<String> {
+    classified
+        .plain
+        .iter()
+        .filter(|path| classified.segments(path).and_then(|s| at(payload, s)).is_some_and(envelope::looks_sealed))
+        .cloned()
+        .collect()
 }
 
 /// The value at a path, resolved by the typed segments [`classes::classify`] produced: an object

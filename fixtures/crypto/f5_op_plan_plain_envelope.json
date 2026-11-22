@@ -1,0 +1,12 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"mem_kai\",\"kind\":\"member.set\",\"payload\":{\"color\":{\"$s\":1},\"description\":\"Quiet mornings.\",\"description_entities\":[],\"display_name\":\"Kai\",\"field_visibility\":{\"name\":{\"mode\":\"private\"}},\"name\":\"Kai\",\"visibility\":{\"mode\":\"friends\"}},\"scope\":\"account:acc_vayne\"}",
+    ""
+  ],
+  "description": "An object with $s at a plain path (color) is what check and open refuse (bad_envelope), so plan refuses the op before anything is sealed (bad_input, as every plan refusal is at this entry point) (laneB F5, Astra 8)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_op_plan"
+}

@@ -884,3 +884,108 @@ fn the_generator_produces_sealed_paths() {
     assert!(slots[0].ad.starts_with(b"chorus-seal/1\0"));
     assert!(!pad::is_padded_len(slots[0].canonical.len() as u64), "the slot must not be padded");
 }
+
+// ---- a plan never produces an op its checker or reader refuses (laneB F5, Astra 8) ----
+
+/// Values that often look like envelopes: objects whose keys come from an envelope's (`$s`, `c`,
+/// `k`, `n`, `w`) beside a few ordinary ones, at any depth. At a plain path, an object with `$s` is
+/// what `check` and `open` call `bad_envelope` (§3.1); at a sealed path it is just a value.
+fn envelope_like() -> impl Strategy<Value = Value> {
+    let leaf = prop_oneof![
+        Just(Value::Null),
+        any::<bool>().prop_map(Value::Bool),
+        prop_oneof![Just(0i64), Just(1), Just(2)].prop_map(|n| json!(n)),
+        prop::sample::select(pool()).prop_map(Value::String),
+    ];
+    leaf.prop_recursive(3, 16, 4, |inner| {
+        prop_oneof![
+            prop::collection::vec(inner.clone(), 0..3).prop_map(Value::Array),
+            prop::collection::vec(
+                (prop::sample::select(&["$s", "c", "k", "n", "w", "text", "value"][..]), inner),
+                0..4
+            )
+            .prop_map(|kv| Value::Object(kv.into_iter().map(|(k, v)| (k.to_string(), v)).collect())),
+        ]
+    })
+}
+
+/// [`round_trip`] for a payload a plan may refuse: a refusal is an answer, but a plan that is
+/// accepted must finish, pass `check` and open back to the op, in both envelope forms' worth of
+/// keys — never an op that a device encrypts and every reader then rejects.
+fn accepted_plan_round_trips(kind: &str, payload: &Value) {
+    let parts = OpParts {
+        kind,
+        scope: Some("space:s1"),
+        entity_id: Some("ent1"),
+        account_id: Some("acc"),
+        event_id: Some("op_1"),
+        payload,
+    };
+    let created = created_for(kind);
+    let creator = created.as_ref().map(|c| Created { account_id: "acc_creator", payload: c });
+    let Ok(slots) = plan(parts, creator) else { return };
+    let sealed = finish(kind, payload, &seal_all(&slots)).unwrap_or_else(|e| panic!("{kind}: finish: {e}\n{payload}"));
+    let failures = check(kind, &sealed);
+    assert!(failures.is_empty(), "{kind}: plan accepted an op check refuses: {failures:?}\n{payload}");
+    let resolve = |rule: KeyRule, _field: Option<&'static str>, _kids: &[[u8; 16]]| vec![key(rule)];
+    let opened = open(
+        OpParts {
+            kind,
+            scope: Some("space:s1"),
+            entity_id: Some("ent1"),
+            account_id: Some("acc"),
+            event_id: Some("op_1"),
+            payload: &sealed,
+        },
+        creator,
+        resolve,
+    )
+    .unwrap_or_else(|failures| panic!("{kind}: plan accepted an op open refuses: {failures:?}\n{payload}"));
+    assert_eq!(&opened, payload, "{kind}: open gave the op back");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 32, failure_persistence: None, ..ProptestConfig::default() })]
+
+    /// plan → finish → check → open over the class-table generator, with values that often look
+    /// like envelopes at sealed and plain paths alike: whatever plan accepts, check passes and open
+    /// returns (Astra 8 found a `$s` object at a plain path that plan sealed around).
+    #[test]
+    fn every_accepted_plan_checks_and_opens(
+        picks in prop::collection::vec(any::<bool>(), 40..41),
+        vals in prop::collection::vec(envelope_like(), 40..41),
+    ) {
+        for spec in CATALOGUE {
+            let payload = payload_for(spec.kind, &picks, &vals);
+            accepted_plan_round_trips(spec.kind, &payload);
+        }
+    }
+}
+
+/// Astra 8's case: a member update with a description (sealed) and an object with `$s` at the plain
+/// `color`. `check` and `open` report `color: bad_envelope`, so plan refuses it before anything is
+/// encrypted, through the JSON entry point too (`bad_input`, as every plan refusal is there).
+#[test]
+fn a_plan_refuses_an_envelope_shape_at_a_plain_path() {
+    let payload = json!({"display_name": "Kai", "description": "Quiet mornings.", "color": {"$s": 1},
+        "visibility": {"mode": "friends"}});
+    let parts = OpParts {
+        kind: "member.set",
+        scope: Some("account:acc"),
+        entity_id: Some("mem_kai"),
+        account_id: Some("acc"),
+        event_id: Some("op_1"),
+        payload: &payload,
+    };
+    let refused = plan(parts, None).expect_err("an envelope shape at a plain path");
+    assert!(refused.contains("color") && refused.contains("bad_envelope"), "{refused}");
+    // check names the same path and code (beside the sealed paths it finds unsealed here)
+    assert!(check("member.set", &payload).contains(&("color".to_string(), "bad_envelope")));
+    let op = json!({"account_id": "acc", "entity_id": "mem_kai", "kind": "member.set", "scope": "account:acc",
+        "payload": payload});
+    assert_eq!(api::seal_op_plan(&op.to_string(), ""), Err("bad_input".to_string()));
+    // the same payload without the shape plans as before
+    let mut plain = payload.clone();
+    plain["color"] = json!("#88aacc");
+    assert!(plan(OpParts { payload: &plain, ..parts }, None).is_ok());
+}
