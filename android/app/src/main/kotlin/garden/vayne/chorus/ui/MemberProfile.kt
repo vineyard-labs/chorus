@@ -188,10 +188,10 @@ internal fun MemberProfile(chorus: Chorus, model: Model, memberId: String,
                             extraMenu = menu(pinned))
                     }
                 }
-                posts(ownPosts.filter { it.replyTo == null && it.kind != "entry" && it.id != pinned?.id }
-                    .sortedByDescending { it.occurredAt }, "No posts yet", R.drawable.ic_journal)
+                posts(ProfilePresentation.profilePosts(model, memberId, replies = false).filter { it.id != pinned?.id },
+                    "No posts yet", R.drawable.ic_journal)
             }
-            "Replies" -> posts(ownPosts.filter { it.replyTo != null }.sortedByDescending { it.occurredAt }, "No replies yet", R.drawable.ic_reply)
+            "Replies" -> posts(ProfilePresentation.profilePosts(model, memberId, replies = true), "No replies yet", R.drawable.ic_reply)
             "Journal" -> posts(ownPosts.filter { it.kind == "entry" && it.replyTo == null }.sortedByDescending { it.occurredAt },
                 "No entries yet", R.drawable.ic_book)
             "Media" -> {

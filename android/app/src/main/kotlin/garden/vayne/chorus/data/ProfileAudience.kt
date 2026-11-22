@@ -106,4 +106,76 @@ object ProfileAudience {
         if (audience != null) out.put(key, audience.toJson()) else out.remove(key)
         return out
     }
+
+    /** Starting audience for a Journal reply (D-440; identical table in web `profile-audience.ts`):
+     * - Our own post: exact parent audience (filtering buckets to live ones; private if none remain).
+     * - Another account's post: closest equivalent of parent mode (buckets -> friends; unknown/malformed -> server). */
+    fun replyAudience(own: Boolean, parentVisibility: Any?, liveBuckets: Set<String>): Audience {
+        if (own) return of(parentVisibility).live(liveBuckets)
+        val o = parentVisibility as? JSONObject ?: return Audience("server")
+        return when (val mode = o.opt("mode")) {
+            "private", "friends", "followers", "following", "server" -> Audience(mode as String)
+            "buckets" -> Audience("friends")
+            else -> Audience("server")
+        }
+    }
+
+    /** One quiet line when a reply's audience would not let the parent post's account read it (D-440).
+     * Uses only what the client already knows about follows and local bucket assignments; never warns for own posts. */
+    fun replyVisibilityWarning(
+        audience: Audience,
+        ownAccountId: String?,
+        targetAccountId: String?,
+        targetHandle: String?,
+        followsKnown: Boolean,
+        weFollowTarget: Boolean,
+        targetFollowsUs: Boolean,
+        bucketAssignments: Map<String, Set<String>>,
+        liveBuckets: Set<String>,
+    ): String? {
+        if (targetAccountId.isNullOrBlank() || targetAccountId == ownAccountId) return null
+        val cannotSee = when (audience.mode) {
+            "server" -> false
+            "private" -> true
+            "friends" -> followsKnown && !(weFollowTarget && targetFollowsUs)
+            "followers" -> followsKnown && !targetFollowsUs
+            "following" -> followsKnown && !weFollowTarget
+            "buckets" -> {
+                val inChosen = audience.buckets.any { id -> id in liveBuckets && targetAccountId in bucketAssignments[id].orEmpty() }
+                !inChosen || (followsKnown && !targetFollowsUs)
+            }
+            else -> false
+        }
+        if (!cannotSee) return null
+        val handle = targetHandle?.trim()?.trimStart('@').orEmpty()
+        return if (handle.isNotEmpty()) "@$handle won't see this reply" else "They won't see this reply"
+    }
+
+    /** From the `/follows` response already loaded ([follows] null: not loaded; no new server call).
+     * The line names the parent's account by the account's own handle from those follows, never an
+     * author card's (that is a member's handle, D-126), and names nobody when it isn't among them. */
+    fun replyVisibilityWarning(
+        audience: Audience,
+        ownAccountId: String?,
+        targetAccountId: String?,
+        follows: FollowList?,
+        bucketAssignments: Map<String, Set<String>>,
+        liveBuckets: Set<String>,
+    ): String? {
+        if (targetAccountId.isNullOrBlank() || targetAccountId == ownAccountId) return null
+        val out = follows?.following?.find { it.account.id == targetAccountId }
+        val back = follows?.followers?.find { it.account.id == targetAccountId }
+        val handle = out?.account?.handle ?: back?.account?.handle
+        return replyVisibilityWarning(
+            audience = audience,
+            ownAccountId = ownAccountId,
+            targetAccountId = targetAccountId,
+            targetHandle = handle,
+            followsKnown = follows != null,
+            weFollowTarget = out?.status == "active",
+            targetFollowsUs = back?.status == "active",
+            bucketAssignments = bucketAssignments,
+            liveBuckets = liveBuckets,
+        )
+    }
 }

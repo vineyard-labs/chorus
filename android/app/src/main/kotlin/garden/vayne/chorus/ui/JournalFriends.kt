@@ -15,7 +15,7 @@ import garden.vayne.chorus.designsystem.LocalChorusPalette
 private const val REPLIES = "replies-to-us"
 
 @Composable
-internal fun JournalFriends(chorus: Chorus, model: Model, onThread: (String) -> Unit, onReply: (String) -> Unit,
+internal fun JournalFriends(chorus: Chorus, model: Model, onThread: (String) -> Unit, onReply: (SharedPost) -> Unit,
     onProfile: ((String, String) -> Unit)? = null, onQuote: ((String) -> Unit)? = null) {
     val p = LocalChorusPalette.current
     // each followed account's pages so far, plus other accounts' replies to our posts (D-127), which
@@ -86,7 +86,7 @@ internal fun JournalFriends(chorus: Chorus, model: Model, onThread: (String) -> 
         if (!loading && error == null && posts.isEmpty()) item { Text("No shared posts yet. Posts from accounts you follow, and replies to yours, will appear here.",
             color = p.ink3, modifier = Modifier.padding(24.dp)) }
         items(posts, key = { it.second.id }) { (name, post) ->
-            SharedPostPreview(post, name.ifEmpty { "Someone" }, chorus, model, onThread = { onThread(it.id) }, onReply = { onReply(it.id) },
+            SharedPostPreview(post, name.ifEmpty { "Someone" }, chorus, model, onThread = { onThread(it.id) }, onReply = onReply,
                 onProfile = onProfile, onQuote = onQuote?.let { quote -> { quote(it.id) } }, onOpenPost = onThread)
             HorizontalDivider(color = p.line)
         }

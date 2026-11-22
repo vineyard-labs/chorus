@@ -19,7 +19,9 @@ data class ThreadReply(val id: String, val authorNames: List<String>, val text: 
     val accountId: String? = null, val profiles: List<String> = emptyList(),
     val reactions: List<PostReaction> = emptyList(),
     /** A lone author's handle as we may see it (D-126). */
-    val handle: String? = null)
+    val handle: String? = null,
+    /** Raw `visibility` JSON from the server (D-440), for starting a reply with the parent's audience. */
+    val visibilityRaw: String? = null)
 /** A post as a thread view shows it: what it answers ([ancestors], oldest first), its replies,
  * the posts quoting it and its reactions. */
 data class PostDetail(val replies: List<ThreadReply>, val reactions: List<PostReaction>, val root: ThreadReply? = null,
@@ -48,7 +50,8 @@ object PostThreads {
                 item.optJSONObject("quote")?.text("post_id"),
                 item.optJSONObject("quoted")?.let { parse(JSONObject().put("replies", org.json.JSONArray().put(it))).firstOrNull() },
                 PeopleApi.attachments(item), PeopleApi.tags(item), item.text("account_id"), AuthorLooks.of(item).profiles,
-                PostReactions.fromServer(item), AuthorLooks.of(item).handle)
+                PostReactions.fromServer(item), AuthorLooks.of(item).handle,
+                item.opt("visibility")?.takeIf { it != JSONObject.NULL }?.toString())
         } }
     }
 
@@ -94,7 +97,8 @@ object PostThreads {
         return ThreadReply(post.id, post.authors.mapNotNull { model.member(it)?.shownName }, post.text,
             post.title, post.cw, post.occurredAt, model.polls.polls[post.id], model.polls.tallies[post.id], post.entities,
             model.posts.count { it.replyTo == post.id }, first?.color, first?.avatarBlob, post.authors, post.quotePostId,
-            attachments = post.attachments, tags = post.tags, profiles = post.authors)
+            attachments = post.attachments, tags = post.tags, profiles = post.authors,
+            visibilityRaw = post.audience.toJson().toString())
     }
 
     /** Own posts quoting [id] (offline, or waiting to sync); reposts aren't quotes. */

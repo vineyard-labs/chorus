@@ -9,7 +9,7 @@ All questions from the 2026-09-23 spec round are answered (D-045 to D-054). Q14 
 
 | # | Question | Default until answered |
 | --- | --- | --- |
-| — | None open. | — |
+| Q47 | **Do other accounts see a subsystem's direct members' posts on its profile (friend-facing D-441)?** Showing them would tell a reader which members are inside the subsystem, and no rule yet says who may see the member tree: `member_subsystem:` links are account-private, nothing on the server reads `member_group.visibility`, and claiming a handle is how a member hides their subsystem (D-126). Owner, 2026-11-22: own profile only for now; the friend-facing rule waits for the access-model design (`docs/ACCESS.md`). | Own profile only (web Profile, Android MemberProfile). Friend profiles (web FriendProfiles, Android FriendPage) and `GET /posts?account=&author=` keep listing only the member's own posts the reader may read. |
 
 Q18 (past-history corrections while following) was answered 2026-10-25: keep following (D-083).
 Q19 (additional-front follower access) was answered 2026-10-25: explicit grants are required (D-084).

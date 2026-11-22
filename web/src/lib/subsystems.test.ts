@@ -1,5 +1,9 @@
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
-import { expandFront, memberSubsystems } from './subsystems';
+import { partsOf } from './member-directory';
+import { chatMembers, directParts, expandFront, memberSubsystems, profilePostAuthors, subsystemParts } from './subsystems';
 import type { Projection } from './sync/client';
 
 const row = (fields: Record<string, unknown>) => ({ exists: true, fields });
@@ -40,4 +44,58 @@ it('a fronting subsystem member brings everyone inside, recursively, at its laye
 it('a subsystem group fronting as a unit brings its nested members; nothing else changes', () => {
   expect(expandFront(p, 'acct', [e('group', 's', 'front', true)]).entries.slice(1).map((x) => x.subject_id).sort()).toEqual(['fox', 'kai']);
   expect(expandFront(p, 'acct', [e('member', 'fox', 'front', true)]).entries).toHaveLength(1);
+});
+
+it('directParts and profilePostAuthors include only one level down (D-441)', () => {
+  // garden -> kai, wren (wren is a nested subsystem with moss inside; old is archived)
+  expect([...directParts(p, 'acct', 'garden')].sort()).toEqual(['kai', 'wren']);
+  expect([...profilePostAuthors(p, 'acct', 'garden')].sort()).toEqual(['garden', 'kai', 'wren']);
+  // wren's own profile includes moss (one level down), not garden
+  expect([...directParts(p, 'acct', 'wren')]).toEqual(['moss']);
+  expect([...profilePostAuthors(p, 'acct', 'wren')].sort()).toEqual(['moss', 'wren']);
+  // non-subsystem member (fox's link was cleared by pending null) includes only itself
+  expect([...directParts(p, 'acct', 'fox')]).toEqual([]);
+  expect([...profilePostAuthors(p, 'acct', 'fox')]).toEqual(['fox']);
+});
+
+// D-443: "who is directly inside this member" has one answer, subsystemParts; every caller agrees
+it('every caller of "who is directly inside" gives the same one-level answer (D-443)', () => {
+  const parts = subsystemParts(p, 'acct');
+  const inChat = chatMembers(p, 'acct');
+  for (const id of ['garden', 'kai', 'wren', 'moss', 'fox', 'old']) {
+    const want = [...parts(id)].sort();
+    expect([...directParts(p, 'acct', id)].sort(), `directParts ${id}`).toEqual(want);
+    expect(partsOf(p, 'acct', id).map((m) => m.id).sort(), `partsOf ${id}`).toEqual(want);
+    // a fronting member's first wave, before recursion, is exactly its direct parts
+    const front = expandFront(p, 'acct', [e('member', id, 'front', true)]);
+    const firstWave = front.entries.slice(1).filter((x) => [...front.via].some(([m, by]) => m === x.subject_id && by === (id[0].toUpperCase() + id.slice(1))));
+    if (id !== 'old') expect(firstWave.map((x) => x.subject_id).sort(), `expandFront ${id}`).toEqual(want);
+    // a chat holding only this member also holds its parts (and, recursively, theirs)
+    for (const part of want) expect(inChat([id]), `chatMembers ${id}`).toContain(part);
+  }
+});
+
+// D-443: reading the member→subsystem link is where "who is inside" starts; only these may read it
+const LINK_READERS: Record<string, string> = {
+  'subsystems.ts': 'the choke point (subsystemParts)',
+  'member-directory.ts': 'subsystemOf / subsystemOwner: which group a member is; partsOf delegates',
+  'ui/SubsystemSheet.svelte': 'the link editor (D-092)',
+  'ui/MemberEditor.svelte': "shows the linked group's name",
+};
+it('only the listed modules read member_subsystem links (D-443)', () => {
+  const root = fileURLToPath(new URL('./', import.meta.url));
+  const files: string[] = [];
+  const walk = (dir: string) => {
+    for (const name of readdirSync(dir)) {
+      const path = join(dir, name);
+      if (statSync(path).isDirectory()) { if (name !== 'core' && name !== 'node_modules') walk(path); }
+      else if (/\.(ts|svelte)$/.test(name) && !name.endsWith('.test.ts')) files.push(path);
+    }
+  };
+  walk(root);
+  const readers = files.filter((f) => /\bmemberSubsystems\(|\bsubsystemOf\(|member_subsystem:/.test(readFileSync(f, 'utf8')))
+    .map((f) => f.slice(root.length).replaceAll('\\', '/'));
+  expect(readers.filter((f) => !(f in LINK_READERS))).toEqual([]);
+  // partsOf must not answer it again
+  expect(readFileSync(join(root, 'member-directory.ts'), 'utf8')).toMatch(/export function partsOf[^}]*subsystemParts\(/);
 });

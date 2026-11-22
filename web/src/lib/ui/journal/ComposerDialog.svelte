@@ -26,7 +26,7 @@
     if (!journalCompose.open || journalCompose.seq === applied) return;
     applied = journalCompose.seq;
     untrack(() => {
-      c.attach(projection, { authors, replyVisibility: options.replyVisibility });
+      c.attach(projection, { authors, replyAudience: options.replyAudience, replyTarget: options.replyTarget });
       if (c.asksFirst(options)) launch = options; else c.apply(options);
     });
   });
@@ -95,7 +95,7 @@
   <div bind:this={dialog} class="dialog" role="dialog" aria-modal="true" aria-label={c.replyTo ? 'Reply' : 'New post'}
     style={vv ? `--vv-top: ${vv.top}px; --vv-height: ${vv.height}px` : undefined}>
     {#key context}
-      <Composer {c} {projection} {dark} surface="full" autofocus {authors} {replyNames} replyVisibility={options.replyVisibility}
+      <Composer {c} {projection} {dark} surface="full" autofocus {authors} {replyNames} replyAudience={options.replyAudience} replyTarget={options.replyTarget}
         oncancel={cancel} ondrafts={() => (drafts = true)} onsent={() => { noteSent(); close(); }} />
     {/key}
   </div>

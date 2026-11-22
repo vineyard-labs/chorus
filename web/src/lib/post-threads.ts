@@ -17,6 +17,7 @@ export interface ThreadPost {
   author_cards?: { id?: string; name?: string | null; display_name?: string | null; color?: string | null; handle?: string | null;
     avatar_blob?: string | null; profile?: boolean }[];
   account_id?: string;
+  visibility?: unknown;
   tags?: string[] | null;
   /** A member this reader may not see reacts with `member_id` and `member_name` null (D-154). */
   reactions?: { emoji: string; member_id?: string | null; member_name?: string | null }[];

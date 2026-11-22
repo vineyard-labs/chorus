@@ -22,13 +22,16 @@
   import { unicodeEmoji } from '../../chat-composer';
   import { chord, insert } from '../../format-text';
   import { TextEditing, type Composer } from '../../journal-composer.svelte';
+  import type { ReplyTarget } from '../../journal-compose.svelte';
+  import type { Audience } from '../../profile-audience';
   import type { Projection } from '../../sync/client';
 
-  let { c, projection, surface, dark, authors, replyVisibility, replyNames, autofocus = false, onsent, onexpand, oncancel, ondrafts }: {
+  let { c, projection, surface, dark, authors, replyAudience, replyTarget, replyNames, autofocus = false, onsent, onexpand, oncancel, ondrafts }: {
     c: Composer; projection: Projection; surface: 'quick' | 'reply' | 'full'; dark: boolean;
     /** who the surface suggests writing as */
     authors?: string[];
-    replyVisibility?: 'private' | 'followers' | 'server';
+    replyAudience?: Audience;
+    replyTarget?: ReplyTarget | null;
     /** the full composer's "Replying to …" */
     replyNames?: string;
     autofocus?: boolean;
@@ -36,8 +39,8 @@
   } = $props();
 
   $effect.pre(() => {
-    const p = projection, a = authors, v = replyVisibility;
-    untrack(() => c.attach(p, { authors: a, replyVisibility: v }));
+    const p = projection, a = authors, ra = replyAudience, rt = replyTarget;
+    untrack(() => c.attach(p, { authors: a, replyAudience: ra, replyTarget: rt }));
   });
   $effect(() => c.persist());
 
@@ -161,6 +164,7 @@
     </div>
     <div class="dock">
       <div class="band"><ComposerBars {ed} part="audience" up saved /></div>
+      {#if c.replyWarning}<p class="reply-warn band">{c.replyWarning}</p>{/if}
       <ComposerBars {ed} part="format" docked />
       <ComposerBars {ed} part="attach" docked />
     </div>
@@ -196,6 +200,7 @@
               {/snippet}
             </ComposerBars>
           </div>
+          {#if c.replyWarning}<p class="reply-warn">{c.replyWarning}</p>{/if}
         {/if}
       </div>
     </div>
@@ -270,7 +275,8 @@
   .pair { display: grid; gap: var(--s-2); grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
   .quoting { position: relative; }
   .unquote { position: absolute; top: 8px; right: 8px; display: grid; place-items: center; width: 28px; height: 28px; border: 0; border-radius: 50%; background: var(--surface-2); color: var(--ink-2); cursor: pointer; }
-  .note, .restored { margin: 0; color: var(--ink-3); font-size: var(--fs-xs); }
+  .note, .restored, .reply-warn { margin: 0; color: var(--ink-3); font-size: var(--fs-xs); }
+  .dock .reply-warn { padding-bottom: var(--s-1); }
   .restored button { border: 0; background: none; padding: 0; color: var(--accent); font: inherit; cursor: pointer; }
   .error { margin: 0; color: var(--danger); font-size: var(--fs-sm); }
   .emoji-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(44px, 1fr)); gap: var(--s-1); }

@@ -6,6 +6,7 @@
   import { apiBase } from '../sync/device';
   import { sync, type Projection } from '../sync/client';
   import { FRIEND_PAGE, friendsFeed, olderToLoad, REPLIES, type FriendPost, type FriendPosts } from '../friends-feed';
+  import { friends } from '../friends-state.svelte';
   import { inbox, loadActivity } from '../inbox-state.svelte';
   import FriendPostCard from './FriendPostCard.svelte';
 
@@ -31,6 +32,7 @@
     try {
       // those who only follow us can still share with people they follow (D-129)
       const follows = await api('/follows');
+      friends.rememberFollows(follows.following, follows.followers);
       const active = [...new Map(([...follows.following, ...follows.followers] as Follow[]).filter((f) => f.status === 'active').map((f) => [f.account.id, f])).values()];
       const loaded: (FriendPosts & { id: string })[] = [];
       for (const f of active) {

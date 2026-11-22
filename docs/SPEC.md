@@ -277,8 +277,9 @@ Banner, avatar with colour ring, display name, pronouns, sigils, bio, custom fie
 relationships, **pinned post**, **stats** (front time this week/month, last fronted, message count
 — each individually hideable), tabs:
 
-- **Posts** — notes and entries by this member.
-- **Replies** — their replies.
+- **Posts** — notes and entries by this member (for a subsystem's own profile, also those of its
+  direct members, one level down only, newest first; reposts excluded, D-441).
+- **Replies** — their replies (and direct members' replies on a subsystem's own profile, D-441).
 - **Journal** — long-form entries only (calendar strip, mood colouring).
 - **Highlights** — posts curated onto this profile: their own or others' (by any member, or by
   permitted friends).
@@ -291,7 +292,9 @@ relationships, **pinned post**, **stats** (front time this week/month, last fron
 - **Entry**: long-form, title, rich text, mood, tags, optional "written during" front snapshot
   auto-attached.
 - Replies, quotes (full/partial), reposts, reactions — all as members. Multi-author posts allowed.
-- Visibility per post; default per member.
+- Visibility per post; default per member (new posts follow the account default, D-117; replies start
+  with the parent post's audience — exact on own posts with live buckets, closest mode equivalent on
+  another account's post — and show a quiet note if the parent's account won't see the reply, D-440).
 - Drafts sync across devices.
 - Notes, entries and replies can be edited; history opens from the post. The server stores
   compact derived history diffs while retaining complete append-only ops (D-107).
