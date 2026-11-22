@@ -22,7 +22,8 @@
 //   strings, arrays without holes and plain objects of own enumerable data members. `undefined`,
 //   NaN, an infinity, -0, a BigInt, a symbol, a function, a cycle, a class instance and an accessor
 //   are refused: `JSON.stringify` would drop, change or throw on each, so the value core receives
-//   would not be the one the caller passed (Astra 3).
+//   would not be the one the caller passed (Astra 3). The one exception is a whole op (`opText`):
+//   core judges only its sealed and bound values, so -0 is handed to core as the text `-0`.
 //
 // A refusal is the module's own `bad_input` (`SealError` on the page, `SwError` in the worker). A
 // trap of a Proxy that throws is a refusal too, never an uncaught error: the envelope parsers answer
@@ -246,7 +247,7 @@ export class Inputs {
    * (each as `json` takes it). A member whose value is `undefined` is absent, as an optional member
    * of a TypeScript options object is; anywhere deeper `undefined` is refused, since it is no JSON.
    */
-  jsonRecord(value: unknown): Record<string, unknown> {
+  jsonRecord(value: unknown, negativeZero: NegativeZero = 'refuse'): Record<string, unknown> {
     return this.#guard(() => {
       if (value === null || typeof value !== 'object' || Array.isArray(value)) throw this.#fail();
       const proto = Object.getPrototypeOf(value) as object | null;
@@ -258,10 +259,21 @@ export class Inputs {
         const d = Object.getOwnPropertyDescriptor(value, key);
         if (!d || !('value' in d) || !d.enumerable) throw this.#fail();
         if (d.value === undefined) continue;
-        out[this.text(key)] = this.#json(d.value, 1, ancestors);
+        out[this.text(key)] = this.#json(d.value, 1, ancestors, negativeZero);
       }
       return out;
     });
+  }
+
+  /**
+   * The JSON text of a whole op (or a creating op) for core: `jsonRecord`'s snapshot, except that -0
+   * is kept and written as the text `-0`. Core judges only sealed and bound values (ENCRYPTION
+   * §3.4), so -0 at a plain path is an op Rust and the JVM plan, and one at a sealed or bound path is
+   * core's `bad_input`; `JSON.stringify` would write `0` and plan a different value (laneB F6,
+   * Opus 2). Everything else JSON cannot carry is refused here as before.
+   */
+  opText(value: unknown): string {
+    return jsonWithNegativeZero(this.jsonRecord(value, 'keep'));
   }
 
   /** A list's elements, each an own indexed data element read once: no hole, no accessor. */
@@ -295,14 +307,14 @@ export class Inputs {
     this.#owned.length = 0;
   }
 
-  #json(value: unknown, depth: number, ancestors: Set<object>): unknown {
+  #json(value: unknown, depth: number, ancestors: Set<object>, negativeZero: NegativeZero = 'refuse'): unknown {
     switch (typeof value) {
       case 'string':
         return this.text(value);
       case 'boolean':
         return value;
       case 'number':
-        if (!Number.isFinite(value) || Object.is(value, -0)) throw this.#fail();
+        if (!Number.isFinite(value) || (negativeZero === 'refuse' && Object.is(value, -0))) throw this.#fail();
         return value;
       case 'object':
         if (value === null) return null;
@@ -315,7 +327,9 @@ export class Inputs {
     if (depth >= JSON_SAFETY_DEPTH || ancestors.has(object)) throw this.#fail();
     ancestors.add(object);
     try {
-      if (Array.isArray(object)) return this.list(object).map((item) => this.#json(item, depth + 1, ancestors));
+      if (Array.isArray(object)) {
+        return this.list(object).map((item) => this.#json(item, depth + 1, ancestors, negativeZero));
+      }
       const proto = Object.getPrototypeOf(object) as object | null;
       if (proto !== Object.prototype && proto !== null) throw this.#fail();
       if (Object.getOwnPropertySymbols(object).length > 0) throw this.#fail();
@@ -323,7 +337,7 @@ export class Inputs {
       for (const key of Object.getOwnPropertyNames(object)) {
         const d = Object.getOwnPropertyDescriptor(object, key);
         if (!d || !('value' in d) || !d.enumerable) throw this.#fail();
-        out[this.text(key)] = this.#json(d.value, depth + 1, ancestors);
+        out[this.text(key)] = this.#json(d.value, depth + 1, ancestors, negativeZero);
       }
       return out;
     } finally {
@@ -340,6 +354,24 @@ export class Inputs {
       throw this.#fail();
     }
   }
+}
+
+/** Whether a JSON snapshot refuses -0 (every argument but a whole op) or keeps it for core to judge. */
+type NegativeZero = 'refuse' | 'keep';
+
+/**
+ * `JSON.stringify` of a snapshot (null-prototype objects, arrays, primitives), except that -0 is the
+ * text `-0`. Members come in the same order `JSON.stringify` writes them (`Object.keys`), so every
+ * other text is exactly the one it would give.
+ */
+function jsonWithNegativeZero(value: unknown): string {
+  if (typeof value === 'number') return Object.is(value, -0) ? '-0' : JSON.stringify(value);
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(jsonWithNegativeZero).join(',')}]`;
+  const members = Object.keys(value).map(
+    (key) => `${JSON.stringify(key)}:${jsonWithNegativeZero((value as Record<string, unknown>)[key])}`,
+  );
+  return `{${members.join(',')}}`;
 }
 
 /** The page module's scope: a refusal is `SealError('bad_input')`. */

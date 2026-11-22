@@ -18,8 +18,11 @@ import {
 import * as wasm from '../core/pkg/chorus_wasm.js';
 import {
   sealBound,
+  sealClassify,
+  sealCoordinates,
   sealFingerprint,
   sealLinkedStatement,
+  sealOpCheck,
   sealOpPlan,
   sealMacStatement,
   sealRecoverySecret,
@@ -200,9 +203,48 @@ describe('a JSON argument reaches core as the value that was passed (laneB F5, A
     expect(code).toBe('bad_input');
   });
 
-  it('refuses a non-finite or -0 field of a stage 1 record and a creating op', async () => {
+  it('refuses a non-finite or -0 field of a stage 1 record, and a non-finite field of a creating op', async () => {
     expect(await codeOf(() => sealRootFields({ ...rootFixture(), epoch: NaN }))).toBe('bad_input');
-    expect(await codeOf(() => sealBound(member() as never, 'description', { account_id: 'acc', payload: { x: -0 } }))).toBe('bad_input');
+    expect(await codeOf(() => sealRootFields({ ...rootFixture(), epoch: -0 }))).toBe('bad_input');
+    expect(await codeOf(() => sealBound(member() as never, 'description', { account_id: 'acc', payload: { x: NaN } }))).toBe('bad_input');
+  });
+});
+
+// Core judges only sealed and bound values (ENCRYPTION §3.4): a plain value is never judged, so -0 at
+// a plain path of an op plans in Rust and on the JVM. The whole-op wrappers hand core the JSON text
+// `-0` for it, where `JSON.stringify` would write `0`, and core answers (laneB F6, Opus 2).
+describe('-0 in a whole op is judged where core judges it (laneB F6, Opus 2)', () => {
+  const vector = (name: string) =>
+    JSON.parse(readFileSync(fileURLToPath(new URL(`../../../../fixtures/crypto/${name}.json`, import.meta.url)), 'utf8')) as {
+      args: string[];
+      expect: unknown;
+    };
+  const member = () => JSON.parse(vector('ops_plan_member').args[0]) as { payload: Record<string, unknown> };
+  const memberState = () => {
+    const op = JSON.parse(vector('ops_plan_member_state').args[0]) as { payload: { value: Record<string, unknown> } };
+    op.payload.value.at = -0;
+    return op;
+  };
+
+  it('plans -0 at a plain path as the op with any other number there', async () => {
+    expect(await sealOpPlan(memberState(), null)).toEqual(vector('ops_plan_member_state').expect);
+    expect((await sealClassify(memberState() as never)).plain).toContain('value.at');
+    expect((await sealOpCheck(memberState())).failures).toEqual([['value.sealed', 'must_seal']]);
+    expect((await sealCoordinates(memberState() as never, 'value.sealed')).path).toBe('value.sealed');
+  });
+
+  it('accepts -0 at a plain path of a creating op', async () => {
+    expect(await sealBound(member() as never, 'description', { account_id: 'acc', payload: { x: -0 } })).toEqual([]);
+  });
+
+  it('refuses -0 at a bound path, as at a sealed one', async () => {
+    const attachment = JSON.parse(vector('ops_plan_attachment').args[0]) as { payload: Record<string, unknown> };
+    attachment.payload.size = -0;
+    expect(await codeOf(() => sealOpPlan(attachment, null))).toBe('bad_input');
+    expect(await codeOf(() => sealBound(attachment as never, 'alt_text', null))).toBe('bad_input');
+    const op = member();
+    op.payload.description_entities = [-0];
+    expect(await codeOf(() => sealOpPlan(op, null))).toBe('bad_input');
   });
 });
 

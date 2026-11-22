@@ -72,8 +72,14 @@ const recordText = (value: unknown): string => JSON.stringify(inputs().jsonRecor
 /** The JSON text of a JSON value's snapshot (the boundary's `json`). */
 const jsonText = (value: unknown): string => inputs().jsonText(value);
 
+/**
+ * A whole op's JSON text (the boundary's `opText`): -0 reaches core as `-0`, which plans at a plain
+ * path and is `bad_input` at a sealed or bound one, as in Rust (laneB F6, Opus 2).
+ */
+const opText = (value: unknown): string => inputs().opText(value);
+
 /** A creating op's JSON text, or the empty text for an op that binds its own values. */
-const createdText = (created: unknown): string => (created === undefined || created === null ? '' : recordText(created));
+const createdText = (created: unknown): string => (created === undefined || created === null ? '' : opText(created));
 
 /** A string (one with a lone surrogate reaches core as a JSON escape, which core refuses). */
 function adText(value: unknown): string {
@@ -282,7 +288,7 @@ export interface SealClassified {
 
 /** One op's payload classified: which paths are sealed and under which rule, and which are plain. */
 export async function sealClassify(op: SealOpInput): Promise<SealClassified> {
-  const opJson = recordText(op);
+  const opJson = opText(op);
   return call(() => wasm.sealClassify(opJson), json<SealClassified>);
 }
 
@@ -296,7 +302,7 @@ export interface SealCoordinates {
 
 /** The coordinates of a sealed value: scope, table, row and path, as its associated data carries them. */
 export async function sealCoordinates(op: SealOpInput, path: string): Promise<SealCoordinates> {
-  const opJson = recordText(op);
+  const opJson = opText(op);
   const at = text(path);
   return call(() => wasm.sealCoordinates(opJson, at), json<SealCoordinates>);
 }
@@ -321,7 +327,7 @@ export async function sealBound(
   path: string,
   created?: SealCreatedOp | null,
 ): Promise<[string, BoundValue][]> {
-  const opJson = recordText(op);
+  const opJson = opText(op);
   const at = text(path);
   const createdJson = createdText(created);
   return call(() => wasm.sealBound(opJson, at, createdJson), json<[string, BoundValue][]>);
@@ -343,23 +349,24 @@ export interface SealOpSlot {
  * payload}` an edit requires; absent or `null` for an op that binds its own values.
  */
 export async function sealOpPlan(op: unknown, created?: SealCreatedOp | null): Promise<SealOpSlot[]> {
-  // the op's own JSON text is its snapshot's: a -0, a hole or a non-finite number is bad_input here,
-  // as core answers for the text, never a different value planned in its place (Astra 3)
-  const opJson = recordText(op);
+  // the op's own JSON text is its snapshot's: a hole or a non-finite number is bad_input here, as
+  // core answers for the text, never a different value planned in its place (Astra 3); a -0 is
+  // written as `-0` and judged by core where it judges (laneB F6)
+  const opJson = opText(op);
   const createdJson = createdText(created);
   return call(() => wasm.sealOpPlan(opJson, createdJson), json<SealOpSlot[]>);
 }
 
 /** The op with each envelope put back at its planned path; the slots must be exactly the plan's. */
 export async function sealOpFinish(op: unknown, slots: { path: string; envelope: unknown }[]): Promise<unknown> {
-  const opJson = recordText(op);
+  const opJson = opText(op);
   const slotsJson = jsonText(slots);
   return call(() => wasm.sealOpFinish(opJson, slotsJson), json<unknown>);
 }
 
 /** The server's keyless view of a sealed op (§8.2): `{ok, failures: [[path, code], …]}`. */
 export async function sealOpCheck(op: unknown): Promise<{ ok: boolean; failures: [string, string][] }> {
-  const opJson = recordText(op);
+  const opJson = opText(op);
   return call(() => wasm.sealOpCheck(opJson), json<{ ok: boolean; failures: [string, string][] }>);
 }
 
