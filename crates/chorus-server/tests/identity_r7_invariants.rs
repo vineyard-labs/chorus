@@ -497,3 +497,332 @@ fn group_b_ancestor_walk_matrix() {
     let mut view2 = search_view::CurrentView::new(&w.c, &bob_p).unwrap();
     assert!(!view2.message(&cur_msg).unwrap(), "35-hop search hidden after root denial");
 }
+
+/// Group C: judge the RESULT (pure core fold) for speakers and read-only; hold early edits with
+/// `unknown_parent`; bind repeat sends/forwards to their existing entity & channel; refuse
+/// empty-string author IDs at validation and in attribution extraction.
+#[test]
+fn group_c_folded_speaker_and_repeat_send_matrix() {
+    const EXCLUDED: &str = "this chat is closed to some of your members";
+    const KEPT: &str = "this private chat is kept to some of your members";
+    const READ_ONLY: &str = "chat_read_only";
+
+    let stored_text = |w: &World, id: &str| -> String {
+        w.c.query_row("SELECT text FROM message WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+    };
+    let stored_authors = |w: &World, id: &str| -> Vec<String> {
+        let mut st = w.c.prepare("SELECT member_id FROM message_author WHERE message_id = ?1 ORDER BY position").unwrap();
+        st.query_map([id], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    let stored_seg_authors = |w: &World, id: &str| -> Vec<String> {
+        let mut st = w
+            .c
+            .prepare("SELECT member_id FROM message_segment_author WHERE message_id = ?1 ORDER BY idx, position")
+            .unwrap();
+        st.query_map([id], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+
+    // 1. Empty-string author IDs refused in validation AND in perms::write_denied (Hydrogen 2)
+    {
+        let mut w = World::new();
+        let a = w.account("system", "a");
+        let kai = w.member(&a, "Kai");
+        let june = w.member(&a, "June");
+        let space = w.space(&a, "shared", "Shared");
+        let scope = format!("space:{space}");
+        let room = w.channel(&a, &space, "text", "room", json!({}));
+        let open = w.channel(&a, &space, "text", "open", json!({}));
+        let existing = w.say(&a, &space, &room, &[&june], "ok");
+        w.pref(&a, &format!("chat_exclude:{room}"), json!([kai]));
+
+        for (kind, entity, payload) in [
+            ("message.send", w.id(), json!({"channel_id": room, "authors": [""], "text": "x", "entities": []})),
+            ("message.forward", w.id(), json!({"channel_id": room, "authors": [""], "text": "x", "entities": []})),
+            (
+                "message.send",
+                w.id(),
+                json!({"channel_id": room, "authors": [june], "text": "x", "entities": [], "segments": [{"offset": 0, "length": 1, "authors": [""]}]}),
+            ),
+            ("message.edit", existing.clone(), json!({"message_id": existing, "authors": [""], "text": "y", "entities": []})),
+            (
+                "message.edit",
+                existing.clone(),
+                json!({"message_id": existing, "authors": [june], "text": "y", "entities": [], "segments": [{"offset": 0, "length": 1, "authors": [""]}]}),
+            ),
+        ] {
+            let (code, _) = w.refusal(&a, kind, &scope, &entity, payload.clone());
+            assert_eq!(code, "bad_request", "{kind} empty-string author must be refused by validate_new");
+            // Defense-in-depth: even bypassing validate_new (e.g. restore path), perms refuses it as unattributed (D-272).
+            let t = w.at();
+            let raw = make_op(w.id(), kind, &scope, Some(&entity), t, 40, payload);
+            let denied = perms::write_denied(&w.c, &a, &raw).unwrap();
+            assert!(
+                denied.as_deref().is_some_and(|why| why.contains(EXCLUDED)),
+                "{kind} empty-string author must be refused by perms::write_denied: {denied:?}"
+            );
+        }
+        // Control: empty list `[]` still allowed in an open room; June allowed in excluded room.
+        let id1 = w.id();
+        w.op(&a, "message.send", &scope, &id1, json!({"channel_id": open, "authors": [], "text": "unattributed ok"}));
+        let id2 = w.id();
+        w.op(&a, "message.send", &scope, &id2, json!({"channel_id": room, "authors": [june], "text": "june ok"}));
+    }
+
+    // 2. Early `message.edit` before `message.send` is held with retryable `unknown_parent` (Astra 4, Hydrogen 5)
+    for is_dm in [false, true] {
+        let mut w = World::new();
+        let a = w.account("system", "a");
+        let b = w.account("person", "b");
+        let kai = w.member(&a, "Kai");
+        let june = w.member(&a, "June");
+        let (space, chat, expected_text) = if is_dm {
+            let (space, _) = common::identity::dm(&mut w, &a, &b);
+            let chat = w.private_channel(&a, &space, "Kept", &[&june]);
+            (space, chat, KEPT)
+        } else {
+            let space = w.space(&a, "shared", "Shared");
+            w.join(&a, &space, &b);
+            let chat = w.channel(&a, &space, "text", "room", json!({}));
+            w.pref(&a, &format!("chat_exclude:{chat}"), json!([kai]));
+            (space, chat, EXCLUDED)
+        };
+        let scope = format!("space:{space}");
+        let msg_id = w.id();
+        let t_send = w.at();
+        let t_edit = t_send + 200;
+
+        // Push early edit (HLC t_edit) BEFORE send arrives -> must be held (`unknown_parent`, retry=true)
+        let early_edit = make_op(
+            w.id(),
+            "message.edit",
+            &scope,
+            Some(&msg_id),
+            t_edit,
+            41,
+            json!({"message_id": msg_id, "text": "blocked", "authors": [kai], "entities": []}),
+        );
+        let (ack, accepted) = ingest::accept(&w.c, &session(&a, t_edit), early_edit.clone(), t_edit, false).unwrap();
+        assert!(accepted.is_none(), "is_dm={is_dm}: early edit must not be accepted before its send");
+        let err = ack.error.expect("early edit error");
+        assert_eq!(err.code, "unknown_parent", "is_dm={is_dm}: early edit must hold as unknown_parent: {err:?}");
+        assert!(err.retry, "is_dm={is_dm}: early edit hold must be retryable");
+
+        // Now send arrives (HLC t_send, allowed author June) -> accepted cleanly
+        let send = make_op(
+            w.id(),
+            "message.send",
+            &scope,
+            Some(&msg_id),
+            t_send,
+            42,
+            json!({"channel_id": chat, "authors": [june], "text": "ok", "entities": []}),
+        );
+        let (ack, accepted) = ingest::accept(&w.c, &session(&a, t_send), send, t_send, false).unwrap();
+        assert!(ack.error.is_none() && accepted.is_some(), "send must succeed: {ack:?}");
+        assert_eq!(stored_text(&w, &msg_id), "ok");
+        assert_eq!(stored_authors(&w, &msg_id), vec![june.clone()]);
+
+        // Retrying the held edit now hits the speaker policy and is permanently refused
+        let (ack, accepted) = ingest::accept(&w.c, &session(&a, t_edit + 10), early_edit, t_edit + 10, false).unwrap();
+        assert!(accepted.is_none());
+        let err = ack.error.expect("refused after send");
+        assert_eq!(err.code, "forbidden");
+        assert!(err.message.contains(expected_text), "is_dm={is_dm}: {err:?}");
+        assert_eq!(stored_text(&w, &msg_id), "ok");
+        assert_eq!(stored_authors(&w, &msg_id), vec![june.clone()]);
+
+        // Control: an early edit with permitted author June holds first, then succeeds after send
+        let msg2 = w.id();
+        let t2 = w.at();
+        let ok_edit = make_op(
+            w.id(),
+            "message.edit",
+            &scope,
+            Some(&msg2),
+            t2 + 200,
+            43,
+            json!({"message_id": msg2, "text": "edited ok", "authors": [june], "entities": []}),
+        );
+        let (ack, accepted) = ingest::accept(&w.c, &session(&a, t2 + 200), ok_edit.clone(), t2 + 200, false).unwrap();
+        assert!(accepted.is_none() && ack.error.as_ref().is_some_and(|e| e.code == "unknown_parent" && e.retry));
+        let send2 = make_op(
+            w.id(),
+            "message.send",
+            &scope,
+            Some(&msg2),
+            t2,
+            44,
+            json!({"channel_id": chat, "authors": [june], "text": "initial", "entities": []}),
+        );
+        assert!(ingest::accept(&w.c, &session(&a, t2), send2, t2, false).unwrap().1.is_some());
+        assert!(ingest::accept(&w.c, &session(&a, t2 + 210), ok_edit, t2 + 210, false).unwrap().1.is_some());
+        assert_eq!(stored_text(&w, &msg2), "edited ok");
+    }
+
+    // 3. Field clocks LWW split & implicit segment regeneration (Astra 5)
+    {
+        let mut w = World::new();
+        let a = w.account("system", "a");
+        let kai = w.member(&a, "Kai");
+        let june = w.member(&a, "June");
+        let space = w.space(&a, "shared", "Shared");
+        let scope = format!("space:{space}");
+        let room = w.channel(&a, &space, "text", "room", json!({}));
+
+        // 3a. Field-clock LWW split: text at T+100, authors/segments bumped to T+300, offline edit at T+200
+        let t_base = w.at();
+        let m1 = w.id();
+        let send_m1 = make_op(
+            w.id(),
+            "message.send",
+            &scope,
+            Some(&m1),
+            t_base + 100,
+            50,
+            json!({"channel_id": room, "authors": [kai], "text": "v1", "entities": []}),
+        );
+        assert!(ingest::accept(&w.c, &session(&a, t_base + 100), send_m1, t_base + 100, false).unwrap().1.is_some());
+        // Edit at T+300 touches ONLY authors & segments (still Kai), leaving text's clock at T+100
+        let edit_300 = make_op(
+            w.id(),
+            "message.edit",
+            &scope,
+            Some(&m1),
+            t_base + 300,
+            51,
+            json!({"message_id": m1, "authors": [kai], "segments": [{"offset": 0, "length": 2, "authors": [kai]}]}),
+        );
+        assert!(ingest::accept(&w.c, &session(&a, t_base + 300), edit_300, t_base + 300, false).unwrap().1.is_some());
+
+        // Now exclude Kai
+        w.pref(&a, &format!("chat_exclude:{room}"), json!([kai]));
+
+        // Intervening offline edit at T+200 proposes text="new words" (wins > T+100) and authors=[June] (loses < T+300)
+        let edit_200 = make_op(
+            w.id(),
+            "message.edit",
+            &scope,
+            Some(&m1),
+            t_base + 200,
+            52,
+            json!({
+                "message_id": m1,
+                "text": "new words",
+                "entities": [],
+                "authors": [june],
+                "segments": [{"offset": 0, "length": 9, "authors": [june]}],
+            }),
+        );
+        let (ack, accepted) = ingest::accept(&w.c, &session(&a, t_base + 350), edit_200, t_base + 350, false).unwrap();
+        assert!(accepted.is_none(), "T+200 edit leaves new words under stored Kai (T+300) and must be refused");
+        assert!(ack.error.as_ref().is_some_and(|e| e.message.contains(EXCLUDED)), "{ack:?}");
+        assert_eq!(stored_text(&w, &m1), "v1");
+
+        // Control: edit at T+400 wins all fields -> folded attribution is [June] -> permitted
+        let edit_400 = make_op(
+            w.id(),
+            "message.edit",
+            &scope,
+            Some(&m1),
+            t_base + 400,
+            53,
+            json!({
+                "message_id": m1,
+                "text": "clean",
+                "entities": [],
+                "authors": [june],
+                "segments": [{"offset": 0, "length": 5, "authors": [june]}],
+            }),
+        );
+        assert!(ingest::accept(&w.c, &session(&a, t_base + 400), edit_400, t_base + 400, false).unwrap().1.is_some());
+        assert_eq!(stored_text(&w, &m1), "clean");
+        assert_eq!(stored_authors(&w, &m1), vec![june.clone()]);
+
+        // 3b. Inverse implicit-segment regeneration: message without explicit `segments` re-attributed to June
+        let room2 = w.channel(&a, &space, "text", "room2", json!({}));
+        let m_implicit = w.say(&a, &space, &room2, &[&kai], "kai wrote");
+        let m_explicit = {
+            let id = w.id();
+            w.op(
+                &a,
+                "message.send",
+                &scope,
+                &id,
+                json!({
+                    "channel_id": room2,
+                    "authors": [kai],
+                    "text": "kai seg",
+                    "entities": [],
+                    "segments": [{"offset": 0, "length": 7, "authors": [kai]}],
+                }),
+            );
+            id
+        };
+        w.pref(&a, &format!("chat_exclude:{room2}"), json!([kai]));
+        // Implicit segment: changing `authors` to `[june]` regenerates the implicit segment as `[june]` -> MUST BE ACCEPTED!
+        w.op(&a, "message.edit", &scope, &m_implicit, json!({"message_id": m_implicit, "authors": [june]}));
+        assert_eq!(stored_authors(&w, &m_implicit), vec![june.clone()]);
+        assert_eq!(stored_seg_authors(&w, &m_implicit), vec![june.clone()]);
+        // Explicit segment: changing only `authors` leaves explicit `[kai]` segment -> MUST BE REFUSED!
+        let why = w.refused(&a, "message.edit", &scope, &m_explicit, json!({"message_id": m_explicit, "authors": [june]}));
+        assert!(why.contains(EXCLUDED), "explicit [Kai] segment survives authors-only edit: {why}");
+    }
+
+    // 4. Repeated `message.send` / `message.forward` omitting or changing `channel_id` (Astra 6)
+    {
+        let mut w = World::new();
+        let a = w.account("system", "a");
+        let kai = w.member(&a, "Kai");
+        let june = w.member(&a, "June");
+        let space = w.space(&a, "shared", "Shared");
+        let scope = format!("space:{space}");
+        let archived_room = w.channel(&a, &space, "text", "archived_room", json!({}));
+        let excl_room = w.channel(&a, &space, "text", "excl_room", json!({}));
+        let open_room = w.channel(&a, &space, "text", "open_room", json!({}));
+
+        let t1 = w.at();
+        let m_arch = w.id();
+        let orig_send = make_op(
+            w.id(),
+            "message.send",
+            &scope,
+            Some(&m_arch),
+            t1,
+            60,
+            json!({"channel_id": archived_room, "authors": [june], "text": "original", "entities": []}),
+        );
+        assert!(ingest::accept(&w.c, &session(&a, t1), orig_send.clone(), t1, false).unwrap().1.is_some());
+        let m_excl = w.say(&a, &space, &excl_room, &[&june], "stay clean");
+
+        w.op(&a, "channel.archive", &scope, &archived_room, json!({}));
+        w.pref(&a, &format!("chat_exclude:{excl_room}"), json!([kai]));
+
+        // Exact op-id retry remains idempotent
+        let (ack, dup) = ingest::accept(&w.c, &session(&a, t1 + 50), orig_send, t1 + 50, false).unwrap();
+        assert!(ack.error.is_none() && dup.is_none(), "exact retry must stay idempotent");
+
+        // Distinct repeat send/forward omitting channel_id into archived room -> refused as chat_read_only
+        for kind in ["message.send", "message.forward"] {
+            let (code, why) = w.refusal(&a, kind, &scope, &m_arch, json!({"authors": [june], "text": "tampered", "entities": []}));
+            assert_eq!(code, READ_ONLY, "repeat {kind} without channel_id into archived room: {why}");
+            assert_eq!(stored_text(&w, &m_arch), "original");
+
+            // Naming a different channel_id on an existing message -> refused
+            let (code2, why2) = w.refusal(
+                &a,
+                kind,
+                &scope,
+                &m_arch,
+                json!({"channel_id": open_room, "authors": [june], "text": "moved", "entities": []}),
+            );
+            assert!(code2 == "forbidden" || code2 == READ_ONLY, "repeat {kind} moving channel: {code2} {why2}");
+            assert_eq!(stored_text(&w, &m_arch), "original");
+
+            // Repeat send/forward without channel_id with excluded speaker in live excluded room -> refused
+            let (code3, why3) = w.refusal(&a, kind, &scope, &m_excl, json!({"authors": [kai], "text": "sneak", "entities": []}));
+            assert_eq!(code3, "forbidden", "repeat {kind} without channel_id in excluded room: {why3}");
+            assert!(why3.contains(EXCLUDED), "{why3}");
+            assert_eq!(stored_text(&w, &m_excl), "stay clean");
+        }
+    }
+}

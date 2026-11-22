@@ -664,6 +664,12 @@ fn payload_shape(op: &Op) -> Result<(), OpError> {
             typed("text", Value::is_string, "text")?;
             typed("entities", Value::is_array, "a list")?;
             typed("tags", strings, "a list of tags")?;
+            if let Some(a) = p.get("authors")
+                && !a.is_null()
+                && !a.as_array().is_some_and(|xs| xs.iter().all(|x| x.as_str().is_some_and(|s| !s.is_empty())))
+            {
+                return bad("authors must be a list of non-empty member ids");
+            }
             ranges(p)?;
             // headings: posts and journal entries only, one whole line, level 1 or 2 (D-134)
             let text = p.get("text").and_then(Value::as_str);
@@ -999,8 +1005,12 @@ fn ranges(p: &Value) -> Result<(), OpError> {
         None | Some(Value::Null) => {}
         Some(Value::Array(segs)) => {
             for g in segs {
-                if !g.get("authors").and_then(Value::as_array).is_some_and(|a| a.iter().all(Value::is_string)) {
-                    return Err(OpError::BadPayload("each segment needs a list of authors".into()));
+                if !g
+                    .get("authors")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| a.iter().all(|x| x.as_str().is_some_and(|s| !s.is_empty())))
+                {
+                    return Err(OpError::BadPayload("each segment needs a list of non-empty authors".into()));
                 }
                 range(g, "segment")?;
             }

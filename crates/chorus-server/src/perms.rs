@@ -262,10 +262,37 @@ fn message_target(o: &Op) -> Option<&str> {
     chorus_core::op::message_subject(o)
 }
 
+/// Refusal or retryable hold returned by [`write_decision`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteDenial {
+    pub code: &'static str,
+    pub message: String,
+    pub retry_after_ms: Option<i64>,
+}
+
+impl WriteDenial {
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self { code: "forbidden", message: message.into(), retry_after_ms: None }
+    }
+    pub fn read_only(message: impl Into<String>) -> Self {
+        Self { code: READ_ONLY, message: message.into(), retry_after_ms: None }
+    }
+    pub fn later(code: &'static str, message: impl Into<String>, retry_after_ms: i64) -> Self {
+        Self { code, message: message.into(), retry_after_ms: Some(retry_after_ms) }
+    }
+}
+
 /// Why `author` may not write `o` in a space (`None`: it may). Checked at ingest (not for restore
 /// pushes, which were checked when first accepted). Only space scopes have permissions; a space
 /// that isn't projected yet (its own `space.create`) is left to the scope rules.
 pub fn write_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Option<String>> {
+    Ok(write_decision(conn, author, o)?.map(|d| d.message))
+}
+
+/// Typed write decision used by `ingest`: distinguishes permanent refusals (`forbidden`,
+/// `chat_read_only`) from retryable holds (`unknown_parent` for an edit whose message hasn't
+/// arrived yet, D3 r7 Group C).
+pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Option<WriteDenial>> {
     let Some(space) = o.scope.strip_prefix("space:") else { return Ok(None) };
     let row: Option<(String, Option<String>)> = conn
         .prepare_cached("SELECT owner_account_id, kind FROM space WHERE id = ?1")?
@@ -276,39 +303,62 @@ pub fn write_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
     // space, whoever the author is: otherwise an op in one space could put a message, reaction,
     // pin or thread into another space's channel.
     if let Some(elsewhere) = foreign_space(conn, o, space)? {
-        return Ok(Some(format!("that {elsewhere} is in another space")));
+        return Ok(Some(WriteDenial::forbidden(format!("that {elsewhere} is in another space"))));
+    }
+    // A repeated `message.send` / `message.forward` with a distinct op id on an already-projected
+    // message must not move it to another channel (D3 r7 Group C / Astra 6).
+    if matches!(o.kind.as_str(), "message.send" | "message.forward")
+        && let Some(id) = message_target(o)
+        && let Some((stored_channel, _)) = message_channel(conn, id)?
+        && let Some(claimed) = str_of(&o.payload, "channel_id")
+        && claimed != stored_channel
+    {
+        return Ok(Some(WriteDenial::forbidden("a message's channel cannot be changed")));
     }
     // Only a message's author edits it, whoever they are to the space: `manage` moderates
     // (delete, restore, pin), it doesn't put words in someone else's mouth (D-073).
+    // An edit that arrives before its `message.send` cannot have ownership, read-only, or speaker
+    // policy checked yet, so members/owners get a retryable `unknown_parent` hold (D3 r7 Group C).
     if o.kind == "message.edit"
         && let Some(id) = message_target(o)
-        && let Some((_, Some(sender))) = message_channel(conn, id)?
-        && sender != author
     {
-        return Ok(Some("only its author can edit a message".into()));
+        match message_channel(conn, id)? {
+            Some((_, Some(sender))) if sender != author => {
+                return Ok(Some(WriteDenial::forbidden("only its author can edit a message")));
+            }
+            Some(_) => {}
+            None => {
+                let is_space_member = owner == author || role(conn, author, space)?.is_some();
+                return Ok(Some(if is_space_member {
+                    WriteDenial::later("unknown_parent", "that message isn't here yet", 30_000)
+                } else {
+                    WriteDenial::forbidden("no such message")
+                }));
+            }
+        }
     }
     // D-271: an archived or deleted chat, a deleted space or an erased thread parent is read-only
     // for everyone, with its own reason (ingest asks `read_only` first, for its code)
     if let Some(why) = read_only(conn, o)? {
-        return Ok(Some(why));
+        return Ok(Some(WriteDenial::read_only(why)));
     }
     // private chats (D-098) are a DM's only (D-155), but an exclusion is hard in any chat outside
     // our own space (D-264): `private_chat` still leaves `member_ids` alone outside a DM.
     if !matches!(kind.as_deref(), None | Some("internal"))
         && let Some(why) = private_chat(conn, author, o, space, kind.as_deref())?
     {
-        return Ok(Some(why));
+        return Ok(Some(WriteDenial::forbidden(why)));
     }
     // Handover and Notes (D-132): the owner's alone, one live of each, never shared out
     if let Some(why) = special_denied(conn, author, o, space, &owner, kind.as_deref())? {
-        return Ok(Some(why));
+        return Ok(Some(WriteDenial::forbidden(why)));
     }
     // what an account shares in a space is its own business, and only shared spaces have it (D-133)
     if o.kind == "space.set_sharing" {
         return Ok(if kind.as_deref() != Some("shared") {
-            Some("only shared spaces have sharing settings".into())
+            Some(WriteDenial::forbidden("only shared spaces have sharing settings"))
         } else if owner != author && role(conn, author, space)?.is_none() {
-            Some("only the space's members can do that".into())
+            Some(WriteDenial::forbidden("only the space's members can do that"))
         } else {
             None
         });
@@ -326,9 +376,9 @@ pub fn write_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
         && role.as_deref() != Some("admin")
     {
         return Ok(if !can_space(conn, author, space, "invite")? {
-            Some("you don't have the invite permission in this space".into())
+            Some(WriteDenial::forbidden("you don't have the invite permission in this space"))
         } else if !crate::spaces::connected(conn, author, invitee)? {
-            Some("you can only add people you follow or who follow you".into())
+            Some(WriteDenial::forbidden("you can only add people you follow or who follow you"))
         } else {
             None
         });
@@ -341,7 +391,7 @@ pub fn write_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
     };
     let p = &o.payload;
     let k = o.kind.as_str();
-    Ok(match k {
+    let msg = match k {
         "space.leave" if str_of(p, "account_id") == Some(author) && role.is_some() => None,
         _ if k.starts_with("space.") => {
             (!manager || kind.as_deref() == Some("dm")).then(|| "only the space's owner or an admin can do that".into())
@@ -356,7 +406,7 @@ pub fn write_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
         _ if k.starts_with("channel.") => need(o.entity(), "manage")?,
         // D-133: files, polls and asides each need their own permission on top of `send`
         "message.send" | "message.forward" => {
-            let channel = str_of(p, "channel_id");
+            let channel = chat_target(conn, o)?;
             let mut wanted = vec!["send"];
             if p.get("attachments").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
                 wanted.push("attach");
@@ -369,7 +419,7 @@ pub fn write_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
             }
             let mut refused = None;
             for perm in wanted {
-                refused = need(channel, perm)?;
+                refused = need(channel.as_deref(), perm)?;
                 if refused.is_some() {
                     break;
                 }
@@ -385,7 +435,6 @@ pub fn write_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
             match message_channel(conn, id)? {
                 Some((channel, owner)) if owner.as_deref() == Some(author) => need(Some(&channel), "view")?,
                 Some((channel, _)) => need(Some(&channel), "manage")?,
-                // an own edit that arrived before its send: members may, guests wait
                 None => role.is_none().then(|| "no such message".into()),
             }
         }
@@ -407,7 +456,8 @@ pub fn write_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
         // files are only ever reachable through a message someone may view
         _ if k.starts_with("attachment.") => None,
         _ => role.is_none().then(|| "only the space's members can do that".into()),
-    })
+    };
+    Ok(msg.map(WriteDenial::forbidden))
 }
 
 /// A channel's role (D-132), if it has one.
@@ -555,7 +605,13 @@ fn member_account(conn: &Connection, member: &str) -> rusqlite::Result<Option<St
 }
 
 fn string_list(v: Option<&Value>) -> Vec<String> {
-    v.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+    v.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// D-098, private chats in a DM space (D-155): an account whose members a chat is kept
@@ -641,75 +697,34 @@ fn private_chat(
     Ok((!allowed).then(|| refusal(dm)))
 }
 
-/// Who the record `o` projects speaks as, read exactly as its projector reads it (D3 r5 Astra 2),
-/// one list per attribution the projector stores; an empty list is speech by nobody.
+/// Who the record `o` projects speaks as, read from the pure core fold (`chorus_core::model::fold_message`)
+/// for messages and from `member_id` for reactions (D3 r5 Astra 2, Opus M2, D3 r7 Group C):
 ///
-/// - A message (`project::message_rows`): its `authors`, and each of its `segments`' `authors`
-///   when it has segments (without them its one segment is its `authors`).
-/// - A reaction (the `reaction` set's key): its `member_id`.
-///
-/// A field the projector ignores is never read, so it can't turn a refusal into an acceptance.
-///
-/// An edit is judged by the attribution the message has after it (D3 r5 Opus M2): the projector
-/// folds the edit over the stored fields, so what the edit leaves out keeps the stored message's
-/// attribution (`message_author`, and its segments' `message_segment_author`), and a text-only
-/// edit puts its new words under exactly those members. An edit naming new `authors` but no
-/// `segments` is judged with the stored segments' speakers too: they may keep attributing text.
-fn attribution(conn: &Connection, o: &Op) -> rusqlite::Result<Vec<Vec<String>>> {
+/// - For `message.send`, `message.forward`, and `message.edit`: folds all existing applied ops
+///   for the message entity together with `o` through `chorus_core::model::project`, respecting
+///   per-field LWW clocks (so an offline edit whose `authors` lose LWW while `text` wins is judged
+///   against the surviving stored speakers) and implicit segment regeneration (an edit updating
+///   `authors` when no explicit `segments` field exists regenerates the implicit segment from the
+///   new `authors`). Empty author strings are filtered out so `""` counts as unattributed (D-272).
+/// - For `reaction.add` / `reaction.remove`: `payload.member_id`.
+fn attribution(conn: &Connection, o: &Op) -> anyhow::Result<Vec<Vec<String>>> {
     let p = &o.payload;
     Ok(match o.kind.as_str() {
-        "message.send" | "message.forward" => {
-            let mut units = vec![string_list(p.get("authors"))];
-            for segment in p.get("segments").and_then(Value::as_array).into_iter().flatten() {
-                units.push(string_list(segment.get("authors")));
-            }
-            units
-        }
-        "message.edit" => {
+        "message.send" | "message.forward" | "message.edit" => {
             let id = message_target(o).unwrap_or_default();
-            let mut units = vec![match p.get("authors") {
-                Some(authors) => string_list(Some(authors)),
-                None => conn
-                    .prepare_cached("SELECT member_id FROM message_author WHERE message_id = ?1 ORDER BY position")?
-                    .query_map([id], |r| r.get(0))?
-                    .collect::<Result<_, _>>()?,
-            }];
-            match p.get("segments") {
-                Some(segments) => {
-                    for segment in segments.as_array().into_iter().flatten() {
-                        units.push(string_list(segment.get("authors")));
-                    }
-                }
-                None => {
-                    let mut st = conn.prepare_cached(
-                        "SELECT s.idx, sa.member_id FROM message_segment s
-                           LEFT JOIN message_segment_author sa ON sa.message_id = s.message_id AND sa.idx = s.idx
-                         WHERE s.message_id = ?1 ORDER BY s.idx, sa.position",
-                    )?;
-                    let rows = st.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)))?;
-                    let mut last = None;
-                    for row in rows {
-                        let (idx, member) = row?;
-                        if last != Some(idx) {
-                            units.push(Vec::new());
-                            last = Some(idx);
-                        }
-                        if let (Some(unit), Some(member)) = (units.last_mut(), member) {
-                            unit.push(member);
-                        }
-                    }
-                }
-            }
-            units
+            let existing = if id.is_empty() { Vec::new() } else { crate::oplog::for_entity(conn, id)? };
+            chorus_core::model::fold_message(existing.iter(), o, id).attribution
         }
         "reaction.add" | "reaction.remove" => vec![str_of(p, "member_id").map(str::to_string).into_iter().collect()],
         _ => Vec::new(),
     })
 }
 
-/// The chat a speaking write (`message.send`/`forward`/`edit`, `reaction.*`) goes into: the send's
-/// channel, or the channel of the message an edit or reaction changes. `None` for other ops, and
-/// for a message not projected yet (an early reference).
+/// The chat a speaking write (`message.send`/`forward`/`edit`, `reaction.*`) goes into: for a
+/// send/forward targeting an already-projected message, the stored message's channel (D3 r7 Group
+/// C / Astra 6: omitting `channel_id` on a repeat send cannot detach it from its chat); otherwise
+/// the send's `payload.channel_id`, or the channel of the message an edit or reaction changes.
+/// `None` for other ops and unprojected edit/reaction targets.
 fn chat_target(conn: &Connection, o: &Op) -> rusqlite::Result<Option<String>> {
     let p = &o.payload;
     let target = |id: Option<&str>| -> rusqlite::Result<Option<String>> {
@@ -719,7 +734,12 @@ fn chat_target(conn: &Connection, o: &Op) -> rusqlite::Result<Option<String>> {
         })
     };
     match o.kind.as_str() {
-        "message.send" | "message.forward" => Ok(str_of(p, "channel_id").map(str::to_string)),
+        "message.send" | "message.forward" => {
+            if let Some(existing) = target(message_target(o))? {
+                return Ok(Some(existing));
+            }
+            Ok(str_of(p, "channel_id").map(str::to_string))
+        }
         "message.edit" | "reaction.add" | "reaction.remove" => target(message_target(o)),
         _ => Ok(None),
     }

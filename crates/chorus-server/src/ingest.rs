@@ -164,9 +164,13 @@ fn accept_op(
     if let Some(why) = crate::handles::refused(conn, &author, &o)? {
         return Ok((AckResult::err(o.id, "conflict", why, false), None));
     }
-    // channel permissions (perms.rs, D-047)
-    if !preserved && let Some(why) = crate::perms::write_denied(conn, &author, &o)? {
-        return Ok((AckResult::err(o.id, "forbidden", why, false), None));
+    // channel permissions, read-only, speaker policy, and early-edit holds (perms.rs, D-047, D-271)
+    if !preserved && let Some(denial) = crate::perms::write_decision(conn, &author, &o)? {
+        let ack = match denial.retry_after_ms {
+            Some(wait) => AckResult::later(o.id, denial.code, denial.message, wait),
+            None => AckResult::err(o.id, denial.code, denial.message, false),
+        };
+        return Ok((ack, None));
     }
     // slow mode (perms.rs, R22.7 default): on when the server receives it, not when it was written
     // slow mode (D-076): not refused, held: the device sends it again when the wait is over

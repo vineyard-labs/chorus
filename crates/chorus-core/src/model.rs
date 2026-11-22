@@ -135,6 +135,64 @@ pub fn project<'a>(ops: impl IntoIterator<Item = &'a Op>) -> Projection {
     project_indexed(ops).0
 }
 
+/// The effective channel and attribution a message row projects to after folding its ops
+/// (D3 r7 Group C): shared by write-time speaker/read-only checks and projection so policy
+/// always judges what will actually be stored.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessageFold {
+    pub exists: bool,
+    pub channel_id: Option<String>,
+    /// One author list per attribution unit the projector stores: `authors`, plus each explicit
+    /// non-empty `segments[i].authors` (when `segments` is absent or empty, the projector
+    /// regenerates its single implicit segment from `authors`, already represented by unit 0).
+    /// Empty strings are dropped so stored `""` reads as unattributed (`[]`).
+    pub attribution: Vec<Vec<String>>,
+}
+
+/// Extract the attribution units that `project::message_rows` stores from a message's folded
+/// fields. Empty strings are filtered out so stored `""` never passes as a named speaker (D-272).
+pub fn message_attribution(fields: &Map<String, Value>) -> Vec<Vec<String>> {
+    let clean = |v: Option<&Value>| -> Vec<String> {
+        v.and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let mut units = vec![clean(fields.get("authors"))];
+    if let Some(segs) = fields.get("segments").and_then(Value::as_array)
+        && !segs.is_empty()
+    {
+        for seg in segs {
+            units.push(clean(seg.get("authors")));
+        }
+    }
+    units
+}
+
+/// Fold `existing` ops for message `id` together with `candidate` using the exact reference
+/// projector (`project`), returning the resulting message's existence, `channel_id`, and
+/// attribution units.
+pub fn fold_message<'a>(existing: impl IntoIterator<Item = &'a Op>, candidate: &'a Op, id: &str) -> MessageFold {
+    let message_ops = existing.into_iter().chain(std::iter::once(candidate)).filter(|o| {
+        op::spec(&o.kind)
+            .is_some_and(|s| s.table == "message" && s.action != Action::SetAdd && s.action != Action::SetRemove)
+    });
+    let proj = project(message_ops);
+    let Some(row) = proj.row("message", id) else {
+        return MessageFold::default();
+    };
+    let channel_id = row
+        .fields
+        .get("channel_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    MessageFold { exists: row.exists, channel_id, attribution: message_attribution(&row.fields) }
+}
+
 pub(crate) type FrontSystems<'a> = BTreeMap<String, Vec<&'a Op>>;
 
 /// Also retain the current-state append guards for a live projector's first load.
