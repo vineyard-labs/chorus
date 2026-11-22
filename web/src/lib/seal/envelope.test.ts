@@ -252,3 +252,15 @@ describe('the exported lower-level sealers own their inputs too (lbf4 H4)', () =
     expect(opened).toEqual(new Uint8Array(33).fill(7));
   });
 });
+
+describe('a fixed-length field is measured in UTF-8 bytes, as core measures it (laneB F5, Astra 5)', () => {
+  const k = { $s: 1, c: 'AAAAAAAAAAAAAAAAAAAAAA', k: 'AQIDBAUGBwgJCgsMDQ4PEA' };
+  it.each([
+    ['é (two bytes, one UTF-16 unit)', 'é', 'bad_length'],
+    ['an astral character (four bytes)', '\u{1F600}', 'bad_length'],
+    ['sixteen UTF-8 bytes (fifteen units) ending in a two-byte character', 'AAAAAAAAAAAAAAé', 'bad_base64'],
+  ])('%s', (_name, n, code) => {
+    expect(refusal(() => parseEnvelope({ ...k, n }))).toBe(code);
+    expect(refusal(() => swParseEnvelope({ ...k, n }))).toBe(code);
+  });
+});

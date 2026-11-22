@@ -3,6 +3,7 @@
 // value that is not canonical base64url is `bad_base64` and never silently accepted.
 
 import { SealError } from './errors';
+import { utf8Length } from './boundary';
 import { LONE_SURROGATE } from './opened-json';
 
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
@@ -144,7 +145,8 @@ export function unb64(text: string): Bytes {
  */
 export function unb64Len(text: string, len: number): Bytes {
   if (typeof text !== 'string') throw new SealError('bad_input');
-  const n = text.length;
+  // core counts the text's UTF-8 bytes (`str::len`), not its UTF-16 units: "é" is two (Astra 5)
+  const n = utf8Length(text);
   if (n % 4 === 1) throw new SealError('bad_base64');
   if (Math.floor(n / 4) * 3 + Math.max(0, (n % 4) - 1) !== len) throw new SealError('bad_length');
   return unb64(text);

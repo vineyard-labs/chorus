@@ -63,6 +63,26 @@ export function wellFormed(text: string): boolean {
   return true;
 }
 
+/**
+ * The UTF-8 byte count of a well-formed string, without encoding it: what core's `str::len` gives,
+ * and so what a base64url text's length is judged by (`enc::unb64_len`). A string's `length`
+ * counts UTF-16 units, which differs for any character past U+007F (Astra 5).
+ */
+export function utf8Length(text: string): number {
+  let n = 0;
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    if (unit < 0x80) n += 1;
+    else if (unit < 0x800) n += 2;
+    else if (unit >= 0xd800 && unit <= 0xdbff && i + 1 < text.length) {
+      // a surrogate pair is one code point past U+FFFF: four bytes (a lone one never gets here)
+      n += 4;
+      i++;
+    } else n += 3;
+  }
+  return n;
+}
+
 /** The intrinsic length of an attached `Uint8Array` from any realm; `undefined` for anything else. */
 export function attachedLength(value: unknown): number | undefined {
   if (tagOf.call(value) !== 'Uint8Array') return undefined;

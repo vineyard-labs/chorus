@@ -10,7 +10,7 @@
 // The `fixtures.test.ts` run holds every `ad_*`, `envelope_check_*`, `envelope_open_*`,
 // `multi_envelope_open_*` and `wrap_unwrap_*` vector to this file as well as to the main one.
 
-import { Inputs } from './boundary';
+import { Inputs, utf8Length } from './boundary';
 import { clearBytes } from './bytes';
 import { jsonElements } from './elements';
 import { isReadKey } from './keyring-read';
@@ -104,7 +104,8 @@ function unb64url(text: string): Bytes {
  * `bad_length`, and only then the alphabet (lbf4 H1).
  */
 function unb64urlLen(text: string, len: number): Bytes {
-  const n = text.length;
+  // the text's UTF-8 byte count, as core's `str::len` (Astra 5)
+  const n = utf8Length(text);
   if (n % 4 === 1) throw new SwError('bad_base64');
   if (Math.floor(n / 4) * 3 + Math.max(0, (n % 4) - 1) !== len) throw new SwError('bad_length');
   return unb64url(text);
