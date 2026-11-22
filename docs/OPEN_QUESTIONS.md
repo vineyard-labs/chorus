@@ -9,7 +9,11 @@ All questions from the 2026-09-23 spec round are answered (D-045 to D-054). Q14 
 
 | # | Question | Default until answered |
 | --- | --- | --- |
-| — | None open. | — |
+| Q48 | Own messages in a channel you can no longer view while still in the space (ACCESS §7) | Yes: your own words stay readable and exportable to you while you are in the space, on every surface; not after you leave |
+| Q49 | Does a guest of one channel follow the space's "history from when they joined" setting (ACCESS §7) | No (today's): a guest share includes that channel's history |
+| Q50 | Wait a settle time before kept-chat pings so a late offline switch can arrive (ACCESS §7) | No wait; delivery re-checks the server's recorded front |
+| Q51 | What devices do after losing access to a channel (ACCESS §7) | Hide, don't delete: "no longer available since T", the chat leaves the lists, nothing is erased |
+| Q52 | Accept about 60 s more per full verify and a 30-minute nightly run for the access differential test (ACCESS §5.1) | Yes |
 
 Q18 (past-history corrections while following) was answered 2026-10-25: keep following (D-083).
 Q19 (additional-front follower access) was answered 2026-10-25: explicit grants are required (D-084).
