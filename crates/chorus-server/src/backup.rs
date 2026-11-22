@@ -503,6 +503,15 @@ pub fn restore(from: &Path, into: &Path) -> anyhow::Result<()> {
     restore_with_hook(from, into, || {}, crate::private_fs::sync_dir)
 }
 
+/// Run every check [`restore`] runs, on a private staged copy made inside `work` (an existing
+/// directory), and publish nothing: the staged copy is removed again. The owner's monthly offsite
+/// check uses this, so a check that passes is a restore that would.
+pub fn check_restorable(from: &Path, work: &Path) -> anyhow::Result<()> {
+    let work = work.canonicalize().context("the work directory does not exist")?;
+    crate::private_fs::refuse_unsafe_parent(&work)?;
+    stage(from, &work, |_| Ok(())).map(drop)
+}
+
 fn restore_with_hook(
     from: &Path,
     into: &Path,
@@ -522,8 +531,29 @@ fn restore_with_hook(
     let target = parent.join(into.file_name().context("restore destination has no name")?);
     ensure!(target.symlink_metadata().is_err(), "restore destination already exists");
 
+    let scratch = stage(from, &parent, &sync_dir)?;
+    before_publish();
+    let result = scratch.publish(&target).and_then(|()| {
+        sync_dir(&parent).map_err(|_| {
+            anyhow::anyhow!(
+                "the restore was published but could not be made durable; restore again into a new directory"
+            )
+        })
+    });
+    drop(scratch);
+    result
+}
+
+/// Copy and verify `from` into a fresh private scratch inside `parent`: everything a restore checks
+/// before it publishes, with every directory it made synced. On failure the scratch is cleaned up.
+fn stage(
+    from: &Path,
+    parent: &Path,
+    sync_dir: impl Fn(&Path) -> std::io::Result<()>,
+) -> anyhow::Result<crate::private_fs::Scratch> {
+    ensure!(from.is_dir(), "backup directory does not exist");
     let scratch_name = std::ffi::OsString::from(format!("chorus-restore-{:016x}", rand::random::<u64>()));
-    let mut scratch = crate::private_fs::Scratch::acquire(&parent, &scratch_name)
+    let mut scratch = crate::private_fs::Scratch::acquire(parent, &scratch_name)
         .context("creating private restore staging directory")?;
     let staging = scratch.create_tree()?;
     let result = (|| -> anyhow::Result<()> {
@@ -586,17 +616,9 @@ fn restore_with_hook(
         for dir in dirs.iter().chain(std::iter::once(&staging)) {
             sync_dir(dir).map_err(|_| anyhow::anyhow!("the restored tree could not be made durable"))?;
         }
-        before_publish();
-        scratch.publish(&target)?;
-        sync_dir(&parent).map_err(|_| {
-            anyhow::anyhow!(
-                "the restore was published but could not be made durable; restore again into a new directory"
-            )
-        })?;
         Ok(())
     })();
-    drop(scratch);
-    result
+    result.map(|()| scratch)
 }
 
 fn valid_time(time: &str) -> bool {
@@ -853,6 +875,25 @@ mod tests {
         fs::write(snapshot.join("manifest.json"), original).unwrap();
         restore(&snapshot, &into).unwrap();
         assert_eq!(verify_snapshot_in(&into).unwrap(), 1);
+    }
+
+    /// The check runs the restore's verification and leaves nothing behind, pass or fail.
+    #[test]
+    fn check_restorable_runs_the_restore_checks_and_publishes_nothing() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::private_fs::Tree(target.join(format!("backup-check-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+        let (_cfg, snapshot) = snapshot_with_one_attachment(&root.0);
+        let work = root.0.join("work");
+        fs::create_dir(&work).unwrap();
+        check_restorable(&snapshot, &work).unwrap();
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 0, "a passing check leaves nothing in the work directory");
+
+        let mut manifest = read_bounded_manifest(&snapshot).unwrap().manifest;
+        manifest.blobs.clear();
+        fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(check_restorable(&snapshot, &work).is_err(), "the check refuses what the restore refuses");
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 0, "a failing check leaves nothing either");
     }
 
     /// Success is reported only once the restore is durable: every directory the run made is
