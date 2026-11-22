@@ -1,12 +1,13 @@
-//! A small S3 client for offsite backups (D-165) over the server's existing HTTP client: multipart
-//! upload (create, part, complete, abort), a plain put, a streamed get and a prefix list.
+//! A small S3 client for offsite backups (D-165, D-425) over the server's existing HTTP client:
+//! multipart upload (create, part, complete, abort), a streamed get and a prefix list.
 //!
 //! Two HTTP clients: control requests (everything but a download) are bounded at 120 s in total, so
 //! a dead socket cannot hang the nightly job; a whole-object GET through [`S3::get`] has no total
 //! limit, because a 200 MiB backup at 1 MiB/s would otherwise always fail, and every client has a
-//! 60 s idle-read timeout, so a download that truly stalls still fails. The check and the restore do
-//! use the unbounded form: the check and the restore read through [`S3::get`] with a progress
-//! policy (`nightly::ProgressPolicy`), so a peer that makes no progress is cut off.
+//! 60 s idle-read timeout, so a download that truly stalls still fails. The owner's check and restore
+//! read through [`S3::get`] with a byte budget from the upload receipt and a progress policy
+//! (`fetch::ProgressPolicy`), so neither an oversized body nor a peer that makes no progress can
+//! hold them.
 //!
 //! A listing is followed page by page and never taken on trust: a truncated page without a usable
 //! continuation token is an error, a token that repeats is refused, and a traversal is bounded, so
@@ -374,6 +375,9 @@ impl S3 {
         Err(last.expect("a loop runs at least once"))
     }
 
+    /// A plain put. Not used by the backup path (which uploads in parts); kept as the simplest
+    /// signed request, which the client's tests drive.
+    #[doc(hidden)]
     pub async fn put_object(&self, key: &str, body: impl Into<Bytes>, content_type: &str) -> Result<(), S3Error> {
         let body = body.into();
         let path = self.object_path(key);
@@ -519,9 +523,10 @@ impl S3 {
         .await
     }
 
-    /// The whole object for a caller that needs it in memory (a small manifest). A control request:
-    /// bounded in total like a list or a put, with the body read inside the retry so a connection
-    /// dropped mid-body is tried again.
+    /// A small object in memory, as a control request: bounded in total like a list, with the body
+    /// read inside the retry so a connection dropped mid-body is tried again. Not used by the
+    /// backup path; kept for the client's tests.
+    #[doc(hidden)]
     pub async fn get_bytes(&self, key: &str) -> Result<Vec<u8>, S3Error> {
         let path = self.object_path(key);
         self.with_retry(|| async {
@@ -627,37 +632,6 @@ impl S3 {
             }
         }
         Ok(())
-    }
-
-    /// The newest object under `prefix` that has its manifest beside it: a completed `.age` whose
-    /// `.json` was never written is not a backup anyone can check or restore. Follows every page
-    /// while keeping only the newest candidate, never the whole listing.
-    pub async fn newest(&self, prefix: &str) -> Result<Option<Object>, S3Error> {
-        let mut best: Option<Object> = None;
-        let mut token: Option<String> = None;
-        let mut seen = std::collections::HashSet::new();
-        let mut pages = 0usize;
-        let mut pending: Option<(String, Object)> = None;
-        loop {
-            pages += 1;
-            let (page, next) = self.list_page(prefix, token.as_deref()).await?;
-            for object in page {
-                if let Some(stem) = object.key.strip_suffix(".age") {
-                    // keys ascend, so a new `.age` supersedes a pending one whose manifest never came
-                    pending = Some((stem.to_string(), object));
-                } else if let Some(stem) = object.key.strip_suffix(".json")
-                    && pending.as_ref().is_some_and(|(waiting, _)| waiting == stem)
-                {
-                    let (_, object) = pending.take().expect("just checked");
-                    best = Some(object);
-                }
-            }
-            match self.advance(next, &mut seen, pages)? {
-                Some(next) => token = Some(next),
-                None => break,
-            }
-        }
-        Ok(best)
     }
 }
 

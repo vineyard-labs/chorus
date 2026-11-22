@@ -1,440 +1,155 @@
-//! Offsite encrypted backups (D-165): the nightly snapshot set is encrypted with the owner's `age`
-//! public key and sent to S3-compatible storage.
+//! Offsite encrypted backups (D-165, simplified by D-425).
 //!
-//! Everything here is written against the protocol, not an SDK:
+//! An offsite backup is the ordinary local snapshot (`backup::create`) as one object: a ustar tar of
+//! `snapshot/manifest.json`, `snapshot/chorus.db` and the blobs that manifest lists, encrypted with
+//! `age` to the owner's offline key and uploaded as `<prefix>/<server id>/<UTC date>-<backup
+//! id>-<attempt>.age`. Nothing else is stored remotely: no sidecar and no index (a listing gives
+//! names and sizes), and every attempt gets a key of its own, so a retry never replaces a completed
+//! object.
+//!
+//! The server records a [`Receipt`] for each upload (key, ciphertext bytes and SHA-256) in its own
+//! database (`server_meta`), in one durable transaction before the upload counts as a success. The
+//! owner checks or restores only against a receipt, taken from the server (`offsite receipts`),
+//! never from storage ([`fetch`]): the object is downloaded into an owner-only scratch directory
+//! within the receipt's byte count, its size and digest must equal the receipt before anything is
+//! decrypted, and the decrypted snapshot is handed to the ordinary `backup::restore`, which does all
+//! the verification and the publication, or, for the monthly check, to `backup::check_restorable`
+//! (the same checks, nothing published).
 //!
 //! - [`sigv4`] signs requests (AWS Signature Version 4, service `s3`, path- and virtual-host
 //!   URLs, a hashed payload or `UNSIGNED-PAYLOAD`);
-//! - [`s3`] is the small client (multipart upload, get, list, put) over the server's existing HTTP
-//!   client;
-//! - [`set`] reads the finished local backup set and writes/reads the byte stream (a ustar tar);
-//! - [`crypto`] wraps `age` (streaming, X25519) and makes identities;
-//! - this module schedules the daily upload and the (approximately) monthly check, keeps the last
-//!   result for `/metrics` and the admin health answer, and holds the offsite manifest.
+//! - [`s3`] is the small client (multipart upload, get, list) over the server's HTTP client;
+//! - [`set`] writes and reads the tar; [`crypto`] wraps `age` and makes identities;
+//! - [`upload`] is the nightly upload; [`fetch`] is the owner's check and restore.
 //!
 //! **Memory bound.** The upload never holds a whole backup: the set is read, tarred and encrypted
 //! on a blocking thread into one bounded channel, and the async side keeps one multipart part in
 //! memory (`offsite.part_bytes`, 8 MiB by default) plus at most one queued 64 KiB chunk. What else
 //! is held is the set's own manifest: about 120 bytes per blob (12 MB at 100,000 blobs), walked one
-//! entry at a time. The peak is therefore the part size plus the manifest plus a few hundred KiB of
-//! tar/age/HTTP buffers — never the backup's size. [`Uploaded::max_buffered`] reports the observed
-//! maximum, and the memory tests assert it stays at or under the part size.
+//! entry at a time. [`Uploaded::max_buffered`] reports the observed maximum, and the memory tests
+//! assert it stays at or under the part size.
 //!
 //! **Secrets.** Credentials come from environment variables or a file named in config; they are
 //! never logged, never in an error message and never in `/metrics` or the health answer (see
 //! `Credentials`' redacted `Debug` and the tests in `s3`/`tests/offsite.rs`).
 
 pub mod crypto;
-pub mod nightly;
+pub mod fetch;
 pub mod s3;
 pub mod set;
 pub mod sigv4;
+pub mod upload;
 
-pub use nightly::{
-    Check, MAX_BUFFERED, ProgressPolicy, Verdict, blocking_jobs, check, check_due, check_with_policy, hash_jobs,
-    health_jobs, keygen, reset_blocking_jobs, restore, restore_named, restore_named_with_policy, run_check,
-    run_nightly, state_jobs, upload,
-};
+pub use fetch::{ProgressPolicy, Verdict, check, check_with_policy, restore, restore_with_policy};
+pub use upload::{MAX_BUFFERED, Uploaded, blocking_jobs, hash_jobs, keygen, reset_blocking_jobs, run_nightly, upload};
 
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-
-use anyhow::{Context, ensure};
+use anyhow::ensure;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::config::Config;
+use crate::db;
 
-/// Where a failing step is reported from (`/metrics`, the health answer, the owner's log).
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct LastRun {
-    pub at: i64,
-    /// The object that run wrote or read, when it got that far.
-    pub object: Option<String>,
-    /// Why it failed; never contains a credential (see `s3::S3Error`).
-    pub reason: Option<String>,
-}
+pub use crate::private_fs::Tree;
 
-/// What the server remembers between runs, so a restart does not forget the last success, the last
-/// failure or when the monthly check last ran. One small JSON file next to the database.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct State {
-    pub last_success: Option<LastRun>,
-    pub last_failure: Option<LastRun>,
-    /// What this server uploaded last: the check compares an object with this, not only with the
-    /// manifest stored beside it (a replaced object and a matching manifest would otherwise pass).
-    pub last_upload: Option<UploadRecord>,
-    /// The last completed monthly check: when, whether it passed, and the object it looked at.
-    pub last_check_at: Option<i64>,
-    pub last_check_ok: Option<bool>,
-    pub last_check_note: Option<String>,
-}
-
-/// What this server uploaded last, recorded so a check can tell an object it wrote from one that
-/// replaced it in the bucket.
+/// What one upload put in the bucket, recorded by the server. The owner's check and restore accept
+/// an object only when its size and digest equal a receipt's (Astra R8-1: storage chooses neither).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct UploadRecord {
+pub struct Receipt {
+    /// The object key, relative to the bucket.
     pub object: String,
+    /// The ciphertext's length and lowercase hex SHA-256.
     pub bytes: u64,
     pub sha256: String,
-    /// The digest of the sidecar's exact bytes at upload. The monthly check verifies it before it
-    /// parses the sidecar, so a changed restore fact (`op_count`, a size) can never make a broken
-    /// backup look verified. Empty for records written before this field existed.
+    /// When the upload completed (ms since the epoch).
     #[serde(default)]
-    pub manifest_sha256: String,
+    pub uploaded_at_ms: i64,
 }
 
-/// A version marker for diagnostic text. Older state can carry arbitrary service text. Retain
-/// its routing record and timestamps, while dropping old free-form diagnostic fields on read.
-const DIAGNOSTIC_FORMAT: u8 = 1;
-const MAX_STATE_BYTES: u64 = 1024 * 1024;
-
-const STATE_KEYS: &[&str] = &[
-    "last_success",
-    "last_failure",
-    "last_upload",
-    "last_check_at",
-    "last_check_ok",
-    "last_check_note",
-    "diagnostic_format",
-    "state_version",
-];
-
-#[derive(Default, Deserialize, Serialize)]
-struct StoredState<T> {
-    #[serde(flatten)]
-    state: T,
-    #[serde(default)]
-    diagnostic_format: u8,
-    #[serde(default)]
-    state_version: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct StateOrigin {
-    id: crate::private_fs::EntryId,
-    version: u64,
-    sha256: String,
-}
-
-/// A state read together with the identity and version of the file it came from (or `None` when
-/// no state file existed yet). Saving requires that the destination still matches what was read.
-#[derive(Clone, Debug)]
-pub struct LoadedState {
-    pub state: State,
-    origin: Option<StateOrigin>,
-}
-
-fn read_existing_state(path: &Path) -> anyhow::Result<Option<LoadedState>> {
-    let metadata = match path.symlink_metadata() {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => anyhow::bail!("the offsite state file could not be inspected"),
-    };
-    ensure!(metadata.is_file(), "the offsite state destination is not a regular file");
-    ensure!(metadata.len() <= MAX_STATE_BYTES, "the offsite state file is unreadable or unrecognized");
-
-    let mut file =
-        open_state_readonly(path).map_err(|_| anyhow::anyhow!("the offsite state file could not be read"))?;
-    let id = crate::private_fs::EntryId::of_handle(&file)
-        .ok_or_else(|| anyhow::anyhow!("the offsite state destination is not a regular file"))?;
-    let mut bytes = Vec::new();
-    let mut limited = (&mut file).take(MAX_STATE_BYTES + 1);
-    limited.read_to_end(&mut bytes).map_err(|_| anyhow::anyhow!("the offsite state file could not be read"))?;
-    ensure!((bytes.len() as u64) <= MAX_STATE_BYTES, "the offsite state file is unreadable or unrecognized");
-
-    let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow::anyhow!("the offsite state file is unreadable or unrecognized"))?;
-    let Some(map) = value.as_object() else {
-        anyhow::bail!("the offsite state file is unreadable or unrecognized");
-    };
-    ensure!(
-        !map.is_empty() && map.keys().all(|key| STATE_KEYS.contains(&key.as_str())),
-        "the offsite state file is unreadable or unrecognized"
-    );
-    let mut stored: StoredState<State> = serde_json::from_value(value)
-        .map_err(|_| anyhow::anyhow!("the offsite state file is unreadable or unrecognized"))?;
-    if stored.diagnostic_format != DIAGNOSTIC_FORMAT {
-        for run in [&mut stored.state.last_success, &mut stored.state.last_failure].into_iter().flatten() {
-            run.object = None;
-            run.reason = None;
-        }
-        stored.state.last_check_note = None;
+impl Receipt {
+    /// The command-line form the owner pastes into `offsite check` or `offsite restore`.
+    pub fn flags(&self) -> String {
+        format!("--object {} --bytes {} --sha256 {}", self.object, self.bytes, self.sha256)
     }
-    let sha256 = s3::sha256_hex(&bytes);
-    Ok(Some(LoadedState {
-        state: stored.state,
-        origin: Some(StateOrigin { id, version: stored.state_version, sha256 }),
-    }))
-}
 
-fn open_state_readonly(path: &Path) -> std::io::Result<std::fs::File> {
-    #[cfg(unix)]
-    {
-        use rustix::fs::{Mode, OFlags, open};
-        Ok(open(path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?.into())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::File::open(path)
-    }
-}
-
-fn publish_state_no_replace(temporary: &Path, destination: &Path) -> std::io::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-    {
-        let parent = destination.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-        let parent_dir = rustix::fs::open(
-            parent,
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )?;
-        let src = temporary.file_name().ok_or_else(|| std::io::Error::other("missing temp name"))?;
-        let dst = destination.file_name().ok_or_else(|| std::io::Error::other("missing state name"))?;
-        rustix::fs::renameat_with(&parent_dir, src, &parent_dir, dst, rustix::fs::RenameFlags::NOREPLACE)
-            .map_err(std::io::Error::from)
-    }
-    #[cfg(windows)]
-    {
-        let src = crate::private_fs::windows::path_text(temporary)?;
-        let dst = crate::private_fs::windows::path_text(destination)?;
-        winsafe::MoveFileEx(src, Some(dst), winsafe::co::MOVEFILE::default())
-            .map_err(|error| std::io::Error::from_raw_os_error(error.raw() as i32))
-    }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "android", target_vendor = "apple")))]
-    {
-        std::fs::hard_link(temporary, destination)?;
-        let _ = std::fs::remove_file(temporary);
+    /// The shape of a receipt typed in by the owner, checked before anything is fetched.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.object.ends_with(".age") && !self.object.chars().any(char::is_control),
+            "not an offsite backup object"
+        );
+        ensure!(self.bytes > 0, "the receipt's byte count must be positive");
+        ensure!(
+            self.sha256.len() == 64 && self.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "the receipt's SHA-256 must be 64 lowercase hex digits"
+        );
         Ok(())
     }
 }
 
-impl LoadedState {
-    /// Persist this state only if the destination is still absent (when loaded as missing) or
-    /// still holds the exact owned state file identity, content, and version that were read.
-    pub fn save(&self, cfg: &Config) -> anyhow::Result<()> {
-        let path = State::path(cfg);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let next_version = match &self.origin {
-            Some(expected) => {
-                let current = read_existing_state(&path)?
-                    .ok_or_else(|| anyhow::anyhow!("the offsite state file was removed or replaced"))?;
-                ensure!(
-                    current.origin.as_ref() == Some(expected),
-                    "the offsite state file changed before it could be updated"
-                );
-                expected.version.checked_add(1).context("offsite state version overflow")?
-            }
-            None => {
-                match path.symlink_metadata() {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Ok(_) => anyhow::bail!("the offsite state destination already exists"),
-                    Err(_) => anyhow::bail!("the offsite state file could not be inspected"),
-                }
-                1
-            }
-        };
+/// The `server_meta` keys: the receipts (newest first, JSON) and the last failed upload's time.
+const RECEIPTS: &str = "offsite_receipts";
+const LAST_FAILURE: &str = "offsite_last_failure_at";
+/// About a year of nightly uploads; a bucket's lifecycle rule has usually expired older objects.
+pub const KEEP_RECEIPTS: usize = 400;
 
-        let temporary = path.with_extension(format!("json.{:016x}.tmp", rand::random::<u64>()));
-        let mut file = crate::private_fs::create_private_file(&temporary)?;
-        let id = crate::private_fs::EntryId::of_handle(&file)
-            .ok_or_else(|| anyhow::anyhow!("cannot identify the new state file"))?;
-        let result = (|| -> anyhow::Result<()> {
-            let stored =
-                StoredState { state: &self.state, diagnostic_format: DIAGNOSTIC_FORMAT, state_version: next_version };
-            file.write_all(&serde_json::to_vec_pretty(&stored)?)?;
-            file.sync_all()?;
-            drop(file);
-            ensure!(crate::private_fs::EntryId::at(&temporary) == Some(id), "the state temporary file was replaced");
-            match &self.origin {
-                Some(expected) => {
-                    let current = read_existing_state(&path)?
-                        .ok_or_else(|| anyhow::anyhow!("the offsite state file was removed or replaced"))?;
-                    ensure!(
-                        current.origin.as_ref() == Some(expected),
-                        "the offsite state file changed before it could be updated"
-                    );
-                    std::fs::rename(&temporary, &path)?;
-                }
-                None => {
-                    publish_state_no_replace(&temporary, &path)
-                        .map_err(|_| anyhow::anyhow!("the offsite state destination appeared before publication"))?;
-                }
-            }
-            Ok(())
-        })();
-        if result.is_err() && crate::private_fs::EntryId::at(&temporary) == Some(id) {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        result
-    }
-}
-
-impl State {
-    pub fn path(cfg: &Config) -> PathBuf {
-        cfg.server.data_dir.join("offsite-state.json")
-    }
-
-    /// Load the state file together with its identity/version token. A missing file returns an
-    /// empty state with no prior origin; an unreadable, non-regular, corrupted, or unrecognized
-    /// file returns an error rather than being silently treated as empty.
-    pub fn load(cfg: &Config) -> anyhow::Result<LoadedState> {
-        Ok(read_existing_state(&Self::path(cfg))?
-            .unwrap_or_else(|| LoadedState { state: State::default(), origin: None }))
-    }
-
-    pub fn read(cfg: &Config) -> anyhow::Result<State> {
-        Ok(Self::load(cfg)?.state)
-    }
-
-    /// Write through a temporary file and rename: refuses to overwrite an unreadable, damaged, or
-    /// unrelated file at the destination.
-    pub fn write(&self, cfg: &Config) -> anyhow::Result<()> {
-        let loaded = Self::load(cfg)?;
-        LoadedState { state: self.clone(), origin: loaded.origin }.save(cfg)
-    }
-
-    /// Note a success, keeping the failure history (a run after a failure clears nothing but the
-    /// "last success" pointer).
-    pub fn success(&mut self, at: i64, record: UploadRecord) {
-        self.last_success = Some(LastRun { at, object: None, reason: None });
-        self.last_upload = Some(record);
-    }
-
-    pub fn failure(&mut self, at: i64, object: Option<String>, reason: String) {
-        self.last_failure = Some(LastRun { at, object, reason: Some(reason) });
-    }
-}
-
-/// The public half of the configuration, for the health answer: never a credential. The state file
-/// is read (and parsed) on a blocking thread: `/admin/health` runs on the server's only async
-/// worker, where a slow disk must not pause every other request.
-pub async fn health(cfg: &Config) -> serde_json::Value {
-    let for_read = cfg.clone();
-    let loaded = tokio::task::spawn_blocking(move || {
-        nightly::note_health_job();
-        State::load(&for_read)
-    })
-    .await;
-    match loaded {
-        Ok(Ok(loaded)) => health_from(cfg, &loaded.state),
-        _ => {
-            let mut value = health_from(cfg, &State::default());
-            value["last_check_ok"] = serde_json::json!(false);
-            value["last_check_note"] = serde_json::json!("the offsite state file is unreadable or unrecognized");
-            value
+/// The recorded receipts, newest first. A value that does not parse is an error, never "none".
+pub fn receipts(conn: &Connection) -> anyhow::Result<Vec<Receipt>> {
+    match db::meta(conn, RECEIPTS)? {
+        None => Ok(Vec::new()),
+        Some(text) => {
+            serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("the recorded offsite receipts are unreadable"))
         }
     }
 }
 
-/// The health answer from state already read, for a caller on a blocking thread or a test.
-pub fn health_from(cfg: &Config, state: &State) -> serde_json::Value {
-    let o = &cfg.offsite;
-    // Routing settings can contain accidentally pasted secrets. The recipient is exposed only
-    // after decoding it as an age public key. Synthesize notes from status, including for older
-    // state files whose free-form diagnostics may still carry sensitive text.
+/// Add a completed upload's receipt, in one transaction (a reader never sees half of it).
+pub fn record_upload(conn: &Connection, receipt: &Receipt) -> anyhow::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let mut list = receipts(&tx)?;
+    list.insert(0, receipt.clone());
+    list.truncate(KEEP_RECEIPTS);
+    db::set_meta(&tx, RECEIPTS, &serde_json::to_string(&list)?)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn record_failure(conn: &Connection, at_ms: i64) -> anyhow::Result<()> {
+    db::set_meta(conn, LAST_FAILURE, &at_ms.to_string())
+}
+
+/// The offsite part of `GET /admin/health`: the public half of the configuration and the last
+/// upload's receipt digest, from the database the handler already holds. Never a credential, and no
+/// routing value (endpoint, bucket, prefix, object key) in case one carries a pasted secret.
+pub fn health(o: &crate::config::Offsite, conn: &Connection) -> serde_json::Value {
     let recipient = crypto::recipient(&o.recipient).ok().map(|recipient| recipient.to_string());
+    let receipts = receipts(conn);
+    let newest = receipts.as_ref().ok().and_then(|list| list.first());
+    let last_failure_at = db::meta(conn, LAST_FAILURE).ok().flatten().and_then(|at| at.parse::<i64>().ok());
     serde_json::json!({
         "configured": o.configured(),
         "recipient": if o.configured() { recipient } else { None },
         "path_style": o.path_style,
-        "part_bytes": o.part_size().min(nightly::MAX_BUFFERED),
-        "last_success_at": state.last_success.as_ref().map(|r| r.at),
-        "last_failure_at": state.last_failure.as_ref().map(|r| r.at),
-        "last_failure": state.last_failure.as_ref().map(|_| "an offsite upload failed"),
-        "last_check_at": state.last_check_at,
-        "last_check_ok": state.last_check_ok,
-        "last_check_note": state.last_check_ok.map(|ok| if ok {
-            "the recorded offsite backup verified"
-        } else {
-            "the recorded offsite backup did not verify"
-        }),
+        "part_bytes": o.part_size().min(MAX_BUFFERED),
+        "last_success_at": newest.map(|receipt| receipt.uploaded_at_ms),
+        "last_failure_at": last_failure_at,
+        "last_failure": last_failure_at.map(|_| "an offsite upload failed"),
+        "last_upload": newest.map(|receipt| serde_json::json!({"bytes": receipt.bytes, "sha256": receipt.sha256})),
+        "receipts_readable": receipts.is_ok(),
     })
 }
 
-/// The offsite manifest, stored as a small JSON object beside the encrypted set
-/// (`<prefix>/<server>/<date>-<id>.json`). Everything the monthly check and a restore need to judge
-/// the object without decrypting it.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Manifest {
-    /// 1.
-    pub format: u32,
-    /// The local snapshot's own id (the random suffix of its directory name).
-    pub backup_id: String,
-    /// The server instance id, from the snapshot's database (`server_meta.instance_id`).
-    pub server_id: String,
-    /// When the local snapshot was made (ms since the epoch, from its own manifest).
-    pub created_at_ms: i64,
-    /// The `age` recipient the set was encrypted to (`age1…`), copied from config at upload time.
-    pub recipient: String,
-    /// Bytes of `chorus.db` and of the blobs the local manifest lists.
-    pub database_bytes: u64,
-    pub blob_bytes: u64,
-    /// Bytes of the tar stream before encryption, and of the ciphertext (the object's size).
-    pub tar_bytes: u64,
-    pub ciphertext_bytes: u64,
-    /// SHA-256 of the ciphertext, lowercase hex: the monthly check re-reads the object and compares.
-    pub ciphertext_sha256: String,
-    /// The schema version, `server_meta.epoch`, `max(seq)` and the row count of the backed-up
-    /// database, so a restore can compare what it opened with what was sent.
-    pub schema_version: u64,
-    pub epoch: u64,
-    pub max_seq: i64,
-    pub op_count: i64,
-    /// This build's version (`CARGO_PKG_VERSION`).
-    pub server_version: String,
-    /// How many multipart parts the object was written in.
-    pub parts: usize,
-    pub uploaded_at_ms: i64,
-    /// The object this describes, relative to the endpoint (`bucket` is implicit).
-    pub object: String,
-}
-
-impl Manifest {
-    pub fn to_json(&self) -> anyhow::Result<Vec<u8>> {
-        Ok(serde_json::to_vec_pretty(self)?)
-    }
-
-    pub fn from_json(bytes: &[u8]) -> anyhow::Result<Manifest> {
-        // A generic message: the sidecar is untrusted on the restore path, and serde's own error can
-        // quote the offending value (which may be a credential a service echoed back).
-        let manifest: Manifest = serde_json::from_slice(bytes)
-            .map_err(|_| anyhow::anyhow!("the offsite manifest is not the expected JSON"))?;
-        ensure!(manifest.format == 1, "unsupported offsite manifest format");
-        Ok(manifest)
-    }
-}
-
-/// What one upload produced, for the caller's log and the state file.
-#[derive(Clone, Debug)]
-pub struct Uploaded {
-    pub object: String,
-    pub manifest_object: String,
-    pub manifest: Manifest,
-    /// The digest of the sidecar's exact bytes, recorded so the check can authenticate it before
-    /// parsing (a changed `op_count` would otherwise pass every ciphertext comparison).
-    pub manifest_sha256: String,
-    /// The most bytes the uploader held at once (one part; the assertion in the memory test).
-    pub max_buffered: usize,
-}
-
-/// Object keys: `<prefix>/<server>/<UTC date>-<backup id>.age`, with the manifest beside it.
-pub fn object_keys(o: &crate::config::Offsite, server: &str, created_at_ms: i64, backup_id: &str) -> (String, String) {
+/// The object key for one upload attempt: `<prefix>/<server>/<UTC date>-<backup id>-<attempt>.age`.
+pub fn object_key(
+    o: &crate::config::Offsite,
+    server: &str,
+    created_at_ms: i64,
+    backup_id: &str,
+    attempt: &str,
+) -> String {
     let prefix = o.prefix.trim_matches('/');
     let day = chorus_core::front::civil_date(created_at_ms.div_euclid(86_400_000));
-    let stem = format!("{prefix}/{server}/{day}-{backup_id}");
-    (format!("{stem}.age"), format!("{stem}.json"))
+    format!("{prefix}/{server}/{day}-{backup_id}-{attempt}.age")
 }
-
-/// The `<UTC date>-<backup id>` stem of a listed object key, for "newest first" and for finding
-/// the manifest of an object.
-pub fn object_stem(key: &str) -> Option<&str> {
-    key.strip_suffix(".age")?.rsplit('/').next()
-}
-
-pub use crate::private_fs::Tree;
 
 /// Escape Unicode control characters in an S3 object key before printing it to a terminal, so a
 /// hostile listing cannot inject extra lines or terminal escape sequences.
@@ -452,151 +167,81 @@ pub fn format_listed_key(key: &str) -> String {
     out
 }
 
-/// The filesystem directory holding the backup set (for the CLI and tests).
-pub fn snapshot_dir(path: &Path) -> anyhow::Result<PathBuf> {
-    ensure!(path.is_dir(), "backup snapshot is not a directory");
-    Ok(path.to_path_buf())
-}
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn receipt(n: u64) -> Receipt {
+        Receipt {
+            object: format!("chorus/s/2026-11-22-a-{n}.age"),
+            bytes: n,
+            sha256: "a".repeat(64),
+            uploaded_at_ms: n as i64,
+        }
+    }
+
+    fn migrated() -> Connection {
+        let mut conn = db::open_memory().unwrap();
+        db::migrate(&mut conn).unwrap();
+        conn
+    }
+
     #[test]
-    fn health_omits_raw_routing_values_and_legacy_diagnostics() {
+    fn receipts_are_kept_newest_first_and_bounded() {
+        let conn = migrated();
+        assert!(receipts(&conn).unwrap().is_empty());
+        for n in 1..=(KEEP_RECEIPTS as u64 + 2) {
+            record_upload(&conn, &receipt(n)).unwrap();
+        }
+        let list = receipts(&conn).unwrap();
+        assert_eq!(list.len(), KEEP_RECEIPTS);
+        assert_eq!(list[0], receipt(KEEP_RECEIPTS as u64 + 2));
+        assert_eq!(list.last().unwrap(), &receipt(3));
+
+        db::set_meta(&conn, RECEIPTS, "{").unwrap();
+        assert!(receipts(&conn).is_err(), "an unreadable value is an error, not an empty list");
+        assert!(record_upload(&conn, &receipt(1)).is_err(), "and is never silently replaced");
+        assert_eq!(db::meta(&conn, RECEIPTS).unwrap().as_deref(), Some("{"));
+    }
+
+    #[test]
+    fn health_omits_routing_values_and_reports_the_newest_receipt() {
         let marker = "synthetic-health-routing-marker";
-        let mut cfg = Config::default();
+        let mut cfg = crate::config::Config::default();
         cfg.offsite.endpoint = format!("https://storage.example/{marker}");
         cfg.offsite.bucket = marker.into();
         cfg.offsite.prefix = marker.into();
         cfg.offsite.recipient = crypto::keygen().1;
-        let state = State {
-            last_check_ok: Some(false),
-            last_check_note: Some(marker.into()),
-            last_failure: Some(LastRun { at: 1, object: None, reason: Some(marker.into()) }),
-            last_success: Some(LastRun { at: 2, object: Some(marker.into()), reason: None }),
-            ..State::default()
-        };
-        let health = health_from(&cfg, &state);
-        assert_eq!(health["last_check_ok"], false);
-        assert_eq!(health["last_success_at"], 2);
-        assert!(!health.to_string().contains(marker));
-
-        let root = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = Tree(root.join(format!("offsite-legacy-state-{:016x}", rand::random::<u64>())));
-        std::fs::create_dir(&root.0).unwrap();
-        cfg.server.data_dir = root.0.clone();
-        std::fs::write(State::path(&cfg), serde_json::to_vec(&state).unwrap()).unwrap();
-        let legacy = State::read(&cfg).unwrap();
-        assert_eq!(legacy.last_check_ok, Some(false));
-        assert_eq!(legacy.last_success.as_ref().unwrap().at, 2);
-        legacy.write(&cfg).unwrap();
-        assert!(!std::fs::read_to_string(State::path(&cfg)).unwrap().contains(marker));
+        let conn = migrated();
+        assert_eq!(health(&cfg.offsite, &conn)["last_success_at"], serde_json::Value::Null);
+        let newest = Receipt { object: format!("{marker}/s/2026-11-22-a-7.age"), ..receipt(7) };
+        record_upload(&conn, &receipt(5)).unwrap();
+        record_upload(&conn, &newest).unwrap();
+        record_failure(&conn, 9).unwrap();
+        let health = health(&cfg.offsite, &conn);
+        assert_eq!(health["last_success_at"], 7);
+        assert_eq!(health["last_upload"]["bytes"], 7);
+        assert_eq!(health["last_failure_at"], 9);
+        assert_eq!(health["receipts_readable"], true);
+        assert!(!health.to_string().contains(marker), "{health}");
     }
 
     #[test]
-    fn updating_state_never_uses_a_preexisting_temporary_file() {
-        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = Tree(target.join(format!("offsite-state-temp-{:016x}", rand::random::<u64>())));
-        std::fs::create_dir(&root.0).unwrap();
-        let mut cfg = Config::default();
-        cfg.server.data_dir = root.0.clone();
-        let previous_temporary = State::path(&cfg).with_extension("json.tmp");
-        std::fs::write(&previous_temporary, b"someone else's file").unwrap();
-        let first = State { last_check_ok: Some(true), ..State::default() };
-        first.write(&cfg).unwrap();
-        let second = State { last_check_ok: Some(false), ..State::default() };
-        second.write(&cfg).unwrap();
-        assert_eq!(State::read(&cfg).unwrap().last_check_ok, Some(false));
-        assert_eq!(std::fs::read(&previous_temporary).unwrap(), b"someone else's file");
-    }
-
-    #[test]
-    fn state_writer_preserves_preexisting_unrelated_and_corrupted_files_at_final_name() {
-        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = Tree(target.join(format!("offsite-state-foreign-{:016x}", rand::random::<u64>())));
-        std::fs::create_dir(&root.0).unwrap();
-        let mut cfg = Config::default();
-        cfg.server.data_dir = root.0.clone();
-
-        for (label, contents) in [
-            ("plain text", b"important operator notes".as_slice()),
-            ("corrupted json", b"{\"last_upload\":"),
-            ("unrelated json", br#"{"other_tool":"keep me"}"#),
-            ("empty object", b"{}"),
+    fn a_typed_receipt_is_checked_before_anything_is_fetched() {
+        assert!(receipt(1).validate().is_ok());
+        for bad in [
+            Receipt { object: "chorus/s/x.json".into(), ..receipt(1) },
+            Receipt { object: "chorus/s/x\n.age".into(), ..receipt(1) },
+            Receipt { bytes: 0, ..receipt(1) },
+            Receipt { sha256: "A".repeat(64), ..receipt(1) },
+            Receipt { sha256: "a".repeat(63), ..receipt(1) },
         ] {
-            std::fs::write(State::path(&cfg), contents).unwrap();
-            assert!(State::read(&cfg).is_err(), "{label}: invalid state must not be silently treated as empty");
-            let err = State { last_check_ok: Some(true), ..State::default() }.write(&cfg);
-            assert!(err.is_err(), "{label}: writer must refuse to overwrite unrecognized/damaged state");
-            assert_eq!(
-                std::fs::read(State::path(&cfg)).unwrap(),
-                contents,
-                "{label}: preexisting file at final state path must survive untouched"
-            );
+            assert!(bad.validate().is_err(), "{bad:?}");
         }
-    }
-
-    #[test]
-    fn state_save_refuses_concurrent_replacement() {
-        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = Tree(target.join(format!("offsite-state-concurrent-{:016x}", rand::random::<u64>())));
-        std::fs::create_dir(&root.0).unwrap();
-        let mut cfg = Config::default();
-        cfg.server.data_dir = root.0.clone();
-
-        // Case 1: loaded when missing, then another file appears before save.
-        let mut from_missing = State::load(&cfg).unwrap();
-        std::fs::write(State::path(&cfg), b"concurrent foreign file").unwrap();
-        from_missing.state.last_check_ok = Some(true);
-        assert!(from_missing.save(&cfg).is_err(), "must not overwrite a file that appeared after missing load");
-        assert_eq!(std::fs::read(State::path(&cfg)).unwrap(), b"concurrent foreign file");
-
-        // Case 2: two readers load v1; writer A updates to v2; writer B's stale save must fail.
-        std::fs::remove_file(State::path(&cfg)).unwrap();
-        State { last_check_at: Some(1), ..State::default() }.write(&cfg).unwrap();
-        let mut reader_a = State::load(&cfg).unwrap();
-        let mut reader_b = State::load(&cfg).unwrap();
-        reader_a.state.last_check_at = Some(2);
-        reader_a.save(&cfg).unwrap();
-
-        reader_b.state.last_check_at = Some(999);
-        assert!(reader_b.save(&cfg).is_err(), "stale reader must not overwrite a concurrent update");
-        assert_eq!(State::read(&cfg).unwrap().last_check_at, Some(2));
-    }
-
-    #[test]
-    fn a_manifest_parse_error_never_echoes_a_value() {
-        // The sidecar is untrusted in restore (there is no upload record there): a serde error can
-        // quote the offending value, so the parse error is generic and no value reaches a diagnostic.
-        let token = "synth-token-5f2c";
-        let body = format!("{{\"format\":1,\"op_count\":\"{token}\"}}");
-        let error = Manifest::from_json(body.as_bytes()).unwrap_err();
-        let text = format!("{error:#}");
-        assert!(!text.contains(token), "a parse error echoed a value: {text}");
-        assert!(text.contains("manifest"), "{text}");
-
-        let bad_format = serde_json::json!({
-            "format": 987654,
-            "backup_id": "b",
-            "server_id": "s",
-            "created_at_ms": 0,
-            "recipient": "age1x",
-            "database_bytes": 0,
-            "blob_bytes": 0,
-            "tar_bytes": 0,
-            "ciphertext_bytes": 0,
-            "ciphertext_sha256": "",
-            "schema_version": 1,
-            "epoch": 1,
-            "max_seq": 0,
-            "op_count": 0,
-            "server_version": "0",
-            "parts": 1,
-            "uploaded_at_ms": 0,
-            "object": "a.age"
-        });
-        let format_err = format!("{:#}", Manifest::from_json(&serde_json::to_vec(&bad_format).unwrap()).unwrap_err());
-        assert!(!format_err.contains("987654"), "unsupported format error echoed untrusted value: {format_err}");
+        assert_eq!(
+            receipt(3).flags(),
+            format!("--object chorus/s/2026-11-22-a-3.age --bytes 3 --sha256 {}", "a".repeat(64))
+        );
     }
 
     #[test]

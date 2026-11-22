@@ -1,4 +1,4 @@
-//! `age` (X25519) wrapping for offsite backups (D-165): streaming in both directions, and the
+//! `age` (X25519) wrapping for offsite backups (D-165, D-425): streaming in both directions, and the
 //! identity file the owner makes on their own PC.
 //!
 //! The server only ever holds the public half (`offsite.recipient`, `age1…`). Encryption streams:
@@ -9,9 +9,6 @@ use std::path::Path;
 
 use age::secrecy::ExposeSecret;
 use anyhow::{Context, ensure};
-
-/// The `age` file magic; the first line of every age file.
-pub const MAGIC: &[u8] = b"age-encryption.org/v1\n";
 
 /// A new identity and its public half (the identity string starts `AGE-SECRET-KEY-1`).
 pub fn keygen() -> (String, String) {
@@ -71,35 +68,6 @@ pub fn decrypt_reader<'a>(
     Ok(Box::new(reader))
 }
 
-/// Whether `bytes` start like an age file.
-pub fn is_age(bytes: &[u8]) -> bool {
-    bytes.starts_with(MAGIC)
-}
-
-/// Whether a header line ends the header: age v1 writes the MAC line as `--- <43 base64
-/// characters>`. The drafts' bare `---` is treated the same way. (The pinned `age` crate has a
-/// header parser, but it is `pub(crate)` at 0.12.1 and not re-exported, so the line is recognised
-/// here instead; `real_age_output_ends_its_header_with_the_mac_line` pins the wire syntax.)
-fn is_header_terminator(line: &str) -> bool {
-    line.trim_start().starts_with("---")
-}
-
-/// The first stanza's tag (`X25519` for an `age1…` recipient), read from the header without
-/// decrypting. The recipient key itself is not in the header — the stanza's second field is the
-/// ephemeral share — so a check that a backup was encrypted *to* a particular recipient can only
-/// compare its manifest (see `offsite::check`).
-pub fn stanza_tag(bytes: &[u8]) -> Option<String> {
-    if !is_age(bytes) {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
-    text.lines()
-        .take_while(|line| !is_header_terminator(line))
-        .find_map(|line| line.strip_prefix("-> "))
-        .and_then(|rest| rest.split_whitespace().next())
-        .map(str::to_string)
-}
-
 /// Write a new identity file for the owner's PC: 0600 where the platform has modes, set when the
 /// file is created (never a chmod after the private key is already on disk), and never overwriting
 /// an existing file (a lost key cannot be regenerated).
@@ -156,8 +124,10 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(is_age(&ciphertext));
-        assert_eq!(stanza_tag(&ciphertext).as_deref(), Some("X25519"));
+        assert!(ciphertext.starts_with(
+            b"age-encryption.org/v1
+"
+        ));
         let mut decrypted = Vec::new();
         let n = decrypt(&identity, &mut &ciphertext[..], &mut decrypted).unwrap();
         assert_eq!(n as usize, plaintext.len());
@@ -194,8 +164,6 @@ mod tests {
 
     #[test]
     fn garbage_and_wrong_keys_are_refused_without_key_material() {
-        assert!(!is_age(b"not an age file"));
-        assert_eq!(stanza_tag(b"not an age file"), None);
         let error = decrypt(&identity(&keygen().0).unwrap(), &mut &b"hello"[..], &mut Vec::new()).unwrap_err();
         assert!(error.to_string().contains("not an age file"), "{error}");
         let error = match recipient("not-a-key") {
@@ -208,39 +176,6 @@ mod tests {
             Err(error) => error,
         };
         assert!(!error.to_string().contains("not-a-key"), "{error}");
-    }
-
-    #[test]
-    fn a_stanza_after_the_header_terminator_is_not_read() {
-        // A real header ends with the MAC line, `--- <43 base64 characters>`; anything after it is
-        // payload, never a stanza.
-        let real = format!("age-encryption.org/v1\n-> X25519 abc\nxyz\n--- {}\n", "A".repeat(43));
-        assert_eq!(stanza_tag(real.as_bytes()).as_deref(), Some("X25519"));
-        let tail = format!("age-encryption.org/v1\n--- {}\n-> X25519 ignored\nabc\n", "B".repeat(43));
-        assert_eq!(stanza_tag(tail.as_bytes()), None);
-        // the bare `---` of the drafts is a terminator too
-        assert_eq!(stanza_tag(b"age-encryption.org/v1\n---\n-> X25519 ignored\n"), None);
-        assert_eq!(
-            stanza_tag(b"age-encryption.org/v1\n-> X25519 abc\n---\n-> X25519 ignored\n").as_deref(),
-            Some("X25519")
-        );
-    }
-
-    #[test]
-    fn real_age_output_ends_its_header_with_the_mac_line() {
-        let (_, public) = keygen();
-        let recipient = recipient(&public).unwrap();
-        let mut ciphertext = Vec::new();
-        encrypt(&recipient, &mut ciphertext, |out| {
-            out.write_all(b"a backup set")?;
-            Ok(())
-        })
-        .unwrap();
-        let text = String::from_utf8_lossy(&ciphertext);
-        let terminator = text.lines().find(|line| line.starts_with("---")).expect("an age header has a MAC line");
-        assert!(terminator.starts_with("--- "), "real age writes `--- <MAC>`, not a bare ---: {terminator:?}");
-        assert!(terminator.len() > 4, "{terminator:?}");
-        assert_eq!(stanza_tag(&ciphertext).as_deref(), Some("X25519"));
     }
 
     #[cfg(unix)]

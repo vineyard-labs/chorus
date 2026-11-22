@@ -81,7 +81,7 @@ pub struct Offsite {
     pub endpoint: String,
     pub bucket: String,
     pub region: String,
-    /// The key prefix objects live under (`<prefix>/<server>/<date>-<backup id>.age`).
+    /// The key prefix objects live under (`<prefix>/<server>/<date>-<backup id>-<attempt>.age`).
     pub prefix: String,
     /// Path-style URLs (`endpoint/bucket/key`), as MinIO and most self-hosted gateways prefer;
     /// false for virtual-host style (`bucket.endpoint/key`).
@@ -96,11 +96,9 @@ pub struct Offsite {
     pub session_token_env: String,
     /// Multipart part size in bytes (5 MiB minimum on real providers; the last part may be smaller).
     /// Config validation refuses a value below 5 MiB or not a multiple of 64 KiB; the uploader caps
-    /// the part it holds at `offsite::nightly::MAX_BUFFERED` (8 MiB), and the health answer reports
-    /// that effective size.
+    /// the part it holds at `offsite::MAX_BUFFERED` (8 MiB), and the health answer reports that
+    /// effective size.
     pub part_bytes: u64,
-    /// How often the monthly check re-reads the object it recorded uploading (D-165), in days.
-    pub check_days: i64,
 }
 
 impl Default for Offsite {
@@ -117,7 +115,6 @@ impl Default for Offsite {
             secret_key_env: "CHORUS_S3_SECRET_ACCESS_KEY".into(),
             session_token_env: "CHORUS_S3_SESSION_TOKEN".into(),
             part_bytes: 8 * 1024 * 1024,
-            check_days: 30,
         }
     }
 }

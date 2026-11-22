@@ -738,13 +738,10 @@ pub fn start_nightly(cfg: Config) -> anyhow::Result<()> {
     tokio::spawn(async move {
         loop {
             if let Some(snapshot) = run_local_nightly_step(&cfg).await {
-                // D-165: after the local snapshot is finished and closed, encrypt and upload it
-                // offsite; once a month (check_days) also re-read the object it uploaded. Both run
-                // here, off the async worker for file work and after the DB writer is done.
+                // D-165, D-425: after the local snapshot is finished and closed, encrypt and upload
+                // it offsite as one object and record its receipt. The monthly check is the
+                // owner's (`offsite check`, where the private key is).
                 crate::offsite::run_nightly(&cfg, &snapshot).await;
-                if cfg.offsite.configured() && crate::offsite::check_due(&cfg, now_ms()).await {
-                    crate::offsite::run_check(&cfg).await;
-                }
             }
             tokio::time::sleep(Duration::from_secs(60)).await;
         }

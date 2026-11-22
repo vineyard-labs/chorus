@@ -46,9 +46,14 @@ pub fn restore_window(conn: &Connection, now: i64) -> anyhow::Result<Value> {
     Ok(json!({"open": true, "closes_at": closes_at, "devices": devices}))
 }
 
-/// The database part of `/admin/health`: the counts and the restore-window state, no file IO. A
-/// caller that must not hold a guard during the disk scan can take exactly this much.
-pub fn snapshot_db(conn: &Connection, connected_devices: usize) -> anyhow::Result<Value> {
+/// The database part of `/admin/health`: the counts, the restore-window state and the offsite
+/// receipts (D-425), no file IO. A caller that must not hold a guard during the disk scan can take
+/// exactly this much.
+pub fn snapshot_db(
+    conn: &Connection,
+    connected_devices: usize,
+    offsite: &crate::config::Offsite,
+) -> anyhow::Result<Value> {
     let op_count: i64 = conn.query_row("SELECT count(*) FROM op WHERE status='applied'", [], |r| r.get(0))?;
     let pending_notifications: i64 = conn.query_row(
         // handovers waiting for the next switch (D-132) aren't a backlog
@@ -71,17 +76,16 @@ pub fn snapshot_db(conn: &Connection, connected_devices: usize) -> anyhow::Resul
         "pending_notifications": pending_notifications,
         "last_error": last_error,
         "restore_window": restore_window(conn, crate::now_ms())?,
+        "offsite": crate::offsite::health(offsite, conn),
     }))
 }
 
 /// The file part of `/admin/health`. It needs no database at all, so it can run with no guard held.
-/// Async because the offsite part reads its state file on a blocking thread: this runs on the async
-/// worker.
+/// Async because the manifest scan runs on a blocking thread: this runs on the async worker.
 pub async fn snapshot_disk(cfg: &Config) -> anyhow::Result<Value> {
     let db_path = cfg.db_path();
     let db_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
     let wal_bytes = fs::metadata(db_path.with_extension("db-wal")).map(|m| m.len()).unwrap_or(0);
-    let offsite = crate::offsite::health(cfg).await;
     // Manifest reads are file work: off the async worker, which serves every other request.
     let for_scan = cfg.clone();
     let last_backup = tokio::task::spawn_blocking(move || latest_backup(&for_scan)).await??;
@@ -92,14 +96,12 @@ pub async fn snapshot_disk(cfg: &Config) -> anyhow::Result<Value> {
         "ntfy_configured": cfg.push.ntfy_url.is_some(),
         "process_rss_bytes": crate::metrics::resident_bytes(),
         "disk_free_bytes": crate::export_job::free_space(&cfg.server.data_dir),
-        // D-165: offsite backups, when configured. The state file holds the last run's result.
-        "offsite": offsite,
     }))
 }
 
 /// Both parts, for a caller that does not care which is which.
 pub async fn snapshot(conn: &Connection, cfg: &Config, connected_devices: usize) -> anyhow::Result<Value> {
-    let mut value = snapshot_db(conn, connected_devices)?;
+    let mut value = snapshot_db(conn, connected_devices, &cfg.offsite)?;
     for (key, part) in snapshot_disk(cfg).await?.as_object().cloned().unwrap_or_default() {
         value[key] = part;
     }

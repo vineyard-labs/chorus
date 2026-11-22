@@ -57,7 +57,7 @@ enum Cmd {
         #[arg(long)]
         into: PathBuf,
     },
-    /// Offsite encrypted backups (D-165): make the owner's key, or restore from storage.
+    /// Offsite encrypted backups (D-165, D-425): the owner's key, receipts, check and restore.
     Offsite {
         #[command(subcommand)]
         cmd: OffsiteCmd,
@@ -160,8 +160,9 @@ enum ExportKind {
     Sqlite,
 }
 
-/// The owner's side of offsite backups (D-165). Both run where the owner is, never on the server:
-/// the private key must never reach the machine that holds the database.
+/// Offsite backups (D-165, D-425). `keygen`, `check` and `restore` run where the owner is, never
+/// on the server: the private key must never reach the machine that holds the database. `receipts`
+/// runs on the server and prints what `check` and `restore` need.
 #[derive(Subcommand)]
 enum OffsiteCmd {
     /// Make an age identity and print its public half. Run once, on your own PC.
@@ -170,20 +171,60 @@ enum OffsiteCmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Download, decrypt, unpack and verify an offsite backup.
+    /// Print the receipts this server recorded, newest first: one `--object … --bytes … --sha256 …`
+    /// line per upload, to paste into `offsite check` or `offsite restore`.
+    Receipts,
+    /// The monthly check: download the receipt's object, verify it against the receipt, decrypt it
+    /// and run every check `restore` runs. Nothing is published.
+    Check {
+        /// The private key file `offsite keygen` made.
+        #[arg(long)]
+        identity: PathBuf,
+        /// An existing directory with room for the backup twice; nothing is left in it.
+        #[arg(long)]
+        work: PathBuf,
+        #[command(flatten)]
+        receipt: ReceiptArgs,
+    },
+    /// Download the receipt's object, verify it against the receipt, decrypt it and restore it with
+    /// `restore`'s checks into a new data directory.
     Restore {
         /// The private key file `offsite keygen` made.
         #[arg(long)]
         identity: PathBuf,
-        /// A directory to unpack into; it must not exist, and never under the server's data.
+        /// The new data directory; it must not exist.
         #[arg(long)]
         into: PathBuf,
-        /// One object key (as `offsite list` shows); defaults to the newest.
-        #[arg(long)]
-        object: Option<String>,
+        #[command(flatten)]
+        receipt: ReceiptArgs,
     },
     /// List the offsite backups storage holds.
     List,
+}
+
+/// One upload receipt, as `offsite receipts` prints it.
+#[derive(clap::Args)]
+struct ReceiptArgs {
+    /// The object key.
+    #[arg(long)]
+    object: String,
+    /// The ciphertext's size in bytes.
+    #[arg(long)]
+    bytes: u64,
+    /// The ciphertext's SHA-256 (64 lowercase hex digits).
+    #[arg(long)]
+    sha256: String,
+}
+
+impl ReceiptArgs {
+    fn receipt(self) -> chorus_server::offsite::Receipt {
+        chorus_server::offsite::Receipt {
+            object: self.object,
+            bytes: self.bytes,
+            sha256: self.sha256,
+            uploaded_at_ms: 0,
+        }
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -342,19 +383,36 @@ fn main() -> anyhow::Result<()> {
                         .await
                 })?;
             }
-            OffsiteCmd::Restore { identity, into, object } => {
-                let verdict = cfg.server.runtime()?.block_on(chorus_server::offsite::restore(
-                    &cfg,
-                    &identity,
-                    &into,
-                    object.as_deref(),
-                ))?;
+            OffsiteCmd::Receipts => {
+                anyhow::ensure!(cfg.db_path().is_file(), "the server database does not exist");
+                let conn =
+                    rusqlite::Connection::open_with_flags(cfg.db_path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                for receipt in chorus_server::offsite::receipts(&conn)? {
+                    println!("{}", chorus_server::offsite::format_listed_key(&receipt.flags()));
+                }
+            }
+            OffsiteCmd::Check { identity, work, receipt } => {
+                let receipt = receipt.receipt();
+                let verdict =
+                    cfg.server.runtime()?.block_on(chorus_server::offsite::check(&cfg, &identity, &receipt, &work))?;
+                println!("{}", verdict.paragraph());
+                for line in &verdict.lines {
+                    println!("  {line}");
+                }
+                anyhow::ensure!(verdict.ok, "the check did not verify");
+            }
+            OffsiteCmd::Restore { identity, into, receipt } => {
+                let receipt = receipt.receipt();
+                let verdict = cfg
+                    .server
+                    .runtime()?
+                    .block_on(chorus_server::offsite::restore(&cfg, &identity, &receipt, &into))?;
                 println!("{}", verdict.paragraph());
                 for line in &verdict.lines {
                     println!("  {line}");
                 }
                 anyhow::ensure!(verdict.ok, "the restore did not verify; nothing was left behind");
-                println!("the verified snapshot is at {}", into.join("snapshot").display());
+                println!("restored to {}", into.display());
             }
         },
         Cmd::Export { account, kind, to } => {

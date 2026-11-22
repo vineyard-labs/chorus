@@ -764,7 +764,7 @@ async fn admin_health(
                 return Err(ApiError(StatusCode::FORBIDDEN, "forbidden", "admin account required".into()));
             }
             let connected = s.peers.lock().unwrap_or_else(|e| e.into_inner()).len();
-            match crate::health::snapshot_db(&conn, connected) {
+            match crate::health::snapshot_db(&conn, connected, &s.cfg.offsite) {
                 Ok(value) => Ok(Some(value)),
                 // closing the restore window is a write: run this again where writing is allowed
                 Err(_) if !writer => Ok(None),

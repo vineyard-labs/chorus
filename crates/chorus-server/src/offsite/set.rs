@@ -1,5 +1,8 @@
 //! The backup set as bytes: a minimal ustar tar of `snapshot/manifest.json`, `snapshot/chorus.db`
-//! and every blob the snapshot's manifest lists (from the shared `blobs/` pool beside it).
+//! and every blob the snapshot's manifest lists (from the shared `blobs/` pool beside it). This is
+//! the ordinary local snapshot, unchanged (D-425): the writer checks each file's digest against the
+//! snapshot's own manifest as it packs it, and the owner's restore hands the unpacked `snapshot/` to
+//! the ordinary `backup::restore`, which does all the verification.
 //!
 //! A tar rather than a custom container so a restore is possible without this program: `age -d`
 //! and `tar -xf` on any machine the owner has. Only what we write is read back (regular files,
@@ -11,31 +14,16 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, ensure};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 const BLOCK: usize = 512;
-
-/// The local snapshot manifest's fields offsite needs (the rest of it belongs to `backup.rs`).
-#[derive(Debug, Deserialize)]
-pub struct LocalManifest {
-    pub created_at_ms: i64,
-    pub database_sha256: String,
-    pub blobs: Vec<LocalBlob>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct LocalBlob {
-    pub hash: String,
-    pub size: u64,
-}
 
 /// A finished local snapshot and the blob pool beside it.
 pub struct Set {
     /// The snapshot directory (`chorus-YYYYMMDD-HHMMSS-xxxxxxxx`).
     pub directory: PathBuf,
-    /// Its own manifest.
-    pub manifest: LocalManifest,
+    /// Its own manifest, read with the restore's bounds.
+    pub(crate) manifest: crate::backup::Manifest,
     /// The shared blob pool (`<backup.dir>/blobs`), a sibling of the snapshot.
     pub blobs: PathBuf,
     /// Exact byte length and SHA-256 of the validated `manifest.json` bytes that must be packed.
@@ -47,16 +35,7 @@ impl Set {
     pub fn open(snapshot: &Path) -> anyhow::Result<Set> {
         ensure!(snapshot.is_dir(), "the backup snapshot is not a directory");
         let bounded = crate::backup::read_bounded_manifest(snapshot)?;
-        let manifest = LocalManifest {
-            created_at_ms: bounded.manifest.created_at_ms,
-            database_sha256: bounded.manifest.database_sha256,
-            blobs: bounded
-                .manifest
-                .blobs
-                .into_iter()
-                .map(|blob| LocalBlob { hash: blob.hash, size: blob.size })
-                .collect(),
-        };
+        let manifest = bounded.manifest;
         ensure!(snapshot.join("chorus.db").is_file(), "the snapshot has no chorus.db");
         let blobs = snapshot.parent().unwrap_or_else(|| Path::new(".")).join("blobs");
         Ok(Set {
@@ -74,27 +53,20 @@ impl Set {
         name.rsplit('-').next().unwrap_or_default().to_string()
     }
 
-    /// Bytes of the database and of the blobs it lists (from the manifest's sizes).
-    pub fn totals(&self) -> anyhow::Result<(u64, u64)> {
-        let blobs = self
-            .manifest
-            .blobs
-            .iter()
-            .try_fold(0u64, |total, blob| total.checked_add(blob.size))
-            .context("the total blob size in the snapshot manifest is out of range")?;
-        Ok((std::fs::metadata(self.directory.join("chorus.db")).map(|m| m.len()).unwrap_or(0), blobs))
-    }
-
-    /// Every file in the set, as (tar name, path on disk, expected size), in a fixed order, **one at
-    /// a time**: the caller gets an iterator that builds and checks one path per step, so a
-    /// 100,000-blob set costs one entry here, not a `Vec` of 100,000 names and paths.
-    pub fn entries(&self) -> impl Iterator<Item = anyhow::Result<(String, PathBuf, u64)>> + '_ {
+    /// Every file in the set, as (tar name, path on disk, expected size, expected SHA-256), in a
+    /// fixed order, **one at a time**: the caller gets an iterator that builds and checks one path per
+    /// step, so a 100,000-blob set costs one entry here, not a `Vec` of 100,000 names and paths.
+    pub fn entries(&self) -> impl Iterator<Item = anyhow::Result<(String, PathBuf, u64, String)>> + '_ {
         let directory = &self.directory;
-        let fixed = ["manifest.json", "chorus.db"].into_iter().map(move |name| {
-            let path = directory.join(name);
-            let size = std::fs::metadata(&path).map_err(|_| anyhow::anyhow!("reading a snapshot file failed"))?.len();
-            Ok((format!("snapshot/{name}"), path, size))
-        });
+        let fixed =
+            [("manifest.json", self.manifest_sha256.clone()), ("chorus.db", self.manifest.database_sha256.clone())]
+                .into_iter()
+                .map(move |(name, sha256)| {
+                    let path = directory.join(name);
+                    let size =
+                        std::fs::metadata(&path).map_err(|_| anyhow::anyhow!("reading a snapshot file failed"))?.len();
+                    Ok((format!("snapshot/{name}"), path, size, sha256))
+                });
         let blobs = &self.blobs;
         let listed = self.manifest.blobs.iter().map(move |blob| {
             ensure!(crate::blobs::valid_hash(&blob.hash), "invalid blob hash in the snapshot manifest");
@@ -105,14 +77,16 @@ impl Set {
             ensure!(size == blob.size, "a blob's size does not match the snapshot manifest");
             // the same sharded layout `backup::restore` looks for under `<into>/blobs`
             let name = crate::blobs::sharded(Path::new("blobs"), &blob.hash).to_string_lossy().replace('\\', "/");
-            Ok((name, path, size))
+            Ok((name, path, size, blob.hash.clone()))
         });
         fixed.chain(listed)
     }
 }
 
 /// Write the set as a tar stream; returns the number of bytes written. Walks the set with
-/// [`Set::entries`], so one blob is opened and copied at a time.
+/// [`Set::entries`], so one blob is opened and copied at a time, and hashes each file as it copies
+/// it: a same-size change to the database or a blob after the snapshot was made fails the upload
+/// (which is then aborted), so corrupt content never becomes a recorded backup.
 pub fn write_tar(set: &Set, out: &mut dyn Write) -> anyhow::Result<u64> {
     struct HashingWriter<'a> {
         inner: &'a mut dyn Write,
@@ -131,8 +105,9 @@ pub fn write_tar(set: &Set, out: &mut dyn Write) -> anyhow::Result<u64> {
 
     let mut written = 0u64;
     for entry in set.entries() {
-        let (name, path, size) = entry?;
-        if name == "snapshot/manifest.json" {
+        let (name, path, size, sha256) = entry?;
+        let is_manifest = name == "snapshot/manifest.json";
+        if is_manifest {
             ensure!(
                 size <= crate::backup::MAX_INNER_MANIFEST_BYTES && size == set.manifest_bytes,
                 "the snapshot manifest changed before it was packed"
@@ -140,20 +115,18 @@ pub fn write_tar(set: &Set, out: &mut dyn Write) -> anyhow::Result<u64> {
         }
         written += header(out, &name, size)?;
         let mut file = File::open(&path).map_err(|_| anyhow::anyhow!("reading a snapshot file failed"))?;
-        let copied = if name == "snapshot/manifest.json" {
-            let mut hashed = HashingWriter { inner: out, hasher: Sha256::new() };
-            let copied = std::io::copy(&mut file, &mut hashed)?;
-            let digest = format!("{:x}", hashed.hasher.finalize());
+        let mut hashed = HashingWriter { inner: out, hasher: Sha256::new() };
+        let copied = std::io::copy(&mut file, &mut hashed)?;
+        let digest = format!("{:x}", hashed.hasher.finalize());
+        if is_manifest {
             ensure!(
-                copied == set.manifest_bytes && digest == set.manifest_sha256,
+                copied == set.manifest_bytes && digest == sha256,
                 "the snapshot manifest changed while it was being backed up"
             );
-            copied
         } else {
-            let copied = std::io::copy(&mut file, out)?;
             ensure!(copied == size, "a snapshot file changed size while it was being backed up");
-            copied
-        };
+            ensure!(digest == sha256, "a snapshot file does not match its manifest's digest");
+        }
         written += copied;
         written += pad(out, copied)?;
     }
@@ -271,6 +244,9 @@ pub(super) fn read_tar_recording(
     let mut names = Vec::new();
     let mut directories = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
+    // The two snapshot files and at most the manifest reader's own blob limit: an archive cannot
+    // make more entries than a snapshot this build would restore (checked before creating one).
+    let max_entries = crate::backup::MAX_INNER_MANIFEST_BLOBS + 2;
     loop {
         let mut block = [0u8; BLOCK];
         if !read_exact(&mut input, &mut block)? {
@@ -298,6 +274,7 @@ pub(super) fn read_tar_recording(
         let prefix = field(&block[345..500]);
         let name = if prefix.is_empty() { leaf } else { format!("{prefix}/{leaf}") };
         ensure!(allowed_name(&name), "a tar entry has a name this restore does not accept");
+        ensure!(names.len() < max_entries, "the archive has more entries than a snapshot can list");
         ensure!(seen.insert(name.clone()), "a tar entry is a duplicate");
         let size = octal(&block[124..136]).context("a tar entry has a bad size")?;
         if name == "snapshot/manifest.json" {
@@ -421,18 +398,6 @@ mod tests {
     }
 
     #[test]
-    fn a_manifest_whose_blob_sizes_overflow_is_refused_without_panicking() {
-        let directory = temp("overflow");
-        let manifest = serde_json::from_str(&format!(
-            "{{\"created_at_ms\":0,\"database_sha256\":\"\",\"blobs\":[{{\"hash\":\"a\",\"size\":{}}},{{\"hash\":\"b\",\"size\":1}}]}}",
-            u64::MAX
-        ))
-        .unwrap();
-        let set = Set { directory, manifest, blobs: PathBuf::new(), manifest_bytes: 0, manifest_sha256: String::new() };
-        assert!(set.totals().is_err());
-    }
-
-    #[test]
     fn a_set_round_trips_through_the_tar_and_keeps_only_relative_names() {
         let root = temp("roundtrip");
         let snapshot = root.join("chorus-20261117-040000-00c0ffee");
@@ -440,30 +405,40 @@ mod tests {
         std::fs::create_dir_all(&snapshot).unwrap();
         std::fs::create_dir_all(blobs.join("ab").join("ab")).unwrap();
         std::fs::write(snapshot.join("chorus.db"), b"database bytes").unwrap();
-        let hash = "ab".repeat(32);
-        std::fs::write(blobs.join("ab").join("ab").join(&hash), b"a blob").unwrap();
+        let database_sha256 = format!("{:x}", Sha256::digest(b"database bytes"));
+        let hash = format!("{:x}", Sha256::digest(b"a blob"));
+        std::fs::create_dir_all(blobs.join(&hash[..2]).join(&hash[2..4])).unwrap();
+        std::fs::write(blobs.join(&hash[..2]).join(&hash[2..4]).join(&hash), b"a blob").unwrap();
         std::fs::write(
             snapshot.join("manifest.json"),
             format!(
-                "{{\"format\":1,\"created_at_ms\":1763000000000,\"database_sha256\":\"x\",\
+                "{{\"format\":1,\"created_at_ms\":1763000000000,\"database_sha256\":\"{database_sha256}\",\
                   \"blobs\":[{{\"hash\":\"{hash}\",\"size\":6}}]}}"
             ),
         )
         .unwrap();
         let set = Set::open(&snapshot).unwrap();
         assert_eq!(set.backup_id(), "00c0ffee");
-        assert_eq!(set.totals().unwrap(), (14, 6));
         let mut tar = Vec::new();
         let written = write_tar(&set, &mut tar).unwrap();
         assert_eq!(written as usize, tar.len());
         let into = root.join("unpacked");
         let names = read_tar(&tar[..], &into).unwrap();
+        let blob_name = format!("blobs/{}/{}/{hash}", &hash[..2], &hash[2..4]);
         assert_eq!(
             names,
-            vec!["snapshot/manifest.json".to_string(), "snapshot/chorus.db".to_string(), format!("blobs/ab/ab/{hash}")]
+            vec!["snapshot/manifest.json".to_string(), "snapshot/chorus.db".to_string(), blob_name.clone()]
         );
         assert_eq!(std::fs::read(into.join("snapshot/chorus.db")).unwrap(), b"database bytes");
-        assert_eq!(std::fs::read(into.join("blobs/ab/ab").join(&hash)).unwrap(), b"a blob");
+        assert_eq!(std::fs::read(into.join(&blob_name)).unwrap(), b"a blob");
+
+        // A same-size change after the snapshot was made is refused while packing (Astra R8-4).
+        std::fs::write(blobs.join(&hash[..2]).join(&hash[2..4]).join(&hash), b"a blub").unwrap();
+        let error = write_tar(&Set::open(&snapshot).unwrap(), &mut Vec::new()).unwrap_err();
+        assert_eq!(format!("{error:#}"), "a snapshot file does not match its manifest's digest");
+        std::fs::write(snapshot.join("chorus.db"), b"database bytez").unwrap();
+        let error = write_tar(&Set::open(&snapshot).unwrap(), &mut Vec::new()).unwrap_err();
+        assert_eq!(format!("{error:#}"), "a snapshot file does not match its manifest's digest");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
