@@ -325,14 +325,28 @@ export async function open(input: OpenInput): Promise<unknown> {
   const keys = Array.from(supplied, heldKey);
   const ad = copy(input.ad);
   try {
-    return await openParsed(env, keys, ad);
+    return await openOwned(env, keys, ad);
   } finally {
     ad.fill(0);
   }
 }
 
-/** Open an envelope already parsed into owned bytes (the caller owns and clears `ad`). */
+/**
+ * Open an envelope already parsed. Exported, so it takes its own copy of the associated data before
+ * the first await and clears it afterwards (lane E's `owned(ad)`, restored in laneB F5, Astra 2): a
+ * `w` envelope reads it again after its wrap opens.
+ */
 export async function openParsed(env: ParsedEnvelope, keys: SealKey[], ad: Bytes): Promise<unknown> {
+  const context = copy(ad);
+  try {
+    return await openOwned(env, keys, context);
+  } finally {
+    context.fill(0);
+  }
+}
+
+/** [`openParsed`] on an associated data buffer this module owns. */
+async function openOwned(env: ParsedEnvelope, keys: SealKey[], ad: Bytes): Promise<unknown> {
   if (env.form === 'w') return openWrapped(env, keys, ad);
   const kid = encodeKid(env.kid);
   const key = keys.find((k) => k.kid === kid);
@@ -344,7 +358,7 @@ async function openWrapped(
   env: Extract<ParsedEnvelope, { form: 'w' }>, keys: ReturnType<typeof heldKey>[], ad: Bytes,
 ): Promise<unknown> {
   // §3.5: the first wrap under a key we hold that opens decides; a failed one is skipped
-  // the keys read once, before the first await; `ad` is the caller's own copy (open, raw.ts)
+  // the keys read once, before the first await; `ad` is this module's own copy (open, openParsed)
   const held = keys.map(({ kid, wrap }) => ({ kid, wrap }));
   const context = ad;
   let anyNamed = false;

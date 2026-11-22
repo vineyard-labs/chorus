@@ -7,7 +7,7 @@
 // vectors `envelope_check_version_2p53`/`_2p64`/`_fraction` pin the same rule from the outside.
 
 import { beforeAll, describe, expect, it, vi } from 'vitest';
-import { open, parseEnvelope, seal, sealCanonical, sealMulti, sealMultiCanonical } from './envelope';
+import { open, openParsed, parseEnvelope, seal, sealCanonical, sealMulti, sealMultiCanonical } from './envelope';
 import { eciesUnwrapRaw, eciesWrapWithKey, generateExchangeKey } from './device';
 import { importExchangePublic } from './crypto';
 import type { Audience } from './envelope';
@@ -241,6 +241,24 @@ describe('the exported lower-level sealers own their inputs too (lbf4 H4)', () =
     const w = await pendingW;
     expect(w.n).toBe('oaGhoaGhoaGhoaGh');
     expect(await open({ envelope: w, keys: [key], ad: enc('ad') })).toBe('y');
+  });
+
+  it('openParsed opens a multi-audience envelope with the associated data it was called with (laneB F5, Astra 2)', async () => {
+    // lane E's `owned(ad)` at this exported boundary (f97f4bde) was lost in the integration: the wrap
+    // opened under the original AD and the content decrypt then read the caller's reused buffer
+    const key = await importSecret(new Uint8Array(32).fill(0x12));
+    const other = await importSecret(new Uint8Array(32).fill(0x13));
+    const envelope = await sealMulti({
+      content: new Uint8Array(32).fill(0x70),
+      nonce: new Uint8Array(12).fill(0xa1),
+      ad: enc('ad'),
+      value: 'parsed',
+      audiences: [{ key, wrapNonce: new Uint8Array(12).fill(0xbb) }, { key: other, wrapNonce: new Uint8Array(12).fill(0xbc) }],
+    });
+    const ad = enc('ad');
+    const pending = openParsed(parseEnvelope(envelope), [key], ad);
+    ad.fill(0);
+    await expect(pending).resolves.toBe('parsed');
   });
 
   it('eciesWrapWithKey frames and wraps the nonce and secret it was called with', async () => {
