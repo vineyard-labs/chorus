@@ -363,7 +363,7 @@ mod tests {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let path_marker = "synthetic-cfg-path-marker";
         let value_marker = "synthetic-cfg-secret-value";
-        let root = crate::offsite::Tree(target.join(format!("cfg-{path_marker}-{:016x}", rand::random::<u64>())));
+        let root = crate::private_fs::Tree(target.join(format!("cfg-{path_marker}-{:016x}", rand::random::<u64>())));
         std::fs::create_dir(&root.0).unwrap();
 
         let bad_type = root.0.join("bad-type.toml");

@@ -21,7 +21,7 @@ fn user_sid() -> io::Result<String> {
     winsafe::ConvertSidToStringSid(sid).map_err(os_error)
 }
 
-pub(super) fn path_text(path: &Path) -> io::Result<&str> {
+pub(crate) fn path_text(path: &Path) -> io::Result<&str> {
     path.to_str()
         .filter(|path| !path.contains('\0'))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid Windows path"))
@@ -36,7 +36,7 @@ fn with_private_acl<T>(
 ) -> io::Result<T> {
     let name =
         path.file_name().and_then(|name| name.to_str()).filter(|name| !name.contains([':', '\0'])).ok_or_else(
-            || io::Error::new(io::ErrorKind::InvalidInput, "invalid Windows file name for offsite storage"),
+            || io::Error::new(io::ErrorKind::InvalidInput, "invalid Windows file name for a private file"),
         )?;
     // A colon selects an alternate stream, whose ACL is the existing file's ACL. Use an
     // ordinary leaf and the canonical parent so the native call cannot interpret DOS aliases.
@@ -48,7 +48,7 @@ fn with_private_acl<T>(
     let mut flags = co::FILE_VOL::default();
     winsafe::GetVolumeInformation(Some(&volume), None, None, None, Some(&mut flags), None).map_err(os_error)?;
     if !flags.has(co::FILE_VOL::PERSISTENT_ACLS) {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "this volume cannot protect offsite files with ACLs"));
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "this volume cannot protect private files with ACLs"));
     }
 
     let user = user_sid()?;
@@ -85,7 +85,7 @@ fn create_identity(path: &Path) -> io::Result<CloseHandleGuard<HFILE>> {
     })
 }
 
-pub(super) fn write_identity(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_identity(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let handle = create_identity(path)?;
     let mut remaining = bytes;
     while !remaining.is_empty() {
@@ -174,7 +174,7 @@ pub(crate) mod tests {
     pub(crate) fn shared_parent() -> super::super::Tree {
         let root =
             std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let parent = root.join(format!("offsite-acl-{:016x}", rand::random::<u64>()));
+        let parent = root.join(format!("private-acl-{:016x}", rand::random::<u64>()));
         std::fs::create_dir(&parent).unwrap();
         let acl = format!("D:P(A;OICI;FA;;;{})(A;OICI;FR;;;AU)", user_sid().unwrap())
             .parse::<LocalBox<SecurityDescriptor>>()

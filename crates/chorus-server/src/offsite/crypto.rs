@@ -109,7 +109,7 @@ pub fn write_identity_file(path: &Path, identity: &str) -> anyhow::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     #[cfg(windows)]
-    super::winfs::write_identity(path, format!("{identity}\n").as_bytes())?;
+    crate::private_fs::windows::write_identity(path, format!("{identity}\n").as_bytes())?;
     #[cfg(not(windows))]
     {
         let mut file = open_new_identity(path)?;

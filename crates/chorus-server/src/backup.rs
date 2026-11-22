@@ -343,9 +343,9 @@ fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
     let verify = database.with_extension("verify.db");
     // Create the verification file exclusively first so a preexisting file is never overwritten or
     // deleted on failure.
-    let verify_file = crate::offsite::nightly::create_private_file(&verify)
+    let verify_file = crate::private_fs::create_private_file(&verify)
         .context("the rebuild verification file already exists or could not be created")?;
-    let verify_id = crate::offsite::nightly::EntryId::of_handle(&verify_file)
+    let verify_id = crate::private_fs::EntryId::of_handle(&verify_file)
         .context("could not identify the rebuild verification file")?;
     drop(verify_file);
     let result = (|| -> anyhow::Result<()> {
@@ -385,7 +385,7 @@ fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
         drop(rebuilt);
         Ok(())
     })();
-    if crate::offsite::nightly::EntryId::at(&verify) == Some(verify_id) {
+    if crate::private_fs::EntryId::at(&verify) == Some(verify_id) {
         let _ = fs::remove_file(&verify);
     }
     result
@@ -408,12 +408,12 @@ fn restore_with_hook(from: &Path, into: &Path, before_publish: impl FnOnce()) ->
     let parent = into.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let parent = parent.canonicalize()?;
-    crate::offsite::nightly::refuse_unsafe_parent(&parent)?;
+    crate::private_fs::refuse_unsafe_parent(&parent)?;
     let target = parent.join(into.file_name().context("restore destination has no name")?);
     ensure!(target.symlink_metadata().is_err(), "restore destination already exists");
 
     let scratch_name = std::ffi::OsString::from(format!("chorus-restore-{:016x}", rand::random::<u64>()));
-    let mut scratch = crate::offsite::nightly::Scratch::acquire(&parent, &scratch_name)
+    let mut scratch = crate::private_fs::Scratch::acquire(&parent, &scratch_name)
         .context("creating private restore staging directory")?;
     let staging = scratch.create_tree()?;
     let result = (|| -> anyhow::Result<()> {
@@ -423,7 +423,7 @@ fn restore_with_hook(from: &Path, into: &Path, before_publish: impl FnOnce()) ->
         let database = staging.join("chorus.db");
         {
             let mut src = File::open(&source_db)?;
-            let mut dst = crate::offsite::nightly::create_private_file(&database)?;
+            let mut dst = crate::private_fs::create_private_file(&database)?;
             scratch.record_entry(&database, Some(&dst))?;
             std::io::copy(&mut src, &mut dst)?;
             dst.sync_all()?;
@@ -439,12 +439,12 @@ fn restore_with_hook(from: &Path, into: &Path, before_publish: impl FnOnce()) ->
             for part in relative.parent().into_iter().flat_map(Path::components) {
                 dir.push(part);
                 if created_dirs.insert(dir.clone()) {
-                    crate::offsite::nightly::create_private_dir(&dir)?;
+                    crate::private_fs::create_private_dir(&dir)?;
                     scratch.record_entry(&dir, None)?;
                 }
             }
             let mut src = File::open(&source)?;
-            let mut dst = crate::offsite::nightly::create_private_file(&target_blob)?;
+            let mut dst = crate::private_fs::create_private_file(&target_blob)?;
             scratch.record_entry(&target_blob, Some(&dst))?;
             std::io::copy(&mut src, &mut dst)?;
             dst.sync_all()?;
@@ -606,7 +606,7 @@ mod tests {
     #[test]
     fn a_verified_snapshot_cannot_omit_a_complete_database_blob() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = crate::offsite::Tree(target.join(format!("backup-inventory-{:016x}", rand::random::<u64>())));
+        let root = crate::private_fs::Tree(target.join(format!("backup-inventory-{:016x}", rand::random::<u64>())));
         fs::create_dir(&root.0).unwrap();
         let snapshot = root.0.join("snapshot");
         fs::create_dir(&snapshot).unwrap();
@@ -635,7 +635,7 @@ mod tests {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let path_marker = "synthetic-snapshot-path-marker";
         let root =
-            crate::offsite::Tree(target.join(format!("backup-err-{path_marker}-{:016x}", rand::random::<u64>())));
+            crate::private_fs::Tree(target.join(format!("backup-err-{path_marker}-{:016x}", rand::random::<u64>())));
         fs::create_dir(&root.0).unwrap();
         let snapshot = root.0.join("snapshot");
         fs::create_dir(&snapshot).unwrap();
@@ -672,7 +672,7 @@ mod tests {
     #[test]
     fn verifying_a_wal_mode_snapshot_creates_no_sidecar_files() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = crate::offsite::Tree(target.join(format!("backup-wal-ro-{:016x}", rand::random::<u64>())));
+        let root = crate::private_fs::Tree(target.join(format!("backup-wal-ro-{:016x}", rand::random::<u64>())));
         fs::create_dir(&root.0).unwrap();
         let source_path = root.0.join("live.db");
         let source = db::open(&source_path).unwrap();
@@ -701,7 +701,8 @@ mod tests {
     #[test]
     fn an_oversized_inner_manifest_is_refused_before_parse_or_database_access() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = crate::offsite::Tree(target.join(format!("backup-large-manifest-{:016x}", rand::random::<u64>())));
+        let root =
+            crate::private_fs::Tree(target.join(format!("backup-large-manifest-{:016x}", rand::random::<u64>())));
         fs::create_dir(&root.0).unwrap();
         let file = File::create(root.0.join("manifest.json")).unwrap();
         file.set_len(64 * 1024 * 1024 + 1).unwrap();
@@ -738,7 +739,8 @@ mod tests {
     #[test]
     fn rotation_ignores_unicode_directory_names_without_panicking() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = crate::offsite::Tree(target.join(format!("backup-rotation-unicode-{:016x}", rand::random::<u64>())));
+        let root =
+            crate::private_fs::Tree(target.join(format!("backup-rotation-unicode-{:016x}", rand::random::<u64>())));
         fs::create_dir(&root.0).unwrap();
         // "202é010" is 8 UTF-8 bytes (`name.get(7..15)` succeeds), with byte 4 inside 'é'.
         let unicode_dir = root.0.join("chorus-202\u{00e9}010-040000-00000001");
@@ -762,7 +764,8 @@ mod tests {
     #[test]
     fn verify_rebuild_preserves_a_preexisting_verification_file() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = crate::offsite::Tree(target.join(format!("backup-verify-preexist-{:016x}", rand::random::<u64>())));
+        let root =
+            crate::private_fs::Tree(target.join(format!("backup-verify-preexist-{:016x}", rand::random::<u64>())));
         fs::create_dir(&root.0).unwrap();
         let db_path = root.0.join("chorus.db");
         let mut conn = db::open(&db_path).unwrap();
@@ -781,7 +784,8 @@ mod tests {
     #[test]
     fn restore_keeps_plaintext_private_under_a_readable_parent_and_preserves_competing_destination() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let src_root = crate::offsite::Tree(target.join(format!("backup-restore-src-{:016x}", rand::random::<u64>())));
+        let src_root =
+            crate::private_fs::Tree(target.join(format!("backup-restore-src-{:016x}", rand::random::<u64>())));
         fs::create_dir(&src_root.0).unwrap();
         let mut cfg = Config::default();
         cfg.server.data_dir = src_root.0.clone();
@@ -791,10 +795,11 @@ mod tests {
         let snapshot = create(&cfg, None).unwrap();
 
         #[cfg(windows)]
-        let parent = crate::offsite::winfs::tests::shared_parent();
+        let parent = crate::private_fs::windows::tests::shared_parent();
         #[cfg(not(windows))]
         let parent = {
-            let dir = crate::offsite::Tree(target.join(format!("backup-restore-pub-{:016x}", rand::random::<u64>())));
+            let dir =
+                crate::private_fs::Tree(target.join(format!("backup-restore-pub-{:016x}", rand::random::<u64>())));
             fs::create_dir(&dir.0).unwrap();
             #[cfg(unix)]
             {
@@ -807,19 +812,19 @@ mod tests {
         // Preexisting competing destination must survive untouched.
         let competing = parent.0.join("competing");
         fs::create_dir(&competing).unwrap();
-        let competing_id = crate::offsite::nightly::EntryId::at(&competing).unwrap();
+        let competing_id = crate::private_fs::EntryId::at(&competing).unwrap();
         assert!(restore(&snapshot, &competing).is_err());
-        assert_eq!(crate::offsite::nightly::EntryId::at(&competing), Some(competing_id));
+        assert_eq!(crate::private_fs::EntryId::at(&competing), Some(competing_id));
 
         // A competing empty destination appearing just before publication must also survive.
         let late_competing = parent.0.join("late-competing");
         let mut late_id = None;
         let late_result = restore_with_hook(&snapshot, &late_competing, || {
             fs::create_dir(&late_competing).unwrap();
-            late_id = crate::offsite::nightly::EntryId::at(&late_competing);
+            late_id = crate::private_fs::EntryId::at(&late_competing);
         });
         assert!(late_result.is_err());
-        assert_eq!(crate::offsite::nightly::EntryId::at(&late_competing), late_id);
+        assert_eq!(crate::private_fs::EntryId::at(&late_competing), late_id);
         let leftovers = fs::read_dir(&parent.0)
             .unwrap()
             .flatten()
@@ -832,9 +837,9 @@ mod tests {
         restore(&snapshot, &into).unwrap();
         #[cfg(windows)]
         {
-            assert!(crate::offsite::winfs::tests::readable_by_authenticated_users(&parent.0));
-            assert!(!crate::offsite::winfs::tests::readable_by_authenticated_users(&into));
-            assert!(!crate::offsite::winfs::tests::readable_by_authenticated_users(&into.join("chorus.db")));
+            assert!(crate::private_fs::windows::tests::readable_by_authenticated_users(&parent.0));
+            assert!(!crate::private_fs::windows::tests::readable_by_authenticated_users(&into));
+            assert!(!crate::private_fs::windows::tests::readable_by_authenticated_users(&into.join("chorus.db")));
         }
         #[cfg(unix)]
         {
@@ -875,7 +880,7 @@ mod tests {
 
         // Live filesystem check with special URI characters (# and %) in the parent directory.
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = crate::offsite::Tree(target.join(format!("backup-uri#1%2-{:016x}", rand::random::<u64>())));
+        let root = crate::private_fs::Tree(target.join(format!("backup-uri#1%2-{:016x}", rand::random::<u64>())));
         let snapshot = root.0.join("snapshot");
         fs::create_dir_all(&snapshot).unwrap();
         let database = snapshot.join("chorus.db");
@@ -900,7 +905,7 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
 
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = crate::offsite::Tree(target.join(format!("backup-unix-uri-{:016x}", rand::random::<u64>())));
+        let root = crate::private_fs::Tree(target.join(format!("backup-unix-uri-{:016x}", rand::random::<u64>())));
         fs::create_dir_all(&root.0).unwrap();
 
         // Two distinct Unix paths: `<root>/a\b/snapshot` (0 blobs) vs `<root>/a/b/snapshot` (1 blob).

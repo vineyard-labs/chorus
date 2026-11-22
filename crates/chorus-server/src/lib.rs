@@ -38,6 +38,8 @@ pub mod polls;
 pub mod post_alerts;
 pub mod post_history;
 pub mod posts;
+/// Owner-private files, directories and restore staging, shared by backups and offsite.
+mod private_fs;
 pub mod profiles;
 pub mod project;
 pub mod purge;

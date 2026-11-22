@@ -29,8 +29,6 @@ pub mod nightly;
 pub mod s3;
 pub mod set;
 pub mod sigv4;
-#[cfg(windows)]
-pub(crate) mod winfs;
 
 pub use nightly::{
     Check, MAX_BUFFERED, ProgressPolicy, Verdict, blocking_jobs, check, check_due, check_with_policy, hash_jobs,
@@ -114,7 +112,7 @@ struct StoredState<T> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StateOrigin {
-    id: nightly::EntryId,
+    id: crate::private_fs::EntryId,
     version: u64,
     sha256: String,
 }
@@ -138,7 +136,7 @@ fn read_existing_state(path: &Path) -> anyhow::Result<Option<LoadedState>> {
 
     let mut file =
         open_state_readonly(path).map_err(|_| anyhow::anyhow!("the offsite state file could not be read"))?;
-    let id = nightly::EntryId::of_handle(&file)
+    let id = crate::private_fs::EntryId::of_handle(&file)
         .ok_or_else(|| anyhow::anyhow!("the offsite state destination is not a regular file"))?;
     let mut bytes = Vec::new();
     let mut limited = (&mut file).take(MAX_STATE_BYTES + 1);
@@ -198,8 +196,8 @@ fn publish_state_no_replace(temporary: &Path, destination: &Path) -> std::io::Re
     }
     #[cfg(windows)]
     {
-        let src = winfs::path_text(temporary)?;
-        let dst = winfs::path_text(destination)?;
+        let src = crate::private_fs::windows::path_text(temporary)?;
+        let dst = crate::private_fs::windows::path_text(destination)?;
         winsafe::MoveFileEx(src, Some(dst), winsafe::co::MOVEFILE::default())
             .map_err(|error| std::io::Error::from_raw_os_error(error.raw() as i32))
     }
@@ -240,16 +238,16 @@ impl LoadedState {
         };
 
         let temporary = path.with_extension(format!("json.{:016x}.tmp", rand::random::<u64>()));
-        let mut file = nightly::create_private_file(&temporary)?;
-        let id =
-            nightly::EntryId::of_handle(&file).ok_or_else(|| anyhow::anyhow!("cannot identify the new state file"))?;
+        let mut file = crate::private_fs::create_private_file(&temporary)?;
+        let id = crate::private_fs::EntryId::of_handle(&file)
+            .ok_or_else(|| anyhow::anyhow!("cannot identify the new state file"))?;
         let result = (|| -> anyhow::Result<()> {
             let stored =
                 StoredState { state: &self.state, diagnostic_format: DIAGNOSTIC_FORMAT, state_version: next_version };
             file.write_all(&serde_json::to_vec_pretty(&stored)?)?;
             file.sync_all()?;
             drop(file);
-            ensure!(nightly::EntryId::at(&temporary) == Some(id), "the state temporary file was replaced");
+            ensure!(crate::private_fs::EntryId::at(&temporary) == Some(id), "the state temporary file was replaced");
             match &self.origin {
                 Some(expected) => {
                     let current = read_existing_state(&path)?
@@ -267,7 +265,7 @@ impl LoadedState {
             }
             Ok(())
         })();
-        if result.is_err() && nightly::EntryId::at(&temporary) == Some(id) {
+        if result.is_err() && crate::private_fs::EntryId::at(&temporary) == Some(id) {
             let _ = std::fs::remove_file(&temporary);
         }
         result
@@ -436,17 +434,7 @@ pub fn object_stem(key: &str) -> Option<&str> {
     key.strip_suffix(".age")?.rsplit('/').next()
 }
 
-/// A guard that deletes a directory tree when dropped, pass or fail (the brief's rule for tests that
-/// make files). It only ever removes what it was given, and only when it looks like a directory.
-pub struct Tree(pub PathBuf);
-
-impl Drop for Tree {
-    fn drop(&mut self) {
-        if self.0.is_dir() {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-}
+pub use crate::private_fs::Tree;
 
 /// Escape Unicode control characters in an S3 object key before printing it to a terminal, so a
 /// hostile listing cannot inject extra lines or terminal escape sequences.

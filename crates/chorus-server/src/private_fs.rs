@@ -1,0 +1,556 @@
+//! Owner-private files and directories, and the private staging that the ordinary restore
+//! (`backup::restore`) publishes from and the offsite fetch decrypts into. Shared by the local
+//! backup path and offsite, so neither depends on the other.
+//!
+//! Threat model (D-424): other OS users on the same machine are in scope (modes and ACLs); a hostile
+//! process running as the same OS user is not (it can already read the data directly).
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, ensure};
+
+#[cfg(windows)]
+pub(crate) mod windows;
+
+/// The staged tree's name inside a scratch directory.
+const STAGING: &str = "tree";
+
+/// File identity from the OS. Reparse points and symbolic links are never accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EntryId(u64, u64);
+
+impl EntryId {
+    pub(crate) fn at(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::symlink_metadata(path).ok()?;
+            (!metadata.is_symlink()).then(|| Self(metadata.dev(), metadata.ino()))
+        }
+        #[cfg(not(unix))]
+        Self::of_handle(&open_entry(path).ok()?)
+    }
+
+    pub(crate) fn of_handle(file: &File) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = file.metadata().ok()?;
+            Some(Self(metadata.dev(), metadata.ino()))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if file.metadata().ok()?.file_attributes() & 0x0400 != 0 {
+                return None; // FILE_ATTRIBUTE_REPARSE_POINT
+            }
+            let info = winapi_util::file::information(winapi_util::HandleRef::from_file(file)).ok()?;
+            Some(Self(info.volume_serial_number(), info.file_index()))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = file;
+            None
+        }
+    }
+}
+
+struct StagedEntry {
+    path: PathBuf,
+    id: EntryId,
+    directory: bool,
+}
+
+/// An owner-private scratch directory created exclusively inside `parent`. The scratch and parent
+/// handles pin their identities while it is in use. Every entry the run makes is recorded by
+/// identity; cleanup checks directory identities from the outside in and unlinks only recorded
+/// entries, from leaves to root, so a replaced directory or an unexpected file is left alone. The
+/// staged tree (`tree/`) can be published once, with an exclusive native move.
+pub(crate) struct Scratch {
+    pub(crate) path: PathBuf,
+    parent: PathBuf,
+    dir: File,
+    parent_dir: File,
+    #[cfg(windows)]
+    _ancestors: Vec<File>,
+    tree: Option<File>,
+    entries: Vec<StagedEntry>,
+}
+
+impl Scratch {
+    pub(crate) fn acquire(parent: &Path, name: &std::ffi::OsStr) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        let (parent_dir, ancestors) = windows::pin_restore_parent(parent)?;
+        #[cfg(not(windows))]
+        let parent_dir = open_entry(parent)?;
+        let path = parent.join(name);
+        #[cfg(unix)]
+        rustix::fs::mkdirat(&parent_dir, name, rustix::fs::Mode::RWXU)?;
+        #[cfg(not(unix))]
+        create_private_dir(&path)?;
+        let dir = open_child_dir(&parent_dir, &path)?;
+        Ok(Self {
+            path,
+            parent: parent.to_path_buf(),
+            dir,
+            parent_dir,
+            #[cfg(windows)]
+            _ancestors: ancestors,
+            tree: None,
+            entries: Vec::new(),
+        })
+    }
+
+    pub(crate) fn unchanged(&self) -> bool {
+        matches_handle(&self.parent, &self.parent_dir) && matches_handle(&self.path, &self.dir)
+    }
+
+    pub(crate) fn create_tree(&mut self) -> anyhow::Result<PathBuf> {
+        ensure!(self.unchanged(), "the restore scratch directory was replaced");
+        let path = self.path.join(STAGING);
+        #[cfg(unix)]
+        rustix::fs::mkdirat(&self.dir, STAGING, rustix::fs::Mode::RWXU)?;
+        #[cfg(not(unix))]
+        create_private_dir(&path)?;
+        self.tree = Some(open_child_dir(&self.dir, &path)?);
+        Ok(path)
+    }
+
+    /// Record an entry this run created: a file by its open handle, a directory by its path.
+    /// Parents must be recorded before their descendants.
+    pub(crate) fn record_entry(&mut self, path: &Path, file: Option<&File>) -> anyhow::Result<()> {
+        let id = match file {
+            Some(file) => EntryId::of_handle(file),
+            None => EntryId::at(path),
+        }
+        .context("could not identify a newly extracted entry")?;
+        self.entries.push(StagedEntry { path: path.to_path_buf(), id, directory: file.is_none() });
+        Ok(())
+    }
+
+    pub(crate) fn publish(&self, target: &Path) -> anyhow::Result<()> {
+        self.publish_with(target, native_move_no_replace)
+    }
+
+    fn publish_with(
+        &self,
+        target: &Path,
+        native_move: impl FnOnce(&File, &File, &Path, &std::ffi::OsStr, &Path) -> std::io::Result<()>,
+    ) -> anyhow::Result<()> {
+        let staging = self.path.join(STAGING);
+        ensure!(
+            self.unchanged() && self.tree.as_ref().is_some_and(|tree| matches_handle(&staging, tree)),
+            "the restore scratch directory or staged tree was replaced"
+        );
+        let count = |directory: &Path| -> std::io::Result<usize> {
+            std::fs::read_dir(directory)?.try_fold(0, |count, entry| entry.map(|_| count + 1))
+        };
+        let mut entry_count = count(&staging)?;
+        let mut recorded = 0;
+        for entry in self.entries.iter().filter(|entry| entry.path.starts_with(&staging)) {
+            ensure!(EntryId::at(&entry.path) == Some(entry.id), "an extracted entry was replaced");
+            recorded += 1;
+            if entry.directory {
+                entry_count += count(&entry.path)?;
+            }
+        }
+        ensure!(entry_count == recorded, "unexpected entries are present in the staged restore");
+        let name = target.file_name().context("the restore destination has no name")?;
+        publish_no_replace_with(&self.dir, &self.parent_dir, &staging, name, target, native_move)
+    }
+
+    fn cleanup(&mut self) {
+        if !self.unchanged() {
+            return;
+        }
+        let tree_path = self.path.join(STAGING);
+        let tree_unchanged = self.tree.as_ref().is_some_and(|tree| matches_handle(&tree_path, tree));
+        // Parents are recorded before their descendants. If a directory was swapped, skip
+        // everything below it as well as that directory; nothing under a swapped tree is touched.
+        let mut changed = std::collections::HashSet::new();
+        for entry in &self.entries {
+            if (!tree_unchanged && entry.path.starts_with(&tree_path))
+                || entry.path.parent().is_some_and(|parent| changed.contains(parent))
+                || EntryId::at(&entry.path) != Some(entry.id)
+            {
+                changed.insert(entry.path.as_path());
+            }
+        }
+        for entry in self.entries.iter().rev().filter(|entry| !changed.contains(entry.path.as_path())) {
+            if entry.directory {
+                let _ = std::fs::remove_dir(&entry.path);
+            } else {
+                let _ = std::fs::remove_file(&entry.path);
+            }
+        }
+        // remove_dir refuses a nonempty directory, including any entry not recorded above.
+        if tree_unchanged {
+            let _ = std::fs::remove_dir(&tree_path);
+        }
+        let _ = std::fs::remove_dir(&self.path);
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+fn matches_handle(path: &Path, handle: &File) -> bool {
+    EntryId::of_handle(handle).is_some_and(|id| EntryId::at(path) == Some(id))
+}
+
+/// A writable immediate parent or replaceable ancestor would invalidate path-based IO inside the
+/// scratch. Sticky root-owned ancestors such as /tmp protect entries owned by the operating user.
+#[cfg(unix)]
+pub(crate) fn refuse_unsafe_parent(parent: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = rustix::process::geteuid().as_raw();
+    for (depth, ancestor) in parent.ancestors().enumerate() {
+        let info = std::fs::symlink_metadata(ancestor)?;
+        let trusted_owner = info.uid() == uid || info.uid() == 0;
+        let trusted_mode = info.mode() & 0o022 == 0 || (depth > 0 && info.mode() & 0o1000 != 0);
+        ensure!(
+            info.is_dir() && trusted_owner && trusted_mode,
+            "the restore destination must have a trusted parent directory"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn refuse_unsafe_parent(_parent: &Path) -> anyhow::Result<()> {
+    Ok(())
+}
+
+fn open_entry(path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        Ok(open(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?.into())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Zero desired access can obtain identity without opening files for reading or writing.
+        std::fs::OpenOptions::new().access_mode(0).custom_flags(0x0220_0000).open(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    File::open(path)
+}
+
+fn open_child_dir(parent: &File, path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, openat};
+        let name = path.file_name().ok_or_else(|| std::io::Error::other("directory has no name"))?;
+        Ok(openat(
+            parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?
+        .into())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        open_entry(path)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use windows::create_private_dir;
+
+#[cfg(unix)]
+pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(path)
+}
+
+/// Create a file exclusively with owner-only mode where the platform has modes, and keep it open:
+/// the caller writes and reads through this handle (read+write, so decryption can rewind it), never
+/// through the path again.
+pub(crate) fn create_private_file(path: &Path) -> std::io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Publish a staged directory using an exclusive native move. A filesystem that cannot provide
+/// that guarantee leaves the staging tree untouched.
+#[cfg_attr(not(test), allow(dead_code))]
+fn publish_no_replace(
+    dir: &File,
+    parent_dir: &File,
+    staging: &Path,
+    name: &std::ffi::OsStr,
+    target: &Path,
+) -> anyhow::Result<()> {
+    publish_no_replace_with(dir, parent_dir, staging, name, target, native_move_no_replace)
+}
+
+fn publish_no_replace_with(
+    dir: &File,
+    parent_dir: &File,
+    staging: &Path,
+    name: &std::ffi::OsStr,
+    target: &Path,
+    native_move: impl FnOnce(&File, &File, &Path, &std::ffi::OsStr, &Path) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
+    let outcome = native_move(dir, parent_dir, staging, name, target);
+    finish_publication(outcome, target)
+}
+
+fn native_move_no_replace(
+    dir: &File,
+    parent_dir: &File,
+    staging: &Path,
+    name: &std::ffi::OsStr,
+    target: &Path,
+) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        let _ = (staging, target);
+        rustix::fs::renameat_with(dir, STAGING, parent_dir, name, rustix::fs::RenameFlags::NOREPLACE)
+            .map_err(std::io::Error::from)
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = (dir, parent_dir, name);
+        use windows::path_text;
+        winsafe::MoveFileEx(path_text(staging)?, Some(path_text(target)?), winsafe::co::MOVEFILE::default())
+            .map_err(|error| std::io::Error::from_raw_os_error(error.raw() as i32))
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    {
+        let _ = (dir, parent_dir, name, staging, target);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+fn finish_publication(outcome: std::io::Result<()>, target: &Path) -> anyhow::Result<()> {
+    if outcome.is_err() && target.symlink_metadata().is_ok() {
+        anyhow::bail!("the restore destination appeared while restoring");
+    }
+    outcome.context("publishing the restore with an exclusive move")
+}
+
+/// A guard that deletes a directory tree when dropped, pass or fail (for tests that make files). It
+/// only ever removes what it was given, and only when it looks like a directory.
+pub struct Tree(pub PathBuf);
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        if self.0.is_dir() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    /// A directory for these tests: the target dir when there is one (the owner's C: is nearly
+    /// full), else the system temporary directory.
+    fn temp(name: &str) -> PathBuf {
+        let root = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let dir = root.join(format!("private-fs-{name}-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The round-6 defect: the guard removed whatever directory was at its path when it dropped,
+    /// because the scratch had been renamed away and a replacement had taken the name. Cleanup
+    /// must leave that replacement (and its contents) exactly as it is.
+    #[test]
+    fn a_replaced_scratch_directory_is_never_removed() {
+        let root = temp("replaced");
+        let name = std::ffi::OsString::from("chorus-offsite-0badf00d");
+        let mut scratch = Scratch::acquire(&root, &name).unwrap();
+        let tree = scratch.create_tree().unwrap();
+        std::fs::write(tree.join("ours.txt"), b"ours").unwrap();
+        let file_path = scratch.path.join("ciphertext.age");
+        let file = create_private_file(&file_path).unwrap();
+        scratch.record_entry(&file_path, Some(&file)).unwrap();
+
+        drop(file);
+        // Windows can block moving a directory while one of its descendants is open.
+        drop(scratch.tree.take());
+        // Someone with write access to the parent renames our scratch away and takes the name.
+        let ours = root.join("ours-aside");
+        std::fs::rename(&scratch.path, &ours).unwrap();
+        let replacement = root.join(&name);
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::write(replacement.join("sentinel.txt"), b"sentinel").unwrap();
+
+        drop(scratch);
+        assert_eq!(
+            std::fs::read(replacement.join("sentinel.txt")).unwrap(),
+            b"sentinel",
+            "a replacement directory and its contents survive the cleanup"
+        );
+        assert_eq!(
+            std::fs::read(ours.join(STAGING).join("ours.txt")).unwrap(),
+            b"ours",
+            "the run's own tree is not chased to wherever its inode was moved"
+        );
+        assert!(ours.join("ciphertext.age").exists(), "nor is its own file");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A tree substituted inside the scratch is neither published nor recursively removed: the
+    /// identity this run recorded is what may be published and what may be deleted.
+    #[test]
+    fn a_substituted_staging_tree_is_never_published_or_removed() {
+        let root = temp("substituted");
+        let name = std::ffi::OsString::from("chorus-offsite-0badf00d");
+        let mut scratch = Scratch::acquire(&root, &name).unwrap();
+        let tree = scratch.create_tree().unwrap();
+        std::fs::write(tree.join("ours.txt"), b"ours").unwrap();
+        let file_path = scratch.path.join("ciphertext.age");
+        let file = create_private_file(&file_path).unwrap();
+        scratch.record_entry(&file_path, Some(&file)).unwrap();
+
+        let ours = scratch.path.join("tree-aside");
+        std::fs::rename(&tree, &ours).unwrap();
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::write(tree.join("sentinel.txt"), b"sentinel").unwrap();
+
+        let into = root.join("into");
+        let error = scratch.publish(&into).unwrap_err();
+        assert!(format!("{error:#}").contains("replaced"), "{error:#}");
+        assert!(!into.exists(), "a substituted tree is never published");
+
+        drop(file);
+        drop(scratch);
+        assert_eq!(std::fs::read(tree.join("sentinel.txt")).unwrap(), b"sentinel", "the substitution survives");
+        assert_eq!(std::fs::read(ours.join("ours.txt")).unwrap(), b"ours");
+        assert!(!file_path.exists(), "the file this run wrote is removed");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_unrecorded_entry_inside_the_staging_tree_survives_cleanup() {
+        let root = temp("unrecorded");
+        let mut scratch = Scratch::acquire(&root, std::ffi::OsStr::new("scratch")).unwrap();
+        let tree = scratch.create_tree().unwrap();
+        std::fs::write(tree.join("sentinel.txt"), b"sentinel").unwrap();
+        drop(scratch);
+        assert_eq!(std::fs::read(tree.join("sentinel.txt")).unwrap(), b"sentinel");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unsupported_exclusive_publication_leaves_the_staging_tree_in_place() {
+        for kind in [std::io::ErrorKind::Unsupported, std::io::ErrorKind::InvalidInput] {
+            let root = Tree(temp("unsupported"));
+            let mut scratch = Scratch::acquire(&root.0, std::ffi::OsStr::new("scratch")).unwrap();
+            let stage = scratch.create_tree().unwrap();
+            let staged_file = stage.join("keep.txt");
+            let mut file = File::create_new(&staged_file).unwrap();
+            file.write_all(b"staged").unwrap();
+            scratch.record_entry(&staged_file, Some(&file)).unwrap();
+            drop(file);
+
+            let destination = root.0.join("into");
+            let mut invoked_with_stage = false;
+            let result = scratch.publish_with(&destination, |_dir, _parent, seen_stage, _name, seen_target| {
+                invoked_with_stage = seen_stage == stage && seen_target == destination;
+                Err(std::io::Error::from(kind))
+            });
+            assert!(invoked_with_stage, "publication must invoke the native move with the real staging path");
+            assert!(result.is_err(), "unsupported exclusive move must fail closed");
+            assert!(stage.is_dir(), "staging tree must remain in place rather than falling back to rename");
+            assert_eq!(std::fs::read(&staged_file).unwrap(), b"staged");
+            assert!(!destination.exists(), "no ordinary rename fallback may populate the destination");
+            drop(scratch);
+            assert!(!destination.exists());
+        }
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    fn exclusive_move_preserves_an_empty_destination() {
+        let root = Tree(temp("exclusive"));
+        let mut scratch = Scratch::acquire(&root.0, std::ffi::OsStr::new("scratch")).unwrap();
+        let stage = scratch.create_tree().unwrap();
+        let destination = root.0.join("into");
+        std::fs::create_dir(&destination).unwrap();
+        let original = EntryId::at(&destination).unwrap();
+        let result =
+            publish_no_replace(&scratch.dir, &scratch.parent_dir, &stage, std::ffi::OsStr::new("into"), &destination);
+        assert!(result.is_err());
+        assert_eq!(EntryId::at(&destination), Some(original));
+        assert!(stage.is_dir());
+    }
+
+    #[test]
+    fn an_unrecorded_entry_inside_the_staging_tree_prevents_publication() {
+        let root = Tree(temp("unrecorded-publish"));
+        let mut scratch = Scratch::acquire(&root.0, std::ffi::OsStr::new("scratch")).unwrap();
+        let stage = scratch.create_tree().unwrap();
+        let foreign = stage.join("sentinel");
+        std::fs::write(&foreign, b"existing data").unwrap();
+        let target = root.0.join("into");
+        assert!(scratch.publish(&target).is_err());
+        drop(scratch);
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"existing data");
+    }
+
+    /// The ordinary path: the tree is published, and nothing of the run's own is left.
+    #[test]
+    fn a_published_tree_leaves_no_scratch_behind() {
+        let root = temp("published");
+        let name = std::ffi::OsString::from("chorus-offsite-0badf00d");
+        let mut scratch = Scratch::acquire(&root, &name).unwrap();
+        let tree = scratch.create_tree().unwrap();
+        let kept = tree.join("keep.txt");
+        let mut file = File::create_new(&kept).unwrap();
+        file.write_all(b"keep").unwrap();
+        scratch.record_entry(&kept, Some(&file)).unwrap();
+        drop(file);
+        let outside = scratch.path.join("ciphertext.age");
+        let outside_file = create_private_file(&outside).unwrap();
+        scratch.record_entry(&outside, Some(&outside_file)).unwrap();
+        let into = root.join("into");
+        scratch.publish(&into).unwrap();
+        let scratch_path = scratch.path.clone();
+        drop(outside_file);
+        drop(scratch);
+        assert_eq!(std::fs::read(into.join("keep.txt")).unwrap(), b"keep");
+        assert!(!scratch_path.exists(), "the scratch directory this run made is gone");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_publication_error_omits_the_destination_path() {
+        let marker = "synthetic-publication-path-marker";
+        let root = Tree(temp(&format!("err-{marker}")));
+        let appeared = root.0.join(format!("target-{marker}"));
+        std::fs::create_dir(&appeared).unwrap();
+        let error = format!(
+            "{:#}",
+            finish_publication(Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)), &appeared).unwrap_err()
+        );
+        assert!(!error.contains(marker), "finish_publication leaked destination path: {error}");
+    }
+}
