@@ -195,12 +195,9 @@ pub fn expire_uploads(
             && received_u64 == size_u64
             && matches!(probe_file(&dest), Ok(PartState::Present(len)) if len == size_u64)
         {
-            // A suspended account writes nothing: defer promotion until resume, keeping the row,
-            // its record and the file, just as `claim_chunk` and `head_lookup` do (R4 Hyd-4).
-            if crate::accounts::suspended(conn, account)? {
-                continue;
-            }
             // The bytes are the stored file: a crash after the rename, not an abandoned upload.
+            // `recover_renamed` checks suspension and quota inside the SAME IMMEDIATE transaction
+            // as the promotion (R5 Group D, Astra #6), deferring without dropping on either.
             recover_renamed(conn, cfg, hash, account, size_u64, mime, legacy, None, now)
                 .map_err(|e| anyhow::anyhow!("blob expiry: {}", e.1))?;
             continue;
@@ -684,18 +681,20 @@ fn promote(
 }
 
 /// Outcome of the unified post-rename promotion (`recover_renamed`) or verified-part finish
-/// (`finish_verified`) engine (R5 Group B).
+/// (`finish_verified`) engine (R5 Group B/D).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FinishOutcome {
     Finished,
+    Suspended,
     OverQuota,
     ForeignOwner,
     PartMissing,
 }
 
 /// Finish a verified rename that is already at `dest` (either immediately after `fs::rename` or
-/// recovering a crash after rename). Checks quota and promotes inside ONE IMMEDIATE transaction,
-/// and tracks any remaining secondary legacy part path in `blob_cleanup` before unlinking it.
+/// recovering a crash after rename). Reads suspension and quota AND commits the grant inside ONE
+/// IMMEDIATE transaction (R5 Group D, Astra #6), preserving durable `renamed` state and
+/// `blob_promotion` when suspended or over a lowered quota so the bytes remain recoverable.
 #[allow(clippy::too_many_arguments)]
 fn recover_renamed(
     conn: &rusqlite::Connection,
@@ -714,6 +713,15 @@ fn recover_renamed(
     {
         let tx =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
+        if crate::accounts::suspended(&tx, account).map_err(internal)? {
+            tx.execute(
+                "UPDATE blob_upload SET state = 'renamed', received = size WHERE hash = ?1 AND account_id = ?2",
+                params![hash, account],
+            )
+            .map_err(internal)?;
+            tx.commit().map_err(internal)?;
+            return Ok(FinishOutcome::Suspended);
+        }
         if !crate::accounts::fits_uploading(&tx, cfg, account, size, Some(hash)).map_err(internal)? {
             tx.execute(
                 "UPDATE blob_upload SET state = 'renamed', received = size WHERE hash = ?1 AND account_id = ?2",
@@ -736,10 +744,10 @@ fn recover_renamed(
 }
 
 /// Unified promotion for a hash-verified part file on disk, shared by `head_settle` and
-/// `settle_chunk` (R5 Group B, Astra #1/#3/#9). Whenever the verified part still exists and no
-/// `blob` row exists yet, it claims `blob_promotion` (repairing any orphan lock first while keeping
-/// the foreign-owner guard), renames `part` over `dest` (never discarding `part` just because an
-/// older `dest` exists), and finishes via `recover_renamed`.
+/// `settle_chunk` (R5 Group B/D, Astra #1/#3/#6/#9). Reads suspension and quota inside the same
+/// IMMEDIATE transactions as the attribution and grant, preserves durable `verified`/`renamed`
+/// state across suspension, renames `part` over any stale unattributed `dest` (keeping the
+/// foreign-owner guard), and finishes via `recover_renamed`.
 #[allow(clippy::too_many_arguments)]
 fn finish_verified(
     conn: &rusqlite::Connection,
@@ -758,50 +766,80 @@ fn finish_verified(
     // Repair an orphaned `blob_promotion` for this hash before claiming it (Astra #3).
     repair_orphan_promotion_for_hash(conn, cfg, hash, open)?;
 
-    // Transaction 1 (IMMEDIATE): either promote directly into `blob_holder` if `blob` already
-    // exists, or claim `blob_promotion` before renaming our verified `part` over `dest`.
-    let already_stored = {
+    enum Tx1 {
+        AlreadyStored,
+        RenameNow,
+        Suspended,
+        OverQuota,
+        ForeignOwner,
+    }
+
+    // Transaction 1 (IMMEDIATE): check suspension and quota atomically with either the
+    // `blob_holder` grant (when `blob` already exists) or the `blob_promotion` attribution.
+    let step1 = {
         let tx =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
-        let stored: bool = tx
-            .query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get(0))
-            .map_err(internal)?;
-        if stored {
-            for p in &parts {
-                remember_cleanup(&tx, hash, account, p).map_err(internal)?;
-            }
-            promote(&tx, hash, account, size, mime, now)?;
-            tx.commit().map_err(internal)?;
-            true
-        } else {
-            tx.execute(
-                "DELETE FROM blob_promotion WHERE hash = ?1 AND EXISTS(SELECT 1 FROM blob WHERE hash = ?1)",
-                [hash],
-            )
-            .map_err(internal)?;
-            tx.execute(
-                "INSERT INTO blob_promotion(hash, account_id, size, mime, at) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(hash) DO NOTHING",
-                params![hash, account, size as i64, mime, now],
-            )
-            .map_err(internal)?;
-            if promotion_owner(&tx, hash)?.as_deref() != Some(account) {
-                return Ok(FinishOutcome::ForeignOwner);
-            }
+        if crate::accounts::suspended(&tx, account).map_err(internal)? {
             tx.execute(
                 "UPDATE blob_upload SET state = 'verified', received = size WHERE hash = ?1 AND account_id = ?2",
                 params![hash, account],
             )
             .map_err(internal)?;
             tx.commit().map_err(internal)?;
-            false
+            Tx1::Suspended
+        } else if !crate::accounts::fits_uploading(&tx, cfg, account, size, Some(hash)).map_err(internal)? {
+            Tx1::OverQuota
+        } else {
+            let stored: bool = tx
+                .query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get(0))
+                .map_err(internal)?;
+            if stored {
+                for p in &parts {
+                    remember_cleanup(&tx, hash, account, p).map_err(internal)?;
+                }
+                promote(&tx, hash, account, size, mime, now)?;
+                tx.commit().map_err(internal)?;
+                Tx1::AlreadyStored
+            } else {
+                tx.execute(
+                    "DELETE FROM blob_promotion WHERE hash = ?1 AND EXISTS(SELECT 1 FROM blob WHERE hash = ?1)",
+                    [hash],
+                )
+                .map_err(internal)?;
+                tx.execute(
+                    "INSERT INTO blob_promotion(hash, account_id, size, mime, at) VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(hash) DO NOTHING",
+                    params![hash, account, size as i64, mime, now],
+                )
+                .map_err(internal)?;
+                if promotion_owner(&tx, hash)?.as_deref() != Some(account) {
+                    Tx1::ForeignOwner
+                } else {
+                    tx.execute(
+                        "UPDATE blob_upload SET state = 'verified', received = size WHERE hash = ?1 AND account_id = ?2",
+                        params![hash, account],
+                    )
+                    .map_err(internal)?;
+                    tx.commit().map_err(internal)?;
+                    Tx1::RenameNow
+                }
+            }
         }
     };
-    if already_stored {
-        for p in &parts {
-            unlink_tracked(conn, hash, account, p)?;
+    match step1 {
+        Tx1::AlreadyStored => {
+            for p in &parts {
+                unlink_tracked(conn, hash, account, p)?;
+            }
+            return Ok(FinishOutcome::Finished);
         }
-        return Ok(FinishOutcome::Finished);
+        Tx1::Suspended => return Ok(FinishOutcome::Suspended),
+        Tx1::OverQuota => {
+            drop_upload(conn, &dest, hash, account, legacy, true)?;
+            return Ok(FinishOutcome::OverQuota);
+        }
+        Tx1::ForeignOwner => return Ok(FinishOutcome::ForeignOwner),
+        Tx1::RenameNow => {}
     }
 
     // Single filesystem step: rename our verified `part` into `dest`, replacing any stale
@@ -1054,9 +1092,11 @@ fn head_lookup(s: &AppState, hash: &str, h: &HeaderMap) -> Result<HeadStep, Blob
                         (StatusCode::OK, [(header::CONTENT_LENGTH, u.size.to_string())]).into_response(),
                     ));
                 }
+                FinishOutcome::Suspended | FinishOutcome::PartMissing => {
+                    return Ok(HeadStep::Answer(StatusCode::NOT_FOUND.into_response()));
+                }
                 FinishOutcome::OverQuota => return Err(quota()),
                 FinishOutcome::ForeignOwner => return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict")),
-                FinishOutcome::PartMissing => return Ok(HeadStep::Answer(StatusCode::NOT_FOUND.into_response())),
             }
         }
         // The bytes on disk are the truth (never collapsing metadata I/O errors to 0, Astra #9).
@@ -1110,7 +1150,7 @@ fn head_lookup(s: &AppState, hash: &str, h: &HeaderMap) -> Result<HeadStep, Blob
 }
 
 /// Phase 3 of a HEAD, on the writer with the claim held: delegates to the shared `finish_verified`
-/// engine (R5 Group B, Astra #1/#3/#9).
+/// engine (R5 Group B/D, Astra #1/#3/#6/#9).
 #[allow(clippy::too_many_arguments)]
 fn head_settle(
     s: &AppState,
@@ -1126,22 +1166,24 @@ fn head_settle(
     let dest = path(s, hash)?;
     let conn = s.db.write(crate::metrics::current_class());
     let legacy = upload_row(&conn, hash, account)?.is_some_and(|u| u.legacy);
-    if crate::accounts::suspended(&conn, account).map_err(internal)? {
-        return Ok(StatusCode::NOT_FOUND.into_response());
-    }
     if !matches {
+        // Check suspension under IMMEDIATE before mutating or dropping anything (Astra #6).
+        let is_suspended = {
+            let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(internal)?;
+            crate::accounts::suspended(&tx, account).map_err(internal)?
+        };
+        if is_suspended {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        }
         drop_upload(&conn, &dest, hash, account, legacy, true)?;
         return Ok(StatusCode::NOT_FOUND.into_response());
-    }
-    if !crate::accounts::fits_uploading(&conn, &s.cfg, account, size, Some(hash)).map_err(internal)? {
-        drop_upload(&conn, &dest, hash, account, legacy, true)?;
-        return Err(quota());
     }
     match finish_verified(&conn, &s.cfg, &s.open_uploads, hash, account, size, mime, part, legacy, now_ms())? {
         FinishOutcome::Finished => Ok((StatusCode::OK, [(header::CONTENT_LENGTH, size.to_string())]).into_response()),
+        FinishOutcome::Suspended | FinishOutcome::PartMissing => Ok(StatusCode::NOT_FOUND.into_response()),
         FinishOutcome::OverQuota => Err(quota()),
         FinishOutcome::ForeignOwner => Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict")),
-        FinishOutcome::PartMissing => Ok(StatusCode::NOT_FOUND.into_response()),
     }
 }
 
@@ -1243,6 +1285,7 @@ fn claim_chunk(
                     FinishOutcome::Finished => {
                         return Ok((me.account_id, Chunk::Answer(StatusCode::OK.into_response())));
                     }
+                    FinishOutcome::Suspended => return Err(suspended()),
                     FinishOutcome::OverQuota => return Err(quota()),
                     FinishOutcome::ForeignOwner | FinishOutcome::PartMissing => {
                         return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
@@ -1279,28 +1322,30 @@ fn claim_chunk(
         // and a client that begins again is the only way such an upload can continue
     } else if start != 0 {
         return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
-    } else if !crate::accounts::fits_uploading(&conn, &s.cfg, &me.account_id, total, None).map_err(internal)? {
-        // the earliest point the size is known: the first chunk of a new file declares its total,
-        // and uploads in progress hold their declared bytes
-        return Err(quota());
     }
     let mime = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream");
     let now = now_ms();
-    // claim this range before the bytes are written: another request for it (a second tab, a
-    // resumed upload, a retry) finds the offset taken and answers 409 instead of writing over
+    // Read operator policy (suspension and quota) and commit the reservation/offset update in ONE
+    // IMMEDIATE transaction so a concurrent CLI suspension or quota cut cannot slip between check
+    // and write (R5 Group D, Astra #6).
+    let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
+    if crate::accounts::suspended(&tx, &me.account_id).map_err(internal)? {
+        return Err(suspended());
+    }
     if current.is_none() {
-        if open_upload_count(&conn, &me.account_id)? >= MAX_OPEN_UPLOADS {
+        if !crate::accounts::fits_uploading(&tx, &s.cfg, &me.account_id, total, None).map_err(internal)? {
+            return Err(quota());
+        }
+        if open_upload_count(&tx, &me.account_id)? >= MAX_OPEN_UPLOADS {
             return Err(BlobError(StatusCode::TOO_MANY_REQUESTS, "too_many_uploads"));
         }
-        conn.execute(
+        tx.execute(
             "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
              VALUES (?1,?2,?3,?4,?5,?6,'receiving')",
             params![hash, me.account_id, total as i64, mime, (end + 1) as i64, now],
         )
         .map_err(internal)?;
     } else {
-        let tx =
-            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
         if start == 0 {
             // Restarting from byte 0 replaces the part file, so any prior pre-rename promotion
             // record of ours is no longer valid.
@@ -1313,8 +1358,8 @@ fn claim_chunk(
             params![hash, me.account_id, (end + 1) as i64, now],
         )
         .map_err(internal)?;
-        tx.commit().map_err(internal)?;
     }
+    tx.commit().map_err(internal)?;
     Ok((me.account_id, Chunk::Write { claim, part }))
 }
 
@@ -1357,7 +1402,7 @@ fn file_matches(path: &std::path::Path, hash: &str) -> std::io::Result<bool> {
 }
 
 /// Phase 4, on the writer with the claim still held: delegates to the shared `finish_verified`
-/// engine (R5 Group B, Astra #1/#3/#9).
+/// engine (R5 Group B/D, Astra #1/#3/#6/#9).
 fn settle_chunk(s: &AppState, hash: &str, total: u64, matches: bool, account: &str) -> Result<Response, BlobError> {
     let dest = path(s, hash)?;
     let conn = s.db.write(crate::metrics::current_class());
@@ -1370,21 +1415,24 @@ fn settle_chunk(s: &AppState, hash: &str, total: u64, matches: bool, account: &s
         .optional()
         .map_err(internal)?;
     let (mime, legacy) = row.map_or((None, false), |(mime, legacy)| (Some(mime), legacy));
-    if crate::accounts::suspended(&conn, account).map_err(internal)? {
-        return Err(suspended());
-    }
-    let part = part_for_upload(&dest, account, legacy);
     if !matches {
+        // Check suspension under IMMEDIATE before dropping anything (Astra #6).
+        let is_suspended = {
+            let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(internal)?;
+            crate::accounts::suspended(&tx, account).map_err(internal)?
+        };
+        if is_suspended {
+            return Err(suspended());
+        }
         drop_upload(&conn, &dest, hash, account, legacy, true)?;
         return Err(bad("hash_mismatch"));
     }
-    if !crate::accounts::fits_uploading(&conn, &s.cfg, account, total, Some(hash)).map_err(internal)? {
-        drop_upload(&conn, &dest, hash, account, legacy, true)?;
-        return Err(quota());
-    }
+    let part = part_for_upload(&dest, account, legacy);
     let mime = mime.as_deref().unwrap_or("application/octet-stream");
     match finish_verified(&conn, &s.cfg, &s.open_uploads, hash, account, total, mime, &part, legacy, now_ms())? {
         FinishOutcome::Finished => Ok(StatusCode::CREATED.into_response()),
+        FinishOutcome::Suspended => Err(suspended()),
         FinishOutcome::OverQuota => Err(quota()),
         FinishOutcome::ForeignOwner | FinishOutcome::PartMissing => {
             Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"))
@@ -3233,6 +3281,243 @@ mod tests {
                 )
             };
             assert_eq!((ups, promos), (1, 1), "HEAD metadata error must keep row and promotion intact");
+            s.shutdown();
+        }
+    }
+
+    /// Group (D) (Astra #6): operator suspension or quota cut committed on a separate SQLite
+    /// connection (CLI) must never slip between the authorization/quota check and the grant. Every
+    /// entry point (`expiry`, `HEAD` recovery, `PUT` recovery, `PUT` settle new/proof, `HEAD`
+    /// settle) reads suspension and quota inside the same IMMEDIATE transaction as the grant, and
+    /// preserves prepared bytes so recovery finishes after resume.
+    #[test]
+    fn group_d_operator_changes_on_separate_connection_are_atomic_with_grant() {
+        let _sweep = sweep_lock();
+        let bytes = vec![0x77u8; 2048];
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let now = 10 * 86_400_000i64;
+        let old = now - UPLOAD_TTL_MS - 1;
+
+        #[derive(Clone, Copy)]
+        enum Entry {
+            ExpiryPostRename,
+            HeadPostRename,
+            PutPostRename,
+            PutSettleNew,
+            PutSettleProof,
+            HeadSettleFullPart,
+        }
+        #[derive(Clone, Copy)]
+        enum OpAction {
+            Suspend,
+            LowerQuota,
+        }
+        const MATRIX: &[(&str, Entry, OpAction)] = &[
+            ("expiry_post_rename_suspend", Entry::ExpiryPostRename, OpAction::Suspend),
+            ("head_post_rename_suspend", Entry::HeadPostRename, OpAction::Suspend),
+            ("put_post_rename_suspend", Entry::PutPostRename, OpAction::Suspend),
+            ("put_settle_new_suspend", Entry::PutSettleNew, OpAction::Suspend),
+            ("put_settle_new_quota", Entry::PutSettleNew, OpAction::LowerQuota),
+            ("put_settle_proof_suspend", Entry::PutSettleProof, OpAction::Suspend),
+            ("put_settle_proof_quota", Entry::PutSettleProof, OpAction::LowerQuota),
+            ("head_settle_full_part_suspend", Entry::HeadSettleFullPart, OpAction::Suspend),
+            ("head_settle_full_part_quota", Entry::HeadSettleFullPart, OpAction::LowerQuota),
+        ];
+
+        for &(label, entry, action) in MATRIX {
+            let dir = TempDir(std::env::temp_dir().join(format!("chorus-gd-{label}-{}", rand::random::<u64>())));
+            std::fs::create_dir_all(dir.0.clone()).unwrap();
+            let mut cfg = crate::config::Config::default();
+            cfg.server.data_dir = dir.0.clone();
+            let dest = sharded(&cfg.blob_dir(), &hash);
+            let part = part_for(&dest, "a");
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+
+            // Seed on-disk WAL database with account 'a' (+ 'b' for proof) and session "t".
+            {
+                let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+                crate::db::migrate(&mut conn).unwrap();
+                for who in ["a", "b"] {
+                    conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person',?1,0)", [who])
+                        .unwrap();
+                }
+                conn.execute(
+                    "INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at)
+                     VALUES ('a-device','a','a','a','cli','k',0)",
+                    [],
+                )
+                .unwrap();
+                let real_now = crate::now_ms();
+                conn.execute(
+                    "INSERT INTO session(token_hash,device_id,created_at,expires_at) VALUES (?1,'a-device',?2,?3)",
+                    rusqlite::params![crate::auth::hash("t"), real_now, real_now + 3_600_000],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+                     VALUES (?1,'a',?2,'application/octet-stream',?2,?3)",
+                    rusqlite::params![hash, bytes.len() as i64, old],
+                )
+                .unwrap();
+                match entry {
+                    Entry::ExpiryPostRename | Entry::HeadPostRename | Entry::PutPostRename => {
+                        std::fs::write(&dest, &bytes).unwrap();
+                        conn.execute(
+                            "INSERT INTO blob_promotion(hash,account_id,size,mime,at)
+                             VALUES (?1,'a',?2,'application/octet-stream',0)",
+                            rusqlite::params![hash, bytes.len() as i64],
+                        )
+                        .unwrap();
+                    }
+                    Entry::PutSettleNew | Entry::HeadSettleFullPart => {
+                        std::fs::write(&part, &bytes).unwrap();
+                    }
+                    Entry::PutSettleProof => {
+                        std::fs::write(&dest, &bytes).unwrap();
+                        std::fs::write(&part, &bytes).unwrap();
+                        conn.execute(
+                            "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+                             VALUES (?1,?2,'application/octet-stream',0,'b',?2,1)",
+                            rusqlite::params![hash, bytes.len() as i64],
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+
+            let conn1 = crate::db::open(&cfg.db_path()).unwrap();
+            let s = crate::app::Shared::new(conn1, cfg.clone()).unwrap();
+
+            // Separate CLI connection holds an uncommitted IMMEDIATE transaction that writes the
+            // suspension or quota cut, signals the server thread to enter, waits briefly so any
+            // non-IMMEDIATE read on the server side would observe the old snapshot, then commits.
+            let (tx_ready, rx_ready) = std::sync::mpsc::channel();
+            let db_path = cfg.db_path();
+            let op_thread = std::thread::spawn(move || {
+                let conn2 = crate::db::open(&db_path).unwrap();
+                let tx =
+                    rusqlite::Transaction::new_unchecked(&conn2, rusqlite::TransactionBehavior::Immediate).unwrap();
+                match action {
+                    OpAction::Suspend => {
+                        tx.execute(
+                            "INSERT INTO account_operator(account_id, suspended_at, suspend_reason)
+                             VALUES ('a', ?1, 'cli-race')
+                             ON CONFLICT(account_id) DO UPDATE SET suspended_at = ?1, suspend_reason = 'cli-race'",
+                            rusqlite::params![now],
+                        )
+                        .unwrap();
+                    }
+                    OpAction::LowerQuota => {
+                        tx.execute(
+                            "INSERT INTO account_operator(account_id, quota_bytes, quota_set_at)
+                             VALUES ('a', 1, ?1)
+                             ON CONFLICT(account_id) DO UPDATE SET quota_bytes = 1, quota_set_at = ?1",
+                            rusqlite::params![now],
+                        )
+                        .unwrap();
+                    }
+                }
+                tx_ready.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                tx.commit().unwrap();
+            });
+
+            rx_ready.recv().unwrap();
+            match entry {
+                Entry::ExpiryPostRename => {
+                    let conn = s.db.write(crate::metrics::Class::Other);
+                    expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
+                }
+                Entry::HeadPostRename => {
+                    let res = head_lookup(&s, &hash, &alice_headers());
+                    if let Ok(HeadStep::Answer(r)) = res {
+                        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{label}: suspended HEAD must answer 404");
+                    } else {
+                        panic!("{label}: unexpected HEAD outcome while suspended");
+                    }
+                }
+                Entry::PutPostRename => {
+                    let err =
+                        match claim_chunk(&s, &hash, &alice_headers(), (0, bytes.len() as u64 - 1, bytes.len() as u64))
+                        {
+                            Err(e) => e,
+                            Ok(_) => panic!("{label}: suspended PUT must not promote"),
+                        };
+                    assert_eq!(err.0, StatusCode::FORBIDDEN, "{label}");
+                }
+                Entry::PutSettleNew | Entry::PutSettleProof => {
+                    let err = settle_chunk(&s, &hash, bytes.len() as u64, true, "a").unwrap_err();
+                    match action {
+                        OpAction::Suspend => assert_eq!(err.0, StatusCode::FORBIDDEN, "{label}"),
+                        OpAction::LowerQuota => assert_eq!(err.0, StatusCode::INSUFFICIENT_STORAGE, "{label}"),
+                    }
+                }
+                Entry::HeadSettleFullPart => {
+                    let claim = s.claim_upload(&hash, "a").unwrap();
+                    let res =
+                        head_settle(&s, &hash, "a", bytes.len() as u64, "application/octet-stream", &part, true, claim);
+                    match action {
+                        OpAction::Suspend => assert_eq!(res.unwrap().status(), StatusCode::NOT_FOUND, "{label}"),
+                        OpAction::LowerQuota => {
+                            assert_eq!(res.unwrap_err().0, StatusCode::INSUFFICIENT_STORAGE, "{label}")
+                        }
+                    }
+                }
+            }
+            op_thread.join().unwrap();
+
+            // Verify NO grant landed for 'a'.
+            {
+                let conn = s.db.write(crate::metrics::Class::Other);
+                match entry {
+                    Entry::PutSettleProof => {
+                        let holders: i64 = conn
+                            .query_row(
+                                "SELECT count(*) FROM blob_holder WHERE hash = ?1 AND account_id = 'a' AND is_complete = 1",
+                                [&hash],
+                                |r| r.get(0),
+                            )
+                            .unwrap();
+                        assert_eq!(holders, 0, "{label}: operator policy won — no holder granted");
+                    }
+                    _ => {
+                        let blobs: i64 =
+                            conn.query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+                        assert_eq!(blobs, 0, "{label}: operator policy won — no blob granted");
+                    }
+                }
+            }
+
+            // When suspended, verify prepared bytes remain recoverable after resume on the CLI connection.
+            if matches!(action, OpAction::Suspend) {
+                {
+                    let conn2 = crate::db::open(&cfg.db_path()).unwrap();
+                    crate::accounts::resume(&conn2, "a", now + 1).unwrap();
+                }
+                match entry {
+                    Entry::ExpiryPostRename => {
+                        let conn = s.db.write(crate::metrics::Class::Other);
+                        expire_uploads(&conn, &cfg, now + 2, UPLOAD_TTL_MS, &open_set()).unwrap();
+                        let blobs: i64 = conn
+                            .query_row("SELECT count(*) FROM blob WHERE hash = ?1 AND is_complete = 1", [&hash], |r| {
+                                r.get(0)
+                            })
+                            .unwrap();
+                        assert_eq!(blobs, 1, "{label}: recovered after resume");
+                    }
+                    Entry::HeadPostRename | Entry::PutPostRename => {
+                        let HeadStep::Answer(r) = head_lookup(&s, &hash, &alice_headers()).unwrap() else {
+                            panic!("{label}: expected post-rename recovery on HEAD after resume");
+                        };
+                        assert_eq!(r.status(), StatusCode::OK, "{label}: recovered after resume");
+                    }
+                    Entry::PutSettleNew | Entry::PutSettleProof | Entry::HeadSettleFullPart => {
+                        assert!(part.exists(), "{label}: verified part kept across suspension");
+                        let resp = settle_chunk(&s, &hash, bytes.len() as u64, true, "a").unwrap();
+                        assert_eq!(resp.status(), StatusCode::CREATED, "{label}: settles cleanly after resume");
+                    }
+                }
+            }
             s.shutdown();
         }
     }
