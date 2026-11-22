@@ -65,12 +65,12 @@ object ProfilePresentation {
         else -> "Chosen people see this profile"
     }
 
-    /** Posts (notes and replies, not reposts), journal entries, and relationships this member keeps. */
-    fun counts(model: Model, memberId: String): Counts {
-        val own = model.posts.filter { memberId in it.authors && it.repostOf == null }
-        return Counts(own.count { it.kind != "entry" }, own.count { it.kind == "entry" },
+    /** What the Posts tab lists (it opens that tab; a subsystem's includes its direct members',
+     * D-441), this member's own journal entries, and the relationships they keep. */
+    fun counts(model: Model, memberId: String): Counts =
+        Counts(profilePosts(model, memberId, replies = false).size,
+            model.posts.count { memberId in it.authors && it.repostOf == null && it.kind == "entry" },
             model.relationships.count { it.fromMemberId == memberId })
-    }
 
     /** Author ids whose posts appear on [memberId]'s Posts and Replies tabs: [memberId] plus
      * active direct members when [memberId] is a subsystem (one level down only; D-092, D-441). */

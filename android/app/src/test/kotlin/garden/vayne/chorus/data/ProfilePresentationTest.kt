@@ -106,5 +106,9 @@ class ProfilePresentationTest {
         // Nested subsystem's own profile includes moss (its direct member)
         assertEquals(listOf("p5", "p3"), ProfilePresentation.profilePosts(model, "wren", replies = false).map { it.id })
         assertEquals(listOf("r4", "r3"), ProfilePresentation.profilePosts(model, "wren", replies = true).map { it.id })
+        // the header's post count is what the Posts tab lists (it opens that tab); entries stay own-only
+        assertEquals(ProfilePresentation.Counts(4, 0, 0), ProfilePresentation.counts(model, "garden"))
+        assertEquals(ProfilePresentation.Counts(2, 0, 0), ProfilePresentation.counts(model, "wren"))
+        assertEquals(ProfilePresentation.Counts(2, 1, 0), ProfilePresentation.counts(model, "kai"))
     }
 }

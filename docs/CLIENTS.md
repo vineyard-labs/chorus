@@ -99,7 +99,8 @@ android/
 
 - Members rows open the shared Journal profile with banner, overlapping avatar, rich bio,
   typed fields and existing posts/highlights/media/relationships (for an own subsystem member,
-  Posts and Replies also include its direct members' posts one level down, newest first; D-441).
+  Posts and Replies also include its direct members' posts one level down, newest first, and the
+  header's post count is what the Posts tab lists; D-441).
   Edit profile is explicit.
   Location and three website slots persist through existing typed fields, not local preferences.
   Saved opening baselines survive recreation and omit untouched fields from patches. Bio/chat
