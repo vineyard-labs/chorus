@@ -28,6 +28,14 @@ data class ReplyLaunch(
             val audience = ProfileAudience.replyAudience(own, ProfileAudience.parse(visibilityRaw), liveBuckets)
             return ReplyLaunch(postId, audience, if (own) null else accountId, if (own) null else handle)
         }
+
+        /** A thread's reply opener: our own post's exact audience, or the server's copy of the
+         * parent. Null while neither has loaded, so the reply can't start at a guessed audience
+         * without its "won't see this reply" line. */
+        fun forThread(postId: String, own: JournalPost?, remoteRoot: ThreadReply?, ownAccountId: String?,
+            liveBuckets: Set<String>): ReplyLaunch? =
+            own?.let { forOwn(it, liveBuckets) }
+                ?: remoteRoot?.let { forRemote(postId, it.visibilityRaw, it.accountId, it.handle, ownAccountId, liveBuckets) }
     }
 }
 

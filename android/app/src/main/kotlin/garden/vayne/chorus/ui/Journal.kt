@@ -891,14 +891,14 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
     val rootPost = model.posts.find { it.id == postId }
     val foreignRoot = remote?.root?.takeIf { rootPost == null }
     val liveBuckets = model.sharingBuckets.map { it.first }.toSet()
-    val replyLaunch = rootPost?.let { garden.vayne.chorus.data.ReplyLaunch.forOwn(it, liveBuckets) }
-        ?: foreignRoot?.let { garden.vayne.chorus.data.ReplyLaunch.forRemote(it.id, it.visibilityRaw, it.accountId, it.handle, chorus.device?.accountId, liveBuckets) }
-        ?: garden.vayne.chorus.data.ReplyLaunch(postId, garden.vayne.chorus.data.ProfileAudience.replyAudience(false, null, liveBuckets))
+    // null until the parent has loaded: the reply starts from its audience (D-440)
+    val replyLaunch = garden.vayne.chorus.data.ReplyLaunch.forThread(postId, rootPost, foreignRoot, chorus.device?.accountId, liveBuckets)
+    val startReply: () -> Unit = { replyLaunch?.let(onReply) }
     // a post from another account has no local row: describe it with what the server sent
     val focused = rootPost ?: foreignRoot?.let { PostThreads.foreignPost(it.id, "note", it.title, it.text, it.occurredAt, it.cw) }
     val open: (String) -> Unit = { id -> if (id != postId) onOpenPost?.invoke(id) }
     val sticky = rootPost?.kind == "entry"
-    @Composable fun actionRow(post: JournalPost) = JournalPostActions(post, model, chorus, onReply = { onReply(replyLaunch) }, onQuote = onQuote, large = true,
+    @Composable fun actionRow(post: JournalPost) = JournalPostActions(post, model, chorus, onReply = { startReply() }, onQuote = onQuote, large = true,
         reactions = reactions, foreign = rootPost == null, onReacted = { member ->
             remote = remote?.copy(reactions = PostReactions.toggle(remote?.reactions.orEmpty(), member.id, member.shownName))
         })
@@ -934,7 +934,7 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
                 }
             }
             if (rootPost != null) item(key = "root:$postId") {
-                JournalPostCard(rootPost, model, chorus, onReply = { onReply(replyLaunch) }, full = true, showActions = false,
+                JournalPostCard(rootPost, model, chorus, onReply = { startReply() }, full = true, showActions = false,
                     onOpenPost = onOpenPost, lineAbove = ancestors.isNotEmpty(), quoted = remote?.root?.quoted)
             } else if (foreignRoot != null) item(key = "root:$postId") {
                 ThreadReplyCard(foreignRoot, chorus, model, Reply.speaker(model)?.id, full = true, lineAbove = ancestors.isNotEmpty(),
@@ -1003,7 +1003,7 @@ internal fun JournalThread(chorus: Chorus, model: Model, postId: String, onClose
         HorizontalDivider(color = p.line)
         // a long read keeps comment, repost, like, save and share under the thumb (F6.12)
         if (sticky && focused != null) Box(Modifier.fillMaxWidth().background(p.surface).navigationBarsPadding()) { actionRow(focused) }
-        else JournalReplyBar(replyAuthor, replyAuthors, onPickAuthor) { onReply(replyLaunch) }
+        else JournalReplyBar(replyAuthor, replyAuthors, onPickAuthor, enabled = replyLaunch != null, onReply = startReply)
     }
 }
 
@@ -1058,7 +1058,7 @@ private fun DetailStat(count: Int, label: String, onClick: (() -> Unit)? = null)
 /** The pinned reply bar: who is replying (tap the chip to change), a rounded "Write your reply"
  * field and send. Both open the existing reply composer, where the audience is checked. */
 @Composable
-private fun JournalReplyBar(author: Member?, authors: List<Member>, onPick: ((String) -> Unit)?, onReply: () -> Unit) {
+private fun JournalReplyBar(author: Member?, authors: List<Member>, onPick: ((String) -> Unit)?, enabled: Boolean = true, onReply: () -> Unit) {
     val p = LocalChorusPalette.current
     var picking by remember { mutableStateOf(false) }
     val canPick = onPick != null && authors.size > 1
@@ -1076,10 +1076,13 @@ private fun JournalReplyBar(author: Member?, authors: List<Member>, onPick: ((St
             }
         }
         Box(Modifier.weight(1f).heightIn(min = 44.dp).clip(CircleShape).background(p.surface2)
-            .clickable(onClickLabel = "Write a reply", onClick = onReply).padding(horizontal = 16.dp), contentAlignment = Alignment.CenterStart) {
-            Text("Write your reply", color = p.ink3, style = MaterialTheme.typography.bodyMedium)
+            .clickable(enabled = enabled, onClickLabel = "Write a reply", onClick = onReply).padding(horizontal = 16.dp), contentAlignment = Alignment.CenterStart) {
+            // the parent post is still loading: its audience decides where the reply starts
+            Text(if (enabled) "Write your reply" else "The post hasn't loaded yet", color = p.ink3, style = MaterialTheme.typography.bodyMedium)
         }
-        IconButton(onClick = onReply, modifier = Modifier.size(48.dp)) { ChatIcon(R.drawable.ic_send, "Write a reply", p.accent) }
+        IconButton(onClick = onReply, enabled = enabled, modifier = Modifier.size(48.dp)) {
+            ChatIcon(R.drawable.ic_send, "Write a reply", if (enabled) p.accent else p.ink3)
+        }
     }
 }
 

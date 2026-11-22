@@ -126,7 +126,8 @@ android/
   review when a draft exists; new-entry/reply/quote launches ask before changing its context,
   preserving existing text and author choices. Replies start with the parent post's mapped audience
   and show a quiet note under the audience if the parent post's account cannot read it, using
-  already-known follows and local bucket assignments (D-440). Launches queue during posting. Unreadable metadata
+  already-known follows and local bucket assignments (D-440); a thread's reply bar stays inert until the
+  parent post has loaded, so a reply never starts at a guessed audience. Launches queue during posting. Unreadable metadata
   retains the exact original for recovery; missing file grants retain references and ask for
   reselection/removal, never silently omit a file. A durable chosen post ID is reconciled against
   persisted own-account create ops after cancellation/restart, including deleted posts. These
