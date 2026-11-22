@@ -18,7 +18,7 @@ use chorus_core::api;
 use chorus_core::op::{self, CATALOGUE};
 use chorus_core::seal::classes::{Created, KeyRule, OpParts, SERVER_READ_PREF_KEYS, SERVER_READ_PREF_PREFIXES};
 use chorus_core::seal::op::{check, finish, open, plan};
-use chorus_core::seal::{cipher, enc, envelope, pad};
+use chorus_core::seal::{ad, cipher, enc, envelope, pad};
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 
@@ -265,6 +265,29 @@ fn must_be_id(kind: &str, pattern: &str) -> bool {
     )
 }
 
+/// Paths §3.3 binds into a sealed value's AD in some table (`classes::bound_values_opt`). §3.4 lets
+/// a writer bind only `null`, a string, an integer in ±(2⁵³ − 1) or a list of strings there, and
+/// plan refuses anything else (laneB F6), so the round-trip property, which says every op a writer
+/// may seal comes back unchanged, draws those values from that domain. `every_accepted_plan_checks
+/// _and_opens` still puts arbitrary values there.
+fn is_bound_path(pattern: &str) -> bool {
+    const TOP: [&str; 8] =
+        ["channel_id", "authors", "attachments", "blob_hash", "thumb_blob_hash", "size", "avatar_blob", "banner_blob"];
+    if TOP.contains(&pattern) || pattern == "quote.message_id" {
+        return true;
+    }
+    ["quote.items.*.", "forward_snapshot.*."]
+        .iter()
+        .filter_map(|prefix| pattern.strip_prefix(prefix))
+        .any(|rest| ["message_id", "authors", "occurred_at"].contains(&rest))
+}
+
+/// A generated value as a bound value: kept when `ad::bound_text` (the judge plan uses) takes it,
+/// otherwise a string.
+fn bound_safe(value: Value) -> Value {
+    if ad::bound_text(&value).is_ok() { value } else { json!("b0") }
+}
+
 /// The keys a sealed path's coordinates cannot do without, so the generator always carries them.
 fn always_present(kind: &str) -> &'static [(&'static str, &'static str)] {
     match kind {
@@ -291,7 +314,13 @@ fn generic(kind: &str, picks: &[bool], vals: &[Value]) -> Value {
         if pattern.starts_with("query_ast") || pattern.ends_with(".*.id") || !picks[i % picks.len()] {
             continue;
         }
-        let value = if must_be_id(kind, pattern) { json!("e0") } else { canonical(&vals[i % vals.len()]) };
+        let value = if must_be_id(kind, pattern) {
+            json!("e0")
+        } else if is_bound_path(pattern) {
+            bound_safe(canonical(&vals[i % vals.len()]))
+        } else {
+            canonical(&vals[i % vals.len()])
+        };
         for concrete in concretes(pattern, &ids, picks) {
             insert(&mut payload, &concrete, value.clone());
         }

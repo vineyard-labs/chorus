@@ -522,11 +522,14 @@ mod tests {
         mixed["text"] = json!("plain");
         mixed["channel_id"] = sealed["text"].clone();
         let failures = open(parts("message.send", "space:s1", Some("msg1"), &mixed), None, resolve_all).unwrap_err();
+        // `entities` binds `channel_id`, and an object is no bound value (§3.4): refused as its AD is
+        // built, before any cipher (it failed later as open_failed when core bound the object's
+        // text, laneB F6)
         assert_eq!(
             failures,
             vec![
                 ("channel_id".into(), "bad_envelope"),
-                ("entities".into(), "open_failed"),
+                ("entities".into(), "bad_input"),
                 ("text".into(), "must_seal")
             ]
         );

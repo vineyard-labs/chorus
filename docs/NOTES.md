@@ -2271,6 +2271,15 @@ source change, and the complete Rust fixture runner passed.
   field is read, so both envelope parsers walk the whole value first (`boundary.ts`'s
   `wellFormedDeep`) and answer `bad_input` before the version, a length or an alphabet (laneB F6;
   vectors `f6_envelope_*_lone_surrogate`).
+- **Core had two judges of a bound value, and the one plan used judged nothing (laneB F6).**
+  `seal::ad::bound_text` refuses what §3.4 forbids a writer to bind (-0, a fraction, an exponent,
+  a larger integer, an object, a boolean, a list holding anything but strings), but `classes.rs` had
+  its own private `bound_text` that only wrote `canonical(value)`, and plan, check, open and
+  `seal_bound` all went through it: an `attachment.create` with `size: -0` planned and bound the
+  text `-0.0`, which a JavaScript reader re-serialising the op writes as `0` (an unopenable value).
+  `classes.rs` now asks `ad::bound_text`. A -0 at a plain path is still never judged (Rust plans it),
+  and the web's whole-op wrappers hand it to core as `-0` (`boundary.ts`'s `opText`). Vectors
+  `f6_op_plan_bound_negative_zero` (refused) and `f6_op_plan_plain_negative_zero` (planned).
 
 ### 2026-11-22: b2 and b3 integrated into lane E; one nesting limit again
 

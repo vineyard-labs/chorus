@@ -1483,18 +1483,27 @@ fn binding_payload<'a>(kind: &str, payload: &'a Value, created: Option<&'a Creat
 /// knows; planning without one would bind `null`, which no reader of the stamped op reproduces.
 fn bound_account(account_id: Option<&str>) -> Result<String, String> {
     match account_id {
-        Some(account) if !account.is_empty() => Ok(super::envelope::canonical(&Value::from(account))),
+        Some(account) if !account.is_empty() => judged(&Value::from(account), "account"),
         _ => Err("this op binds its account: the creating account is required and must not be empty".to_string()),
     }
 }
 
 /// A bound value as §3.3 asks for it: the plain value as JSON text in core's canonical form, and
 /// `null` when it is absent.
-fn bound_text(payload: &Value, key: &str) -> String {
+///
+/// The value is judged by [`ad::bound_text`], the one judge of what a bound value may hold (§3.4,
+/// D-305, D-443): `null`, a string, an integer in ±(2⁵³ − 1) or a list of strings. Anything else,
+/// -0 included, is refused rather than bound as the text this platform happens to write for it
+/// (`-0.0`, which a JavaScript reader re-serialising the op would write as `0`) (laneB F6, Opus 2).
+fn bound_text(payload: &Value, key: &str) -> Result<String, String> {
     match payload.get(key) {
-        None | Some(Value::Null) => "null".to_string(),
-        Some(value) => super::envelope::canonical(value),
+        None => Ok("null".to_string()),
+        Some(value) => judged(value, key),
     }
+}
+
+fn judged(value: &Value, name: &str) -> Result<String, String> {
+    super::ad::bound_text(value).map_err(|e| format!("the bound value {name}: {}", e.code()))
 }
 
 /// The index of an array whose elements are named by index (quotes and snapshots), from a path
@@ -1534,10 +1543,10 @@ pub fn bound_values_opt(
     match table {
         "message" => {
             for key in ["channel_id", "authors", "attachments"] {
-                bound.push((key.into(), bound_text(source, key)));
+                bound.push((key.into(), bound_text(source, key)?));
             }
             if path == "quote.text" || path == "quote.entities" {
-                bound.push(("quote.message_id".into(), bound_text(&source["quote"], "message_id")));
+                bound.push(("quote.message_id".into(), bound_text(&source["quote"], "message_id")?));
             } else if path.starts_with("quote.items.") {
                 let index = element_index(path, "quote.items").ok_or_else(|| format!("{path} names no quote item"))?;
                 let quote = &source["quote"];
@@ -1545,7 +1554,7 @@ pub fn bound_values_opt(
                     .get(index.parse::<usize>().unwrap_or(usize::MAX))
                     .ok_or_else(|| format!("{path} names no quote item"))?;
                 for key in ["message_id", "authors", "occurred_at"] {
-                    bound.push((format!("quote.items.{index}.{key}"), bound_text(item, key)));
+                    bound.push((format!("quote.items.{index}.{key}"), bound_text(item, key)?));
                 }
             } else if path.starts_with("forward_snapshot.") {
                 let index =
@@ -1554,34 +1563,34 @@ pub fn bound_values_opt(
                     .get(index.parse::<usize>().unwrap_or(usize::MAX))
                     .ok_or_else(|| format!("{path} names no snapshot"))?;
                 for key in ["message_id", "authors", "occurred_at"] {
-                    bound.push((format!("forward_snapshot.{index}.{key}"), bound_text(item, key)));
+                    bound.push((format!("forward_snapshot.{index}.{key}"), bound_text(item, key)?));
                 }
             }
         }
         "post" => {
             for key in ["authors", "attachments"] {
-                bound.push((key.into(), bound_text(source, key)));
+                bound.push((key.into(), bound_text(source, key)?));
             }
         }
         "attachment" => {
             for key in ["blob_hash", "thumb_blob_hash", "size"] {
-                bound.push((key.into(), bound_text(source, key)));
+                bound.push((key.into(), bound_text(source, key)?));
             }
         }
         // §3.3 binds the blob only for the key field that came with it: a name set in an op without
         // the avatar must not bind it, or a later avatar change (or the projected row's unchanged
         // hash) would make the name unopenable
         "member" => match path {
-            "avatar_key" => bound.push(("avatar_blob".into(), bound_text(source, "avatar_blob"))),
-            "banner_key" => bound.push(("banner_blob".into(), bound_text(source, "banner_blob"))),
+            "avatar_key" => bound.push(("avatar_blob".into(), bound_text(source, "avatar_blob")?)),
+            "banner_key" => bound.push(("banner_blob".into(), bound_text(source, "banner_blob")?)),
             _ => {}
         },
         "member_group" | "channel" => {
             if path == "avatar_key" {
-                bound.push(("avatar_blob".into(), bound_text(source, "avatar_blob")));
+                bound.push(("avatar_blob".into(), bound_text(source, "avatar_blob")?));
             }
         }
-        "card" => bound.push(("avatar_blob".into(), bound_text(source, "avatar_blob"))),
+        "card" => bound.push(("avatar_blob".into(), bound_text(source, "avatar_blob")?)),
         _ => {}
     }
     Ok(bound)
@@ -3189,6 +3198,27 @@ mod tests {
         let here = parts("pref.set", "account:acc", None, "acc", &plain_pref);
         assert!(coordinates(here, "value.sealed").is_err());
         assert!(coordinates(here, "value").is_ok());
+    }
+
+    /// §3.4: a bound value holds what a sealed one may, so every platform reproduces its text. The
+    /// table's values are judged by `ad::bound_text`, the one judge of a bound value (D-443): -0, a
+    /// fraction, an exponent, a larger integer, an object or a boolean is refused, never bound as the
+    /// text one platform writes for it (core wrote "-0.0" for -0) (laneB F6, Opus 2).
+    #[test]
+    fn bound_values_are_judged_as_the_ad_judges_them() {
+        let attachment = |size: Value| json!({"alt_text":"A note","blob_hash":"h1","thumb_blob_hash":"h2","size":size});
+        let ok = bound_values("attachment.create", Some("acc"), &attachment(json!(12)), "alt_text").unwrap();
+        assert_eq!(ok.last().unwrap(), &("size".to_string(), "12".to_string()));
+        for bad in ["-0", "-0.0", "1.5", "1e3", "9007199254740992", "true", r#"{"a":1}"#, "[1]", r#"[["a"]]"#] {
+            let size: Value = serde_json::from_str(bad).unwrap();
+            assert!(bound_values("attachment.create", Some("acc"), &attachment(size), "alt_text").is_err(), "{bad}");
+        }
+        // a list of strings is a bound value, and a list holding anything else is not
+        let message = |authors: Value| json!({"channel_id":"ch1","authors":authors,"attachments":null,"text":"hi"});
+        assert!(bound_values("message.send", Some("acc"), &message(json!(["m1"])), "text").is_ok());
+        assert!(bound_values("message.send", Some("acc"), &message(json!([1])), "text").is_err());
+        let item = json!({"text":"hi","quote":{"items":[{"message_id":"m9","authors":["m3"],"occurred_at":-0.0}]}});
+        assert!(bound_values("message.send", Some("acc"), &item, "quote.items.0.text").is_err());
     }
 
     /// §3.3's bound table, row by row, in its order.
