@@ -7,6 +7,7 @@
 // vectors `envelope_check_version_2p53`/`_2p64`/`_fraction` pin the same rule from the outside.
 
 import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { Inputs } from './boundary';
 import { open, parseEnvelope, seal, sealMulti } from './envelope';
 import { eciesUnwrapRaw, eciesWrapWithKey, generateExchangeKey } from './device';
 import { importExchangePublic } from './crypto';
@@ -263,4 +264,32 @@ describe('a fixed-length field is measured in UTF-8 bytes, as core measures it (
     expect(refusal(() => parseEnvelope({ ...k, n }))).toBe(code);
     expect(refusal(() => swParseEnvelope({ ...k, n }))).toBe(code);
   });
+});
+
+it("sealMulti clears its content-key copy when a later argument is refused (laneB F5, Astra 10)", async () => {
+  // sealMultiCanonical copied the content key before its cleanup scope began; the boundary copies
+  // every secret inside the try whose finally clears it, so a value refused after it leaves zeros
+  const key = await importSecret(new Uint8Array(32).fill(0x12));
+  const bytes = Inputs.prototype.bytes;
+  const copies: Uint8Array[] = [];
+  const spy = vi.spyOn(Inputs.prototype, 'bytes').mockImplementation(function (this: Inputs, value: unknown) {
+    const out = bytes.call(this, value);
+    copies.push(out);
+    return out;
+  });
+  try {
+    await expect(
+      sealMulti({
+        content: new Uint8Array(32).fill(0x70),
+        nonce: new Uint8Array(12).fill(0xa1),
+        ad: new Uint8Array([1]),
+        value: NaN,
+        audiences: [{ key, wrapNonce: new Uint8Array(12).fill(0xbb) }],
+      }),
+    ).rejects.toMatchObject({ code: 'bad_input' });
+  } finally {
+    spy.mockRestore();
+  }
+  expect(copies.some((c) => c.length === 32)).toBe(true);
+  for (const copy of copies) expect(copy.every((b) => b === 0)).toBe(true);
 });
