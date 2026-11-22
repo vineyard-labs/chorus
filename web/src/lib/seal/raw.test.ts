@@ -75,3 +75,24 @@ describe('raw adapters snapshot mutable inputs before importing keys', () => {
     await expect(opening).resolves.toBe('AQ');
   });
 });
+
+describe("the vector adapter's ephemeral point (laneB F6, Opus nit 6)", () => {
+  const vector = async () => {
+    const { readFileSync } = await import('node:fs');
+    const text = readFileSync(new URL('../../../../fixtures/crypto/ecies_root_to_device.json', import.meta.url), 'utf8');
+    return JSON.parse((JSON.parse(text) as { args: string[] }).args[0]) as Record<string, unknown> & {
+      ephemeral_jwk: Record<string, unknown>;
+    };
+  };
+
+  it.each([
+    ['x of 33 bytes', 'x', 33],
+    ['y of 33 bytes', 'y', 33],
+    ['x of 31 bytes', 'x', 31],
+    ['y of 31 bytes', 'y', 31],
+  ])('refuses a coordinate that is not 32 bytes (%s) as bad_point, never a RangeError or a shifted point', async (_name, coordinate, n) => {
+    const o = await vector();
+    o.ephemeral_jwk = { ...o.ephemeral_jwk, [coordinate]: b64(new Uint8Array(n).fill(7)) };
+    await expect(raw.eciesWrap(o as never)).rejects.toMatchObject({ name: 'SealError', code: 'bad_point' });
+  });
+});

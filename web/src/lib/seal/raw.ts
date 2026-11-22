@@ -309,15 +309,21 @@ export async function eciesUnwrap(input: EciesUnwrapInput): Promise<string> {
   }
 }
 
-/** A 65-byte point from a JWK's `x` and `y`; the vector's ephemeral key carries it. */
+/**
+ * A 65-byte point from a JWK's `x` and `y`; the vector's ephemeral key carries it. Each coordinate
+ * must be 32 bytes, `bad_point` otherwise: a longer one overran the point (a raw `RangeError`) and a
+ * shorter one left a zero byte, a different point (laneB F6, Opus nit 6).
+ */
 function pointOfJwk(jwk: { x?: unknown; y?: unknown } | undefined): Bytes {
   if (!jwk || typeof jwk !== 'object' || typeof jwk.x !== 'string' || typeof jwk.y !== 'string') {
     throw new SealError('bad_input');
   }
+  const [x, y] = [unb64(jwk.x), unb64(jwk.y)];
+  if (x.length !== 32 || y.length !== 32) throw new SealError('bad_point');
   const point = new Uint8Array(65);
   point[0] = 0x04;
-  point.set(unb64(jwk.x), 1);
-  point.set(unb64(jwk.y), 33);
+  point.set(x, 1);
+  point.set(y, 33);
   return point;
 }
 
