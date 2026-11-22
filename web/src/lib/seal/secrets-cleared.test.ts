@@ -6,6 +6,7 @@
 
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as raw from './raw';
 import { decodeRecoveryCode, recoveryCode } from './recovery-code';
 import {
   sealApprove,
@@ -68,6 +69,20 @@ describe('secrets made inside the module are cleared (lbf4 H3)', () => {
     const seen = await handed(() => sealSealSig(args('seal_sig.json') as never));
     expect(seen.length).toBeGreaterThan(0);
     for (const bytes of seen) expect(allZero(bytes)).toBe(true);
+  });
+
+  // the vector adapter decodes keys itself, so it clears them itself (laneB F5, Astra 1): b2's
+  // `useDecoded` scoped each decoded audience secret and PKCS#8, and the integration dropped it
+  it("the vector adapter's decoded audience secrets and ECIES private keys", async () => {
+    for (const [name, run] of [
+      ['sealMulti', () => raw.sealMulti(args('multi_envelope_seal_two.json') as never)],
+      ['eciesWrap', () => raw.eciesWrap(args('ecies_root_to_device.json') as never)],
+      ['eciesUnwrap', () => raw.eciesUnwrap(args('ecies_unwrap_ok.json') as never)],
+    ] as const) {
+      const seen = await handed(run);
+      expect(seen.length, name).toBeGreaterThan(0);
+      for (const bytes of seen) expect(allZero(bytes), name).toBe(true);
+    }
   });
 
   it("a recovery code's secret when its checksum fails", async () => {

@@ -126,15 +126,22 @@ export interface SealMultiInput {
 }
 
 export async function sealMulti(input: SealMultiInput): Promise<EnvelopeW> {
-  const content = key32(unb64(input.content_key));
+  // every buffer this adapter decodes is its own and is cleared, on success and on any refusal:
+  // the content key, each audience's secret once imported, and the rest (b2's `useDecoded`)
+  const decoded: Bytes[] = [];
+  const own = (bytes: Bytes): Bytes => {
+    decoded.push(bytes);
+    return bytes;
+  };
   try {
-    const nonce = nonce12(unb64(input.nonce));
-    const ad = unb64(input.ad);
-    const plain = canonicalBytes(input.value);
+    const content = key32(own(unb64(input.content_key)));
+    const nonce = nonce12(own(unb64(input.nonce)));
+    const ad = own(unb64(input.ad));
+    const plain = own(canonicalBytes(input.value));
     if (!Array.isArray(input.audiences)) throw new SealError('bad_input');
     const raw = input.audiences.map((audience) => {
       if (audience === null || typeof audience !== 'object') throw new SealError('bad_input');
-      return { secret: key32(unb64(audience.key)), wrapNonce: nonce12(unb64(audience.wrap_nonce)) };
+      return { secret: key32(own(unb64(audience.key))), wrapNonce: nonce12(own(unb64(audience.wrap_nonce))) };
     });
     const audiences = await Promise.all(raw.map(async ({ secret, wrapNonce }) => ({
       key: await importSecret(secret),
@@ -142,7 +149,7 @@ export async function sealMulti(input: SealMultiInput): Promise<EnvelopeW> {
     })));
     return await sealMultiCanonical(content, nonce, ad, plain, audiences);
   } finally {
-    content.fill(0);
+    clearBytes(...decoded);
   }
 }
 
@@ -249,7 +256,7 @@ export async function eciesWrap(input: EciesWrapInput): Promise<string> {
   const { ephemeral_pkcs8, ephemeral_jwk, recipient_spki, nonce, secret, what, to, context } = input;
   const jwk = ephemeral_jwk && { x: ephemeral_jwk.x, y: ephemeral_jwk.y };
   if (typeof ephemeral_pkcs8 !== 'string') throw new SealError('bad_input');
-  const privateKey = await importExchangePrivate(unb64(ephemeral_pkcs8));
+  const privateKey = await useDecoded(ephemeral_pkcs8, importExchangePrivate);
   const point = pointOfJwk(jwk);
   const recipient = await importExchangePublic(unb64(recipient_spki));
   const owned = {
@@ -269,10 +276,9 @@ export async function eciesWrap(input: EciesWrapInput): Promise<string> {
 /** Open an ECIES wrap with the vector's PKCS#8; `bad_point` for an `E` off the curve (§4.9). */
 export async function eciesUnwrap(input: EciesUnwrapInput): Promise<string> {
   const { private_pkcs8, public_point, wrapped, what, to, context } = input;
-  const privateKey =
-    public_point === undefined
-      ? await importExchangePrivateExtractable(unb64(private_pkcs8))
-      : await importExchangePrivate(unb64(private_pkcs8));
+  const privateKey = await useDecoded(
+    private_pkcs8, public_point === undefined ? importExchangePrivateExtractable : importExchangePrivate,
+  );
   const publicPoint = public_point === undefined ? await pointOfPrivate(privateKey) : unb64(public_point);
   // the raw form: a vector may carry a 32-byte key, which the app's public `eciesUnwrap` refuses
   const wrapContext = contextBytes(context);
