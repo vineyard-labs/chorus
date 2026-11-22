@@ -254,8 +254,13 @@ fn push_percent_encoded_byte(out: &mut String, byte: u8) {
 /// Build an immutable read-only SQLite `file:` URI from native Unix pathname bytes.
 /// Backslashes are preserved as literal filename bytes (`%5C`) and non-UTF-8 bytes are
 /// percent-encoded directly so SQLite opens the exact path that was hashed.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(test)]
 fn unix_immutable_sqlite_uri(raw: &[u8]) -> Option<String> {
+    unix_sqlite_uri(raw, "mode=ro&immutable=1")
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn unix_sqlite_uri(raw: &[u8], query: &str) -> Option<String> {
     if raw.is_empty() || raw.contains(&0) {
         return None;
     }
@@ -269,26 +274,33 @@ fn unix_immutable_sqlite_uri(raw: &[u8]) -> Option<String> {
             push_percent_encoded_byte(&mut uri, byte);
         }
     }
-    uri.push_str("?mode=ro&immutable=1");
+    uri.push('?');
+    uri.push_str(query);
     Some(uri)
 }
 
 /// Build an immutable read-only SQLite `file:` URI from a Windows path string, applying
 /// drive-letter, UNC, verbatim-prefix, and backslash-separator normalization only for Windows.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 fn windows_immutable_sqlite_uri(raw: &str) -> Option<String> {
+    windows_sqlite_uri(raw, "mode=ro&immutable=1")
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_sqlite_uri(raw: &str, query: &str) -> Option<String> {
     if raw.is_empty() || raw.contains('\0') {
         return None;
     }
     let mut normalized = raw.replace('\\', "/");
+    // A share is an empty authority and the path `//server/share/...`: SQLite refuses any URI
+    // authority other than `localhost`, and Windows opens `//server/share` as the UNC path.
     let prefix = if let Some(rest) = normalized.strip_prefix("//?/UNC/") {
-        normalized = rest.to_string();
+        normalized = format!("//{rest}");
         "file://"
     } else if let Some(rest) = normalized.strip_prefix("//?/") {
         normalized = rest.to_string();
         "file:///"
-    } else if let Some(rest) = normalized.strip_prefix("//") {
-        normalized = rest.to_string();
+    } else if normalized.starts_with("//") {
         "file://"
     } else if normalized.as_bytes().get(1) == Some(&b':')
         && normalized.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
@@ -310,29 +322,34 @@ fn windows_immutable_sqlite_uri(raw: &str) -> Option<String> {
             other => uri.push(other),
         }
     }
-    uri.push_str("?mode=ro&immutable=1");
+    uri.push('?');
+    uri.push_str(query);
     Some(uri)
+}
+
+/// A SQLite `file:` URI for `path` with `query`, built from the native path without loss (raw
+/// bytes on Unix; on Windows a path that is not valid Unicode is refused, never altered).
+fn sqlite_uri(path: &Path, query: &str) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        unix_sqlite_uri(path.as_os_str().as_bytes(), query)
+    }
+    #[cfg(windows)]
+    {
+        windows_sqlite_uri(path.to_str()?, query)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        unix_sqlite_uri(path.to_str()?.as_bytes(), query)
+    }
 }
 
 /// Open a standalone snapshot database strictly read-only without creating `-wal` or `-shm`
 /// sidecar files beside it (even when the copied database header still records WAL mode).
 pub(crate) fn open_immutable_readonly(path: &Path) -> rusqlite::Result<Connection> {
-    #[cfg(unix)]
-    let uri = {
-        use std::os::unix::ffi::OsStrExt;
-        unix_immutable_sqlite_uri(path.as_os_str().as_bytes())
-            .ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?
-    };
-    #[cfg(windows)]
-    let uri = {
-        let raw = path.to_str().ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
-        windows_immutable_sqlite_uri(raw).ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?
-    };
-    #[cfg(not(any(unix, windows)))]
-    let uri = {
-        let raw = path.to_str().ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
-        unix_immutable_sqlite_uri(raw.as_bytes()).ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?
-    };
+    let uri =
+        sqlite_uri(path, "mode=ro&immutable=1").ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
     Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
 }
 
@@ -425,7 +442,10 @@ fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
         drop(source);
         let mut rebuilt = db::open(&verify)?;
         project::rebuild(&mut rebuilt)?;
-        rebuilt.execute("ATTACH DATABASE ?1 AS source", [database.to_string_lossy().as_ref()])?;
+        // A URI from the native path, never a lossy string (which would name another file under a
+        // non-UTF-8 parent); read-only but not immutable, so the staged copy's WAL stays visible.
+        let source_uri = sqlite_uri(database, "mode=ro").context("the staged database has no SQLite name")?;
+        rebuilt.execute("ATTACH DATABASE ?1 AS source", [source_uri])?;
         for table in project::DERIVED {
             // What a rebuild must reproduce exactly. Daily totals cut open intervals at "now" and
             // review cards stamp when they were made, so those depend on when they ran; the read
@@ -1095,9 +1115,15 @@ mod tests {
             windows_immutable_sqlite_uri(r"\\?\C:\dir#1\a%2\chorus.db").unwrap(),
             "file:///C:/dir%231/a%252/chorus.db?mode=ro&immutable=1"
         );
+        // UNC: an empty authority and the share as a path. SQLite (built without
+        // SQLITE_ALLOW_URI_AUTHORITY) refuses any authority other than `localhost`.
         assert_eq!(
             windows_immutable_sqlite_uri(r"\\?\UNC\server\share\chorus.db").unwrap(),
-            "file://server/share/chorus.db?mode=ro&immutable=1"
+            "file:////server/share/chorus.db?mode=ro&immutable=1"
+        );
+        assert_eq!(
+            windows_immutable_sqlite_uri(r"\\server\share\chorus.db").unwrap(),
+            "file:////server/share/chorus.db?mode=ro&immutable=1"
         );
 
         // Live filesystem check with special URI characters (# and %) in the parent directory.
@@ -1118,6 +1144,47 @@ mod tests {
         };
         fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         assert_eq!(verify_snapshot(&snapshot).unwrap(), 0);
+    }
+
+    /// SQLite must accept the share form the URI builder emits for a UNC path: a URI authority is
+    /// refused outright ("invalid uri authority"), so the open has to get as far as the file system.
+    #[cfg(windows)]
+    #[test]
+    fn sqlite_opens_the_uri_built_for_a_windows_share() {
+        let absent = Path::new(r"\\localhost\chorus-absent-share-7c1e\chorus.db");
+        let error = open_immutable_readonly(absent).unwrap_err().to_string();
+        assert!(!error.contains("authority"), "SQLite refused the URI itself: {error}");
+
+        // Through the administrative share, when this account can reach it, the open succeeds.
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::private_fs::Tree(target.join(format!("backup-unc-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+        let database = root.0.join("chorus.db");
+        Connection::open(&database).unwrap().execute_batch("CREATE TABLE t (x)").unwrap();
+        let local = database.canonicalize().unwrap();
+        let local = local.to_str().unwrap().trim_start_matches(r"\\?\");
+        let share = format!(r"\\localhost\{}${}", &local[..1], &local[2..]);
+        if fs::metadata(&share).is_ok() {
+            let conn = open_immutable_readonly(Path::new(&share)).unwrap();
+            assert_eq!(conn.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        }
+    }
+
+    /// The rebuild check attaches the staged database by a lossless path: a lossy one would point
+    /// SQLite at a different (new, empty) file under a non-UTF-8 destination parent.
+    #[cfg(unix)]
+    #[test]
+    fn unix_restore_under_a_non_utf8_destination_parent() {
+        use std::os::unix::ffi::OsStrExt;
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::private_fs::Tree(target.join(format!("backup-non-utf8-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+        let (_cfg, snapshot) = snapshot_with_one_attachment(&root.0);
+        let parent = root.0.join(std::ffi::OsStr::from_bytes(b"restore-\xff-parent"));
+        fs::create_dir(&parent).unwrap();
+        let into = parent.join("restored");
+        restore(&snapshot, &into).unwrap();
+        assert_eq!(verify_snapshot_in(&into).unwrap(), 1);
     }
 
     #[cfg(unix)]
