@@ -305,6 +305,11 @@ function jsonRecordSlots(valid: Record<string, unknown>, base: Path = [0], optio
     if (ignored.includes(key)) continue;
     const opt = optional.includes(key) || value === null;
     const path = [...base, key];
+    // a sealed value is any JSON value, whatever the vector's happens to be
+    if (key === 'value') {
+      slots.push({ path, kind: 'json' });
+      continue;
+    }
     if (typeof value === 'string') slots.push({ path, kind: opt ? 'optText' : 'text' });
     else if (typeof value === 'number') slots.push({ path, kind: 'number' });
     else if (typeof value === 'boolean') slots.push({ path, kind: 'bool' });
@@ -656,7 +661,7 @@ const ALL_MODULES: [string, Record<string, unknown>, typeof SealError | typeof s
   ['sw', sw as Record<string, unknown>, sw.SwError],
 ];
 /** The modules moved onto the boundary so far; the rest follow one commit each (laneB F5). */
-const MOVED = new Set(['envelope', 'device', 'layout', 'page']);
+const MOVED = new Set(['envelope', 'device', 'layout', 'page', 'raw']);
 const MODULES = ALL_MODULES.filter(([name]) => MOVED.has(name));
 
 /** Every function a module exports, with the functions of an exported object of functions. */
