@@ -22,12 +22,28 @@ export function memberSubsystems(p: Projection, accountId: string): Map<string, 
   return out;
 }
 
+/** The one answer to "who is directly inside this member" (D-092, D-443), bound once per projection:
+ * the active members of the live subsystem group the member is linked to, never the member
+ * themselves. Every caller (fronts, chats, profiles, the Members screens) asks here. */
+export function subsystemParts(p: Projection, accountId: string): (memberId: string) => string[] {
+  const links = memberSubsystems(p, accountId);
+  const subsystems = new Set(groups(p).filter((g) => g.kind === 'subsystem').map((g) => g.id));
+  const active = new Set(members(p).filter((m) => !m.deleted && !m.archived).map((m) => m.id));
+  const inGroup = membership(p);
+  return (memberId) => {
+    const g = links.get(memberId);
+    if (!g || !subsystems.has(g)) return [];
+    return [...(inGroup.get(g) ?? [])].filter((id) => id !== memberId && active.has(id));
+  };
+}
+
 export interface Entry { subject_type: string; subject_id: string; level: string; is_primary: boolean }
 
 /** [entries] plus everyone inside a fronting subsystem, recursively, at its layer and never primary;
  * an explicit entry wins. `via` names the subsystem that brought each added member in. */
 export function expandFront<T extends Entry>(p: Projection, accountId: string, entries: T[]): { entries: Entry[]; via: Map<string, string> } {
   const links = memberSubsystems(p, accountId);
+  const parts = subsystemParts(p, accountId);
   const subsystems = new Map(groups(p).filter((g) => g.kind === 'subsystem').map((g) => [g.id, g]));
   const inGroup = membership(p);
   const people = new Map(members(p).filter((m) => !m.deleted && !m.archived).map((m) => [m.id, m]));
@@ -55,11 +71,10 @@ export function expandFront<T extends Entry>(p: Projection, accountId: string, e
     let name: string | undefined;
     let inside: string[] = [];
     if (e.subject_type === 'member') {
-      const g = links.get(e.subject_id);
-      if (g && subsystems.has(g) && people.has(e.subject_id)) {
-        const m = people.get(e.subject_id)!;
+      const m = people.get(e.subject_id);
+      if (m) {
         name = m.display_name ?? m.name;
-        inside = (inGroup.get(g) ? [...inGroup.get(g)!] : []).filter((id) => id !== e.subject_id && people.has(id));
+        inside = parts(e.subject_id);
       }
     } else if (e.subject_type === 'group' && subsystems.has(e.subject_id) && !seenGroups.has(e.subject_id)) {
       seenGroups.add(e.subject_id);
@@ -80,13 +95,7 @@ export function expandFront<T extends Entry>(p: Projection, accountId: string, e
 
 /** Active members directly inside [memberId] (one level down, never themselves; D-092, D-441). */
 export function directParts(p: Projection, accountId: string, memberId: string): Set<string> {
-  const groupId = memberSubsystems(p, accountId).get(memberId);
-  if (!groupId) return new Set();
-  if (!groups(p).some((g) => g.id === groupId && g.kind === 'subsystem')) return new Set();
-  const active = new Set(members(p).filter((m) => !m.deleted && !m.archived).map((m) => m.id));
-  const out = new Set<string>();
-  for (const id of membership(p).get(groupId) ?? []) if (id !== memberId && active.has(id)) out.add(id);
-  return out;
+  return new Set(subsystemParts(p, accountId)(memberId));
 }
 
 /** Author ids whose posts appear on [memberId]'s Posts and Replies tabs (D-441): [memberId] plus
@@ -98,18 +107,10 @@ export function profilePostAuthors(p: Projection, accountId: string, memberId: s
 /** D-110 chat membership, bound once per projection. Follow member links downward only;
  * ordinary nested groups do not include people unless their member is explicitly inside. */
 export function chatMembers(p: Projection, accountId: string): (ids: string[]) => string[] {
-  const links = memberSubsystems(p, accountId);
-  const subsystems = new Set(groups(p).filter(g => g.kind === 'subsystem').map(g => g.id));
-  const active = new Set(members(p).filter(m => !m.deleted && !m.archived).map(m => m.id));
-  const inGroup = membership(p);
+  const parts = subsystemParts(p, accountId);
   return ids => {
     const out = new Set(ids);
-    for (const id of out) {
-      const group = links.get(id);
-      if (group && subsystems.has(group)) for (const part of inGroup.get(group) ?? []) {
-        if (active.has(part)) out.add(part);
-      }
-    }
+    for (const id of out) for (const part of parts(id)) out.add(part);
     return [...out];
   };
 }

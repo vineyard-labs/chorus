@@ -6,7 +6,7 @@
   import Button from './kit/Button.svelte';
   import { fuzzy, groupPath, groups, membership, type MemberRow } from '../data';
   import { sync, type Projection } from '../sync/client';
-  import { candidates, groupLine, groupMembers, membershipOp, subsystemOf } from '../member-directory';
+  import { candidates, groupLine, groupMembers, membershipOp, partsOf, subsystemOf } from '../member-directory';
   import { memberSubsystems } from '../subsystems';
   import GroupTile from './GroupTile.svelte';
   import Icon from './Icon.svelte';
@@ -38,7 +38,7 @@
   const shown = $derived(query.trim() ? all.filter((c) => fuzzy(query, `${c.member.name} ${c.member.display_name ?? ''}`) !== null) : all);
 </script>
 
-<Sheet title={group ? `Inside ${name}` : `Make ${name} a subsystem`} subtitle={group ? groupLine(groupMembers(projection, group.id).length, undefined) : null} {onclose} {layer}>
+<Sheet title={group ? `Inside ${name}` : `Make ${name} a subsystem`} subtitle={group ? groupLine(partsOf(projection, account, member.id).length, undefined) : null} {onclose} {layer}>
   {#if !group}
     {#if existing.length}
       <SectionLabel label="Existing" />
