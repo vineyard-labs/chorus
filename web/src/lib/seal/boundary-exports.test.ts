@@ -14,6 +14,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { loadCore } from '../core';
+import { utf8Length, wellFormed } from './boundary';
 import { b64, utf8 } from './bytes';
 import { SealError } from './errors';
 import * as device from './device';
@@ -772,4 +773,19 @@ describe('every export of the seal modules reads its input through the boundary 
       });
     }
   }
+});
+
+describe('utf8Length counts what core counts (laneB F5, Astra 5)', () => {
+  it.each([
+    ['', 0],
+    ['A', 1],
+    ['é', 2],
+    ['€', 3],
+    ['\u{1F600}', 4],
+    ['\uD800é', 5], // a lone high surrogate (3, as WTF-8 would) and "é" (2): never a pair (it was 4)
+    ['\uDC00', 3],
+  ])('%j is %i bytes', (text, n) => {
+    expect(utf8Length(text)).toBe(n);
+    if (wellFormed(text)) expect(utf8Length(text)).toBe(new TextEncoder().encode(text).length);
+  });
 });

@@ -74,14 +74,16 @@ export function utf8Length(text: string): number {
     const unit = text.charCodeAt(i);
     if (unit < 0x80) n += 1;
     else if (unit < 0x800) n += 2;
-    else if (unit >= 0xd800 && unit <= 0xdbff && i + 1 < text.length) {
-      // a surrogate pair is one code point past U+FFFF: four bytes (a lone one never gets here)
+    else if (unit >= 0xd800 && unit <= 0xdbff && isLow(text.charCodeAt(i + 1))) {
+      // a surrogate pair is one code point past U+FFFF: four bytes
       n += 4;
       i++;
-    } else n += 3;
+    } else n += 3; // the rest of the BMP; a lone surrogate (no UTF-8 at all) counts as its 3
   }
   return n;
 }
+
+const isLow = (unit: number): boolean => unit >= 0xdc00 && unit <= 0xdfff;
 
 /** The intrinsic length of an attached `Uint8Array` from any realm; `undefined` for anything else. */
 export function attachedLength(value: unknown): number | undefined {
