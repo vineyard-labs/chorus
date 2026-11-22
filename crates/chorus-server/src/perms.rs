@@ -121,21 +121,20 @@ fn one_sql(account: &str, channel: &str, perm: &str) -> String {
 
 /// SQL: the channel whose permissions the channel (an SQL expression) has. A channel that is not
 /// a thread has its own; a thread has its root channel's, however deeply it is nested (D3 r5
-/// Astra 3: following one parent gave a thread under a thread the first thread's own row, losing
-/// the root's overrides). Every hop stays in the thread's space. A chain that never reaches a
-/// non-thread channel (a parent message that is gone, one in another space, a cycle, or deeper
-/// than 32) has no root: NULL, so the permission is refused, as a thread whose parent hasn't
-/// arrived is already hidden (`visibility::visible_channel_sql`).
-fn root_sql(channel: &str) -> String {
+/// Astra 3, D3 r7 Group B / Astra 10: `UNION` deduplicates by channel identity so cycles stop
+/// cleanly with no depth cap dropping valid chains). Every hop stays in the thread's space. A
+/// chain that never reaches a non-thread channel (a parent message that is gone, one in another
+/// space, or a cycle) has no root: NULL, so the permission is refused.
+pub(crate) fn root_sql(channel: &str) -> String {
     format!(
         "(SELECT CASE WHEN coalesce(perm_k.kind, 'text') <> 'thread' THEN perm_k.id ELSE (
-            WITH RECURSIVE perm_up(id, kind, parent, space, depth) AS (
-              SELECT perm_k.id, 'thread', perm_k.parent_message_id, perm_k.space_id, 0
-              UNION ALL
-              SELECT perm_n.id, coalesce(perm_n.kind, 'text'), perm_n.parent_message_id, perm_n.space_id, perm_up.depth + 1
+            WITH RECURSIVE perm_up(id, kind, parent, space) AS (
+              SELECT perm_k.id, 'thread', perm_k.parent_message_id, perm_k.space_id
+              UNION
+              SELECT perm_n.id, coalesce(perm_n.kind, 'text'), perm_n.parent_message_id, perm_n.space_id
               FROM perm_up JOIN message perm_m ON perm_m.id = perm_up.parent
                 JOIN channel perm_n ON perm_n.id = perm_m.channel_id
-              WHERE perm_up.kind = 'thread' AND perm_n.space_id = perm_up.space AND perm_up.depth < 32)
+              WHERE perm_up.kind = 'thread' AND perm_n.space_id = perm_up.space)
             SELECT perm_up.id FROM perm_up WHERE perm_up.kind <> 'thread' LIMIT 1) END
           FROM channel perm_k WHERE perm_k.id = {channel})"
     )
@@ -810,13 +809,8 @@ fn foreign_space(conn: &Connection, o: &Op, space: &str) -> anyhow::Result<Optio
     let p = &o.payload;
     let k = o.kind.as_str();
     let channel_space = |id: &str| -> rusqlite::Result<Option<String>> {
-        conn.prepare_cached(
-            "SELECT c.space_id FROM channel c WHERE c.id = coalesce((SELECT pm.channel_id FROM channel t
-               JOIN message pm ON pm.id = t.parent_message_id WHERE t.id = ?1 AND t.kind = 'thread'), ?1)",
-        )?
-        .query_row([id], |r| r.get(0))
-        .optional()
-        .map(Option::flatten)
+        let sql = format!("SELECT c.space_id FROM channel c WHERE c.id = coalesce({}, ?1)", root_sql("?1"));
+        conn.prepare_cached(&sql)?.query_row([id], |r| r.get(0)).optional().map(Option::flatten)
     };
     let message_space = |id: &str| -> rusqlite::Result<Option<String>> {
         match message_channel(conn, id)? {

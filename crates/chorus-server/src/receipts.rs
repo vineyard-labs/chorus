@@ -114,16 +114,13 @@ pub fn reads(conn: &Connection, p: &Principal, channel: &str) -> Result<Option<V
     if !p.allows("read:messages") {
         return Err(DataError::Scope("read:messages"));
     }
-    let viewable = crate::perms::can(conn, &p.account_id, channel, "view")?
-        && conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM channel c JOIN space s ON s.id=c.space_id
-                 JOIN scope_access sa ON sa.account_id=?2 AND sa.scope='space:'||s.id
-                 WHERE c.id=?1 AND c.deleted_at IS NULL AND s.deleted_at IS NULL)",
-                params![channel, p.account_id],
-                |r| r.get::<_, bool>(0),
-            )
-            .unwrap_or(false);
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM channel c JOIN space s ON s.id=c.space_id
+         JOIN scope_access sa ON sa.account_id=?2 AND sa.scope='space:'||s.id
+         WHERE c.id=?1 AND c.deleted_at IS NULL AND s.deleted_at IS NULL AND {})",
+        crate::visibility::visible_channel_sql("?2"),
+    );
+    let viewable = conn.prepare_cached(&sql)?.query_row(params![channel, p.account_id], |r| r.get::<_, bool>(0)).unwrap_or(false);
     if !viewable {
         return Ok(None);
     }

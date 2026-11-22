@@ -10,7 +10,7 @@ use chorus_core::id::new_id;
 use chorus_core::op::Op;
 use chorus_core::sync::Digest;
 use chorus_core::time::{ClockSample, TimeSource};
-use chorus_server::{digests, ingest, oplog, perms, reconcile, visibility};
+use chorus_server::{api_data::Principal, digests, ingest, messages, oplog, perms, receipts, reconcile, search_view, visibility};
 use common::identity::{NOW, World};
 use serde_json::{Value, json};
 
@@ -260,4 +260,240 @@ fn group_a_op_subject_matrix() {
     assert_eq!(visibility::visible_digest(&w.c, &bob, &scope).unwrap(), expected_control);
     assert_eq!(digests::digest_in(&w.c, &bob, &scope, None).unwrap(), expected_control);
     let _ = (NOW, pat, new_id);
+}
+
+/// Group B: ONE cycle-safe, unbounded-depth same-space ancestor walk applies channel `view`,
+/// message audience (asides), and join history (D-133) at EVERY ancestor across sync, digests,
+/// REST reads, related writes, notifications, polls, receipts, and search. Valid chains > 32 hops
+/// remain accessible; cycles and cross-space hops fail closed.
+#[test]
+fn group_b_ancestor_walk_matrix() {
+    let poll_def =
+        json!({"question": "Deep?", "multiple": false, "options": [{"id": "a", "text": "Yes"}, {"id": "b", "text": "No"}]});
+
+    for case in [
+        "private_aside_ancestor",
+        "prejoin_history_ancestor",
+        "root_view_denied",
+        "cycle_chain",
+        "cross_space_parent",
+        "public_control",
+    ] {
+        let mut w = World::new();
+        let alice = w.account("system", "alice");
+        let bob = w.account("person", "bob");
+        let kai = w.member(&alice, "Kai");
+        let pat = w.member(&bob, "Pat");
+        let space = w.space(&alice, "shared", "Shared");
+        let scope = format!("space:{space}");
+        let root = w.channel(&alice, &space, "text", "root", json!({}));
+
+        if case == "prejoin_history_ancestor" {
+            // Deny `history` on the space BEFORE Bob joins.
+            w.op(
+                &alice,
+                "space.set_permission",
+                &scope,
+                &space,
+                json!({"target_type": "role", "target_id": "everyone", "allow": [], "deny": ["history"]}),
+            );
+        } else {
+            w.join(&alice, &space, &bob);
+        }
+
+        // M0 -> T1 -> M1 -> T2 -> M2 -> T3 -> M3 (3 nested threads deep)
+        let m0_extra = if case == "private_aside_ancestor" {
+            json!({"visibility": {"mode": "system_only"}})
+        } else {
+            json!({})
+        };
+        let t0 = w.at();
+        let m0 = w.say_at(&alice, &space, &root, &[&kai], "m0 root", t0, m0_extra);
+        let t1 = w.channel(&alice, &space, "thread", "t1", json!({"parent_message_id": m0}));
+
+        if case == "prejoin_history_ancestor" {
+            // Bob joins AFTER M0 and T1 exist, BEFORE M1..M3 are sent.
+            w.join(&alice, &space, &bob);
+        }
+
+        let m1 = w.say(&alice, &space, &t1, &[&kai], "m1 public");
+        let t2 = w.channel(&alice, &space, "thread", "t2", json!({"parent_message_id": m1}));
+        let m2 = w.say(&alice, &space, &t2, &[&kai], "m2 public");
+        let t3_op = {
+            let id = w.id();
+            w.op(&alice, "channel.create", &scope, &id, json!({"space_id": space, "kind": "thread", "name": "t3", "parent_message_id": m2}))
+        };
+        let t3 = t3_op.entity().unwrap().to_string();
+
+        if case == "root_view_denied" {
+            w.op(
+                &alice,
+                "channel.set_permission",
+                &scope,
+                &root,
+                json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["view"]}),
+            );
+        }
+
+        // M3 in T3 mentions Bob and carries a poll so notifications & polls are exercised too.
+        let m3_id = w.id();
+        let m3_text = format!("@bob deep check");
+        let m3_op = w.op(
+            &alice,
+            "message.send",
+            &scope,
+            &m3_id,
+            json!({
+                "channel_id": t3,
+                "authors": [kai],
+                "text": m3_text,
+                "entities": [{"type": "mention", "offset": 0, "length": 4, "target_type": "account", "target_id": bob}],
+                "poll": poll_def,
+            }),
+        );
+        let m3_edit = w.op(
+            &alice,
+            "message.edit",
+            &scope,
+            &m3_id,
+            json!({"message_id": m3_id, "text": "@bob deep edited", "entities": []}),
+        );
+
+        if case == "cycle_chain" {
+            w.c.execute("UPDATE channel SET parent_message_id = ?2 WHERE id = ?1", [&t1, &m3_id]).unwrap();
+            digests::clear(&w.c).unwrap();
+        } else if case == "cross_space_parent" {
+            let other = w.space(&alice, "shared", "Other");
+            let other_room = w.channel(&alice, &other, "text", "other", json!({}));
+            let other_msg = w.say(&alice, &other, &other_room, &[&kai], "foreign");
+            w.c.execute("UPDATE channel SET parent_message_id = ?2 WHERE id = ?1", [&t1, &other_msg]).unwrap();
+            digests::clear(&w.c).unwrap();
+        }
+
+        let expect = case == "public_control";
+
+        // 1. Sync visibility
+        assert_eq!(
+            visibility::op_visible_to(&w.c, &bob, &m3_op).unwrap(),
+            expect,
+            "{case}: sync visibility of M3 send"
+        );
+        assert_eq!(
+            visibility::op_visible_to(&w.c, &bob, &m3_edit).unwrap(),
+            expect,
+            "{case}: sync visibility of M3 edit"
+        );
+        assert_eq!(
+            visibility::op_visible_to(&w.c, &bob, &t3_op).unwrap(),
+            expect,
+            "{case}: sync visibility of T3 channel.create"
+        );
+
+        // 2. Both digest paths agree and match visibility
+        let ref_digest = visibility::visible_digest(&w.c, &bob, &scope).unwrap();
+        let cached_digest = digests::digest_in(&w.c, &bob, &scope, None).unwrap();
+        assert_eq!(cached_digest, ref_digest, "{case}: cached digest matches reference");
+
+        // 3. REST reads: channels, list, one, revisions
+        let bob_p = Principal::owner(&bob);
+        let chs = messages::channels(&w.c, &bob_p, &space).unwrap().unwrap();
+        let has_t3 = chs["items"].as_array().unwrap().iter().any(|c| c["id"] == t3);
+        assert_eq!(has_t3, expect, "{case}: GET /spaces/{{id}}/channels lists T3");
+        let list = messages::list(&w.c, &bob_p, &t3, &messages::Page::default()).unwrap();
+        assert_eq!(list.is_some(), expect, "{case}: GET /channels/{{T3}}/messages");
+        let one = messages::one(&w.c, &bob_p, &m3_id).unwrap();
+        assert_eq!(one.is_some(), expect, "{case}: GET /messages/{{M3}}");
+        let revs = messages::revisions(&w.c, &bob_p, &m3_id).unwrap();
+        assert_eq!(revs.is_some(), expect, "{case}: GET /messages/{{M3}}/revisions");
+
+        // 4. Related writes (send in T3, react to M3, new thread under M3)
+        let t = w.at();
+        let send_t3 = make_op(w.id(), "message.send", &scope, Some(&w.id()), t, 30, json!({"channel_id": t3, "authors": [pat], "text": "reply"}));
+        let react_m3 = make_op(w.id(), "reaction.add", &scope, Some(&m3_id), t, 31, json!({"target_type": "message", "target_id": m3_id, "member_id": pat, "emoji": "heart"}));
+        let thread_m3 = make_op(w.id(), "channel.create", &scope, Some(&w.id()), t, 32, json!({"space_id": space, "kind": "thread", "name": "t4", "parent_message_id": m3_id}));
+        if case != "root_view_denied" {
+            // Note: `related_write_allowed` checks aside/history/cycle/cross-space ancestry;
+            // `root_view_denied` is enforced by `perms::write_denied`.
+            assert_eq!(visibility::related_write_allowed(&w.c, &bob, &send_t3).unwrap(), expect, "{case}: related_write send");
+            assert_eq!(visibility::related_write_allowed(&w.c, &bob, &react_m3).unwrap(), expect, "{case}: related_write react");
+            assert_eq!(visibility::related_write_allowed(&w.c, &bob, &thread_m3).unwrap(), expect, "{case}: related_write thread");
+        }
+        // Through ingest, ALL hidden cases refuse Bob's send in T3.
+        if !expect {
+            let (ack, accepted) = ingest::accept(&w.c, &session(&bob, t), send_t3, t, false).unwrap();
+            assert!(accepted.is_none(), "{case}: ingest must refuse Bob sending into T3: {ack:?}");
+        }
+
+        // 5. Notifications queued for Bob on M3 (skipped for post-send DB corruption cases)
+        if !matches!(case, "cycle_chain" | "cross_space_parent") {
+            let queued: i64 = w.c.query_row(
+                "SELECT count(*) FROM notification WHERE recipient_account_id = ?1",
+                [&bob],
+                |r| r.get(0),
+            ).unwrap();
+            assert_eq!(queued > 0, expect, "{case}: notification queued for Bob on M3 mention");
+        }
+
+        // 6. Poll vote on M3
+        let vote_t = w.at();
+        let vote = make_op(
+            w.id(),
+            "poll.vote",
+            &format!("account:{bob}"),
+            Some(&m3_id),
+            vote_t,
+            33,
+            json!({"member_id": pat, "choices": ["a"]}),
+        );
+        let (_, accepted) = ingest::accept(&w.c, &session(&bob, vote_t), vote, vote_t, false).unwrap();
+        assert_eq!(accepted.is_some(), expect, "{case}: poll vote on M3");
+
+        // 7. Read receipts endpoint
+        let reads = receipts::reads(&w.c, &bob_p, &t3).unwrap();
+        assert_eq!(reads.is_some(), expect, "{case}: GET /channels/{{T3}}/reads");
+
+        // 8. Search CurrentView
+        let mut view = search_view::CurrentView::new(&w.c, &bob_p).unwrap();
+        assert_eq!(view.channel_visible(&t3).unwrap(), expect, "{case}: search CurrentView channel_visible");
+        assert_eq!(view.message(&m3_id).unwrap(), expect, "{case}: search CurrentView message");
+    }
+
+    // Deep acyclic chain > 32 hops (Astra 10): 35 nested threads must keep root permissions and
+    // visibility, and revoking root `view` must deny the 35th thread too.
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let kai = w.member(&alice, "Kai");
+    let pat = w.member(&bob, "Pat");
+    let space = w.space(&alice, "shared", "Shared");
+    let scope = format!("space:{space}");
+    w.join(&alice, &space, &bob);
+    let root = w.channel(&alice, &space, "text", "root", json!({}));
+    let mut cur_ch = root.clone();
+    let mut cur_msg = w.say(&alice, &space, &cur_ch, &[&kai], "hop 0");
+    for depth in 1..=35 {
+        cur_ch = w.channel(&alice, &space, "thread", &format!("t{depth}"), json!({"parent_message_id": cur_msg}));
+        cur_msg = w.say(&alice, &space, &cur_ch, &[&kai], &format!("hop {depth}"));
+    }
+    let bob_p = Principal::owner(&bob);
+    assert!(perms::can(&w.c, &bob, &cur_ch, "view").unwrap(), "35-hop thread keeps view");
+    assert!(perms::can(&w.c, &bob, &cur_ch, "send").unwrap(), "35-hop thread keeps send");
+    assert!(messages::one(&w.c, &bob_p, &cur_msg).unwrap().is_some(), "35-hop message readable via REST");
+    let mut view = search_view::CurrentView::new(&w.c, &bob_p).unwrap();
+    assert!(view.message(&cur_msg).unwrap(), "35-hop message readable via search");
+    // Bob can send at depth 35
+    let reply_id = w.id();
+    w.op(&bob, "message.send", &scope, &reply_id, json!({"channel_id": cur_ch, "authors": [pat], "text": "deep ok"}));
+    // Revoking `view` on root denies depth 35 across perms, REST, and search
+    w.op(
+        &alice,
+        "channel.set_permission",
+        &scope,
+        &root,
+        json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["view"]}),
+    );
+    assert!(!perms::can(&w.c, &bob, &cur_ch, "view").unwrap(), "35-hop thread inherits root denial");
+    assert!(messages::one(&w.c, &bob_p, &cur_msg).unwrap().is_none(), "35-hop message hidden after root denial");
+    let mut view2 = search_view::CurrentView::new(&w.c, &bob_p).unwrap();
+    assert!(!view2.message(&cur_msg).unwrap(), "35-hop search hidden after root denial");
 }

@@ -46,7 +46,7 @@ impl<'a> CurrentView<'a> {
         self.message_inner(id, &mut HashSet::new())
     }
     fn message_inner(&mut self, id: &str, seen: &mut HashSet<String>) -> Result<bool, DataError> {
-        if seen.len() > 256 || !seen.insert(format!("m:{id}")) {
+        if !seen.insert(format!("m:{id}")) {
             return Ok(false);
         }
         let Some((channel, owner, visibility, at)) = self.conn.query_row(
@@ -105,10 +105,10 @@ impl<'a> CurrentView<'a> {
         if !seen.insert(format!("c:{id}")) {
             return Ok(false);
         }
-        let Some((kind, parent, listed, space_kind)) = self
+        let Some((kind, parent, listed, space_kind, space_id)) = self
             .conn
             .query_row(
-                "SELECT c.kind,c.parent_message_id,c.member_ids,s.kind FROM channel c JOIN space s ON s.id=c.space_id
+                "SELECT c.kind,c.parent_message_id,c.member_ids,s.kind,c.space_id FROM channel c JOIN space s ON s.id=c.space_id
              WHERE c.id=?1 AND c.deleted_at IS NULL AND c.archived_at IS NULL AND s.deleted_at IS NULL
              AND EXISTS(SELECT 1 FROM scope_access sa WHERE sa.account_id=?2 AND sa.scope='space:'||s.id)",
                 params![id, self.p.account_id],
@@ -118,6 +118,7 @@ impl<'a> CurrentView<'a> {
                         r.get::<_, Option<String>>(1)?,
                         r.get::<_, Option<String>>(2)?,
                         r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
                     ))
                 },
             )
@@ -140,7 +141,16 @@ impl<'a> CurrentView<'a> {
         let mut ok = crate::perms::can(self.conn, &self.p.account_id, id, "view")?;
         if ok && kind == "thread" {
             ok = match parent {
-                Some(p) => self.message_inner(&p, seen)?,
+                Some(p) => {
+                    let same_space: bool = self
+                        .conn
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM message m JOIN channel c ON c.id = m.channel_id
+                              WHERE m.id = ?1 AND c.space_id = ?2)",
+                        )?
+                        .query_row(params![&p, &space_id], |r| r.get(0))?;
+                    same_space && self.message_inner(&p, seen)?
+                }
                 None => false,
             };
         } else if ok {
