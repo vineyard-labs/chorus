@@ -320,6 +320,11 @@ pub trait ClientStore {
     fn trim(&mut self, window: i64);
     /// [`ClientStore::trim`] for just these ops (ones confirmed a moment ago).
     fn trim_ids(&mut self, window: i64, ids: &[String]);
+    /// Whether the local creating op for `id`'s entity has already been permanently rejected on
+    /// this device, so retrying an `unknown_parent` ack for `id` can never succeed.
+    fn parent_rejected(&self, _id: &str) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -491,6 +496,11 @@ impl ClientEngine {
                             store.ack(&r.id, &stamp)
                         }
                         (_, _, Some(e)) if !e.retry => store.reject(&r.id, e),
+                        (_, _, Some(mut e)) if e.code == "unknown_parent" && store.parent_rejected(&r.id) => {
+                            e.retry = false;
+                            e.retry_after_ms = None;
+                            store.reject(&r.id, e);
+                        }
                         (_, _, Some(AckError { retry_after_ms: Some(ms), .. })) => {
                             self.held.insert(r.id.clone(), self.now.saturating_add(ms));
                         }
@@ -775,6 +785,16 @@ impl ClientStore for MemStore {
             self.touched.insert(id.clone());
             self.removed.insert(id);
         }
+    }
+    fn parent_rejected(&self, id: &str) -> bool {
+        let Some(entity) = self.ops.get(id).and_then(|o| o.entity()) else { return false };
+        self.rejected.keys().any(|rid| {
+            self.ops.get(rid).is_some_and(|o| {
+                o.entity() == Some(entity)
+                    && crate::op::spec(&o.kind)
+                        .is_some_and(|s| matches!(s.action, crate::op::Action::Create | crate::op::Action::Append))
+            })
+        })
     }
 }
 
@@ -1244,5 +1264,70 @@ mod tests {
     fn frames_are_tagged() {
         let f = Frame::Pull { scope: "space:x".into(), after: 3 };
         assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"t":"pull","scope":"space:x","after":3}"#);
+    }
+
+    #[test]
+    fn unknown_parent_stops_retrying_once_creating_op_was_rejected() {
+        let mut store = MemStore::default();
+        let mut engine = ClientEngine::new("d");
+        engine.on_frame(
+            &mut store,
+            Frame::Welcome {
+                server_time: 0,
+                epoch: "1".into(),
+                account_id: "a".into(),
+                offset_ms: 0,
+                scopes: vec!["space:s".into()],
+                max_seq: BTreeMap::new(),
+                reconcile: false,
+                core_min: String::new(),
+            },
+        );
+        let entity = crate::id::new_id(10, [9; 10]);
+        let mut send = confirmed(1, "space:s");
+        send.seq = None;
+        send.kind = "message.send".into();
+        send.entity_id = Some(entity.clone());
+        let mut edit = confirmed(2, "space:s");
+        edit.seq = None;
+        edit.kind = "message.edit".into();
+        edit.entity_id = Some(entity.clone());
+        let mut orphan_edit = confirmed(3, "space:s");
+        orphan_edit.seq = None;
+        orphan_edit.kind = "message.edit".into();
+        orphan_edit.entity_id = Some(crate::id::new_id(11, [8; 10]));
+
+        store.add_local(send.clone());
+        store.add_local(edit.clone());
+        store.add_local(orphan_edit.clone());
+        let _ = engine.pump(&store);
+
+        // `send` is permanently rejected, `edit` (same entity) and `orphan_edit` (late parent) get `unknown_parent`.
+        engine.on_frame(
+            &mut store,
+            Frame::Ack {
+                batch: "b1".into(),
+                results: vec![
+                    AckResult::err(send.id.clone(), "chat_read_only", "This channel was archived".into(), false),
+                    AckResult::later(edit.id.clone(), "unknown_parent", "that message isn't here yet".into(), 30_000),
+                    AckResult::later(
+                        orphan_edit.id.clone(),
+                        "unknown_parent",
+                        "that message isn't here yet".into(),
+                        30_000,
+                    ),
+                ],
+            },
+        );
+        assert!(store.rejected.contains_key(&send.id));
+        assert!(
+            store.rejected.contains_key(&edit.id),
+            "edit whose local message.send was rejected must move to rejected, not retry forever"
+        );
+        assert!(!engine.held.contains_key(&edit.id));
+        assert!(
+            !store.rejected.contains_key(&orphan_edit.id) && engine.held.contains_key(&orphan_edit.id),
+            "edit whose parent may still arrive stays held for retry"
+        );
     }
 }

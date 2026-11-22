@@ -112,6 +112,7 @@ impl Dev {
     }
 
     async fn flush(&mut self) {
+        self.engine.now = chorus_server::now_ms();
         let out = self.engine.pump(&self.store);
         self.send(out).await;
     }
@@ -279,6 +280,7 @@ impl World {
             let welcome = matches!(f, Frame::Welcome { .. });
             let reconcile = matches!(f, Frame::Welcome { reconcile: true, .. });
             let dev = &mut self.devs[d];
+            dev.engine.now = chorus_server::now_ms();
             let out = dev.engine.on_frame(&mut dev.store, f);
             dev.send(out).await;
             if reconcile {
@@ -1025,6 +1027,9 @@ impl World {
                 self.connect(d).await;
                 if !self.devs[d].uploads_due.is_empty() && self.devs[d].conn.is_some() {
                     self.flush_uploads(d).await;
+                }
+                if !self.devs[d].engine.held.is_empty() && self.devs[d].conn.is_some() {
+                    self.devs[d].flush().await;
                 }
             }
             self.settle(50).await;
