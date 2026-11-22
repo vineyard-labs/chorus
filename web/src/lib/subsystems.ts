@@ -78,6 +78,23 @@ export function expandFront<T extends Entry>(p: Projection, accountId: string, e
   return { entries: out, via };
 }
 
+/** Active members directly inside [memberId] (one level down, never themselves; D-092, D-441). */
+export function directParts(p: Projection, accountId: string, memberId: string): Set<string> {
+  const groupId = memberSubsystems(p, accountId).get(memberId);
+  if (!groupId) return new Set();
+  if (!groups(p).some((g) => g.id === groupId && g.kind === 'subsystem')) return new Set();
+  const active = new Set(members(p).filter((m) => !m.deleted && !m.archived).map((m) => m.id));
+  const out = new Set<string>();
+  for (const id of membership(p).get(groupId) ?? []) if (id !== memberId && active.has(id)) out.add(id);
+  return out;
+}
+
+/** Author ids whose posts appear on [memberId]'s Posts and Replies tabs (D-441): [memberId] plus
+ * active direct members when [memberId] is a subsystem (one level down only). */
+export function profilePostAuthors(p: Projection, accountId: string, memberId: string): Set<string> {
+  return new Set([memberId, ...directParts(p, accountId, memberId)]);
+}
+
 /** D-110 chat membership, bound once per projection. Follow member links downward only;
  * ordinary nested groups do not include people unless their member is explicitly inside. */
 export function chatMembers(p: Projection, accountId: string): (ids: string[]) => string[] {

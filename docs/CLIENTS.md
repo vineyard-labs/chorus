@@ -98,7 +98,9 @@ android/
 ### 2.2.1 Native member and chat controls (UI6)
 
 - Members rows open the shared Journal profile with banner, overlapping avatar, rich bio,
-  typed fields and existing posts/highlights/media/relationships. Edit profile is explicit.
+  typed fields and existing posts/highlights/media/relationships (for an own subsystem member,
+  Posts and Replies also include its direct members' posts one level down, newest first; D-441).
+  Edit profile is explicit.
   Location and three website slots persist through existing typed fields, not local preferences.
   Saved opening baselines survive recreation and omit untouched fields from patches. Bio/chat
   edits retain identity per original mention/custom-emoji occurrence using durable UTF-16

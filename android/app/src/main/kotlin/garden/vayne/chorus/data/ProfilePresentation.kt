@@ -71,4 +71,22 @@ object ProfilePresentation {
         return Counts(own.count { it.kind != "entry" }, own.count { it.kind == "entry" },
             model.relationships.count { it.fromMemberId == memberId })
     }
+
+    /** Author ids whose posts appear on [memberId]'s Posts and Replies tabs: [memberId] plus
+     * active direct members when [memberId] is a subsystem (one level down only; D-092, D-441). */
+    fun postAuthorIds(model: Model, memberId: String): Set<String> =
+        buildSet { add(memberId); Subsystems.parts(model, memberId).forEach { add(it.id) } }
+
+    /** Non-repost posts shown on [memberId]'s own Posts or Replies tab, newest first (D-441). */
+    fun profilePosts(model: Model, memberId: String, replies: Boolean): List<JournalPost> {
+        val authors = postAuthorIds(model, memberId)
+        return model.posts
+            .filter { post ->
+                post.repostOf == null &&
+                    post.authors.any { it in authors } &&
+                    (post.replyTo != null) == replies &&
+                    (replies || post.kind != "entry")
+            }
+            .sortedWith(compareByDescending<JournalPost> { it.occurredAt }.thenByDescending { it.id })
+    }
 }

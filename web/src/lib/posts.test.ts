@@ -17,6 +17,23 @@ describe('journal projection', () => {
     expect(all.find((post) => post.id === 'a')?.visibility).toEqual({ mode: 'private' });
   });
 
+  it('lists a subsystem and its direct members’ posts and replies newest first, deduplicating co-authored posts (D-441)', () => {
+    const p = { rows: { post: {
+      p1: { exists: true, fields: { kind: 'note', authors: ['garden'], text: 'Own', occurred_at: 10 } },
+      p2: { exists: true, fields: { kind: 'note', authors: ['kai'], text: 'Direct member', occurred_at: 30 } },
+      p3: { exists: true, fields: { kind: 'note', authors: ['wren'], text: 'Nested subsystem direct', occurred_at: 20 } },
+      p4: { exists: true, fields: { kind: 'note', authors: ['garden', 'kai'], text: 'Co-authored', occurred_at: 25 } },
+      p5: { exists: true, fields: { kind: 'note', authors: ['moss'], text: 'Grandchild excluded', occurred_at: 40 } },
+      r1: { exists: true, fields: { kind: 'note', authors: ['garden'], text: 'Own reply', reply_to: 'x', occurred_at: 15 } },
+      r2: { exists: true, fields: { kind: 'note', authors: ['kai'], text: 'Direct reply', reply_to: 'x', occurred_at: 35 } },
+      r3: { exists: true, fields: { kind: 'note', authors: ['moss'], text: 'Grandchild reply', reply_to: 'x', occurred_at: 50 } },
+    } }, sets: {}, fronts: {}, opaque: 0 } as unknown as Projection;
+    const all = posts(p);
+    const authors = new Set(['garden', 'kai', 'wren']);
+    expect(memberPosts(all, authors, false).map((post) => post.id)).toEqual(['p2', 'p4', 'p3', 'p1']);
+    expect(memberPosts(all, authors, true).map((post) => post.id)).toEqual(['r2', 'r1']);
+  });
+
   it('uses one reaction element for add and remove', () => {
     expect(postReaction('p', '💜', 'kai')).toEqual({ target_type: 'post', target_id: 'p', emoji: '💜', member_id: 'kai' });
   });

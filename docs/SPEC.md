@@ -277,8 +277,9 @@ Banner, avatar with colour ring, display name, pronouns, sigils, bio, custom fie
 relationships, **pinned post**, **stats** (front time this week/month, last fronted, message count
 — each individually hideable), tabs:
 
-- **Posts** — notes and entries by this member.
-- **Replies** — their replies.
+- **Posts** — notes and entries by this member (for a subsystem's own profile, also those of its
+  direct members, one level down only, newest first; reposts excluded, D-441).
+- **Replies** — their replies (and direct members' replies on a subsystem's own profile, D-441).
 - **Journal** — long-form entries only (calendar strip, mood colouring).
 - **Highlights** — posts curated onto this profile: their own or others' (by any member, or by
   permitted friends).

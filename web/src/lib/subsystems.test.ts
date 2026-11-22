@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { expandFront, memberSubsystems } from './subsystems';
+import { directParts, expandFront, memberSubsystems, profilePostAuthors } from './subsystems';
 import type { Projection } from './sync/client';
 
 const row = (fields: Record<string, unknown>) => ({ exists: true, fields });
@@ -40,4 +40,16 @@ it('a fronting subsystem member brings everyone inside, recursively, at its laye
 it('a subsystem group fronting as a unit brings its nested members; nothing else changes', () => {
   expect(expandFront(p, 'acct', [e('group', 's', 'front', true)]).entries.slice(1).map((x) => x.subject_id).sort()).toEqual(['fox', 'kai']);
   expect(expandFront(p, 'acct', [e('member', 'fox', 'front', true)]).entries).toHaveLength(1);
+});
+
+it('directParts and profilePostAuthors include only one level down (D-441)', () => {
+  // garden -> kai, wren (wren is a nested subsystem with moss inside; old is archived)
+  expect([...directParts(p, 'acct', 'garden')].sort()).toEqual(['kai', 'wren']);
+  expect([...profilePostAuthors(p, 'acct', 'garden')].sort()).toEqual(['garden', 'kai', 'wren']);
+  // wren's own profile includes moss (one level down), not garden
+  expect([...directParts(p, 'acct', 'wren')]).toEqual(['moss']);
+  expect([...profilePostAuthors(p, 'acct', 'wren')].sort()).toEqual(['moss', 'wren']);
+  // non-subsystem member (fox's link was cleared by pending null) includes only itself
+  expect([...directParts(p, 'acct', 'fox')]).toEqual([]);
+  expect([...profilePostAuthors(p, 'acct', 'fox')]).toEqual(['fox']);
 });
