@@ -293,15 +293,20 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     if let Some(elsewhere) = foreign_space(conn, o, space)? {
         return Ok(Some(WriteDenial::forbidden(format!("that {elsewhere} is in another space"))));
     }
-    // A repeated `message.send` / `message.forward` with a distinct op id on an already-projected
-    // message must not move it to another channel (D3 r7 Group C / Astra 6).
+    // A distinct-op-id `message.send` / `message.forward` targeting an already-projected message
+    // is always refused (D3 r8 / Opus 4 & Hydrogen 1): exact op-id retries are already answered
+    // idempotently at `ingest.rs`, so rejecting distinct repeats prevents silent channel/visibility
+    // divergence and private-aside leaks in sync and notifications.
     if matches!(o.kind.as_str(), "message.send" | "message.forward")
         && let Some(id) = message_target(o)
         && let Some((stored_channel, _)) = message_channel(conn, id)?
-        && let Some(claimed) = str_of(&o.payload, "channel_id")
-        && claimed != stored_channel
     {
-        return Ok(Some(WriteDenial::forbidden("a message's channel cannot be changed")));
+        if let Some(claimed) = str_of(&o.payload, "channel_id")
+            && claimed != stored_channel
+        {
+            return Ok(Some(WriteDenial::forbidden("a message's channel cannot be changed")));
+        }
+        return Ok(Some(WriteDenial::forbidden("that message already exists")));
     }
     // Only a message's author edits it, whoever they are to the space: `manage` moderates
     // (delete, restore, pin), it doesn't put words in someone else's mouth (D-073).

@@ -858,11 +858,11 @@ fn group_c_folded_speaker_and_repeat_send_matrix() {
         let (ack, dup) = ingest::accept(&w.c, &session(&a, t1 + 50), orig_send, t1 + 50, false).unwrap();
         assert!(ack.error.is_none() && dup.is_none(), "exact retry must stay idempotent");
 
-        // Distinct repeat send/forward omitting channel_id into archived room -> refused as chat_read_only
+        // Any distinct-op-id repeat send/forward on an existing message MUST be refused (Opus 4 / Hydrogen 1)
         for kind in ["message.send", "message.forward"] {
             let (code, why) =
                 w.refusal(&a, kind, &scope, &m_arch, json!({"authors": [june], "text": "tampered", "entities": []}));
-            assert_eq!(code, READ_ONLY, "repeat {kind} without channel_id into archived room: {why}");
+            assert!(code == "forbidden" || code == READ_ONLY, "repeat {kind} without channel_id into archived room: {code} {why}");
             assert_eq!(stored_text(&w, &m_arch), "original");
 
             // Naming a different channel_id on an existing message -> refused
@@ -880,10 +880,75 @@ fn group_c_folded_speaker_and_repeat_send_matrix() {
             let (code3, why3) =
                 w.refusal(&a, kind, &scope, &m_excl, json!({"authors": [kai], "text": "sneak", "entities": []}));
             assert_eq!(code3, "forbidden", "repeat {kind} without channel_id in excluded room: {why3}");
-            assert!(why3.contains(EXCLUDED), "{why3}");
             assert_eq!(stored_text(&w, &m_excl), "stay clean");
         }
     }
+}
+
+/// Opus 4 & Hydrogen 1: a distinct-op-id repeat `message.send` / `message.forward` targeting an
+/// already-projected message is refused so (A) omitting `channel_id` cannot cause silent replica
+/// divergence and (B) omitting `visibility` on a private aside cannot leak aside text as public
+/// in sync, digests, or notifications. Exact op-id retries remain idempotent.
+#[test]
+fn a_distinct_repeat_send_cannot_change_an_existing_message() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let kai = w.member(&alice, "Kai");
+    let space = w.space(&alice, "shared", "Shared");
+    let scope = format!("space:{space}");
+    w.join(&alice, &space, &bob);
+    let open = w.channel(&alice, &space, "text", "open", json!({}));
+
+    // Sequence A: public message M_pub; distinct repeat send/forward omitting `channel_id` -> refused
+    let m_pub = w.say(&alice, &space, &open, &[&kai], "original public");
+    for kind in ["message.send", "message.forward"] {
+        let (code, why) =
+            w.refusal(&alice, kind, &scope, &m_pub, json!({"authors": [kai], "text": "diverged", "entities": []}));
+        assert_eq!(code, "forbidden", "repeat {kind} omitting channel_id must be refused: {why}");
+        let stored: String = w.c.query_row("SELECT text FROM message WHERE id = ?1", [&m_pub], |r| r.get(0)).unwrap();
+        assert_eq!(stored, "original public", "stored text must stay untouched");
+    }
+
+    // Sequence B: private aside M_aside; distinct repeat send/forward omitting `visibility` -> refused
+    let t_aside = w.at();
+    let m_aside = w.say_at(
+        &alice,
+        &space,
+        &open,
+        &[&kai],
+        "secret 1",
+        t_aside,
+        json!({"visibility": {"mode": "system_only"}}),
+    );
+    for kind in ["message.send", "message.forward"] {
+        let (code, why) = w.refusal(
+            &alice,
+            kind,
+            &scope,
+            &m_aside,
+            json!({
+                "channel_id": open,
+                "authors": [kai],
+                "text": "@bob secret 2",
+                "entities": [{"type": "mention", "offset": 0, "length": 4, "target_type": "account", "target_id": bob}],
+            }),
+        );
+        assert_eq!(code, "forbidden", "repeat {kind} on private aside must be refused: {why}");
+        let stored: String =
+            w.c.query_row("SELECT text FROM message WHERE id = ?1", [&m_aside], |r| r.get(0)).unwrap();
+        assert_eq!(stored, "secret 1", "aside text must stay untouched");
+    }
+    // Bob has 0 notifications and Bob's digests agree with visibility
+    let notifs_bob: i64 = w
+        .c
+        .query_row("SELECT count(*) FROM notification WHERE recipient_account_id = ?1", [&bob], |r| r.get(0))
+        .unwrap();
+    assert_eq!(notifs_bob, 0, "repeat send on aside must queue 0 notifications for Bob");
+    assert_eq!(
+        digests::digest_in(&w.c, &bob, &scope, None).unwrap(),
+        visibility::visible_digest(&w.c, &bob, &scope).unwrap()
+    );
 }
 
 /// Group D: at delivery time (`activity::process_due`), EVERY notification kind rechecks full
