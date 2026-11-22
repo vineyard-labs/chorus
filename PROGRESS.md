@@ -104,6 +104,7 @@ Deployed 2026-11-06; the live-DB audit found nothing. Left: the
 - [ ] E0d Stage 3 of the design (the space key chain: §4.4, §4.11's space half, §5.5) rewritten on that direction and passed by two independent reviewers. Before E5.
 - [ ] E0e Stage 4 of the design (sealing in place, friends, tokens: §9.3 to §9.5, §5.8, §6.9) re-reviewed by two independent reviewers. Before E6.
 - [~] E1 Core: envelope, key derivation, wrap and unwrap; test vectors through Rust, wasm, UniFFI and WebCrypto.
+  - Lane B (`t3/revisit-lane-e`): **open, E1d: the web op opener.** The page cannot open a whole sealed op yet: the eight `seal_op_open` vectors are pending on the web by name (`PENDING_ON_THE_WEB` in `web/src/lib/seal/fixtures.test.ts`; Rust and Android run them). It needs a keyless core pair (each sealed path's envelope, rule, field and AD out; the opened values back at their paths) that WebCrypto fills, with `op::open` rebuilt on the same pair. A green `--android` gate does not mean the web opens ops. See `fixtures/crypto/README.md`.
 - [ ] E2 Root key, device wraps, Link a device, recovery phrase, the version gate.
 - [ ] E3 Account-private data sealed for new writes; device-side exports.
 - [ ] E4 Views on devices (SYNC §4.3) plus audience keys; notifications rendered on the device.
