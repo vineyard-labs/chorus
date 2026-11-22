@@ -105,7 +105,7 @@ impl<'a> CurrentView<'a> {
         if !seen.insert(format!("c:{id}")) {
             return Ok(false);
         }
-        let Some((kind, parent, listed, space_kind, space_id)) = self
+        let Some((kind, parent, listed, space_kind, Some(space_id))) = self
             .conn
             .query_row(
                 "SELECT c.kind,c.parent_message_id,c.member_ids,s.kind,c.space_id FROM channel c JOIN space s ON s.id=c.space_id
@@ -118,7 +118,7 @@ impl<'a> CurrentView<'a> {
                         r.get::<_, Option<String>>(1)?,
                         r.get::<_, Option<String>>(2)?,
                         r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(4)?,
                     ))
                 },
             )

@@ -180,7 +180,7 @@ fn channel_accessible(conn: &Connection, author: &str, channel_id: &str) -> rusq
             return Ok(true);
         }
         let Some(parent_id) = parent else { return Ok(true) };
-        let parent_row: Option<(Option<String>, Option<String>, String)> = conn
+        let parent_row: Option<(Option<String>, Option<String>, Option<String>)> = conn
             .prepare_cached("SELECT account_id, visibility, channel_id FROM message WHERE id = ?1")?
             .query_row([&parent_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?;
@@ -195,13 +195,16 @@ fn channel_accessible(conn: &Connection, author: &str, channel_id: &str) -> rusq
         if !conn.prepare_cached(&hist_sql)?.query_row(params![&parent_id, author], |r| r.get::<_, bool>(0))? {
             return Ok(false);
         }
+        let Some(p_channel) = p_channel else {
+            return Ok(true);
+        };
         cur = p_channel;
     }
 }
 
 /// A message and its entire thread ancestry the author may act on; an unknown id passes.
 fn message_accessible(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<bool> {
-    let row: Option<(Option<String>, Option<String>, String)> = conn
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
         .prepare_cached("SELECT account_id, visibility, channel_id FROM message WHERE id = ?1")?
         .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
@@ -213,7 +216,10 @@ fn message_accessible(conn: &Connection, author: &str, id: &str) -> rusqlite::Re
     if !conn.prepare_cached(&hist_sql)?.query_row(params![id, author], |r| r.get::<_, bool>(0))? {
         return Ok(false);
     }
-    channel_accessible(conn, author, &channel_id)
+    match channel_id {
+        Some(ch) => channel_accessible(conn, author, &ch),
+        None => Ok(true),
+    }
 }
 
 /// A participant cannot mutate a private aside or private post owned by another account, even with
