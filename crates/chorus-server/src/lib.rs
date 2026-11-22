@@ -92,6 +92,7 @@ pub fn open_and_migrate(cfg: &config::Config) -> anyhow::Result<Connection> {
     }
     db::migrate(&mut conn)?;
     fronts::backfill(&conn)?;
+    digests::ensure_rule_version(&conn)?;
     if db::meta(&conn, "instance_id")?.is_none() {
         let id = chorus_core::id::new_id(now_ms() as u64, rand::random());
         db::set_meta(&conn, "instance_id", &id)?;

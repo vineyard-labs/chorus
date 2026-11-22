@@ -10,7 +10,10 @@ use chorus_core::id::new_id;
 use chorus_core::op::Op;
 use chorus_core::sync::Digest;
 use chorus_core::time::{ClockSample, TimeSource};
-use chorus_server::{api_data::Principal, digests, ingest, messages, oplog, perms, push, receipts, reconcile, search_view, visibility};
+use chorus_server::{
+    api_data::Principal, digests, identity_load, ingest, messages, oplog, perms, push, receipts, reconcile,
+    search_view, visibility,
+};
 use common::identity::{NOW, World};
 use serde_json::{Value, json};
 
@@ -1277,4 +1280,193 @@ fn group_e_refusal_order_matrix() {
     let bid = w.id();
     let (bcode, bmsg) = w.refusal(&bob, "message.send", &scope, &bid, json!({"channel_id": thread, "authors": [pat], "text": "x"}));
     assert_eq!((bcode.as_str(), bmsg.as_str()), (READ_ONLY, "The message this thread belongs to was deleted"));
+}
+
+/// Group F: (1) soft-deleted thread parent (`message.delete` setting `deleted_at`) closes threads
+/// like a purged parent across `read_only`, `identity_load`, and notifications, and `message.restore`
+/// reopens them; (2) persisted pre-upgrade `scope_digest` rows are never served under the new
+/// visibility rules and are recomputed cleanly after upgrade.
+#[test]
+fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
+    const READ_ONLY: &str = "chat_read_only";
+    const PARENT_DELETED: &str = "The message this thread belongs to was deleted";
+
+    // 1. Soft delete + restore of thread parent in BOTH shared space (resolving + shortcut + hidden
+    //    viewer) and DM space (Astra 9).
+    for is_dm in [false, true] {
+        let mut w = World::new();
+        let a = w.account("system", "a");
+        let b = w.account("person", "b");
+        let kai = w.member(&a, "Kai");
+        let june = w.member(&a, "June");
+        let robin = w.member(&b, "Robin");
+        let (space, root, hidden_account, hidden_member) = if is_dm {
+            let (space, general) = common::identity::dm(&mut w, &a, &b);
+            (space, general, None, None)
+        } else {
+            let space = w.space(&a, "shared", "Shared");
+            let scope = format!("space:{space}");
+            w.join(&a, &space, &b);
+            let root = w.channel(&a, &space, "text", "root", json!({}));
+            // `a` has an exclusion on `root` (resolving path); `b` has none (shortcut path).
+            w.pref(&a, &format!("chat_exclude:{root}"), json!([kai]));
+            // `c` is denied `view` on `root` (Group E interaction with soft-deleted parent).
+            let c = w.account("person", "c");
+            let cm = w.member(&c, "Cam");
+            w.join(&a, &space, &c);
+            w.op(
+                &a,
+                "channel.set_permission",
+                &scope,
+                &root,
+                json!({"target_type": "account", "target_id": c, "allow": [], "deny": ["view"]}),
+            );
+            (space, root, Some(c), Some(cm))
+        };
+        let scope = format!("space:{space}");
+        let m0 = w.say(&a, &space, &root, &[&june], "root parent");
+        let t1 = w.channel(&a, &space, "thread", "t1", json!({"parent_message_id": m0}));
+        let m1 = w.say(&a, &space, &t1, &[&june], "middle");
+        let t2 = w.channel(&a, &space, "thread", "t2", json!({"parent_message_id": m1}));
+        let m2_b = w.say(&b, &space, &t2, &[&robin], "reply before delete");
+        // Queue a mention notification in T2 for `b` BEFORE deleting M0
+        let m_ping = w.id();
+        w.op(
+            &a,
+            "message.send",
+            &scope,
+            &m_ping,
+            json!({
+                "channel_id": t2,
+                "authors": [june],
+                "text": "@b heads up",
+                "entities": [{"type": "mention", "offset": 0, "length": 2, "target_type": "account", "target_id": b}],
+            }),
+        );
+
+        // Normal soft delete of M0 (`deleted_at IS NOT NULL`; row stays in `message`)
+        w.op(&a, "message.delete", &scope, &m0, json!({}));
+        let deleted_at: Option<i64> =
+            w.c.query_row("SELECT deleted_at FROM message WHERE id = ?1", [&m0], |r| r.get(0)).unwrap();
+        assert!(deleted_at.is_some(), "is_dm={is_dm}: M0 must remain as a soft-deleted row");
+
+        // All speaking writes into T1 and T2 get D-271 `chat_read_only` for both `a` and `b`
+        for (writer, member) in [(&a, &june), (&b, &robin)] {
+            for ch in [&t1, &t2] {
+                let id = w.id();
+                let (code, why) = w.refusal(
+                    writer,
+                    "message.send",
+                    &scope,
+                    &id,
+                    json!({"channel_id": ch, "authors": [member], "text": "after delete", "entities": []}),
+                );
+                assert_eq!((code.as_str(), why.as_str()), (READ_ONLY, PARENT_DELETED), "is_dm={is_dm}: send");
+            }
+        }
+        let (ecode, ewhy) = w.refusal(
+            &b,
+            "message.edit",
+            &scope,
+            &m2_b,
+            json!({"message_id": m2_b, "text": "edited", "authors": [robin], "entities": []}),
+        );
+        assert_eq!((ecode.as_str(), ewhy.as_str()), (READ_ONLY, PARENT_DELETED), "is_dm={is_dm}: edit");
+        let (rcode, rwhy) = w.refusal(
+            &b,
+            "reaction.add",
+            &scope,
+            &m2_b,
+            json!({"target_type": "message", "target_id": m2_b, "member_id": robin, "emoji": "heart"}),
+        );
+        assert_eq!((rcode.as_str(), rwhy.as_str()), (READ_ONLY, PARENT_DELETED), "is_dm={is_dm}: react");
+
+        // Identity loader / chat policy / shortcut all report closed
+        let at = w.at();
+        for ch in [&t1, &t2] {
+            for acct in [&a, &b] {
+                let pol = identity_load::chat_policy(&w.c, acct, at, ch).unwrap();
+                assert_eq!(pol.kept, perms::Kept::Closed, "is_dm={is_dm}: kept closed on soft-deleted parent");
+                assert_eq!(pol.speakers, chorus_core::identity::access::Speakers::Closed, "is_dm={is_dm}: speakers closed");
+            }
+            if !is_dm {
+                assert!(
+                    !identity_load::shared_write_target_available(&w.c, &b, &space, ch).unwrap(),
+                    "shortcut must treat soft-deleted parent as unavailable"
+                );
+            }
+        }
+
+        // Hidden viewer still gets `forbidden` (never `chat_read_only`) when root is hidden
+        if let (Some(c), Some(cm)) = (hidden_account.as_deref(), hidden_member.as_deref()) {
+            let cid = w.id();
+            let (ccode, _) = w.refusal(
+                c,
+                "message.send",
+                &scope,
+                &cid,
+                json!({"channel_id": t2, "authors": [cm], "text": "probe", "entities": []}),
+            );
+            assert_eq!(ccode, "forbidden", "denied viewer must not learn soft-deleted parent state");
+        }
+
+        // Queued notification in T2 is cancelled at delivery because M0 is soft-deleted
+        let _ = w.due();
+        let delivered_b: i64 = w.c.query_row(
+            "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND delivered_at IS NOT NULL",
+            [&b],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(delivered_b, 0, "is_dm={is_dm}: queued T2 notification cancelled when parent M0 soft-deleted");
+
+        // Normal `message.restore` of M0 reopens T1 and T2 cleanly!
+        w.op(&a, "message.restore", &scope, &m0, json!({}));
+        let at2 = w.at();
+        assert_ne!(identity_load::chat_policy(&w.c, &a, at2, &t2).unwrap().kept, perms::Kept::Closed);
+        let ok_id = w.id();
+        w.op(&b, "message.send", &scope, &ok_id, json!({"channel_id": t2, "authors": [robin], "text": "reopened"}));
+        w.op(&b, "message.edit", &scope, &m2_b, json!({"message_id": m2_b, "text": "edited ok", "authors": [robin], "entities": []}));
+    }
+
+    // 2. Persisted pre-upgrade `scope_digest` rows must never be served and must recompute (Astra 11)
+    for old_meta in [None, Some("1")] {
+        let mut w = World::new();
+        let alice = w.account("system", "alice");
+        let bob = w.account("person", "bob");
+        let kai = w.member(&alice, "Kai");
+        let space = w.space(&alice, "shared", "Shared");
+        let scope = format!("space:{space}");
+        w.join(&alice, &space, &bob);
+        let root = w.channel(&alice, &space, "text", "root", json!({}));
+        let t0 = w.at();
+        let m0 = w.say_at(&alice, &space, &root, &[&kai], "aside", t0, json!({"visibility": {"mode": "system_only"}}));
+        let t1 = w.channel(&alice, &space, "thread", "t1", json!({"parent_message_id": m0}));
+        let m1 = w.say(&alice, &space, &t1, &[&kai], "m1");
+        let t2 = w.channel(&alice, &space, "thread", "t2", json!({"parent_message_id": m1}));
+        let _m2 = w.say(&alice, &space, &t2, &[&kai], "m2 nested under aside");
+
+        let fresh = visibility::visible_digest(&w.c, &bob, &scope).unwrap();
+        let max_seq = oplog::max_seq(&w.c, &scope).unwrap();
+
+        // Simulate a pre-upgrade DB: stale `scope_digest` row at current `max_seq` + missing/old rule version
+        w.c.execute("DELETE FROM server_meta WHERE key = 'digest_rule_version'", []).unwrap();
+        if let Some(v) = old_meta {
+            w.c.execute("INSERT INTO server_meta(key, value) VALUES ('digest_rule_version', ?1)", [v]).unwrap();
+        }
+        w.c.execute(
+            "INSERT INTO scope_digest(scope, account_id, window_at, op_count, xor, at_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(scope, account_id, window_at) DO UPDATE SET op_count=excluded.op_count, xor=excluded.xor, at_seq=excluded.at_seq",
+            rusqlite::params![scope, bob, i64::MIN, (fresh.count + 5) as i64, [0xAAu8; 16], max_seq],
+        ).unwrap();
+
+        // Pre-upgrade cached row must be rejected by every digest reader
+        assert!(digests::cached(&w.c, &bob, &scope).unwrap().is_none(), "old_meta={old_meta:?}: cached must reject stale digest");
+        let (seq_at, dig_at) = digests::digest_at(&w.c, &bob, &scope, None).unwrap();
+        assert_eq!((seq_at, dig_at), (max_seq, fresh), "old_meta={old_meta:?}: digest_at must refold to fresh");
+        let dig_in = digests::digest_in(&w.c, &bob, &scope, None).unwrap();
+        assert_eq!(dig_in, fresh, "old_meta={old_meta:?}: digest_in must refold and store fresh");
+        // Now the fresh digest IS cached under the current rule version
+        assert_eq!(digests::cached(&w.c, &bob, &scope).unwrap(), Some(fresh));
+    }
 }

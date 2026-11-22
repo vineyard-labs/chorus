@@ -831,9 +831,13 @@ pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<String>> {
             return Ok(Some(GONE.into()));
         }
         let Some(parent) = parent else { return Ok(Some(GONE.into())) };
-        match message_channel(conn, &parent)? {
-            Some((up, _)) => channel = up,
-            None => return Ok(Some(PARENT_ERASED.into())),
+        let parent_row: Option<(String, bool)> = conn
+            .prepare_cached("SELECT channel_id, deleted_at IS NOT NULL FROM message WHERE id = ?1")?
+            .query_row([&parent], |r| Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get(1)?)))
+            .optional()?;
+        match parent_row {
+            Some((up, false)) => channel = up,
+            Some((_, true)) | None => return Ok(Some(PARENT_ERASED.into())),
         }
     }
 }

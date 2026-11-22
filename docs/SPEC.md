@@ -154,12 +154,12 @@ custom order.
   channels and DMs are rows of their own. Channel names are kept as written.
 - Channel settings: name, topic, icon, colour, autoproxy mode, sticky speaker, notification level,
   slow-mode (Advanced), archive, **permissions** (below).
-- **A closed chat is read-only** (D-271): in a DM or shared space, nobody (the owner included) can
+- **A closed chat is read-only** (D-271, D-273): in a DM or shared space, nobody (the owner included) can
   send, forward, edit or react in an archived or deleted channel, a thread under one, a deleted
-  space, or a thread whose parent message was erased. A message sent offline before the change is
+  space, or a thread whose parent message was deleted or erased. A message sent offline before the change is
   refused when it arrives and stays in *Sync issues* with the reason ("This channel was archived",
   "This channel was deleted", "This space was deleted", "The message this thread belongs to was
-  deleted"), so its text can be copied. Restoring or unarchiving the channel opens it again.
+  deleted"), so its text can be copied. Restoring or unarchiving the channel or restoring the parent message opens it again.
 - **Channel permissions** (Discord-style, D-047): each space has roles (`owner`, `admin`,
   `member`, `read_only`, plus custom roles in shared spaces); a channel can override permissions
   per role or per account. Permissions: `view`, `send`, `react`, `thread`, `pin`, `manage`.
