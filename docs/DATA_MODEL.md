@@ -687,12 +687,15 @@ CREATE TABLE blob_promotion (
   size INTEGER NOT NULL, mime TEXT NOT NULL, at INTEGER NOT NULL
 );
 
--- Part files whose row is gone but whose unlink failed (migration 0034, Sol-7): a purge records its
--- parts in the commit that deletes the rows, a part made redundant is recorded when its unlink
--- fails, and the expiry sweep retries them. Only a file name beside the hash's stored path.
+-- Part files (and orphaned/purged unpromoted destinations, `name = <hash>`) whose row is gone but
+-- whose unlink failed (migration 0034, Sol-7, R5 Group B/C): a purge or orphan-promotion repair
+-- records them in the commit that deletes the rows, a part made redundant is recorded in the
+-- promotion commit, and the expiry sweep retries them. Only a file name beside the hash's stored
+-- path; a destination entry (`name = <hash>`) is only unlinked when no `blob` or `blob_promotion`
+-- row owns the hash.
 CREATE TABLE blob_cleanup (
   hash TEXT NOT NULL, account_id TEXT NOT NULL,
-  name TEXT NOT NULL,                             -- `<hash>.<account>.part` or `<hash>.part`
+  name TEXT NOT NULL,                             -- `<hash>.<account>.part`, `<hash>.part`, or `<hash>`
   at INTEGER NOT NULL,
   PRIMARY KEY (hash, account_id, name)
 );

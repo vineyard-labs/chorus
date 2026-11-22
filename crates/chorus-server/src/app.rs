@@ -188,6 +188,8 @@ impl Shared {
         let (burst, per_second) = cfg.security.rate();
         // export jobs that were running when the server stopped won't finish now
         crate::export_job::fail_interrupted(&conn, &cfg, now_ms())?;
+        // repair any orphaned blob promotion locks (and unattributed destinations) left by a crash
+        crate::blobs::recover_on_startup(&conn, &cfg)?;
         // the applied-op count `/metrics` and `/admin/health` report is maintained, not counted;
         // fill it once here for a database written before it existed
         crate::oplog::init_applied_count(&conn)?;

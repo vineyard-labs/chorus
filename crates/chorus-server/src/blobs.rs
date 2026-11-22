@@ -139,6 +139,7 @@ pub fn expire_uploads(
     open: &std::sync::Mutex<std::collections::HashSet<(String, String)>>,
 ) -> anyhow::Result<usize> {
     const EXPIRY_MAX: usize = 200;
+    repair_orphan_promotions(conn, cfg, open).map_err(|e| anyhow::anyhow!("blob expiry: {}", e.1))?;
     sweep_cleanup(conn, cfg, open, EXPIRY_MAX)?;
     let cutoff = now.saturating_sub(max_age_ms);
     let after = EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -179,62 +180,34 @@ pub fn expire_uploads(
         .collect();
     for (hash, account, size, mime, _, received, legacy) in &stale {
         let dest = sharded(&cfg.blob_dir(), hash);
-        let part = part_for_upload(&dest, account, *legacy != 0);
-        // A complete `dest` is this account's own renamed part only when every byte was claimed, the
-        // part is gone, and no other account stored the hash. The last is what separates a crash
-        // after this account's rename from a file someone else promoted while this upload sat
-        // unfinished: promoting then would hand over a stranger's bytes that were never sent (review
-        // of the D1 range, finding 1).
+        let legacy = *legacy != 0;
+        let size_u64 = (*size).max(0) as u64;
+        let received_u64 = (*received).max(0) as u64;
+        // Resolve part state cleanly: if probing hits a non-regular file (e.g. a stuck directory in
+        // a test), fall through to `drop_upload` which records it unremoved and preserves the row.
+        let part_missing = matches!(resolve_upload_part(&dest, account, legacy), Ok((_, PartState::Missing)));
         let stored: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get(0))?;
         let ours = promotion_owner(conn, hash).map_err(|e| anyhow::anyhow!("blob expiry: {}", e.1))?.as_deref()
             == Some(account.as_str());
         if ours
             && !stored
-            && !part.exists()
-            && *received == *size
-            && dest.metadata().is_ok_and(|m| m.len() == (*size).max(0) as u64)
+            && part_missing
+            && received_u64 == size_u64
+            && matches!(probe_file(&dest), Ok(PartState::Present(len)) if len == size_u64)
         {
             // A suspended account writes nothing: defer promotion until resume, keeping the row,
             // its record and the file, just as `claim_chunk` and `head_lookup` do (R4 Hyd-4).
             if crate::accounts::suspended(conn, account)? {
                 continue;
             }
-            // the bytes are the stored file: a crash after the rename, not an abandoned upload. A
-            // lowered quota still applies to the finish, as it does to the last PUT and to HEAD
-            // (review round 2, Sol-5): refused, the row, its record and the file stay for a later
-            // pass.
-            recover_promotion(conn, cfg, hash, account, *size as u64, mime, now)
+            // The bytes are the stored file: a crash after the rename, not an abandoned upload.
+            recover_renamed(conn, cfg, hash, account, size_u64, mime, legacy, None, now)
                 .map_err(|e| anyhow::anyhow!("blob expiry: {}", e.1))?;
             continue;
         }
-        let key = format!("{hash}:{account}");
-        // Remove `part` (which is `<hash>.part` if `part_for_upload` could not rename a legacy
-        // file): an un-unlinkable part keeps its `blob_upload` row and reservation (R4 Hyd-3).
-        match std::fs::remove_file(&part) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                // The bytes are still on the disk, so the reservation stays too: dropping the row
-                // here would forget that file for ever, because expiry only walks rows (Sol's
-                // finding 7 on D-167). The next sweep tries again.
-                note_unremoved(&key, &e);
-                continue;
-            }
-        }
-        unremoved_gone(&key);
-        if *legacy != 0 {
-            // if `<hash>.<account>.part` already existed alongside a pre-0030 `<hash>.part`,
-            // `part_for_upload` returned the per-account name and left `old` behind
-            let old = dest.with_extension("part");
-            if old != part {
-                discard_part(conn, hash, account, &old).map_err(|e| anyhow::anyhow!("blob expiry: {}", e.1))?;
-            }
-        }
-        conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])?;
-        if ours {
-            // this account's record, but nothing of its rename is left (or it lost the race)
-            conn.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])?;
-        }
+        // Drop all part names for this upload, then delete both `blob_upload` and our
+        // `blob_promotion` atomically in one IMMEDIATE transaction (R5 Group B, Astra #3/#9).
+        drop_upload(conn, &dest, hash, account, legacy, false).map_err(|e| anyhow::anyhow!("blob expiry: {}", e.1))?;
     }
     *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = next;
     Ok(stale.len())
@@ -246,9 +219,57 @@ pub(crate) fn part_for(dest: &std::path::Path, account: &str) -> PathBuf {
     dest.with_extension(format!("{account}.part"))
 }
 
-/// This row's part path: the per-account name, or the pre-0030 `<hash>.part` when the row is legacy
-/// and that file is the one on disk. Adoption renames it on first touch; a rename that fails leaves
-/// the old name usable, so the bytes are never lost (review round 2, Sol-2).
+/// Every on-disk part path an upload row may own: `<hash>.<account>.part`, plus `<hash>.part` for a
+/// pre-0030 legacy row (R5 Group B, Astra #9).
+pub(crate) fn all_part_paths(dest: &std::path::Path, account: &str, legacy: bool) -> Vec<PathBuf> {
+    let mut paths = vec![part_for(dest, account)];
+    if legacy {
+        paths.push(dest.with_extension("part"));
+    }
+    paths
+}
+
+/// Result of inspecting an on-disk blob/part path without collapsing I/O errors to 0 (Astra #9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PartState {
+    Missing,
+    Present(u64),
+}
+
+fn probe_file(path: &std::path::Path) -> std::io::Result<PartState> {
+    match fs::metadata(path) {
+        Ok(m) if m.is_file() => Ok(PartState::Present(m.len())),
+        Ok(_) => Err(std::io::Error::other("blob path is not a regular file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PartState::Missing),
+        Err(e) => Err(e),
+    }
+}
+
+/// Resolve the active part path and its exact on-disk state for `(dest, account, legacy)`.
+/// Distinguishes genuine `NotFound` from metadata/type errors (Astra #9) and adopts a pre-0030
+/// `<hash>.part` on first touch without losing bytes when adoption rename fails.
+fn resolve_upload_part(dest: &std::path::Path, account: &str, legacy: bool) -> std::io::Result<(PathBuf, PartState)> {
+    let primary = part_for(dest, account);
+    match probe_file(&primary)? {
+        PartState::Present(len) => Ok((primary, PartState::Present(len))),
+        PartState::Missing => {
+            if !legacy {
+                return Ok((primary, PartState::Missing));
+            }
+            let old = dest.with_extension("part");
+            match probe_file(&old)? {
+                PartState::Missing => Ok((primary, PartState::Missing)),
+                PartState::Present(len) => match fs::rename(&old, &primary) {
+                    Ok(()) => Ok((primary, PartState::Present(len))),
+                    Err(_) => Ok((old, PartState::Present(len))),
+                },
+            }
+        }
+    }
+}
+
+/// Convenience helper for callers that only need the active part path (adopting a legacy part when
+/// possible); prefers the per-account name if present or neither exists.
 fn part_for_upload(dest: &std::path::Path, account: &str, legacy: bool) -> PathBuf {
     let part = part_for(dest, account);
     if !legacy || part.exists() {
@@ -264,48 +285,91 @@ fn part_for_upload(dest: &std::path::Path, account: &str, legacy: bool) -> PathB
     }
 }
 
-/// Drop this account's unfinished upload: its part, then its row. A part that will not unlink keeps
-/// its row - and so its reservation and the expiry sweep's next try - because the row is what
-/// tracks those bytes (review round 2, Sol-7). Any `blob_promotion` record for `(hash, account)` is
-/// cleared either way: `drop_upload` is only called before a rename (mismatch or quota refusal), so
-/// keeping a stale record (e.g. from migration 0032 on a corrupt legacy part) would permanently
-/// block every other account with 409 (R4 Hyd-2).
+/// Drop this account's unfinished upload: unlink ALL part names it may own (`<hash>.<account>.part`
+/// and legacy `<hash>.part`), then delete `blob_upload` and our `blob_promotion` in ONE IMMEDIATE
+/// transaction (R5 Group B, Astra #3/#9). When any part fails to unlink:
+/// - `blob_upload` stays so quota reservation and future expiry retries keep tracking those bytes;
+/// - when `clear_promo_on_stuck` is true (pre-rename mismatch / quota refusal), our stale
+///   `blob_promotion` is still cleared so another account is not permanently blocked with 409.
 fn drop_upload(
     conn: &rusqlite::Connection,
+    dest: &std::path::Path,
     hash: &str,
     account: &str,
-    part: &std::path::Path,
-) -> Result<(), BlobError> {
-    conn.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])
-        .map_err(internal)?;
-    match fs::remove_file(part) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            note_unremoved(&format!("{hash}:{account}"), &e);
-            return Ok(());
+    legacy: bool,
+    clear_promo_on_stuck: bool,
+) -> Result<bool, BlobError> {
+    let key = format!("{hash}:{account}");
+    let mut stuck = false;
+    for part in all_part_paths(dest, account, legacy) {
+        match fs::remove_file(&part) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                note_unremoved(&key, &e);
+                stuck = true;
+            }
         }
     }
-    conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+    if stuck {
+        if clear_promo_on_stuck {
+            let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(internal)?;
+            tx.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+                .map_err(internal)?;
+            tx.commit().map_err(internal)?;
+        }
+        return Ok(false);
+    }
+    unremoved_gone(&key);
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
+    tx.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
         .map_err(internal)?;
+    tx.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+        .map_err(internal)?;
+    tx.commit().map_err(internal)?;
+    Ok(true)
+}
+
+/// Retire a stale upload row whose part is absent or 0 bytes (never recoverable): inside ONE
+/// IMMEDIATE transaction, persist `blob_cleanup` for all part paths and delete both `blob_upload`
+/// and our `blob_promotion`, then unlink each part and clear its cleanup record (Astra #3/#9).
+fn retire_stale_upload(
+    conn: &rusqlite::Connection,
+    dest: &std::path::Path,
+    hash: &str,
+    account: &str,
+    legacy: bool,
+) -> Result<(), BlobError> {
+    let parts = all_part_paths(dest, account, legacy);
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
+    for part in &parts {
+        remember_cleanup(&tx, hash, account, part).map_err(internal)?;
+    }
+    tx.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+        .map_err(internal)?;
+    tx.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+        .map_err(internal)?;
+    tx.commit().map_err(internal)?;
+    for part in &parts {
+        unlink_tracked(conn, hash, account, part)?;
+    }
     Ok(())
 }
 
-/// Remove a part file whose row is going away anyway (it became redundant, or its account is being
-/// purged). One that will not unlink is recorded in `blob_cleanup`, which the expiry sweep retries:
-/// without the record nothing would ever walk to that file again (review round 2, Sol-7, GLM-4).
-fn discard_part(
+/// Unlink a file already recorded in `blob_cleanup`; clear its cleanup row when gone or absent.
+fn unlink_tracked(
     conn: &rusqlite::Connection,
     hash: &str,
     account: &str,
-    part: &std::path::Path,
+    path: &std::path::Path,
 ) -> Result<(), BlobError> {
-    match fs::remove_file(part) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+    match fs::remove_file(path) {
+        Ok(()) => cleanup_done(conn, hash, account, path).map_err(internal),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => cleanup_done(conn, hash, account, path).map_err(internal),
         Err(e) => {
-            tracing::warn!(blob = %hash, error = %e, "a part file cannot be removed yet; recorded for the sweep");
-            remember_cleanup(conn, hash, account, part).map_err(internal)
+            tracing::warn!(blob = %hash, error = %e, "a blob cleanup target cannot be removed yet; kept for the sweep");
+            Ok(())
         }
     }
 }
@@ -342,9 +406,117 @@ pub(crate) fn cleanup_done(
     Ok(())
 }
 
-/// Retry the recorded part files (at most `max`), part of the expiry sweep. A record whose file is
-/// tracked again by a live upload of the same account is that upload's, not the sweep's: it is
-/// dropped (or, for a legacy row that may still use the old name, left for the row's own expiry).
+/// Startup recovery hook (called once from `Shared::new`): repairs stale or orphaned
+/// `blob_promotion` rows left by an earlier crash so no account is permanently blocked with 409
+/// and no unattributed destination file is stranded on disk (R5 Group B, Astra #3).
+pub fn recover_on_startup(conn: &rusqlite::Connection, cfg: &crate::config::Config) -> anyhow::Result<()> {
+    let empty = std::sync::Mutex::new(std::collections::HashSet::new());
+    repair_orphan_promotions(conn, cfg, &empty).map_err(|e| anyhow::anyhow!("blob startup recovery: {}", e.1))
+}
+
+/// Repair `blob_promotion` rows that are stale (`blob` already exists) or orphaned (neither `blob`
+/// nor `blob_upload` exists for `(hash, account_id)`), scheduling ownership-checked cleanup of any
+/// destination file left on disk before removing the promotion row (R5 Group B, Astra #3).
+fn repair_orphan_promotions(
+    conn: &rusqlite::Connection,
+    cfg: &crate::config::Config,
+    open: &std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+) -> Result<(), BlobError> {
+    {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
+        tx.execute(
+            "DELETE FROM blob_promotion WHERE EXISTS(SELECT 1 FROM blob WHERE blob.hash = blob_promotion.hash)",
+            [],
+        )
+        .map_err(internal)?;
+        tx.commit().map_err(internal)?;
+    }
+    let orphans: Vec<(String, String)> = {
+        let mut st = conn
+            .prepare_cached(
+                "SELECT p.hash, p.account_id FROM blob_promotion p
+                 WHERE NOT EXISTS(SELECT 1 FROM blob b WHERE b.hash = p.hash)
+                   AND NOT EXISTS(SELECT 1 FROM blob_upload u WHERE u.hash = p.hash AND u.account_id = p.account_id)",
+            )
+            .map_err(internal)?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?
+    };
+    for (hash, account) in orphans {
+        if open.lock().unwrap_or_else(|e| e.into_inner()).contains(&(hash.clone(), account.clone())) {
+            continue;
+        }
+        repair_single_orphan_promotion(conn, cfg, &hash, &account)?;
+    }
+    Ok(())
+}
+
+/// Repair an orphaned `blob_promotion` for one `hash` if its recorded owner no longer has a
+/// `blob_upload` row and is not actively in flight.
+fn repair_orphan_promotion_for_hash(
+    conn: &rusqlite::Connection,
+    cfg: &crate::config::Config,
+    hash: &str,
+    open: &std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+) -> Result<(), BlobError> {
+    let Some(owner) = promotion_owner(conn, hash)? else {
+        return Ok(());
+    };
+    if open.lock().unwrap_or_else(|e| e.into_inner()).contains(&(hash.to_string(), owner.clone())) {
+        return Ok(());
+    }
+    repair_single_orphan_promotion(conn, cfg, hash, &owner)
+}
+
+fn repair_single_orphan_promotion(
+    conn: &rusqlite::Connection,
+    cfg: &crate::config::Config,
+    hash: &str,
+    account: &str,
+) -> Result<(), BlobError> {
+    let dest = valid_hash(hash).then(|| sharded(&cfg.blob_dir(), hash));
+    let removed = {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
+        let has_blob: bool = tx
+            .query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get(0))
+            .map_err(internal)?;
+        if has_blob {
+            tx.execute("DELETE FROM blob_promotion WHERE hash = ?1", [hash]).map_err(internal)?;
+            tx.commit().map_err(internal)?;
+            return Ok(());
+        }
+        let has_upload: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM blob_upload WHERE hash = ?1 AND account_id = ?2)",
+                params![hash, account],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if has_upload {
+            return Ok(());
+        }
+        if let Some(dest) = &dest {
+            remember_cleanup(&tx, hash, account, dest).map_err(internal)?;
+        }
+        let n = tx
+            .execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+            .map_err(internal)?;
+        tx.commit().map_err(internal)?;
+        n > 0
+    };
+    if removed && let Some(dest) = dest {
+        unlink_tracked(conn, hash, account, &dest)?;
+    }
+    Ok(())
+}
+
+/// Retry the recorded cleanup files (at most `max`), part of the expiry sweep. Part records whose
+/// file is tracked again by a live upload of the same account belong to that upload; destination
+/// records (`name == hash`) are only unlinked when neither `blob` nor `blob_promotion` owns `hash`.
 fn sweep_cleanup(
     conn: &rusqlite::Connection,
     cfg: &crate::config::Config,
@@ -382,29 +554,49 @@ fn sweep_cleanup(
                 params![hash, account, name],
             )
         };
-        // only ever a part beside a valid hash: never a path a record could steer elsewhere
-        if !valid_hash(&hash) || (name != format!("{hash}.{account}.part") && name != format!("{hash}.part")) {
+        let is_dest = name == hash;
+        let is_part = name == format!("{hash}.{account}.part") || name == format!("{hash}.part");
+        // only ever a part or destination beside a valid hash: never a path a record could steer
+        if !valid_hash(&hash) || (!is_part && !is_dest) {
             forget()?;
             continue;
         }
-        if open.lock().unwrap_or_else(|e| e.into_inner()).contains(&(hash.clone(), account.clone())) {
-            continue;
-        }
         let dest = sharded(&cfg.blob_dir(), &hash);
-        let live: Option<bool> = conn
-            .query_row(
-                "SELECT legacy FROM blob_upload WHERE hash = ?1 AND account_id = ?2",
-                params![hash, account],
-                |r| Ok(r.get::<_, i64>(0)? != 0),
-            )
-            .optional()?;
-        match live {
-            Some(true) => continue,
-            Some(false) if name == format!("{hash}.{account}.part") => {
+        if is_dest {
+            if open.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(h, _)| h == &hash) {
+                continue;
+            }
+            let has_blob: bool =
+                conn.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [&hash], |r| r.get(0))?;
+            if has_blob {
+                // A live stored blob now owns `dest`: drop the stale cleanup entry without touching it.
                 forget()?;
                 continue;
             }
-            _ => {}
+            let has_promo: bool =
+                conn.query_row("SELECT EXISTS(SELECT 1 FROM blob_promotion WHERE hash = ?1)", [&hash], |r| r.get(0))?;
+            if has_promo {
+                continue;
+            }
+        } else {
+            if open.lock().unwrap_or_else(|e| e.into_inner()).contains(&(hash.clone(), account.clone())) {
+                continue;
+            }
+            let live: Option<bool> = conn
+                .query_row(
+                    "SELECT legacy FROM blob_upload WHERE hash = ?1 AND account_id = ?2",
+                    params![hash, account],
+                    |r| Ok(r.get::<_, i64>(0)? != 0),
+                )
+                .optional()?;
+            match live {
+                Some(true) => continue,
+                Some(false) if name == format!("{hash}.{account}.part") => {
+                    forget()?;
+                    continue;
+                }
+                _ => {}
+            }
         }
         match fs::remove_file(dest.with_file_name(&name)) {
             Ok(()) => {
@@ -453,35 +645,11 @@ fn promotion_owner(conn: &rusqlite::Connection, hash: &str) -> Result<Option<Str
         .map_err(internal)
 }
 
-/// Claim the right to rename this account's verified part into the shared path, before the rename. A
-/// crash between the rename and the `blob` row leaves this record, so the file can only ever be
-/// finished by the account that verified it. `false` when another account's promotion owns the hash.
-fn begin_promotion(
-    conn: &rusqlite::Connection,
-    hash: &str,
-    account: &str,
-    size: u64,
-    mime: &str,
-    now: i64,
-) -> Result<bool, BlobError> {
-    // a record whose blob row exists is stale (the crash window closed): it must not block anyone
-    conn.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash])
-        .map_err(internal)?;
-    conn.execute(
-        "INSERT INTO blob_promotion(hash, account_id, size, mime, at) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(hash) DO NOTHING",
-        params![hash, account, size as i64, mime, now],
-    )
-    .map_err(internal)?;
-    Ok(promotion_owner(conn, hash)?.as_deref() == Some(account))
-}
-
 /// Turn this account's verified, completed upload into the shared blob (D-119): the first account to
 /// finish stores the file; a later one sending the same bytes becomes a `blob_holder` of it, not a
-/// second copy. Also the crash path, when the part was renamed but SQLite was not updated. The
-/// upload row is removed either way.
+/// second copy. Always runs inside an active IMMEDIATE transaction (`&Transaction`, Astra #3).
 fn promote(
-    conn: &rusqlite::Connection,
+    tx: &rusqlite::Transaction<'_>,
     hash: &str,
     account: &str,
     size: u64,
@@ -489,9 +657,9 @@ fn promote(
     now: i64,
 ) -> Result<(), BlobError> {
     let exists: bool =
-        conn.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get(0)).map_err(internal)?;
+        tx.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get(0)).map_err(internal)?;
     if exists {
-        conn.execute(
+        tx.execute(
             "INSERT INTO blob_holder(hash, account_id, received, matches, is_complete)
              VALUES (?1, ?2, ?3, 1, 1)
              ON CONFLICT(hash, account_id) DO UPDATE SET received = ?3, matches = 1, is_complete = 1
@@ -500,41 +668,168 @@ fn promote(
         )
         .map_err(internal)?;
     } else {
-        conn.execute(
+        tx.execute(
             "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
              VALUES (?1,?2,?3,?4,?5,?2,1)",
             params![hash, size as i64, mime, now, account],
         )
         .map_err(internal)?;
     }
-    conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+    tx.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
         .map_err(internal)?;
-    conn.execute("DELETE FROM blob_promotion WHERE hash = ?1", [hash]).map_err(internal)?;
+    tx.execute("DELETE FROM blob_promotion WHERE hash = ?1", [hash]).map_err(internal)?;
+    // Any stale dest-cleanup record for this hash is superseded by the live blob.
+    tx.execute("DELETE FROM blob_cleanup WHERE hash = ?1 AND name = ?1", [hash]).map_err(internal)?;
     Ok(())
 }
 
-/// Finish a verified rename that a crash interrupted before its `blob` row (the caller has checked
-/// that the record is this account's and the file is in place). It stores a file just as the last PUT
-/// does, so the same final quota check applies (review round 2, Sol-5). The check and the promotion
-/// are one IMMEDIATE transaction: the operator CLI writes quotas through its own SQLite connection,
-/// and its change lands wholly before or wholly after this decision. `false` when over the limit;
-/// nothing is changed then, and the row, its record and the file stay for a later attempt.
-fn recover_promotion(
+/// Outcome of the unified post-rename promotion (`recover_renamed`) or verified-part finish
+/// (`finish_verified`) engine (R5 Group B).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinishOutcome {
+    Finished,
+    OverQuota,
+    ForeignOwner,
+    PartMissing,
+}
+
+/// Finish a verified rename that is already at `dest` (either immediately after `fs::rename` or
+/// recovering a crash after rename). Checks quota and promotes inside ONE IMMEDIATE transaction,
+/// and tracks any remaining secondary legacy part path in `blob_cleanup` before unlinking it.
+#[allow(clippy::too_many_arguments)]
+fn recover_renamed(
     conn: &rusqlite::Connection,
     cfg: &crate::config::Config,
     hash: &str,
     account: &str,
     size: u64,
     mime: &str,
+    legacy: bool,
+    renamed_from: Option<&std::path::Path>,
     now: i64,
-) -> Result<bool, BlobError> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
-    if !crate::accounts::fits_uploading(&tx, cfg, account, size, Some(hash)).map_err(internal)? {
-        return Ok(false);
+) -> Result<FinishOutcome, BlobError> {
+    let dest = sharded(&cfg.blob_dir(), hash);
+    let extra_parts: Vec<PathBuf> =
+        all_part_paths(&dest, account, legacy).into_iter().filter(|p| renamed_from != Some(p.as_path())).collect();
+    {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
+        if !crate::accounts::fits_uploading(&tx, cfg, account, size, Some(hash)).map_err(internal)? {
+            tx.execute(
+                "UPDATE blob_upload SET state = 'renamed', received = size WHERE hash = ?1 AND account_id = ?2",
+                params![hash, account],
+            )
+            .map_err(internal)?;
+            tx.commit().map_err(internal)?;
+            return Ok(FinishOutcome::OverQuota);
+        }
+        for extra in &extra_parts {
+            remember_cleanup(&tx, hash, account, extra).map_err(internal)?;
+        }
+        promote(&tx, hash, account, size, mime, now)?;
+        tx.commit().map_err(internal)?;
     }
-    promote(&tx, hash, account, size, mime, now)?;
-    tx.commit().map_err(internal)?;
-    Ok(true)
+    for extra in &extra_parts {
+        unlink_tracked(conn, hash, account, extra)?;
+    }
+    Ok(FinishOutcome::Finished)
+}
+
+/// Unified promotion for a hash-verified part file on disk, shared by `head_settle` and
+/// `settle_chunk` (R5 Group B, Astra #1/#3/#9). Whenever the verified part still exists and no
+/// `blob` row exists yet, it claims `blob_promotion` (repairing any orphan lock first while keeping
+/// the foreign-owner guard), renames `part` over `dest` (never discarding `part` just because an
+/// older `dest` exists), and finishes via `recover_renamed`.
+#[allow(clippy::too_many_arguments)]
+fn finish_verified(
+    conn: &rusqlite::Connection,
+    cfg: &crate::config::Config,
+    open: &std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    hash: &str,
+    account: &str,
+    size: u64,
+    mime: &str,
+    part: &std::path::Path,
+    legacy: bool,
+    now: i64,
+) -> Result<FinishOutcome, BlobError> {
+    let dest = sharded(&cfg.blob_dir(), hash);
+    let parts = all_part_paths(&dest, account, legacy);
+    // Repair an orphaned `blob_promotion` for this hash before claiming it (Astra #3).
+    repair_orphan_promotion_for_hash(conn, cfg, hash, open)?;
+
+    // Transaction 1 (IMMEDIATE): either promote directly into `blob_holder` if `blob` already
+    // exists, or claim `blob_promotion` before renaming our verified `part` over `dest`.
+    let already_stored = {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
+        let stored: bool = tx
+            .query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get(0))
+            .map_err(internal)?;
+        if stored {
+            for p in &parts {
+                remember_cleanup(&tx, hash, account, p).map_err(internal)?;
+            }
+            promote(&tx, hash, account, size, mime, now)?;
+            tx.commit().map_err(internal)?;
+            true
+        } else {
+            tx.execute(
+                "DELETE FROM blob_promotion WHERE hash = ?1 AND EXISTS(SELECT 1 FROM blob WHERE hash = ?1)",
+                [hash],
+            )
+            .map_err(internal)?;
+            tx.execute(
+                "INSERT INTO blob_promotion(hash, account_id, size, mime, at) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(hash) DO NOTHING",
+                params![hash, account, size as i64, mime, now],
+            )
+            .map_err(internal)?;
+            if promotion_owner(&tx, hash)?.as_deref() != Some(account) {
+                return Ok(FinishOutcome::ForeignOwner);
+            }
+            tx.execute(
+                "UPDATE blob_upload SET state = 'verified', received = size WHERE hash = ?1 AND account_id = ?2",
+                params![hash, account],
+            )
+            .map_err(internal)?;
+            tx.commit().map_err(internal)?;
+            false
+        }
+    };
+    if already_stored {
+        for p in &parts {
+            unlink_tracked(conn, hash, account, p)?;
+        }
+        return Ok(FinishOutcome::Finished);
+    }
+
+    // Single filesystem step: rename our verified `part` into `dest`, replacing any stale
+    // unattributed `dest` (Astra #1).
+    if let Err(e) = fs::rename(part, &dest) {
+        let extra: Vec<PathBuf> = parts.into_iter().filter(|p| p.as_path() != part).collect();
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
+        tx.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+            .map_err(internal)?;
+        if e.kind() == std::io::ErrorKind::NotFound {
+            for p in &extra {
+                remember_cleanup(&tx, hash, account, p).map_err(internal)?;
+            }
+            tx.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+                .map_err(internal)?;
+            tx.commit().map_err(internal)?;
+            for p in &extra {
+                unlink_tracked(conn, hash, account, p)?;
+            }
+            return Ok(FinishOutcome::PartMissing);
+        }
+        tx.commit().map_err(internal)?;
+        return Err(internal(e));
+    }
+
+    // Transaction 2 (IMMEDIATE): finalize grant via the shared post-rename promoter.
+    recover_renamed(conn, cfg, hash, account, size, mime, legacy, Some(part), now)
 }
 
 fn row(conn: &rusqlite::Connection, hash: &str) -> Result<Option<Row>, BlobError> {
@@ -744,25 +1039,31 @@ fn head_lookup(s: &AppState, hash: &str, h: &HeaderMap) -> Result<HeadStep, Blob
                 (StatusCode::PARTIAL_CONTENT, [("upload-offset", offset.to_string())]).into_response(),
             ));
         };
-        let part = part_for_upload(&dest, &me.account_id, u.legacy);
-        // Crash between `fs::rename` and `promote`: recover the verified file for its recorded
-        // owner instead of rewinding `blob_upload` and orphaning `blob_promotion` (R4 Hyd-2).
+        let (part, part_state) = resolve_upload_part(&dest, &me.account_id, u.legacy).map_err(internal)?;
+        // Crash between `fs::rename` and `promote`: only when ALL parts are genuinely missing
+        // (`PartState::Missing`) and we own `blob_promotion` with `dest` of the exact length.
         if u.received == u.size
-            && !part.exists()
-            && dest.metadata().is_ok_and(|m| m.len() == u.size)
+            && part_state == PartState::Missing
             && row(&conn, hash)?.is_none()
             && promotion_owner(&conn, hash)?.as_deref() == Some(me.account_id.as_str())
+            && matches!(probe_file(&dest).map_err(internal)?, PartState::Present(len) if len == u.size)
         {
-            if !recover_promotion(&conn, &s.cfg, hash, &me.account_id, u.size, &u.mime, now_ms())? {
-                return Err(quota());
+            match recover_renamed(&conn, &s.cfg, hash, &me.account_id, u.size, &u.mime, u.legacy, None, now_ms())? {
+                FinishOutcome::Finished => {
+                    return Ok(HeadStep::Answer(
+                        (StatusCode::OK, [(header::CONTENT_LENGTH, u.size.to_string())]).into_response(),
+                    ));
+                }
+                FinishOutcome::OverQuota => return Err(quota()),
+                FinishOutcome::ForeignOwner => return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict")),
+                FinishOutcome::PartMissing => return Ok(HeadStep::Answer(StatusCode::NOT_FOUND.into_response())),
             }
-            return Ok(HeadStep::Answer(
-                (StatusCode::OK, [(header::CONTENT_LENGTH, u.size.to_string())]).into_response(),
-            ));
         }
-        // the bytes on disk are the truth: a crash between claiming a chunk and writing it leaves
-        // the row ahead of the file, and a HEAD that repeated the row's number would skip the tail
-        let on_disk = part.metadata().map(|m| m.len()).unwrap_or(0).min(u.size);
+        // The bytes on disk are the truth (never collapsing metadata I/O errors to 0, Astra #9).
+        let on_disk = match part_state {
+            PartState::Present(len) => len.min(u.size),
+            PartState::Missing => 0,
+        };
         if on_disk != u.received {
             conn.execute(
                 "UPDATE blob_upload SET received = ?3 WHERE hash = ?1 AND account_id = ?2",
@@ -771,8 +1072,8 @@ fn head_lookup(s: &AppState, hash: &str, h: &HeaderMap) -> Result<HeadStep, Blob
             .map_err(internal)?;
         }
         if on_disk == u.size {
-            // every byte is on disk but nothing was promoted (a crash after the final write, before
-            // the rename or the settle): hash it off the writer and finish it, still under the claim
+            // Every byte is on disk (including pre-rename crashes with or without `blob_promotion`):
+            // hash it off the writer and finish via `finish_verified` (Astra #1).
             return Ok(HeadStep::Verify {
                 account: me.account_id.clone(),
                 size: u.size,
@@ -781,19 +1082,14 @@ fn head_lookup(s: &AppState, hash: &str, h: &HeaderMap) -> Result<HeadStep, Blob
                 part,
             });
         }
-        if part.is_file() && on_disk > 0 {
+        if on_disk > 0 {
             return Ok(HeadStep::Answer(
                 (StatusCode::PARTIAL_CONTENT, [("upload-offset", on_disk.to_string())]).into_response(),
             ));
         }
-        // nothing on disk to resume: the row is stale (its part was never written, or somebody
-        // removed it). Drop it - it holds quota and one of the account's open-upload slots - along
-        // with any unrecovered promotion record of ours (R4 Hyd-2), and answer with the stored
-        // file when this account may read it, else let the client start over.
-        conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, me.account_id])
-            .map_err(internal)?;
-        conn.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, me.account_id])
-            .map_err(internal)?;
+        // Nothing on disk (or a 0-byte file): atomically retire the upload row, our promotion
+        // record, and ALL part files (including any 0-byte or dual legacy file, Astra #3/#9).
+        retire_stale_upload(&conn, &dest, hash, &me.account_id, u.legacy)?;
         if let Some(r) = row(&conn, hash)?
             && can_read(&conn, &me.account_id, hash, &r.uploader)?
             && dest.is_file()
@@ -813,10 +1109,9 @@ fn head_lookup(s: &AppState, hash: &str, h: &HeaderMap) -> Result<HeadStep, Blob
     Ok(HeadStep::Answer(StatusCode::NOT_FOUND.into_response()))
 }
 
-/// Phase 3 of a HEAD, on the writer with the claim held: rename the verified part into place (or
-/// drop it, when another account stored the same bytes meanwhile) and record it; a part that does
-/// not hash to its name is dropped, so the next attempt starts clean.
-#[allow(clippy::too_many_arguments)] // the phase's whole state, carried from phases 1 and 2
+/// Phase 3 of a HEAD, on the writer with the claim held: delegates to the shared `finish_verified`
+/// engine (R5 Group B, Astra #1/#3/#9).
+#[allow(clippy::too_many_arguments)]
 fn head_settle(
     s: &AppState,
     hash: &str,
@@ -830,54 +1125,24 @@ fn head_settle(
     let _claim = claim;
     let dest = path(s, hash)?;
     let conn = s.db.write(crate::metrics::current_class());
-    // suspended while the part was hashed: answer as phase 1 does for a suspended account, and keep
-    // the part and its row so a HEAD after a resume finishes them (review round 2, Sol-6)
+    let legacy = upload_row(&conn, hash, account)?.is_some_and(|u| u.legacy);
     if crate::accounts::suspended(&conn, account).map_err(internal)? {
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
     if !matches {
-        drop_upload(&conn, hash, account, part)?;
+        drop_upload(&conn, &dest, hash, account, legacy, true)?;
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
-    // the same final check as the last PUT (D-167): a quota lowered while this upload ran, or
-    // another upload that finished first, must not be exceeded by a HEAD (review of the D1 range,
-    // finding 2)
     if !crate::accounts::fits_uploading(&conn, &s.cfg, account, size, Some(hash)).map_err(internal)? {
-        drop_upload(&conn, hash, account, part)?;
+        drop_upload(&conn, &dest, hash, account, legacy, true)?;
         return Err(quota());
     }
-    let stored: bool =
-        conn.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get(0)).map_err(internal)?;
-    if stored {
-        // another account stored the same bytes: this upload is a proof of them
-        discard_part(&conn, hash, account, part)?;
-    } else if dest.exists() {
-        // destination without a blob row: the crash window after a verified rename. Only the account
-        // that recorded it may finish it (review round 2, Sol-1 / GLM-1).
-        if promotion_owner(&conn, hash)?.as_deref() != Some(account) {
-            return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
-        }
-        discard_part(&conn, hash, account, part)?;
-    } else {
-        if !begin_promotion(&conn, hash, account, size, mime, now_ms())? {
-            return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
-        }
-        if let Err(e) = fs::rename(part, &dest) {
-            conn.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])
-                .map_err(internal)?;
-            if e.kind() == std::io::ErrorKind::NotFound {
-                // a cancelled request or the sweep took it: the next request starts again
-                conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
-                    .map_err(internal)?;
-                return Ok(StatusCode::NOT_FOUND.into_response());
-            }
-            // the verified part is still there: its row keeps tracking it, and the next HEAD tries the
-            // rename again (review round 2, Sol-7)
-            return Err(internal(e));
-        }
+    match finish_verified(&conn, &s.cfg, &s.open_uploads, hash, account, size, mime, part, legacy, now_ms())? {
+        FinishOutcome::Finished => Ok((StatusCode::OK, [(header::CONTENT_LENGTH, size.to_string())]).into_response()),
+        FinishOutcome::OverQuota => Err(quota()),
+        FinishOutcome::ForeignOwner => Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict")),
+        FinishOutcome::PartMissing => Ok(StatusCode::NOT_FOUND.into_response()),
     }
-    promote(&conn, hash, account, size, mime, now_ms())?;
-    Ok((StatusCode::OK, [(header::CONTENT_LENGTH, size.to_string())]).into_response())
 }
 
 /// One request per (blob hash, account) from its first writer phase to its last (D-167 finding 3):
@@ -954,51 +1219,51 @@ fn claim_chunk(
     }
     // Every in-progress upload (new blob or proof of a private blob) stages in `blob_upload` with
     // its own per-account part file, offset, reservation and expiry (D-119, R5 Group A).
-    let part = part_for_upload(&dest, &me.account_id, current.as_ref().is_some_and(|u| u.legacy));
     let Some(claim) = s.claim_upload(hash, &me.account_id) else {
         return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
+    };
+    let legacy = current.as_ref().is_some_and(|u| u.legacy);
+    let (part, part_state) = if current.is_some() {
+        resolve_upload_part(&dest, &me.account_id, legacy).map_err(internal)?
+    } else {
+        (part_for(&dest, &me.account_id), PartState::Missing)
     };
     if let Some(u) = &current {
         if u.size != total {
             return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
         }
-        if u.received == u.size && !part.exists() {
+        if u.received == u.size && part_state == PartState::Missing {
             // Only inspect `dest` when this account owns the promotion record and no `blob` row
             // exists yet (Invariant A: never branch on another account's `dest`).
             if row(&conn, hash)?.is_none()
                 && promotion_owner(&conn, hash)?.as_deref() == Some(me.account_id.as_str())
-                && dest.metadata().is_ok_and(|m| m.len() == u.size)
+                && matches!(probe_file(&dest).map_err(internal)?, PartState::Present(len) if len == u.size)
             {
-                if !recover_promotion(&conn, &s.cfg, hash, &me.account_id, u.size, &u.mime, now_ms())? {
-                    return Err(quota());
+                match recover_renamed(&conn, &s.cfg, hash, &me.account_id, u.size, &u.mime, u.legacy, None, now_ms())? {
+                    FinishOutcome::Finished => {
+                        return Ok((me.account_id, Chunk::Answer(StatusCode::OK.into_response())));
+                    }
+                    FinishOutcome::OverQuota => return Err(quota()),
+                    FinishOutcome::ForeignOwner | FinishOutcome::PartMissing => {
+                        return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
+                    }
                 }
-                return Ok((me.account_id, Chunk::Answer(StatusCode::OK.into_response())));
             }
             if let Some(r) = row(&conn, hash)?
                 && (r.uploader == me.account_id || holds(&conn, hash, &me.account_id)?)
             {
-                conn.execute(
-                    "DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2",
-                    params![hash, me.account_id],
-                )
-                .map_err(internal)?;
+                retire_stale_upload(&conn, &dest, hash, &me.account_id, u.legacy)?;
                 return Ok((me.account_id, Chunk::Answer(StatusCode::OK.into_response())));
             }
-            // Nothing of ours on disk and not our promotion: clear the stale row and let the client
-            // re-HEAD / restart, identically whether `hash` is absent or stored privately elsewhere.
-            conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, me.account_id])
-                .map_err(internal)?;
-            conn.execute(
-                "DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2",
-                params![hash, me.account_id],
-            )
-            .map_err(internal)?;
+            // Nothing of ours on disk and not our promotion: atomically clear stale row & promotion.
+            retire_stale_upload(&conn, &dest, hash, &me.account_id, u.legacy)?;
             return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
         }
         if start != 0 {
-            // The bytes on disk are the truth: a crash between claiming a chunk and writing it
-            // leaves the row ahead of the file, so a restarted upload lands on what is there.
-            let on_disk = part.metadata().map(|m| m.len()).unwrap_or(0).min(u.size);
+            let on_disk = match part_state {
+                PartState::Present(len) => len.min(u.size),
+                PartState::Missing => 0,
+            };
             if on_disk != u.received {
                 conn.execute(
                     "UPDATE blob_upload SET received = ?3 WHERE hash = ?1 AND account_id = ?2",
@@ -1028,18 +1293,27 @@ fn claim_chunk(
             return Err(BlobError(StatusCode::TOO_MANY_REQUESTS, "too_many_uploads"));
         }
         conn.execute(
-            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at) VALUES (?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+             VALUES (?1,?2,?3,?4,?5,?6,'receiving')",
             params![hash, me.account_id, total as i64, mime, (end + 1) as i64, now],
         )
         .map_err(internal)?;
     } else {
-        // a continuation renews the clock: expiry counts from the last chunk received, or a slow but
-        // live upload could be dropped between two of its parts (D-167 finding 5)
-        conn.execute(
-            "UPDATE blob_upload SET received = ?3, stored_at = ?4 WHERE hash = ?1 AND account_id = ?2",
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
+        if start == 0 {
+            // Restarting from byte 0 replaces the part file, so any prior pre-rename promotion
+            // record of ours is no longer valid.
+            tx.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, me.account_id])
+                .map_err(internal)?;
+        }
+        tx.execute(
+            "UPDATE blob_upload SET received = ?3, stored_at = ?4, state = 'receiving'
+             WHERE hash = ?1 AND account_id = ?2",
             params![hash, me.account_id, (end + 1) as i64, now],
         )
         .map_err(internal)?;
+        tx.commit().map_err(internal)?;
     }
     Ok((me.account_id, Chunk::Write { claim, part }))
 }
@@ -1082,9 +1356,8 @@ fn file_matches(path: &std::path::Path, hash: &str) -> std::io::Result<bool> {
     Ok(format!("{:x}", hasher.finalize()) == hash)
 }
 
-/// Phase 4, on the writer with the claim still held: the verdict, the final quota check and the
-/// promotion, so the bytes hashed are exactly the bytes stored (or, when another account stored the
-/// same bytes meanwhile, exactly the bytes proved).
+/// Phase 4, on the writer with the claim still held: delegates to the shared `finish_verified`
+/// engine (R5 Group B, Astra #1/#3/#9).
 fn settle_chunk(s: &AppState, hash: &str, total: u64, matches: bool, account: &str) -> Result<Response, BlobError> {
     let dest = path(s, hash)?;
     let conn = s.db.write(crate::metrics::current_class());
@@ -1097,53 +1370,26 @@ fn settle_chunk(s: &AppState, hash: &str, total: u64, matches: bool, account: &s
         .optional()
         .map_err(internal)?;
     let (mime, legacy) = row.map_or((None, false), |(mime, legacy)| (Some(mime), legacy));
-    // The claim checked the suspension before the bytes were written and hashed; one that landed
-    // since must still stop this from storing a file (review round 2, Sol-6). Nothing is dropped:
-    // the part and its row stay, and a HEAD after a resume finishes them.
     if crate::accounts::suspended(&conn, account).map_err(internal)? {
         return Err(suspended());
     }
     let part = part_for_upload(&dest, account, legacy);
     if !matches {
-        drop_upload(&conn, hash, account, &part)?;
+        drop_upload(&conn, &dest, hash, account, legacy, true)?;
         return Err(bad("hash_mismatch"));
     }
-    // D-167 once more, now that the size is final: a quota lowered while this upload ran, or two
-    // uploads that each started under the limit. These bytes become a stored file, so they are
-    // added in full (`total`); `Some(hash)` takes this upload's own reservation out of the other
-    // half of the sum, or they would be charged twice. The partial is not a stored file - it is
-    // removed and the account is told why - and nothing else is touched.
     if !crate::accounts::fits_uploading(&conn, &s.cfg, account, total, Some(hash)).map_err(internal)? {
-        drop_upload(&conn, hash, account, &part)?;
+        drop_upload(&conn, &dest, hash, account, legacy, true)?;
         return Err(quota());
     }
-    let exists: bool =
-        conn.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get(0)).map_err(internal)?;
-    if !exists {
-        let mime = mime.as_deref().unwrap_or("application/octet-stream");
-        if !begin_promotion(&conn, hash, account, total, mime, now_ms())? {
-            // another account's verified rename owns this hash (in flight, or crashed and waiting to
-            // be recovered): keep our part and let the retry find their blob row and become a holder
-            return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
+    let mime = mime.as_deref().unwrap_or("application/octet-stream");
+    match finish_verified(&conn, &s.cfg, &s.open_uploads, hash, account, total, mime, &part, legacy, now_ms())? {
+        FinishOutcome::Finished => Ok(StatusCode::CREATED.into_response()),
+        FinishOutcome::OverQuota => Err(quota()),
+        FinishOutcome::ForeignOwner | FinishOutcome::PartMissing => {
+            Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"))
         }
-        if let Err(e) = fs::rename(&part, &dest) {
-            conn.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])
-                .map_err(internal)?;
-            if e.kind() == std::io::ErrorKind::NotFound {
-                // a cancelled request or the sweep took it: clear the row and let the client restart
-                conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash, account])
-                    .map_err(internal)?;
-                return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
-            }
-            return Err(internal(e));
-        }
-    } else {
-        // another account promoted the same bytes while this upload ran: this one is a proof of
-        // them, and the shared file already holds exactly those bytes
-        discard_part(&conn, hash, account, &part)?;
     }
-    promote(&conn, hash, account, total, mime.as_deref().unwrap_or("application/octet-stream"), now_ms())?;
-    Ok(StatusCode::CREATED.into_response())
 }
 
 pub async fn put_blob(
@@ -2614,5 +2860,380 @@ mod tests {
             .query_row("SELECT received FROM blob_upload WHERE hash = ?1 AND account_id = 'a'", [&up], |r| r.get(0))
             .unwrap();
         assert_eq!(rec, 256, "in-progress upload preserved across migration replay");
+    }
+
+    /// Group (B) (Astra #1, #3, #9): crash-injection matrix across crash states and entry points
+    /// (`HEAD`, `PUT`, `settle`, `expiry`, `startup`), verifying verified parts always replace old
+    /// `dest` (keeping foreign-owner guard), orphan `blob_promotion` rows (with/without `dest`) are
+    /// repaired, 0-byte parts are removed, and both legacy part names are retired together.
+    #[test]
+    fn group_b_crash_injection_matrix() {
+        let _sweep = sweep_lock();
+        let good = vec![0x5Au8; 2048];
+        let good_hash = format!("{:x}", Sha256::digest(&good));
+        let stale_dest_bytes = vec![0x11u8; 2048];
+        let bad_bytes = vec![0xEEu8; 2048];
+
+        // 1. Pre-rename states with different bytes at `dest`: both WITH and WITHOUT our own
+        //    `blob_promotion` row, HEAD must rename the verified part over `dest` (never discard
+        //    `part` or 409) and the reopened stored file must hash to `good_hash` (Astra #1).
+        for (label, with_promo) in [("pre_rename_with_promo", true), ("pre_rename_without_promo", false)] {
+            let dir = TempDir(std::env::temp_dir().join(format!("chorus-gb-a1-{label}-{}", rand::random::<u64>())));
+            std::fs::create_dir_all(dir.0.clone()).unwrap();
+            let mut cfg = crate::config::Config::default();
+            cfg.server.data_dir = dir.0.clone();
+            let dest = sharded(&cfg.blob_dir(), &good_hash);
+            let part = part_for(&dest, "a");
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::write(&dest, &stale_dest_bytes).unwrap();
+            std::fs::write(&part, &good).unwrap();
+            {
+                let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+                crate::db::migrate(&mut conn).unwrap();
+                conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+                conn.execute(
+                    "INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at)
+                     VALUES ('a-device','a','a','a','cli','k',0)",
+                    [],
+                )
+                .unwrap();
+                let now = crate::now_ms();
+                conn.execute(
+                    "INSERT INTO session(token_hash,device_id,created_at,expires_at) VALUES (?1,'a-device',?2,?3)",
+                    rusqlite::params![crate::auth::hash("t"), now, now + 3_600_000],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+                     VALUES (?1,'a',?2,'application/octet-stream',?2,?3)",
+                    rusqlite::params![good_hash, good.len() as i64, now],
+                )
+                .unwrap();
+                if with_promo {
+                    conn.execute(
+                        "INSERT INTO blob_promotion(hash,account_id,size,mime,at)
+                         VALUES (?1,'a',?2,'application/octet-stream',?3)",
+                        rusqlite::params![good_hash, good.len() as i64, now],
+                    )
+                    .unwrap();
+                }
+            }
+            let conn = crate::db::open(&cfg.db_path()).unwrap();
+            let s = crate::app::Shared::new(conn, cfg.clone()).unwrap();
+            let step = head_lookup(&s, &good_hash, &alice_headers()).unwrap();
+            let HeadStep::Verify { account, size, mime, claim, part: vpart } = step else {
+                panic!("{label}: expected HeadStep::Verify for full part");
+            };
+            assert!(file_matches(&vpart, &good_hash).unwrap());
+            let resp = head_settle(&s, &good_hash, &account, size, &mime, &vpart, true, claim)
+                .unwrap_or_else(|e| panic!("{label}: head_settle failed with {:?} {}", e.0, e.1));
+            assert_eq!(resp.status(), StatusCode::OK, "{label}: HEAD must complete verified part");
+            s.shutdown();
+            drop(s);
+
+            // Reopen and verify stored digest matches `good_hash`, not `stale_dest_bytes`.
+            assert!(file_matches(&dest, &good_hash).unwrap(), "{label}: stored dest must match verified digest");
+            assert!(!part.exists(), "{label}: part was renamed into dest");
+            let conn = crate::db::open(&cfg.db_path()).unwrap();
+            let blob_ok: i64 = conn
+                .query_row("SELECT count(*) FROM blob WHERE hash = ?1 AND is_complete = 1", [&good_hash], |r| r.get(0))
+                .unwrap();
+            let promo_left: i64 = conn
+                .query_row("SELECT count(*) FROM blob_promotion WHERE hash = ?1", [&good_hash], |r| r.get(0))
+                .unwrap();
+            assert_eq!((blob_ok, promo_left), (1, 0), "{label}: promoted and lock cleared");
+        }
+
+        // 2. Foreign owner guard preserved: when 'b' owns `blob_promotion` (with a live upload row),
+        //    'a' must still get 409 and must not overwrite `dest`.
+        {
+            let dir = TempDir(std::env::temp_dir().join(format!("chorus-gb-foreign-{}", rand::random::<u64>())));
+            std::fs::create_dir_all(dir.0.clone()).unwrap();
+            let mut cfg = crate::config::Config::default();
+            cfg.server.data_dir = dir.0.clone();
+            let s = shared_for_a(&cfg);
+            let dest = sharded(&cfg.blob_dir(), &good_hash);
+            let part = part_for(&dest, "a");
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::write(&dest, &stale_dest_bytes).unwrap();
+            std::fs::write(&part, &good).unwrap();
+            {
+                let conn = s.db.write(crate::metrics::Class::Other);
+                conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('b','person','b',0)", []).unwrap();
+                for who in ["a", "b"] {
+                    conn.execute(
+                        "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+                         VALUES (?1,?2,?3,'application/octet-stream',?3,0)",
+                        rusqlite::params![good_hash, who, good.len() as i64],
+                    )
+                    .unwrap();
+                }
+                conn.execute(
+                    "INSERT INTO blob_promotion(hash,account_id,size,mime,at)
+                     VALUES (?1,'b',?2,'application/octet-stream',0)",
+                    rusqlite::params![good_hash, good.len() as i64],
+                )
+                .unwrap();
+            }
+            let claim = s.claim_upload(&good_hash, "a").unwrap();
+            let err =
+                head_settle(&s, &good_hash, "a", good.len() as u64, "application/octet-stream", &part, true, claim)
+                    .unwrap_err();
+            assert_eq!(err.0, StatusCode::CONFLICT, "foreign promotion owner must keep 409 guard");
+            assert_eq!(std::fs::read(&dest).unwrap(), stale_dest_bytes, "foreign dest must not be overwritten");
+            s.shutdown();
+        }
+
+        // 3. Orphan `blob_promotion` (neither `blob` nor `blob_upload` exists), with and without
+        //    `dest` on disk, repaired across entry points (`startup`, `expiry`, `settle`) (Astra #3).
+        for entry in ["startup", "expiry", "settle"] {
+            for with_dest in [false, true] {
+                let dir = TempDir(
+                    std::env::temp_dir()
+                        .join(format!("chorus-gb-orphan-{entry}-{with_dest}-{}", rand::random::<u64>())),
+                );
+                std::fs::create_dir_all(dir.0.clone()).unwrap();
+                let mut cfg = crate::config::Config::default();
+                cfg.server.data_dir = dir.0.clone();
+                let dest = sharded(&cfg.blob_dir(), &good_hash);
+                if with_dest {
+                    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                    std::fs::write(&dest, &stale_dest_bytes).unwrap();
+                }
+                let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+                crate::db::migrate(&mut conn).unwrap();
+                for who in ["a", "b"] {
+                    conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person',?1,0)", [who])
+                        .unwrap();
+                }
+                conn.execute(
+                    "INSERT INTO blob_promotion(hash,account_id,size,mime,at)
+                     VALUES (?1,'b',?2,'application/octet-stream',0)",
+                    rusqlite::params![good_hash, good.len() as i64],
+                )
+                .unwrap();
+
+                match entry {
+                    "startup" => {
+                        let s = crate::app::Shared::new(conn, cfg.clone()).unwrap();
+                        let promos: i64 =
+                            s.db.write(crate::metrics::Class::Other)
+                                .query_row("SELECT count(*) FROM blob_promotion WHERE hash = ?1", [&good_hash], |r| {
+                                    r.get(0)
+                                })
+                                .unwrap();
+                        assert_eq!(promos, 0, "startup repaired orphan blob_promotion (with_dest={with_dest})");
+                        assert!(!dest.exists(), "startup removed orphaned dest (with_dest={with_dest})");
+                        s.shutdown();
+                    }
+                    "expiry" => {
+                        expire_uploads(&conn, &cfg, crate::now_ms(), UPLOAD_TTL_MS, &open_set()).unwrap();
+                        let promos: i64 = conn
+                            .query_row("SELECT count(*) FROM blob_promotion WHERE hash = ?1", [&good_hash], |r| {
+                                r.get(0)
+                            })
+                            .unwrap();
+                        assert_eq!(promos, 0, "expiry repaired orphan blob_promotion (with_dest={with_dest})");
+                        assert!(!dest.exists(), "expiry removed orphaned dest (with_dest={with_dest})");
+                    }
+                    "settle" => {
+                        // Even without startup/expiry running first, another account's valid settle
+                        // repairs an orphan promotion and stores its own verified bytes.
+                        let part_a = part_for(&dest, "a");
+                        std::fs::create_dir_all(part_a.parent().unwrap()).unwrap();
+                        std::fs::write(&part_a, &good).unwrap();
+                        conn.execute(
+                            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+                             VALUES (?1,'a',?2,'application/octet-stream',?2,0)",
+                            rusqlite::params![good_hash, good.len() as i64],
+                        )
+                        .unwrap();
+                        let s = crate::app::Shared::new(conn, cfg.clone()).unwrap();
+                        // Re-inject the orphan row right before settle to test settle's own repair path.
+                        s.db.write(crate::metrics::Class::Other)
+                            .execute(
+                                "INSERT OR REPLACE INTO blob_promotion(hash,account_id,size,mime,at)
+                                 VALUES (?1,'b',?2,'application/octet-stream',0)",
+                                rusqlite::params![good_hash, good.len() as i64],
+                            )
+                            .unwrap();
+                        let resp = settle_chunk(&s, &good_hash, good.len() as u64, true, "a")
+                            .unwrap_or_else(|e| panic!("settle over orphan failed: {:?} {}", e.0, e.1));
+                        assert_eq!(resp.status(), StatusCode::CREATED);
+                        assert!(file_matches(&dest, &good_hash).unwrap(), "settle wrote verified bytes");
+                        s.shutdown();
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        // 4. Empty 0-byte part on HEAD must be unlinked (not orphaned) when HEAD drops the row (Astra #9).
+        {
+            let dir = TempDir(std::env::temp_dir().join(format!("chorus-gb-empty-part-{}", rand::random::<u64>())));
+            std::fs::create_dir_all(dir.0.clone()).unwrap();
+            let mut cfg = crate::config::Config::default();
+            cfg.server.data_dir = dir.0.clone();
+            let s = shared_for_a(&cfg);
+            let h_empty = format!("{:064x}", 901u32);
+            let part = part_for(&sharded(&cfg.blob_dir(), &h_empty), "a");
+            std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+            std::fs::write(&part, b"").unwrap();
+            s.db.write(crate::metrics::Class::Other)
+                .execute(
+                    "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+                     VALUES (?1,'a',1024,'application/octet-stream',0,0)",
+                    [&h_empty],
+                )
+                .unwrap();
+            let HeadStep::Answer(r) = head_lookup(&s, &h_empty, &alice_headers()).unwrap() else {
+                panic!("empty part should answer 404");
+            };
+            assert_eq!(r.status(), StatusCode::NOT_FOUND);
+            assert!(!part.exists(), "0-byte part file must be removed when HEAD drops stale row");
+            s.shutdown();
+        }
+
+        // 5. Dual legacy part names (`<hash>.a.part` AND `<hash>.part`) surviving until settlement
+        //    or drop must BOTH be cleaned up (Astra #9).
+        for (label, matches) in [("legacy_dual_verified", true), ("legacy_dual_mismatch", false)] {
+            let dir = TempDir(std::env::temp_dir().join(format!("chorus-gb-{label}-{}", rand::random::<u64>())));
+            std::fs::create_dir_all(dir.0.clone()).unwrap();
+            let mut cfg = crate::config::Config::default();
+            cfg.server.data_dir = dir.0.clone();
+            let s = shared_for_a(&cfg);
+            let dest = sharded(&cfg.blob_dir(), &good_hash);
+            let primary = part_for(&dest, "a");
+            let legacy_old = dest.with_extension("part");
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::write(&primary, if matches { &good } else { &bad_bytes }).unwrap();
+            std::fs::write(&legacy_old, &bad_bytes).unwrap();
+            s.db.write(crate::metrics::Class::Other)
+                .execute(
+                    "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,legacy)
+                     VALUES (?1,'a',?2,'application/octet-stream',?2,0,1)",
+                    rusqlite::params![good_hash, good.len() as i64],
+                )
+                .unwrap();
+            let res = settle_chunk(&s, &good_hash, good.len() as u64, matches, "a");
+            if matches {
+                assert_eq!(res.unwrap().status(), StatusCode::CREATED, "{label}");
+                assert!(file_matches(&dest, &good_hash).unwrap());
+            } else {
+                assert_eq!(res.unwrap_err().0, StatusCode::BAD_REQUEST, "{label}");
+            }
+            assert!(!primary.exists(), "{label}: primary part must be gone");
+            assert!(!legacy_old.exists(), "{label}: legacy <hash>.part must also be cleaned up");
+            s.shutdown();
+        }
+    }
+
+    /// Group (B) (Astra #3 & #9): an injected SQL error on the second deletion must roll back the
+    /// first deletion atomically (never stranding `blob_promotion`), and a non-NotFound metadata
+    /// error on HEAD must return 500 without deleting `blob_upload` or `blob_promotion`.
+    #[test]
+    fn group_b_atomic_rollback_and_metadata_error_preserve_rows() {
+        let _sweep = sweep_lock();
+        let h_stale = format!("{:064x}", 902u32);
+        let h_meta = format!("{:064x}", 903u32);
+
+        // 1. Injected failure on `DELETE FROM blob_promotion` during stale HEAD cleanup and expiry:
+        //    must roll back `DELETE FROM blob_upload` so `blob_promotion` is never stranded.
+        for mode in ["head_stale", "expiry_stale"] {
+            let dir =
+                TempDir(std::env::temp_dir().join(format!("chorus-gb-rollback-{mode}-{}", rand::random::<u64>())));
+            std::fs::create_dir_all(dir.0.clone()).unwrap();
+            let mut cfg = crate::config::Config::default();
+            cfg.server.data_dir = dir.0.clone();
+            let s = shared_for_a(&cfg);
+            {
+                let conn = s.db.write(crate::metrics::Class::Other);
+                conn.execute(
+                    "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+                     VALUES (?1,'a',1024,'application/octet-stream',1024,0)",
+                    [&h_stale],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO blob_promotion(hash,account_id,size,mime,at)
+                     VALUES (?1,'a',1024,'application/octet-stream',0)",
+                    [&h_stale],
+                )
+                .unwrap();
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_promo_del BEFORE DELETE ON blob_promotion
+                     BEGIN SELECT RAISE(ABORT, 'injected_second_delete_fail'); END;",
+                )
+                .unwrap();
+            }
+            if mode == "head_stale" {
+                assert!(head_lookup(&s, &h_stale, &alice_headers()).is_err(), "injected error surfaces");
+            } else {
+                let conn = s.db.write(crate::metrics::Class::Other);
+                assert!(
+                    expire_uploads(&conn, &cfg, 10 * 86_400_000, UPLOAD_TTL_MS, &open_set()).is_err(),
+                    "injected error surfaces"
+                );
+            }
+            let (ups, promos): (i64, i64) = {
+                let conn = s.db.write(crate::metrics::Class::Other);
+                (
+                    conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&h_stale], |r| r.get(0))
+                        .unwrap(),
+                    conn.query_row("SELECT count(*) FROM blob_promotion WHERE hash = ?1", [&h_stale], |r| r.get(0))
+                        .unwrap(),
+                )
+            };
+            assert_eq!(
+                (ups, promos),
+                (1, 1),
+                "{mode}: rollback must preserve blob_upload alongside blob_promotion (never strand 0,1)"
+            );
+            s.shutdown();
+        }
+
+        // 2. Non-NotFound metadata error on HEAD (directory at part path) must return 500 without
+        //    deleting `blob_upload` or `blob_promotion` (Astra #9).
+        {
+            let dir = TempDir(std::env::temp_dir().join(format!("chorus-gb-meta-err-{}", rand::random::<u64>())));
+            std::fs::create_dir_all(dir.0.clone()).unwrap();
+            let mut cfg = crate::config::Config::default();
+            cfg.server.data_dir = dir.0.clone();
+            let s = shared_for_a(&cfg);
+            let part = part_for(&sharded(&cfg.blob_dir(), &h_meta), "a");
+            std::fs::create_dir_all(&part).unwrap();
+            std::fs::write(part.join("held"), b"x").unwrap();
+            {
+                let conn = s.db.write(crate::metrics::Class::Other);
+                conn.execute(
+                    "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+                     VALUES (?1,'a',1024,'application/octet-stream',512,0)",
+                    [&h_meta],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO blob_promotion(hash,account_id,size,mime,at)
+                     VALUES (?1,'a',1024,'application/octet-stream',0)",
+                    [&h_meta],
+                )
+                .unwrap();
+            }
+            let err = match head_lookup(&s, &h_meta, &alice_headers()) {
+                Err(e) => e,
+                Ok(_) => panic!("non-regular part / metadata error must not silently drop upload"),
+            };
+            assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+            let (ups, promos): (i64, i64) = {
+                let conn = s.db.write(crate::metrics::Class::Other);
+                (
+                    conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&h_meta], |r| r.get(0))
+                        .unwrap(),
+                    conn.query_row("SELECT count(*) FROM blob_promotion WHERE hash = ?1", [&h_meta], |r| r.get(0))
+                        .unwrap(),
+                )
+            };
+            assert_eq!((ups, promos), (1, 1), "HEAD metadata error must keep row and promotion intact");
+            s.shutdown();
+        }
     }
 }
