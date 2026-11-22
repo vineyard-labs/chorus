@@ -1230,15 +1230,8 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
                 }
                 Kept::Open => {
                     if kind == "poll_nudge" {
-                        if !refresh_poll_nudge(
-                            conn,
-                            &recipient,
-                            &channel,
-                            source_op_id.as_deref(),
-                            None,
-                            now,
-                            &mut p,
-                        )? {
+                        if !refresh_poll_nudge(conn, &recipient, &channel, source_op_id.as_deref(), None, now, &mut p)?
+                        {
                             conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
                             continue;
                         }

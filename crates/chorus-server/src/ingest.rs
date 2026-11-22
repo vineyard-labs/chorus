@@ -153,7 +153,10 @@ fn accept_op(
         && conn
             .prepare_cached("SELECT EXISTS(SELECT 1 FROM space WHERE id = ?1)")?
             .query_row([o.scope.strip_prefix("space:").unwrap_or_default()], |r| r.get::<_, bool>(0))?;
-    if !preserved && !defer_message_owner && let Some(why) = foreign_item(conn, &author, &o)? {
+    if !preserved
+        && !defer_message_owner
+        && let Some(why) = foreign_item(conn, &author, &o)?
+    {
         return Ok((AckResult::err(o.id, "forbidden", why, false), None));
     }
     if let Some(why) = foreign_speaker(conn, &author, &o)? {

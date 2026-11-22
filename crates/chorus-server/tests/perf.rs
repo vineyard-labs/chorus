@@ -360,8 +360,7 @@ fn history_rule_budget() {
 fn deep_thread_chain_32_budgets() {
     use chorus_server::{activity, api_data::Principal, digests, messages, visibility};
 
-    let msgs_at_depth: i64 =
-        std::env::var("CHORUS_PERF_DEEP_MSGS").ok().and_then(|s| s.parse().ok()).unwrap_or(5_000);
+    let msgs_at_depth: i64 = std::env::var("CHORUS_PERF_DEEP_MSGS").ok().and_then(|s| s.parse().ok()).unwrap_or(5_000);
     let mut c = db::open_memory().unwrap();
     db::migrate(&mut c).unwrap();
 
@@ -442,9 +441,10 @@ fn deep_thread_chain_32_budgets() {
     assert_eq!(vis_ok, sample_ops.len());
 
     let t = Instant::now();
-    let page = messages::list(&c, &Principal::owner("a1"), "t32", &messages::Page { limit: Some(100), ..Default::default() })
-        .unwrap()
-        .unwrap();
+    let page =
+        messages::list(&c, &Principal::owner("a1"), "t32", &messages::Page { limit: Some(100), ..Default::default() })
+            .unwrap()
+            .unwrap();
     let page_ms = t.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(page["items"].as_array().unwrap().len(), 100);
 
@@ -480,7 +480,10 @@ fn deep_thread_chain_32_budgets() {
     );
 
     assert!(page_ms <= 150.0, "SPEC §9: deep-thread page {page_ms:.1} ms exceeded 150 ms budget");
-    assert!(cold_digest_ms <= 10_000.0, "SPEC §9: deep-thread digest {cold_digest_ms:.1} ms exceeded 10 s reconnect budget");
+    assert!(
+        cold_digest_ms <= 10_000.0,
+        "SPEC §9: deep-thread digest {cold_digest_ms:.1} ms exceeded 10 s reconnect budget"
+    );
     assert!(vis_ms <= 2_000.0, "SPEC §9: 500 deep-thread visibility checks {vis_ms:.1} ms exceeded 2 s");
     assert!(fanout_ms <= 2_000.0, "SPEC §9: 200 deep-thread fan-outs {fanout_ms:.1} ms exceeded 2 s");
 }

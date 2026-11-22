@@ -240,8 +240,7 @@ fn message_channel(conn: &Connection, message: &str) -> rusqlite::Result<Option<
 /// rewritten to `{"purged":true}` by `purge::run`), so a missing projection row is known erased
 /// rather than late-arriving (Opus 3 / Hydrogen 4).
 fn entity_seen_in_log(conn: &Connection, entity_id: &str) -> rusqlite::Result<bool> {
-    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM op WHERE entity_id = ?1)")?
-        .query_row([entity_id], |r| r.get(0))
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM op WHERE entity_id = ?1)")?.query_row([entity_id], |r| r.get(0))
 }
 
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -408,9 +407,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             && !parent_ch.is_empty()
             && !can(conn, author, &parent_ch, "view")?
         {
-            return Ok(Some(WriteDenial::forbidden(
-                "you don't have the thread permission in this channel",
-            )));
+            return Ok(Some(WriteDenial::forbidden("you don't have the thread permission in this channel")));
         }
         if let Err(msg) = crate::ancestry::check_new_thread_depth(conn, parent)? {
             return Ok(Some(WriteDenial::with_code(crate::ancestry::TOO_DEEP_CODE, msg)));

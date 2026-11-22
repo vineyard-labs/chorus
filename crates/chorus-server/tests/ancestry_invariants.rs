@@ -33,15 +33,7 @@ fn session(account: &str, now: i64) -> ingest::Session {
     }
 }
 
-fn make_op(
-    id: String,
-    kind: &str,
-    scope: &str,
-    entity: Option<&str>,
-    at: i64,
-    counter: u16,
-    payload: Value,
-) -> Op {
+fn make_op(id: String, kind: &str, scope: &str, entity: Option<&str>, at: i64, counter: u16, payload: Value) -> Op {
     Op {
         id,
         kind: kind.into(),
@@ -111,9 +103,7 @@ fn no_second_ancestry_walk_outside_ancestry_module() {
         }
 
         // 2. No SQL joining message on parent_message_id outside ancestry.rs.
-        if lower.contains("parent_message_id")
-            && (lower.contains("join message") || lower.contains("from message"))
-        {
+        if lower.contains("parent_message_id") && (lower.contains("join message") || lower.contains("from message")) {
             // Allow non-walk queries only if they don't resolve a channel's parent_message_id to a parent channel.
             for (idx, line) in prod.lines().enumerate() {
                 let l = line.to_ascii_lowercase();
@@ -134,7 +124,8 @@ fn no_second_ancestry_walk_outside_ancestry_module() {
                 && rel != "project.rs"
                 && rel != "perms.rs"
             {
-                violations.push(format!("{rel}:{}: direct channel parent_message_id lookup outside ancestry.rs", idx + 1));
+                violations
+                    .push(format!("{rel}:{}: direct channel parent_message_id lookup outside ancestry.rs", idx + 1));
             }
         }
 
@@ -286,7 +277,8 @@ fn per_site_ancestry_matrix() {
         // to simulate pre-existing over-deep data (since creation at 33 is refused by D-442).
         for hop in 1..=depth {
             if hop <= 32 {
-                leaf_ch = w.channel(&alice, &space, "thread", &format!("t{hop}"), json!({"parent_message_id": prev_msg}));
+                leaf_ch =
+                    w.channel(&alice, &space, "thread", &format!("t{hop}"), json!({"parent_message_id": prev_msg}));
                 if hop == 1 {
                     first_thread = leaf_ch.clone();
                 }
@@ -400,11 +392,7 @@ fn per_site_ancestry_matrix() {
 
         // 1. perms::can (root view permission — aside/history still have root view, broken/cap+1 do not)
         let expect_perm_view = expect_open_policy;
-        assert_eq!(
-            perms::can(&w.c, &bob, &leaf_ch, "view").unwrap(),
-            expect_perm_view,
-            "{case}: perms::can(view)"
-        );
+        assert_eq!(perms::can(&w.c, &bob, &leaf_ch, "view").unwrap(), expect_perm_view, "{case}: perms::can(view)");
 
         // 2. sync visibility (`visibility::op_visible_to`)
         assert_eq!(
@@ -439,7 +427,11 @@ fn per_site_ancestry_matrix() {
         assert_eq!(view.message(&leaf_msg_id).unwrap(), expect_bob_visible, "{case}: search_view::message");
 
         // 6. receipts::reads + live receipts::eligible_space + live app::typing::channel
-        assert_eq!(receipts::reads(&w.c, &bob_p, &leaf_ch).unwrap().is_some(), expect_bob_visible, "{case}: receipts::reads");
+        assert_eq!(
+            receipts::reads(&w.c, &bob_p, &leaf_ch).unwrap().is_some(),
+            expect_bob_visible,
+            "{case}: receipts::reads"
+        );
         assert_eq!(
             receipts::eligible_space(&w.c, &bob, &leaf_ch).is_some(),
             expect_bob_visible,
@@ -489,16 +481,19 @@ fn per_site_ancestry_matrix() {
             92,
             json!({"channel_id": leaf_ch, "authors": [pat], "text": "reply", "entities": []}),
         );
-        assert_eq!(perms::read_only(&w.c, &send_bob).unwrap().is_none(), expect_open_policy, "{case}: perms::read_only");
+        assert_eq!(
+            perms::read_only(&w.c, &send_bob).unwrap().is_none(),
+            expect_open_policy,
+            "{case}: perms::read_only"
+        );
         let (_, accepted) = ingest::accept(&w.c, &session(&bob, send_t), send_bob, send_t, false).unwrap();
         assert_eq!(accepted.is_some(), expect_bob_visible, "{case}: ingest send by Bob");
 
         // 10. activity delivery recheck (`process_due`) for Bob's queued mention (when one was queued before corruption)
         if case != "cap_plus_1_33" {
             let _ = w.due();
-            let delivered: i64 = w
-                .c
-                .query_row(
+            let delivered: i64 =
+                w.c.query_row(
                     "SELECT count(*) FROM notification
                      WHERE recipient_account_id = ?1
                        AND json_extract(payload, '$.message_id') = ?2
@@ -620,9 +615,14 @@ fn deep_chain_32_hot_paths_stay_bounded() {
     let d_cold = digests::digest_in(&w.c, reader, &scope, None).unwrap();
     let d_ref = visibility::visible_digest(&w.c, reader, &scope).unwrap();
     assert_eq!(d_cold, d_ref);
-    let page = messages::list(&w.c, &Principal::owner(reader), &cur_ch, &messages::Page { limit: Some(50), ..Default::default() })
-        .unwrap()
-        .unwrap();
+    let page = messages::list(
+        &w.c,
+        &Principal::owner(reader),
+        &cur_ch,
+        &messages::Page { limit: Some(50), ..Default::default() },
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(page["items"].as_array().unwrap().len(), 50);
     let fanout_now = w.at();
     for (idx, o) in deep_ops.iter().take(20).enumerate() {

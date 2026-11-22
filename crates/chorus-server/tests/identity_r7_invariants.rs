@@ -862,7 +862,10 @@ fn group_c_folded_speaker_and_repeat_send_matrix() {
         for kind in ["message.send", "message.forward"] {
             let (code, why) =
                 w.refusal(&a, kind, &scope, &m_arch, json!({"authors": [june], "text": "tampered", "entities": []}));
-            assert!(code == "forbidden" || code == READ_ONLY, "repeat {kind} without channel_id into archived room: {code} {why}");
+            assert!(
+                code == "forbidden" || code == READ_ONLY,
+                "repeat {kind} without channel_id into archived room: {code} {why}"
+            );
             assert_eq!(stored_text(&w, &m_arch), "original");
 
             // Naming a different channel_id on an existing message -> refused
@@ -912,15 +915,8 @@ fn a_distinct_repeat_send_cannot_change_an_existing_message() {
 
     // Sequence B: private aside M_aside; distinct repeat send/forward omitting `visibility` -> refused
     let t_aside = w.at();
-    let m_aside = w.say_at(
-        &alice,
-        &space,
-        &open,
-        &[&kai],
-        "secret 1",
-        t_aside,
-        json!({"visibility": {"mode": "system_only"}}),
-    );
+    let m_aside =
+        w.say_at(&alice, &space, &open, &[&kai], "secret 1", t_aside, json!({"visibility": {"mode": "system_only"}}));
     for kind in ["message.send", "message.forward"] {
         let (code, why) = w.refusal(
             &alice,
@@ -935,15 +931,13 @@ fn a_distinct_repeat_send_cannot_change_an_existing_message() {
             }),
         );
         assert_eq!(code, "forbidden", "repeat {kind} on private aside must be refused: {why}");
-        let stored: String =
-            w.c.query_row("SELECT text FROM message WHERE id = ?1", [&m_aside], |r| r.get(0)).unwrap();
+        let stored: String = w.c.query_row("SELECT text FROM message WHERE id = ?1", [&m_aside], |r| r.get(0)).unwrap();
         assert_eq!(stored, "secret 1", "aside text must stay untouched");
     }
     // Bob has 0 notifications and Bob's digests agree with visibility
-    let notifs_bob: i64 = w
-        .c
-        .query_row("SELECT count(*) FROM notification WHERE recipient_account_id = ?1", [&bob], |r| r.get(0))
-        .unwrap();
+    let notifs_bob: i64 =
+        w.c.query_row("SELECT count(*) FROM notification WHERE recipient_account_id = ?1", [&bob], |r| r.get(0))
+            .unwrap();
     assert_eq!(notifs_bob, 0, "repeat send on aside must queue 0 notifications for Bob");
     assert_eq!(
         digests::digest_in(&w.c, &bob, &scope, None).unwrap(),
@@ -1564,15 +1558,7 @@ fn an_edit_and_poll_to_a_purged_message_are_refused_not_held() {
     let err = ingest::accept(&w.c, &session(&alice, t + 1), vote, t + 1, false).unwrap().0.error.unwrap();
     assert!(!err.retry && err.code != "unknown_parent", "vote on purged poll must be permanent: {err:?}");
 
-    let close = make_op(
-        w.id(),
-        "message.poll_close",
-        &scope,
-        Some(&m_id),
-        t + 2,
-        82,
-        json!({"channel_id": room}),
-    );
+    let close = make_op(w.id(), "message.poll_close", &scope, Some(&m_id), t + 2, 82, json!({"channel_id": room}));
     let err = ingest::accept(&w.c, &session(&alice, t + 2), close, t + 2, false).unwrap().0.error.unwrap();
     assert!(!err.retry && err.code != "unknown_parent", "poll_close on purged poll must be permanent: {err:?}");
 
@@ -1617,7 +1603,7 @@ fn backfill_includes_earlier_owner_reaction_keyed_only_by_target_id() {
         json!({"target_type": "message", "target_id": m1, "member_id": kai, "emoji": "💜"}),
     );
     let (ack, accepted) = ingest::accept(&w.c, &session(&alice, t1), react, t1, false).unwrap();
-    let react_op = accepted.expect(&format!("owner out-of-order reaction.add must be accepted: {ack:?}")).op;
+    let react_op = accepted.unwrap_or_else(|| panic!("owner out-of-order reaction.add must be accepted: {ack:?}")).op;
     assert!(!visibility::op_visible_to(&w.c, &bob, &react_op).unwrap(), "hidden before M1 arrives");
 
     let t2 = w.at();
@@ -1795,7 +1781,10 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(delivered_ping, 1, "is_dm={is_dm}: queued T2 notification must deliver while M0 is only soft-deleted");
+        assert_eq!(
+            delivered_ping, 1,
+            "is_dm={is_dm}: queued T2 notification must deliver while M0 is only soft-deleted"
+        );
 
         // Queue a second notification in T2, then physically ERASE M0 (purge) -> T1/T2 CLOSE (D-271)
         let m_ping2 = w.id();
@@ -1823,7 +1812,11 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
                     &id,
                     json!({"channel_id": ch, "authors": [member], "text": "after erase", "entities": []}),
                 );
-                assert_eq!((code.as_str(), why.as_str()), (READ_ONLY, PARENT_DELETED), "is_dm={is_dm}: send after erase");
+                assert_eq!(
+                    (code.as_str(), why.as_str()),
+                    (READ_ONLY, PARENT_DELETED),
+                    "is_dm={is_dm}: send after erase"
+                );
             }
         }
         let (ecode, ewhy) = w.refusal(

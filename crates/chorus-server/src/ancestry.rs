@@ -243,7 +243,10 @@ pub fn walk(conn: &Connection, channel_id: &str) -> rusqlite::Result<WalkOutcome
 /// D-442 creation-side depth check: returns `Err(TOO_DEEP_MESSAGE)` if creating a thread under
 /// `parent_message_id` would produce a chain deeper than [`MAX_THREAD_DEPTH`] (32) levels.
 /// Unprojected parents pass (handled by existing parent-presence rules).
-pub fn check_new_thread_depth(conn: &Connection, parent_message_id: &str) -> rusqlite::Result<Result<(), &'static str>> {
+pub fn check_new_thread_depth(
+    conn: &Connection,
+    parent_message_id: &str,
+) -> rusqlite::Result<Result<(), &'static str>> {
     let parent_channel: Option<String> = conn
         .prepare_cached("SELECT channel_id FROM message WHERE id = ?1")?
         .query_row([parent_message_id], |r| r.get(0))
@@ -298,7 +301,11 @@ pub fn channel_space(conn: &Connection, channel_id: &str) -> rusqlite::Result<Op
 /// Direct 1-hop parent channel lookup for `identity_load::load` (`Chat.thread_parent_channel`).
 /// Per D-273, a soft-deleted parent message still resolves to its channel; only physical erasure
 /// yields `None`.
-pub fn direct_parent_channel(conn: &Connection, parent_message_id: &str, space: &str) -> rusqlite::Result<Option<String>> {
+pub fn direct_parent_channel(
+    conn: &Connection,
+    parent_message_id: &str,
+    space: &str,
+) -> rusqlite::Result<Option<String>> {
     conn.prepare_cached(
         "SELECT m.channel_id FROM message m JOIN channel c ON c.id = m.channel_id
          WHERE m.id = ?1 AND c.space_id = ?2",
@@ -308,12 +315,12 @@ pub fn direct_parent_channel(conn: &Connection, parent_message_id: &str, space: 
     .map(Option::flatten)
 }
 
+/// Display metadata fallback `(name, icon, color, avatar_blob)` for a thread's immediate parent channel.
+pub type ParentMeta = (Option<String>, Option<String>, Option<String>, Option<String>);
+
 /// Display metadata fallback (name, icon, color, avatar_blob) from a thread's immediate parent
 /// channel, for notification titles (`activity::load_channel_meta`).
-pub fn immediate_parent_meta(
-    conn: &Connection,
-    parent_message_id: &str,
-) -> rusqlite::Result<Option<(Option<String>, Option<String>, Option<String>, Option<String>)>> {
+pub fn immediate_parent_meta(conn: &Connection, parent_message_id: &str) -> rusqlite::Result<Option<ParentMeta>> {
     conn.prepare_cached(
         "SELECT ch.name, ch.icon, ch.color, ch.avatar_blob
          FROM message msg JOIN channel ch ON ch.id = msg.channel_id WHERE msg.id = ?1",
@@ -409,13 +416,7 @@ fn bounded_cte(spec: &CteSpec<'_>) -> String {
 ///
 /// Preserves the non-thread fast path so flat channels pay zero CTE overhead.
 pub fn root_channel_sql(channel: &str) -> String {
-    let cte = bounded_cte(&CteSpec {
-        alias: "perm",
-        extra_cols: "",
-        extra_seed: "",
-        extra_step: "",
-        step_where: "",
-    });
+    let cte = bounded_cte(&CteSpec { alias: "perm", extra_cols: "", extra_seed: "", extra_step: "", step_where: "" });
     format!(
         "(SELECT CASE
             WHEN perm_k.space_id IS NULL THEN NULL

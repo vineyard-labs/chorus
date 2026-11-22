@@ -383,7 +383,12 @@ mod tests {
             &f.conn,
             &mut f.peers,
             "sender",
-            Input { channel: "t_aside".into(), member: Some("kai".into()), audience: Audience::All, state: State::Start },
+            Input {
+                channel: "t_aside".into(),
+                member: Some("kai".into()),
+                audience: Audience::All,
+                state: State::Start,
+            },
             1000,
             &mut f.starts,
         );
@@ -413,7 +418,9 @@ mod tests {
                 [],
             )
             .unwrap();
-        f.conn.execute("UPDATE space_member SET joined_at=50 WHERE space_id='space' AND account_id='other'", []).unwrap();
+        f.conn
+            .execute("UPDATE space_member SET joined_at=50 WHERE space_id='space' AND account_id='other'", [])
+            .unwrap();
         f.conn
             .execute(
                 "INSERT INTO message(id,channel_id,account_id,occurred_at,received_at,text,entities)
