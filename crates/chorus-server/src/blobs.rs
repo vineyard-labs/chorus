@@ -153,7 +153,17 @@ pub fn expire_uploads(
          WHERE stored_at < ?1 AND (?2 = 0 OR (stored_at, hash, account_id) > (?3, ?4, ?5))
          ORDER BY stored_at, hash, account_id LIMIT ?6",
     )?;
-    let page: Vec<(String, String, i64, String, i64, i64, i64, String)> = st
+    struct ExpiredRow {
+        hash: String,
+        account: String,
+        size: i64,
+        mime: String,
+        stored_at: i64,
+        received: i64,
+        legacy: bool,
+        state: String,
+    }
+    let page: Vec<ExpiredRow> = st
         .query_map(
             params![
                 cutoff,
@@ -163,7 +173,18 @@ pub fn expire_uploads(
                 after.as_ref().map(|a| a.2.clone()).unwrap_or_default(),
                 EXPIRY_MAX as i64
             ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+            |r| {
+                Ok(ExpiredRow {
+                    hash: r.get(0)?,
+                    account: r.get(1)?,
+                    size: r.get(2)?,
+                    mime: r.get(3)?,
+                    stored_at: r.get(4)?,
+                    received: r.get(5)?,
+                    legacy: r.get::<_, i64>(6)? != 0,
+                    state: r.get(7)?,
+                })
+            },
         )?
         .collect::<Result<_, _>>()?;
     // The cursor moves past every row fetched, open ones included. A page of uploads in flight (or
@@ -172,22 +193,23 @@ pub fn expire_uploads(
     let next = if page.len() < EXPIRY_MAX {
         None
     } else {
-        page.last().map(|(hash, account, _, _, at, _, _, _)| (*at, hash.clone(), account.clone()))
+        page.last().map(|r| (r.stored_at, r.hash.clone(), r.account.clone()))
     };
     // a request already writing one of these is finishing or dropping it itself: sweeping its part
     // out from under the hash of a HEAD or a final PUT would earn a 500
-    let stale: Vec<(String, String, i64, String, i64, i64, i64, String)> = page
+    let stale: Vec<ExpiredRow> = page
         .into_iter()
-        .filter(|(hash, account, _, _, _, _, _, _)| {
+        .filter(|r| {
             let open = open.lock().unwrap_or_else(|e| e.into_inner());
-            !open.contains(&(hash.clone(), account.clone()))
+            !open.contains(&(r.hash.clone(), r.account.clone()))
         })
         .collect();
-    for (hash, account, size, mime, _, received, legacy, state) in &stale {
+    for row in &stale {
+        let (hash, account, size, mime, received, legacy, state) =
+            (&row.hash, &row.account, row.size, &row.mime, row.received, row.legacy, row.state.as_str());
         let dest = sharded(&cfg.blob_dir(), hash);
-        let legacy = *legacy != 0;
-        let size_u64 = (*size).max(0) as u64;
-        let received_u64 = (*received).max(0) as u64;
+        let size_u64 = size.max(0) as u64;
+        let received_u64 = received.max(0) as u64;
         // Resolve part state cleanly: if probing hits a non-regular file (e.g. a stuck directory in
         // a test), fall through to `drop_upload` which records it unremoved and preserves the row.
         let part_res = resolve_upload_part(&dest, account, legacy);
