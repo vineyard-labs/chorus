@@ -573,3 +573,64 @@ fn search_view_walk_survives_5000_deep_chain_on_2mib_stack() {
         .expect("spawn 2 MiB thread");
     handle.join().expect("2 MiB stack thread must not panic or overflow");
 }
+
+/// Non-ignored smoke check of the 32-deep chain hot paths (sync visibility, digest, REST page, and
+/// 6-member notification fan-out) to keep bounded cost pinned in every gate run.
+#[test]
+fn deep_chain_32_hot_paths_stay_bounded() {
+    use chorus_server::activity;
+
+    let mut w = World::new();
+    let owner = w.account("system", "owner");
+    let owner_m = w.member(&owner, "Owner");
+    let space = w.space(&owner, "shared", "Shared");
+    let scope = format!("space:{space}");
+    let mut others = Vec::new();
+    for i in 0..6 {
+        let acct = w.account("person", &format!("u{i}"));
+        w.join(&owner, &space, &acct);
+        others.push(acct);
+    }
+    let root = w.channel(&owner, &space, "text", "root", json!({}));
+    let mut cur_ch = root;
+    let mut cur_msg = w.say(&owner, &space, &cur_ch, &[&owner_m], "hop 0");
+    for depth in 1..=32 {
+        cur_ch = w.channel(&owner, &space, "thread", &format!("t{depth}"), json!({"parent_message_id": cur_msg}));
+        cur_msg = w.say(&owner, &space, &cur_ch, &[&owner_m], &format!("hop {depth}"));
+    }
+    let mut deep_ops = Vec::with_capacity(50);
+    for i in 0..50 {
+        let mid = w.id();
+        let op = w.op(
+            &owner,
+            "message.send",
+            &scope,
+            &mid,
+            json!({"channel_id": cur_ch, "authors": [owner_m], "text": format!("msg {i}"), "entities": []}),
+        );
+        deep_ops.push(op);
+    }
+
+    let reader = &others[0];
+    let started = std::time::Instant::now();
+    for o in &deep_ops {
+        assert!(visibility::op_visible_to(&w.c, reader, o).unwrap());
+    }
+    digests::clear(&w.c).unwrap();
+    let d_cold = digests::digest_in(&w.c, reader, &scope, None).unwrap();
+    let d_ref = visibility::visible_digest(&w.c, reader, &scope).unwrap();
+    assert_eq!(d_cold, d_ref);
+    let page = messages::list(&w.c, &Principal::owner(reader), &cur_ch, &messages::Page { limit: Some(50), ..Default::default() })
+        .unwrap()
+        .unwrap();
+    assert_eq!(page["items"].as_array().unwrap().len(), 50);
+    let fanout_now = w.at();
+    for (idx, o) in deep_ops.iter().take(20).enumerate() {
+        activity::on_op(&w.c, o, fanout_now + idx as i64).unwrap();
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed.as_secs_f64() < 10.0,
+        "32-deep chain smoke budget exceeded 10 s in debug/gate profile: {elapsed:?}"
+    );
+}
