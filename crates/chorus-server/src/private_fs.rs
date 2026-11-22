@@ -275,6 +275,20 @@ pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir(path)
 }
 
+/// Sync a directory's entries to disk. Unix fsyncs the directory; on Windows the standard library
+/// cannot open a directory for flushing and NTFS journals directory changes, so it is a no-op.
+pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(path)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 /// Make an existing directory owner-only when another account can read it. Unix: mode 0700 (the
 /// entries inside become unreachable). Windows: a protected DACL with one inheritable entry for the
 /// current user, which Windows propagates to what is already inside.

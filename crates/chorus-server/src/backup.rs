@@ -127,6 +127,7 @@ pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
         let mut stmt = copied.prepare("SELECT hash, size FROM blob WHERE is_complete = 1 ORDER BY hash")?;
         let rows = stmt.query_map([], |r| Ok(BlobEntry { hash: r.get(0)?, size: r.get::<_, i64>(1)? as u64 }))?;
         let mut blobs = Vec::new();
+        let mut new_dirs = HashSet::new();
         for row in rows {
             let entry = row?;
             let source = blob_path(&cfg.blob_dir(), &entry.hash)?;
@@ -142,7 +143,10 @@ pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
                 fs::copy(&source, &part)?;
                 let (copied_hash, copied_size) = digest(&part)?;
                 ensure!(copied_hash == entry.hash && copied_size == entry.size, "blob changed during backup");
-                fs::rename(part, target)?;
+                fs::rename(part, &target)?;
+                let shard = target.parent().unwrap();
+                new_dirs.insert(shard.to_path_buf());
+                new_dirs.extend(shard.parent().map(Path::to_path_buf));
             }
             blobs.push(entry);
         }
@@ -150,6 +154,14 @@ pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
         let mut file = File::create(snapshot.join("manifest.json"))?;
         file.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
         file.sync_all()?;
+        // The new blobs' entries, the snapshot's own and its entry in the backup directory are on
+        // disk before the snapshot is reported (and handed to offsite).
+        let pool = root.join("blobs");
+        let mut dirs: Vec<PathBuf> = new_dirs.into_iter().collect();
+        dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+        for dir in dirs.iter().map(PathBuf::as_path).chain([pool.as_path(), snapshot.as_path(), root.as_path()]) {
+            crate::private_fs::sync_dir(dir).map_err(|_| anyhow::anyhow!("the snapshot could not be made durable"))?;
+        }
         Ok(())
     })();
     if let Err(error) = result {
@@ -488,10 +500,15 @@ fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
 /// staging permissions, ownership-aware cleanup, and exclusive native publication (matching
 /// `offsite restore`).
 pub fn restore(from: &Path, into: &Path) -> anyhow::Result<()> {
-    restore_with_hook(from, into, || {})
+    restore_with_hook(from, into, || {}, crate::private_fs::sync_dir)
 }
 
-fn restore_with_hook(from: &Path, into: &Path, before_publish: impl FnOnce()) -> anyhow::Result<()> {
+fn restore_with_hook(
+    from: &Path,
+    into: &Path,
+    before_publish: impl FnOnce(),
+    sync_dir: impl Fn(&Path) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
     ensure!(from.is_dir(), "backup directory does not exist");
     ensure!(
         !into.components().any(|part| matches!(part, std::path::Component::ParentDir)),
@@ -561,8 +578,21 @@ fn restore_with_hook(from: &Path, into: &Path, before_publish: impl FnOnce()) ->
             })()
             .map_err(|_| anyhow::anyhow!("the restored database could not be prepared for serving"))?;
         }
+        // Every directory entry this run made is on disk before the tree is published, and the
+        // publication before success is reported, so a power loss after "restored" cannot lose part
+        // of the recovery (Astra R8-9). Leaves first; the tree itself last.
+        let mut dirs: Vec<PathBuf> = created_dirs.into_iter().collect();
+        dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+        for dir in dirs.iter().chain(std::iter::once(&staging)) {
+            sync_dir(dir).map_err(|_| anyhow::anyhow!("the restored tree could not be made durable"))?;
+        }
         before_publish();
         scratch.publish(&target)?;
+        sync_dir(&parent).map_err(|_| {
+            anyhow::anyhow!(
+                "the restore was published but could not be made durable; restore again into a new directory"
+            )
+        })?;
         Ok(())
     })();
     drop(scratch);
@@ -824,6 +854,58 @@ mod tests {
         assert_eq!(verify_snapshot_in(&into).unwrap(), 1);
     }
 
+    /// Success is reported only once the restore is durable: every directory the run made is
+    /// synced before the tree is published, and the parent after (Astra R8-9).
+    #[test]
+    fn restore_reports_success_only_after_its_directories_are_durable() {
+        use std::cell::RefCell;
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::private_fs::Tree(target.join(format!("backup-restore-sync-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+        let (_cfg, snapshot) = snapshot_with_one_attachment(&root.0);
+        let parent = root.0.canonicalize().unwrap();
+
+        let into = root.0.join("restored");
+        let synced = RefCell::new(Vec::new());
+        restore_with_hook(
+            &snapshot,
+            &into,
+            || {},
+            |dir| {
+                synced.borrow_mut().push((dir.to_path_buf(), into.exists()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        let synced = synced.into_inner();
+        let (last, published) = synced.last().unwrap();
+        assert!(last == &parent && *published, "the parent is synced after publication: {synced:?}");
+        let staged = &synced[..synced.len() - 1];
+        assert!(staged.iter().all(|(_, published)| !published), "staged directories are synced before: {synced:?}");
+        // the tree, its blob pool and the pool's two shard levels
+        assert_eq!(staged.len(), 4, "{synced:?}");
+
+        let failing_after = root.0.join("restored-after");
+        let error = restore_with_hook(
+            &snapshot,
+            &failing_after,
+            || {},
+            |dir| if dir == parent { Err(std::io::Error::other("injected")) } else { Ok(()) },
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("durable"), "{error:#}");
+
+        let failing_before = root.0.join("restored-before");
+        let result = restore_with_hook(
+            &snapshot,
+            &failing_before,
+            || {},
+            |dir| if dir == parent { Ok(()) } else { Err(std::io::Error::other("injected")) },
+        );
+        assert!(result.is_err());
+        assert!(failing_before.symlink_metadata().is_err(), "a tree that is not durable is never published");
+    }
+
     /// The restored tree is a data directory: `chorus.db` and `blobs/` side by side.
     fn verify_snapshot_in(data_dir: &Path) -> anyhow::Result<usize> {
         let mut blobs = Vec::new();
@@ -1061,10 +1143,15 @@ mod tests {
         // A competing empty destination appearing just before publication must also survive.
         let late_competing = parent.0.join("late-competing");
         let mut late_id = None;
-        let late_result = restore_with_hook(&snapshot, &late_competing, || {
-            fs::create_dir(&late_competing).unwrap();
-            late_id = crate::private_fs::EntryId::at(&late_competing);
-        });
+        let late_result = restore_with_hook(
+            &snapshot,
+            &late_competing,
+            || {
+                fs::create_dir(&late_competing).unwrap();
+                late_id = crate::private_fs::EntryId::at(&late_competing);
+            },
+            crate::private_fs::sync_dir,
+        );
         assert!(late_result.is_err());
         assert_eq!(crate::private_fs::EntryId::at(&late_competing), late_id);
         let leftovers = fs::read_dir(&parent.0)
