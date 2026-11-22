@@ -74,6 +74,90 @@ impl Op {
     }
 }
 
+fn nonempty_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// Which message an op acts on, matching its projector (D3 r7 Group A).
+///
+/// Validation, permission checks, foreign-space checks, related-write aside checks, and sync
+/// visibility all call this so they can never disagree about which message an op touches:
+/// - Entity-keyed message ops (`message.*`, `handover.ack`, `checklist.set`): the op's entity,
+///   which is what the projector writes (`payload.message_id` is only a fallback when `entity_id`
+///   is absent or empty).
+/// - Reactions (`reaction.add`, `reaction.remove`): `payload.target_id` (the reaction set's key),
+///   unless `target_type == "post"`, falling back to `payload.message_id` then `entity`.
+/// - Read marks (`read.mark`, `read.set`): `payload.message_id`, falling back to `entity`.
+/// - Polls (`poll.vote`, `poll.nudge`): `entity` (may name a message or a post).
+pub fn message_subject(op: &Op) -> Option<&str> {
+    let k = op.kind.as_str();
+    let entity = op.entity().filter(|s| !s.is_empty());
+    if k.starts_with("message.") || k.starts_with("handover.") || k.starts_with("checklist.") {
+        entity.or_else(|| nonempty_str(&op.payload, "message_id"))
+    } else if k.starts_with("reaction.") {
+        if nonempty_str(&op.payload, "target_type") == Some("post") {
+            None
+        } else {
+            nonempty_str(&op.payload, "target_id")
+                .or_else(|| nonempty_str(&op.payload, "message_id"))
+                .or(entity)
+        }
+    } else if k.starts_with("read.") {
+        nonempty_str(&op.payload, "message_id").or(entity)
+    } else if matches!(k, "poll.vote" | "poll.nudge") {
+        entity
+    } else {
+        None
+    }
+}
+
+/// Reason a non-preserved write's payload subject conflicts with its projected entity, if any
+/// (D3 r7 Group A). Refused by `validate_new` and for non-preserved restore-window writes so no
+/// new op can name one message in `entity_id` and another in `payload.message_id` / `target_id`
+/// / `post_id`.
+pub fn subject_mismatch(op: &Op) -> Option<&'static str> {
+    let differs = |key: &str| op.payload.get(key).is_some_and(|v| !v.is_null() && v.as_str() != op.entity());
+    match op.kind.as_str() {
+        "message.send"
+        | "message.forward"
+        | "message.edit"
+        | "message.delete"
+        | "message.restore"
+        | "message.pin"
+        | "message.unpin"
+        | "message.poll_close"
+        | "message.poll_tally"
+        | "handover.ack"
+        | "checklist.set" => {
+            if differs("message_id") {
+                Some("message_id must be the op's entity, the message it changes")
+            } else if differs("target_id") {
+                Some("target_id must be the op's entity, the message it changes")
+            } else {
+                None
+            }
+        }
+        "post.create"
+        | "post.edit"
+        | "post.delete"
+        | "post.restore"
+        | "post.set_visibility"
+        | "post.poll_close"
+        | "post.poll_tally" => {
+            if differs("post_id") {
+                Some("post_id must be the op's entity, the post it changes")
+            } else if differs("message_id") {
+                Some("message_id must be the op's entity, the post it changes")
+            } else if differs("target_id") {
+                Some("target_id must be the op's entity, the post it changes")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Scope {
     Server,
@@ -564,6 +648,9 @@ fn payload_shape(op: &Op) -> Result<(), OpError> {
             }
         }
     }
+    if let Some(why) = subject_mismatch(op) {
+        return bad(why);
+    }
     match op.kind.as_str() {
         "front.review_resolve" => {
             nonempty("review_id")?;
@@ -574,12 +661,6 @@ fn payload_shape(op: &Op) -> Result<(), OpError> {
         }
         "front.define" | "front.layer" | "front.change" => crate::front_history::validate_new(op)?,
         "message.send" | "message.forward" | "message.edit" | "post.create" | "post.edit" => {
-            // as for the other message ops below: an edit revises its entity, never another message
-            if op.kind == "message.edit"
-                && p.get("message_id").is_some_and(|m| !m.is_null() && m.as_str() != op.entity())
-            {
-                return bad("message_id must be the op's entity, the message it changes");
-            }
             typed("text", Value::is_string, "text")?;
             typed("entities", Value::is_array, "a list")?;
             typed("tags", strings, "a list of tags")?;
@@ -608,13 +689,6 @@ fn payload_shape(op: &Op) -> Result<(), OpError> {
                 if !h.is_null() && crate::handover::definition(h).is_none() {
                     return bad(crate::handover::RULE);
                 }
-            }
-        }
-        // The projector changes the op's entity. A `message_id` that names another message would let
-        // a check judge one message while the op changes another (D3 r5 Astra 1).
-        "message.delete" | "message.restore" | "message.pin" | "message.unpin" => {
-            if p.get("message_id").is_some_and(|m| !m.is_null() && m.as_str() != op.entity()) {
-                return bad("message_id must be the op's entity, the message it changes");
             }
         }
         // D-132: entity = the handover message, which `message_id` repeats (purge finds it by that)
@@ -1299,5 +1373,37 @@ mod tests {
         assert!(pref(json!(many)).is_err(), "more than 16 ids is refused");
         let ok: Vec<String> = (0..16).map(|n| format!("l{n}")).collect();
         assert!(pref(json!(ok)).is_ok());
+    }
+
+    #[test]
+    fn message_subject_and_mismatch_follow_projector_rules() {
+        let space = format!("space:{}", new_id(1, [9; 10]));
+        let other = new_id(1, [8; 10]);
+        for kind in [
+            "message.edit",
+            "message.delete",
+            "message.restore",
+            "message.pin",
+            "message.unpin",
+            "message.poll_close",
+            "handover.ack",
+            "checklist.set",
+        ] {
+            let o = op(kind, &space, json!({"message_id": other, "target_id": other}));
+            assert_eq!(message_subject(&o), o.entity(), "{kind} must resolve to entity");
+            assert!(subject_mismatch(&o).is_some(), "{kind} must flag mismatch");
+            let mut no_entity = o.clone();
+            no_entity.entity_id = None;
+            assert_eq!(message_subject(&no_entity), Some(other.as_str()), "{kind} falls back when entity absent");
+        }
+        // Reactions key on payload.target_id (unless target_type == "post")
+        let react = op("reaction.add", &space, json!({"target_type": "message", "target_id": other}));
+        assert_eq!(message_subject(&react), Some(other.as_str()));
+        assert!(subject_mismatch(&react).is_none());
+        let post_react = op("reaction.add", &space, json!({"target_type": "post", "target_id": other}));
+        assert_eq!(message_subject(&post_react), None);
+        // Post poll close flags mismatched message_id or post_id
+        let pc = op("post.poll_close", &acct(), json!({"message_id": other}));
+        assert!(subject_mismatch(&pc).is_some());
     }
 }

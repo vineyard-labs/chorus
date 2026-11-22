@@ -109,6 +109,9 @@ fn accept_op(
         return Ok((AckResult::err(o.id, e.code(), e.to_string(), false), None));
     }
     let preserved = restoring && o.account_id.is_some() && o.occurred_at.is_some();
+    if !preserved && let Some(why) = op::subject_mismatch(&o) {
+        return Ok((AckResult::err(o.id, "bad_request", format!("invalid payload: {why}"), false), None));
+    }
     let author = if preserved { o.account_id.clone().unwrap_or_default() } else { s.account_id.clone() };
     let allowed = Scope::parse(&o.scope).is_some()
         && can_write(conn, &author, &o.scope)?

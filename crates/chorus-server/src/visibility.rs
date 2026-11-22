@@ -227,15 +227,7 @@ pub fn related_write_allowed(conn: &Connection, author: &str, o: &Op) -> anyhow:
         {
             return Ok(false);
         }
-        let message_id = o
-            .payload
-            .get("target_id")
-            .and_then(Value::as_str)
-            .or_else(|| o.payload.get("message_id").and_then(Value::as_str))
-            .or_else(|| {
-                (o.kind.starts_with("message.") || o.kind.starts_with("reaction.")).then(|| o.entity()).flatten()
-            });
-        if let Some(id) = message_id {
+        if let Some(id) = chorus_core::op::message_subject(o) {
             return Ok(message_accessible(conn, author, id)?);
         }
     }
@@ -279,17 +271,9 @@ fn visible_with(account: &str, o: &Op, look: &mut dyn Lookups) -> anyhow::Result
         }
         return o.entity().map_or(Ok(false), |c| look.channel(c));
     }
-    if k.starts_with("message.") {
-        let id = str_of("message_id").or_else(|| o.entity());
-        return id.map_or(Ok(false), |m| look.message(m));
-    }
-    if k.starts_with("reaction.") {
-        let id = str_of("target_id").or_else(|| str_of("message_id")).or_else(|| o.entity());
-        return id.map_or(Ok(false), |m| look.message(m));
-    }
-    // D-132: an ack or tick goes where its handover goes (the owner's devices only)
-    if k.starts_with("handover.") || k.starts_with("checklist.") {
-        return o.entity().map_or(Ok(false), |m| look.message(m));
+    if k.starts_with("message.") || k.starts_with("reaction.") || k.starts_with("handover.") || k.starts_with("checklist.")
+    {
+        return chorus_core::op::message_subject(o).map_or(Ok(false), |m| look.message(m));
     }
     if k.starts_with("read.") {
         // read marks are the account's own (unread counts, "track reading per member"): nobody

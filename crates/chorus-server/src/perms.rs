@@ -256,11 +256,11 @@ fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
-/// The message a `message.*` op changes: its entity, which is what the projector revises (D3 r5
-/// Astra 1). A new op whose payload `message_id` names another message is refused by
-/// `op::validate_new`; the payload is only a fallback for an op without an entity.
+/// The message a message/reaction/read op acts on: `chorus_core::op::message_subject` (D3 r7
+/// Group A), shared across validation, permissions, foreign-space, related-write, and sync
+/// visibility so every site follows the projector's rule.
 fn message_target(o: &Op) -> Option<&str> {
-    o.entity().or_else(|| str_of(&o.payload, "message_id"))
+    chorus_core::op::message_subject(o)
 }
 
 /// Why `author` may not write `o` in a space (`None`: it may). Checked at ingest (not for restore
@@ -378,7 +378,7 @@ pub fn write_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
             refused
         }
         "message.pin" | "message.unpin" => {
-            let channel = o.entity().map(|m| message_channel(conn, m)).transpose()?.flatten().map(|(c, _)| c);
+            let channel = message_target(o).map(|m| message_channel(conn, m)).transpose()?.flatten().map(|(c, _)| c);
             need(channel.as_deref(), "pin")?
         }
         _ if k.starts_with("message.") => {
@@ -391,8 +391,7 @@ pub fn write_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
             }
         }
         _ if k.starts_with("reaction.") => {
-            let id = str_of(p, "target_id").or_else(|| str_of(p, "message_id")).or_else(|| o.entity());
-            match id.map(|m| message_channel(conn, m)).transpose()?.flatten() {
+            match message_target(o).map(|m| message_channel(conn, m)).transpose()?.flatten() {
                 Some((channel, _)) => need(Some(&channel), "react")?,
                 None => Some("no such message".into()),
             }
@@ -722,10 +721,7 @@ fn chat_target(conn: &Connection, o: &Op) -> rusqlite::Result<Option<String>> {
     };
     match o.kind.as_str() {
         "message.send" | "message.forward" => Ok(str_of(p, "channel_id").map(str::to_string)),
-        "message.edit" => target(message_target(o)),
-        "reaction.add" | "reaction.remove" => {
-            target(str_of(p, "target_id").or_else(|| str_of(p, "message_id")).or_else(|| o.entity()))
-        }
+        "message.edit" | "reaction.add" | "reaction.remove" => target(message_target(o)),
         _ => Ok(None),
     }
 }
@@ -869,12 +865,16 @@ fn foreign_space(conn: &Connection, o: &Op, space: &str) -> anyhow::Result<Optio
         || (k.starts_with("read.") && str_of(p, "channel_id").is_some())
     {
         ("channel", str_of(p, "channel_id").map(channel_space).transpose()?.flatten())
-    } else if k.starts_with("message.") || k.starts_with("reaction.") || k.starts_with("read.") {
-        let id = str_of(p, "target_id").or_else(|| str_of(p, "message_id")).or_else(|| o.entity());
+    } else if k.starts_with("message.")
+        || k.starts_with("reaction.")
+        || k.starts_with("read.")
+        || k.starts_with("handover.")
+        || k.starts_with("checklist.")
+    {
         if k.starts_with("reaction.") && str_of(p, "target_type") == Some("post") {
             return Ok(None);
         }
-        ("message", id.map(message_space).transpose()?.flatten())
+        ("message", message_target(o).map(message_space).transpose()?.flatten())
     } else {
         return Ok(None);
     };
