@@ -85,15 +85,39 @@ fn safe_remove_snapshot(root: &Path, snapshot: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Snapshots and the blob pool hold plaintext (D-424: other OS users are in scope). A backup
+/// directory this creates is owner-only; the shared pool is created owner-only, or made so when an
+/// older build left it readable; and each snapshot directory is created owner-only. So neither the
+/// database nor a blob is readable by another account, even under a readable `--to` parent.
+fn prepare_private_root(root: &Path) -> anyhow::Result<()> {
+    let create = |dir: &Path, what: &str| match crate::private_fs::create_private_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(_) => Err(anyhow::anyhow!("creating the {what} failed")),
+    };
+    if root.symlink_metadata().is_err() {
+        if let Some(parent) = root.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).context("creating the backup directory's parent")?;
+        }
+        create(root, "backup directory")?;
+    }
+    let pool = root.join("blobs");
+    if pool.symlink_metadata().is_err() {
+        create(&pool, "backup blob pool")?;
+    }
+    crate::private_fs::ensure_private_dir(&pool)
+        .map_err(|_| anyhow::anyhow!("the backup blob pool could not be made owner-only"))
+}
+
 /// Create one self-describing snapshot directory inside `to` (or configured `backup.dir`).
 /// The DB copy is made through SQLite's online backup API; blobs are copied by content hash.
 pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
     ensure!(cfg.db_path().is_file(), "the server database does not exist");
     let root = to.map(Path::to_path_buf).unwrap_or_else(|| cfg.backup_dir());
-    fs::create_dir_all(&root)?;
+    prepare_private_root(&root)?;
     let (stamp, _) = local_stamp()?;
     let snapshot = root.join(format!("chorus-{stamp}-{:08x}", rand::random::<u32>()));
-    fs::create_dir(&snapshot)?;
+    crate::private_fs::create_private_dir(&snapshot).context("creating the snapshot directory")?;
     let result = (|| -> anyhow::Result<()> {
         let source = db::open(&cfg.db_path())?;
         let database = snapshot.join("chorus.db");
@@ -671,6 +695,13 @@ mod tests {
 
     /// A snapshot whose database marks one attachment complete, made by the ordinary `create`.
     fn snapshot_with_one_attachment(root: &Path) -> (Config, PathBuf) {
+        let (cfg, _) = data_with_one_attachment(root);
+        let snapshot = create(&cfg, None).unwrap();
+        (cfg, snapshot)
+    }
+
+    /// A data directory whose database marks one attachment complete; returns the blob's hash.
+    fn data_with_one_attachment(root: &Path) -> (Config, String) {
         let mut cfg = Config::default();
         cfg.server.data_dir = root.to_path_buf();
         let contents = b"attachment";
@@ -686,8 +717,53 @@ mod tests {
         let path = blob_path(&cfg.blob_dir(), &hash).unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, contents).unwrap();
-        let snapshot = create(&cfg, None).unwrap();
-        (cfg, snapshot)
+        (cfg, hash)
+    }
+
+    #[test]
+    fn a_snapshot_under_a_readable_parent_keeps_its_database_and_blobs_private() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-private-src-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, hash) = data_with_one_attachment(&src.0);
+
+        #[cfg(windows)]
+        let parent = crate::private_fs::windows::tests::shared_parent();
+        #[cfg(not(windows))]
+        let parent = {
+            let dir = crate::private_fs::Tree(target.join(format!("backup-private-to-{:016x}", rand::random::<u64>())));
+            fs::create_dir(&dir.0).unwrap();
+            dir
+        };
+        // A blob pool an older build left readable under that parent.
+        let pool = parent.0.join("blobs");
+        fs::create_dir(&pool).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&parent.0, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&pool, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // `chorus-server backup --to <readable parent>`
+        let snapshot = create(&cfg, Some(&parent.0)).unwrap();
+        let blob = blob_path(&pool, &hash).unwrap();
+        assert!(blob.is_file());
+        #[cfg(windows)]
+        {
+            use crate::private_fs::windows::tests::readable_by_authenticated_users as readable;
+            assert!(readable(&parent.0), "the fixture parent is readable by other accounts");
+            for path in [&snapshot, &snapshot.join("chorus.db"), &snapshot.join("manifest.json"), &pool, &blob] {
+                assert!(!readable(path), "readable by other accounts: {}", path.display());
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            for path in [&snapshot, &pool] {
+                assert_eq!(fs::symlink_metadata(path).unwrap().mode() & 0o077, 0, "{}", path.display());
+            }
+        }
     }
 
     #[test]

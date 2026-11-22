@@ -4,7 +4,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use windows_permissions::constants::{AccessRights, AceFlags, AceType, SeObjectType, SecurityInformation};
-use windows_permissions::wrappers::GetSecurityInfo;
+use windows_permissions::wrappers::{GetNamedSecurityInfo, GetSecurityInfo, SetNamedSecurityInfo};
 use windows_permissions::{LocalBox, SecurityDescriptor, Sid};
 use winsafe::{HACCESSTOKEN, HFILE, SECURITY_ATTRIBUTES, TokenInfo, co, guard::CloseHandleGuard};
 
@@ -66,6 +66,55 @@ fn with_private_acl<T>(
 
 pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     with_private_acl(path, "OICI", |path, attributes| winsafe::CreateDirectory(path, Some(attributes)))
+}
+
+/// Make an existing plain directory owner-only when an account other than the current user,
+/// SYSTEM or Administrators can read it: a protected DACL with one inheritable full-control entry
+/// for the current user. Windows propagates the inherited entries to what is already inside.
+pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.file_attributes() & 0x0400 != 0 {
+        return Err(io::Error::other("not a plain directory"));
+    }
+    if !readable_by_others(path)? {
+        return Ok(());
+    }
+    let private: LocalBox<SecurityDescriptor> = format!("D:P(A;OICI;FA;;;{})", user_sid()?).parse()?;
+    SetNamedSecurityInfo(
+        path.as_os_str(),
+        SeObjectType::SE_FILE_OBJECT,
+        SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
+        None,
+        None,
+        private.dacl(),
+        None,
+    )
+}
+
+fn readable_by_others(path: &Path) -> io::Result<bool> {
+    let security = GetNamedSecurityInfo(path.as_os_str(), SeObjectType::SE_FILE_OBJECT, SecurityInformation::Dacl)?;
+    // A missing DACL grants everyone everything.
+    let Some(dacl) = security.dacl() else { return Ok(true) };
+    let current: LocalBox<Sid> = user_sid()?.parse()?;
+    let system: LocalBox<Sid> = "SY".parse()?;
+    let admins: LocalBox<Sid> = "BA".parse()?;
+    let reads = AccessRights::Bit0 | AccessRights::GenericRead | AccessRights::GenericAll;
+    for index in 0..dacl.len() {
+        let ace = dacl.get_ace(index).ok_or_else(|| io::Error::other("an ACL entry could not be read"))?;
+        let deny = matches!(
+            ace.ace_type(),
+            AceType::ACCESS_DENIED_ACE_TYPE
+                | AceType::ACCESS_DENIED_OBJECT_ACE_TYPE
+                | AceType::ACCESS_DENIED_CALLBACK_ACE_TYPE
+                | AceType::ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE
+        );
+        let trusted =
+            [current.as_ref(), system.as_ref(), admins.as_ref()].into_iter().any(|known| ace.sid() == Some(known));
+        if !deny && !trusted && !ace.flags().contains(AceFlags::InheritOnly) && ace.mask().intersects(reads) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn create_identity(path: &Path) -> io::Result<CloseHandleGuard<HFILE>> {
@@ -169,7 +218,6 @@ fn check_parent_acl(parent: &File) -> io::Result<()> {
 pub(crate) mod tests {
     use super::*;
     use windows_permissions::Trustee;
-    use windows_permissions::wrappers::{GetNamedSecurityInfo, SetNamedSecurityInfo};
 
     pub(crate) fn shared_parent() -> super::super::Tree {
         let root =

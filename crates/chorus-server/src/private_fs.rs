@@ -275,6 +275,30 @@ pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir(path)
 }
 
+/// Make an existing directory owner-only when another account can read it. Unix: mode 0700 (the
+/// entries inside become unreachable). Windows: a protected DACL with one inheritable entry for the
+/// current user, which Windows propagates to what is already inside.
+#[cfg(unix)]
+pub(crate) fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_dir() {
+        return Err(std::io::Error::other("not a plain directory"));
+    }
+    if metadata.permissions().mode() & 0o077 != 0 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) use windows::ensure_private_dir;
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn ensure_private_dir(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Create a file exclusively with owner-only mode where the platform has modes, and keep it open:
 /// the caller writes and reads through this handle (read+write, so decryption can rewind it), never
 /// through the path again.
