@@ -57,12 +57,28 @@ fn local_stamp() -> anyhow::Result<(String, String)> {
     )?)
 }
 
+/// A real directory: not a symlink, a junction or any other reparse point. Rotation and the
+/// listing only ever treat such a directory as a snapshot, so an alias is never followed into the
+/// directory it names.
+pub(crate) fn is_plain_dir(path: &Path) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(path) else { return false };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x0400 != 0 {
+            return false; // FILE_ATTRIBUTE_REPARSE_POINT
+        }
+    }
+    metadata.file_type().is_dir()
+}
+
+/// Remove one snapshot directory, named `chorus-…` directly inside `root`, without resolving it:
+/// canonicalizing an alias would delete the directory it points at.
 fn safe_remove_snapshot(root: &Path, snapshot: &Path) -> anyhow::Result<()> {
-    let root = root.canonicalize()?;
-    let snapshot = snapshot.canonicalize()?;
     ensure!(
-        snapshot.parent() == Some(root.as_path())
-            && snapshot.file_name().is_some_and(|n| n.to_string_lossy().starts_with("chorus-")),
+        snapshot.parent() == Some(root)
+            && snapshot.file_name().is_some_and(|n| n.to_string_lossy().starts_with("chorus-"))
+            && is_plain_dir(snapshot),
         "refusing to remove snapshot outside backup directory"
     );
     fs::remove_dir_all(snapshot)?;
@@ -526,7 +542,7 @@ fn snapshots(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| {
-            p.is_dir()
+            is_plain_dir(p)
                 && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("chorus-"))
                 && p.join("manifest.json").is_file()
         })
@@ -813,6 +829,40 @@ mod tests {
         assert!(root.join("chorus-20260104-040000-00000001").exists());
         assert_eq!(fs::read(root.join("blobs/keep")).unwrap(), b"immutable");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A directory alias: a symlink on Unix, a junction on Windows (which needs no privilege).
+    fn make_dir_alias(target: &Path, alias: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, alias).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(alias).arg(target).output();
+            assert!(made.unwrap().status.success(), "mklink /J failed");
+        }
+    }
+
+    #[test]
+    fn rotation_never_follows_an_older_alias_into_the_snapshot_it_keeps() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root =
+            crate::private_fs::Tree(target.join(format!("backup-rotation-alias-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+        let kept = root.0.join("chorus-20260104-040000-00000001");
+        fs::create_dir(&kept).unwrap();
+        fs::write(kept.join("manifest.json"), b"{}").unwrap();
+        // An operator-made alias with an older date, pointing at the newest snapshot.
+        let alias = root.0.join("chorus-20260101-040000-00000002");
+        make_dir_alias(&kept, &alias);
+
+        let mut cfg = Config::default();
+        cfg.backup.dir = Some(root.0.clone());
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        rotate(&cfg).unwrap();
+        assert!(kept.join("manifest.json").is_file(), "the snapshot rotation decided to keep survives");
+        assert!(alias.symlink_metadata().is_ok(), "an alias is not a snapshot: rotation leaves it alone");
     }
 
     #[test]
