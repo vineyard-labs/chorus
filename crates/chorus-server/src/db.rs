@@ -43,7 +43,6 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0031_blob_upload_sweep_index", include_str!("../migrations/0031_blob_upload_sweep_index.sql")),
     ("0032_blob_promotion", include_str!("../migrations/0032_blob_promotion.sql")),
     ("0034_blob_cleanup", include_str!("../migrations/0034_blob_cleanup.sql")),
-    ("0035_blob_holder_upload_state", include_str!("../migrations/0035_blob_holder_upload_state.sql")),
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {

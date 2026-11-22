@@ -1295,10 +1295,7 @@ fn the_migration_backfill_restores_the_fold_winner_from_the_log() {
     c.execute_batch(
         "ALTER TABLE space DROP COLUMN roles_hlc; ALTER TABLE space DROP COLUMN roles_op;
          ALTER TABLE space_member DROP COLUMN role_hlc; ALTER TABLE space_member DROP COLUMN role_op;
-         ALTER TABLE highlight DROP COLUMN sort_hlc; ALTER TABLE highlight DROP COLUMN sort_op;
-         DROP INDEX IF EXISTS blob_holder_incomplete_account;
-         DROP INDEX IF EXISTS blob_holder_incomplete_sweep;
-         ALTER TABLE blob_holder DROP COLUMN size; ALTER TABLE blob_holder DROP COLUMN stored_at;",
+         ALTER TABLE highlight DROP COLUMN sort_hlc; ALTER TABLE highlight DROP COLUMN sort_op;",
     )
     .unwrap();
     db::set_meta(&c, "schema_version", "27").unwrap();

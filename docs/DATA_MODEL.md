@@ -655,19 +655,19 @@ CREATE TABLE blob (
   is_complete INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE TABLE blob_holder (                        -- sent a stored blob's bytes again (D-119)
+CREATE TABLE blob_holder (                        -- sent a stored blob's bytes again (D-119); completed holders only
   hash TEXT NOT NULL, account_id TEXT NOT NULL,
   received INTEGER NOT NULL DEFAULT 0, matches INTEGER NOT NULL DEFAULT 1,
   is_complete INTEGER NOT NULL DEFAULT 0,
-  size INTEGER NOT NULL DEFAULT 0,                -- caller-declared total while unfinished (0035)
-  stored_at INTEGER NOT NULL DEFAULT 0,           -- last chunk received; expiry counts from it (0035)
   PRIMARY KEY (hash, account_id)
 );
 
--- In-progress uploads belong to one account (migration 0030; D1 review finding 3): `blob` is shared
--- by hash once a file is complete (D-119), but two accounts may be sending the same bytes at once,
--- each with its own offset, part file (`<hash>.<account>.part`) and quota reservation. The first
--- finished upload becomes the `blob` row; a later one becomes a `blob_holder` of it.
+-- In-progress uploads belong to one account (migration 0030; D1 review finding 3; R5 Group A):
+-- `blob` is shared by hash once a file is complete (D-119), but every in-progress upload — whether
+-- the hash is absent or already stored privately by another account — stages in `blob_upload` with
+-- its own offset, part file (`<hash>.<account>.part`), state (`receiving` / `verified` / `renamed`)
+-- and quota reservation. The first finished upload becomes the `blob` row; a later one becomes a
+-- completed `blob_holder` of it.
 CREATE TABLE blob_upload (
   hash TEXT NOT NULL, account_id TEXT NOT NULL,
   size INTEGER NOT NULL, mime TEXT NOT NULL,
@@ -675,6 +675,7 @@ CREATE TABLE blob_upload (
   stored_at INTEGER NOT NULL,                     -- last chunk received; expiry counts from it
   legacy INTEGER NOT NULL DEFAULT 0,              -- 1: kept from a pre-0030 `blob` row; its part may
                                                   -- still be `<hash>.part`, adopted on first touch
+  state TEXT NOT NULL DEFAULT 'receiving',        -- 'receiving' | 'verified' | 'renamed'
   PRIMARY KEY (hash, account_id)
 );
 

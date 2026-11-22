@@ -164,15 +164,12 @@ pub fn fits(conn: &Connection, cfg: &crate::config::Config, account: &str, add: 
     Ok(used.saturating_add(add) <= limit)
 }
 
-/// The declared bytes of the account's uploads in progress (both `blob_upload` and unfinished
-/// `blob_holder` proofs), minus `except` when the caller is about to complete that one. Counting
-/// unfinished proofs by their caller-declared `size` keeps an unreadable stored blob
-/// indistinguishable from an absent hash (D-119, R4 Hyd-1) and stops an account from exceeding its
-/// quota through unfinished uploads or proofs (D-167 finding 4).
+/// The declared bytes of the account's uploads in progress (all staged in `blob_upload`, whether
+/// the hash is new or already stored privately by another account), minus `except` when the caller
+/// is about to complete that one (D-119, D-167 finding 4, R5 Group A).
 pub fn reserved(conn: &Connection, account: &str, except: Option<&str>) -> anyhow::Result<u64> {
     let bytes: i64 = conn.query_row(
-        "SELECT coalesce((SELECT sum(size) FROM blob_upload WHERE account_id = ?1 AND hash <> coalesce(?2, '')), 0)
-              + coalesce((SELECT sum(size) FROM blob_holder WHERE account_id = ?1 AND NOT is_complete AND hash <> coalesce(?2, '')), 0)",
+        "SELECT coalesce(sum(size), 0) FROM blob_upload WHERE account_id = ?1 AND hash <> coalesce(?2, '')",
         params![account, except],
         |r| r.get(0),
     )?;

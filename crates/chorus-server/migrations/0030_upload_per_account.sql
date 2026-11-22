@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS blob_upload (
   received    INTEGER NOT NULL DEFAULT 0,
   stored_at   INTEGER NOT NULL,                 -- last chunk received; expiry counts from it
   legacy      INTEGER NOT NULL DEFAULT 0,       -- started before this table, part at `<hash>.part`
+  state       TEXT NOT NULL DEFAULT 'receiving',-- 'receiving' | 'verified' | 'renamed'
   PRIMARY KEY (hash, account_id)
 );
 
@@ -25,3 +26,8 @@ INSERT OR IGNORE INTO blob_upload(hash, account_id, size, mime, received, stored
   SELECT hash, uploaded_by, size, mime, received, stored_at, 1
     FROM blob WHERE is_complete = 0;
 DELETE FROM blob WHERE is_complete = 0;
+
+-- In-progress proofs of another account's stored blob now stage in `blob_upload` identically to
+-- new uploads (D-119, R5 Group A), so `blob_holder` stores completed holders only. Any unfinished
+-- pre-0030 proof row held no on-disk bytes; clients restart from byte 0 on 404.
+DELETE FROM blob_holder WHERE NOT is_complete;

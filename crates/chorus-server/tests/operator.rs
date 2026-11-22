@@ -803,6 +803,7 @@ async fn existence_oracle_table_is_byte_identical_for_absent_and_private_blobs()
         OpenUploadCapMixedAndContinuation,
         SuspendedHeadAndPut,
         ExpiryFreesReservationAndSlot,
+        PartWriteFailureParity,
     }
     const CASES: &[(&str, Case)] = &[
         ("head_and_get_before_put", Case::HeadAndGetBeforePut),
@@ -818,6 +819,7 @@ async fn existence_oracle_table_is_byte_identical_for_absent_and_private_blobs()
         ("open_upload_cap_mixed_and_continuation", Case::OpenUploadCapMixedAndContinuation),
         ("suspended_head_and_put", Case::SuspendedHeadAndPut),
         ("expiry_frees_reservation_and_slot", Case::ExpiryFreesReservationAndSlot),
+        ("part_write_failure_parity", Case::PartWriteFailureParity),
     ];
 
     let client = reqwest::Client::new();
@@ -949,6 +951,20 @@ async fn existence_oracle_table_is_byte_identical_for_absent_and_private_blobs()
                     trace.push(head_req(&client, &s.base, target).await);
                     trace.push(put_chunk(&client, &s.base, &h_other, 0, 1535, 1536, 13).await);
                     assert_eq!((trace[1].status, trace[2].status), (404, 400));
+                }
+                Case::PartWriteFailureParity => {
+                    // Astra #2: a write failure on Alice's per-account part path must answer
+                    // identically for absent and private blobs (never 500 vs 202).
+                    let part = s
+                        .state
+                        .cfg
+                        .blob_dir()
+                        .join(&target[..2])
+                        .join(&target[2..4])
+                        .join(format!("{target}.{ALICE}.part"));
+                    std::fs::create_dir_all(&part).unwrap();
+                    trace.push(put_chunk(&client, &s.base, target, 0, 511, 1024, 14).await);
+                    assert_eq!(trace[0].status, 500, "{case_name} ({label})");
                 }
             }
             if let Some(expected) = &baseline {
