@@ -7,7 +7,9 @@
 // so nothing has to export a private key at all: a 32-byte non-extractable key survives an
 // IndexedDB clone, and so do the public bytes next to it.
 
-import { checkedLength, clearBytes, concat, copy } from './bytes';
+import { clearBytes, concat } from './bytes';
+import { inputs } from './boundary';
+import type { Inputs } from './boundary';
 import type { Bytes } from './bytes';
 import {
   aesOpen,
@@ -100,61 +102,63 @@ export interface EciesWrapInput {
  * get the wrap of the key it passed (F4 A2).
  */
 export async function eciesWrap(input: EciesWrapInput): Promise<Bytes> {
-  const held = snapshotWrap(input);
-  let point: Bytes | undefined;
+  const i = inputs();
   try {
+    const held = snapshotWrap(i, input);
     const pair = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: P256 }, false, [
       'deriveBits',
     ])) as CryptoKeyPair;
-    point = await pointOfPublic(pair.publicKey);
-    return await wrapPrepared(pair.privateKey, point, held);
+    const point = i.own(await pointOfPublic(pair.publicKey));
+    return await wrapPrepared(i, pair.privateKey, point, held);
   } finally {
-    clearBytes(point, held.recipient, held.nonce, held.secret, held.ad);
+    i.clear();
   }
 }
 
-function snapshotWrap({ recipient, nonce, secret, what, to, context }: EciesWrapInput) {
-  nonce12(nonce);
-  const ad = wrapAd(what, to, context ?? EMPTY);
+/** An ECIES wrap's input in the call's scope: every copy, the secret's included, is cleared by it. */
+function snapshotWrap(i: Inputs, input: EciesWrapInput) {
+  const o = i.record(input, ['recipient', 'nonce', 'secret', 'what', 'to', 'context']);
+  const nonce = nonce12(i.bytes(o.nonce));
+  const ad = i.own(wrapAd(i.text(o.what), i.text(o.to), i.optBytes(o.context)));
   // a recipient is exactly the 91-byte SPKI: measured (intrinsically) before it is copied, so an
   // oversized one is never duplicated, and its prefix is checked on the copy
-  if (checkedLength(recipient) !== 91) throw new SealError('bad_point');
-  const spki = canonicalSpki(copy(recipient));
-  return { recipient: spki, nonce: copy(nonce), secret: copy(secret), ad };
+  if (i.measure(o.recipient) !== 91) throw new SealError('bad_point');
+  const recipient = canonicalSpki(i.bytes(o.recipient));
+  const secret = i.bytes(o.secret);
+  return { recipient, nonce, secret, ad };
 }
 
 /** The same wrap with a supplied ephemeral key and point, for a deterministic conformance vector. */
 export async function eciesWrapWith(ephemeralPrivate: CryptoKey, ephemeralPoint: Bytes, input: EciesWrapInput): Promise<Bytes> {
-  point65(ephemeralPoint);
-  const held = snapshotWrap(input);
-  const point = copy(ephemeralPoint);
+  const i = inputs();
   try {
-    return await wrapPrepared(ephemeralPrivate, point, held);
+    const privateKey = cryptoKeyOf(ephemeralPrivate);
+    const point = point65(i.bytes(ephemeralPoint));
+    const held = snapshotWrap(i, input);
+    return await wrapPrepared(i, privateKey, point, held);
   } finally {
-    clearBytes(point, held.recipient, held.nonce, held.secret, held.ad);
+    i.clear();
   }
 }
 
 async function wrapPrepared(
+  i: Inputs,
   ephemeralPrivate: CryptoKey,
   point: Bytes,
   { recipient, nonce, secret, ad }: ReturnType<typeof snapshotWrap>,
 ): Promise<Bytes> {
   const q = await importExchangePublic(recipient);
-  const qPoint = await pointOfPublic(q);
-  try {
-    const key = await eciesKey(ephemeralPrivate, q, point, qPoint, 'encrypt');
-    const ct = await aesSeal(key, nonce, secret, ad);
-    return concat(point, nonce, ct);
-  } finally {
-    qPoint.fill(0);
-  }
+  const qPoint = i.own(await pointOfPublic(q));
+  const key = await eciesKey(ephemeralPrivate, q, point, qPoint, 'encrypt');
+  const ct = await aesSeal(key, nonce, secret, ad);
+  return concat(point, nonce, ct);
 }
 
 /**
  * The vector adapter's form (`raw.ts`): the wrap under a supplied ephemeral key and an already
- * imported recipient, with input bytes the adapter decoded itself. The recipient is imported before
- * the nonce is checked, which is the order core's `seal_ecies_wrap` refuses them in (F4 stage 0).
+ * imported recipient. The recipient is imported before the nonce is checked, which is the order
+ * core's `seal_ecies_wrap` refuses them in (F4 stage 0), so the nonce's length is judged after the
+ * first await, on the copy the boundary took before it.
  */
 export async function eciesWrapWithKey(
   ephemeralPrivate: CryptoKey,
@@ -162,23 +166,30 @@ export async function eciesWrapWithKey(
   q: CryptoKey,
   input: { nonce: Bytes; secret: Bytes; what: string; to: string; context: Bytes },
 ): Promise<Bytes> {
-  // exported, so its own copies are taken before the first await (lbf4 H4); the nonce's length is
-  // still judged after the recipient, core's order
-  const { what, to } = input;
-  const ephemeral = copy(point);
-  const nonce = copy(input.nonce);
-  const secret = copy(input.secret);
-  const context = copy(input.context);
-  let qPoint: Bytes | undefined;
+  // every input, the secret included, is copied inside the cleanup scope (Astra 10)
+  const i = inputs();
   try {
-    qPoint = await pointOfPublic(q);
+    const privateKey = cryptoKeyOf(ephemeralPrivate);
+    const recipient = cryptoKeyOf(q);
+    const ephemeral = i.bytes(point);
+    const o = i.record(input, ['nonce', 'secret', 'what', 'to', 'context']);
+    const nonce = i.bytes(o.nonce);
+    const secret = i.bytes(o.secret);
+    const ad = i.own(wrapAd(i.text(o.what), i.text(o.to), i.optBytes(o.context)));
+    const qPoint = i.own(await pointOfPublic(recipient));
     nonce12(nonce);
-    const key = await eciesKey(ephemeralPrivate, q, ephemeral, qPoint, 'encrypt');
-    const ct = await aesSeal(key, nonce, secret, wrapAd(what, to, context));
+    const key = await eciesKey(privateKey, recipient, ephemeral, qPoint, 'encrypt');
+    const ct = await aesSeal(key, nonce, secret, ad);
     return concat(ephemeral, nonce, ct);
   } finally {
-    clearBytes(qPoint, ephemeral, nonce, secret, context);
+    i.clear();
   }
+}
+
+/** A `CryptoKey` argument, or `bad_key`: an object that is not a key is no key. */
+function cryptoKeyOf(value: unknown): CryptoKey {
+  if (!(value instanceof CryptoKey)) throw new SealError('bad_key');
+  return value;
 }
 
 async function eciesKey(
@@ -210,28 +221,27 @@ export interface EciesUnwrapInput {
  * [`eciesUnwrapKey`] and the vector adapter (`raw.ts`) use.
  */
 export async function eciesUnwrapRaw(input: EciesUnwrapInput): Promise<Bytes> {
-  const { key: { privateKey, publicPoint }, wrapped, what, to, context } = input;
-  // measured before anything is copied: not bytes is `bad_input`, a short wrap `bad_length`, a
-  // recipient point of another size `bad_point` (b2-f3 H4)
-  if (checkedLength(wrapped) < 65 + 12 + 16) throw new SealError('bad_length');
-  if (checkedLength(publicPoint) !== 65) throw new SealError('bad_point');
-  const contextBytes = copy(context ?? EMPTY);
-  let ad: Bytes | undefined;
-  let qPoint: Bytes | undefined;
-  let snapshot: Bytes | undefined;
+  const i = inputs();
   try {
+    const o = i.record(input, ['key', 'wrapped', 'what', 'to', 'context']);
+    const k = i.record(o.key, ['privateKey', 'publicPoint']);
+    // measured before anything is copied: not bytes is `bad_input`, a short wrap `bad_length`, a
+    // recipient point of another size `bad_point` (b2-f3 H4)
+    if (i.measure(o.wrapped) < 65 + 12 + 16) throw new SealError('bad_length');
+    if (i.measure(k.publicPoint) !== 65) throw new SealError('bad_point');
     // the AD, and so the checks of `what` and `to`, before the first await: core reads its text
     // arguments before it touches the point
-    ad = wrapAd(what, to, contextBytes);
-    qPoint = copy(publicPoint);
-    snapshot = copy(wrapped);
+    const ad = i.own(wrapAd(i.text(o.what), i.text(o.to), i.optBytes(o.context)));
+    const qPoint = i.bytes(k.publicPoint);
+    const snapshot = i.bytes(o.wrapped);
+    const privateKey = cryptoKeyOf(k.privateKey);
     const point = snapshot.subarray(0, 65);
     const e = await importPointEcdh(point);
     point65(qPoint);
     const key = await eciesKey(privateKey, e, point, qPoint, 'decrypt');
     return await aesOpen(key, snapshot.subarray(65, 77), snapshot.subarray(77), ad);
   } finally {
-    clearBytes(qPoint, snapshot, contextBytes, ad);
+    i.clear();
   }
 }
 
@@ -242,6 +252,7 @@ export async function eciesUnwrapRaw(input: EciesUnwrapInput): Promise<Bytes> {
  * module can obtain a held key's bytes. `bad_point` for an `E` off the curve.
  */
 export async function eciesUnwrap(input: EciesUnwrapInput): Promise<Bytes> {
+  // the boundary is `eciesUnwrapRaw`'s, which runs to its first await before this one yields
   const secret = await eciesUnwrapRaw(input);
   if (secret.length === 32) {
     secret.fill(0);
@@ -263,9 +274,6 @@ export async function eciesUnwrapKey(input: EciesUnwrapInput): Promise<SealKey> 
   }
 }
 
-/** The empty context of a wrap that has none. */
-const EMPTY = new Uint8Array(0);
-
 export interface SignInput {
   key: SigningPrivate;
   statement: Bytes;
@@ -273,7 +281,16 @@ export interface SignInput {
 
 /** ECDSA P-256/SHA-256 over a signature statement: `r ‖ s`, 64 bytes (§4.9). */
 export async function sign(input: SignInput): Promise<Bytes> {
-  return signWith(input.key.privateKey, input.statement);
+  // the statement is bytes, checked and copied like every other (Hydrogen 4)
+  const i = inputs();
+  try {
+    const o = i.record(input, ['key', 'statement']);
+    const privateKey = cryptoKeyOf(i.record(o.key, ['privateKey']).privateKey);
+    const statement = i.bytes(o.statement);
+    return await signWith(privateKey, statement);
+  } finally {
+    i.clear();
+  }
 }
 
 export interface VerifyInput {
@@ -288,29 +305,34 @@ export interface VerifyInput {
  * `bad_point` for a key that is not canonical and `bad_signature` for a malformed signature (§4.9).
  */
 export async function verify(input: VerifyInput): Promise<boolean> {
-  const { key, statement, signature } = input;
-  // every argument measured before anything is copied or awaited (b2-f3 H4): the key (when it is
-  // an SPKI, its canonical form) first, as core reads it first, then that the statement and the
-  // signature are bytes; the signature's shape is judged after the key's point, in `verifyWith`
-  if (!(key instanceof CryptoKey)) {
-    checkedLength(key);
-    canonicalSpki(key);
-  }
-  checkedLength(statement);
-  checkedLength(signature);
-  if (key instanceof CryptoKey) return verifyWith(key, statement, signature);
-
-  const statementBytes = copy(statement);
-  const signatureBytes = copy(signature);
+  const i = inputs();
   try {
-    const publicKey = await importSigningPublic(key);
-    return await verifyWith(publicKey, statementBytes, signatureBytes);
+    const o = i.record(input, ['key', 'statement', 'signature']);
+    // every argument measured before anything is copied or awaited (b2-f3 H4): the key (when it is
+    // an SPKI, its canonical form) first, as core reads it first, then the statement and the
+    // signature are bytes. A signature that is not 64 bytes is never copied (Astra 9); it is
+    // `bad_signature` once the key's point has been judged, which core does first
+    let spki: Bytes | undefined;
+    if (!(o.key instanceof CryptoKey)) {
+      if (i.measure(o.key) !== 91) throw new SealError('bad_point');
+      spki = canonicalSpki(i.bytes(o.key));
+    }
+    const statement = i.bytes(o.statement);
+    const signature = i.measure(o.signature) === 64 ? i.bytes(o.signature) : undefined;
+    const publicKey = spki ? await importSigningPublic(spki) : (o.key as CryptoKey);
+    if (!signature) throw new SealError('bad_signature');
+    return await verifyWith(publicKey, statement, signature);
   } finally {
-    clearBytes(statementBytes, signatureBytes);
+    i.clear();
   }
 }
 
 /** A public key handle from a canonical SPKI, for a caller that verifies many statements. */
 export async function importPublicKey(spki: Bytes): Promise<CryptoKey> {
-  return importSigningPublic(spki);
+  const i = inputs();
+  try {
+    return await importSigningPublic(i.bytes(spki));
+  } finally {
+    i.clear();
+  }
 }

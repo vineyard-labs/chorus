@@ -656,7 +656,7 @@ const ALL_MODULES: [string, Record<string, unknown>, typeof SealError | typeof s
   ['sw', sw as Record<string, unknown>, sw.SwError],
 ];
 /** The modules moved onto the boundary so far; the rest follow one commit each (laneB F5). */
-const MOVED = new Set(['envelope']);
+const MOVED = new Set(['envelope', 'device']);
 const MODULES = ALL_MODULES.filter(([name]) => MOVED.has(name));
 
 /** Every function a module exports, with the functions of an exported object of functions. */

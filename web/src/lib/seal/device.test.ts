@@ -4,8 +4,18 @@
 // (F4 A2). The secrets are 33 bytes, a Shamir share: `eciesUnwrap` hands out no 32-byte key's
 // bytes, so a share is the secret these byte-level checks can read back.
 
-import { describe, expect, it } from 'vitest';
-import { eciesUnwrap, eciesWrap, eciesWrapWith, generateExchangeKey, generateSigningKey, sign, verify } from './device';
+import { describe, expect, it, vi } from 'vitest';
+import { Inputs } from './boundary';
+import {
+  eciesUnwrap,
+  eciesWrap,
+  eciesWrapWith,
+  eciesWrapWithKey,
+  generateExchangeKey,
+  generateSigningKey,
+  sign,
+  verify,
+} from './device';
 
 const WHAT = 'key';
 const TO = 'device:d1';
@@ -120,5 +130,73 @@ describe('ECIES unwrap and verify measure their arguments before copying or awai
     expect(await codeOf(() => verify({ key: handle, statement, signature: none }))).toBe('bad_input');
     expect(await codeOf(() => verify({ key: new Uint8Array(90), statement, signature }))).toBe('bad_point');
     expect(await verify({ key: handle, statement, signature })).toBe(true);
+  });
+});
+
+describe('copies are taken only where they are needed, and cleared even on a refusal (laneB F5)', () => {
+  const codeOf = async (run: () => Promise<unknown>): Promise<string> => {
+    try {
+      await run();
+    } catch (e) {
+      return (e as { code?: string }).code ?? String(e);
+    }
+    throw new Error('expected a refusal');
+  };
+
+  /** Every copy the boundary hands out while `run` runs. */
+  async function copiesDuring(run: () => Promise<unknown>): Promise<{ sources: unknown[]; copies: Uint8Array[] }> {
+    const bytes = Inputs.prototype.bytes;
+    const sources: unknown[] = [];
+    const copies: Uint8Array[] = [];
+    const spy = vi.spyOn(Inputs.prototype, 'bytes').mockImplementation(function (this: Inputs, value: unknown) {
+      sources.push(value);
+      const out = bytes.call(this, value);
+      copies.push(out);
+      return out;
+    });
+    try {
+      await run().catch(() => undefined);
+    } finally {
+      spy.mockRestore();
+    }
+    return { sources, copies };
+  }
+
+  it('verify never copies a signature that is not 64 bytes, and judges the key first (Astra 9)', async () => {
+    const key = await generateSigningKey();
+    const statement = new Uint8Array([1, 2, 3]);
+    const long = new Uint8Array(65).fill(1);
+    const { sources } = await copiesDuring(() => verify({ key: key.spki, statement, signature: long }));
+    expect(sources).not.toContain(long);
+    expect(await codeOf(() => verify({ key: key.spki, statement, signature: long }))).toBe('bad_signature');
+    // a key off the curve is bad_point, before the signature's length is answered
+    const offCurve = key.spki.slice();
+    offCurve[offCurve.length - 1] ^= 1;
+    expect(await codeOf(() => verify({ key: offCurve, statement, signature: long }))).toBe('bad_point');
+  });
+
+  it("eciesWrapWithKey clears the secret's copy when a later argument is refused (Astra 10)", async () => {
+    const ephemeral = await generateExchangeKey();
+    const recipient = await generateExchangeKey();
+    const q = await crypto.subtle.importKey('spki', recipient.spki, { name: 'ECDH', namedCurve: 'P-256' }, true, []);
+    const context = new Uint8Array(4);
+    structuredClone(context.buffer, { transfer: [context.buffer] });
+    const input = { nonce: new Uint8Array(12).fill(3), secret: new Uint8Array(33).fill(7), what: WHAT, to: TO, context };
+    expect(await codeOf(() => eciesWrapWithKey(ephemeral.privateKey, ephemeral.publicPoint, q, input))).toBe('bad_input');
+    const { copies } = await copiesDuring(() => eciesWrapWithKey(ephemeral.privateKey, ephemeral.publicPoint, q, input));
+    expect(copies.some((c) => c.length === 33)).toBe(true);
+    for (const copy of copies) expect(copy.every((b) => b === 0)).toBe(true);
+  });
+
+  it('sign refuses a statement that is not bytes as bad_input (Hydrogen 4)', async () => {
+    const key = await generateSigningKey();
+    for (const statement of [undefined, [1, 2], new ArrayBuffer(2), new Uint8Array(new ArrayBuffer(0))]) {
+      const value = statement instanceof Uint8Array ? (() => {
+        const v = new Uint8Array(2);
+        structuredClone(v.buffer, { transfer: [v.buffer] });
+        return v;
+      })() : statement;
+      expect(await codeOf(() => sign({ key, statement: value as Uint8Array<ArrayBuffer> }))).toBe('bad_input');
+    }
   });
 });
