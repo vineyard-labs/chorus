@@ -1,0 +1,475 @@
+//! Single choke point for thread ancestry walks and bounded recursive CTEs (D-442, D-273, D-443).
+//!
+//! Every server consumer that walks from a thread channel up to its root channel — permissions
+//! (`perms`), sync/digest/related-write visibility (`visibility`), REST reads (`messages`), scoped
+//! search and blob authorization (`search_view`), read receipts (`receipts`), live typing
+//! (`app::typing`), notification fan-out and delivery recheck (`activity`), identity loading
+//! (`identity_load`), polls (`polls`), and author cards (`spaces`) — routes through this module.
+//!
+//! Rules enforced identically in both the iterative Rust walk ([`walk`]) and the bounded SQL CTE
+//! generator (`bounded_cte`):
+//! - **D-442 cap**: threads nest at most [`MAX_THREAD_DEPTH`] (32) levels under a root channel
+//!   (root = 0, up to 32 thread hops). Creating a thread whose chain would exceed 32 levels is
+//!   refused with [`TOO_DEEP_CODE`] / [`TOO_DEEP_MESSAGE`]. Any pre-existing chain longer than 32
+//!   levels fails **closed** (treated as not visible / no root) and is logged once.
+//! - **Same-space & non-null IDs**: every channel hop must have a non-null `space_id` equal to the
+//!   starting channel's `space_id`, and every thread parent message must have a non-null `channel_id`.
+//! - **Cycle safety**: repeated channel IDs fail closed (`WalkOutcome::Cycle` in Rust; bounded by
+//!   `depth < MAX_THREAD_DEPTH` in SQL).
+//! - **D-273 soft-deleted parents**: a soft-deleted (`deleted_at IS NOT NULL`) parent message stays
+//!   traversable so its child threads stay open; only physical erasure (missing `message` row)
+//!   breaks the chain (`WalkOutcome::MissingParentMessage`).
+
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+/// Maximum thread nesting levels below a root channel (D-442, Q46).
+/// Root channel = depth 0; threads at depths 1..=32 are valid; depth 33 is refused at creation
+/// and fails closed if pre-existing.
+pub const MAX_THREAD_DEPTH: usize = 32;
+
+/// Ack error code when `channel.create` would exceed [`MAX_THREAD_DEPTH`] (D-442).
+pub const TOO_DEEP_CODE: &str = "thread_too_deep";
+
+/// User-facing refusal text when `channel.create` would exceed [`MAX_THREAD_DEPTH`] (D-442).
+pub const TOO_DEEP_MESSAGE: &str = "Threads can't nest deeper than 32 levels";
+
+/// Log an over-deep pre-existing chain at most once per channel ID (bounded set to prevent growth).
+fn log_too_deep_once(channel_id: &str) {
+    static LOGGED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let set = LOGGED.get_or_init(|| Mutex::new(HashSet::new()));
+    let Ok(mut guard) = set.lock() else { return };
+    if guard.len() < 1024 && guard.insert(channel_id.to_string()) {
+        tracing::warn!(
+            channel_id,
+            max_depth = MAX_THREAD_DEPTH,
+            "thread ancestry exceeds D-442 nesting cap; failing closed"
+        );
+    }
+}
+
+/// One channel visited during [`walk`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelHop {
+    pub id: String,
+    pub space_id: Option<String>,
+    /// Normalized channel kind (`coalesce(kind, 'text')`).
+    pub kind: String,
+    pub member_ids: Option<String>,
+    pub parent_message_id: Option<String>,
+    pub archived: bool,
+    pub deleted: bool,
+}
+
+/// The parent message linking a thread hop to its parent channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParentHop {
+    pub id: String,
+    pub channel_id: Option<String>,
+    pub account_id: Option<String>,
+    pub visibility: Option<String>,
+    pub occurred_at: i64,
+    pub received_at: Option<i64>,
+    pub deleted: bool,
+}
+
+/// One step in the chain returned by [`walk`], ordered from the starting channel (`hops[0]`) up
+/// toward the root channel (`hops.last()`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainStep {
+    pub channel: ChannelHop,
+    /// Present for thread hops whose `parent_message_id` resolved to a row in `message`.
+    pub via_parent: Option<ParentHop>,
+}
+
+/// Result of iteratively walking a channel's thread ancestry up to its root channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WalkOutcome {
+    /// Reached a non-thread root channel in the same space within [`MAX_THREAD_DEPTH`] hops.
+    /// `hops[0]` is the starting channel; `hops.last()` is the root channel.
+    /// Thread nesting depth is `hops.len() - 1` (`0..=MAX_THREAD_DEPTH`).
+    Root { space_id: String, hops: Vec<ChainStep> },
+    /// Starting `channel_id` has no row in `channel`.
+    MissingChannel,
+    /// A channel in the chain has NULL/empty `space_id`, or a parent message has NULL/empty `channel_id`.
+    NullId { hops: Vec<ChainStep> },
+    /// A thread channel has NULL/empty `parent_message_id`.
+    MissingParentId { hops: Vec<ChainStep> },
+    /// A thread's `parent_message_id` has no row in `message` (physically erased/purged or not yet arrived).
+    MissingParentMessage { hops: Vec<ChainStep>, parent_message_id: String },
+    /// A parent message's `channel_id` has no row in `channel`.
+    MissingAncestorChannel { hops: Vec<ChainStep> },
+    /// An ancestor channel belongs to a different `space_id`.
+    CrossSpace { hops: Vec<ChainStep> },
+    /// A cycle was detected among thread channels.
+    Cycle { hops: Vec<ChainStep> },
+    /// Thread nesting exceeded [`MAX_THREAD_DEPTH`] (32) levels; fails closed and logged once.
+    TooDeep { hops: Vec<ChainStep> },
+}
+
+impl WalkOutcome {
+    /// Every step visited before the walk finished or stopped.
+    pub fn hops(&self) -> &[ChainStep] {
+        match self {
+            WalkOutcome::MissingChannel => &[],
+            WalkOutcome::Root { hops, .. }
+            | WalkOutcome::NullId { hops }
+            | WalkOutcome::MissingParentId { hops }
+            | WalkOutcome::MissingParentMessage { hops, .. }
+            | WalkOutcome::MissingAncestorChannel { hops }
+            | WalkOutcome::CrossSpace { hops }
+            | WalkOutcome::Cycle { hops }
+            | WalkOutcome::TooDeep { hops } => hops,
+        }
+    }
+
+    /// Root channel ID when the walk succeeded (`WalkOutcome::Root`).
+    pub fn root_channel_id(&self) -> Option<&str> {
+        match self {
+            WalkOutcome::Root { hops, .. } => hops.last().map(|s| s.channel.id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Thread nesting depth when the walk succeeded (`0` for a non-thread channel, `1..=32` for threads).
+    pub fn depth(&self) -> Option<usize> {
+        match self {
+            WalkOutcome::Root { hops, .. } => hops.len().checked_sub(1),
+            _ => None,
+        }
+    }
+}
+
+/// THE iterative Rust ancestry walk (D-442, D-273, D-443).
+///
+/// Uses an explicit loop (never call-stack recursion) with at most `MAX_THREAD_DEPTH` (32) thread
+/// hops, checking same-space, non-null IDs, cycles, and depth cap on every step. Soft-deleted
+/// parent messages remain traversable (D-273); physically missing parents stop with
+/// [`WalkOutcome::MissingParentMessage`].
+pub fn walk(conn: &Connection, channel_id: &str) -> rusqlite::Result<WalkOutcome> {
+    let mut ch_st = conn.prepare_cached(
+        "SELECT space_id, kind, member_ids, parent_message_id, archived_at IS NOT NULL, deleted_at IS NOT NULL
+         FROM channel WHERE id = ?1",
+    )?;
+    let mut msg_st = conn.prepare_cached(
+        "SELECT channel_id, account_id, visibility, occurred_at, received_at, deleted_at IS NOT NULL
+         FROM message WHERE id = ?1",
+    )?;
+
+    let mut cur = channel_id.to_string();
+    let mut expected_space: Option<String> = None;
+    let mut seen = HashSet::new();
+    let mut hops: Vec<ChainStep> = Vec::new();
+
+    loop {
+        type ChRow = (Option<String>, Option<String>, Option<String>, Option<String>, bool, bool);
+        let row: Option<ChRow> = ch_st
+            .query_row([&cur], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+            .optional()?;
+        let Some((space_id, raw_kind, member_ids, parent_message_id, archived, deleted)) = row else {
+            return Ok(if hops.is_empty() {
+                WalkOutcome::MissingChannel
+            } else {
+                WalkOutcome::MissingAncestorChannel { hops }
+            });
+        };
+        let kind = raw_kind.unwrap_or_else(|| "text".into());
+        let hop_channel = ChannelHop {
+            id: cur.clone(),
+            space_id: space_id.clone(),
+            kind: kind.clone(),
+            member_ids,
+            parent_message_id: parent_message_id.clone(),
+            archived,
+            deleted,
+        };
+        let Some(space) = space_id.filter(|s| !s.is_empty()) else {
+            hops.push(ChainStep { channel: hop_channel, via_parent: None });
+            return Ok(WalkOutcome::NullId { hops });
+        };
+        match &expected_space {
+            None => expected_space = Some(space),
+            Some(want) if want != &space => {
+                hops.push(ChainStep { channel: hop_channel, via_parent: None });
+                return Ok(WalkOutcome::CrossSpace { hops });
+            }
+            Some(_) => {}
+        }
+        if kind != "thread" {
+            hops.push(ChainStep { channel: hop_channel, via_parent: None });
+            return Ok(WalkOutcome::Root { space_id: expected_space.unwrap(), hops });
+        }
+        if !seen.insert(cur.clone()) {
+            hops.push(ChainStep { channel: hop_channel, via_parent: None });
+            return Ok(WalkOutcome::Cycle { hops });
+        }
+        if hops.len() >= MAX_THREAD_DEPTH {
+            hops.push(ChainStep { channel: hop_channel, via_parent: None });
+            log_too_deep_once(channel_id);
+            return Ok(WalkOutcome::TooDeep { hops });
+        }
+        let Some(parent_id) = parent_message_id.filter(|s| !s.is_empty()) else {
+            hops.push(ChainStep { channel: hop_channel, via_parent: None });
+            return Ok(WalkOutcome::MissingParentId { hops });
+        };
+        type MsgRow = (Option<String>, Option<String>, Option<String>, i64, Option<i64>, bool);
+        let msg_row: Option<MsgRow> = msg_st
+            .query_row([&parent_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+            .optional()?;
+        let Some((p_channel, p_account, p_vis, p_occ, p_rec, p_del)) = msg_row else {
+            hops.push(ChainStep { channel: hop_channel, via_parent: None });
+            return Ok(WalkOutcome::MissingParentMessage { hops, parent_message_id: parent_id });
+        };
+        let parent_hop = ParentHop {
+            id: parent_id,
+            channel_id: p_channel.clone(),
+            account_id: p_account,
+            visibility: p_vis,
+            occurred_at: p_occ,
+            received_at: p_rec,
+            deleted: p_del,
+        };
+        let Some(next_ch) = p_channel.filter(|s| !s.is_empty()) else {
+            hops.push(ChainStep { channel: hop_channel, via_parent: Some(parent_hop) });
+            return Ok(WalkOutcome::NullId { hops });
+        };
+        hops.push(ChainStep { channel: hop_channel, via_parent: Some(parent_hop) });
+        cur = next_ch;
+    }
+}
+
+/// D-442 creation-side depth check: returns `Err(TOO_DEEP_MESSAGE)` if creating a thread under
+/// `parent_message_id` would produce a chain deeper than [`MAX_THREAD_DEPTH`] (32) levels.
+/// Unprojected parents pass (handled by existing parent-presence rules).
+pub fn check_new_thread_depth(conn: &Connection, parent_message_id: &str) -> rusqlite::Result<Result<(), &'static str>> {
+    let parent_channel: Option<String> = conn
+        .prepare_cached("SELECT channel_id FROM message WHERE id = ?1")?
+        .query_row([parent_message_id], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let Some(parent_channel) = parent_channel.filter(|s| !s.is_empty()) else {
+        return Ok(Ok(()));
+    };
+    match walk(conn, &parent_channel)? {
+        WalkOutcome::Root { hops, .. } => {
+            if hops.len() > MAX_THREAD_DEPTH {
+                Ok(Err(TOO_DEEP_MESSAGE))
+            } else {
+                Ok(Ok(()))
+            }
+        }
+        WalkOutcome::TooDeep { .. } => Ok(Err(TOO_DEEP_MESSAGE)),
+        _ => Ok(Ok(())),
+    }
+}
+
+/// Space owning `channel_id` for `perms::foreign_space`: uses [`walk`], falling back to the
+/// starting channel's own `space_id` (or, for a `NULL space_id` thread, its parent message's
+/// channel's space) so broken or `NULL space_id` threads pointing into another space are still
+/// caught as foreign.
+pub fn channel_space(conn: &Connection, channel_id: &str) -> rusqlite::Result<Option<String>> {
+    match walk(conn, channel_id)? {
+        WalkOutcome::Root { space_id, .. } => Ok(Some(space_id)),
+        WalkOutcome::NullId { hops } => {
+            if let Some(first) = hops.first()
+                && first.channel.kind == "thread"
+                && let Some(parent_msg) = first.channel.parent_message_id.as_deref()
+            {
+                let parent_ch: Option<String> = conn
+                    .prepare_cached("SELECT channel_id FROM message WHERE id = ?1")?
+                    .query_row([parent_msg], |r| r.get(0))
+                    .optional()?
+                    .flatten();
+                if let Some(ch) = parent_ch.filter(|s| !s.is_empty()) {
+                    return match walk(conn, &ch)? {
+                        WalkOutcome::Root { space_id, .. } => Ok(Some(space_id)),
+                        other => Ok(other.hops().first().and_then(|h| h.channel.space_id.clone())),
+                    };
+                }
+            }
+            Ok(hops.first().and_then(|h| h.channel.space_id.clone()))
+        }
+        other => Ok(other.hops().first().and_then(|h| h.channel.space_id.clone())),
+    }
+}
+
+/// Direct 1-hop parent channel lookup for `identity_load::load` (`Chat.thread_parent_channel`).
+/// Per D-273, a soft-deleted parent message still resolves to its channel; only physical erasure
+/// yields `None`.
+pub fn direct_parent_channel(conn: &Connection, parent_message_id: &str, space: &str) -> rusqlite::Result<Option<String>> {
+    conn.prepare_cached(
+        "SELECT m.channel_id FROM message m JOIN channel c ON c.id = m.channel_id
+         WHERE m.id = ?1 AND c.space_id = ?2",
+    )?
+    .query_row(params![parent_message_id, space], |r| r.get::<_, Option<String>>(0))
+    .optional()
+    .map(Option::flatten)
+}
+
+/// Display metadata fallback (name, icon, color, avatar_blob) from a thread's immediate parent
+/// channel, for notification titles (`activity::load_channel_meta`).
+pub fn immediate_parent_meta(
+    conn: &Connection,
+    parent_message_id: &str,
+) -> rusqlite::Result<Option<(Option<String>, Option<String>, Option<String>, Option<String>)>> {
+    conn.prepare_cached(
+        "SELECT ch.name, ch.icon, ch.color, ch.avatar_blob
+         FROM message msg JOIN channel ch ON ch.id = msg.channel_id WHERE msg.id = ?1",
+    )?
+    .query_row([parent_message_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+    .optional()
+}
+
+/// Downward iterative traversal for `visibility::backfill_for_public_send`: collects descendant
+/// threads (and messages in them) started under `message_id` in `space`, bounded to
+/// [`MAX_THREAD_DEPTH`] levels.
+pub fn descendant_threads_and_messages(
+    conn: &Connection,
+    message_id: &str,
+    space: &str,
+) -> rusqlite::Result<(Vec<String>, Vec<String>)> {
+    let mut pending = vec![(message_id.to_string(), 0usize)];
+    let mut seen_threads = HashSet::new();
+    let mut seen_msgs = HashSet::new();
+    seen_msgs.insert(message_id.to_string());
+    let mut out_threads = Vec::new();
+    let mut out_msgs = Vec::new();
+
+    while let Some((parent_msg, depth)) = pending.pop() {
+        if depth >= MAX_THREAD_DEPTH {
+            continue;
+        }
+        let mut st = conn.prepare_cached(
+            "SELECT id FROM channel WHERE kind = 'thread' AND parent_message_id = ?1 AND space_id = ?2",
+        )?;
+        let threads: Vec<String> = st.query_map(params![parent_msg, space], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        for thread in threads {
+            if !seen_threads.insert(thread.clone()) {
+                continue;
+            }
+            out_threads.push(thread.clone());
+            let mut st = conn.prepare_cached("SELECT id FROM message WHERE channel_id = ?1")?;
+            let msgs: Vec<String> = st.query_map([&thread], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            for m in msgs {
+                if seen_msgs.insert(m.clone()) {
+                    out_msgs.push(m.clone());
+                    pending.push((m, depth + 1));
+                }
+            }
+        }
+    }
+    Ok((out_threads, out_msgs))
+}
+
+// ─── THE ONE SQL fragment generator for bounded recursive thread ancestry ─────
+
+struct CteSpec<'a> {
+    alias: &'a str,
+    extra_cols: &'a str,
+    extra_seed: &'a str,
+    extra_step: &'a str,
+    step_where: &'a str,
+}
+
+/// Generates the single bounded recursive CTE (`WITH RECURSIVE`) over `channel` -> `message` -> `channel`.
+///
+/// Uses `UNION ALL` with `depth < MAX_THREAD_DEPTH` (32): every step joins on primary keys so at
+/// most 1 row is produced per level (≤ 33 rows total), guaranteeing O(depth) bounded work even on
+/// cycles without needing a deduplication B-tree. Soft-deleted parent messages remain traversable
+/// (D-273); cross-space hops, NULL `space_id`, missing/erased parents, cycles, and depth > 32
+/// never reach `kind <> 'thread'` and fail closed.
+fn bounded_cte(spec: &CteSpec<'_>) -> String {
+    let a = spec.alias;
+    let max = MAX_THREAD_DEPTH;
+    format!(
+        "WITH RECURSIVE {a}_up(id, kind, parent, space, depth{ec}) AS (
+           SELECT {a}_k.id, coalesce({a}_k.kind, 'text'), {a}_k.parent_message_id, {a}_k.space_id, 0{es}
+           UNION ALL
+           SELECT {a}_n.id, coalesce({a}_n.kind, 'text'), {a}_n.parent_message_id, {a}_n.space_id, {a}_up.depth + 1{et}
+           FROM {a}_up
+           JOIN message {a}_m ON {a}_m.id = {a}_up.parent
+           JOIN channel {a}_n ON {a}_n.id = {a}_m.channel_id
+           WHERE {a}_up.kind = 'thread'
+             AND {a}_up.depth < {max}
+             AND {a}_up.space IS NOT NULL
+             AND {a}_n.space_id = {a}_up.space{sw}
+         )",
+        ec = spec.extra_cols,
+        es = spec.extra_seed,
+        et = spec.extra_step,
+        sw = spec.step_where,
+    )
+}
+
+/// SQL expression returning the root (non-thread) channel ID for `channel` (an SQL expression),
+/// or `NULL` if the channel is missing, has NULL `space_id`, crosses spaces, loops, has an erased
+/// parent message, or exceeds [`MAX_THREAD_DEPTH`] (32) thread levels.
+///
+/// Preserves the non-thread fast path so flat channels pay zero CTE overhead.
+pub fn root_channel_sql(channel: &str) -> String {
+    let cte = bounded_cte(&CteSpec {
+        alias: "perm",
+        extra_cols: "",
+        extra_seed: "",
+        extra_step: "",
+        step_where: "",
+    });
+    format!(
+        "(SELECT CASE
+            WHEN perm_k.space_id IS NULL THEN NULL
+            WHEN coalesce(perm_k.kind, 'text') <> 'thread' THEN perm_k.id
+            ELSE ({cte} SELECT perm_up.id FROM perm_up WHERE perm_up.kind <> 'thread' LIMIT 1)
+          END
+          FROM channel perm_k WHERE perm_k.id = {channel})"
+    )
+}
+
+/// SQL boolean expression: `channel` is visible to `account` iff `view_expr` holds on its root
+/// channel AND (when it is a thread) every ancestor hop up to the root within [`MAX_THREAD_DEPTH`]
+/// stays in the same non-null space, has no cycle, has an existing parent message row (soft-deleted
+/// allowed per D-273), and satisfies both message audience and join history (`cutoff_expr`,
+/// evaluated against `vis_k.space_id`).
+///
+/// Preserves the non-thread fast path so flat channels pay zero CTE overhead.
+pub fn visible_channel_sql(
+    account: &str,
+    channel: &str,
+    token_own_only: Option<&str>,
+    cutoff_expr: &str,
+    view_expr: &str,
+) -> String {
+    let audience = match token_own_only {
+        Some(flag) => format!(
+            "(vis_m.account_id = {account} OR ({flag} = 0 AND (vis_m.visibility IS NULL OR json_extract(vis_m.visibility, '$.mode') = 'all')))"
+        ),
+        None => format!(
+            "(vis_m.account_id = {account} OR vis_m.visibility IS NULL OR json_extract(vis_m.visibility, '$.mode') = 'all')"
+        ),
+    };
+    let step_where = format!(
+        " AND {audience}
+          AND (vis_m.account_id = {account}
+               OR (vis_up.cutoff IS NOT NULL AND coalesce(vis_m.received_at, 0) >= vis_up.cutoff))"
+    );
+    let cte = bounded_cte(&CteSpec {
+        alias: "vis",
+        extra_cols: ", cutoff",
+        extra_seed: &format!(", {cutoff_expr}"),
+        extra_step: ", vis_up.cutoff",
+        step_where: &step_where,
+    });
+    format!(
+        "({view_expr} AND coalesce((SELECT CASE
+            WHEN vis_k.space_id IS NULL THEN 0
+            WHEN coalesce(vis_k.kind, 'text') <> 'thread' THEN 1
+            ELSE ({cte} SELECT EXISTS (SELECT 1 FROM vis_up WHERE vis_up.kind <> 'thread'))
+          END FROM channel vis_k WHERE vis_k.id = {channel}), 0))"
+    )
+}
+
+/// SQL expression returning a channel's `space_id` (`NULL` fails closed in callers).
+pub fn channel_space_sql(channel: &str) -> String {
+    format!("(SELECT hc.space_id FROM channel hc WHERE hc.id = {channel})")
+}

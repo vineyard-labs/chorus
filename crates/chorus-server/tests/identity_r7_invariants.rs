@@ -498,8 +498,9 @@ fn group_b_ancestor_walk_matrix() {
         assert_eq!(view.message(&m3_id).unwrap(), expect, "{case}: search CurrentView message");
     }
 
-    // Deep acyclic chain > 32 hops (Astra 10): 35 nested threads must keep root permissions and
-    // visibility, and revoking root `view` must deny the 35th thread too.
+    // Deep acyclic chain at D-442 cap (32 hops): 32 nested threads must keep root permissions and
+    // visibility, revoking root `view` must deny the 32nd thread too, and creating the 33rd thread
+    // is refused with `thread_too_deep`.
     let mut w = World::new();
     let alice = w.account("system", "alice");
     let bob = w.account("person", "bob");
@@ -511,20 +512,31 @@ fn group_b_ancestor_walk_matrix() {
     let root = w.channel(&alice, &space, "text", "root", json!({}));
     let mut cur_ch = root.clone();
     let mut cur_msg = w.say(&alice, &space, &cur_ch, &[&kai], "hop 0");
-    for depth in 1..=35 {
+    for depth in 1..=32 {
         cur_ch = w.channel(&alice, &space, "thread", &format!("t{depth}"), json!({"parent_message_id": cur_msg}));
         cur_msg = w.say(&alice, &space, &cur_ch, &[&kai], &format!("hop {depth}"));
     }
     let bob_p = Principal::owner(&bob);
-    assert!(perms::can(&w.c, &bob, &cur_ch, "view").unwrap(), "35-hop thread keeps view");
-    assert!(perms::can(&w.c, &bob, &cur_ch, "send").unwrap(), "35-hop thread keeps send");
-    assert!(messages::one(&w.c, &bob_p, &cur_msg).unwrap().is_some(), "35-hop message readable via REST");
+    assert!(perms::can(&w.c, &bob, &cur_ch, "view").unwrap(), "32-hop thread keeps view");
+    assert!(perms::can(&w.c, &bob, &cur_ch, "send").unwrap(), "32-hop thread keeps send");
+    assert!(messages::one(&w.c, &bob_p, &cur_msg).unwrap().is_some(), "32-hop message readable via REST");
     let mut view = search_view::CurrentView::new(&w.c, &bob_p).unwrap();
-    assert!(view.message(&cur_msg).unwrap(), "35-hop message readable via search");
-    // Bob can send at depth 35
+    assert!(view.message(&cur_msg).unwrap(), "32-hop message readable via search");
+    // Bob can send at depth 32
     let reply_id = w.id();
     w.op(&bob, "message.send", &scope, &reply_id, json!({"channel_id": cur_ch, "authors": [pat], "text": "deep ok"}));
-    // Revoking `view` on root denies depth 35 across perms, REST, and search
+    // Creating a 33rd level is refused under D-442
+    let t33 = w.id();
+    let (dcode, dwhy) = w.refusal(
+        &alice,
+        "channel.create",
+        &scope,
+        &t33,
+        json!({"space_id": space, "kind": "thread", "name": "t33", "parent_message_id": cur_msg}),
+    );
+    assert_eq!(dcode, "thread_too_deep");
+    assert_eq!(dwhy, "Threads can't nest deeper than 32 levels");
+    // Revoking `view` on root denies depth 32 across perms, REST, and search
     w.op(
         &alice,
         "channel.set_permission",
@@ -532,10 +544,10 @@ fn group_b_ancestor_walk_matrix() {
         &root,
         json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["view"]}),
     );
-    assert!(!perms::can(&w.c, &bob, &cur_ch, "view").unwrap(), "35-hop thread inherits root denial");
-    assert!(messages::one(&w.c, &bob_p, &cur_msg).unwrap().is_none(), "35-hop message hidden after root denial");
+    assert!(!perms::can(&w.c, &bob, &cur_ch, "view").unwrap(), "32-hop thread inherits root denial");
+    assert!(messages::one(&w.c, &bob_p, &cur_msg).unwrap().is_none(), "32-hop message hidden after root denial");
     let mut view2 = search_view::CurrentView::new(&w.c, &bob_p).unwrap();
-    assert!(!view2.message(&cur_msg).unwrap(), "35-hop search hidden after root denial");
+    assert!(!view2.message(&cur_msg).unwrap(), "32-hop search hidden after root denial");
 }
 
 /// Group C: judge the RESULT (pure core fold) for speakers and read-only; hold early edits with
@@ -1595,7 +1607,7 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
     }
 
     // 2. Persisted pre-upgrade `scope_digest` rows must never be served and must recompute (Astra 11)
-    for old_meta in [None, Some("1")] {
+    for old_meta in [None, Some("1"), Some("2")] {
         let mut w = World::new();
         let alice = w.account("system", "alice");
         let bob = w.account("person", "bob");

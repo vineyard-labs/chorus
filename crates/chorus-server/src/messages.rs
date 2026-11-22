@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::api_data::{DataError, Principal};
 use crate::ingest;
-use crate::visibility::{visible_channel_expr_sql, visible_message_sql};
+use crate::visibility::{PUBLIC_MESSAGE_SQL, history_sql, visible_channel_expr_sql, visible_message_sql};
 
 /// `authors` keeps their order (D-007, D-082: the first is the primary speaker): the message's
 /// authors by `position`, then authors found only in segments, in segment then position order;
@@ -128,6 +128,16 @@ pub struct Page {
     pub limit: Option<usize>,
 }
 
+/// Row-level visibility inside a channel already verified by [`channel_space`] (Hydrogen 6):
+/// avoids re-walking thread ancestry CTEs for every scanned message row in `page()`.
+fn readable_in_verified_channel() -> String {
+    format!(
+        "m.deleted_at IS NULL
+         AND (m.account_id=?2 OR ({PUBLIC_MESSAGE_SQL} AND {} AND ?3 = 0))",
+        history_sql("?2", "m")
+    )
+}
+
 fn page(
     conn: &Connection,
     p: &Principal,
@@ -136,7 +146,7 @@ fn page(
     newer_than: Option<(i64, &str)>,
     limit: i64,
 ) -> Result<Vec<Value>, DataError> {
-    let readable = readable();
+    let readable = readable_in_verified_channel();
     let (cmp, order) = if newer_than.is_some() {
         ("(m.occurred_at, m.id) > (?4, ?5)", "ASC")
     } else {

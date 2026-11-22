@@ -1,0 +1,575 @@
+//! Single-choke-point invariants for thread ancestry (`crates/chorus-server/src/ancestry.rs`, D-442, D-273, D-443).
+//!
+//! 1. Source-scan guard: fails if any source file under `crates/chorus-server/src/` other than
+//!    `ancestry.rs` contains a recursive CTE (`WITH RECURSIVE`) or a thread parent-walk over
+//!    `channel`/`message`.
+//! 2. D-442 nesting cap: creating a thread at depth 32 succeeds; depth 33 is refused with code
+//!    `thread_too_deep` and `"Threads can't nest deeper than 32 levels"`.
+//! 3. Per-site matrix: every server consumer × `{at_cap_32, cap_plus_1_33, cycle, cross_space,
+//!    null_space_id, null_channel_id, null_parent_id, private_aside_ancestor,
+//!    prejoin_history_ancestor, soft_deleted_ancestor_open, erased_ancestor_closed}`.
+//! 4. Deep-chain stack safety: a 5,000-hop nested thread chain on a 2 MiB stack thread fails closed
+//!    without overflowing the stack.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use chorus_core::hlc::Hlc;
+use chorus_core::op::Op;
+use chorus_core::time::{ClockSample, TimeSource};
+use chorus_server::api_data::Principal;
+use chorus_server::{
+    app, digests, identity_load, ingest, messages, perms, polls, receipts, search_view, spaces, visibility,
+};
+use common::identity::World;
+use serde_json::{Value, json};
+
+fn session(account: &str, now: i64) -> ingest::Session {
+    ingest::Session {
+        account_id: account.into(),
+        device_id: format!("dev-{account}"),
+        sample: ClockSample { server_time: now, mono: None, boot_id: None, offset_ms: 0 },
+    }
+}
+
+fn make_op(
+    id: String,
+    kind: &str,
+    scope: &str,
+    entity: Option<&str>,
+    at: i64,
+    counter: u16,
+    payload: Value,
+) -> Op {
+    Op {
+        id,
+        kind: kind.into(),
+        v: 1,
+        scope: scope.into(),
+        entity_id: entity.map(str::to_string),
+        hlc: Hlc::new(at as u64, counter, 1),
+        device_at: at,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload,
+        seq: None,
+        account_id: None,
+        device_id: None,
+        occurred_at: None,
+        received_at: None,
+    }
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).expect("read_dir") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// Strip `#[cfg(test)] mod tests { ... }` tail if present so test fixtures in src/ don't trigger false positives.
+fn production_source(text: &str) -> &str {
+    match text.find("#[cfg(test)]") {
+        Some(idx) => &text[..idx],
+        None => text,
+    }
+}
+
+/// D-443 choke-point guard: NO file under `crates/chorus-server/src/` except `ancestry.rs` may
+/// contain a recursive CTE or a thread parent-walk over `message`/`channel`.
+#[test]
+fn no_second_ancestry_walk_outside_ancestry_module() {
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_dir, &mut files);
+    files.sort();
+
+    let mut violations = Vec::new();
+    let mut found_ancestry = false;
+    for path in files {
+        let rel = path.strip_prefix(&src_dir).unwrap().to_string_lossy().replace('\\', "/");
+        if rel == "ancestry.rs" {
+            found_ancestry = true;
+            continue;
+        }
+        let full = std::fs::read_to_string(&path).expect("read src file");
+        let prod = production_source(&full);
+        let lower = prod.to_ascii_lowercase();
+
+        // 1. No recursive CTE anywhere outside ancestry.rs.
+        if lower.contains("with recursive") {
+            violations.push(format!("{rel}: contains `WITH RECURSIVE` outside ancestry.rs"));
+        }
+
+        // 2. No SQL joining message on parent_message_id outside ancestry.rs.
+        if lower.contains("parent_message_id")
+            && (lower.contains("join message") || lower.contains("from message"))
+        {
+            // Allow non-walk queries only if they don't resolve a channel's parent_message_id to a parent channel.
+            for (idx, line) in prod.lines().enumerate() {
+                let l = line.to_ascii_lowercase();
+                if l.contains("join message") && l.contains("parent_message_id") {
+                    violations.push(format!("{rel}:{}: SQL parent-walk join outside ancestry.rs", idx + 1));
+                }
+            }
+        }
+
+        // 3. No single-channel SELECT of parent_message_id inside a parent-walk query (outside project.rs's thread_parent link helper and perms.rs's create-only structural check).
+        for (idx, line) in prod.lines().enumerate() {
+            let l = line.to_ascii_lowercase();
+            if l.contains("select ")
+                && l.contains("parent_message_id")
+                && l.contains("from channel")
+                && l.contains("where")
+                && l.contains("id = ?1")
+                && rel != "project.rs"
+                && rel != "perms.rs"
+            {
+                violations.push(format!("{rel}:{}: direct channel parent_message_id lookup outside ancestry.rs", idx + 1));
+            }
+        }
+
+        // 4. No bare thread-parent message->channel lookup outside ancestry.rs.
+        if (lower.contains("select m.channel_id from message m join channel c") && lower.contains("c.space_id ="))
+            || lower.contains("select ch.name, ch.icon, ch.color, ch.avatar_blob\n")
+        {
+            violations.push(format!("{rel}: thread parent message->channel lookup outside ancestry.rs"));
+        }
+    }
+
+    assert!(found_ancestry, "crates/chorus-server/src/ancestry.rs must exist as the single ancestry choke point");
+    assert!(
+        violations.is_empty(),
+        "Found ancestry walks outside crates/chorus-server/src/ancestry.rs:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// D-442: threads nest at most 32 levels. Creating depth 32 succeeds; depth 33 is refused for both
+/// owner and member with code `thread_too_deep` and `"Threads can't nest deeper than 32 levels"`.
+#[test]
+fn channel_create_refuses_nesting_beyond_32_levels() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let kai = w.member(&alice, "Kai");
+    let pat = w.member(&bob, "Pat");
+    let space = w.space(&alice, "shared", "Shared");
+    let scope = format!("space:{space}");
+    w.join(&alice, &space, &bob);
+    let root = w.channel(&alice, &space, "text", "root", json!({}));
+
+    let mut cur_ch = root.clone();
+    let mut cur_msg = w.say(&alice, &space, &cur_ch, &[&kai], "hop 0");
+    for depth in 1..=32 {
+        let creator = if depth == 32 { &bob } else { &alice };
+        let author = if depth == 32 { &pat } else { &kai };
+        cur_ch = w.channel(creator, &space, "thread", &format!("t{depth}"), json!({"parent_message_id": cur_msg}));
+        cur_msg = w.say(creator, &space, &cur_ch, &[author], &format!("hop {depth}"));
+    }
+
+    // Attempting level 33 must be refused for BOTH owner and member.
+    for who in [&alice, &bob] {
+        let t33 = w.id();
+        let (code, why) = w.refusal(
+            who,
+            "channel.create",
+            &scope,
+            &t33,
+            json!({"space_id": space, "kind": "thread", "name": "t33", "parent_message_id": cur_msg}),
+        );
+        assert_eq!(code, "thread_too_deep", "depth 33 must return code thread_too_deep for {who}: {why}");
+        assert_eq!(why, "Threads can't nest deeper than 32 levels", "exact D-442 refusal text for {who}");
+    }
+
+    // Hidden viewer without `view` on root still gets `forbidden` (no depth existence oracle).
+    let carol = w.account("person", "carol");
+    w.join(&alice, &space, &carol);
+    w.op(
+        &alice,
+        "channel.set_permission",
+        &scope,
+        &root,
+        json!({"target_type": "account", "target_id": carol, "allow": [], "deny": ["view"]}),
+    );
+    let t33_carol = w.id();
+    let (ccode, _) = w.refusal(
+        &carol,
+        "channel.create",
+        &scope,
+        &t33_carol,
+        json!({"space_id": space, "kind": "thread", "name": "t33c", "parent_message_id": cur_msg}),
+    );
+    assert_eq!(ccode, "forbidden", "viewer without root view must get forbidden, not thread_too_deep");
+}
+
+/// Per-site ancestry matrix: every consumer site × every ancestry condition:
+/// - `at_cap_32` (visible/open)
+/// - `cap_plus_1_33` (fails closed)
+/// - `cycle` (fails closed)
+/// - `cross_space` (fails closed)
+/// - `null_space_id` (fails closed)
+/// - `null_channel_id` (fails closed)
+/// - `null_parent_id` (fails closed)
+/// - `private_aside_ancestor` (fails closed for Bob)
+/// - `prejoin_history_ancestor` (fails closed for Bob)
+/// - `soft_deleted_ancestor_open` (D-273: visible/open!)
+/// - `erased_ancestor_closed` (D-271: closed/hidden!)
+#[test]
+fn per_site_ancestry_matrix() {
+    let poll_def = json!({
+        "question": "Go?",
+        "multiple": false,
+        "options": [{"id": "a", "text": "Yes"}, {"id": "b", "text": "No"}]
+    });
+    let cases = [
+        ("at_cap_32", true, true),
+        ("cap_plus_1_33", false, false),
+        ("cycle", false, false),
+        ("cross_space", false, false),
+        ("null_space_id", false, false),
+        ("null_channel_id", false, false),
+        ("null_parent_id", false, false),
+        ("private_aside_ancestor", false, true), // hidden for Bob, open for Alice
+        ("prejoin_history_ancestor", false, true), // hidden for Bob, open for Alice
+        ("soft_deleted_ancestor_open", true, true),
+        ("erased_ancestor_closed", false, false),
+    ];
+
+    for (case, expect_bob_visible, expect_open_policy) in cases {
+        let mut w = World::new();
+        let alice = w.account("system", "alice");
+        let bob = w.account("person", "bob");
+        let kai = w.member(&alice, "Kai");
+        let pat = w.member(&bob, "Pat");
+        let space = w.space(&alice, "shared", "Shared");
+        let scope = format!("space:{space}");
+        let root = w.channel(&alice, &space, "text", "root", json!({}));
+
+        if case == "prejoin_history_ancestor" {
+            w.op(
+                &alice,
+                "space.set_permission",
+                &scope,
+                &space,
+                json!({"target_type": "role", "target_id": "everyone", "allow": [], "deny": ["history"]}),
+            );
+        } else {
+            w.join(&alice, &space, &bob);
+        }
+
+        let depth = match case {
+            "at_cap_32" => 32usize,
+            "cap_plus_1_33" => 33usize,
+            _ => 3usize,
+        };
+
+        let m0_extra =
+            if case == "private_aside_ancestor" { json!({"visibility": {"mode": "system_only"}}) } else { json!({}) };
+        let t0 = w.at();
+        let m0 = w.say_at(&alice, &space, &root, &[&kai], "m0 root", t0, m0_extra);
+
+        let mut prev_msg = m0.clone();
+        let mut first_thread = String::new();
+        let mut leaf_ch = root.clone();
+
+        // Build up to min(depth, 32) via real ingest; for cap_plus_1_33 insert the 33rd thread directly
+        // to simulate pre-existing over-deep data (since creation at 33 is refused by D-442).
+        for hop in 1..=depth {
+            if hop <= 32 {
+                leaf_ch = w.channel(&alice, &space, "thread", &format!("t{hop}"), json!({"parent_message_id": prev_msg}));
+                if hop == 1 {
+                    first_thread = leaf_ch.clone();
+                }
+                if hop == 1 && case == "prejoin_history_ancestor" {
+                    w.join(&alice, &space, &bob);
+                }
+                if hop < depth {
+                    prev_msg = w.say(&alice, &space, &leaf_ch, &[&kai], &format!("m{hop}"));
+                }
+            } else {
+                // Pre-existing 33rd thread row + leaf message op
+                let extra_ch = w.id();
+                let extra_at = w.at();
+                w.c.execute(
+                    "INSERT INTO channel(id, space_id, kind, name, parent_message_id, created_at)
+                     VALUES (?1, ?2, 'thread', 't33', ?3, ?4)",
+                    rusqlite::params![extra_ch, space, prev_msg, extra_at],
+                )
+                .unwrap();
+                leaf_ch = extra_ch;
+            }
+        }
+
+        // Leaf message with mention + poll (inserted directly for cap_plus_1_33 since writes at 33 are refused).
+        let (leaf_msg_id, leaf_op) = if case == "cap_plus_1_33" {
+            let mid = w.id();
+            let at = w.at();
+            let mut op = make_op(
+                w.id(),
+                "message.send",
+                &scope,
+                Some(&mid),
+                at,
+                90,
+                json!({
+                    "channel_id": leaf_ch,
+                    "authors": [kai],
+                    "text": "@bob deep 33",
+                    "entities": [{"type": "mention", "offset": 0, "length": 4, "target_type": "account", "target_id": bob}],
+                    "poll": poll_def,
+                }),
+            );
+            op.account_id = Some(alice.clone());
+            op.occurred_at = Some(at);
+            op.received_at = Some(at);
+            w.c.execute(
+                "INSERT INTO message(id, channel_id, account_id, occurred_at, received_at, text, entities, poll)
+                 VALUES (?1, ?2, ?3, ?4, ?4, '@bob deep 33', '[]', ?5)",
+                rusqlite::params![mid, leaf_ch, alice, at, poll_def.to_string()],
+            )
+            .unwrap();
+            w.c.execute("INSERT INTO message_author(message_id, member_id, position) VALUES (?1, ?2, 0)", [&mid, &kai])
+                .unwrap();
+            (mid, op)
+        } else {
+            let mid = w.id();
+            let op = w.op(
+                &alice,
+                "message.send",
+                &scope,
+                &mid,
+                json!({
+                    "channel_id": leaf_ch,
+                    "authors": [kai],
+                    "text": "@bob check",
+                    "entities": [{"type": "mention", "offset": 0, "length": 4, "target_type": "account", "target_id": bob}],
+                    "poll": poll_def,
+                }),
+            );
+            (mid, op)
+        };
+
+        // Apply post-setup ancestry condition.
+        match case {
+            "cycle" => {
+                w.c.execute("UPDATE channel SET parent_message_id = ?2 WHERE id = ?1", [&first_thread, &leaf_msg_id])
+                    .unwrap();
+                digests::clear(&w.c).unwrap();
+            }
+            "cross_space" => {
+                let other = w.space(&alice, "shared", "Other");
+                let other_room = w.channel(&alice, &other, "text", "other", json!({}));
+                let other_msg = w.say(&alice, &other, &other_room, &[&kai], "foreign");
+                w.c.execute("UPDATE channel SET parent_message_id = ?2 WHERE id = ?1", [&first_thread, &other_msg])
+                    .unwrap();
+                digests::clear(&w.c).unwrap();
+            }
+            "null_space_id" => {
+                w.c.execute("UPDATE channel SET space_id = NULL WHERE id = ?1", [&first_thread]).unwrap();
+                digests::clear(&w.c).unwrap();
+            }
+            "null_channel_id" => {
+                w.c.execute("UPDATE message SET channel_id = NULL WHERE id = ?1", [&m0]).unwrap();
+                digests::clear(&w.c).unwrap();
+            }
+            "null_parent_id" => {
+                w.c.execute("UPDATE channel SET parent_message_id = NULL WHERE id = ?1", [&first_thread]).unwrap();
+                digests::clear(&w.c).unwrap();
+            }
+            "soft_deleted_ancestor_open" => {
+                w.op(&alice, "message.delete", &scope, &m0, json!({}));
+            }
+            "erased_ancestor_closed" => {
+                w.c.execute("DELETE FROM message WHERE id = ?1", [&m0]).unwrap();
+                digests::clear(&w.c).unwrap();
+            }
+            _ => {}
+        }
+
+        let bob_p = Principal::owner(&bob);
+
+        // 1. perms::can (root view permission — aside/history still have root view, broken/cap+1 do not)
+        let expect_perm_view = expect_open_policy;
+        assert_eq!(
+            perms::can(&w.c, &bob, &leaf_ch, "view").unwrap(),
+            expect_perm_view,
+            "{case}: perms::can(view)"
+        );
+
+        // 2. sync visibility (`visibility::op_visible_to`)
+        assert_eq!(
+            visibility::op_visible_to(&w.c, &bob, &leaf_op).unwrap(),
+            expect_bob_visible,
+            "{case}: visibility::op_visible_to"
+        );
+
+        // 3. digests agree with reference visibility
+        let ref_d = visibility::visible_digest(&w.c, &bob, &scope).unwrap();
+        let cached_d = digests::digest_in(&w.c, &bob, &scope, None).unwrap();
+        assert_eq!(cached_d, ref_d, "{case}: digests::digest_in matches visible_digest");
+
+        // 4. REST messages: channels, list, one
+        let chs = messages::channels(&w.c, &bob_p, &space).unwrap().unwrap();
+        let lists_leaf = chs["items"].as_array().unwrap().iter().any(|c| c["id"] == leaf_ch);
+        assert_eq!(lists_leaf, expect_bob_visible, "{case}: messages::channels");
+        assert_eq!(
+            messages::list(&w.c, &bob_p, &leaf_ch, &messages::Page::default()).unwrap().is_some(),
+            expect_bob_visible,
+            "{case}: messages::list"
+        );
+        assert_eq!(
+            messages::one(&w.c, &bob_p, &leaf_msg_id).unwrap().is_some(),
+            expect_bob_visible,
+            "{case}: messages::one"
+        );
+
+        // 5. search_view::CurrentView
+        let mut view = search_view::CurrentView::new(&w.c, &bob_p).unwrap();
+        assert_eq!(view.channel_visible(&leaf_ch).unwrap(), expect_bob_visible, "{case}: search_view::channel_visible");
+        assert_eq!(view.message(&leaf_msg_id).unwrap(), expect_bob_visible, "{case}: search_view::message");
+
+        // 6. receipts::reads + live receipts::eligible_space + live app::typing::channel
+        assert_eq!(receipts::reads(&w.c, &bob_p, &leaf_ch).unwrap().is_some(), expect_bob_visible, "{case}: receipts::reads");
+        assert_eq!(
+            receipts::eligible_space(&w.c, &bob, &leaf_ch).is_some(),
+            expect_bob_visible,
+            "{case}: receipts::eligible_space"
+        );
+        assert_eq!(
+            app::typing_channel_eligible(&w.c, &bob, &leaf_ch),
+            expect_bob_visible,
+            "{case}: app::typing::channel"
+        );
+
+        // 7. polls::vote_denied
+        let vote_t = w.at();
+        let vote = make_op(
+            w.id(),
+            "poll.vote",
+            &format!("account:{bob}"),
+            Some(&leaf_msg_id),
+            vote_t,
+            91,
+            json!({"member_id": pat, "choices": ["a"]}),
+        );
+        assert_eq!(
+            polls::vote_denied(&w.c, &bob, &vote, vote_t).unwrap().is_none(),
+            expect_bob_visible,
+            "{case}: polls::vote_denied"
+        );
+
+        // 8. identity_load: chat_policy + shared_write_target_available
+        let at = w.at();
+        let pol = identity_load::chat_policy(&w.c, &bob, at, &leaf_ch).unwrap();
+        assert_eq!(pol.kept != perms::Kept::Closed, expect_open_policy, "{case}: identity_load::chat_policy");
+        assert_eq!(
+            identity_load::shared_write_target_available(&w.c, &bob, &space, &leaf_ch).unwrap(),
+            expect_open_policy,
+            "{case}: identity_load::shared_write_target_available"
+        );
+
+        // 9. perms::read_only + ingest write for Bob
+        let send_t = w.at();
+        let send_bob = make_op(
+            w.id(),
+            "message.send",
+            &scope,
+            Some(&w.id()),
+            send_t,
+            92,
+            json!({"channel_id": leaf_ch, "authors": [pat], "text": "reply", "entities": []}),
+        );
+        assert_eq!(perms::read_only(&w.c, &send_bob).unwrap().is_none(), expect_open_policy, "{case}: perms::read_only");
+        let (_, accepted) = ingest::accept(&w.c, &session(&bob, send_t), send_bob, send_t, false).unwrap();
+        assert_eq!(accepted.is_some(), expect_bob_visible, "{case}: ingest send by Bob");
+
+        // 10. activity delivery recheck (`process_due`) for Bob's queued mention (when one was queued before corruption)
+        if case != "cap_plus_1_33" {
+            let _ = w.due();
+            let delivered: i64 = w
+                .c
+                .query_row(
+                    "SELECT count(*) FROM notification
+                     WHERE recipient_account_id = ?1
+                       AND json_extract(payload, '$.message_id') = ?2
+                       AND delivered_at IS NOT NULL",
+                    rusqlite::params![&bob, &leaf_msg_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(delivered > 0, expect_bob_visible, "{case}: notification delivered for Bob");
+        }
+
+        // 11. spaces::authors (check Kai visibility when only leaf_msg exists under hidden/broken ancestor; skip cases where Alice also wrote visible M0 in root)
+        if matches!(case, "private_aside_ancestor" | "prejoin_history_ancestor") {
+            let authors = spaces::authors(&w.c, &bob, &space).unwrap();
+            let has_kai = authors["members"].as_array().unwrap().iter().any(|m| m["id"] == kai);
+            assert!(!has_kai, "{case}: spaces::authors must not expose Kai through hidden ancestor thread");
+        }
+    }
+}
+
+/// Opus 1 / Hydrogen 2: a 5,000-hop nested thread chain on a 2 MiB stack thread must NEVER
+/// overflow the stack in `search_view::CurrentView::message` or `selection`, and fails closed
+/// cleanly under D-442.
+#[test]
+fn search_view_walk_survives_5000_deep_chain_on_2mib_stack() {
+    let handle = std::thread::Builder::new()
+        .name("deep-chain-2mib".into())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let mut w = World::new();
+            let alice = w.account("system", "alice");
+            let space = w.space(&alice, "shared", "Shared");
+            let root = w.channel(&alice, &space, "text", "root", json!({}));
+
+            let tx = w.c.unchecked_transaction().unwrap();
+            let mut prev_msg = "m-0000".to_string();
+            tx.execute(
+                "INSERT INTO message(id, channel_id, account_id, occurred_at, received_at, text, entities)
+                 VALUES (?1, ?2, ?3, 1, 1, 'root', '[]')",
+                rusqlite::params![prev_msg, root, alice],
+            )
+            .unwrap();
+            for depth in 1..=5000usize {
+                let ch = format!("t-{depth:04}");
+                let msg = format!("m-{depth:04}");
+                tx.execute(
+                    "INSERT INTO channel(id, space_id, kind, name, parent_message_id, created_at)
+                     VALUES (?1, ?2, 'thread', ?1, ?3, ?4)",
+                    rusqlite::params![ch, space, prev_msg, depth as i64],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO message(id, channel_id, account_id, occurred_at, received_at, text, entities)
+                     VALUES (?1, ?2, ?3, ?4, ?4, 'deep', '[]')",
+                    rusqlite::params![msg, ch, alice, (depth + 1) as i64],
+                )
+                .unwrap();
+                prev_msg = msg;
+            }
+            tx.commit().unwrap();
+
+            let p = Principal::owner(&alice);
+            let mut view = search_view::CurrentView::new(&w.c, &p).unwrap();
+            assert!(!view.message(&prev_msg).unwrap(), "5000-deep chain exceeds D-442 cap and fails closed");
+            let (allowed_json, _, _) = view.selection().unwrap();
+            let allowed: Vec<String> = serde_json::from_str(&allowed_json).unwrap();
+            assert!(allowed.contains(&root), "root channel stays searchable");
+            assert!(allowed.contains(&"t-0032".to_string()), "depth-32 thread stays searchable");
+            assert!(!allowed.contains(&"t-0033".to_string()), "depth-33 thread fails closed");
+            assert!(!allowed.contains(&"t-5000".to_string()), "depth-5000 thread fails closed");
+        })
+        .expect("spawn 2 MiB thread");
+    handle.join().expect("2 MiB stack thread must not panic or overflow");
+}

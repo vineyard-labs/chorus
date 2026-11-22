@@ -363,17 +363,11 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
         // and below, the guests of a channel shared out of it (perms.rs): other accounts only
     }
     let mut st = conn.prepare_cached("SELECT account_id FROM scope_access WHERE scope = ?1 AND account_id <> ?2")?;
-    let mut others: Vec<String> = st.query_map(params![o.scope, author], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    // only accounts sync would send the message to hear about it (`visibility::op_visible_to`):
-    // public, in a channel they may view (perms.rs), and not in a thread under a message they
-    // can't see (a thread is as private as its parent, D-147)
-    let mut viewers = Vec::with_capacity(others.len());
-    for a in others.drain(..) {
-        if crate::visibility::op_visible_to(conn, &a, o)? {
-            viewers.push(a);
-        }
-    }
-    let others = viewers;
+    let others: Vec<String> = st.query_map(params![o.scope, author], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    // Only accounts sync would send the message to hear about it (D-147, D-443):
+    // walks the thread ancestry ONCE via `ancestry::walk` and checks root `view`, ancestor
+    // audience, and join history for every candidate recipient.
+    let others = crate::visibility::message_op_viewers(conn, o, channel_id, others)?;
     if others.is_empty() {
         return queue(conn, o, why, &meta, now);
     }
@@ -599,14 +593,7 @@ fn load_channel_meta(conn: &Connection, channel_id: &str) -> anyhow::Result<Chan
         .unwrap_or_default();
     if m.kind.as_deref() == Some("thread")
         && let Some(parent_msg) = m.parent_message_id.as_deref()
-        && let Some((pname, picon, pcolor, pavatar)) = conn
-            .query_row(
-                "SELECT ch.name, ch.icon, ch.color, ch.avatar_blob
-                 FROM message msg JOIN channel ch ON ch.id = msg.channel_id WHERE msg.id = ?1",
-                [parent_msg],
-                |r| Ok((r.get::<_, Option<String>>(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?
+        && let Some((pname, picon, pcolor, pavatar)) = crate::ancestry::immediate_parent_meta(conn, parent_msg)?
     {
         if m.name.as_deref().is_none_or(|n| n.eq_ignore_ascii_case("thread") || n.trim().is_empty()) {
             m.name = pname;
@@ -1102,16 +1089,17 @@ fn source_accessible_for_delivery(conn: &Connection, recipient: &str, p: &Value)
     Ok(true)
 }
 
-/// Re-evaluate a queued `poll_nudge` in a kept chat at delivery time (D3 r7 Group D / Astra 7):
-/// filters the original nudge op's `member_ids` against the chat's current `Kept::Members` and
-/// current mention rules/votes. Returns `Ok(false)` when nobody remains eligible (caller cancels);
-/// otherwise refreshes `p["title"]` and returns `Ok(true)`.
-fn refresh_kept_poll_nudge(
+/// Re-evaluate a queued `poll_nudge` at delivery time (D3 r7 Group D / Astra 7; Hydrogen 7.3):
+/// filters the original nudge op's `member_ids` against the chat's current `Kept` membership
+/// (`Some(kept)` when kept, `None` when open) and current mention rules/votes. Returns `Ok(false)`
+/// when nobody remains eligible (caller cancels); otherwise refreshes `p["title"]` and returns
+/// `Ok(true)`.
+fn refresh_poll_nudge(
     conn: &Connection,
     recipient: &str,
     channel: &str,
     source_op_id: Option<&str>,
-    kept: &[String],
+    kept: Option<&[String]>,
     now: i64,
     p: &mut Value,
 ) -> anyhow::Result<bool> {
@@ -1130,7 +1118,9 @@ fn refresh_kept_poll_nudge(
     let mut names = Vec::new();
     for member in op.payload.get("member_ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
     {
-        if !kept.iter().any(|m| m == member) {
+        if let Some(kept) = kept
+            && !kept.iter().any(|m| m == member)
+        {
             continue;
         }
         let rings = match member_rule(conn, recipient, member, "mentions")?.as_str() {
@@ -1196,12 +1186,12 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
                 }
                 Kept::Members(kept) => {
                     if kind == "poll_nudge" {
-                        if !refresh_kept_poll_nudge(
+                        if !refresh_poll_nudge(
                             conn,
                             &recipient,
                             &channel,
                             source_op_id.as_deref(),
-                            kept.as_slice(),
+                            Some(kept.as_slice()),
                             now,
                             &mut p,
                         )? {
@@ -1239,6 +1229,21 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
                     }
                 }
                 Kept::Open => {
+                    if kind == "poll_nudge" {
+                        if !refresh_poll_nudge(
+                            conn,
+                            &recipient,
+                            &channel,
+                            source_op_id.as_deref(),
+                            None,
+                            now,
+                            &mut p,
+                        )? {
+                            conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
+                            continue;
+                        }
+                        payload_changed = true;
+                    }
                     if let Some(base) = p.get("_base_title").and_then(Value::as_str).map(str::to_string) {
                         p["title"] = json!(base);
                         payload_changed = true;

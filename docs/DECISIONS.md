@@ -261,6 +261,7 @@ Web also applies D-110 to chat/search eligibility; its info labels still name th
 | D-345 | **Only mutual friends hold recovery shares (owner, 2026-11-17; ENCRYPTION §13 point 15).** A recovery share may be held only by an account that follows the person and that the person follows (stage 4). | Owner |
 | D-346 | **Per-member sealing with a member PIN is wanted (owner, 2026-11-17; ENCRYPTION §13 point 17).** D-021's member PIN becomes per-member sealing: a later track (board L5) adds a key per member under the account's. Not part of stages 1 to 4. | Owner |
 | D-347 | **The README names only first contact (owner, 2026-11-17; ENCRYPTION §13 point 22).** The README's honest-claim text names only first contact as the active step left; the full list stays in ENCRYPTION §1.3. | Owner |
+| D-442 | **Threads nest at most 32 levels (orchestrator default under owner's "refuse rather than hide" rule, 2026-11-22; Q46, D3 r8).** Creating a thread (`channel.create` with `parent_message_id`) whose ancestor chain would exceed 32 thread levels under its root channel is refused for every account (owner included) with code `thread_too_deep` and text `"Threads can't nest deeper than 32 levels"`. Existing chains up to 32 levels remain visible and writable; any pre-existing chain deeper than 32 levels fails closed (treated as not visible / no root) and is logged once. Enforced by the single ancestry choke point (`crates/chorus-server/src/ancestry.rs`, D-443). | Orchestrator (Q46 open for owner to adjust the number) |
 
 ## Versions
 

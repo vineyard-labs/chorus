@@ -29,22 +29,6 @@ pub fn visible_message_sql(account: &str) -> String {
     )
 }
 
-/// SQL: the space a channel (an SQL expression) is in; a thread with no `space_id` of its own
-/// walks up to its ancestor's space recursively without a depth cap.
-fn space_of_channel_sql(channel: &str) -> String {
-    format!(
-        "(SELECT coalesce(hc.space_id, (
-            WITH RECURSIVE hs_up(id, kind, parent, space) AS (
-              SELECT hc.id, coalesce(hc.kind, 'text'), hc.parent_message_id, hc.space_id
-              UNION
-              SELECT hn.id, coalesce(hn.kind, 'text'), hn.parent_message_id, hn.space_id
-              FROM hs_up JOIN message hm ON hm.id = hs_up.parent JOIN channel hn ON hn.id = hm.channel_id
-              WHERE hs_up.kind = 'thread' AND hs_up.space IS NULL)
-            SELECT hs_up.space FROM hs_up WHERE hs_up.space IS NOT NULL LIMIT 1))
-          FROM channel hc WHERE hc.id = {channel})"
-    )
-}
-
 /// SQL: the `received_at` floor for join-history filtering (D-133) in `space` for `account`.
 /// Returns `i64::MIN` when `account` has `history` or is not a present member (guest),
 /// `space_member.joined_at` when a present member without `history`, or `NULL` (fail closed)
@@ -66,59 +50,105 @@ fn history_cutoff_sql(account: &str, space: &str) -> String {
 /// `history` rule? Its own, any message for an account that isn't a present member (a guest's
 /// channel override already decides), one the server received at or after the account's current
 /// join (`space_member.joined_at`; unknown = never, failing closed), or the `history` permission.
+/// Channels with NULL `space_id` fail closed.
 pub fn history_sql(account: &str, m: &str) -> String {
-    let space = space_of_channel_sql(&format!("{m}.channel_id"));
+    let space = crate::ancestry::channel_space_sql(&format!("{m}.channel_id"));
     format!(
         "({m}.account_id = {account}
-          OR coalesce({m}.received_at, 0) >= coalesce((SELECT coalesce(hsm.joined_at, 9223372036854775807)
-               FROM space_member hsm WHERE hsm.space_id = {space} AND hsm.account_id = {account} AND hsm.is_present), -1)
-          OR {})",
+          OR ({space} IS NOT NULL AND (
+               coalesce({m}.received_at, 0) >= coalesce((SELECT coalesce(hsm.joined_at, 9223372036854775807)
+                 FROM space_member hsm WHERE hsm.space_id = {space} AND hsm.account_id = {account} AND hsm.is_present), -1)
+               OR {})))",
         crate::perms::can_space_sql(account, &space, "history")
     )
 }
 
-/// Shared cycle-safe, unbounded-depth ancestor walk (D3 r7 Group B): `channel` (an SQL expression
-/// for a channel id, e.g. `c.id` or `m.channel_id`) is visible to `account` iff:
-/// 1. `account` has `view` on its same-space root channel (`perms::can_sql`, recursive via `UNION`).
-/// 2. If `channel` is a thread, EVERY ancestor hop up to the root stays in the same space, has no
-///    cycle, has a live parent message row, and satisfies BOTH message audience (own or public;
-///    when `token_own_only` is `Some(flag)` and `flag != 0`, own only) AND join history (D-133).
-///
-/// Non-thread channels skip the CTE completely.
+/// Shared bounded ancestor walk (D-442, D-443): delegates to [`crate::ancestry::visible_channel_sql`].
 pub(crate) fn visible_channel_expr_sql(account: &str, channel: &str, token_own_only: Option<&str>) -> String {
-    let audience = match token_own_only {
-        Some(flag) => format!(
-            "(vis_m.account_id = {account} OR ({flag} = 0 AND (vis_m.visibility IS NULL OR json_extract(vis_m.visibility, '$.mode') = 'all')))"
-        ),
-        None => format!(
-            "(vis_m.account_id = {account} OR vis_m.visibility IS NULL OR json_extract(vis_m.visibility, '$.mode') = 'all')"
-        ),
-    };
-    let cutoff = history_cutoff_sql(account, "vis_c.space_id");
-    format!(
-        "({view} AND coalesce((SELECT CASE WHEN coalesce(vis_c.kind, 'text') <> 'thread' THEN 1 ELSE (
-            WITH RECURSIVE vis_up(id, kind, parent, space, cutoff, ok) AS (
-              SELECT vis_c.id, 'thread', vis_c.parent_message_id, vis_c.space_id, {cutoff}, 1
-              UNION
-              SELECT vis_n.id, coalesce(vis_n.kind, 'text'), vis_n.parent_message_id, vis_n.space_id, vis_up.cutoff,
-                     CASE WHEN {audience}
-                           AND (vis_m.account_id = {account}
-                                OR (vis_up.cutoff IS NOT NULL AND coalesce(vis_m.received_at, 0) >= vis_up.cutoff))
-                          THEN 1 ELSE 0 END
-              FROM vis_up
-              JOIN message vis_m ON vis_m.id = vis_up.parent
-              JOIN channel vis_n ON vis_n.id = vis_m.channel_id
-              WHERE vis_up.kind = 'thread' AND vis_up.ok = 1 AND vis_n.space_id = vis_up.space
-            )
-            SELECT EXISTS (SELECT 1 FROM vis_up WHERE vis_up.kind <> 'thread' AND vis_up.ok = 1)
-          ) END FROM channel vis_c WHERE vis_c.id = {channel}), 0))",
-        view = crate::perms::can_sql(account, channel, "view"),
+    crate::ancestry::visible_channel_sql(
+        account,
+        channel,
+        token_own_only,
+        &history_cutoff_sql(account, "vis_k.space_id"),
+        &crate::perms::can_sql(account, channel, "view"),
     )
 }
 
 /// A channel `c` the account may view whose entire thread ancestry is visible to it.
 pub(crate) fn visible_channel_sql(account: &str) -> String {
     visible_channel_expr_sql(account, "c.id", None)
+}
+
+/// Whether `account` can currently view `channel` (live channel, live space, `scope_access`, root
+/// `view` permission, and full bounded thread ancestry visibility). Shared by REST read receipts,
+/// live read-receipt relays (`receipts::eligible_space`), and live typing (`app::typing::channel`).
+pub(crate) fn channel_visible(conn: &Connection, account: &str, channel: &str) -> rusqlite::Result<bool> {
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM channel c JOIN space s ON s.id = c.space_id
+          JOIN scope_access sa ON sa.account_id = ?2 AND sa.scope = 'space:' || s.id
+          WHERE c.id = ?1 AND c.deleted_at IS NULL AND s.deleted_at IS NULL AND {})",
+        visible_channel_sql("?2"),
+    );
+    conn.prepare_cached(&sql)?.query_row(params![channel, account], |r| r.get(0))
+}
+
+/// Filter `candidates` (other accounts in `o.scope`) to those who can see a public
+/// `message.send`/`message.forward` op `o` in `channel_id`, walking the thread ancestry ONCE via
+/// [`crate::ancestry::walk`] instead of running per-recipient recursive CTEs (`activity::on_op`).
+pub(crate) fn message_op_viewers(
+    conn: &Connection,
+    o: &Op,
+    channel_id: &str,
+    candidates: Vec<String>,
+) -> anyhow::Result<Vec<String>> {
+    if candidates.is_empty() || !is_public(o.payload.get("visibility")) {
+        return Ok(Vec::new());
+    }
+    let crate::ancestry::WalkOutcome::Root { space_id, hops } = crate::ancestry::walk(conn, channel_id)? else {
+        return Ok(Vec::new());
+    };
+    let root_id = hops.last().expect("Root has at least one hop").channel.id.as_str();
+    let msg_received: Option<i64> = match o.entity() {
+        Some(mid) => conn
+            .prepare_cached("SELECT received_at FROM message WHERE id = ?1")?
+            .query_row([mid], |r| r.get(0))
+            .optional()?
+            .flatten()
+            .or(o.received_at),
+        None => o.received_at,
+    };
+    let cutoff_sql = format!("SELECT {}", history_cutoff_sql("?1", "?2"));
+    let mut cutoff_st = conn.prepare_cached(&cutoff_sql)?;
+    let mut viewers = Vec::with_capacity(candidates.len());
+    'acct: for account in candidates {
+        if o.account_id.as_deref() == Some(account.as_str()) {
+            viewers.push(account);
+            continue;
+        }
+        // Root channel is non-thread, so `perms::can` takes the non-thread fast path (zero CTE).
+        if !crate::perms::can(conn, &account, root_id, "view")? {
+            continue;
+        }
+        let cutoff: Option<i64> = cutoff_st.query_row(params![&account, &space_id], |r| r.get(0))?;
+        for step in &hops {
+            let Some(parent) = step.via_parent.as_ref() else { continue };
+            if !own_or_public(parent.account_id.as_deref(), parent.visibility.as_deref(), &account) {
+                continue 'acct;
+            }
+            let hist_ok = parent.account_id.as_deref() == Some(account.as_str())
+                || cutoff.is_some_and(|c| parent.received_at.unwrap_or(0) >= c);
+            if !hist_ok {
+                continue 'acct;
+            }
+        }
+        if let Some(rec) = msg_received
+            && !cutoff.is_some_and(|c| rec >= c)
+        {
+            continue;
+        }
+        viewers.push(account);
+    }
+    Ok(viewers)
 }
 
 /// The ids among `ids` of messages `account` may not read by the history rule alone.
@@ -148,58 +178,23 @@ fn own_or_public(owner: Option<&str>, visibility: Option<&str>, author: &str) ->
         || visibility.is_none_or(|s| serde_json::from_str::<Value>(s).is_ok_and(|v| is_public(Some(&v))))
 }
 
-/// Walk every ancestor channel/message of `channel_id` (same-space, cycle-checked, no depth cap),
-/// verifying audience (`own_or_public`) and join history (`history_sql`) at every ancestor message.
-/// An unprojected starting channel or an erased/missing parent message passes here (handled by
-/// `perms::can` / `perms::read_only`); a cycle or cross-space hop fails closed.
+/// Walk every ancestor channel/message of `channel_id` via [`crate::ancestry::walk`], verifying
+/// audience (`own_or_public`) and join history (`history_sql`) at every ancestor message.
+/// An unprojected starting channel or a broken/erased non-aside chain passes here so
+/// `perms::write_decision` applies the right refusal (`forbidden` / D-271 `chat_read_only`).
 fn channel_accessible(conn: &Connection, author: &str, channel_id: &str) -> rusqlite::Result<bool> {
+    let outcome = crate::ancestry::walk(conn, channel_id)?;
     let hist_sql = format!("SELECT {} FROM message m WHERE m.id = ?1", history_sql("?2", "m"));
-    let mut cur = channel_id.to_string();
-    let mut expected_space: Option<String> = None;
-    let mut seen = HashSet::new();
-    loop {
-        let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
-            .prepare_cached("SELECT space_id, kind, parent_message_id FROM channel WHERE id = ?1")?
-            .query_row([&cur], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional()?;
-        let Some((space_id, kind, parent)) = row else {
-            return Ok(seen.is_empty());
-        };
-        match (&expected_space, &space_id) {
-            (None, Some(s)) => expected_space = Some(s.clone()),
-            // Cross-space / cyclic / broken thread chains have no root channel and are refused by
-            // `perms::write_decision` (`forbidden` for guests or `chat_read_only` per D-271 for
-            // members), rather than misreporting them as another account's private aside.
-            (Some(want), got) if got.as_deref() != Some(want.as_str()) => return Ok(true),
-            _ => {}
-        }
-        if kind.as_deref() != Some("thread") {
-            return Ok(true);
-        }
-        if !seen.insert(cur.clone()) {
-            return Ok(true);
-        }
-        let Some(parent_id) = parent else { return Ok(true) };
-        let parent_row: Option<(Option<String>, Option<String>, Option<String>)> = conn
-            .prepare_cached("SELECT account_id, visibility, channel_id FROM message WHERE id = ?1")?
-            .query_row([&parent_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional()?;
-        let Some((p_owner, p_vis, p_channel)) = parent_row else {
-            // Missing/erased parent is not a hidden aside or pre-join message; perms/read_only
-            // decides how to refuse it.
-            return Ok(true);
-        };
-        if !own_or_public(p_owner.as_deref(), p_vis.as_deref(), author) {
+    for step in outcome.hops() {
+        let Some(parent) = step.via_parent.as_ref() else { continue };
+        if !own_or_public(parent.account_id.as_deref(), parent.visibility.as_deref(), author) {
             return Ok(false);
         }
-        if !conn.prepare_cached(&hist_sql)?.query_row(params![&parent_id, author], |r| r.get::<_, bool>(0))? {
+        if !conn.prepare_cached(&hist_sql)?.query_row(params![&parent.id, author], |r| r.get::<_, bool>(0))? {
             return Ok(false);
         }
-        let Some(p_channel) = p_channel else {
-            return Ok(true);
-        };
-        cur = p_channel;
     }
+    Ok(true)
 }
 
 /// A message and its entire thread ancestry the author may act on; an unknown id passes.
@@ -623,29 +618,12 @@ pub fn backfill_for_public_send(conn: &Connection, o: &Op) -> anyhow::Result<Vec
     }
     // threads (and nested threads) started under this message before it arrived, and their messages
     let space = o.scope.strip_prefix("space:").unwrap_or_default();
-    let mut pending_msgs = vec![message_id.to_string()];
-    let mut seen_threads = HashSet::new();
-    let mut seen_msgs = HashSet::new();
-    seen_msgs.insert(message_id.to_string());
-    while let Some(parent_msg) = pending_msgs.pop() {
-        let mut st = conn.prepare_cached(
-            "SELECT id FROM channel WHERE kind = 'thread' AND parent_message_id = ?1 AND space_id = ?2",
-        )?;
-        let threads: Vec<String> = st.query_map(params![parent_msg, space], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        for thread in threads {
-            if !seen_threads.insert(thread.clone()) {
-                continue;
-            }
-            earlier.extend(oplog::for_entity(conn, &thread)?);
-            let mut st = conn.prepare_cached("SELECT id FROM message WHERE channel_id = ?1")?;
-            let msgs: Vec<String> = st.query_map([&thread], |r| r.get(0))?.collect::<Result<_, _>>()?;
-            for m in msgs {
-                earlier.extend(oplog::for_entity(conn, &m)?);
-                if seen_msgs.insert(m.clone()) {
-                    pending_msgs.push(m);
-                }
-            }
-        }
+    let (threads, msgs) = crate::ancestry::descendant_threads_and_messages(conn, message_id, space)?;
+    for thread in threads {
+        earlier.extend(oplog::for_entity(conn, &thread)?);
+    }
+    for m in msgs {
+        earlier.extend(oplog::for_entity(conn, &m)?);
     }
     Ok(earlier.into_iter().filter(|op| op.scope == o.scope && op.seq.is_some_and(|seq| seq < before)).collect())
 }

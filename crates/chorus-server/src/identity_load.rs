@@ -71,6 +71,9 @@ pub struct Loaded {
 /// `activity::on_op` and `queue` pay one per recipient of a message, the delivery worker one per
 /// chat notification it delivers, and a write one when it needs the speaker rule.
 pub fn chat_policy(conn: &Connection, account: &str, at: i64, channel: &str) -> anyhow::Result<access::ChatPolicy> {
+    if !matches!(crate::ancestry::walk(conn, channel)?, crate::ancestry::WalkOutcome::Root { .. }) {
+        return Ok(access::ChatPolicy { kept: access::Kept::Closed, speakers: access::Speakers::Closed });
+    }
     let loaded = load(conn, account, at)?;
     let moment = chorus_core::identity::Moment { at, presence: &loaded.presence, reader: None };
     let resolution = chorus_core::identity::resolve(&loaded.config, &moment);
@@ -95,7 +98,8 @@ pub fn has_exclusions(conn: &Connection, account: &str) -> anyhow::Result<bool> 
     Ok(conn.prepare_cached(HAS_EXCLUSIONS)?.query_row(params![account], |r| r.get(0))?)
 }
 
-/// The shared write shortcut still needs a live channel chain. An unprojected target is an
+/// The shared write shortcut still needs a live channel chain (walked through the single
+/// [`crate::ancestry::walk`] choke point, D-442 / D-273 / D-443). An unprojected target is an
 /// early reference; a projected one must lead to a live non-thread channel in the same space.
 pub fn shared_write_target_available(
     conn: &Connection,
@@ -103,7 +107,14 @@ pub fn shared_write_target_available(
     space: &str,
     channel: &str,
 ) -> rusqlite::Result<bool> {
-    conn.prepare_cached(SHARED_WRITE_TARGET)?.query_row(params![account, space, channel], |r| r.get(0))
+    let walk = crate::ancestry::walk(conn, channel)?;
+    let crate::ancestry::WalkOutcome::Root { space_id, hops } = walk else {
+        return Ok(matches!(walk, crate::ancestry::WalkOutcome::MissingChannel));
+    };
+    if space_id != space || hops.iter().any(|h| h.channel.deleted || h.channel.archived) {
+        return Ok(false);
+    }
+    conn.prepare_cached(SHARED_WRITE_SPACE_OK)?.query_row(params![account, space], |r| r.get(0))
 }
 
 /// Build the resolver's inputs for `account` at `at` from today's tables. Read-only.
@@ -276,11 +287,7 @@ fn listed(raw: &str) -> Result<Vec<String>, Malformed> {
 }
 
 fn parent_channel(conn: &Connection, message: &str, space: &str) -> anyhow::Result<Option<String>> {
-    Ok(conn
-        .prepare_cached(THREAD_PARENT)?
-        .query_row([message, space], |r| r.get::<_, Option<String>>(0))
-        .optional()?
-        .flatten())
+    Ok(crate::ancestry::direct_parent_channel(conn, message, space)?)
 }
 
 /// Stage 2's input: a configured account's current front system (refolded for a past time, as
@@ -350,19 +357,12 @@ const PREFS: &str = "SELECT key, value, hlc FROM pref WHERE account_id = ?1 AND 
 const HAS_EXCLUSIONS: &str = "SELECT EXISTS (SELECT 1 FROM pref WHERE account_id = ?1 AND device_id = ''
         AND key >= 'chat_exclude:' AND key < 'chat_exclude;')";
 
-/// Each hop is a primary-key lookup. UNION visits each channel once, even in a cycle.
-const SHARED_WRITE_TARGET: &str = "WITH RECURSIVE chain(id, kind, parent_message_id) AS (
-    SELECT c.id, coalesce(c.kind, 'text'), c.parent_message_id
-    FROM channel c JOIN space s ON s.id = c.space_id
-    WHERE c.id = ?3 AND s.id = ?2 AND s.deleted_at IS NULL
-      AND c.deleted_at IS NULL AND c.archived_at IS NULL
+/// Primary-key lookup on `space` + `scope_access` paired with [`crate::ancestry::walk`].
+const SHARED_WRITE_SPACE_OK: &str = "SELECT EXISTS (
+    SELECT 1 FROM space s
+    WHERE s.id = ?2 AND s.deleted_at IS NULL
       AND EXISTS (SELECT 1 FROM scope_access WHERE account_id = ?1 AND scope = 'space:' || ?2)
-    UNION
-    SELECT c.id, coalesce(c.kind, 'text'), c.parent_message_id
-    FROM chain JOIN message m ON m.id = chain.parent_message_id JOIN channel c ON c.id = m.channel_id
-    WHERE chain.kind = 'thread' AND c.space_id = ?2 AND c.deleted_at IS NULL AND c.archived_at IS NULL
-) SELECT NOT EXISTS (SELECT 1 FROM channel WHERE id = ?3)
-     OR EXISTS (SELECT 1 FROM chain WHERE kind <> 'thread')";
+)";
 
 /// The account's own spaces come from `scope_access` (primary key `(account_id, scope)`).
 const CHANNELS: &str = "SELECT c.id, c.kind, s.kind, c.member_ids, c.parent_message_id,
@@ -371,11 +371,6 @@ const CHANNELS: &str = "SELECT c.id, c.kind, s.kind, c.member_ids, c.parent_mess
         WHERE s.deleted_at IS NULL
           AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?1 AND sa.scope = 'space:' || s.id)
         ORDER BY c.id";
-
-/// A primary-key lookup, never a scan. Per D-273, a soft-deleted (restorable) parent message
-/// leaves the thread open; only physical erasure (no row in `message`) closes the thread.
-const THREAD_PARENT: &str = "SELECT m.channel_id FROM message m JOIN channel c ON c.id = m.channel_id
-        WHERE m.id = ?1 AND c.space_id = ?2";
 
 /// `fi_account_end` / `fi_account_time` cover these rows.
 const LEGACY_FRONT: &str = "SELECT subject_type, subject_id, level, is_primary FROM front_interval
@@ -396,9 +391,8 @@ pub const STATEMENTS: &[(&str, &str)] = &[
     ("states", STATES),
     ("prefs", PREFS),
     ("has exclusions", HAS_EXCLUSIONS),
-    ("shared write target", SHARED_WRITE_TARGET),
+    ("shared write space ok", SHARED_WRITE_SPACE_OK),
     ("channels", CHANNELS),
-    ("thread parent", THREAD_PARENT),
     ("legacy front", LEGACY_FRONT),
     ("front later", FRONT_LATER),
 ];

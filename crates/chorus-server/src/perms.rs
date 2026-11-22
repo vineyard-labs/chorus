@@ -119,25 +119,10 @@ fn one_sql(account: &str, channel: &str, perm: &str) -> String {
     )
 }
 
-/// SQL: the channel whose permissions the channel (an SQL expression) has. A channel that is not
-/// a thread has its own; a thread has its root channel's, however deeply it is nested (D3 r5
-/// Astra 3, D3 r7 Group B / Astra 10: `UNION` deduplicates by channel identity so cycles stop
-/// cleanly with no depth cap dropping valid chains). Every hop stays in the thread's space. A
-/// chain that never reaches a non-thread channel (a parent message that is gone, one in another
-/// space, or a cycle) has no root: NULL, so the permission is refused.
+/// SQL: the channel whose permissions the channel (an SQL expression) has. Delegates to the single
+/// bounded thread-ancestry SQL generator in [`crate::ancestry::root_channel_sql`] (D-442, D-443).
 pub(crate) fn root_sql(channel: &str) -> String {
-    format!(
-        "(SELECT CASE WHEN coalesce(perm_k.kind, 'text') <> 'thread' THEN perm_k.id ELSE (
-            WITH RECURSIVE perm_up(id, kind, parent, space) AS (
-              SELECT perm_k.id, 'thread', perm_k.parent_message_id, perm_k.space_id
-              UNION
-              SELECT perm_n.id, coalesce(perm_n.kind, 'text'), perm_n.parent_message_id, perm_n.space_id
-              FROM perm_up JOIN message perm_m ON perm_m.id = perm_up.parent
-                JOIN channel perm_n ON perm_n.id = perm_m.channel_id
-              WHERE perm_up.kind = 'thread' AND perm_n.space_id = perm_up.space)
-            SELECT perm_up.id FROM perm_up WHERE perm_up.kind <> 'thread' LIMIT 1) END
-          FROM channel perm_k WHERE perm_k.id = {channel})"
-    )
+    crate::ancestry::root_channel_sql(channel)
 }
 
 /// SQL boolean: may the account (an SQL expression, e.g. `?2`) use `perm` in the channel (an SQL
@@ -277,6 +262,9 @@ impl WriteDenial {
     pub fn read_only(message: impl Into<String>) -> Self {
         Self { code: READ_ONLY, message: message.into(), retry_after_ms: None }
     }
+    pub fn with_code(code: &'static str, message: impl Into<String>) -> Self {
+        Self { code, message: message.into(), retry_after_ms: None }
+    }
     pub fn later(code: &'static str, message: impl Into<String>, retry_after_ms: i64) -> Self {
         Self { code, message: message.into(), retry_after_ms: Some(retry_after_ms) }
     }
@@ -390,6 +378,25 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         } else {
             None
         });
+    }
+    // D-442: threads nest at most 32 levels (enforced for every account, owner included).
+    // For non-owners, verify `view` on the parent message's channel first so a hidden channel
+    // never discloses thread depth.
+    if o.kind == "channel.create"
+        && let Some(parent) = str_of(&o.payload, "parent_message_id")
+    {
+        if owner != author
+            && let Some((parent_ch, _)) = message_channel(conn, parent)?
+            && !parent_ch.is_empty()
+            && !can(conn, author, &parent_ch, "view")?
+        {
+            return Ok(Some(WriteDenial::forbidden(
+                "you don't have the thread permission in this channel",
+            )));
+        }
+        if let Err(msg) = crate::ancestry::check_new_thread_depth(conn, parent)? {
+            return Ok(Some(WriteDenial::with_code(crate::ancestry::TOO_DEEP_CODE, msg)));
+        }
     }
     if owner == author {
         return Ok(None);
@@ -799,47 +806,32 @@ pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<String>> {
     if matches!(kind.as_deref(), None | Some("internal")) {
         return Ok(None);
     }
-    let Some(mut channel) = chat_target(conn, o)? else { return Ok(None) };
-    type Hop = (Option<String>, Option<String>, Option<String>, bool, bool);
-    let mut st = conn.prepare_cached(
-        "SELECT space_id, kind, parent_message_id, archived_at IS NOT NULL, deleted_at IS NOT NULL
-         FROM channel WHERE id = ?1",
-    )?;
-    let mut seen = std::collections::BTreeSet::new();
-    loop {
-        let first = seen.is_empty();
-        let hop: Option<Hop> =
-            st.query_row([&channel], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()?;
-        let Some((home, channel_kind, parent, archived, deleted)) = hop else {
-            return Ok((!first).then(|| GONE.into()));
-        };
-        if home.as_deref() != Some(space) {
-            return Ok((!first).then(|| GONE.into()));
-        }
-        if space_deleted {
-            return Ok(Some(SPACE_DELETED.into()));
-        }
-        if deleted {
+    let Some(channel) = chat_target(conn, o)? else { return Ok(None) };
+    let outcome = crate::ancestry::walk(conn, &channel)?;
+    if matches!(outcome, crate::ancestry::WalkOutcome::MissingChannel) {
+        return Ok(None);
+    }
+    if let Some(first) = outcome.hops().first()
+        && let Some(home) = first.channel.space_id.as_deref()
+        && home != space
+    {
+        return Ok(None);
+    }
+    if space_deleted {
+        return Ok(Some(SPACE_DELETED.into()));
+    }
+    for step in outcome.hops() {
+        if step.channel.deleted {
             return Ok(Some(DELETED.into()));
         }
-        if archived {
+        if step.channel.archived {
             return Ok(Some(ARCHIVED.into()));
         }
-        if channel_kind.as_deref() != Some("thread") {
-            return Ok(None);
-        }
-        if !seen.insert(channel.clone()) {
-            return Ok(Some(GONE.into()));
-        }
-        let Some(parent) = parent else { return Ok(Some(GONE.into())) };
-        let parent_row: Option<String> = conn
-            .prepare_cached("SELECT channel_id FROM message WHERE id = ?1")?
-            .query_row([&parent], |r| Ok(r.get::<_, Option<String>>(0)?.unwrap_or_default()))
-            .optional()?;
-        match parent_row {
-            Some(up) => channel = up,
-            None => return Ok(Some(PARENT_ERASED.into())),
-        }
+    }
+    match outcome {
+        crate::ancestry::WalkOutcome::Root { space_id, .. } if space_id == space => Ok(None),
+        crate::ancestry::WalkOutcome::MissingParentMessage { .. } => Ok(Some(PARENT_ERASED.into())),
+        _ => Ok(Some(GONE.into())),
     }
 }
 
@@ -860,10 +852,7 @@ fn refusal(dm: bool) -> String {
 fn foreign_space(conn: &Connection, o: &Op, space: &str) -> anyhow::Result<Option<&'static str>> {
     let p = &o.payload;
     let k = o.kind.as_str();
-    let channel_space = |id: &str| -> rusqlite::Result<Option<String>> {
-        let sql = format!("SELECT c.space_id FROM channel c WHERE c.id = coalesce({}, ?1)", root_sql("?1"));
-        conn.prepare_cached(&sql)?.query_row([id], |r| r.get(0)).optional().map(Option::flatten)
-    };
+    let channel_space = |id: &str| -> rusqlite::Result<Option<String>> { crate::ancestry::channel_space(conn, id) };
     let message_space = |id: &str| -> rusqlite::Result<Option<String>> {
         match message_channel(conn, id)? {
             Some((channel, _)) => channel_space(&channel),

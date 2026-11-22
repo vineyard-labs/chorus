@@ -22,13 +22,21 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Digest, i64)> {
 /// Read a usable row without filling a missing one (also usable on a read-only snapshot).
 const FULL: i64 = i64::MIN;
 
-/// Visibility-predicate rule version stamped in `server_meta` (D3 r7 Group F / Astra 11).
+/// Visibility-predicate rule version stamped in `server_meta` (D3 r7 Group F / Astra 11, D-442).
 /// Bump whenever sync visibility changes so persisted `scope_digest` rows computed under an older
 /// rule are never served and are recomputed cleanly after upgrade:
 /// - v1 (implicit / absent): original 1-hop visibility and payload-first message subject.
 /// - v2: entity-first `chorus_core::op::message_subject` (Group A) and cycle-safe recursive
 ///   ancestor visibility/history/perms with no 32-hop cap (Group B).
-pub const RULE_VERSION: &str = "2";
+/// - v3: unified bounded `ancestry.rs` walk enforcing D-442's 32-level nesting cap (depth > 32
+///   and NULL `space_id` fail closed).
+///
+/// Rollback note (D3 r7 Opus 8): because the rule stamp lives once in `server_meta` rather than
+/// per row, downgrading to an older binary that still leaves `digest_rule_version` untouched and
+/// then upgrading back to this binary without clearing `scope_digest` could observe rows written
+/// by the older binary; operators rolling back across visibility-rule versions should run a
+/// `scope_digest` clear (or `project::rebuild`) before serving traffic.
+pub const RULE_VERSION: &str = "3";
 const RULE_VERSION_KEY: &str = "digest_rule_version";
 
 /// How many D-075 cutoffs one pair keeps beside its full row (the full row does not count).

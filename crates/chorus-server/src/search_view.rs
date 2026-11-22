@@ -40,41 +40,141 @@ impl<'a> CurrentView<'a> {
         })
     }
     pub fn channel_visible(&mut self, id: &str) -> Result<bool, DataError> {
-        self.channel(id, &mut HashSet::new())
-    }
-    pub fn message(&mut self, id: &str) -> Result<bool, DataError> {
-        self.message_inner(id, false, &mut HashSet::new())
-    }
-    fn message_inner(&mut self, id: &str, allow_deleted: bool, seen: &mut HashSet<String>) -> Result<bool, DataError> {
-        if !seen.insert(format!("m:{id}")) {
+        if let Some(&ok) = self.channels.get(id) {
+            return Ok(ok);
+        }
+        let crate::ancestry::WalkOutcome::Root { space_id, hops } = crate::ancestry::walk(self.conn, id)? else {
+            self.channels.insert(id.to_string(), false);
+            return Ok(false);
+        };
+        let Some(space_kind): Option<String> = self
+            .conn
+            .prepare_cached(
+                "SELECT s.kind FROM space s
+                 WHERE s.id = ?1 AND s.deleted_at IS NULL
+                   AND EXISTS(SELECT 1 FROM scope_access sa WHERE sa.account_id = ?2 AND sa.scope = 'space:' || s.id)",
+            )?
+            .query_row(params![&space_id, self.p.account_id], |r| r.get(0))
+            .optional()?
+        else {
+            self.channels.insert(id.to_string(), false);
+            return Ok(false);
+        };
+        let root_id = &hops.last().expect("Root has at least one hop").channel.id;
+        if !crate::perms::can(self.conn, &self.p.account_id, root_id, "view")? {
+            self.channels.insert(id.to_string(), false);
             return Ok(false);
         }
-        let Some((channel, owner, visibility, at, deleted)) = self
-            .conn
-            .query_row(
-                "SELECT channel_id, account_id, visibility, occurred_at, deleted_at IS NOT NULL FROM message WHERE id=?1",
-                [id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, bool>(4)?,
-                    ))
+        let hist_sql = format!("SELECT {} FROM message m WHERE m.id = ?1", crate::visibility::history_sql("?2", "m"));
+        // Evaluate top-down (root -> leaf) iteratively so every hop memoizes into `self.channels`
+        // with zero call-stack recursion.
+        let mut ok = true;
+        for idx in (0..hops.len()).rev() {
+            let step = &hops[idx];
+            let ch_id = &step.channel.id;
+            if let Some(&cached) = self.channels.get(ch_id) {
+                if !cached {
+                    ok = false;
+                    break;
+                }
+                continue;
+            }
+            if step.channel.deleted || step.channel.archived {
+                self.channels.insert(ch_id.clone(), false);
+                ok = false;
+                break;
+            }
+            // Missing membership is compatible with ordinary channels; malformed stored membership
+            // is never an empty/unrestricted list, including on a thread and its ancestors.
+            let listed: Vec<String> = match step.channel.member_ids.as_deref() {
+                None => Vec::new(),
+                Some(raw) => match serde_json::from_str(raw) {
+                    Ok(ids) => ids,
+                    Err(_) => {
+                        self.channels.insert(ch_id.clone(), false);
+                        ok = false;
+                        break;
+                    }
                 },
-            )
+            };
+            let mut hop_ok = true;
+            if step.channel.kind == "thread" {
+                let Some(parent) = step.via_parent.as_ref() else {
+                    hop_ok = false;
+                    self.channels.insert(ch_id.clone(), hop_ok);
+                    ok = false;
+                    break;
+                };
+                // Per D-273, a soft-deleted parent message leaves its thread open in search;
+                // still enforce token ownership, parent channel cutoff, audience, and join history.
+                let parent_owner = parent.account_id.as_deref().unwrap_or_default();
+                let parent_ch = parent.channel_id.as_deref().unwrap_or_default();
+                if (!self.p.is_device() && parent_owner != self.p.account_id)
+                    || self.cutoff(parent_ch)?.is_some_and(|t| parent.occurred_at <= t)
+                    || !self.audience(parent_owner, parent.visibility.as_deref())
+                    || !self
+                        .conn
+                        .prepare_cached(&hist_sql)?
+                        .query_row(params![&parent.id, self.p.account_id], |r| r.get::<_, bool>(0))?
+                {
+                    hop_ok = false;
+                }
+            } else {
+                let internal_private =
+                    space_kind == "internal" && (step.channel.kind == "member_dm" || !listed.is_empty());
+                let own = listed
+                    .into_iter()
+                    .filter(|mid| {
+                        self.conn
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM member WHERE id=?1 AND account_id=?2)",
+                                params![mid, self.p.account_id],
+                                |r| r.get::<_, bool>(0),
+                            )
+                            .unwrap_or(false)
+                    })
+                    .collect::<Vec<_>>();
+                // Search always uses the recorded current front, regardless of the chat-list toggle.
+                // A listed channel limits only in the system's own space (D-097) or a DM (D-098); in a
+                // shared space `member_ids` has no such effect (D-155).
+                if internal_private || (space_kind == "dm" && !own.is_empty()) {
+                    let included = crate::perms::with_parts(self.conn, &self.p.account_id, own)?;
+                    hop_ok = included.iter().any(|m| self.front.contains(m));
+                }
+            }
+            self.channels.insert(ch_id.clone(), hop_ok);
+            if !hop_ok {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            self.channels.insert(id.to_string(), false);
+        }
+        Ok(ok)
+    }
+    pub fn message(&mut self, id: &str) -> Result<bool, DataError> {
+        let Some((Some(channel), Some(owner), visibility, at)) = self
+            .conn
+            .prepare_cached(
+                "SELECT channel_id, account_id, visibility, occurred_at FROM message WHERE id=?1 AND deleted_at IS NULL",
+            )?
+            .query_row([id], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
             .optional()?
         else {
             return Ok(false);
         };
-        if deleted && !allow_deleted {
-            return Ok(false);
-        }
         if !self.p.is_device() && owner != self.p.account_id {
             return Ok(false);
         }
-        if !self.channel(&channel, seen)? {
+        if !self.channel_visible(&channel)? {
             return Ok(false);
         }
         if self.cutoff(&channel)?.is_some_and(|t| at <= t) {
@@ -116,86 +216,6 @@ impl<'a> CurrentView<'a> {
         };
         self.audiences.insert(raw.to_string(), (public, own));
         public || (owner == self.p.account_id && own)
-    }
-    fn channel(&mut self, id: &str, seen: &mut HashSet<String>) -> Result<bool, DataError> {
-        if let Some(ok) = self.channels.get(id) {
-            return Ok(*ok);
-        }
-        if !seen.insert(format!("c:{id}")) {
-            return Ok(false);
-        }
-        let Some((kind, parent, listed, space_kind, Some(space_id))) = self
-            .conn
-            .query_row(
-                "SELECT c.kind,c.parent_message_id,c.member_ids,s.kind,c.space_id FROM channel c JOIN space s ON s.id=c.space_id
-             WHERE c.id=?1 AND c.deleted_at IS NULL AND c.archived_at IS NULL AND s.deleted_at IS NULL
-             AND EXISTS(SELECT 1 FROM scope_access sa WHERE sa.account_id=?2 AND sa.scope='space:'||s.id)",
-                params![id, self.p.account_id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                    ))
-                },
-            )
-            .optional()?
-        else {
-            return Ok(false);
-        };
-        // Missing membership is compatible with ordinary channels; malformed stored membership
-        // is never an empty/unrestricted list, including on a thread and its ancestors.
-        let listed: Vec<String> = match listed.as_deref() {
-            None => Vec::new(),
-            Some(raw) => match serde_json::from_str(raw) {
-                Ok(ids) => ids,
-                Err(_) => {
-                    self.channels.insert(id.to_string(), false);
-                    return Ok(false);
-                }
-            },
-        };
-        let mut ok = crate::perms::can(self.conn, &self.p.account_id, id, "view")?;
-        if ok && kind == "thread" {
-            ok = match parent {
-                Some(p) => {
-                    let same_space: bool = self
-                        .conn
-                        .prepare_cached(
-                            "SELECT EXISTS(SELECT 1 FROM message m JOIN channel c ON c.id = m.channel_id
-                              WHERE m.id = ?1 AND c.space_id = ?2)",
-                        )?
-                        .query_row(params![&p, &space_id], |r| r.get(0))?;
-                    same_space && self.message_inner(&p, true, seen)?
-                }
-                None => false,
-            };
-        } else if ok {
-            let internal_private = space_kind == "internal" && (kind == "member_dm" || !listed.is_empty());
-            let own = listed
-                .into_iter()
-                .filter(|id| {
-                    self.conn
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM member WHERE id=?1 AND account_id=?2)",
-                            params![id, self.p.account_id],
-                            |r| r.get::<_, bool>(0),
-                        )
-                        .unwrap_or(false)
-                })
-                .collect::<Vec<_>>();
-            // Search always uses the recorded current front, regardless of the chat-list toggle.
-            // A listed channel limits only in the system's own space (D-097) or a DM (D-098); in a
-            // shared space `member_ids` has no such effect (D-155).
-            if internal_private || (space_kind == "dm" && !own.is_empty()) {
-                let included = crate::perms::with_parts(self.conn, &self.p.account_id, own)?;
-                ok = included.iter().any(|m| self.front.contains(m));
-            }
-        }
-        self.channels.insert(id.to_string(), ok);
-        Ok(ok)
     }
     pub fn card(&mut self, id: &str) -> Result<Option<Value>, DataError> {
         if let Some(card) = self.cards.get(id) {
@@ -269,7 +289,7 @@ impl<'a> CurrentView<'a> {
         let ids = st.query_map([&self.p.account_id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
         let mut allowed = Vec::new();
         for id in ids {
-            if self.channel(&id, &mut HashSet::new())? {
+            if self.channel_visible(&id)? {
                 allowed.push(id);
             }
         }
