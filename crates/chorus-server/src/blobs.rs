@@ -149,11 +149,11 @@ pub fn expire_uploads(
     let cutoff = now.saturating_sub(max_age_ms);
     let after = EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut st = conn.prepare_cached(
-        "SELECT hash, account_id, size, mime, stored_at, received, legacy FROM blob_upload
+        "SELECT hash, account_id, size, mime, stored_at, received, legacy, state FROM blob_upload
          WHERE stored_at < ?1 AND (?2 = 0 OR (stored_at, hash, account_id) > (?3, ?4, ?5))
          ORDER BY stored_at, hash, account_id LIMIT ?6",
     )?;
-    let page: Vec<(String, String, i64, String, i64, i64, i64)> = st
+    let page: Vec<(String, String, i64, String, i64, i64, i64, String)> = st
         .query_map(
             params![
                 cutoff,
@@ -163,7 +163,7 @@ pub fn expire_uploads(
                 after.as_ref().map(|a| a.2.clone()).unwrap_or_default(),
                 EXPIRY_MAX as i64
             ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
         )?
         .collect::<Result<_, _>>()?;
     // The cursor moves past every row fetched, open ones included. A page of uploads in flight (or
@@ -172,25 +172,26 @@ pub fn expire_uploads(
     let next = if page.len() < EXPIRY_MAX {
         None
     } else {
-        page.last().map(|(hash, account, _, _, at, _, _)| (*at, hash.clone(), account.clone()))
+        page.last().map(|(hash, account, _, _, at, _, _, _)| (*at, hash.clone(), account.clone()))
     };
     // a request already writing one of these is finishing or dropping it itself: sweeping its part
     // out from under the hash of a HEAD or a final PUT would earn a 500
-    let stale: Vec<(String, String, i64, String, i64, i64, i64)> = page
+    let stale: Vec<(String, String, i64, String, i64, i64, i64, String)> = page
         .into_iter()
-        .filter(|(hash, account, _, _, _, _, _)| {
+        .filter(|(hash, account, _, _, _, _, _, _)| {
             let open = open.lock().unwrap_or_else(|e| e.into_inner());
             !open.contains(&(hash.clone(), account.clone()))
         })
         .collect();
-    for (hash, account, size, mime, _, received, legacy) in &stale {
+    for (hash, account, size, mime, _, received, legacy, state) in &stale {
         let dest = sharded(&cfg.blob_dir(), hash);
         let legacy = *legacy != 0;
         let size_u64 = (*size).max(0) as u64;
         let received_u64 = (*received).max(0) as u64;
         // Resolve part state cleanly: if probing hits a non-regular file (e.g. a stuck directory in
         // a test), fall through to `drop_upload` which records it unremoved and preserves the row.
-        let part_missing = matches!(resolve_upload_part(&dest, account, legacy), Ok((_, PartState::Missing)));
+        let part_res = resolve_upload_part(&dest, account, legacy);
+        let part_missing = matches!(part_res, Ok((_, PartState::Missing)));
         let stored: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get(0))?;
         let ours = promotion_owner(conn, hash).map_err(|e| anyhow::anyhow!("blob expiry: {}", e.1))?.as_deref()
             == Some(account.as_str());
@@ -206,6 +207,33 @@ pub fn expire_uploads(
             recover_renamed(conn, cfg, hash, account, size_u64, mime, legacy, None, now)
                 .map_err(|e| anyhow::anyhow!("blob expiry: {}", e.1))?;
             continue;
+        }
+        // Preserve deferred completion across suspension for complete pre-rename parts too
+        // (R5 Group E, Astra #8). Once resumed, a `verified` part finishes through the shared
+        // `finish_verified` engine instead of being dropped before the client's next HEAD.
+        if let Ok((ref part, PartState::Present(len))) = part_res
+            && len >= size_u64
+            && (state == "verified" || received_u64 == size_u64)
+        {
+            let is_suspended = {
+                let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+                crate::accounts::suspended(&tx, account)?
+            };
+            if is_suspended {
+                continue;
+            }
+            if state == "verified" {
+                match file_matches(part, hash) {
+                    Ok(true) => {
+                        finish_verified(conn, cfg, open, hash, account, size_u64, mime, part, legacy, now)
+                            .map_err(|e| anyhow::anyhow!("blob expiry: {}", e.1))?;
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => continue,
+                }
+            }
         }
         // Drop all part names for this upload, then delete both `blob_upload` and our
         // `blob_promotion` atomically in one IMMEDIATE transaction (R5 Group B, Astra #3/#9).
@@ -247,6 +275,24 @@ fn probe_file(path: &std::path::Path) -> std::io::Result<PartState> {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Deterministic fault injection for legacy `<hash>.part` -> `<hash>.<account>.part` adoption
+    /// rename so fallback cleanup is tested identically on Windows and POSIX/Linux (Astra #10).
+    static FAIL_LEGACY_ADOPT_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn adopt_legacy_rename(old: &std::path::Path, primary: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_LEGACY_ADOPT_RENAME.with(std::cell::Cell::get) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "injected legacy adoption rename failure",
+        ));
+    }
+    fs::rename(old, primary)
+}
+
 /// Resolve the active part path and its exact on-disk state for `(dest, account, legacy)`.
 /// Distinguishes genuine `NotFound` from metadata/type errors (Astra #9) and adopts a pre-0030
 /// `<hash>.part` on first touch without losing bytes when adoption rename fails.
@@ -261,7 +307,7 @@ fn resolve_upload_part(dest: &std::path::Path, account: &str, legacy: bool) -> s
             let old = dest.with_extension("part");
             match probe_file(&old)? {
                 PartState::Missing => Ok((primary, PartState::Missing)),
-                PartState::Present(len) => match fs::rename(&old, &primary) {
+                PartState::Present(len) => match adopt_legacy_rename(&old, &primary) {
                     Ok(()) => Ok((primary, PartState::Present(len))),
                     Err(_) => Ok((old, PartState::Present(len))),
                 },
@@ -281,7 +327,7 @@ fn part_for_upload(dest: &std::path::Path, account: &str, legacy: bool) -> PathB
     if !old.exists() {
         return part;
     }
-    match std::fs::rename(&old, &part) {
+    match adopt_legacy_rename(&old, &part) {
         Ok(()) => part,
         Err(_) => old,
     }
@@ -1937,10 +1983,25 @@ mod tests {
         }
         assert_eq!(count("SELECT count(*) FROM blob_holder WHERE hash = ?1 AND is_complete", &other), 0);
 
-        // resumed: the kept upload finishes
+        // Astra #8: expiry past the upload TTL while still suspended must preserve BOTH deferred
+        // complete parts (new upload and proof) so resuming still finishes them.
+        {
+            let _sweep = sweep_lock();
+            let future = crate::now_ms() + UPLOAD_TTL_MS + 1_000;
+            let conn = s.db.write(crate::metrics::Class::Other);
+            expire_uploads(&conn, &cfg, future, UPLOAD_TTL_MS, &open_set()).unwrap();
+        }
+        assert!(part.exists(), "complete part of new upload survives expiry while suspended (Astra #8)");
+        assert!(other_part.exists(), "complete part of proof survives expiry while suspended (Astra #8)");
+        assert_eq!(count("SELECT count(*) FROM blob_upload WHERE hash = ?1", &hash), 1);
+        assert_eq!(count("SELECT count(*) FROM blob_upload WHERE hash = ?1", &other), 1);
+
+        // resumed: the kept uploads both finish cleanly
         crate::accounts::resume(&s.db.write(crate::metrics::Class::Other), "a", crate::now_ms()).unwrap();
         settle_chunk(&s, &hash, 4096, true, "a").unwrap();
         assert_eq!(count("SELECT count(*) FROM blob WHERE hash = ?1 AND is_complete", &hash), 1);
+        settle_chunk(&s, &other, 2048, true, "a").unwrap();
+        assert_eq!(count("SELECT count(*) FROM blob_holder WHERE hash = ?1 AND is_complete", &other), 1);
     }
 
     /// Sol-5: the expiry sweep's finish of a crashed rename stores a file, so it owes the quota. Over
@@ -2714,11 +2775,20 @@ mod tests {
         assert_eq!((promos, uploads), (0, 0), "failed rename must not orphan blob_promotion or missing blob_upload");
     }
 
-    /// R4 Hyd-3: when a pre-0030 legacy upload's `<hash>.part` cannot be renamed by
-    /// `part_for_upload` (and cannot be unlinked), `expire_uploads` must keep the `blob_upload`
-    /// row (and its reservation) instead of deleting the row and stranding `<hash>.part`.
+    /// R4 Hyd-3 / R5 Group E (Astra #10): when a pre-0030 legacy upload's `<hash>.part` fails
+    /// adoption rename, fallback cleanup must (1) keep the `blob_upload` row while `<hash>.part`
+    /// cannot be unlinked, and (2) unlink `<hash>.part` and drop the row directly when it can.
+    /// Uses deterministic adoption-rename fault injection rather than Windows open-handle locks so
+    /// the test passes identically on Linux and Windows.
     #[test]
     fn legacy_unremovable_part_keeps_row_across_expiry() {
+        struct FailAdoptGuard;
+        impl Drop for FailAdoptGuard {
+            fn drop(&mut self) {
+                FAIL_LEGACY_ADOPT_RENAME.with(|c| c.set(false));
+            }
+        }
+
         let _sweep = sweep_lock();
         let mut conn = crate::db::open_memory().unwrap();
         crate::db::migrate_to(&mut conn, "0029_operator_powers").unwrap();
@@ -2741,12 +2811,12 @@ mod tests {
 
         let dest = sharded(&cfg.blob_dir(), &hash);
         let old_part = dest.with_extension("part");
+        // A directory cannot be removed by `fs::remove_file` on either Linux (EISDIR) or Windows.
         std::fs::create_dir_all(&old_part).unwrap();
-        let held_file = old_part.join("held");
-        std::fs::write(&held_file, b"x").unwrap();
-        // Hold a handle inside the `<hash>.part` directory so `part_for_upload`'s rename fails and
-        // returns `old_part` (mirroring a Windows file lock on `<hash>.part`).
-        let lock = std::fs::File::open(&held_file).unwrap();
+        std::fs::write(old_part.join("held"), b"x").unwrap();
+
+        FAIL_LEGACY_ADOPT_RENAME.with(|c| c.set(true));
+        let _guard = FailAdoptGuard;
 
         expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
         let rows: i64 = conn
@@ -2760,17 +2830,18 @@ mod tests {
             "unremovable legacy <hash>.part must keep its blob_upload row or be tracked in blob_cleanup (rows={rows}, cleanup={cleanup})"
         );
         assert_eq!(rows, 1, "reservation stays while <hash>.part cannot be removed");
-        assert!(old_part.exists(), "<hash>.part is still on disk");
+        assert!(old_part.exists(), "<hash>.part stays in place when adoption rename fails");
+        assert!(!part_for(&dest, "a").exists(), "adoption rename did not move <hash>.part");
 
-        // Once the lock clears and `<hash>.part` is removable, the next sweep drops both file and row.
-        drop(lock);
+        // Still with adoption-rename failure active: once `<hash>.part` is a removable regular
+        // file, fallback cleanup directly unlinks `<hash>.part` and drops the row on both platforms.
         std::fs::remove_dir_all(&old_part).unwrap();
         std::fs::write(&old_part, vec![1u8; 1024]).unwrap();
         expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
         let rows_after: i64 = conn
             .query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1 AND account_id = 'a'", [&hash], |r| r.get(0))
             .unwrap();
-        assert_eq!(rows_after, 0, "now-removable legacy part is swept");
+        assert_eq!(rows_after, 0, "fallback cleanup swept removable legacy <hash>.part without adoption rename");
         assert!(!old_part.exists());
         assert!(!part_for(&dest, "a").exists());
     }
@@ -3852,6 +3923,198 @@ mod tests {
             assert_eq!(blobs, 0, "purged account must never store a blob on stale settle");
             assert!(!dest.exists(), "no dest created");
             assert!(!part_x.exists(), "stale part cleaned up");
+            s.shutdown();
+        }
+    }
+
+    /// Group (E) (Astra #7, #8, #10): single expiry queue parity under a >200-row backlog across
+    /// absent vs private targets, deferred-completion preservation across suspension and TTL
+    /// expiry (pre-rename complete part, proof complete part, post-rename dest), and finish after
+    /// resume via either HEAD or expiry.
+    #[test]
+    fn group_e_single_expiry_queue_and_suspension_preservation_matrix() {
+        let _sweep = sweep_lock();
+
+        // 1. Backlog paging parity (Astra #7): 200 older filler uploads + 1 target (either absent
+        //    or private stored blob) at position 201. Sweep 1 must leave the target alive on BOTH;
+        //    sweep 2 must expire the target on BOTH, yielding identical HEAD + reserved quota at
+        //    every step.
+        let private_bytes = vec![0x66u8; 1024];
+        let private_hash = format!("{:x}", Sha256::digest(&private_bytes));
+        let absent_hash = format!("{:x}", Sha256::digest(b"group-e-absent-backlog-target"));
+        let mut traces = Vec::new();
+        for (label, target, store_for_b) in [("absent", &absent_hash, false), ("private", &private_hash, true)] {
+            *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *CLEANUP_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let dir =
+                TempDir(std::env::temp_dir().join(format!("chorus-ge-backlog-{label}-{}", rand::random::<u64>())));
+            std::fs::create_dir_all(dir.0.clone()).unwrap();
+            let mut cfg = crate::config::Config::default();
+            cfg.server.data_dir = dir.0.clone();
+            let s = shared_for_a(&cfg);
+            let now = 20 * 86_400_000i64;
+            let filler_ts = now - UPLOAD_TTL_MS - 10_000;
+            let target_ts = now - UPLOAD_TTL_MS - 1_000;
+            {
+                let conn = s.db.write(crate::metrics::Class::Other);
+                conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('b','person','b',0)", []).unwrap();
+                if store_for_b {
+                    let dest = sharded(&cfg.blob_dir(), target);
+                    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                    std::fs::write(&dest, &private_bytes).unwrap();
+                    conn.execute(
+                        "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+                         VALUES (?1,?2,'application/octet-stream',0,'b',?2,1)",
+                        rusqlite::params![target, private_bytes.len() as i64],
+                    )
+                    .unwrap();
+                }
+                for i in 0..200u32 {
+                    let filler = format!("{:064x}", 10_000 + i);
+                    conn.execute(
+                        "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at)
+                         VALUES (?1,'b',64,'application/octet-stream',32,?2)",
+                        rusqlite::params![filler, filler_ts],
+                    )
+                    .unwrap();
+                }
+            }
+            // Start target upload for 'a' through `claim_chunk` + `write_chunk`, then backdate `stored_at`.
+            let headers = alice_headers();
+            let (_, step) = claim_chunk(&s, target, &headers, (0, 255, 1024)).unwrap();
+            let Chunk::Write { claim, part } = step else { panic!("{label}: expected Write") };
+            assert!(!write_chunk(&part, 0, &[1u8; 256], false, target).unwrap());
+            drop(claim);
+            s.db.write(crate::metrics::Class::Other)
+                .execute(
+                    "UPDATE blob_upload SET stored_at = ?2 WHERE hash = ?1 AND account_id = 'a'",
+                    rusqlite::params![target, target_ts],
+                )
+                .unwrap();
+
+            let observe = |s: &AppState| -> (u16, Option<String>, u64) {
+                let HeadStep::Answer(r) = head_lookup(s, target, &headers).unwrap() else {
+                    panic!("{label}: expected Answer");
+                };
+                let status = r.status().as_u16();
+                let off = r.headers().get("upload-offset").and_then(|v| v.to_str().ok()).map(str::to_string);
+                let res = crate::accounts::reserved(&s.db.write(crate::metrics::Class::Other), "a", None).unwrap();
+                (status, off, res)
+            };
+
+            let before = observe(&s);
+            {
+                let conn = s.db.write(crate::metrics::Class::Other);
+                expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
+            }
+            let after_sweep1 = observe(&s);
+            assert_eq!(after_sweep1, (206, Some("256".to_string()), 1024), "{label}: still alive after page 1");
+            {
+                let conn = s.db.write(crate::metrics::Class::Other);
+                expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
+            }
+            let after_sweep2 = observe(&s);
+            assert_eq!(after_sweep2, (404, None, 0), "{label}: expired on page 2");
+            traces.push((before, after_sweep1, after_sweep2));
+            s.shutdown();
+        }
+        assert_eq!(
+            traces[0], traces[1],
+            "backlog expiry order, HEAD, and quota must be identical for absent vs private"
+        );
+
+        // 2. Deferred completion preservation across suspension + expiry + resume (Astra #8):
+        //    (a) pre-rename complete verified part -> resumed via expiry;
+        //    (b) pre-rename complete verified part -> resumed via HEAD;
+        //    (c) post-rename dest -> resumed via expiry.
+        for (label, post_rename, finish_via_expiry) in [
+            ("pre_rename_resume_expiry", false, true),
+            ("pre_rename_resume_head", false, false),
+            ("post_rename_resume_expiry", true, true),
+        ] {
+            *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *CLEANUP_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let dir = TempDir(std::env::temp_dir().join(format!("chorus-ge-susp-{label}-{}", rand::random::<u64>())));
+            std::fs::create_dir_all(dir.0.clone()).unwrap();
+            let mut cfg = crate::config::Config::default();
+            cfg.server.data_dir = dir.0.clone();
+            let s = shared_for_a(&cfg);
+            let bytes = vec![0x88u8; 2048];
+            let hash = format!("{:x}", Sha256::digest(&bytes));
+            let dest = sharded(&cfg.blob_dir(), &hash);
+            let part = part_for(&dest, "a");
+            let now = 20 * 86_400_000i64;
+            let old = now - UPLOAD_TTL_MS - 1;
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            {
+                let conn = s.db.write(crate::metrics::Class::Other);
+                if post_rename {
+                    std::fs::write(&dest, &bytes).unwrap();
+                    conn.execute(
+                        "INSERT INTO blob_promotion(hash,account_id,size,mime,at)
+                         VALUES (?1,'a',?2,'application/octet-stream',0)",
+                        rusqlite::params![hash, bytes.len() as i64],
+                    )
+                    .unwrap();
+                    conn.execute(
+                        "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+                         VALUES (?1,'a',?2,'application/octet-stream',?2,?3,'renamed')",
+                        rusqlite::params![hash, bytes.len() as i64, old],
+                    )
+                    .unwrap();
+                } else {
+                    std::fs::write(&part, &bytes).unwrap();
+                    conn.execute(
+                        "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+                         VALUES (?1,'a',?2,'application/octet-stream',?2,?3,'receiving')",
+                        rusqlite::params![hash, bytes.len() as i64, old],
+                    )
+                    .unwrap();
+                }
+                crate::accounts::suspend(&conn, "a", "ge-test", now).unwrap();
+            }
+            if !post_rename {
+                // Suspended settle transitions to durable `verified` state and returns 403.
+                assert_eq!(
+                    settle_chunk(&s, &hash, bytes.len() as u64, true, "a").unwrap_err().0,
+                    StatusCode::FORBIDDEN
+                );
+            }
+            // Expiry past TTL while suspended must preserve everything.
+            {
+                let conn = s.db.write(crate::metrics::Class::Other);
+                expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
+                let ups: i64 =
+                    conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+                let blobs: i64 =
+                    conn.query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+                assert_eq!((ups, blobs), (1, 0), "{label}: deferred while suspended");
+            }
+            // Resume account and finish via either expiry or HEAD.
+            crate::accounts::resume(&s.db.write(crate::metrics::Class::Other), "a", now + 1).unwrap();
+            if finish_via_expiry {
+                let conn = s.db.write(crate::metrics::Class::Other);
+                expire_uploads(&conn, &cfg, now + 2, UPLOAD_TTL_MS, &open_set()).unwrap();
+            } else {
+                let HeadStep::Verify { account, size, mime, claim, part: vpart } =
+                    head_lookup(&s, &hash, &alice_headers()).unwrap()
+                else {
+                    panic!("{label}: expected Verify on HEAD after resume");
+                };
+                assert!(file_matches(&vpart, &hash).unwrap());
+                assert_eq!(
+                    head_settle(&s, &hash, &account, size, &mime, &vpart, true, claim).unwrap().status(),
+                    StatusCode::OK
+                );
+            }
+            let conn = s.db.write(crate::metrics::Class::Other);
+            let complete: i64 = conn
+                .query_row("SELECT count(*) FROM blob WHERE hash = ?1 AND is_complete = 1", [&hash], |r| r.get(0))
+                .unwrap();
+            assert_eq!(complete, 1, "{label}: deferred completion finished after resume");
+            assert!(file_matches(&dest, &hash).unwrap(), "{label}: verified digest stored");
+            assert!(!part.exists(), "{label}: part cleaned up");
+            drop(conn);
             s.shutdown();
         }
     }
