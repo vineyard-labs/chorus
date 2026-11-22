@@ -10,7 +10,7 @@
 // The `fixtures.test.ts` run holds every `ad_*`, `envelope_check_*`, `envelope_open_*`,
 // `multi_envelope_open_*` and `wrap_unwrap_*` vector to this file as well as to the main one.
 
-import { Inputs, utf8Length } from './boundary';
+import { Inputs, utf8Length, wellFormedDeep } from './boundary';
 import { clearBytes } from './bytes';
 import { jsonElements } from './elements';
 import { isReadKey } from './keyring-read';
@@ -261,8 +261,12 @@ export type SwEnvelope =
  * member, which would hide that member from the key checks and supply inherited members in its
  * place. On a null-prototype copy it is an ordinary own member, so it reaches the key check as the
  * unknown key it is for core — after the version, which is read first.
+ *
+ * Before all of that, a lone surrogate anywhere in the value is `bad_input`, as core's JSON parser
+ * answers before it reads a field (laneB F6, Opus 1).
  */
 function plainObject(value: unknown): Record<string, unknown> {
+  if (!wellFormedDeep(value)) throw new SwError('bad_input');
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new SwError('bad_envelope');
   const proto = Object.getPrototypeOf(value) as object | null;
   if (proto !== Object.prototype && proto !== null) throw new SwError('bad_envelope');

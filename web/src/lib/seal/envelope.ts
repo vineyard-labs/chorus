@@ -10,7 +10,7 @@
 // then the sealer — so this module answers with the same codes as `seal_envelope_check`.
 
 import { b64, clearBytes, fromUtf8, unb64, unb64Len } from './bytes';
-import { inputs } from './boundary';
+import { inputs, wellFormedDeep } from './boundary';
 import type { Inputs } from './boundary';
 import type { Bytes } from './bytes';
 import { canonicalBytes } from './json';
@@ -72,8 +72,12 @@ function encodeKid(kid: Bytes): string {
  * place. On a null-prototype copy it is an ordinary own member, so `__proto__` reaches the key
  * check as the unknown key it is for core — after the version, which core reads first and which
  * decides a newer `$s` even when the object holds keys this reader does not know.
+ *
+ * Before all of that, a lone surrogate anywhere in the value (a member name, a field, a wrap pair) is
+ * `bad_input`: core parses the envelope's JSON text first and refuses it there (laneB F6, Opus 1).
  */
 function plainObject(value: unknown): Record<string, unknown> {
+  if (!wellFormedDeep(value)) throw new SealError('bad_input');
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new SealError('bad_envelope');
   const proto = Object.getPrototypeOf(value) as object | null;
   if (proto !== Object.prototype && proto !== null) throw new SealError('bad_envelope');

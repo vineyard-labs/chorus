@@ -64,6 +64,43 @@ export function wellFormed(text: string): boolean {
 }
 
 /**
+ * Whether every string a parsed JSON value carries, member names and string values at any depth, is
+ * well-formed. Core reads an envelope from JSON text, and serde refuses a lone surrogate escape
+ * anywhere in it before any field is read, so its answer is `bad_input` whatever the field. A reader
+ * that takes the parsed value (the page's and the worker's envelope parsers) asks this first, before
+ * the version or any length or alphabet (laneB F6, Opus 1).
+ *
+ * Only the own data members of arrays and plain objects are walked; an accessor is never called, and
+ * any other object is left to the reader's own checks (no JSON text carries one). A value nested
+ * deeper than `JSON_SAFETY_DEPTH`, or a cycle, is not walked further. A Proxy trap that throws
+ * propagates: the caller maps it to its own code.
+ */
+export function wellFormedDeep(value: unknown): boolean {
+  return wellFormedWalk(value, 0, new Set());
+}
+
+function wellFormedWalk(value: unknown, depth: number, ancestors: Set<object>): boolean {
+  if (typeof value === 'string') return wellFormed(value);
+  if (typeof value !== 'object' || value === null) return true;
+  if (depth >= JSON_SAFETY_DEPTH || ancestors.has(value)) return true;
+  if (!Array.isArray(value)) {
+    const proto = Object.getPrototypeOf(value) as object | null;
+    if (proto !== Object.prototype && proto !== null) return true;
+  }
+  ancestors.add(value);
+  try {
+    for (const key of Object.getOwnPropertyNames(value)) {
+      if (!wellFormed(key)) return false;
+      const d = Object.getOwnPropertyDescriptor(value, key);
+      if (d && 'value' in d && !wellFormedWalk(d.value, depth + 1, ancestors)) return false;
+    }
+    return true;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+/**
  * The UTF-8 byte count of a well-formed string, without encoding it: what core's `str::len` gives,
  * and so what a base64url text's length is judged by (`enc::unb64_len`). A string's `length`
  * counts UTF-16 units, which differs for any character past U+007F (Astra 5).

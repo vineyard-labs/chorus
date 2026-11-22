@@ -114,8 +114,11 @@ function getterElement(): unknown {
   return a;
 }
 
-/** The values each kind is refused for: `[name, value from the valid one]`. */
-function table(kind: Kind): [string, (valid: unknown) => unknown][] {
+/**
+ * The values each kind is refused for: `[name, value from the valid one]`, and the code a row
+ * answers when it is not its kind's.
+ */
+function table(kind: Kind): [string, (valid: unknown) => unknown, string?][] {
   const text: [string, (v: unknown) => unknown][] = [
     ['a getter-backed object', () => getterText()],
     ['a lone surrogate', () => '\uD800'],
@@ -169,12 +172,29 @@ function table(kind: Kind): [string, (valid: unknown) => unknown][] {
     case 'cryptoKey':
       return [undef, ['a plain object', () => ({ type: 'private' })]];
     case 'envelope':
-      return [undef, ['a getter-backed object', (v) => getterBacked(v)], ['a string', () => 'envelope']];
+      return [
+        undef,
+        ['a getter-backed object', (v) => getterBacked(v)],
+        ['a string', () => 'envelope'],
+        // core's JSON parser refuses a lone surrogate anywhere in the text before it reads a field,
+        // so these are `bad_input`, never a length, alphabet or version code (laneB F6, Opus 1)
+        ['a lone surrogate in the nonce', (v) => envelopeWith(v, 'n', `\uD800${'A'.repeat(15)}`), 'bad_input'],
+        ['lone surrogates in the ciphertext', (v) => envelopeWith(v, 'c', '\uD800\uD800'), 'bad_input'],
+        ['a lone surrogate in a wrap pair', (v) => envelopeWith(v, 'w', [['\uDC00', 'A']]), 'bad_input'],
+        ['a lone surrogate in a member name', (v) => envelopeWith(v, '\uDC00', 1), 'bad_input'],
+        ['a lone surrogate beside a newer version', () => ({ $s: 2, x: '\uD800' }), 'bad_input'],
+      ];
   }
 }
 
+/** An envelope with one member replaced, its other members kept. */
+function envelopeWith(valid: unknown, member: string, value: unknown): unknown {
+  return { ...(valid as object), [member]: value };
+}
+
 /** The code a list of handles answers: the list's shape is the boundary's, its members `bad_key`. */
-function codeFor(slot: Slot, valueName: string): string {
+function codeFor(slot: Slot, valueName: string, rowCode?: string): string {
+  if (rowCode) return rowCode;
   if (slot.code) return slot.code;
   if ((slot.kind === 'heldList' || slot.kind === 'swHeldList') && valueName !== 'a copy of the tuple') return 'bad_input';
   return KIND_CODE[slot.kind] ?? 'bad_input';
@@ -719,11 +739,11 @@ describe('every export of the seal modules reads its input through the boundary 
       it(`${module}.${name}: refuses each adversarial argument with the module's code`, async () => {
         const failures: string[] = [];
         for (const slot of entry.slots) {
-          for (const [valueName, make] of table(slot.kind)) {
+          for (const [valueName, make, rowCode] of table(slot.kind)) {
             const args = entry.args();
             setAt(args, slot.path, make(at(args, slot.path)));
             const outcome = await settle(() => fn(...args));
-            const want = codeFor(slot, valueName);
+            const want = codeFor(slot, valueName, rowCode);
             const where = `${JSON.stringify(slot.path)} = ${valueName}`;
             if (outcome.ok) {
               failures.push(`${where}: answered, want ${want}`);

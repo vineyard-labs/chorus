@@ -2266,7 +2266,11 @@ source change, and the complete Rust fixture runner passed.
   and wasm-bindgen's string passing both write U+FFFD for an unpaired surrogate, so a wrap `what`
   of `'\uD800'` collided with `'�'` on the page while the worker refused it. The page's `lpText`
   and every string argument of the layout wrappers now refuse a non-string or a lone surrogate with
-  `bad_input` before anything awaits.
+  `bad_input` before anything awaits. An envelope is the one argument the web takes as a parsed
+  value where core takes JSON text: serde refuses a lone surrogate anywhere in that text before any
+  field is read, so both envelope parsers walk the whole value first (`boundary.ts`'s
+  `wellFormedDeep`) and answer `bad_input` before the version, a length or an alphabet (laneB F6;
+  vectors `f6_envelope_*_lone_surrogate`).
 
 ### 2026-11-22: b2 and b3 integrated into lane E; one nesting limit again
 

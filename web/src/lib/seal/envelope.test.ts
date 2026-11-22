@@ -293,3 +293,29 @@ it("sealMulti clears its content-key copy when a later argument is refused (lane
   expect(copies.some((c) => c.length === 32)).toBe(true);
   for (const copy of copies) expect(copy.every((b) => b === 0)).toBe(true);
 });
+
+describe('a lone surrogate anywhere in an envelope is bad_input, as core refuses its JSON text (laneB F6, Opus 1)', () => {
+  const k = { $s: 1, c: 'AAAAAAAAAAAAAAAAAAAAAA', k: 'AQIDBAUGBwgJCgsMDQ4PEA', n: 'AAAAAAAAAAAAAAAA' };
+  const lone = String.fromCharCode(0xd800);
+  const loneLow = String.fromCharCode(0xdc00);
+  it.each([
+    ['the nonce, which a UTF-16 count measured as 18 bytes (bad_length)', { ...k, n: lone + 'A'.repeat(15) }],
+    ['the nonce, at the right count (bad_base64)', { ...k, n: lone + 'A'.repeat(13) }],
+    ['the ciphertext (bad_base64)', { ...k, c: lone + lone }],
+    ['the kid', { ...k, k: loneLow + 'A'.repeat(21) }],
+    ['a wrap pair, beside k (bad_envelope)', { ...k, w: [[lone, 'A']] }],
+    ['a member name', { ...k, [loneLow]: 1 }],
+    ['a value beside a newer version (newer_version)', { $s: 2, x: lone }],
+    ['a value inside the version (bad_envelope)', { ...k, $s: { x: lone } }],
+    ['a top-level string', lone],
+  ])('%s', (_name, envelope) => {
+    expect(refusal(() => parseEnvelope(envelope))).toBe('bad_input');
+    expect(refusal(() => swParseEnvelope(envelope))).toBe('bad_input');
+  });
+
+  it('keeps a surrogate pair a well-formed character, judged by the field it is in', () => {
+    const pair = '\u{1F600}';
+    expect(refusal(() => parseEnvelope({ ...k, n: pair }))).toBe('bad_length');
+    expect(refusal(() => swParseEnvelope({ ...k, n: pair }))).toBe('bad_length');
+  });
+});
