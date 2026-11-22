@@ -162,6 +162,29 @@ export class Inputs {
     });
   }
 
+  /**
+   * A JSON options object, snapshotted whole: a plain object whose own members are JSON values
+   * (each as `json` takes it). A member whose value is `undefined` is absent, as an optional member
+   * of a TypeScript options object is; anywhere deeper `undefined` is refused, since it is no JSON.
+   */
+  jsonRecord(value: unknown): Record<string, unknown> {
+    return this.#guard(() => {
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) throw this.#fail();
+      const proto = Object.getPrototypeOf(value) as object | null;
+      if (proto !== Object.prototype && proto !== null) throw this.#fail();
+      if (Object.getOwnPropertySymbols(value).length > 0) throw this.#fail();
+      const ancestors = new Set<object>([value]);
+      const out = Object.create(null) as Record<string, unknown>;
+      for (const key of Object.getOwnPropertyNames(value)) {
+        const d = Object.getOwnPropertyDescriptor(value, key);
+        if (!d || !('value' in d) || !d.enumerable) throw this.#fail();
+        if (d.value === undefined) continue;
+        out[this.text(key)] = this.#json(d.value, 1, ancestors);
+      }
+      return out;
+    });
+  }
+
   /** A list's elements, each an own indexed data element read once: no hole, no accessor. */
   list(value: unknown): unknown[] {
     return this.#guard(() => {

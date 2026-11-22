@@ -16,14 +16,19 @@
 // core's arithmetic, and the AD input is checked as the worker's `buildAd` checks it. A string
 // argument must be a primitive string with no lone surrogate (`bad_input`), checked before the core
 // is awaited: wasm-bindgen would write a lone surrogate as U+FFFD.
+//
+// Every argument is read through the seal modules' one boundary (`boundary.ts`, laneB F5): strings
+// with `text`, and a JSON argument (an op, a creating op, a stage 1 record) as the JSON text of its
+// snapshot, never `JSON.stringify` of the caller's value — which turns -0 into 0, a hole or a
+// non-finite number into `null` (a field the planner then skips), drops `undefined`, and throws a
+// raw TypeError on a BigInt or a cycle (Astra 3, Hydrogen 1). A refusal is `bad_input`.
 
 import { loadCore } from '../core';
 import * as wasm from '../core/pkg/chorus_wasm.js';
+import { inputs } from './boundary';
 import { snapshotEnvelope, type EnvelopeCheck } from './envelope';
 import { SealError, toSealError } from './errors';
 import type { SealCode } from './errors';
-import { jsonElements } from './elements';
-import { LONE_SURROGATE } from './opened-json';
 import { isPaddedLen, paddedLen } from './pad';
 
 // Each wrapper computes everything it hands to wasm *before* `call`; a closure that reads the
@@ -55,14 +60,20 @@ function length(n: unknown): number {
 
 /**
  * A string argument passed to the binding as is: a primitive string with no lone surrogate, or
- * `bad_input`, checked before the core is awaited. wasm-bindgen would read a non-string's `length`
- * and characters after that await and write a lone surrogate as U+FFFD, where core and the worker
- * refuse it.
+ * `bad_input`, checked before the core is awaited (the boundary's `text`). wasm-bindgen would read a
+ * non-string's `length` and characters after that await and write a lone surrogate as U+FFFD, where
+ * core and the worker refuse it.
  */
-function text(value: unknown): string {
-  if (typeof value !== 'string' || LONE_SURROGATE.test(value)) throw new SealError('bad_input');
-  return value;
-}
+const text = (value: unknown): string => inputs().text(value);
+
+/** The JSON text of a JSON options object's snapshot (the boundary's `jsonRecord`). */
+const recordText = (value: unknown): string => JSON.stringify(inputs().jsonRecord(value));
+
+/** The JSON text of a JSON value's snapshot (the boundary's `json`). */
+const jsonText = (value: unknown): string => inputs().jsonText(value);
+
+/** A creating op's JSON text, or the empty text for an op that binds its own values. */
+const createdText = (created: unknown): string => (created === undefined || created === null ? '' : recordText(created));
 
 /** A string (one with a lone surrogate reaches core as a JSON escape, which core refuses). */
 function adText(value: unknown): string {
@@ -159,14 +170,14 @@ export async function sealUnpad(paddedB64: string): Promise<string> {
 
 /** The associated data of §3.3, base64url: each bound value taken as its canonical JSON text. */
 export async function sealAd(input: SealAdInput): Promise<string> {
-  const text = JSON.stringify(adInput(input));
-  return call(() => wasm.sealAd(text), json<string>);
+  const ad = JSON.stringify(adInput(inputs().jsonRecord(input) as unknown as SealAdInput));
+  return call(() => wasm.sealAd(ad), json<string>);
 }
 
 /** Parse an envelope (§3.1): its form, key ids and, for `k`, its nonce and ciphertext length. */
 export async function sealEnvelopeCheck(envelope: unknown): Promise<EnvelopeCheck> {
-  const text = JSON.stringify(snapshotEnvelope(envelope));
-  return call(() => wasm.sealEnvelopeCheck(text), json<EnvelopeCheck>);
+  const checked = JSON.stringify(snapshotEnvelope(envelope));
+  return call(() => wasm.sealEnvelopeCheck(checked), json<EnvelopeCheck>);
 }
 
 /** A wrap's associated data (§4.9), base64url. */
@@ -205,9 +216,8 @@ export async function sealShamirSplit(secretB64: string, t: number, n: number, r
 
 /** Shamir's combine over exactly the shares given (§4.9). */
 export async function sealShamirCombine(shares: string[]): Promise<string> {
-  const list = jsonElements(shares);
-  if (!list) throw new SealError('bad_input');
-  const input = JSON.stringify(list.map(text));
+  const i = inputs();
+  const input = JSON.stringify(i.list(shares).map((share) => i.text(share)));
   return call(() => wasm.sealShamirCombine(input), json<string>);
 }
 
@@ -259,7 +269,8 @@ export interface SealOpInput {
 
 /** The sealed paths of one kind, sorted by path (§2.1). */
 export async function sealClasses(kind: string): Promise<SealClassRow[]> {
-  return call(() => wasm.sealClasses(kind), json<SealClassRow[]>);
+  const checked = text(kind);
+  return call(() => wasm.sealClasses(checked), json<SealClassRow[]>);
 }
 
 /** One op's payload, classified (§2.2). */
@@ -271,8 +282,8 @@ export interface SealClassified {
 
 /** One op's payload classified: which paths are sealed and under which rule, and which are plain. */
 export async function sealClassify(op: SealOpInput): Promise<SealClassified> {
-  const text = JSON.stringify(op);
-  return call(() => wasm.sealClassify(text), json<SealClassified>);
+  const opJson = recordText(op);
+  return call(() => wasm.sealClassify(opJson), json<SealClassified>);
 }
 
 /** Where the sealed value at `path` lives (§3.3). */
@@ -285,8 +296,9 @@ export interface SealCoordinates {
 
 /** The coordinates of a sealed value: scope, table, row and path, as its associated data carries them. */
 export async function sealCoordinates(op: SealOpInput, path: string): Promise<SealCoordinates> {
-  const text = JSON.stringify(op);
-  return call(() => wasm.sealCoordinates(text, path), json<SealCoordinates>);
+  const opJson = recordText(op);
+  const at = text(path);
+  return call(() => wasm.sealCoordinates(opJson, at), json<SealCoordinates>);
 }
 
 /**
@@ -309,9 +321,10 @@ export async function sealBound(
   path: string,
   created?: SealCreatedOp | null,
 ): Promise<[string, BoundValue][]> {
-  const opJson = JSON.stringify(op);
-  const createdJson = created === undefined || created === null ? '' : JSON.stringify(created);
-  return call(() => wasm.sealBound(opJson, path, createdJson), json<[string, BoundValue][]>);
+  const opJson = recordText(op);
+  const at = text(path);
+  const createdJson = createdText(created);
+  return call(() => wasm.sealBound(opJson, at, createdJson), json<[string, BoundValue][]>);
 }
 
 /** One slot of an op's seal plan (§3.3): what to seal at `path`, its AD and its canonical text. */
@@ -330,21 +343,23 @@ export interface SealOpSlot {
  * payload}` an edit requires; absent or `null` for an op that binds its own values.
  */
 export async function sealOpPlan(op: unknown, created?: SealCreatedOp | null): Promise<SealOpSlot[]> {
-  const opJson = JSON.stringify(op);
-  const createdJson = created === undefined || created === null ? '' : JSON.stringify(created);
+  // the op's own JSON text is its snapshot's: a -0, a hole or a non-finite number is bad_input here,
+  // as core answers for the text, never a different value planned in its place (Astra 3)
+  const opJson = recordText(op);
+  const createdJson = createdText(created);
   return call(() => wasm.sealOpPlan(opJson, createdJson), json<SealOpSlot[]>);
 }
 
 /** The op with each envelope put back at its planned path; the slots must be exactly the plan's. */
 export async function sealOpFinish(op: unknown, slots: { path: string; envelope: unknown }[]): Promise<unknown> {
-  const opJson = JSON.stringify(op);
-  const slotsJson = JSON.stringify(slots);
+  const opJson = recordText(op);
+  const slotsJson = jsonText(slots);
   return call(() => wasm.sealOpFinish(opJson, slotsJson), json<unknown>);
 }
 
 /** The server's keyless view of a sealed op (§8.2): `{ok, failures: [[path, code], …]}`. */
 export async function sealOpCheck(op: unknown): Promise<{ ok: boolean; failures: [string, string][] }> {
-  const opJson = JSON.stringify(op);
+  const opJson = recordText(op);
   return call(() => wasm.sealOpCheck(opJson), json<{ ok: boolean; failures: [string, string][] }>);
 }
 
@@ -356,8 +371,8 @@ export async function sealOpCheck(op: unknown): Promise<{ ok: boolean; failures:
 
 /** A root's one statement, base64url (§4.9). */
 export async function sealRootFields(input: Record<string, unknown>): Promise<string> {
-  const text = JSON.stringify(input);
-  return call(() => wasm.sealRootFields(text), json<string>);
+  const fields = recordText(input);
+  return call(() => wasm.sealRootFields(fields), json<string>);
 }
 
 /** The statement a `link` tag covers (§4.9), base64url. */
@@ -366,14 +381,14 @@ export async function sealLinkedStatement(input: {
   device_id: string;
   seal_spki: string;
 }): Promise<string> {
-  const text = JSON.stringify(input);
-  return call(() => wasm.sealLinkedStatement(text), json<string>);
+  const fields = recordText(input);
+  return call(() => wasm.sealLinkedStatement(fields), json<string>);
 }
 
 /** The text `seal_sig` signs (§4.1). */
 export async function sealSealSigInput(input: { device_id: string; seal_spki: string }): Promise<string> {
-  const text = JSON.stringify(input);
-  return call(() => wasm.sealSealSigInput(text), json<string>);
+  const fields = recordText(input);
+  return call(() => wasm.sealSealSigInput(fields), json<string>);
 }
 
 /** The recovery secret of §4.9, base64url. */
@@ -383,8 +398,8 @@ export async function sealRecoverySecret(input: {
   sign_spki: string;
   private_pkcs8: string;
 }): Promise<string> {
-  const text = JSON.stringify(input);
-  return call(() => wasm.sealRecoverySecret(text), json<string>);
+  const fields = recordText(input);
+  return call(() => wasm.sealRecoverySecret(fields), json<string>);
 }
 
 /** A recovery secret back to its four parts (§4.9). */
@@ -396,22 +411,24 @@ export interface RecoverySecretParts {
 }
 
 export async function sealRecoverySecretDecode(secretB64: string): Promise<RecoverySecretParts> {
-  return call(() => wasm.sealRecoverySecretDecode(secretB64), json<RecoverySecretParts>);
+  const secret = text(secretB64);
+  return call(() => wasm.sealRecoverySecretDecode(secret), json<RecoverySecretParts>);
 }
 
 /** The comparison code's 10 secret bytes as a person reads them (§4.9). */
 export async function sealApproveCode(input: { a: string }): Promise<string> {
-  const text = JSON.stringify(input);
-  return call(() => wasm.sealApproveCode(text), json<string>);
+  const fields = recordText(input);
+  return call(() => wasm.sealApproveCode(fields), json<string>);
 }
 
 /** A typed comparison code back to its 10 bytes (§4.9). */
 export async function sealApproveCodeDecode(typed: string): Promise<string> {
-  return call(() => wasm.sealApproveCodeDecode(typed), json<string>);
+  const code = text(typed);
+  return call(() => wasm.sealApproveCodeDecode(code), json<string>);
 }
 
 /** A pinned signing key's fingerprint, 12 groups of five digits (§4.7). */
 export async function sealFingerprint(input: { account: string; sign_spki: string }): Promise<string[]> {
-  const text = JSON.stringify(input);
-  return call(() => wasm.sealFingerprint(text), json<string[]>);
+  const fields = recordText(input);
+  return call(() => wasm.sealFingerprint(fields), json<string[]>);
 }

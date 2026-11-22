@@ -15,9 +15,12 @@ import { paddedLen } from './pad';
 import {
   sealFilePlan, sealIsPaddedLen, sealPaddedLen, sealShamirSplit, sealSigStatement as publicSigStatement,
 } from './index';
+import * as wasm from '../core/pkg/chorus_wasm.js';
 import {
+  sealBound,
   sealFingerprint,
   sealLinkedStatement,
+  sealOpPlan,
   sealMacStatement,
   sealRecoverySecret,
   sealRecoverySecretDecode,
@@ -159,3 +162,51 @@ describe('the exported wrappers snapshot their input before the first await', ()
     expect(await pending).toEqual(want);
   });
 });
+
+describe('a JSON argument reaches core as the value that was passed (laneB F5, Astra 3)', () => {
+  // `JSON.stringify` wrote -0 as 0, a hole and a non-finite number as `null` (a field the planner
+  // skips), and dropped `undefined`: core then planned a slot for other bytes than the caller's
+  const fixture = JSON.parse(
+    readFileSync(fileURLToPath(new URL('../../../../fixtures/crypto/ops_plan_member.json', import.meta.url)), 'utf8'),
+  ) as { args: string[] };
+  const member = () => JSON.parse(fixture.args[0]) as { payload: Record<string, unknown> };
+
+  it('plans the member fixture as it stands', async () => {
+    expect((await sealOpPlan(member(), null)).length).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['-0 in a sealed list', [-0]],
+    ['a hole in a sealed list', (() => { const a: unknown[] = []; a[1] = 1; return a; })()],
+    ['NaN', NaN],
+    ['Infinity', Infinity],
+    ['undefined inside the payload', [undefined]],
+    ['a BigInt', 1n],
+  ])('refuses %s as bad_input', async (_name, value) => {
+    const op = member();
+    op.payload.description_entities = value;
+    expect(await codeOf(() => sealOpPlan(op, null))).toBe('bad_input');
+  });
+
+  it('refuses -0 at the binding itself, given the JSON text a caller would mean', async () => {
+    const text = fixture.args[0].replace('"description_entities":[]', '"description_entities":[-0]');
+    expect(text).toContain('[-0]');
+    let code: string | undefined;
+    try {
+      wasm.sealOpPlan(text, '');
+    } catch (e) {
+      code = (e as Error).message;
+    }
+    expect(code).toBe('bad_input');
+  });
+
+  it('refuses a non-finite or -0 field of a stage 1 record and a creating op', async () => {
+    expect(await codeOf(() => sealRootFields({ ...rootFixture(), epoch: NaN }))).toBe('bad_input');
+    expect(await codeOf(() => sealBound(member() as never, 'description', { account_id: 'acc', payload: { x: -0 } }))).toBe('bad_input');
+  });
+});
+
+function rootFixture(): Record<string, unknown> {
+  const text = readFileSync(fileURLToPath(new URL('../../../../fixtures/crypto/root_fields.json', import.meta.url)), 'utf8');
+  return JSON.parse((JSON.parse(text) as { args: string[] }).args[0]) as Record<string, unknown>;
+}
