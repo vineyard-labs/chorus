@@ -293,47 +293,9 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     if let Some(elsewhere) = foreign_space(conn, o, space)? {
         return Ok(Some(WriteDenial::forbidden(format!("that {elsewhere} is in another space"))));
     }
-    // A distinct-op-id `message.send` / `message.forward` targeting an already-projected message
-    // is always refused (D3 r8 / Opus 4 & Hydrogen 1): exact op-id retries are already answered
-    // idempotently at `ingest.rs`, so rejecting distinct repeats prevents silent channel/visibility
-    // divergence and private-aside leaks in sync and notifications.
-    if matches!(o.kind.as_str(), "message.send" | "message.forward")
-        && let Some(id) = message_target(o)
-        && let Some((stored_channel, _)) = message_channel(conn, id)?
-    {
-        if let Some(claimed) = str_of(&o.payload, "channel_id")
-            && claimed != stored_channel
-        {
-            return Ok(Some(WriteDenial::forbidden("a message's channel cannot be changed")));
-        }
-        return Ok(Some(WriteDenial::forbidden("that message already exists")));
-    }
-    // Only a message's author edits it, whoever they are to the space: `manage` moderates
-    // (delete, restore, pin), it doesn't put words in someone else's mouth (D-073).
-    // An edit that arrives before its `message.send` cannot have ownership, read-only, or speaker
-    // policy checked yet, so members/owners get a retryable `unknown_parent` hold (D3 r7 Group C).
-    if o.kind == "message.edit"
-        && let Some(id) = message_target(o)
-    {
-        match message_channel(conn, id)? {
-            Some((_, Some(sender))) if sender != author => {
-                return Ok(Some(WriteDenial::forbidden("only its author can edit a message")));
-            }
-            Some(_) => {}
-            None => {
-                let is_space_member = owner == author || role(conn, author, space)?.is_some();
-                return Ok(Some(if is_space_member {
-                    WriteDenial::later("unknown_parent", "that message isn't here yet", 30_000)
-                } else {
-                    WriteDenial::forbidden("no such message")
-                }));
-            }
-        }
-    }
-    // D3 r7 Group E (Hydrogen 4): before disclosing D-271 read-only state, a non-owner must be
-    // allowed to view the target channel whenever its root channel exists (matching the live
-    // permission error text so a closed hidden channel is indistinguishable from a live one). A
-    // guest (not a member of the space) is also refused when no root channel exists.
+    // D3 r7 Group E / D3 r8 Opus 5: check channel `view` BEFORE edit-author, repeat-send /
+    // channel-change / message-owner, and D-271 read-only checks so a hidden channel never leaks
+    // whether a message exists or whether the channel is closed.
     if owner != author
         && let Some(channel) = chat_target(conn, o)?
     {
@@ -355,6 +317,46 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             return Ok(Some(WriteDenial::forbidden(format!(
                 "you don't have the {perm_label} permission in this channel"
             ))));
+        }
+    }
+    // A distinct-op-id `message.send` / `message.forward` targeting an already-projected message
+    // is always refused (D3 r8 / Opus 4 & Hydrogen 1), checked AFTER channel `view` (Opus 5):
+    // exact op-id retries are already answered idempotently at `ingest.rs`.
+    if matches!(o.kind.as_str(), "message.send" | "message.forward")
+        && let Some(id) = message_target(o)
+        && let Some((stored_channel, stored_owner)) = message_channel(conn, id)?
+    {
+        if stored_owner.as_deref().is_some_and(|sender| sender != author) {
+            return Ok(Some(WriteDenial::forbidden("that message belongs to another account")));
+        }
+        if let Some(claimed) = str_of(&o.payload, "channel_id")
+            && claimed != stored_channel
+        {
+            return Ok(Some(WriteDenial::forbidden("a message's channel cannot be changed")));
+        }
+        return Ok(Some(WriteDenial::forbidden("that message already exists")));
+    }
+    // Only a message's author edits it, whoever they are to the space: `manage` moderates
+    // (delete, restore, pin), it doesn't put words in someone else's mouth (D-073).
+    // Checked AFTER channel `view` (Opus 5). An edit that arrives before its `message.send`
+    // cannot have ownership, read-only, or speaker policy checked yet, so members/owners get a
+    // retryable `unknown_parent` hold (D3 r7 Group C).
+    if o.kind == "message.edit"
+        && let Some(id) = message_target(o)
+    {
+        match message_channel(conn, id)? {
+            Some((_, Some(sender))) if sender != author => {
+                return Ok(Some(WriteDenial::forbidden("only its author can edit a message")));
+            }
+            Some(_) => {}
+            None => {
+                let is_space_member = owner == author || role(conn, author, space)?.is_some();
+                return Ok(Some(if is_space_member {
+                    WriteDenial::later("unknown_parent", "that message isn't here yet", 30_000)
+                } else {
+                    WriteDenial::forbidden("no such message")
+                }));
+            }
         }
     }
     // D-271 / D-273: an archived or deleted chat, a deleted space or an erased (purged) thread

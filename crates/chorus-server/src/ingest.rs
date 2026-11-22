@@ -144,8 +144,16 @@ fn accept_op(
     if !preserved && let Some(why) = unproven_blob(conn, &author, &o)? {
         return Ok((AckResult::later(o.id, "blob_pending", why, 30_000), None));
     }
-    // speaking as someone else's member (impersonation in a shared space)
-    if !preserved && let Some(why) = foreign_item(conn, &author, &o)? {
+    // speaking as someone else's member (impersonation in a shared space); for space-scoped
+    // `message.send`/`message.forward` on an existing projected space, `perms::write_decision`
+    // enforces message ownership AFTER checking channel `view` so hidden channels never leak
+    // message existence (D3 r8 / Opus 5).
+    let defer_message_owner = o.scope.starts_with("space:")
+        && matches!(o.kind.as_str(), "message.send" | "message.forward")
+        && conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM space WHERE id = ?1)")?
+            .query_row([o.scope.strip_prefix("space:").unwrap_or_default()], |r| r.get::<_, bool>(0))?;
+    if !preserved && !defer_message_owner && let Some(why) = foreign_item(conn, &author, &o)? {
         return Ok((AckResult::err(o.id, "forbidden", why, false), None));
     }
     if let Some(why) = foreign_speaker(conn, &author, &o)? {

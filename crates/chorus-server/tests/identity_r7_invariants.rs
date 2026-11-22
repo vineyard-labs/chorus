@@ -1427,6 +1427,78 @@ fn group_e_refusal_order_matrix() {
     assert_eq!((bcode.as_str(), bmsg.as_str()), (READ_ONLY, "The message this thread belongs to was deleted"));
 }
 
+/// Opus 5: `"only its author can edit a message"`, `"a message's channel cannot be changed"`, and
+/// `"that message belongs to another account"` / `"that message already exists"` MUST come AFTER
+/// the channel `view` check so a non-viewer cannot use a known message id as an existence oracle.
+#[test]
+fn refusal_order_checks_view_before_edit_author_and_repeat_send() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let kai = w.member(&alice, "Kai");
+    let pat = w.member(&bob, "Pat");
+    let space = w.space(&alice, "shared", "Shared");
+    let scope = format!("space:{space}");
+    w.join(&alice, &space, &bob);
+    let open = w.channel(&alice, &space, "text", "open", json!({}));
+    let secret = w.channel(&alice, &space, "text", "secret", json!({}));
+
+    let alice_secret = w.say(&alice, &space, &secret, &[&kai], "alice in secret");
+    let bob_secret = w.say(&bob, &space, &secret, &[&pat], "bob before losing view");
+    // Now deny `view` on `#secret` to Bob.
+    w.op(
+        &alice,
+        "channel.set_permission",
+        &scope,
+        &secret,
+        json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["view"]}),
+    );
+
+    // 1. Bob editing Alice's message in hidden `#secret` must get channel view denial, NOT author oracle.
+    let (ecode, emsg) = w.refusal(
+        &bob,
+        "message.edit",
+        &scope,
+        &alice_secret,
+        json!({"message_id": alice_secret, "text": "probe", "entities": []}),
+    );
+    assert_eq!(ecode, "forbidden");
+    assert_eq!(
+        emsg, "you don't have the view permission in this channel",
+        "hidden edit must not leak 'only its author can edit': got {emsg:?}"
+    );
+
+    // 2. Bob sending repeat `message.send` with Alice's hidden message id naming `#open` must get
+    //    channel permission denial, NOT "belongs to another account" / "channel cannot be changed".
+    let (scode1, smsg1) = w.refusal(
+        &bob,
+        "message.send",
+        &scope,
+        &alice_secret,
+        json!({"channel_id": open, "authors": [pat], "text": "probe", "entities": []}),
+    );
+    assert_eq!(scode1, "forbidden");
+    assert_eq!(
+        smsg1, "you don't have the send permission in this channel",
+        "hidden foreign repeat send must not leak existence: got {smsg1:?}"
+    );
+
+    // 3. Bob sending repeat `message.send` with his own hidden message id naming `#open` must get
+    //    channel permission denial, NOT "channel cannot be changed" / "already exists".
+    let (scode2, smsg2) = w.refusal(
+        &bob,
+        "message.send",
+        &scope,
+        &bob_secret,
+        json!({"channel_id": open, "authors": [pat], "text": "probe", "entities": []}),
+    );
+    assert_eq!(scode2, "forbidden");
+    assert_eq!(
+        smsg2, "you don't have the send permission in this channel",
+        "hidden own repeat send must not leak channel-change oracle: got {smsg2:?}"
+    );
+}
+
 /// Group F: (1) per owner decision D-273 (2026-11-22), a soft-deleted thread parent (`message.delete`
 /// setting `deleted_at`) leaves its threads OPEN across `read_only`, `identity_load`, notifications,
 /// and `search_view`, while physical erasure closes them (`chat_read_only` / `Kept::Closed` /
