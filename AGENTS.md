@@ -27,7 +27,7 @@ of usage. Everything the next agent needs must therefore be **in the repo**, not
 | `docs/HOME.md` | Chorus Home: one-click install on a home PC, home-wifi transport (D-071) |
 | `docs/ENCRYPTION.md` | Encryption on the devices (track E, R10): threat model, plain and sealed fields, envelope, key tree and epochs, flows, sealing old history in place (D-170 to D-179) |
 | `docs/IDENTITY.md` | The identity model (track I, R01–R06 with R08, R09): the resolver in `chorus_core::identity`, its consumers, remap and lineage, relations with effects, subsystems, blends, layers and locks, held changes, view conditions, the version gate (D-180 to D-195) |
-| `docs/ACCESS.md` | The access model: `can(subject, action, object, at)`, the ordered gates, the reference evaluator in core, the effective-access table, the differential test (D-445 to D-452) |
+| `docs/ACCESS.md` | The access model: `can(subject, action, object, now)`, the nine ordered gates, the reference evaluator in core, the one `access/` module, the differential test (D-445 to D-454) |
 | `spec/` | PSDS, the open data format for plural systems (draft); its own decisions live in `spec/DESIGN_NOTES.md` |
 
 If two docs disagree: DECISIONS > DATA_MODEL/SYNC (for data) > SPEC > the rest. Fix the loser in the
