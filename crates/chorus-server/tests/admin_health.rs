@@ -42,7 +42,12 @@ async fn health_requires_admin_session_and_reports_live_counts() {
     let snapshot = cfg.backup_dir().join("chorus-test");
     std::fs::create_dir_all(&snapshot).unwrap();
     std::fs::write(snapshot.join("chorus.db"), b"db!").unwrap();
-    std::fs::write(snapshot.join("manifest.json"), r#"{"created_at_ms":1234,"blobs":[{"size":10}]}"#).unwrap();
+    // A manifest as `backup` writes it: health reads it with the restore's bounded reader.
+    let manifest = serde_json::json!({
+        "format": 1, "created_at_ms": 1234, "database_sha256": "0".repeat(64),
+        "blobs": [{"hash": "a".repeat(64), "size": 10}],
+    });
+    std::fs::write(snapshot.join("manifest.json"), manifest.to_string()).unwrap();
 
     let ntfy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     cfg.push.ntfy_url = Some(format!("http://{}", ntfy_listener.local_addr().unwrap()));

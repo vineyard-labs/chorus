@@ -625,7 +625,8 @@ fn day_number(date: &str) -> Option<i64> {
     Some(era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468)
 }
 
-fn snapshots(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+/// The snapshot directories in `root`, newest first (their names start with the local stamp).
+pub(crate) fn snapshots(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     if !root.exists() {
         return Ok(Vec::new());
     }

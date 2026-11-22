@@ -8,30 +8,21 @@ use serde_json::{Value, json};
 
 use crate::{config::Config, db};
 
+/// The newest local snapshot whose manifest reads within the restore's bounds (the same reader,
+/// so an oversized manifest is refused by its length and never read whole) and whose size total
+/// does not overflow. A snapshot that fails either is skipped, so it cannot hide the others.
 fn latest_backup(cfg: &Config) -> anyhow::Result<Option<Value>> {
-    let root = cfg.backup_dir();
-    if !root.exists() {
-        return Ok(None);
-    }
-    let mut latest: Option<(i64, Value)> = None;
-    for entry in fs::read_dir(root)? {
-        let path = entry?.path();
-        if !path.is_dir() || !path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("chorus-")) {
+    // Snapshot names start with their local stamp, so the listing is newest first.
+    for path in crate::backup::snapshots(&cfg.backup_dir())? {
+        let Ok(bounded) = crate::backup::read_bounded_manifest(&path) else { continue };
+        let Ok(database) = fs::symlink_metadata(path.join("chorus.db")) else { continue };
+        let blobs = &bounded.manifest.blobs;
+        let Some(size) = blobs.iter().try_fold(database.len(), |total, blob| total.checked_add(blob.size)) else {
             continue;
-        }
-        let Ok(bytes) = fs::read(path.join("manifest.json")) else { continue };
-        let Ok(manifest) = serde_json::from_slice::<Value>(&bytes) else { continue };
-        let Some(at) = manifest["created_at_ms"].as_i64() else { continue };
-        let Ok(database) = fs::metadata(path.join("chorus.db")) else { continue };
-        let db_bytes = database.len();
-        let blob_bytes: u64 =
-            manifest["blobs"].as_array().into_iter().flatten().filter_map(|item| item["size"].as_u64()).sum();
-        let value = json!({"at": at, "size_bytes": db_bytes + blob_bytes});
-        if latest.as_ref().is_none_or(|(old, _)| at > *old) {
-            latest = Some((at, value));
-        }
+        };
+        return Ok(Some(json!({"at": bounded.manifest.created_at_ms, "size_bytes": size})));
     }
-    Ok(latest.map(|(_, value)| value))
+    Ok(None)
 }
 
 /// The restore window (SYNC.md §7.3, D-067): open until it's closed or times out, and which
@@ -91,10 +82,13 @@ pub async fn snapshot_disk(cfg: &Config) -> anyhow::Result<Value> {
     let db_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
     let wal_bytes = fs::metadata(db_path.with_extension("db-wal")).map(|m| m.len()).unwrap_or(0);
     let offsite = crate::offsite::health(cfg).await;
+    // Manifest reads are file work: off the async worker, which serves every other request.
+    let for_scan = cfg.clone();
+    let last_backup = tokio::task::spawn_blocking(move || latest_backup(&for_scan)).await??;
     Ok(json!({
         "db_bytes": db_bytes,
         "wal_bytes": wal_bytes,
-        "last_backup": latest_backup(cfg)?,
+        "last_backup": last_backup,
         "ntfy_configured": cfg.push.ntfy_url.is_some(),
         "process_rss_bytes": crate::metrics::resident_bytes(),
         "disk_free_bytes": crate::export_job::free_space(&cfg.server.data_dir),
@@ -110,4 +104,49 @@ pub async fn snapshot(conn: &Connection, cfg: &Config, connected_devices: usize)
         value[key] = part;
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(root: &std::path::Path, name: &str, manifest: &[u8]) {
+        let dir = root.join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("chorus.db"), b"db").unwrap();
+        fs::write(dir.join("manifest.json"), manifest).unwrap();
+    }
+
+    /// The health answer reads local manifests with the restore's bounds: an oversized manifest is
+    /// skipped without being read whole, a corrupt size total cannot overflow, and the newest good
+    /// snapshot is still reported (Astra R8-11).
+    #[tokio::test]
+    async fn health_skips_an_oversized_or_overflowing_manifest_and_reports_the_good_one() {
+        let target =
+            std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::private_fs::Tree(target.join(format!("health-backups-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = root.0.join("data");
+        cfg.backup.dir = Some(root.0.join("backups"));
+        let backups = cfg.backup_dir();
+        fs::create_dir_all(&backups).unwrap();
+        let digest = "0".repeat(64);
+        let good = json!({"format": 1, "created_at_ms": 1000, "database_sha256": digest, "blobs": [{"hash": "a".repeat(64), "size": 5}]});
+        snapshot(&backups, "chorus-20260101-040000-00000001", &serde_json::to_vec(&good).unwrap());
+        let overflow = json!({"format": 1, "created_at_ms": 3000, "database_sha256": digest, "blobs": [
+            {"hash": "b".repeat(64), "size": u64::MAX}, {"hash": "c".repeat(64), "size": u64::MAX}
+        ]});
+        snapshot(&backups, "chorus-20260102-040000-00000001", &serde_json::to_vec(&overflow).unwrap());
+        snapshot(&backups, "chorus-20260103-040000-00000001", b"{}");
+        let oversized =
+            std::fs::File::create(backups.join("chorus-20260103-040000-00000001").join("manifest.json")).unwrap();
+        oversized.set_len(crate::backup::MAX_INNER_MANIFEST_BYTES + 1).unwrap();
+        drop(oversized);
+
+        let started = std::time::Instant::now();
+        let disk = snapshot_disk(&cfg).await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert_eq!(disk["last_backup"], json!({"at": 1000, "size_bytes": 7}));
+    }
 }
