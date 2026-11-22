@@ -341,7 +341,7 @@ fn group_b_ancestor_walk_matrix() {
 
         // M3 in T3 mentions Bob and carries a poll so notifications & polls are exercised too.
         let m3_id = w.id();
-        let m3_text = format!("@bob deep check");
+        let m3_text = "@bob deep check";
         let m3_op = w.op(
             &alice,
             "message.send",

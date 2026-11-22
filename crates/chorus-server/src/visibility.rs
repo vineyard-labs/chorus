@@ -83,6 +83,7 @@ pub fn history_sql(account: &str, m: &str) -> String {
 /// 2. If `channel` is a thread, EVERY ancestor hop up to the root stays in the same space, has no
 ///    cycle, has a live parent message row, and satisfies BOTH message audience (own or public;
 ///    when `token_own_only` is `Some(flag)` and `flag != 0`, own only) AND join history (D-133).
+///
 /// Non-thread channels skip the CTE completely.
 pub(crate) fn visible_channel_expr_sql(account: &str, channel: &str, token_own_only: Option<&str>) -> String {
     let audience = match token_own_only {
