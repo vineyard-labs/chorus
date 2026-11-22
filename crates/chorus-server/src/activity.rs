@@ -501,12 +501,7 @@ fn poll_nudge(conn: &Connection, o: &Op, author: &str, now: i64) -> anyhow::Resu
             names.push(name_of(conn, member)?.unwrap_or_else(|| "Someone".into()));
         }
     }
-    let whom = match names.as_slice() {
-        [] => return Ok(()),
-        [one] => one.clone(),
-        [a, b] => format!("{a} and {b}"),
-        [a, rest @ ..] => format!("{a} and {} others", rest.len()),
-    };
+    let Some(whom) = format_whom(&names) else { return Ok(()) };
     let by = o.payload.get("by_member_id").and_then(Value::as_str);
     let who = by.map(|m| name_of(conn, m)).transpose()?.flatten().unwrap_or_else(|| "Someone".into());
     let card = by.map(|m| author_card(conn, m)).transpose()?.unwrap_or_default();
@@ -1028,8 +1023,10 @@ fn queue(
             }
         }
         // D-098: title the chat for its first kept member. Pick an eligible member for an
-        // inline reply, since the kept set and speaker list can differ.
+        // inline reply, since the kept set and speaker list can differ. Keep the base title so
+        // `process_due` can refresh the title if kept membership changes before delivery.
         if let Some(kept) = kept {
+            payload["_base_title"] = json!(title);
             let name = name_of(conn, kept.first())?.unwrap_or_else(|| "Someone".into());
             payload["title"] = json!(format!("{title} · for {name}"));
             if let Some(member) = kept.as_slice().iter().find(|id| policy.speakers.allows(Some(id))) {
@@ -1052,19 +1049,123 @@ fn queue(
     Ok(())
 }
 
+fn format_whom(names: &[String]) -> Option<String> {
+    match names {
+        [] => None,
+        [one] => Some(one.clone()),
+        [a, b] => Some(format!("{a} and {b}")),
+        [a, rest @ ..] => Some(format!("{a} and {} others", rest.len())),
+    }
+}
+
+/// Delivery-time access check for any notification whose payload names a source message, channel,
+/// or post (D3 r7 Group D / Astra 2): verifies the source still exists undeleted in an undeleted
+/// channel and space, the recipient still holds `scope_access`, and the full Group B recursive
+/// ancestor walk (`view` on root + audience + join history at every ancestor) still admits it.
+fn source_accessible_for_delivery(conn: &Connection, recipient: &str, p: &Value) -> anyhow::Result<bool> {
+    if let Some(message) = p.get("message_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        let sql = format!(
+            "SELECT EXISTS (
+                SELECT 1 FROM message m
+                JOIN channel c ON c.id = m.channel_id
+                JOIN space s ON s.id = c.space_id
+                WHERE m.id = ?1
+                  AND m.deleted_at IS NULL
+                  AND c.deleted_at IS NULL
+                  AND s.deleted_at IS NULL
+                  AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?2 AND sa.scope = 'space:' || s.id)
+                  AND ((m.account_id = ?2 AND {chan_vis}) OR {msg_vis})
+             )",
+            chan_vis = crate::visibility::visible_channel_expr_sql("?2", "m.channel_id", None),
+            msg_vis = crate::visibility::visible_message_sql("?2"),
+        );
+        return Ok(conn.prepare_cached(&sql)?.query_row(params![message, recipient], |r| r.get::<_, bool>(0))?);
+    }
+    if let Some(channel) = p.get("channel_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        let sql = format!(
+            "SELECT EXISTS (
+                SELECT 1 FROM channel c
+                JOIN space s ON s.id = c.space_id
+                WHERE c.id = ?1
+                  AND c.deleted_at IS NULL
+                  AND s.deleted_at IS NULL
+                  AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?2 AND sa.scope = 'space:' || s.id)
+                  AND {chan_vis}
+             )",
+            chan_vis = crate::visibility::visible_channel_sql("?2"),
+        );
+        return Ok(conn.prepare_cached(&sql)?.query_row(params![channel, recipient], |r| r.get::<_, bool>(0))?);
+    }
+    if let Some(post) = p.get("post_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return crate::post_alerts::post_readable(conn, recipient, post);
+    }
+    Ok(true)
+}
+
+/// Re-evaluate a queued `poll_nudge` in a kept chat at delivery time (D3 r7 Group D / Astra 7):
+/// filters the original nudge op's `member_ids` against the chat's current `Kept::Members` and
+/// current mention rules/votes. Returns `Ok(false)` when nobody remains eligible (caller cancels);
+/// otherwise refreshes `p["title"]` and returns `Ok(true)`.
+fn refresh_kept_poll_nudge(
+    conn: &Connection,
+    recipient: &str,
+    channel: &str,
+    source_op_id: Option<&str>,
+    kept: &[String],
+    now: i64,
+    p: &mut Value,
+) -> anyhow::Result<bool> {
+    let Some(op_id) = source_op_id.filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    let Some(op) = crate::oplog::by_id(conn, op_id)? else {
+        return Ok(false);
+    };
+    let poll = p.get("message_id").and_then(Value::as_str).or_else(|| op.entity()).unwrap_or_default();
+    let front = fronting(conn, recipient, channel, now)?;
+    let mut voted = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM poll_vote WHERE poll_id = ?1 AND account_id = ?2 AND member_id = ?3
+           AND json_array_length(choices) > 0)",
+    )?;
+    let mut names = Vec::new();
+    for member in op.payload.get("member_ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+    {
+        if !kept.iter().any(|m| m == member) {
+            continue;
+        }
+        let rings = match member_rule(conn, recipient, member, "mentions")?.as_str() {
+            "always" => true,
+            "fronting" => front.iter().any(|f| f == member),
+            _ => false,
+        };
+        if rings && !voted.query_row(params![poll, recipient, member], |r| r.get::<_, bool>(0))? {
+            names.push(name_of(conn, member)?.unwrap_or_else(|| "Someone".into()));
+        }
+    }
+    let Some(whom) = format_whom(&names) else {
+        return Ok(false);
+    };
+    let by = op.payload.get("by_member_id").and_then(Value::as_str);
+    let who = by.map(|m| name_of(conn, m)).transpose()?.flatten().unwrap_or_else(|| "Someone".into());
+    p["title"] = json!(format!("{who} nudged {whom}"));
+    Ok(true)
+}
+
 /// Deliver due activity notifications; returns the pushes to send after the lock is released.
 pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outbound>> {
     let mut st = conn.prepare_cached(
-        "SELECT id, recipient_account_id, payload, kind FROM notification
+        "SELECT id, recipient_account_id, payload, kind, source_op_id FROM notification
          WHERE kind IN ('mention', 'dm', 'reply', 'message', 'member_dm', 'own_switch', 'post', 'post_reply', 'poll_nudge', 'alert_request', 'alert_accepted', 'handover')
            AND delivered_at IS NULL AND cancelled_at IS NULL AND due_at <= ?1
          ORDER BY due_at, id LIMIT 500",
     )?;
-    let rows: Vec<(String, String, String, String)> =
-        st.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
+    let rows: Vec<(String, String, String, String, Option<String>)> = st
+        .query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        .collect::<Result<_, _>>()?;
     let mut pushes = Vec::new();
-    for (id, recipient, payload, kind) in rows {
+    for (id, recipient, payload, kind, source_op_id) in rows {
         let mut p: Value = serde_json::from_str(&payload).unwrap_or(json!({}));
+        let mut payload_changed = false;
         // a post alert or reply ping waits up to an hour (D-127): only if the post can still be
         // read by its recipient then (D-106, D-147)
         if matches!(kind.as_str(), "post" | "post_reply")
@@ -1073,15 +1174,90 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
             conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
             continue;
         }
-        // A chat notification carries the message's words. The chat may have closed since it was
-        // queued (archived, deleted, or hidden by an exclusion whose member is now here: D-264), so
-        // the policy is asked again now and a closed chat's row is cancelled, never delivered
-        // (D3 r5 Astra 5).
-        if let Some(channel) = p.get("channel_id").and_then(Value::as_str).filter(|c| !c.is_empty())
-            && matches!(crate::perms::kept_answer(conn, &recipient, channel)?, Kept::Closed)
+        // Recheck full current access to the source message/channel/post at delivery (D3 r7 Group
+        // D / Astra 2): covers revoked root-channel `view`, hidden/pre-join ancestors, deleted
+        // source messages/channels/spaces, and lost scope access.
+        if matches!(
+            kind.as_str(),
+            "mention" | "dm" | "reply" | "message" | "member_dm" | "poll_nudge" | "handover"
+        ) && !source_accessible_for_delivery(conn, &recipient, &p)?
         {
             conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
             continue;
+        }
+        // Recheck the chat's current `ChatPolicy` at delivery (D3 r5 Astra 5, D3 r7 Group D /
+        // Astra 7): cancel closed/excluded chats, re-filter `poll_nudge` targets against current
+        // `Kept::Members`, and refresh/cancel kept-chat `title` and `reply_as`.
+        if let Some(channel) = p.get("channel_id").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_string)
+        {
+            let policy = crate::identity_load::chat_policy(conn, &recipient, now, &channel)?;
+            match policy.kept {
+                Kept::Closed => {
+                    conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
+                    continue;
+                }
+                Kept::Members(kept) => {
+                    if kind == "poll_nudge" {
+                        if !refresh_kept_poll_nudge(
+                            conn,
+                            &recipient,
+                            &channel,
+                            source_op_id.as_deref(),
+                            kept.as_slice(),
+                            now,
+                            &mut p,
+                        )? {
+                            conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
+                            continue;
+                        }
+                        payload_changed = true;
+                    } else if matches!(kind.as_str(), "mention" | "dm" | "reply" | "message" | "member_dm") {
+                        let front = fronting(conn, &recipient, &channel, now)?;
+                        let mut wanted = false;
+                        for m in kept.as_slice() {
+                            wanted |= match member_rule(conn, &recipient, m, "dms")?.as_str() {
+                                "always" => true,
+                                "fronting" => front.iter().any(|f| f == m),
+                                _ => false,
+                            };
+                        }
+                        if !wanted || !kind_wanted(conn, &recipient, "member_dm")? {
+                            conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
+                            continue;
+                        }
+                        let base_title = p
+                            .get("_base_title")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                let cur = p.get("title").and_then(Value::as_str).unwrap_or("");
+                                cur.rsplit_once(" · for ").map_or(cur, |(base, _)| base).to_string()
+                            });
+                        let name = name_of(conn, kept.first())?.unwrap_or_else(|| "Someone".into());
+                        p["title"] = json!(format!("{base_title} · for {name}"));
+                        if let Some(member) = kept.as_slice().iter().find(|m| policy.speakers.allows(Some(m))) {
+                            p["reply_as"] = json!(member);
+                        } else if let Some(obj) = p.as_object_mut() {
+                            obj.remove("reply_as");
+                        }
+                        payload_changed = true;
+                    }
+                }
+                Kept::Open => {
+                    if let Some(base) = p.get("_base_title").and_then(Value::as_str).map(str::to_string) {
+                        p["title"] = json!(base);
+                        payload_changed = true;
+                    }
+                    if let Some(reply_as) = p.get("reply_as").and_then(Value::as_str)
+                        && !policy.speakers.allows(Some(reply_as))
+                    {
+                        if let Some(obj) = p.as_object_mut() {
+                            obj.remove("reply_as");
+                        }
+                        payload_changed = true;
+                    }
+                }
+            }
         }
         if p.get("t").and_then(Value::as_str) == Some("own_switch") {
             let Some((title, text)) = own_switch_text(conn, &recipient, &p)? else {
@@ -1090,6 +1266,14 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
             };
             p["title"] = json!(title);
             p["text"] = json!(text);
+            payload_changed = true;
+        }
+        if let Some(obj) = p.as_object_mut()
+            && obj.remove("_base_title").is_some()
+        {
+            payload_changed = true;
+        }
+        if payload_changed {
             conn.execute(
                 "UPDATE notification SET payload = ?2 WHERE id = ?1",
                 params![id, serde_json::to_string(&p)?],

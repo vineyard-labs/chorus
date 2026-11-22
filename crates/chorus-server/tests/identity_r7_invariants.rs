@@ -10,7 +10,7 @@ use chorus_core::id::new_id;
 use chorus_core::op::Op;
 use chorus_core::sync::Digest;
 use chorus_core::time::{ClockSample, TimeSource};
-use chorus_server::{api_data::Principal, digests, ingest, messages, oplog, perms, receipts, reconcile, search_view, visibility};
+use chorus_server::{api_data::Principal, digests, ingest, messages, oplog, perms, push, receipts, reconcile, search_view, visibility};
 use common::identity::{NOW, World};
 use serde_json::{Value, json};
 
@@ -823,6 +823,249 @@ fn group_c_folded_speaker_and_repeat_send_matrix() {
             assert_eq!(code3, "forbidden", "repeat {kind} without channel_id in excluded room: {why3}");
             assert!(why3.contains(EXCLUDED), "{why3}");
             assert_eq!(stored_text(&w, &m_excl), "stay clean");
+        }
+    }
+}
+
+/// Group D: at delivery time (`activity::process_due`), EVERY notification kind rechecks full
+/// current access to its source (Group B ancestor walk + `view` + `scope_access` + undeleted +
+/// current `ChatPolicy`), re-filters `poll_nudge` recipients against current `Kept::Members`, and
+/// refreshes/cancels `member_dm` title and `reply_as` when a kept chat changes.
+#[test]
+fn group_d_notification_delivery_recheck_matrix() {
+    use p256::elliptic_curve::sec1::ToSec1Point;
+
+    let attach_push = |w: &World, account: &str, device_id: &str, seed: u8| {
+        w.c.execute(
+            "INSERT INTO device (id, account_id, short_id, name, platform, public_key, created_at)
+             VALUES (?1, ?2, ?3, 'Phone', 'android', 'k', 0)",
+            rusqlite::params![device_id, account, format!("dev{seed:05}")],
+        )
+        .unwrap();
+        let ua = p256::SecretKey::from_slice(&[seed; 32]).unwrap();
+        let reg = push::Registration {
+            endpoint: format!("https://ntfy.example/up{seed}?up=1"),
+            p256dh: push::b64url(ua.public_key().to_sec1_point(false).as_bytes()),
+            auth: push::b64url(&[seed; 16]),
+        };
+        push::register(&w.c, device_id, &reg).unwrap();
+    };
+    let notif_state = |w: &World, account: &str| -> (i64, i64, i64) {
+        let pending: i64 = w.c.query_row(
+            "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND delivered_at IS NULL AND cancelled_at IS NULL",
+            [account],
+            |r| r.get(0),
+        ).unwrap();
+        let delivered: i64 = w.c.query_row(
+            "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND delivered_at IS NOT NULL",
+            [account],
+            |r| r.get(0),
+        ).unwrap();
+        let cancelled: i64 = w.c.query_row(
+            "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND cancelled_at IS NOT NULL",
+            [account],
+            |r| r.get(0),
+        ).unwrap();
+        (pending, delivered, cancelled)
+    };
+
+    // 1. Access revocation between enqueue and delivery across nested threads (Astra 2)
+    for revocation in [
+        "root_view_revoked",
+        "source_message_deleted",
+        "root_channel_archived",
+        "recipient_left_space",
+        "history_denied_for_ancestor",
+    ] {
+        let mut w = World::new();
+        let alice = w.account("system", "alice");
+        let bob = w.account("person", "bob");
+        let carol = w.account("person", "carol");
+        let kai = w.member(&alice, "Kai");
+        attach_push(&w, &bob, "bob-phone", 11);
+        attach_push(&w, &carol, "carol-phone", 12);
+
+        let space = w.space(&alice, "shared", "Shared");
+        let scope = format!("space:{space}");
+        let root = w.channel(&alice, &space, "text", "root", json!({}));
+        let m0 = w.say(&alice, &space, &root, &[&kai], "m0");
+        let t1 = w.channel(&alice, &space, "thread", "t1", json!({"parent_message_id": m0}));
+
+        // Bob and Carol join AFTER m0 (so revoking `history` hides m0 and everything under t1)
+        w.join(&alice, &space, &bob);
+        w.join(&alice, &space, &carol);
+        let m1 = w.say(&alice, &space, &t1, &[&kai], "m1");
+        let t2 = w.channel(&alice, &space, "thread", "t2", json!({"parent_message_id": m1}));
+
+        // Alice mentions both Bob and Carol in T2 -> 1 pending notification each
+        let m2 = w.id();
+        w.op(
+            &alice,
+            "message.send",
+            &scope,
+            &m2,
+            json!({
+                "channel_id": t2,
+                "authors": [kai],
+                "text": "@bob @carol secret body",
+                "entities": [
+                    {"type": "mention", "offset": 0, "length": 4, "target_type": "account", "target_id": bob},
+                    {"type": "mention", "offset": 5, "length": 6, "target_type": "account", "target_id": carol},
+                ],
+            }),
+        );
+        assert_eq!(notif_state(&w, &bob), (1, 0, 0), "{revocation}: queued for Bob");
+        assert_eq!(notif_state(&w, &carol), (1, 0, 0), "{revocation}: queued for Carol");
+
+        // Mutate access between enqueue and delivery
+        let carol_still_gets = match revocation {
+            "root_view_revoked" => {
+                w.op(
+                    &alice,
+                    "channel.set_permission",
+                    &scope,
+                    &root,
+                    json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["view"]}),
+                );
+                true
+            }
+            "source_message_deleted" => {
+                w.op(&alice, "message.delete", &scope, &m2, json!({}));
+                false
+            }
+            "root_channel_archived" => {
+                w.op(&alice, "channel.archive", &scope, &root, json!({}));
+                false
+            }
+            "recipient_left_space" => {
+                w.op(&bob, "space.leave", &scope, &space, json!({"account_id": bob}));
+                true
+            }
+            "history_denied_for_ancestor" => {
+                w.op(
+                    &alice,
+                    "space.set_permission",
+                    &scope,
+                    &space,
+                    json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["history"]}),
+                );
+                true
+            }
+            _ => unreachable!(),
+        };
+
+        let out = w.due();
+        assert_eq!(notif_state(&w, &bob), (0, 0, 1), "{revocation}: Bob's notification must be cancelled");
+        let bob_pushes = out.pushes.iter().filter(|p| p.endpoint.contains("up11")).count();
+        assert_eq!(bob_pushes, 0, "{revocation}: zero pushes for Bob");
+        let carol_pushes = out.pushes.iter().filter(|p| p.endpoint.contains("up12")).count();
+        if carol_still_gets {
+            assert_eq!(notif_state(&w, &carol), (0, 1, 0), "{revocation}: control Carol delivered");
+            assert_eq!(carol_pushes, 1, "{revocation}: control Carol gets 1 push");
+        } else {
+            assert_eq!(notif_state(&w, &carol), (0, 0, 1), "{revocation}: Carol also cancelled");
+            assert_eq!(carol_pushes, 0, "{revocation}: zero pushes for Carol");
+        }
+    }
+
+    // 2. Queued `poll_nudge` after kept chat changes (Astra 7)
+    let poll_def =
+        json!({"question": "Dinner?", "multiple": false, "options": [{"id": "a", "text": "Soup"}, {"id": "b", "text": "Tea"}]});
+    for scenario in ["sole_removed", "partial_narrowed", "unchanged_control"] {
+        let mut w = World::new();
+        let a = w.account("system", "a");
+        let b = w.account("person", "b");
+        attach_push(&w, &a, "a-phone", 21);
+        let (space, _) = common::identity::dm(&mut w, &a, &b);
+        let scope = format!("space:{space}");
+        let kai = w.member(&a, "Kai");
+        let june = w.member(&a, "June");
+        let initial_kept: Vec<&str> = if scenario == "partial_narrowed" { vec![&kai, &june] } else { vec![&kai] };
+        let chat = w.private_channel(&a, &space, "Kept", &initial_kept);
+        let t = w.at();
+        let poll = w.say_at(&a, &space, &chat, &[&kai], "Dinner?", t, json!({"poll": poll_def}));
+
+        let nudged_ids: Vec<&str> = if scenario == "partial_narrowed" { vec![&kai, &june] } else { vec![&kai] };
+        w.op(
+            &a,
+            "poll.nudge",
+            &format!("account:{a}"),
+            &poll,
+            json!({"member_ids": nudged_ids, "by_member_id": kai}),
+        );
+        assert_eq!(notif_state(&w, &a), (1, 0, 0), "{scenario}: nudge queued");
+
+        if scenario != "unchanged_control" {
+            // Re-keep chat to [June] only (removing Kai!) before delivery
+            w.op(&a, "channel.set", &scope, &chat, json!({"member_ids": [june]}));
+        }
+        let out = w.due();
+        let pushes = out.pushes.iter().filter(|p| p.endpoint.contains("up21")).count();
+        match scenario {
+            "sole_removed" => {
+                assert_eq!(notif_state(&w, &a), (0, 0, 1), "sole removed nudge recipient must cancel");
+                assert_eq!(pushes, 0, "zero pushes when sole nudged member removed");
+            }
+            "partial_narrowed" => {
+                assert_eq!(notif_state(&w, &a), (0, 1, 0), "remaining eligible member still delivers");
+                assert_eq!(pushes, 1);
+                let payload: String = w.c.query_row(
+                    "SELECT payload FROM notification WHERE recipient_account_id = ?1 AND kind = 'poll_nudge'",
+                    [&a],
+                    |r| r.get(0),
+                ).unwrap();
+                let v: Value = serde_json::from_str(&payload).unwrap();
+                let title = v["title"].as_str().unwrap_or("");
+                assert!(title.contains("June") && !title.ends_with("Kai") && !title.contains("Kai and June"),
+                    "narrowed nudge title must drop removed Kai: {title}");
+            }
+            "unchanged_control" => {
+                assert_eq!(notif_state(&w, &a), (0, 1, 0));
+                assert_eq!(pushes, 1);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // 3. Ordinary `member_dm` notification after chat is re-kept (Astra 7: stale title & reply_as)
+    for june_fronting in [false, true] {
+        let mut w = World::new();
+        let a = w.account("system", "a");
+        let b = w.account("person", "b");
+        attach_push(&w, &a, "a-phone", 31);
+        let (space, _) = common::identity::dm(&mut w, &a, &b);
+        let scope = format!("space:{space}");
+        let kai = w.member(&a, "Kai");
+        let june = w.member(&a, "June");
+        let robin = w.member(&b, "Robin");
+        let chat = w.private_channel(&a, &space, "Kept", &[&kai]);
+        // Kai is fronting when Robin sends -> member_dm notification queued for Kai
+        w.legacy_switch(&a, json!([{"subject_type": "member", "subject_id": kai, "level": "front"}]));
+        w.say(&b, &space, &chat, &[&robin], "hey there");
+        assert_eq!(notif_state(&w, &a), (1, 0, 0));
+
+        // Before delivery, re-keep chat to [June]
+        w.op(&a, "channel.set", &scope, &chat, json!({"member_ids": [june]}));
+        if june_fronting {
+            w.legacy_switch(&a, json!([{"subject_type": "member", "subject_id": june, "level": "front"}]));
+        }
+        let out = w.due();
+        let pushes = out.pushes.iter().filter(|p| p.endpoint.contains("up31")).count();
+        if !june_fronting {
+            assert_eq!(notif_state(&w, &a), (0, 0, 1), "June not fronting: re-kept member_dm cancels");
+            assert_eq!(pushes, 0);
+        } else {
+            assert_eq!(notif_state(&w, &a), (0, 1, 0), "June fronting: re-kept member_dm delivers with refreshed title/reply_as");
+            assert_eq!(pushes, 1);
+            let payload: String = w.c.query_row(
+                "SELECT payload FROM notification WHERE recipient_account_id = ?1 AND kind = 'member_dm'",
+                [&a],
+                |r| r.get(0),
+            ).unwrap();
+            let v: Value = serde_json::from_str(&payload).unwrap();
+            let title = v["title"].as_str().unwrap_or("");
+            assert!(title.contains("for June") && !title.contains("for Kai"), "refreshed member_dm title: {title}");
+            assert_eq!(v["reply_as"].as_str(), Some(june.as_str()), "refreshed member_dm reply_as: {v}");
         }
     }
 }
