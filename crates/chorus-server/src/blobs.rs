@@ -139,6 +139,11 @@ pub fn expire_uploads(
     open: &std::sync::Mutex<std::collections::HashSet<(String, String)>>,
 ) -> anyhow::Result<usize> {
     const EXPIRY_MAX: usize = 200;
+    // Non-blocking shared lock: `run_notifier` calls us while holding `db.write`, so we must never
+    // block behind an exclusive purge lock (which acquires SQLite IMMEDIATE after the lock).
+    let Some(_purge_guard) = UploadPurgeGuard::try_shared(cfg)? else {
+        return Ok(0);
+    };
     repair_orphan_promotions(conn, cfg, open).map_err(|e| anyhow::anyhow!("blob expiry: {}", e.1))?;
     sweep_cleanup(conn, cfg, open, EXPIRY_MAX)?;
     let cutoff = now.saturating_sub(max_age_ms);
@@ -681,7 +686,7 @@ fn promote(
 }
 
 /// Outcome of the unified post-rename promotion (`recover_renamed`) or verified-part finish
-/// (`finish_verified`) engine (R5 Group B/D).
+/// (`finish_verified`) engine (R5 Group B/C/D).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FinishOutcome {
     Finished,
@@ -689,12 +694,24 @@ enum FinishOutcome {
     OverQuota,
     ForeignOwner,
     PartMissing,
+    /// The account or its `blob_upload` reservation disappeared (e.g. account purged, Astra #5).
+    Gone,
+}
+
+fn live_upload_and_account(tx: &rusqlite::Transaction<'_>, hash: &str, account: &str) -> Result<bool, BlobError> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM account WHERE id = ?1)
+            AND EXISTS(SELECT 1 FROM blob_upload WHERE hash = ?2 AND account_id = ?1)",
+        params![account, hash],
+        |r| r.get(0),
+    )
+    .map_err(internal)
 }
 
 /// Finish a verified rename that is already at `dest` (either immediately after `fs::rename` or
-/// recovering a crash after rename). Reads suspension and quota AND commits the grant inside ONE
-/// IMMEDIATE transaction (R5 Group D, Astra #6), preserving durable `renamed` state and
-/// `blob_promotion` when suspended or over a lowered quota so the bytes remain recoverable.
+/// recovering a crash after rename). Reads account/reservation liveness, suspension and quota AND
+/// commits the grant inside ONE IMMEDIATE transaction (R5 Group C/D, Astra #5/#6), preserving
+/// durable `renamed` state and `blob_promotion` when suspended or over a lowered quota.
 #[allow(clippy::too_many_arguments)]
 fn recover_renamed(
     conn: &rusqlite::Connection,
@@ -710,10 +727,21 @@ fn recover_renamed(
     let dest = sharded(&cfg.blob_dir(), hash);
     let extra_parts: Vec<PathBuf> =
         all_part_paths(&dest, account, legacy).into_iter().filter(|p| renamed_from != Some(p.as_path())).collect();
-    {
+    let gone = {
         let tx =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
-        if crate::accounts::suspended(&tx, account).map_err(internal)? {
+        if !live_upload_and_account(&tx, hash, account)? {
+            for extra in &extra_parts {
+                remember_cleanup(&tx, hash, account, extra).map_err(internal)?;
+            }
+            if promotion_owner(&tx, hash)?.as_deref() == Some(account) {
+                remember_cleanup(&tx, hash, account, &dest).map_err(internal)?;
+                tx.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+                    .map_err(internal)?;
+            }
+            tx.commit().map_err(internal)?;
+            true
+        } else if crate::accounts::suspended(&tx, account).map_err(internal)? {
             tx.execute(
                 "UPDATE blob_upload SET state = 'renamed', received = size WHERE hash = ?1 AND account_id = ?2",
                 params![hash, account],
@@ -721,8 +749,7 @@ fn recover_renamed(
             .map_err(internal)?;
             tx.commit().map_err(internal)?;
             return Ok(FinishOutcome::Suspended);
-        }
-        if !crate::accounts::fits_uploading(&tx, cfg, account, size, Some(hash)).map_err(internal)? {
+        } else if !crate::accounts::fits_uploading(&tx, cfg, account, size, Some(hash)).map_err(internal)? {
             tx.execute(
                 "UPDATE blob_upload SET state = 'renamed', received = size WHERE hash = ?1 AND account_id = ?2",
                 params![hash, account],
@@ -730,24 +757,29 @@ fn recover_renamed(
             .map_err(internal)?;
             tx.commit().map_err(internal)?;
             return Ok(FinishOutcome::OverQuota);
+        } else {
+            for extra in &extra_parts {
+                remember_cleanup(&tx, hash, account, extra).map_err(internal)?;
+            }
+            promote(&tx, hash, account, size, mime, now)?;
+            tx.commit().map_err(internal)?;
+            false
         }
-        for extra in &extra_parts {
-            remember_cleanup(&tx, hash, account, extra).map_err(internal)?;
-        }
-        promote(&tx, hash, account, size, mime, now)?;
-        tx.commit().map_err(internal)?;
-    }
+    };
     for extra in &extra_parts {
         unlink_tracked(conn, hash, account, extra)?;
+    }
+    if gone {
+        return Ok(FinishOutcome::Gone);
     }
     Ok(FinishOutcome::Finished)
 }
 
 /// Unified promotion for a hash-verified part file on disk, shared by `head_settle` and
-/// `settle_chunk` (R5 Group B/D, Astra #1/#3/#6/#9). Reads suspension and quota inside the same
-/// IMMEDIATE transactions as the attribution and grant, preserves durable `verified`/`renamed`
-/// state across suspension, renames `part` over any stale unattributed `dest` (keeping the
-/// foreign-owner guard), and finishes via `recover_renamed`.
+/// `settle_chunk` (R5 Group B/C/D, Astra #1/#3/#5/#6/#9). Requires a live `account` and
+/// `blob_upload` row, reads suspension and quota inside the same IMMEDIATE transactions as the
+/// attribution and grant, renames `part` over any stale unattributed `dest`, and finishes via
+/// `recover_renamed`.
 #[allow(clippy::too_many_arguments)]
 fn finish_verified(
     conn: &rusqlite::Connection,
@@ -772,14 +804,23 @@ fn finish_verified(
         Suspended,
         OverQuota,
         ForeignOwner,
+        Gone,
     }
 
-    // Transaction 1 (IMMEDIATE): check suspension and quota atomically with either the
-    // `blob_holder` grant (when `blob` already exists) or the `blob_promotion` attribution.
+    // Transaction 1 (IMMEDIATE): require live account + reservation, and check suspension and quota
+    // atomically with either the `blob_holder` grant or the `blob_promotion` attribution.
     let step1 = {
         let tx =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
-        if crate::accounts::suspended(&tx, account).map_err(internal)? {
+        if !live_upload_and_account(&tx, hash, account)? {
+            for p in &parts {
+                remember_cleanup(&tx, hash, account, p).map_err(internal)?;
+            }
+            tx.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+                .map_err(internal)?;
+            tx.commit().map_err(internal)?;
+            Tx1::Gone
+        } else if crate::accounts::suspended(&tx, account).map_err(internal)? {
             tx.execute(
                 "UPDATE blob_upload SET state = 'verified', received = size WHERE hash = ?1 AND account_id = ?2",
                 params![hash, account],
@@ -827,6 +868,12 @@ fn finish_verified(
         }
     };
     match step1 {
+        Tx1::Gone => {
+            for p in &parts {
+                unlink_tracked(conn, hash, account, p)?;
+            }
+            return Ok(FinishOutcome::Gone);
+        }
         Tx1::AlreadyStored => {
             for p in &parts {
                 unlink_tracked(conn, hash, account, p)?;
@@ -1008,13 +1055,24 @@ pub async fn head_blob(
     h: HeaderMap,
 ) -> Result<Response, BlobError> {
     path(&s, &hash)?;
+    // Acquire the shared upload/purge lock BEFORE `WorkLane::Write` and `db.write` (deadlock-free
+    // lock order, R5 Group C / Astra #5).
+    let purge_guard = {
+        let cfg = s.cfg.clone();
+        tokio::task::spawn_blocking(move || UploadPurgeGuard::shared(&cfg))
+            .await
+            .map_err(|e| internal(format!("{e:#}")))?
+            .map_err(internal)?
+    };
     // 1. writer: who asks, what the database knows, and - if every byte of this account's upload is
     // already on disk - the claim on it, so the verification below is not racing another request
     let first = {
         let (hash, h) = (hash.clone(), h.clone());
-        s.db_task(crate::metrics::current_class(), WorkLane::Write, move |state| head_lookup(&state, &hash, &h))
-            .await
-            .map_err(|e| internal(format!("{e:#}")))
+        s.db_task(crate::metrics::current_class(), WorkLane::Write, move |state| {
+            head_lookup_with_guard(&state, &hash, &h, purge_guard)
+        })
+        .await
+        .map_err(|e| internal(format!("{e:#}")))
     };
     let (account, size, mime, claim, part) = match first?? {
         HeadStep::Answer(response) => return Ok(response),
@@ -1052,8 +1110,19 @@ enum HeadStep {
     Verify { account: String, size: u64, mime: String, claim: UploadClaim, part: PathBuf },
 }
 
-/// Phase 1 of a HEAD, on the writer.
+/// Phase 1 of a HEAD (acquires the shared upload/purge lock before taking the writer).
+#[cfg(test)]
 fn head_lookup(s: &AppState, hash: &str, h: &HeaderMap) -> Result<HeadStep, BlobError> {
+    let purge_guard = UploadPurgeGuard::shared(&s.cfg).map_err(internal)?;
+    head_lookup_with_guard(s, hash, h, purge_guard)
+}
+
+fn head_lookup_with_guard(
+    s: &AppState,
+    hash: &str,
+    h: &HeaderMap,
+    purge_guard: UploadPurgeGuard,
+) -> Result<HeadStep, BlobError> {
     let dest = path(s, hash)?;
     let conn = s.db.write(crate::metrics::current_class());
     let me = authenticate(s, &conn, h)?;
@@ -1071,7 +1140,7 @@ fn head_lookup(s: &AppState, hash: &str, h: &HeaderMap) -> Result<HeadStep, Blob
         // rewind it under a first chunk still being written - it would drop the quota and slot and
         // leave a part file nothing walks (second review of the D1 range, finding 1). Answer from
         // the row and touch nothing.
-        let Some(claim) = s.claim_upload(hash, &me.account_id) else {
+        let Some(claim) = s.claim_upload_with_guard(hash, &me.account_id, purge_guard) else {
             let offset = if u.received >= u.size { 0 } else { u.received };
             return Ok(HeadStep::Answer(
                 (StatusCode::PARTIAL_CONTENT, [("upload-offset", offset.to_string())]).into_response(),
@@ -1092,7 +1161,7 @@ fn head_lookup(s: &AppState, hash: &str, h: &HeaderMap) -> Result<HeadStep, Blob
                         (StatusCode::OK, [(header::CONTENT_LENGTH, u.size.to_string())]).into_response(),
                     ));
                 }
-                FinishOutcome::Suspended | FinishOutcome::PartMissing => {
+                FinishOutcome::Suspended | FinishOutcome::PartMissing | FinishOutcome::Gone => {
                     return Ok(HeadStep::Answer(StatusCode::NOT_FOUND.into_response()));
                 }
                 FinishOutcome::OverQuota => return Err(quota()),
@@ -1181,20 +1250,65 @@ fn head_settle(
     }
     match finish_verified(&conn, &s.cfg, &s.open_uploads, hash, account, size, mime, part, legacy, now_ms())? {
         FinishOutcome::Finished => Ok((StatusCode::OK, [(header::CONTENT_LENGTH, size.to_string())]).into_response()),
-        FinishOutcome::Suspended | FinishOutcome::PartMissing => Ok(StatusCode::NOT_FOUND.into_response()),
+        FinishOutcome::Suspended | FinishOutcome::PartMissing | FinishOutcome::Gone => {
+            Ok(StatusCode::NOT_FOUND.into_response())
+        }
         FinishOutcome::OverQuota => Err(quota()),
         FinishOutcome::ForeignOwner => Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict")),
+    }
+}
+
+/// Cross-process + in-process upload/purge coordination lock on `<data_dir>/.upload-purge.lock`
+/// (R5 Group C, Astra #5). Uploads hold a shared lock from claim through settle so concurrent
+/// uploads never block each other; account purges hold an exclusive lock from before their
+/// IMMEDIATE transaction through file unlinks so no upload starts, writes, or settles during purge.
+///
+/// Lock order (deadlock-free): ALWAYS acquired BEFORE `WorkLane::Write` and BEFORE `db.write` /
+/// SQLite `BEGIN IMMEDIATE`. `expire_uploads` (called under `db.write`) uses `try_shared`.
+pub(crate) struct UploadPurgeGuard {
+    _file: fs::File,
+}
+
+impl UploadPurgeGuard {
+    fn open(cfg: &crate::config::Config) -> std::io::Result<fs::File> {
+        let path = cfg.server.data_dir.join(".upload-purge.lock");
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)
+    }
+
+    pub(crate) fn shared(cfg: &crate::config::Config) -> std::io::Result<Self> {
+        let file = Self::open(cfg)?;
+        file.lock_shared()?;
+        Ok(Self { _file: file })
+    }
+
+    pub(crate) fn try_shared(cfg: &crate::config::Config) -> std::io::Result<Option<Self>> {
+        let file = Self::open(cfg)?;
+        match file.try_lock_shared() {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
+    pub(crate) fn exclusive(cfg: &crate::config::Config) -> std::io::Result<Self> {
+        let file = Self::open(cfg)?;
+        file.lock()?;
+        Ok(Self { _file: file })
     }
 }
 
 /// One request per (blob hash, account) from its first writer phase to its last (D-167 finding 3):
 /// two requests for one upload write the same part file, and the second can land bytes after the
 /// first hashed them, so the first would rename a file the hash no longer matches - served for ever
-/// under that hash. Per account since D1's second review (finding 3): another account's upload of
-/// the same bytes is its own. Released when the request ends, by any path.
+/// under that hash. Also holds the shared upload/purge guard for the entire lifetime of the request
+/// (R5 Group C, Astra #5). Released when the request ends, by any path.
 struct UploadClaim {
     state: AppState,
     key: (String, String),
+    _purge_guard: UploadPurgeGuard,
 }
 
 impl Drop for UploadClaim {
@@ -1206,12 +1320,22 @@ impl Drop for UploadClaim {
 }
 
 impl Shared {
-    /// Claim this account's upload of `hash`, or `None` when another request already has it (it gets
-    /// the existing retryable conflict and re-reads the offset).
-    fn claim_upload(self: &Arc<Self>, hash: &str, account: &str) -> Option<UploadClaim> {
+    /// Claim this account's upload of `hash` under an already-acquired shared upload/purge guard.
+    fn claim_upload_with_guard(
+        self: &Arc<Self>,
+        hash: &str,
+        account: &str,
+        purge_guard: UploadPurgeGuard,
+    ) -> Option<UploadClaim> {
         let key = (hash.to_string(), account.to_string());
         let mut open = self.open_uploads.lock().unwrap_or_else(|e| e.into_inner());
-        open.insert(key.clone()).then(|| UploadClaim { state: Arc::clone(self), key })
+        open.insert(key.clone()).then(|| UploadClaim { state: Arc::clone(self), key, _purge_guard: purge_guard })
+    }
+
+    #[cfg(test)]
+    fn claim_upload(self: &Arc<Self>, hash: &str, account: &str) -> Option<UploadClaim> {
+        let purge_guard = UploadPurgeGuard::shared(&self.cfg).expect("test upload-purge lock");
+        self.claim_upload_with_guard(hash, account, purge_guard)
     }
 }
 
@@ -1231,13 +1355,19 @@ fn open_upload_count(conn: &rusqlite::Connection, account: &str) -> Result<i64, 
     conn.query_row("SELECT count(*) FROM blob_upload WHERE account_id = ?1", [account], |r| r.get(0)).map_err(internal)
 }
 
-/// Phase 1, on the writer: who may write, what is on disk, and the claim on this range. Holds no
-/// file work - the bytes are written afterwards with no guard and no lane permit (finding 2).
-fn claim_chunk(
+/// Phase 1, on the writer (test helper that acquires the shared upload/purge guard before `db.write`).
+#[cfg(test)]
+fn claim_chunk(s: &AppState, hash: &str, h: &HeaderMap, range: (u64, u64, u64)) -> Result<(String, Chunk), BlobError> {
+    let purge_guard = UploadPurgeGuard::shared(&s.cfg).map_err(internal)?;
+    claim_chunk_with_guard(s, hash, h, range, purge_guard)
+}
+
+fn claim_chunk_with_guard(
     s: &AppState,
     hash: &str,
     h: &HeaderMap,
     (start, end, total): (u64, u64, u64),
+    purge_guard: UploadPurgeGuard,
 ) -> Result<(String, Chunk), BlobError> {
     let dest = path(s, hash)?;
     let conn = s.db.write(crate::metrics::current_class());
@@ -1261,7 +1391,7 @@ fn claim_chunk(
     }
     // Every in-progress upload (new blob or proof of a private blob) stages in `blob_upload` with
     // its own per-account part file, offset, reservation and expiry (D-119, R5 Group A).
-    let Some(claim) = s.claim_upload(hash, &me.account_id) else {
+    let Some(claim) = s.claim_upload_with_guard(hash, &me.account_id, purge_guard) else {
         return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
     };
     let legacy = current.as_ref().is_some_and(|u| u.legacy);
@@ -1287,7 +1417,7 @@ fn claim_chunk(
                     }
                     FinishOutcome::Suspended => return Err(suspended()),
                     FinishOutcome::OverQuota => return Err(quota()),
-                    FinishOutcome::ForeignOwner | FinishOutcome::PartMissing => {
+                    FinishOutcome::ForeignOwner | FinishOutcome::PartMissing | FinishOutcome::Gone => {
                         return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
                     }
                 }
@@ -1434,7 +1564,7 @@ fn settle_chunk(s: &AppState, hash: &str, total: u64, matches: bool, account: &s
         FinishOutcome::Finished => Ok(StatusCode::CREATED.into_response()),
         FinishOutcome::Suspended => Err(suspended()),
         FinishOutcome::OverQuota => Err(quota()),
-        FinishOutcome::ForeignOwner | FinishOutcome::PartMissing => {
+        FinishOutcome::ForeignOwner | FinishOutcome::PartMissing | FinishOutcome::Gone => {
             Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"))
         }
     }
@@ -1455,11 +1585,20 @@ pub async fn put_blob(
     if total > limit {
         return Err(BlobError(StatusCode::PAYLOAD_TOO_LARGE, "blob_too_large"));
     }
+    // Acquire the shared upload/purge lock BEFORE `WorkLane::Write` and `db.write` (deadlock-free
+    // lock order, R5 Group C / Astra #5).
+    let purge_guard = {
+        let cfg = s.cfg.clone();
+        tokio::task::spawn_blocking(move || UploadPurgeGuard::shared(&cfg))
+            .await
+            .map_err(|e| internal(format!("{e:#}")))?
+            .map_err(internal)?
+    };
     // 1. writer: who, whether this chunk may go, and the claim on this account's upload
     let first = {
         let (hash, h) = (hash.clone(), h.clone());
         s.db_task(crate::metrics::current_class(), WorkLane::Write, move |state| {
-            claim_chunk(&state, &hash, &h, (start, end, total))
+            claim_chunk_with_guard(&state, &hash, &h, (start, end, total), purge_guard)
         })
         .await
         .map_err(|e| internal(format!("{e:#}")))
@@ -3518,6 +3657,201 @@ mod tests {
                     }
                 }
             }
+            s.shutdown();
+        }
+    }
+
+    /// Group (C) (Astra #4 & #5): account purge completeness and upload-purge coordination matrix.
+    /// Covers every on-disk location (`partial part`, `dual legacy parts`, `post-rename dest`,
+    /// `locked post-rename dest surviving reopen`, `final blob`), a paused in-flight write racing a
+    /// separate-connection CLI purge, and a stale direct settle after purge — asserting zero private
+    /// bytes, zero `blob`, and zero `blob_holder` rows survive or reappear.
+    #[test]
+    fn group_c_purge_completeness_and_inflight_coordination_matrix() {
+        let _sweep = sweep_lock();
+
+        // 1. Post-rename crash state (dest on disk, blob_promotion('x'), no blob row, no op):
+        //    (a) removable dest -> bytes and rows gone immediately after purge + reopen;
+        //    (b) locked/unremovable dest -> pending blob_cleanup survives reopen and sweeps once released.
+        for locked in [false, true] {
+            let dir =
+                TempDir(std::env::temp_dir().join(format!("chorus-gc-postrename-{locked}-{}", rand::random::<u64>())));
+            std::fs::create_dir_all(dir.0.clone()).unwrap();
+            let mut cfg = crate::config::Config::default();
+            cfg.server.data_dir = dir.0.clone();
+            let private = vec![0x33u8; 2048];
+            let hash = format!("{:x}", Sha256::digest(&private));
+            let dest = sharded(&cfg.blob_dir(), &hash);
+            if locked {
+                std::fs::create_dir_all(&dest).unwrap();
+                std::fs::write(dest.join("held"), b"x").unwrap();
+            } else {
+                std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                std::fs::write(&dest, &private).unwrap();
+            }
+            {
+                let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+                crate::db::migrate(&mut conn).unwrap();
+                conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('x','person','x',0)", []).unwrap();
+                conn.execute(
+                    "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+                     VALUES (?1,'x',?2,'application/octet-stream',?2,0,'renamed')",
+                    rusqlite::params![hash, private.len() as i64],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO blob_promotion(hash,account_id,size,mime,at)
+                     VALUES (?1,'x',?2,'application/octet-stream',0)",
+                    rusqlite::params![hash, private.len() as i64],
+                )
+                .unwrap();
+                crate::purge::run(&cfg, &mut conn, &crate::purge::Target::Account("x".to_string()), "test").unwrap();
+            }
+            // Reopen and verify state.
+            let conn = crate::db::open(&cfg.db_path()).unwrap();
+            let promos: i64 =
+                conn.query_row("SELECT count(*) FROM blob_promotion WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+            let pending: i64 = conn
+                .query_row("SELECT count(*) FROM blob_cleanup WHERE hash = ?1 AND name = ?1", [&hash], |r| r.get(0))
+                .unwrap();
+            assert_eq!(promos, 0, "locked={locked}: attribution deleted");
+            if locked {
+                assert_eq!(pending, 1, "locked post-rename dest must persist pending blob_cleanup across reopen");
+                std::fs::remove_dir_all(&dest).unwrap();
+                std::fs::write(&dest, &private).unwrap();
+                expire_uploads(&conn, &cfg, crate::now_ms(), UPLOAD_TTL_MS, &open_set()).unwrap();
+                assert!(!dest.exists(), "expiry sweep removed previously locked post-rename dest");
+                let after: i64 =
+                    conn.query_row("SELECT count(*) FROM blob_cleanup WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+                assert_eq!(after, 0, "cleanup record cleared after unlink");
+            } else {
+                assert!(!dest.exists(), "purge must delete attributed post-rename dest bytes (Astra #4)");
+                assert_eq!(pending, 0, "cleanup record cleared after successful unlink");
+            }
+        }
+
+        // 2. Paused in-flight upload racing a separate-connection CLI account purge (Astra #5):
+        //    both for a new blob AND for a proof of another account's stored blob, plus an
+        //    intermediate-only paused chunk. After both threads finish, no part, blob, or holder
+        //    for 'x' may exist.
+        for mode in ["new_blob_final", "proof_final", "intermediate_chunk"] {
+            let dir = TempDir(std::env::temp_dir().join(format!("chorus-gc-race-{mode}-{}", rand::random::<u64>())));
+            std::fs::create_dir_all(dir.0.clone()).unwrap();
+            let mut cfg = crate::config::Config::default();
+            cfg.server.data_dir = dir.0.clone();
+            let payload = vec![0x44u8; 2048];
+            let hash = format!("{:x}", Sha256::digest(&payload));
+            let dest = sharded(&cfg.blob_dir(), &hash);
+            let part_x = part_for(&dest, "x");
+            {
+                let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+                crate::db::migrate(&mut conn).unwrap();
+                for who in ["x", "b"] {
+                    conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person',?1,0)", [who])
+                        .unwrap();
+                }
+                conn.execute(
+                    "INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at)
+                     VALUES ('x-dev','x','x','x','cli','k',0)",
+                    [],
+                )
+                .unwrap();
+                let now = crate::now_ms();
+                conn.execute(
+                    "INSERT INTO session(token_hash,device_id,created_at,expires_at) VALUES (?1,'x-dev',?2,?3)",
+                    rusqlite::params![crate::auth::hash("xt"), now, now + 3_600_000],
+                )
+                .unwrap();
+                if mode == "proof_final" {
+                    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                    std::fs::write(&dest, &payload).unwrap();
+                    conn.execute(
+                        "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+                         VALUES (?1,?2,'application/octet-stream',0,'b',?2,1)",
+                        rusqlite::params![hash, payload.len() as i64],
+                    )
+                    .unwrap();
+                }
+            }
+            let conn1 = crate::db::open(&cfg.db_path()).unwrap();
+            let s = crate::app::Shared::new(conn1, cfg.clone()).unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(header::AUTHORIZATION, "Bearer xt".parse().unwrap());
+
+            let (end, complete) =
+                if mode == "intermediate_chunk" { (511u64, false) } else { (payload.len() as u64 - 1, true) };
+            let total = payload.len() as u64;
+            let (_, step) = claim_chunk(&s, &hash, &headers, (0, end, total)).unwrap();
+            let Chunk::Write { claim, part } = step else { panic!("{mode}: expected Write") };
+            // Part file does NOT exist on disk yet — upload is paused right before creating it!
+            assert!(!part.exists());
+
+            let cfg_purge = cfg.clone();
+            let (tx_purge_started, rx_purge_started) = std::sync::mpsc::channel();
+            let purge_thread = std::thread::spawn(move || {
+                let mut conn2 = crate::db::open(&cfg_purge.db_path()).unwrap();
+                tx_purge_started.send(()).unwrap();
+                crate::purge::run(&cfg_purge, &mut conn2, &crate::purge::Target::Account("x".to_string()), "test")
+                    .unwrap();
+            });
+            rx_purge_started.recv().unwrap();
+            // Give an uncoordinated purge time to run while the writer is paused before creating `part`.
+            std::thread::sleep(std::time::Duration::from_millis(120));
+
+            let chunk_bytes = &payload[..(end as usize + 1)];
+            let matched = write_chunk(&part, 0, chunk_bytes, complete, &hash).unwrap();
+            if complete {
+                let _ = settle_chunk(&s, &hash, total, matched, "x");
+            }
+            drop(claim);
+            purge_thread.join().unwrap();
+
+            // Verify ZERO artifacts of 'x' survive or reappeared.
+            let conn = s.db.write(crate::metrics::Class::Other);
+            let ups: i64 =
+                conn.query_row("SELECT count(*) FROM blob_upload WHERE account_id = 'x'", [], |r| r.get(0)).unwrap();
+            let promos: i64 =
+                conn.query_row("SELECT count(*) FROM blob_promotion WHERE account_id = 'x'", [], |r| r.get(0)).unwrap();
+            let holders: i64 =
+                conn.query_row("SELECT count(*) FROM blob_holder WHERE account_id = 'x'", [], |r| r.get(0)).unwrap();
+            let blobs_x: i64 =
+                conn.query_row("SELECT count(*) FROM blob WHERE uploaded_by = 'x'", [], |r| r.get(0)).unwrap();
+            assert_eq!((ups, promos, holders, blobs_x), (0, 0, 0, 0), "{mode}: no DB rows for purged account 'x'");
+            assert!(!part_x.exists(), "{mode}: no untracked part file may outlive purge (Astra #5)");
+            if mode != "proof_final" {
+                assert!(!dest.exists(), "{mode}: no private dest file may outlive purge (Astra #5)");
+            } else {
+                assert!(dest.exists(), "{mode}: Bob's stored blob must remain intact");
+            }
+            drop(conn);
+            s.shutdown();
+        }
+
+        // 3. Direct settle_chunk after account and upload row were already purged (defense in depth):
+        //    must refuse without inserting `blob` or `blob_holder` and must not leave `part` behind.
+        {
+            let dir = TempDir(std::env::temp_dir().join(format!("chorus-gc-direct-settle-{}", rand::random::<u64>())));
+            std::fs::create_dir_all(dir.0.clone()).unwrap();
+            let mut cfg = crate::config::Config::default();
+            cfg.server.data_dir = dir.0.clone();
+            let payload = vec![0x55u8; 1024];
+            let hash = format!("{:x}", Sha256::digest(&payload));
+            let dest = sharded(&cfg.blob_dir(), &hash);
+            let part_x = part_for(&dest, "x");
+            let mut conn = crate::db::open_memory().unwrap();
+            crate::db::migrate(&mut conn).unwrap();
+            let s = crate::app::Shared::new(conn, cfg.clone()).unwrap();
+            std::fs::create_dir_all(part_x.parent().unwrap()).unwrap();
+            std::fs::write(&part_x, &payload).unwrap();
+            let err = settle_chunk(&s, &hash, payload.len() as u64, true, "x").unwrap_err();
+            assert!(err.0.is_client_error(), "missing account/reservation must be refused, got {:?}", err.0);
+            let blobs: i64 =
+                s.db.write(crate::metrics::Class::Other)
+                    .query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&hash], |r| r.get(0))
+                    .unwrap();
+            assert_eq!(blobs, 0, "purged account must never store a blob on stale settle");
+            assert!(!dest.exists(), "no dest created");
+            assert!(!part_x.exists(), "stale part cleaned up");
             s.shutdown();
         }
     }

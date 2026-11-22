@@ -83,12 +83,25 @@ fn drop_unused_blob(cfg: &Config, conn: &Connection, hash: &str) -> anyhow::Resu
     if used {
         return Ok(false);
     }
-    conn.execute("DELETE FROM blob WHERE hash = ?1", [hash])?;
-    conn.execute("DELETE FROM blob_holder WHERE hash = ?1", [hash])?;
-    if crate::blobs::valid_hash(hash) {
-        let path = crate::blobs::sharded(&cfg.blob_dir(), hash);
-        if path.exists() {
-            std::fs::remove_file(path)?;
+    let path = crate::blobs::valid_hash(hash).then(|| crate::blobs::sharded(&cfg.blob_dir(), hash));
+    {
+        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(p) = &path {
+            crate::blobs::remember_cleanup(&tx, hash, "_purge", p)?;
+        }
+        tx.execute("DELETE FROM blob WHERE hash = ?1", [hash])?;
+        tx.execute("DELETE FROM blob_holder WHERE hash = ?1", [hash])?;
+        tx.commit()?;
+    }
+    if let Some(p) = &path {
+        match std::fs::remove_file(p) {
+            Ok(()) => crate::blobs::cleanup_done(conn, hash, "_purge", p)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::blobs::cleanup_done(conn, hash, "_purge", p)?,
+            Err(e) => tracing::warn!(
+                blob = %hash,
+                error = %e,
+                "purge: an unused blob file cannot be removed yet; the expiry sweep retries it"
+            ),
         }
     }
     Ok(true)
@@ -137,6 +150,7 @@ fn drop_account_rows(conn: &Connection, account: &str) -> anyhow::Result<()> {
         "DELETE FROM blob_holder WHERE account_id = ?1".into(),
         "DELETE FROM blob_upload WHERE account_id = ?1".into(),
         "DELETE FROM blob_promotion WHERE account_id = ?1".into(),
+        "DELETE FROM account_operator WHERE account_id = ?1".into(),
         "DELETE FROM device WHERE account_id = ?1".into(),
         "DELETE FROM account WHERE id = ?1".into(),
     ] {
@@ -147,36 +161,41 @@ fn drop_account_rows(conn: &Connection, account: &str) -> anyhow::Result<()> {
 
 /// Rewrite the target's ops as purged, rebuild every projection, drop files nothing uses any
 /// more, and log it. Returns the op ids.
+///
+/// Acquires the exclusive upload/purge lock before the IMMEDIATE transaction so no in-flight
+/// upload can start, create a part file, or settle during an account purge (R5 Group C, Astra #4/#5).
 pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) -> anyhow::Result<Vec<String>> {
-    check(conn, target)?;
-    let ids = ops_for(conn, target)?;
-    let mut blobs = blobs_of(conn, &ids)?;
-    // an unfinished upload's part file is removed with its row below (review of the D1 range,
-    // finding 4): it is not a stored blob, so nothing in `blobs` names it
-    let mut parts: Vec<(String, bool)> = Vec::new();
-    if let Target::Account(account) = target {
-        let mut st = conn.prepare("SELECT hash FROM blob WHERE uploaded_by = ?1")?;
-        blobs.extend(st.query_map([account], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?);
-        let mut st = conn.prepare("SELECT hash, legacy FROM blob_upload WHERE account_id = ?1")?;
-        parts = st
-            .query_map([account], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)))?
-            .collect::<Result<Vec<_>, _>>()?;
-    } else if ids.is_empty() {
-        return Ok(ids);
-    }
-    {
-        let tx = conn.transaction()?;
-        crate::digests::clear(&tx)?;
-        {
-            let mut st = tx.prepare("UPDATE op SET payload = ?2 WHERE id = ?1")?;
-            for id in &ids {
-                st.execute(params![id, PURGED])?;
-            }
-        }
+    let _purge_guard = crate::blobs::UploadPurgeGuard::exclusive(cfg)?;
+    let (ids, blobs, parts, promoted_dests) = {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        check(&tx, target)?;
+        let ids = ops_for(&tx, target)?;
+        let mut blobs = blobs_of(&tx, &ids)?;
+        let mut parts: Vec<(String, bool)> = Vec::new();
+        let mut promoted_dests: Vec<String> = Vec::new();
         if let Target::Account(account) = target {
-            // every part is recorded for cleanup in the same commit that forgets its row: a file
-            // that will not unlink below is then retried by the expiry sweep instead of being
-            // orphaned (review round 2, Sol-7 / GLM-4)
+            {
+                let mut st = tx.prepare("SELECT hash FROM blob WHERE uploaded_by = ?1")?;
+                blobs.extend(st.query_map([account], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?);
+            }
+            {
+                let mut st = tx.prepare("SELECT hash, legacy FROM blob_upload WHERE account_id = ?1")?;
+                parts = st
+                    .query_map([account], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
+            {
+                // Attributed post-rename destinations whose `blob` row was never committed yet
+                // (Astra #4): persist ownership-checked cleanup before deleting attribution.
+                let mut st = tx.prepare(
+                    "SELECT p.hash FROM blob_promotion p
+                      WHERE p.account_id = ?1
+                        AND NOT EXISTS(SELECT 1 FROM blob b WHERE b.hash = p.hash)",
+                )?;
+                promoted_dests = st.query_map([account], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+            }
+            // Every part and every attributed unpromoted destination is recorded for cleanup in the
+            // same IMMEDIATE commit that forgets the account's rows (Sol-7, R5 Group C).
             for (hash, legacy) in &parts {
                 if crate::blobs::valid_hash(hash) {
                     for part in part_paths(cfg, account, hash, *legacy) {
@@ -184,21 +203,40 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
                     }
                 }
             }
+            for hash in &promoted_dests {
+                if crate::blobs::valid_hash(hash) {
+                    let dest = crate::blobs::sharded(&cfg.blob_dir(), hash);
+                    crate::blobs::remember_cleanup(&tx, hash, account, &dest)?;
+                }
+            }
+            crate::digests::clear(&tx)?;
+            {
+                let mut st = tx.prepare("UPDATE op SET payload = ?2 WHERE id = ?1")?;
+                for id in &ids {
+                    st.execute(params![id, PURGED])?;
+                }
+            }
             // (the space ids are needed for scope_access, so before the rebuild drops them)
             drop_account_rows(&tx, account)?;
             // and its export bundles: they hold everything the purge removes
             crate::export_job::forget_account(&tx, cfg, account)?;
+        } else {
+            if ids.is_empty() {
+                return Ok(ids);
+            }
+            crate::digests::clear(&tx)?;
+            let mut st = tx.prepare("UPDATE op SET payload = ?2 WHERE id = ?1")?;
+            for id in &ids {
+                st.execute(params![id, PURGED])?;
+            }
         }
         tx.commit()?;
-    }
+        (ids, blobs, parts, promoted_dests)
+    };
     project::rebuild(conn)?;
     if let Target::Account(account) = target {
         for (hash, legacy) in &parts {
             if crate::blobs::valid_hash(hash) {
-                // the rows are already committed gone: a file that will not unlink (Windows, a
-                // directory, a racing sweep) must not abort the rest of the purge, its blobs and its
-                // log (second review of the D1 range, finding 3). Its cleanup record stays for the
-                // sweep; one that went is forgotten.
                 for part in part_paths(cfg, account, hash, *legacy) {
                     match std::fs::remove_file(&part) {
                         Ok(()) => crate::blobs::cleanup_done(conn, hash, account, &part)?,
@@ -211,6 +249,32 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
                             "purge: an unfinished upload's part cannot be removed yet; the expiry sweep retries it"
                         ),
                     }
+                }
+            }
+        }
+        for hash in &promoted_dests {
+            if crate::blobs::valid_hash(hash) {
+                let owned_now: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)
+                         OR EXISTS(SELECT 1 FROM blob_promotion WHERE hash = ?1)",
+                    [hash],
+                    |r| r.get(0),
+                )?;
+                let dest = crate::blobs::sharded(&cfg.blob_dir(), hash);
+                if owned_now {
+                    crate::blobs::cleanup_done(conn, hash, account, &dest)?;
+                    continue;
+                }
+                match std::fs::remove_file(&dest) {
+                    Ok(()) => crate::blobs::cleanup_done(conn, hash, account, &dest)?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        crate::blobs::cleanup_done(conn, hash, account, &dest)?
+                    }
+                    Err(e) => tracing::warn!(
+                        blob = %hash,
+                        error = %e,
+                        "purge: an attributed post-rename blob cannot be removed yet; the expiry sweep retries it"
+                    ),
                 }
             }
         }
