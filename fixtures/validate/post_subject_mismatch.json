@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"id\": \"0192f8c2-0000-7000-8000-000000000014\", \"kind\": \"post.poll_close\", \"v\": 1, \"scope\": \"account:0192f8c2-0000-7000-8000-0000000000a1\", \"entity_id\": \"0192f8c2-0000-7000-8000-0000000000d1\", \"hlc\": \"01a0c4506c00-0000-00000001\", \"device_at\": 1790000000000, \"tz_offset_min\": 60, \"payload\": {\"post_id\": \"0192f8c2-0000-7000-8000-0000000000d2\"}}"
+  ],
+  "description": "post.poll_close rejects payload.post_id that differs from entity_id",
+  "expect": {
+    "error": true,
+    "message": "invalid payload: post_id must be the op's entity, the post it changes"
+  },
+  "fn": "validate_op"
+}

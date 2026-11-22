@@ -78,32 +78,32 @@ fn nonempty_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
-/// Which message an op acts on, matching its projector (D3 r7 Group A).
+/// Which message an op acts on, matching its projector (D3 r7 Group A, D3 r8 Opus 7 / Hydrogen 7.1).
 ///
 /// Validation, permission checks, foreign-space checks, related-write aside checks, and sync
 /// visibility all call this so they can never disagree about which message an op touches:
-/// - Entity-keyed message ops (`message.*`, `handover.ack`, `checklist.set`): the op's entity,
-///   which is what the projector writes (`payload.message_id` is only a fallback when `entity_id`
-///   is absent or empty).
+/// - Entity-keyed message ops (`message.*`, `handover.ack`, `checklist.set`): `op.entity()`
+///   unconditionally, matching the projector (`model.rs`) without falling back to `payload.message_id`.
 /// - Reactions (`reaction.add`, `reaction.remove`): `payload.target_id` (the reaction set's key),
-///   unless `target_type == "post"`, falling back to `payload.message_id` then `entity`.
-/// - Read marks (`read.mark`, `read.set`): `payload.message_id`, falling back to `entity`.
-/// - Polls (`poll.vote`, `poll.nudge`): `entity` (may name a message or a post).
+///   unless `target_type == "post"`, falling back to `payload.message_id` then non-empty `entity`.
+/// - Read marks (`read.mark`, `read.set`): `payload.message_id` only, matching `model::read_mark_of`.
+/// - Polls (`poll.vote`, `poll.nudge`): non-empty `entity` (may name a message or a post).
 pub fn message_subject(op: &Op) -> Option<&str> {
     let k = op.kind.as_str();
-    let entity = op.entity().filter(|s| !s.is_empty());
     if k.starts_with("message.") || k.starts_with("handover.") || k.starts_with("checklist.") {
-        entity.or_else(|| nonempty_str(&op.payload, "message_id"))
+        op.entity()
     } else if k.starts_with("reaction.") {
         if nonempty_str(&op.payload, "target_type") == Some("post") {
             None
         } else {
-            nonempty_str(&op.payload, "target_id").or_else(|| nonempty_str(&op.payload, "message_id")).or(entity)
+            nonempty_str(&op.payload, "target_id")
+                .or_else(|| nonempty_str(&op.payload, "message_id"))
+                .or_else(|| op.entity().filter(|s| !s.is_empty()))
         }
     } else if k.starts_with("read.") {
-        nonempty_str(&op.payload, "message_id").or(entity)
+        nonempty_str(&op.payload, "message_id")
     } else if matches!(k, "poll.vote" | "poll.nudge") {
-        entity
+        op.entity().filter(|s| !s.is_empty())
     } else {
         None
     }
@@ -1391,10 +1391,19 @@ mod tests {
             let o = op(kind, &space, json!({"message_id": other, "target_id": other}));
             assert_eq!(message_subject(&o), o.entity(), "{kind} must resolve to entity");
             assert!(subject_mismatch(&o).is_some(), "{kind} must flag mismatch");
+            // Opus 7: entity-keyed kinds return entity unconditionally (never fall back to payload.message_id)
+            let mut empty_entity = o.clone();
+            empty_entity.entity_id = Some(String::new());
+            assert_eq!(message_subject(&empty_entity), Some(""), "{kind} empty entity must not fall back");
             let mut no_entity = o.clone();
             no_entity.entity_id = None;
-            assert_eq!(message_subject(&no_entity), Some(other.as_str()), "{kind} falls back when entity absent");
+            assert_eq!(message_subject(&no_entity), None, "{kind} absent entity must not fall back");
         }
+        // Hydrogen 7.1: read.* keys strictly on payload.message_id (matching model::read_mark_of)
+        let read_no_msg = op("read.mark", &space, json!({}));
+        assert_eq!(message_subject(&read_no_msg), None, "read.mark without payload.message_id has no message subject");
+        let read_with_msg = op("read.mark", &space, json!({"message_id": other}));
+        assert_eq!(message_subject(&read_with_msg), Some(other.as_str()));
         // Reactions key on payload.target_id (unless target_type == "post")
         let react = op("reaction.add", &space, json!({"target_type": "message", "target_id": other}));
         assert_eq!(message_subject(&react), Some(other.as_str()));
