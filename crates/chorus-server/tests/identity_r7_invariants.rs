@@ -411,9 +411,10 @@ fn group_b_ancestor_walk_matrix() {
         let send_t3 = make_op(w.id(), "message.send", &scope, Some(&w.id()), t, 30, json!({"channel_id": t3, "authors": [pat], "text": "reply"}));
         let react_m3 = make_op(w.id(), "reaction.add", &scope, Some(&m3_id), t, 31, json!({"target_type": "message", "target_id": m3_id, "member_id": pat, "emoji": "heart"}));
         let thread_m3 = make_op(w.id(), "channel.create", &scope, Some(&w.id()), t, 32, json!({"space_id": space, "kind": "thread", "name": "t4", "parent_message_id": m3_id}));
-        if case != "root_view_denied" {
-            // Note: `related_write_allowed` checks aside/history/cycle/cross-space ancestry;
-            // `root_view_denied` is enforced by `perms::write_denied`.
+        if !matches!(case, "root_view_denied" | "cycle_chain" | "cross_space_parent") {
+            // `related_write_allowed` checks aside/history ancestry; root-permission denial,
+            // cycles, and cross-space broken chains are refused by `perms::write_decision`
+            // (preserving D-271 `chat_read_only` for broken chains, checked right below).
             assert_eq!(visibility::related_write_allowed(&w.c, &bob, &send_t3).unwrap(), expect, "{case}: related_write send");
             assert_eq!(visibility::related_write_allowed(&w.c, &bob, &react_m3).unwrap(), expect, "{case}: related_write react");
             assert_eq!(visibility::related_write_allowed(&w.c, &bob, &thread_m3).unwrap(), expect, "{case}: related_write thread");
@@ -1068,4 +1069,212 @@ fn group_d_notification_delivery_recheck_matrix() {
             assert_eq!(v["reply_as"].as_str(), Some(june.as_str()), "refreshed member_dm reply_as: {v}");
         }
     }
+}
+
+/// Group E: refusal order never leaks hidden channel/aside state before visibility/view/ownership.
+/// Ordered decision: not visible / private aside / not author -> `forbidden` first; only then
+/// D-271 `chat_read_only` with its exact code and text.
+#[test]
+fn group_e_refusal_order_matrix() {
+    const READ_ONLY: &str = "chat_read_only";
+
+    for state in ["archived", "deleted", "deleted_space"] {
+        let mut w = World::new();
+        let alice = w.account("system", "alice");
+        let bob = w.account("person", "bob");
+        let guest = w.account("person", "guest");
+        let kai = w.member(&alice, "Kai");
+        let pat = w.member(&bob, "Pat");
+        let gmem = w.member(&guest, "Guest");
+
+        let space = w.space(&alice, "shared", "Shared");
+        let scope = format!("space:{space}");
+        w.join(&alice, &space, &bob);
+        // Bob is read_only (has `view` on open, lacks `send`), and denied `view` on secret.
+        w.op(&alice, "space.set_role", &scope, &space, json!({"account_id": bob, "role": "read_only"}));
+        let open = w.channel(&alice, &space, "text", "open", json!({}));
+        let secret = w.channel(&alice, &space, "text", "secret", json!({}));
+        w.op(
+            &alice,
+            "channel.set_permission",
+            &scope,
+            &secret,
+            json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["view"]}),
+        );
+        // Guest has `view` ONLY on `open` (not a member of `space`).
+        w.op(
+            &alice,
+            "channel.set_permission",
+            &scope,
+            &open,
+            json!({"target_type": "account", "target_id": guest, "allow": ["view"], "deny": []}),
+        );
+
+        let alice_open = w.say(&alice, &space, &open, &[&kai], "open msg");
+        let alice_secret = w.say(&alice, &space, &secret, &[&kai], "secret msg");
+        let t_aside_at = w.at();
+        let aside = w.say_at(
+            &alice,
+            &space,
+            &open,
+            &[&kai],
+            "private aside",
+            t_aside_at,
+            json!({"visibility": {"mode": "system_only"}}),
+        );
+        let aside_thread = w.channel(&alice, &space, "thread", "aside-t", json!({"parent_message_id": aside}));
+
+        // Baseline refusal on LIVE `#secret` for Bob and Guest (must match closed `#secret` identically!)
+        let live_id = w.id();
+        let live_bob = w.refusal(
+            &bob,
+            "message.send",
+            &scope,
+            &live_id,
+            json!({"channel_id": secret, "authors": [pat], "text": "probe", "entities": []}),
+        );
+        let live_id2 = w.id();
+        let live_guest = w.refusal(
+            &guest,
+            "message.send",
+            &scope,
+            &live_id2,
+            json!({"channel_id": secret, "authors": [gmem], "text": "probe", "entities": []}),
+        );
+        assert_eq!(live_bob.0, "forbidden");
+        assert_eq!(live_guest.0, "forbidden");
+
+        let expected_ro_text = match state {
+            "archived" => {
+                w.op(&alice, "channel.archive", &scope, &secret, json!({}));
+                w.op(&alice, "channel.archive", &scope, &open, json!({}));
+                "This channel was archived"
+            }
+            "deleted" => {
+                w.op(&alice, "channel.delete", &scope, &secret, json!({}));
+                w.op(&alice, "channel.delete", &scope, &open, json!({}));
+                "This channel was deleted"
+            }
+            "deleted_space" => {
+                w.op(&alice, "space.delete", &scope, &space, json!({}));
+                "This space was deleted"
+            }
+            _ => unreachable!(),
+        };
+
+        // 1. Hidden `#secret`: Bob and Guest MUST get the exact same `forbidden` refusal as live (zero oracle)
+        let id1 = w.id();
+        let got_bob = w.refusal(
+            &bob,
+            "message.send",
+            &scope,
+            &id1,
+            json!({"channel_id": secret, "authors": [pat], "text": "probe", "entities": []}),
+        );
+        assert_eq!(got_bob, live_bob, "{state}: hidden #secret must not leak read-only to member without view");
+        let id2 = w.id();
+        let got_guest = w.refusal(
+            &guest,
+            "message.send",
+            &scope,
+            &id2,
+            json!({"channel_id": secret, "authors": [gmem], "text": "probe", "entities": []}),
+        );
+        assert_eq!(got_guest, live_guest, "{state}: hidden #secret must not leak read-only to guest");
+        // Reaction on `alice_secret` also refuses with `forbidden`, never `chat_read_only`
+        let (rcode, _) = w.refusal(
+            &bob,
+            "reaction.add",
+            &scope,
+            &alice_secret,
+            json!({"target_type": "message", "target_id": alice_secret, "member_id": pat, "emoji": "heart"}),
+        );
+        assert_eq!(rcode, "forbidden", "{state}: reaction on hidden #secret must be forbidden");
+
+        // 2. Thread under Alice's private aside in `#open`: Bob MUST get `forbidden` ("private"), never `chat_read_only`
+        let id3 = w.id();
+        let (acode, amsg) = w.refusal(
+            &bob,
+            "message.send",
+            &scope,
+            &id3,
+            json!({"channel_id": aside_thread, "authors": [pat], "text": "probe", "entities": []}),
+        );
+        assert_eq!(acode, "forbidden", "{state}: aside thread must refuse forbidden before read_only: {amsg}");
+        assert!(amsg.contains("private"), "{state}: expected private refusal, got: {amsg}");
+
+        // 3. Bob editing Alice's message in closed `#open`: author check runs BEFORE read_only, agreeing across ingest & perms
+        let (ecode, emsg) = w.refusal(
+            &bob,
+            "message.edit",
+            &scope,
+            &alice_open,
+            json!({"message_id": alice_open, "text": "hijack", "entities": []}),
+        );
+        assert_eq!((ecode.as_str(), emsg.as_str()), ("forbidden", "only its author can edit a message"), "{state}: ingest edit");
+        let t = w.at();
+        let edit_op = make_op(
+            w.id(),
+            "message.edit",
+            &scope,
+            Some(&alice_open),
+            t,
+            70,
+            json!({"message_id": alice_open, "text": "hijack", "entities": []}),
+        );
+        let pd = perms::write_decision(&w.c, &bob, &edit_op).unwrap().unwrap();
+        assert_eq!((pd.code, pd.message.as_str()), ("forbidden", "only its author can edit a message"), "{state}: perms edit");
+
+        // 4. Controls: authorized viewer Bob (even read_only role!) on `#open` gets D-271 `chat_read_only`;
+        //    owner Alice editing her own message on `#open` gets D-271 `chat_read_only`.
+        let id4 = w.id();
+        let (ok_code, ok_msg) = w.refusal(
+            &bob,
+            "message.send",
+            &scope,
+            &id4,
+            json!({"channel_id": open, "authors": [pat], "text": "late", "entities": []}),
+        );
+        assert_eq!((ok_code.as_str(), ok_msg.as_str()), (READ_ONLY, expected_ro_text), "{state}: viewable #open -> chat_read_only");
+        let (own_code, own_msg) = w.refusal(
+            &alice,
+            "message.edit",
+            &scope,
+            &alice_open,
+            json!({"message_id": alice_open, "text": "late edit", "entities": []}),
+        );
+        assert_eq!((own_code.as_str(), own_msg.as_str()), (READ_ONLY, expected_ro_text), "{state}: owner edit -> chat_read_only");
+    }
+
+    // 5. Guest of `#public` sending into a thread whose parent was physically erased -> `forbidden` (never `chat_read_only`),
+    //    whereas a space member gets `chat_read_only` ("The message this thread belongs to was deleted").
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let guest = w.account("person", "guest");
+    let kai = w.member(&alice, "Kai");
+    let pat = w.member(&bob, "Pat");
+    let gmem = w.member(&guest, "Guest");
+    let space = w.space(&alice, "shared", "Shared");
+    let scope = format!("space:{space}");
+    w.join(&alice, &space, &bob);
+    let open = w.channel(&alice, &space, "text", "open", json!({}));
+    let other = w.channel(&alice, &space, "text", "other", json!({}));
+    w.op(
+        &alice,
+        "channel.set_permission",
+        &scope,
+        &open,
+        json!({"target_type": "account", "target_id": guest, "allow": ["view"], "deny": []}),
+    );
+    let parent = w.say(&alice, &space, &other, &[&kai], "parent");
+    let thread = w.channel(&alice, &space, "thread", "t", json!({"parent_message_id": parent}));
+    w.c.execute("DELETE FROM message WHERE id = ?1", [&parent]).unwrap();
+
+    let gid = w.id();
+    let (gcode, _) = w.refusal(&guest, "message.send", &scope, &gid, json!({"channel_id": thread, "authors": [gmem], "text": "x"}));
+    assert_eq!(gcode, "forbidden", "guest without root channel must get forbidden, not chat_read_only");
+    let bid = w.id();
+    let (bcode, bmsg) = w.refusal(&bob, "message.send", &scope, &bid, json!({"channel_id": thread, "authors": [pat], "text": "x"}));
+    assert_eq!((bcode.as_str(), bmsg.as_str()), (READ_ONLY, "The message this thread belongs to was deleted"));
 }

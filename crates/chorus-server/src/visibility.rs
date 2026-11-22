@@ -166,16 +166,19 @@ fn channel_accessible(conn: &Connection, author: &str, channel_id: &str) -> rusq
         };
         match (&expected_space, &space_id) {
             (None, Some(s)) => expected_space = Some(s.clone()),
-            (Some(want), got) if got.as_deref() != Some(want.as_str()) => return Ok(false),
+            // Cross-space / cyclic / broken thread chains have no root channel and are refused by
+            // `perms::write_decision` (`forbidden` for guests or `chat_read_only` per D-271 for
+            // members), rather than misreporting them as another account's private aside.
+            (Some(want), got) if got.as_deref() != Some(want.as_str()) => return Ok(true),
             _ => {}
         }
         if kind.as_deref() != Some("thread") {
             return Ok(true);
         }
         if !seen.insert(cur.clone()) {
-            return Ok(false);
+            return Ok(true);
         }
-        let Some(parent_id) = parent else { return Ok(false) };
+        let Some(parent_id) = parent else { return Ok(true) };
         let parent_row: Option<(Option<String>, Option<String>, String)> = conn
             .prepare_cached("SELECT account_id, visibility, channel_id FROM message WHERE id = ?1")?
             .query_row([&parent_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))

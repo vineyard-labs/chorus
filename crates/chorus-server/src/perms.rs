@@ -337,8 +337,35 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             }
         }
     }
-    // D-271: an archived or deleted chat, a deleted space or an erased thread parent is read-only
-    // for everyone, with its own reason (ingest asks `read_only` first, for its code)
+    // D3 r7 Group E (Hydrogen 4): before disclosing D-271 read-only state, a non-owner must be
+    // allowed to view the target channel whenever its root channel exists (matching the live
+    // permission error text so a closed hidden channel is indistinguishable from a live one). A
+    // guest (not a member of the space) is also refused when no root channel exists.
+    if owner != author
+        && let Some(channel) = chat_target(conn, o)?
+    {
+        let has_root: bool = conn
+            .prepare_cached(&format!("SELECT {} IS NOT NULL", root_sql("?1")))?
+            .query_row([&channel], |r| r.get(0))?;
+        let perm_label = match o.kind.as_str() {
+            "message.send" | "message.forward" => "send",
+            "reaction.add" | "reaction.remove" => "react",
+            _ => "view",
+        };
+        if has_root {
+            if !can(conn, author, &channel, "view")? {
+                return Ok(Some(WriteDenial::forbidden(format!(
+                    "you don't have the {perm_label} permission in this channel"
+                ))));
+            }
+        } else if role(conn, author, space)?.is_none() {
+            return Ok(Some(WriteDenial::forbidden(format!(
+                "you don't have the {perm_label} permission in this channel"
+            ))));
+        }
+    }
+    // D-271: an archived or deleted chat, a deleted space or a deleted/erased thread parent is
+    // read-only for everyone who can see the chat, with its own code (`chat_read_only`) and reason.
     if let Some(why) = read_only(conn, o)? {
         return Ok(Some(WriteDenial::read_only(why)));
     }

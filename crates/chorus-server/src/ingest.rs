@@ -127,12 +127,6 @@ fn accept_op(
     {
         return Ok((AckResult::err(o.id, "forbidden", "a person's self profile must stay active".into(), false), None));
     }
-    // D-271: a write into an archived or deleted chat, a deleted space or a thread whose parent
-    // message was erased is refused for everyone with its own code, before any other check can
-    // answer with a less true reason; the device keeps it in Sync issues
-    if !preserved && let Some(why) = crate::perms::read_only(conn, &o)? {
-        return Ok((AckResult::err(o.id, crate::perms::READ_ONLY, why, false), None));
-    }
     if let Some(why) = crate::fronts::write_denied(conn, &author, &o)? {
         return Ok((AckResult::err(o.id, "forbidden", why, false), None));
     }
