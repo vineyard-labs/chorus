@@ -236,6 +236,14 @@ fn message_channel(conn: &Connection, message: &str) -> rusqlite::Result<Option<
         .optional()
 }
 
+/// Whether the op log has ever recorded an op for `entity_id` (including purged tombstones
+/// rewritten to `{"purged":true}` by `purge::run`), so a missing projection row is known erased
+/// rather than late-arriving (Opus 3 / Hydrogen 4).
+fn entity_seen_in_log(conn: &Connection, entity_id: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM op WHERE entity_id = ?1)")?
+        .query_row([entity_id], |r| r.get(0))
+}
+
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
@@ -350,6 +358,9 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             }
             Some(_) => {}
             None => {
+                if entity_seen_in_log(conn, id)? {
+                    return Ok(Some(WriteDenial::forbidden("that message was erased")));
+                }
                 let is_space_member = owner == author || role(conn, author, space)?.is_some();
                 return Ok(Some(if is_space_member {
                     WriteDenial::later("unknown_parent", "that message isn't here yet", 30_000)

@@ -320,12 +320,16 @@ pub trait ClientStore {
     fn trim(&mut self, window: i64);
     /// [`ClientStore::trim`] for just these ops (ones confirmed a moment ago).
     fn trim_ids(&mut self, window: i64, ids: &[String]);
-    /// Whether the local creating op for `id`'s entity has already been permanently rejected on
-    /// this device, so retrying an `unknown_parent` ack for `id` can never succeed.
-    fn parent_rejected(&self, _id: &str) -> bool {
-        false
-    }
+    /// Whether the local creating op for `id`'s entity has already been permanently rejected or
+    /// dismissed from *Sync issues* on this device, so retrying an `unknown_parent` ack for `id`
+    /// can never succeed (no default `false`: every store must answer).
+    fn parent_rejected(&self, id: &str) -> bool;
 }
+
+/// Maximum `unknown_parent` retry attempts before moving a held op to *Sync issues* (Opus 3 / Hydrogen 4).
+pub const UNKNOWN_PARENT_MAX_RETRIES: u32 = 5;
+/// Maximum wall time (ms) an op may stay held on `unknown_parent` before moving to *Sync issues*.
+pub const UNKNOWN_PARENT_MAX_HOLD_MS: i64 = 5 * 60 * 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClientState {
@@ -357,6 +361,10 @@ pub struct ClientEngine {
     /// may be sent again. [`ClientEngine::pump`] skips them until then; `now` is the device
     /// time of the latest event, set by the caller (`Replica::on_frame`, `tick`, `create`).
     pub held: BTreeMap<String, i64>,
+    /// First device time (`now`) an op received `unknown_parent`, to bound hold duration.
+    unknown_parent_since: BTreeMap<String, i64>,
+    /// Number of `unknown_parent` acks received per op id, to bound retry count.
+    unknown_parent_retries: BTreeMap<String, u32>,
     pub now: i64,
 }
 
@@ -373,6 +381,8 @@ impl ClientEngine {
             repairing: HashMap::new(),
             window: None,
             held: BTreeMap::new(),
+            unknown_parent_since: BTreeMap::new(),
+            unknown_parent_retries: BTreeMap::new(),
             now: 0,
         }
     }
@@ -486,6 +496,9 @@ impl ClientEngine {
                 for r in results {
                     match (r.seq, r.occurred_at, r.error) {
                         (Some(seq), Some(at), None) => {
+                            self.held.remove(&r.id);
+                            self.unknown_parent_since.remove(&r.id);
+                            self.unknown_parent_retries.remove(&r.id);
                             let stamp = Stamp {
                                 seq,
                                 occurred_at: at,
@@ -495,11 +508,29 @@ impl ClientEngine {
                             };
                             store.ack(&r.id, &stamp)
                         }
-                        (_, _, Some(e)) if !e.retry => store.reject(&r.id, e),
-                        (_, _, Some(mut e)) if e.code == "unknown_parent" && store.parent_rejected(&r.id) => {
-                            e.retry = false;
-                            e.retry_after_ms = None;
+                        (_, _, Some(e)) if !e.retry => {
+                            self.held.remove(&r.id);
+                            self.unknown_parent_since.remove(&r.id);
+                            self.unknown_parent_retries.remove(&r.id);
                             store.reject(&r.id, e);
+                        }
+                        (_, _, Some(mut e)) if e.code == "unknown_parent" => {
+                            let first = *self.unknown_parent_since.entry(r.id.clone()).or_insert(self.now);
+                            let attempts =
+                                self.unknown_parent_retries.entry(r.id.clone()).and_modify(|n| *n += 1).or_insert(1);
+                            let expired = store.parent_rejected(&r.id)
+                                || *attempts >= UNKNOWN_PARENT_MAX_RETRIES
+                                || self.now.saturating_sub(first) >= UNKNOWN_PARENT_MAX_HOLD_MS;
+                            if expired {
+                                self.held.remove(&r.id);
+                                self.unknown_parent_since.remove(&r.id);
+                                self.unknown_parent_retries.remove(&r.id);
+                                e.retry = false;
+                                e.retry_after_ms = None;
+                                store.reject(&r.id, e);
+                            } else if let Some(ms) = e.retry_after_ms {
+                                self.held.insert(r.id.clone(), self.now.saturating_add(ms));
+                            }
                         }
                         (_, _, Some(AckError { retry_after_ms: Some(ms), .. })) => {
                             self.held.insert(r.id.clone(), self.now.saturating_add(ms));
@@ -598,6 +629,10 @@ pub struct MemStore {
     /// Op ids evicted since the last [`MemStore::take_dirty`] (to delete from storage).
     #[serde(skip)]
     pub removed: BTreeSet<String>,
+    /// Entities whose rejected creating op was dismissed from *Sync issues*, so sibling ops
+    /// (`message.edit`, `poll.vote`, …) still know their parent was rejected even after dismissal.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) dismissed_parents: BTreeSet<String>,
 }
 
 impl MemStore {
@@ -788,6 +823,9 @@ impl ClientStore for MemStore {
     }
     fn parent_rejected(&self, id: &str) -> bool {
         let Some(entity) = self.ops.get(id).and_then(|o| o.entity()) else { return false };
+        if self.dismissed_parents.contains(entity) {
+            return true;
+        }
         self.rejected.keys().any(|rid| {
             self.ops.get(rid).is_some_and(|o| {
                 o.entity() == Some(entity)
@@ -1328,6 +1366,124 @@ mod tests {
         assert!(
             !store.rejected.contains_key(&orphan_edit.id) && engine.held.contains_key(&orphan_edit.id),
             "edit whose parent may still arrive stays held for retry"
+        );
+    }
+
+    #[test]
+    fn unknown_parent_stops_after_hold_cap_and_after_parent_dismissed() {
+        let mut store = MemStore::default();
+        let mut engine = ClientEngine::new("d");
+        engine.on_frame(
+            &mut store,
+            Frame::Welcome {
+                server_time: 0,
+                epoch: "1".into(),
+                account_id: "a".into(),
+                offset_ms: 0,
+                scopes: vec!["space:s".into()],
+                max_seq: BTreeMap::new(),
+                reconcile: false,
+                core_min: String::new(),
+            },
+        );
+        // 1. Orphan edit whose parent never arrives must move to `rejected` (Sync issues) after hold cap.
+        let orphan_entity = crate::id::new_id(20, [7; 10]);
+        let mut orphan_edit = confirmed(10, "space:s");
+        orphan_edit.seq = None;
+        orphan_edit.kind = "message.edit".into();
+        orphan_edit.entity_id = Some(orphan_entity);
+        store.add_local(orphan_edit.clone());
+
+        for step in 0..10 {
+            engine.now = step * 60_000;
+            let frames = engine.pump(&store);
+            if frames.is_empty() {
+                break;
+            }
+            let batch = match &frames[0] {
+                Frame::Push { batch, .. } => batch.clone(),
+                other => panic!("expected Push, got {other:?}"),
+            };
+            engine.on_frame(
+                &mut store,
+                Frame::Ack {
+                    batch,
+                    results: vec![AckResult::later(
+                        orphan_edit.id.clone(),
+                        "unknown_parent",
+                        "that message isn't here yet".into(),
+                        30_000,
+                    )],
+                },
+            );
+        }
+        assert!(
+            store.rejected.contains_key(&orphan_edit.id),
+            "unknown_parent hold must expire to rejected (Sync issues), never retry forever"
+        );
+        assert!(!engine.held.contains_key(&orphan_edit.id));
+
+        // 2. Replica::dismiss_issue on a rejected `message.send` must not leave a sibling edit held forever.
+        let mut replica = crate::replica::Replica::new("d2", 1);
+        replica.on_frame(
+            Frame::Welcome {
+                server_time: 0,
+                epoch: "1".into(),
+                account_id: "a".into(),
+                offset_ms: 0,
+                scopes: vec!["space:s".into()],
+                max_seq: BTreeMap::new(),
+                reconcile: false,
+                core_min: String::new(),
+            },
+            1000,
+        );
+        let msg_entity = crate::id::new_id(21, [6; 10]);
+        let mut send = confirmed(11, "space:s");
+        send.seq = None;
+        send.kind = "message.send".into();
+        send.entity_id = Some(msg_entity.clone());
+        let mut edit = confirmed(12, "space:s");
+        edit.seq = None;
+        edit.kind = "message.edit".into();
+        edit.entity_id = Some(msg_entity);
+        replica.store.add_local(send.clone());
+        replica.store.add_local(edit.clone());
+        let pushed = replica.engine.pump(&replica.store);
+        let batch = match &pushed[0] {
+            Frame::Push { batch, .. } => batch.clone(),
+            other => panic!("expected Push, got {other:?}"),
+        };
+        // First reject `send` (its Ack pumps `edit` into a second batch `b2` in-flight),
+        // then user dismisses `send` from Sync issues BEFORE `b2`'s `unknown_parent` arrives.
+        let out = replica.on_frame(
+            Frame::Ack {
+                batch: batch.clone(),
+                results: vec![AckResult::err(send.id.clone(), "forbidden", "excluded".into(), false)],
+            },
+            1000,
+        );
+        let batch2 = match &out[0] {
+            Frame::Push { batch, .. } => batch.clone(),
+            other => panic!("expected Push for edit, got {other:?}"),
+        };
+        assert!(replica.dismiss_issue(&send.id), "dismiss_issue removes rejected send");
+        // Now `edit` gets `unknown_parent` -> must move to Sync issues immediately, not loop forever!
+        replica.on_frame(
+            Frame::Ack {
+                batch: batch2,
+                results: vec![AckResult::later(
+                    edit.id.clone(),
+                    "unknown_parent",
+                    "that message isn't here yet".into(),
+                    30_000,
+                )],
+            },
+            2000,
+        );
+        assert!(
+            replica.store.rejected.contains_key(&edit.id),
+            "edit whose rejected parent was dismissed from Sync issues must move to rejected"
         );
     }
 }

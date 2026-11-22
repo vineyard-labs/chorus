@@ -567,6 +567,17 @@ impl ClientStore for Lite {
     }
     fn trim(&mut self, _window: i64) {}
     fn trim_ids(&mut self, _window: i64, _ids: &[String]) {}
+    fn parent_rejected(&self, id: &str) -> bool {
+        let Some(entity) = self.pending.get(id).and_then(|o| o.entity()) else { return false };
+        self.rejected.keys().any(|rid| {
+            self.pending.get(rid).is_some_and(|o| {
+                o.entity() == Some(entity)
+                    && chorus_core::op::spec(&o.kind).is_some_and(|s| {
+                        matches!(s.action, chorus_core::op::Action::Create | chorus_core::op::Action::Append)
+                    })
+            })
+        })
+    }
 }
 
 // ─── devices ─────────────────────────────────────────────────────────────────

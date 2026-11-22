@@ -1499,6 +1499,98 @@ fn refusal_order_checks_view_before_edit_author_and_repeat_send() {
     );
 }
 
+/// Opus 3 & Hydrogen 4: an offline `message.edit` (or `poll.vote` / `message.poll_close` /
+/// `poll.nudge`) targeting a message that was physically purged via `purge::run` must be refused
+/// permanently (`retry == false`), NEVER held forever with `unknown_parent`.
+#[test]
+fn an_edit_and_poll_to_a_purged_message_are_refused_not_held() {
+    use chorus_server::{config, purge};
+
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let kai = w.member(&alice, "Kai");
+    let space = w.space(&alice, "shared", "Shared");
+    let scope = format!("space:{space}");
+    let room = w.channel(&alice, &space, "text", "room", json!({}));
+
+    let poll_def = json!({
+        "question": "Pick?",
+        "multiple": false,
+        "options": [{"id": "a", "text": "A"}, {"id": "b", "text": "B"}]
+    });
+    let m_id = w.id();
+    w.op(
+        &alice,
+        "message.send",
+        &scope,
+        &m_id,
+        json!({"channel_id": room, "authors": [kai], "text": "to purge", "entities": [], "poll": poll_def}),
+    );
+
+    let dir = std::env::temp_dir().join(format!("chorus-purge-r8-{}", w.id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = config::Config::default();
+    cfg.server.data_dir = dir.clone();
+    let purged = purge::run(&cfg, &mut w.c, &purge::Target::Message(m_id.clone()), "test").unwrap();
+    assert!(!purged.is_empty(), "purge must rewrite M's op");
+
+    let t = w.at();
+    // 1. Offline message.edit on purged M -> permanent refusal (`retry == false`), NOT `unknown_parent`
+    let edit = make_op(
+        w.id(),
+        "message.edit",
+        &scope,
+        Some(&m_id),
+        t,
+        80,
+        json!({"message_id": m_id, "text": "offline edit", "entities": []}),
+    );
+    let (ack, accepted) = ingest::accept(&w.c, &session(&alice, t), edit, t, false).unwrap();
+    assert!(accepted.is_none());
+    let err = ack.error.expect("edit on purged message must be refused");
+    assert!(!err.retry, "edit on purged message must NOT be held for retry: {err:?}");
+    assert_ne!(err.code, "unknown_parent", "edit on purged message must not return unknown_parent: {err:?}");
+
+    // 2. Offline poll.vote, message.poll_close, poll.nudge on purged M -> permanent refusal (`retry == false`)
+    let vote = make_op(
+        w.id(),
+        "poll.vote",
+        &format!("account:{alice}"),
+        Some(&m_id),
+        t + 1,
+        81,
+        json!({"member_id": kai, "choices": ["a"]}),
+    );
+    let err = ingest::accept(&w.c, &session(&alice, t + 1), vote, t + 1, false).unwrap().0.error.unwrap();
+    assert!(!err.retry && err.code != "unknown_parent", "vote on purged poll must be permanent: {err:?}");
+
+    let close = make_op(
+        w.id(),
+        "message.poll_close",
+        &scope,
+        Some(&m_id),
+        t + 2,
+        82,
+        json!({"channel_id": room}),
+    );
+    let err = ingest::accept(&w.c, &session(&alice, t + 2), close, t + 2, false).unwrap().0.error.unwrap();
+    assert!(!err.retry && err.code != "unknown_parent", "poll_close on purged poll must be permanent: {err:?}");
+
+    let nudge = make_op(
+        w.id(),
+        "poll.nudge",
+        &format!("account:{alice}"),
+        Some(&m_id),
+        t + 3,
+        83,
+        json!({"member_ids": [kai], "by_member_id": kai}),
+    );
+    let err = ingest::accept(&w.c, &session(&alice, t + 3), nudge, t + 3, false).unwrap().0.error.unwrap();
+    assert!(!err.retry && err.code != "unknown_parent", "poll_nudge on purged poll must be permanent: {err:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Group F: (1) per owner decision D-273 (2026-11-22), a soft-deleted thread parent (`message.delete`
 /// setting `deleted_at`) leaves its threads OPEN across `read_only`, `identity_load`, notifications,
 /// and `search_view`, while physical erasure closes them (`chat_read_only` / `Kept::Closed` /
