@@ -57,10 +57,11 @@ it('follows the suggested author until someone picks, and posts only with words 
   expect(c.canPost).toBe(false);
 });
 
-it('a reply starts with the thread’s audience; a new post with the account default (D-117)', () => {
+it('a reply starts with the thread’s audience (including buckets); a new post with the account default (D-117, D-440)', () => {
   const reply = new Composer('acct', 'reply:p1');
-  reply.attach(fixture(), { replyVisibility: 'server' });
-  expect(reply.draft.visibility).toBe('server');
+  reply.attach(fixture({ bucket: { b1: row({ name: 'Close' }) } }), { replyAudience: { mode: 'buckets', bucket_ids: ['b1'] } });
+  expect(reply.draft.visibility).toBe('buckets');
+  expect(reply.draft.bucketIds).toEqual(['b1']);
   const main = new Composer('acct', 'main');
   main.attach(fixture({ pref: { 'acct||journal.default_audience': row({ value: { mode: 'friends' } }) } }));
   expect(main.draft.visibility).toBe('friends');
@@ -70,7 +71,7 @@ it('sends a post op and keeps author and audience, clearing what was said', asyn
   const create = vi.spyOn(sync, 'create').mockImplementation(() => undefined as never);
   vi.spyOn(sync, 'newId').mockReturnValue('new');
   const c = new Composer('acct', 'reply:p1');
-  c.attach(fixture(), { authors: ['kai'], replyVisibility: 'followers' });
+  c.attach(fixture(), { authors: ['kai'], replyAudience: { mode: 'followers' } });
   c.draft.body = 'a **reply**';
   c.setAuthors(['kai']);
   expect(await c.send()).toBe(true);

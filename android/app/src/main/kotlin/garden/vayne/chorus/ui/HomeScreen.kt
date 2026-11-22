@@ -107,7 +107,7 @@ internal class HomeRoutes(
     val onHistory: () -> Unit,
     val onJournal: () -> Unit,
     val onPost: (String) -> Unit,
-    val onReply: (String) -> Unit,
+    val onReply: (garden.vayne.chorus.data.ReplyLaunch) -> Unit,
     /** The Journal composer, new. */
     val onWrite: () -> Unit,
     /** A member's profile (a person's own, to fill in). */
@@ -317,7 +317,10 @@ internal fun HomeScreen(chorus: Chorus, model: Model, routes: HomeRoutes) {
                     "new_from_friends" -> if (feed.isNotEmpty()) {
                         item(key = "feed_head") { HomeHeader("New from friends", "Journal") { routes.onJournal() } }
                         for ((name, post) in feed) item(key = "p:${post.id}") {
-                            SharedPostPreview(post, name, chorus, model, onThread = { routes.onPost(it.id) }, onReply = { routes.onReply(it.id) },
+                            SharedPostPreview(post, name, chorus, model, onThread = { routes.onPost(it.id) }, onReply = { p0 ->
+                                routes.onReply(garden.vayne.chorus.data.ReplyLaunch.forRemote(p0.id, p0.visibilityRaw, p0.accountId, p0.looks.handle,
+                                    chorus.device?.accountId, model.sharingBuckets.map { it.first }.toSet()))
+                            },
                                 onOpenPost = routes.onPost)
                             HorizontalDivider(color = p.line)
                         }

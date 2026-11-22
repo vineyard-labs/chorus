@@ -122,7 +122,9 @@ android/
   accepted writes drain before the replacement reads, and old callbacks cannot write afterward.
   Cancel/Back closes the composer while retaining its draft. Incoming shares append only after
   review when a draft exists; new-entry/reply/quote launches ask before changing its context,
-  preserving existing text and author choices. Launches queue during posting. Unreadable metadata
+  preserving existing text and author choices. Replies start with the parent post's mapped audience
+  and show a quiet note under the audience if the parent post's account cannot read it, using
+  already-known follows and local bucket assignments (D-440). Launches queue during posting. Unreadable metadata
   retains the exact original for recovery; missing file grants retain references and ask for
   reselection/removal, never silently omit a file. A durable chosen post ID is reconciled against
   persisted own-account create ops after cancellation/restart, including deleted posts. These
@@ -438,7 +440,10 @@ feels like Android's. The app bar reads "Posting as Violet" (a sheet of our face
 follows the front) and carries Search, Feeds and More (a singlet's My profile is More's first row).
 A post starts from the quick box (at 641 px and up), the phone's pencil button above the tab bar,
 the sidebar's **New post** (any route, 1024 px and up), or `n` on the Journal; the dialog loads on
-first use. A post arriving while the reader is scrolled down raises a "New posts" pill
+first use. A reply box starts with the parent post's mapped audience (own posts keep live buckets;
+another account's post maps to the closest mode equivalent, `buckets` → `friends`) and shows one
+quiet line under the audience if the parent account won't see the reply, using known follows without
+extra requests (D-440). A post arriving while the reader is scrolled down raises a "New posts" pill
 (`feed-arrivals.ts`, Android's rule); our own post scrolls to the top instead, and new posts fade in.
 
 ### 4.3 Offline window

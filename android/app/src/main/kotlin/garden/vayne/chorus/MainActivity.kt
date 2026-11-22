@@ -293,7 +293,7 @@ private fun App(chorus: Chorus, invite: String?, sharedDraft: SharedDraft?,
     val destinationState = androidx.compose.runtime.key(chorus.device?.accountId) {
         androidx.compose.runtime.saveable.rememberSaveableStateHolder()
     }
-    var journalReplyPost by rememberSaveable { mutableStateOf<String?>(null) }
+    var journalReplyPost by remember { mutableStateOf<garden.vayne.chorus.data.ReplyLaunch?>(null) }
     var journalOpenPost by rememberSaveable { mutableStateOf<String?>(null) }
     var journalOpenProfile by rememberSaveable { mutableStateOf<String?>(null) }
     var chatShare by remember { mutableStateOf<SharedDraft?>(null) }
@@ -561,7 +561,7 @@ private fun App(chorus: Chorus, invite: String?, sharedDraft: SharedDraft?,
                         onHistory = { historyFront = null; historyReview = false; tab = Tab.History },
                         onJournal = { tab = Tab.Journal },
                         onPost = { id -> journalReplyPost = null; journalOpenPost = id; tab = Tab.Journal },
-                        onReply = { id -> journalReplyPost = id; tab = Tab.Journal },
+                        onReply = { req -> journalReplyPost = req; tab = Tab.Journal },
                         onWrite = { journalReplyPost = null; journalOpenPost = null; journalNewEntry = System.nanoTime(); tab = Tab.Journal },
                         onProfile = { id -> journalOpenProfile = id; journalOpenPost = null; tab = Tab.Journal }))
                     Tab.Fronting -> Home(chorus, model, onFronts = { frontsOpen = true }, onHistory = { historyFront = it; historyReview = false; tab = Tab.History },
@@ -600,7 +600,7 @@ private fun App(chorus: Chorus, invite: String?, sharedDraft: SharedDraft?,
                         onStageCapture = { chatStageCapture = it })
                     Tab.People -> FriendsScreen(chorus, model,
                         onOpenChat = { spaceId -> chatSpace = spaceId; chatChannel = null; chatSearchHit = null; tab = Tab.Chat },
-                        onReplyPost = { postId -> journalReplyPost = postId; tab = Tab.Journal },
+                        onReplyPost = { req -> journalReplyPost = req; tab = Tab.Journal },
                         onFocusedRoute = { friendsFocused = it },
                         openRoute = friendsRoute, onRouteConsumed = { friendsRoute = null })
                     Tab.Members -> Members(chorus, model, onJournal = { member, post ->

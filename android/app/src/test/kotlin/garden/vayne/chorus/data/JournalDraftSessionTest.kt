@@ -341,4 +341,29 @@ class JournalDraftSessionTest {
         current.checkpoint(); current.detach(); f.owner = "https://a|account-a"
         val reopened = f.session(); reopened.restore(); assertEquals("**our words** 😀\nsecond line", reopened.state.value.draft.body)
     }
+
+    @Test fun replyLaunchCarriesParentBucketsAndTargetAndQuoteClearsTarget() = runBlocking {
+        val f = Fixture(); val session = f.session(); session.restore()
+        session.enqueue(JournalLaunch("r1", "reply", post = "p1", audience = "buckets", buckets = listOf("close"),
+            targetAccount = null, targetHandle = null))
+        session.resolveLaunch(true)
+        assertEquals("p1", session.state.value.draft.reply)
+        assertEquals("buckets", session.state.value.draft.audience)
+        assertEquals(listOf("close"), session.state.value.draft.buckets)
+        assertNull(session.state.value.draft.replyAccount)
+        session.enqueue(JournalLaunch("r2", "reply", post = "p2", audience = "friends", buckets = emptyList(),
+            targetAccount = "other", targetHandle = "stars"))
+        session.resolveLaunch(true)
+        assertEquals("friends", session.state.value.draft.audience)
+        assertEquals(emptyList<String>(), session.state.value.draft.buckets)
+        assertEquals("other", session.state.value.draft.replyAccount)
+        assertEquals("stars", session.state.value.draft.replyHandle)
+        session.checkpoint(); val reopened = f.session(); reopened.restore()
+        assertEquals("other", reopened.state.value.draft.replyAccount)
+        assertEquals("stars", reopened.state.value.draft.replyHandle)
+        reopened.enqueue(JournalLaunch("q1", "quote", post = "p3"))
+        reopened.resolveLaunch(true)
+        assertNull(reopened.state.value.draft.replyAccount)
+        assertNull(reopened.state.value.draft.replyHandle)
+    }
 }

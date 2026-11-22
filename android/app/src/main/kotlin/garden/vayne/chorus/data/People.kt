@@ -20,7 +20,9 @@ data class SharedPost(val id: String, val kind: String, val title: String?, val 
     /** What it answers ([parent] when this reader may read it), what it quotes ([quoted] likewise)
      * and how many replies this reader may see (D-127). */
     val replyTo: String? = null, val parent: ThreadReply? = null, val quotePostId: String? = null,
-    val quoted: ThreadReply? = null, val replyCount: Int = 0, val repostOf: String? = null)
+    val quoted: ThreadReply? = null, val replyCount: Int = 0, val repostOf: String? = null,
+    /** Raw `visibility` JSON from the server (D-440), for starting a reply with the parent's audience. */
+    val visibilityRaw: String? = null)
 
 /**
  * A post's authors as its reader gets them (D-101): member ids, the first one's colour and picture,
@@ -93,7 +95,8 @@ object PeopleApi {
             post.optJSONArray("entities")?.toString() ?: "[]", tags(post), post.optionalText("account_id").orEmpty(),
             AuthorLooks.of(post), post.optionalText("reply_to"), post.optJSONObject("parent")?.let(PostThreads::one),
             post.optJSONObject("quote")?.optionalText("post_id"), post.optJSONObject("quoted")?.let(PostThreads::one),
-            post.optInt("reply_count", 0), post.optionalText("repost_of"))
+            post.optInt("reply_count", 0), post.optionalText("repost_of"),
+            post.opt("visibility")?.takeIf { it != JSONObject.NULL }?.toString())
     }
 
     /** A post's files as the server sent them; one without a blob is skipped. */
@@ -184,7 +187,14 @@ object PeopleApi {
         }
     }
 
-    suspend fun list(dev: DeviceRecord): FollowList = parse(Api.call("GET", dev.base, "/follows", null, dev.session))
+    @Volatile private var lastFollows: Pair<String, FollowList>? = null
+
+    /** The last `/follows` response already loaded for [accountId], or `null` (no new server call). */
+    fun cachedFollows(accountId: String?): FollowList? =
+        accountId?.let { id -> lastFollows?.takeIf { it.first == id }?.second }
+
+    suspend fun list(dev: DeviceRecord): FollowList =
+        parse(Api.call("GET", dev.base, "/follows", null, dev.session)).also { lastFollows = dev.accountId to it }
     suspend fun request(dev: DeviceRecord, handle: String) {
         Api.post(dev.base, "/follows", JSONObject().put("target", handle.trim()), dev.session)
     }

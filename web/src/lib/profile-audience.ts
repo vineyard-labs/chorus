@@ -120,3 +120,49 @@ export function possiblyWidens(next: Audience, previous: Audience): boolean {
   if (next.mode === 'buckets' && previous.mode === 'buckets') return next.bucket_ids.some((id) => !previous.bucket_ids.includes(id));
   return !WITHIN[next.mode].includes(previous.mode);
 }
+
+/** Starting audience for a Journal reply (D-440; identical table in Android `ProfileAudience.replyAudience`):
+ * - Our own post: exact parent audience (filtering buckets to live ones; private if none remain).
+ * - Another account's post: closest equivalent of parent mode (buckets -> friends; unknown/malformed -> server). */
+export function replyAudience(own: boolean, parentVisibility: unknown, liveBuckets: ReadonlySet<string>): Audience {
+  if (own) return liveAudience(audienceOf(parentVisibility), liveBuckets as Set<string>);
+  if (!parentVisibility || typeof parentVisibility !== 'object' || Array.isArray(parentVisibility)) return { mode: 'server' };
+  const mode = (parentVisibility as { mode?: unknown }).mode;
+  if (mode === 'private' || mode === 'friends' || mode === 'followers' || mode === 'following' || mode === 'server') return { mode };
+  if (mode === 'buckets') return { mode: 'friends' };
+  return { mode: 'server' };
+}
+
+export interface ReplyWarningContext {
+  ownAccountId: string | null | undefined;
+  targetAccountId: string | null | undefined;
+  targetHandle: string | null | undefined;
+  followsKnown: boolean;
+  weFollowTarget: boolean;
+  targetFollowsUs: boolean;
+  bucketAssignments: ReadonlyMap<string, ReadonlySet<string>>;
+  liveBuckets: ReadonlySet<string>;
+}
+
+/** One quiet line when a reply's audience would not let the parent post's account read it (D-440).
+ * Uses only what the client already knows about follows and local bucket assignments; never warns for own posts. */
+export function replyVisibilityWarning(audience: Audience, ctx: ReplyWarningContext): string | null {
+  const target = ctx.targetAccountId;
+  if (!target || target === ctx.ownAccountId) return null;
+  let cannotSee = false;
+  switch (audience.mode) {
+    case 'server': cannotSee = false; break;
+    case 'private': cannotSee = true; break;
+    case 'friends': cannotSee = ctx.followsKnown && !(ctx.weFollowTarget && ctx.targetFollowsUs); break;
+    case 'followers': cannotSee = ctx.followsKnown && !ctx.targetFollowsUs; break;
+    case 'following': cannotSee = ctx.followsKnown && !ctx.weFollowTarget; break;
+    case 'buckets': {
+      const inChosenBucket = audience.bucket_ids.some((id) => ctx.liveBuckets.has(id) && !!ctx.bucketAssignments.get(id)?.has(target));
+      cannotSee = !inChosenBucket || (ctx.followsKnown && !ctx.targetFollowsUs);
+      break;
+    }
+  }
+  if (!cannotSee) return null;
+  const handle = ctx.targetHandle?.trim().replace(/^@+/, '');
+  return handle ? `@${handle} won't see this reply` : "They won't see this reply";
+}

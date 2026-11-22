@@ -28,6 +28,7 @@ class FriendsState {
   latest = $state<Record<string, LatestPost | null>>({});
   alerts = $state<Alert[]>([]);
   loaded = $state(false);
+  followsLoaded = $state(false);
   error = $state('');
   /** The tab Friends was on, kept while a friend's page is open. */
   tab = $state(0);
@@ -39,6 +40,14 @@ class FriendsState {
   private loading: Promise<void> | null = null;
 
   row(account: string): FriendRow | undefined { return this.rows.find((r) => r.account.id === account); }
+
+  /** Reuse a `/follows` response another screen already loaded, without making a new server call. */
+  rememberFollows(following: FollowRow[] | undefined, followers: FollowRow[] | undefined) {
+    if (!Array.isArray(following) || !Array.isArray(followers)) return;
+    this.following = following;
+    this.followers = followers;
+    this.followsLoaded = true;
+  }
 
   /** After accepting someone's request: offer following them back, unless we already do or asked. */
   async offerFollowBack(id: string, name: string) {
@@ -66,6 +75,7 @@ class FriendsState {
       this.alerts = (await api('/alerts').catch(() => ({ items: this.alerts }))).items;
       this.following = j.following;
       this.followers = j.followers;
+      this.followsLoaded = true;
       this.views = views;
       this.latest = latest;
       this.loaded = true;

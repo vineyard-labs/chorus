@@ -5,8 +5,9 @@
   // back returns here. Own posts and replies come from this device (so they work offline); other
   // accounts' come from `GET /posts/{id}`, read through the server's audience check.
   import { core } from '../core';
-  import { members, reactions as allReactions, type MemberRow } from '../data';
+  import { buckets, members, reactions as allReactions, type MemberRow } from '../data';
   import { canWriteAs, postReaction, posts } from '../posts';
+  import { replyAudience } from '../profile-audience';
   import { authorProfileHref, mergedReactions, opensPost, quoteView, remoteNames, tagLine, threadAncestors, threadQuotes, threadReplies, type PostDetail, type ThreadItem, type ThreadPost } from '../post-threads';
   import QuoteEmbed from './QuoteEmbed.svelte';
   import { apiFetch } from '../http';
@@ -86,6 +87,13 @@
   };
   const focused = $derived(own ?? (detail ? detail as ThreadPost : null));
   const focusedNames = $derived(own ? own.authors.map(name).join(' & ') : detail ? remoteNames(detail) : '');
+  const focusedOwn = $derived(!!own || detail?.account_id === sync.accountId);
+  const liveBuckets = $derived(new Set(buckets(projection).map((b) => b.id)));
+  const replyStart = $derived(replyAudience(focusedOwn, own ? own.visibility : detail?.visibility, liveBuckets));
+  const replyTarget = $derived(!focusedOwn && detail?.account_id ? {
+    accountId: detail.account_id,
+    handle: detail.author_cards?.find((c) => c.handle)?.handle ?? null,
+  } : null);
 
   function name(memberId: string) {
     return people.get(memberId)?.display_name ?? people.get(memberId)?.name ?? 'Someone';
@@ -204,9 +212,9 @@
     {#if !own}<p class="detail">{when(focused.occurred_at)}{#if replies.length}{' · '}<strong>{replies.length}</strong> {replies.length === 1 ? 'reply' : 'replies'}{/if}{#if quotes.length}{' · '}<button class="stat" onclick={() => (showQuotes = true)}><strong>{quotes.length}</strong> {quotes.length === 1 ? 'quote' : 'quotes'}</button>{/if}</p>{/if}
     <div class="reply-box" id="thread-reply">
       <p class="replying">Replying to <strong>{focusedNames || 'this post'}</strong></p>
-      <!-- another account's reader must be able to read the reply, so it starts server-wide -->
+      <!-- a reply starts with the audience of the post it answers (D-440) -->
       {#key id}<ReplyBox {projection} {dark} replyTo={id} authors={speaker ? [speaker] : []} replyNames={focusedNames || 'this post'}
-        replyVisibility={own ? 'private' : 'server'} onsent={() => void load()} />{/key}
+        replyAudience={replyStart} {replyTarget} onsent={() => void load()} />{/key}
     </div>
   {/if}
 
