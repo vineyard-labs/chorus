@@ -3,9 +3,9 @@
 import type { Audience } from './profile-audience';
 import type { JournalDraft } from './journal-draft';
 
+/** The parent post's account; the warning names it by the handle in the known follows (D-440). */
 export interface ReplyTarget {
   accountId: string;
-  handle?: string | null;
 }
 
 export interface ComposeOptions {
@@ -18,7 +18,7 @@ export interface ComposeOptions {
   replyNames?: string;
   /** a reply's starting audience (D-440: mapped from the parent post's audience) */
   replyAudience?: Audience;
-  /** parent post's account & handle when replying to another account's post (for the visibility warning) */
+  /** parent post's account when replying to another account's post (for the visibility warning) */
   replyTarget?: ReplyTarget | null;
   author?: string;
   audience?: Audience;

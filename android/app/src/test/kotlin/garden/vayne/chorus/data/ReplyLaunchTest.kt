@@ -23,7 +23,7 @@ class ReplyLaunchTest {
 
     @Test fun threadReplyToAnotherAccountsPostMapsAcrossAndNamesThem() {
         val launch = ReplyLaunch.forThread("p1", null, remote("p1", """{"mode":"friends"}"""), "me", emptySet())
-        assertEquals(ReplyLaunch("p1", Audience("friends"), "other", "stars"), launch)
+        assertEquals(ReplyLaunch("p1", Audience("friends"), "other"), launch)
     }
 
     @Test fun ownPostLoadedFromTheServerIsStillOwn() {
@@ -34,7 +34,7 @@ class ReplyLaunchTest {
     /** MainActivity keeps a pending reply across rotation and theme changes as this text. */
     @Test fun aPendingReplySurvivesBeingSavedAsText() {
         for (launch in listOf(ReplyLaunch("p1", Audience("buckets", listOf("close", "family"))),
-            ReplyLaunch("p2", Audience("followers"), "other", "stars"))) {
+            ReplyLaunch("p2", Audience("followers"), "other"))) {
             assertEquals(launch, ReplyLaunch.decode(launch.encode()))
         }
     }

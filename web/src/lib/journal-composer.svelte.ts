@@ -3,7 +3,7 @@
 // everything. No markup: the surfaces in ui/journal/ draw it.
 import { tick } from 'svelte';
 import { validBucketAudience } from './bucket-controls';
-import { audienceOf, liveAudience, POST_AUDIENCE, PRIVATE, replyVisibilityWarning, type Audience } from './profile-audience';
+import { audienceOf, liveAudience, POST_AUDIENCE, PRIVATE, replyWarningFromFollows, type Audience } from './profile-audience';
 import { core } from './core';
 import { bucketAssignments, buckets, members, selfMember, type MemberRow } from './data';
 import { friends } from './friends-state.svelte';
@@ -87,17 +87,10 @@ export class Composer {
   readonly audience = $derived<Audience>(this.draft.visibility === 'buckets' ? { mode: 'buckets', bucket_ids: this.draft.bucketIds } : { mode: this.draft.visibility });
   readonly replyWarning = $derived.by<string | null>(() => {
     if (!this.replyTo || !this.replyTarget || !this.projection) return null;
-    const target = this.replyTarget.accountId;
-    const out = friends.following.find((f) => f.account.id === target);
-    const back = friends.followers.find((f) => f.account.id === target);
-    const handle = out?.account.handle ?? back?.account.handle ?? this.replyTarget.handle;
-    return replyVisibilityWarning(this.audience, {
+    return replyWarningFromFollows(this.audience, {
       ownAccountId: this.accountId,
-      targetAccountId: target,
-      targetHandle: handle,
-      followsKnown: friends.followsLoaded,
-      weFollowTarget: out?.status === 'active',
-      targetFollowsUs: back?.status === 'active',
+      targetAccountId: this.replyTarget.accountId,
+      follows: friends.followsLoaded ? { following: friends.following, followers: friends.followers } : null,
       bucketAssignments: bucketAssignments(this.projection),
       liveBuckets: new Set(this.availableBuckets.map((b) => b.id)),
     });

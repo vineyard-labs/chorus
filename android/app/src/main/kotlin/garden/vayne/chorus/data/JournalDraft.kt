@@ -11,34 +11,32 @@ data class JournalDraftFile(val uri: String, val name: String, val mime: String,
         .put("alt", alt).put("spoiler", spoiler)
 }
 
-/** A reply opener carrying its starting audience and (for another account's post) who wrote it (D-440). */
+/** A reply opener carrying its starting audience and (for another account's post) whose it is (D-440). */
 data class ReplyLaunch(
     val postId: String,
     val audience: Audience,
     val accountId: String? = null,
-    val handle: String? = null,
 ) {
     /** As text, so a pending reply survives the activity being recreated (rotation, theme). */
     fun encode(): String = JSONObject().put("post", postId).put("audience", audience.toJson())
-        .put("account", accountId).put("handle", handle).toString()
+        .put("account", accountId).toString()
 
     companion object {
         /** The reply [encode] wrote, or null when the text can't be read. */
         fun decode(text: String): ReplyLaunch? {
             val j = ProfileAudience.parse(text) as? JSONObject ?: return null
             val post = j.optString("post").takeIf { j.has("post") && !j.isNull("post") && it.isNotEmpty() } ?: return null
-            fun str(key: String) = if (j.isNull(key)) null else j.optString(key)
-            return ReplyLaunch(post, ProfileAudience.of(j.opt("audience")), str("account"), str("handle"))
+            return ReplyLaunch(post, ProfileAudience.of(j.opt("audience")), if (j.isNull("account")) null else j.optString("account"))
         }
 
         fun forOwn(post: JournalPost, liveBuckets: Set<String>): ReplyLaunch =
             ReplyLaunch(post.id, ProfileAudience.replyAudience(true, post.audience.toJson(), liveBuckets))
 
-        fun forRemote(postId: String, visibilityRaw: String?, accountId: String?, handle: String?,
+        fun forRemote(postId: String, visibilityRaw: String?, accountId: String?,
             ownAccountId: String?, liveBuckets: Set<String>): ReplyLaunch {
             val own = accountId != null && accountId == ownAccountId
             val audience = ProfileAudience.replyAudience(own, ProfileAudience.parse(visibilityRaw), liveBuckets)
-            return ReplyLaunch(postId, audience, if (own) null else accountId, if (own) null else handle)
+            return ReplyLaunch(postId, audience, if (own) null else accountId)
         }
 
         /** A thread's reply opener: our own post's exact audience, or the server's copy of the
@@ -47,18 +45,18 @@ data class ReplyLaunch(
         fun forThread(postId: String, own: JournalPost?, remoteRoot: ThreadReply?, ownAccountId: String?,
             liveBuckets: Set<String>): ReplyLaunch? =
             own?.let { forOwn(it, liveBuckets) }
-                ?: remoteRoot?.let { forRemote(postId, it.visibilityRaw, it.accountId, it.handle, ownAccountId, liveBuckets) }
+                ?: remoteRoot?.let { forRemote(postId, it.visibilityRaw, it.accountId, ownAccountId, liveBuckets) }
     }
 }
 
 data class JournalLaunch(val id: String, val kind: String, val text: String = "",
     val files: List<JournalDraftFile> = emptyList(), val post: String? = null,
     val author: String? = null, val audience: String? = null,
-    val buckets: List<String> = emptyList(), val targetAccount: String? = null, val targetHandle: String? = null) {
+    val buckets: List<String> = emptyList(), val targetAccount: String? = null) {
     fun json(): JSONObject = JSONObject().put("id", id).put("kind", kind).put("text", text)
         .put("files", JSONArray(files.map { it.json() })).put("post", post)
         .put("author", author).put("audience", audience)
-        .put("buckets", JSONArray(buckets)).put("targetAccount", targetAccount).put("targetHandle", targetHandle)
+        .put("buckets", JSONArray(buckets)).put("targetAccount", targetAccount)
 }
 
 /** null authors means follow the normal default; [] is an explicit empty selection. The body
@@ -80,9 +78,8 @@ data class JournalDraft(val id: String, val revision: Long = 0, val body: String
     val audienceChosen: Boolean = false,
     /** Who hears about it (D-127): "" as usual, `delayed` (a random 5–60 minutes later) or `none`. */
     val alerts: String = "",
-    /** Parent post's account and handle when replying to another account's post (D-440). */
-    val replyAccount: String? = null,
-    val replyHandle: String? = null) {
+    /** Parent post's account when replying to another account's post (D-440). */
+    val replyAccount: String? = null) {
     val occupied: Boolean get() = body.isNotEmpty() || title.isNotEmpty() || files.isNotEmpty() ||
         authors != null || cw.isNotEmpty() || tags.isNotEmpty() || mood.isNotEmpty() || reply != null ||
         quote != null || poll || options.any { it.isNotEmpty() } || audienceChosen || recovery != null || alerts.isNotEmpty()
@@ -102,7 +99,7 @@ data class JournalDraft(val id: String, val revision: Long = 0, val body: String
         .put("files", JSONArray(files.map { it.json() })).put("editing", editing).put("advanced", advanced)
         .put("sendingPost", sendingPost).put("launches", JSONArray(launches.map { it.json() })).put("recovery", recovery)
         .put("receipts", JSONArray(receipts)).put("alerts", alerts)
-        .put("replyAccount", replyAccount).put("replyHandle", replyHandle).toString()
+        .put("replyAccount", replyAccount).toString()
 
     companion object {
         /** A post's notification choices besides the usual (D-127). */
@@ -143,15 +140,13 @@ data class JournalDraft(val id: String, val revision: Long = 0, val body: String
                 receipts = if (j.has("receipts")) strings("receipts") else emptyList(),
                 alerts = j.optString("alerts").takeIf { it in ALERTS }.orEmpty(),
                 replyAccount = nullable("replyAccount"),
-                replyHandle = nullable("replyHandle"),
                 launches = field(emptyList()) { j.getJSONArray("launches").let { a -> List(a.length()) { i -> a.getJSONObject(i).let {
                     val launchBuckets = if (it.has("buckets") && !it.isNull("buckets"))
                         it.getJSONArray("buckets").let { b -> List(b.length()) { n -> b.getString(n) } } else emptyList()
                     JournalLaunch(it.getString("id"), it.getString("kind"), it.getString("text"), files(it.getJSONArray("files")),
                         it.optString("post").takeIf(String::isNotEmpty), it.optString("author").takeIf(String::isNotEmpty),
                         it.optString("audience").takeIf(String::isNotEmpty), launchBuckets,
-                        it.optString("targetAccount").takeIf { s -> it.has("targetAccount") && !it.isNull("targetAccount") && s.isNotEmpty() },
-                        it.optString("targetHandle").takeIf { s -> it.has("targetHandle") && !it.isNull("targetHandle") && s.isNotEmpty() })
+                        it.optString("targetAccount").takeIf { s -> it.has("targetAccount") && !it.isNull("targetAccount") && s.isNotEmpty() })
                 } } } })
             if (j.optInt("version") != 1 || draft.kind !in setOf("note", "entry") ||
                 draft.audience !in setOf("private", "friends", "followers", "following", "buckets", "server")) damaged = true

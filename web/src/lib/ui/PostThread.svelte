@@ -90,10 +90,7 @@
   const focusedOwn = $derived(!!own || detail?.account_id === sync.accountId);
   const liveBuckets = $derived(new Set(buckets(projection).map((b) => b.id)));
   const replyStart = $derived(replyAudience(focusedOwn, own ? own.visibility : detail?.visibility, liveBuckets));
-  const replyTarget = $derived(!focusedOwn && detail?.account_id ? {
-    accountId: detail.account_id,
-    handle: detail.author_cards?.find((c) => c.handle)?.handle ?? null,
-  } : null);
+  const replyTarget = $derived(!focusedOwn && detail?.account_id ? { accountId: detail.account_id } : null);
 
   function name(memberId: string) {
     return people.get(memberId)?.display_name ?? people.get(memberId)?.name ?? 'Someone';

@@ -108,8 +108,8 @@ class JournalDraftSession(private val storage: EditorDraftStore, val owner: Stri
                 "reply" -> next.copy(reply = launch.post, quote = null,
                     audience = launch.audience ?: if (before.audienceChosen) before.audience else "private",
                     buckets = if (launch.audience != null) launch.buckets else if (before.audienceChosen) before.buckets else emptyList(),
-                    replyAccount = launch.targetAccount, replyHandle = launch.targetHandle)
-                "quote" -> next.copy(quote = launch.post, reply = null, replyAccount = null, replyHandle = null)
+                    replyAccount = launch.targetAccount)
+                "quote" -> next.copy(quote = launch.post, reply = null, replyAccount = null)
                 else -> next
             }
             // Explicit launch author intent only initializes an empty editor. Existing text

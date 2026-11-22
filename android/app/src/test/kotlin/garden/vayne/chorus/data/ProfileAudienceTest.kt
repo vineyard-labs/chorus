@@ -136,4 +136,30 @@ class ProfileAudienceTest {
         assertEquals("@stars won't see this reply", warn(Audience("buckets", listOf("deleted")), followsKnown = false))
         assertEquals("@stars won't see this reply", warn(Audience("buckets", listOf("close")), targetFollowsUs = false))
     }
+
+    @Test fun replyWarningNamesTheAccountFromTheKnownFollowsOnly() {
+        fun follow(handle: String?, status: String = "active") =
+            FollowInfo("f", SpaceAccount("friend-acct", handle, null), status)
+        fun warn(audience: Audience, follows: FollowList?) = ProfileAudience.replyVisibilityWarning(
+            audience, ownAccountId = "me", targetAccountId = "friend-acct", follows = follows,
+            bucketAssignments = emptyMap(), liveBuckets = emptySet())
+        val following = FollowList(listOf(follow("starfield")), emptyList())
+        assertEquals("@starfield won't see this reply", warn(Audience("friends"), following))
+        assertNull(warn(Audience("following"), following))
+        // not in the follows: an author card's handle is a member's (D-126), so the line names nobody
+        assertEquals("They won't see this reply", warn(Audience("private"), null))
+        assertNull(warn(Audience("friends"), null))
+        assertEquals("They won't see this reply", warn(Audience("friends"), FollowList(emptyList(), emptyList())))
+        assertEquals("@starfield won't see this reply",
+            warn(Audience("followers"), FollowList(listOf(follow("starfield")), listOf(follow("starfield", "requested")))))
+    }
+
+    /** The composer's line refreshes when follows arrive after it opened. */
+    @Test fun knownFollowsAreObservablePerAccount() {
+        val list = FollowList(emptyList(), emptyList())
+        PeopleApi.remember("acct-a", list)
+        assertEquals(list, PeopleApi.cachedFollows("acct-a"))
+        assertNull(PeopleApi.cachedFollows("acct-b"))
+        assertEquals("acct-a" to list, PeopleApi.knownFollows.value)
+    }
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import fixture from '../../../fixtures/ui_profile_audience.json';
-import { audienceLabel, audienceOf, effectiveAudience, isPrivate, liveAudience, ownAudience, possiblyWidens, replyAudience, replyVisibilityWarning, sameAudience, withAudience, type Audience } from './profile-audience';
+import { audienceLabel, audienceOf, effectiveAudience, isPrivate, liveAudience, ownAudience, possiblyWidens, replyAudience, replyVisibilityWarning, replyWarningFromFollows, sameAudience, withAudience, type Audience } from './profile-audience';
 
 const names = new Map(Object.entries(fixture.buckets));
 const live = new Set(Object.keys(fixture.buckets));
@@ -130,5 +130,28 @@ describe('reply visibility warning (D-440)', () => {
     expect(replyVisibilityWarning({ mode: 'buckets', bucket_ids: ['family'] }, { ...base, followsKnown: false })).toBe("@stars won't see this reply");
     expect(replyVisibilityWarning({ mode: 'buckets', bucket_ids: ['deleted'] }, { ...base, followsKnown: false })).toBe("@stars won't see this reply");
     expect(replyVisibilityWarning({ mode: 'buckets', bucket_ids: ['close'] }, { ...base, targetFollowsUs: false })).toBe("@stars won't see this reply");
+  });
+});
+
+describe('reply warning from the known follows (D-440)', () => {
+  const person = (id: string, handle: string | null) => ({ id, handle, display_name: null, kind: 'system' });
+  const follow = (id: string, handle: string | null, status = 'active') => ({ id: `f-${id}`, account: person(id, handle), status, created_at: 0 });
+  const ctx = { ownAccountId: 'me', targetAccountId: 'friend-acct', bucketAssignments: new Map(), liveBuckets: new Set<string>() };
+
+  it("names the parent's account by its own handle, from the follows", () => {
+    const follows = { following: [follow('friend-acct', 'starfield')], followers: [] };
+    expect(replyWarningFromFollows({ mode: 'friends' }, { ...ctx, follows })).toBe("@starfield won't see this reply");
+    expect(replyWarningFromFollows({ mode: 'following' }, { ...ctx, follows })).toBeNull();
+  });
+
+  it("names nobody when the account isn't in the follows (an author card's handle is a member's, D-126)", () => {
+    expect(replyWarningFromFollows({ mode: 'private' }, { ...ctx, follows: null })).toBe("They won't see this reply");
+    expect(replyWarningFromFollows({ mode: 'friends' }, { ...ctx, follows: null })).toBeNull();
+    expect(replyWarningFromFollows({ mode: 'friends' }, { ...ctx, follows: { following: [], followers: [] } })).toBe("They won't see this reply");
+  });
+
+  it('a requested follow is not an active one', () => {
+    const follows = { following: [follow('friend-acct', 'starfield')], followers: [follow('friend-acct', 'starfield', 'requested')] };
+    expect(replyWarningFromFollows({ mode: 'followers' }, { ...ctx, follows })).toBe("@starfield won't see this reply");
   });
 });

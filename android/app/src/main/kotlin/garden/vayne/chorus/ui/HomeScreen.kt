@@ -318,7 +318,7 @@ internal fun HomeScreen(chorus: Chorus, model: Model, routes: HomeRoutes) {
                         item(key = "feed_head") { HomeHeader("New from friends", "Journal") { routes.onJournal() } }
                         for ((name, post) in feed) item(key = "p:${post.id}") {
                             SharedPostPreview(post, name, chorus, model, onThread = { routes.onPost(it.id) }, onReply = { p0 ->
-                                routes.onReply(garden.vayne.chorus.data.ReplyLaunch.forRemote(p0.id, p0.visibilityRaw, p0.accountId, p0.looks.handle,
+                                routes.onReply(garden.vayne.chorus.data.ReplyLaunch.forRemote(p0.id, p0.visibilityRaw, p0.accountId,
                                     chorus.device?.accountId, model.sharingBuckets.map { it.first }.toSet()))
                             },
                                 onOpenPost = routes.onPost)

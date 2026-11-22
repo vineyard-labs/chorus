@@ -166,3 +166,31 @@ export function replyVisibilityWarning(audience: Audience, ctx: ReplyWarningCont
   const handle = ctx.targetHandle?.trim().replace(/^@+/, '');
   return handle ? `@${handle} won't see this reply` : "They won't see this reply";
 }
+
+/** A `/follows` row as far as the warning needs it. */
+interface KnownFollow { account: { id: string; handle: string | null }; status: string }
+
+/** [replyVisibilityWarning] from the `/follows` response already loaded (null: not loaded). The line
+ * names the parent's account by the account's own handle from those follows, never an author card's
+ * (that is a member's handle, D-126), and names nobody when the account isn't among them. */
+export function replyWarningFromFollows(audience: Audience, ctx: {
+  ownAccountId: string | null | undefined;
+  targetAccountId: string | null | undefined;
+  follows: { following: readonly KnownFollow[]; followers: readonly KnownFollow[] } | null;
+  bucketAssignments: ReadonlyMap<string, ReadonlySet<string>>;
+  liveBuckets: ReadonlySet<string>;
+}): string | null {
+  const target = ctx.targetAccountId;
+  const out = ctx.follows?.following.find((f) => f.account.id === target);
+  const back = ctx.follows?.followers.find((f) => f.account.id === target);
+  return replyVisibilityWarning(audience, {
+    ownAccountId: ctx.ownAccountId,
+    targetAccountId: target,
+    targetHandle: out?.account.handle ?? back?.account.handle ?? null,
+    followsKnown: ctx.follows !== null,
+    weFollowTarget: out?.status === 'active',
+    targetFollowsUs: back?.status === 'active',
+    bucketAssignments: ctx.bucketAssignments,
+    liveBuckets: ctx.liveBuckets,
+  });
+}

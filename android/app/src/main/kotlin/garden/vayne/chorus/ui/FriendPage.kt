@@ -347,7 +347,7 @@ private fun PersonTabs(chorus: Chorus, model: Model, accountId: String, name: St
                 color = p.ink3, modifier = Modifier.padding(16.dp))
             else -> for (post in list) {
                 SharedPostPreview(post, name, chorus, model, onThread = { onThread(it.id) }, onReply = { p0 ->
-                    onReplyPost(garden.vayne.chorus.data.ReplyLaunch.forRemote(p0.id, p0.visibilityRaw, p0.accountId, p0.looks.handle,
+                    onReplyPost(garden.vayne.chorus.data.ReplyLaunch.forRemote(p0.id, p0.visibilityRaw, p0.accountId,
                         chorus.device?.accountId, model.sharingBuckets.map { it.first }.toSet()))
                 })
                 HorizontalDivider(color = p.line, thickness = .5.dp)

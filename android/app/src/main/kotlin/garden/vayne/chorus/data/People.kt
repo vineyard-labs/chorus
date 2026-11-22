@@ -187,14 +187,20 @@ object PeopleApi {
         }
     }
 
-    @Volatile private var lastFollows: Pair<String, FollowList>? = null
+    private val follows = kotlinx.coroutines.flow.MutableStateFlow<Pair<String, FollowList>?>(null)
+
+    /** The last `/follows` response loaded, with its account: observed, so a reply's "won't see"
+     * line refreshes when follows arrive after the composer opened (D-440). */
+    val knownFollows: kotlinx.coroutines.flow.StateFlow<Pair<String, FollowList>?> = follows
+
+    fun remember(accountId: String, list: FollowList) { follows.value = accountId to list }
 
     /** The last `/follows` response already loaded for [accountId], or `null` (no new server call). */
     fun cachedFollows(accountId: String?): FollowList? =
-        accountId?.let { id -> lastFollows?.takeIf { it.first == id }?.second }
+        accountId?.let { id -> follows.value?.takeIf { it.first == id }?.second }
 
     suspend fun list(dev: DeviceRecord): FollowList =
-        parse(Api.call("GET", dev.base, "/follows", null, dev.session)).also { lastFollows = dev.accountId to it }
+        parse(Api.call("GET", dev.base, "/follows", null, dev.session)).also { remember(dev.accountId, it) }
     suspend fun request(dev: DeviceRecord, handle: String) {
         Api.post(dev.base, "/follows", JSONObject().put("target", handle.trim()), dev.session)
     }

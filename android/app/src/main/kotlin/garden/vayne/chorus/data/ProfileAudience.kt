@@ -151,12 +151,13 @@ object ProfileAudience {
         return if (handle.isNotEmpty()) "@$handle won't see this reply" else "They won't see this reply"
     }
 
-    /** Convenience overload using the client's cached [FollowList] (no new server call). */
+    /** From the `/follows` response already loaded ([follows] null: not loaded; no new server call).
+     * The line names the parent's account by the account's own handle from those follows, never an
+     * author card's (that is a member's handle, D-126), and names nobody when it isn't among them. */
     fun replyVisibilityWarning(
         audience: Audience,
         ownAccountId: String?,
         targetAccountId: String?,
-        targetHandle: String?,
         follows: FollowList?,
         bucketAssignments: Map<String, Set<String>>,
         liveBuckets: Set<String>,
@@ -164,7 +165,7 @@ object ProfileAudience {
         if (targetAccountId.isNullOrBlank() || targetAccountId == ownAccountId) return null
         val out = follows?.following?.find { it.account.id == targetAccountId }
         val back = follows?.followers?.find { it.account.id == targetAccountId }
-        val handle = out?.account?.handle ?: back?.account?.handle ?: targetHandle
+        val handle = out?.account?.handle ?: back?.account?.handle
         return replyVisibilityWarning(
             audience = audience,
             ownAccountId = ownAccountId,

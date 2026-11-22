@@ -136,6 +136,8 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
     onFocusedRoute: (Boolean) -> Unit, externalOpenProfile: String?, onExternalProfileConsumed: () -> Unit, onSearch: (String) -> Unit,
     onMessage: ((String, String) -> Unit)?, onStageCapture: (Boolean) -> Unit) {
     val draftState by session.state.collectAsState()
+    // the reply's "won't see" line follows the follows as they load (D-440)
+    val knownFollows by garden.vayne.chorus.data.PeopleApi.knownFollows.collectAsState()
     fun <T> field(get: (garden.vayne.chorus.data.JournalDraft) -> T,
         set: garden.vayne.chorus.data.JournalDraft.(T) -> garden.vayne.chorus.data.JournalDraft) =
         JournalField({ get(session.state.value.draft) }) { value -> session.edit { set(value) } }
@@ -260,7 +262,7 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
         val req = externalReplyPost ?: return@LaunchedEffect
         if (session.receive(garden.vayne.chorus.data.JournalLaunch("reply:${req.postId}", "reply", post = req.postId,
             audience = req.audience.mode, buckets = req.audience.buckets,
-            targetAccount = req.accountId, targetHandle = req.handle))) onExternalReplyConsumed()
+            targetAccount = req.accountId))) onExternalReplyConsumed()
     }
     fun launchDraft(type: String, post: String? = null, author: String? = null, audience: String? = null) {
         session.enqueue(garden.vayne.chorus.data.JournalLaunch(chorus.newId(), type, post = post, author = author, audience = audience))
@@ -268,7 +270,7 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
     fun launchReply(target: garden.vayne.chorus.data.ReplyLaunch, author: String? = null) {
         session.enqueue(garden.vayne.chorus.data.JournalLaunch(chorus.newId(), "reply", post = target.postId,
             author = author, audience = target.audience.mode, buckets = target.audience.buckets,
-            targetAccount = target.accountId, targetHandle = target.handle))
+            targetAccount = target.accountId))
     }
     fun launchOwnReply(postId: String, author: String? = null) {
         val own = model.posts.find { it.id == postId }
@@ -525,8 +527,7 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
                         audience = garden.vayne.chorus.data.Audience(audience, bucketIds),
                         ownAccountId = chorus.device?.accountId,
                         targetAccountId = draftState.draft.replyAccount,
-                        targetHandle = draftState.draft.replyHandle,
-                        follows = garden.vayne.chorus.data.PeopleApi.cachedFollows(chorus.device?.accountId),
+                        follows = knownFollows?.takeIf { it.first == chorus.device?.accountId }?.second,
                         bucketAssignments = model.bucketAssignments,
                         liveBuckets = liveBuckets,
                     )
@@ -643,7 +644,7 @@ private fun JournalLoaded(chorus: Chorus, model: Model, session: garden.vayne.ch
         val customFeed = feedRowList.find { it.id == journalTab && !it.builtIn }?.feed
         if (customFeed != null) FeedPosts(chorus, model, customFeed, onThread = { threadPostId = it }, onProfile = openFriend)
         else if (journalTab == "friends") JournalFriends(chorus, model, onThread = { threadPostId = it }, onProfile = openFriend, onReply = { post ->
-            launchReply(garden.vayne.chorus.data.ReplyLaunch.forRemote(post.id, post.visibilityRaw, post.accountId, post.looks.handle, chorus.device?.accountId, liveBuckets))
+            launchReply(garden.vayne.chorus.data.ReplyLaunch.forRemote(post.id, post.visibilityRaw, post.accountId, chorus.device?.accountId, liveBuckets))
         }, onQuote = { launchDraft("quote", it) }) else LazyColumn(Modifier.fillMaxSize(), state = feedListState, contentPadding = PaddingValues(bottom = 80.dp)) {
         if (shownEvents.isEmpty()) item {
             EmptyState(if (journalTab == "entries") R.drawable.ic_book else R.drawable.ic_journal, "Nothing yet")
