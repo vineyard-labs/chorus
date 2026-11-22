@@ -1875,6 +1875,10 @@ the measurements of both kept-seed shapes under the machine-wide lock.
 
 ## D7: offsite backups and the S3 stand-in (2026-11-17)
 
+*Superseded in part by D-425 (2026-11-22): there is no sidecar manifest, no server-side monthly
+check and no `offsite-state.json` any more; see "D7 simplified" below. The provider notes, the tar
+and the memory notes still hold.*
+
 **What an S3-compatible provider may differ in** (the stand-in accepts all of these, so none of it
 is exercised by a test; the first real upload is the first external check):
 
@@ -1977,3 +1981,41 @@ settled which side was wrong.
   get protected ACLs from the native creation calls. An NTFS alternate stream would use the ACL of
   its existing file, so it is refused as a key destination. Cleanup uses the native volume/file
   identity, which is independent of timestamps.
+
+## D7 simplified: one object, a receipt, the ordinary restore (D-425, 2026-11-22)
+
+**Shape.** Offsite is now the local snapshot as one `age` tar object per upload attempt, a receipt
+(key, bytes, SHA-256) in `server_meta`, and an owner-side fetch that verifies the receipt before
+decrypting and then calls `backup::restore` or `backup::check_restorable`. The owner-private
+staging (`Scratch`, `EntryId`, `create_private_*`, the Windows ACL helpers) moved from
+`offsite::nightly` into `private_fs`, shared by both paths, so the local backup no longer depends
+on offsite code.
+
+**Traps found on the way, written down so they are not repeated.**
+
+- **SQLite URI authorities.** This bundled SQLite is built without `SQLITE_ALLOW_URI_AUTHORITY`, so
+  `file://server/share/x` is refused ("invalid uri authority") and `file://localhost/share/x` is
+  accepted but names `/share/x` on the *current drive*. A UNC share must be an empty authority with
+  the share as the path: `file:////server/share/x` (Windows opens `//server/share` as UNC). The
+  Windows test opens `\\localhost\<drive>$\...` when the admin share is reachable.
+- **ATTACH by a lossy path silently makes a new file.** `ATTACH DATABASE ?1` with
+  `to_string_lossy()` under a non-UTF-8 parent names a different path, which SQLite creates empty;
+  the rebuild check then compared against nothing. Attach a `file:` URI built from the native bytes,
+  `mode=ro` but not `immutable` (the staged copy's WAL must stay visible).
+- **`synchronous = NORMAL` in WAL mode can lose the last commit on power loss.** The receipt write
+  opens its own connection with `PRAGMA synchronous = FULL`, so a night counts as a success only
+  once its receipt is durable.
+- **Directory fsync.** Unix needs the parent directory synced after a rename or create for the entry
+  to survive power loss; the standard library cannot open a directory on Windows for flushing, and
+  NTFS journals directory changes, so `private_fs::sync_dir` is a no-op there.
+- **Rotation and aliases.** `Path::is_dir` follows symlinks and junctions, and canonicalizing an
+  alias before `remove_dir_all` deletes the directory it points at. Snapshots are now plain
+  directories only (`symlink_metadata`, and on Windows the reparse-point attribute as well, since a
+  junction is a reparse point too).
+- **Health and corrupt manifests.** Summing blob sizes with `sum()` panics on overflow in debug
+  builds, i.e. one corrupt manifest took the whole admin health handler down; use checked addition
+  and skip that snapshot.
+- **What a receipt proves.** Anyone with the public recipient can make a well-formed backup, so
+  decryption proves nothing about origin. The receipt, obtained from the server rather than from
+  storage, is what binds a restore to this server's upload; without one (the server is gone and no
+  receipt was kept) the only check left is the owner comparing `sha256sum` by hand.

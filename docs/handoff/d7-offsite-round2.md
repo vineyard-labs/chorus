@@ -1,5 +1,11 @@
 # D7 offsite backups — round 2 (review fixes) — handoff
 
+> **Historical (rounds 2-8).** On 2026-11-22 the owner simplified offsite (D-425): one object per
+> upload, a receipt in `server_meta`, and the owner's check and restore through the ordinary
+> `chorus-server restore` path. The sidecar, the state file, the server-side monthly check and the
+> offsite publication described below are gone; `docs/OPS.md` §5 and `docs/NOTES.md` ("D7
+> simplified") describe what exists now.
+
 Branch `t3/offsite-backups` in checkout `C:\Users\pcuser\.t3\worktrees\Chorus\t3-fc581e2f-eca3b9ab02ecbd86`.
 Reviewed tip: `5ea28299` (both re-reviews). Round-2 tip: `4ba9241f`, tree clean.
 
