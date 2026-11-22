@@ -564,10 +564,12 @@ async function openParsed(env: SwEnvelope, keys: SwHeldKey[], ad: Bytes): Promis
 /**
  * The vector adapter: a fixture carries base64url secrets, so this derives the handle here and
  * nowhere else. Only the fixture run calls it; the worker itself is given handles.
+ *
+ * The decoded bytes are the call's (`i.own`) before their length is judged, so a 31-byte key that is
+ * refused is still zeroed by the scope's `clear` (laneB F6, Opus 3).
  */
-function secretOf(secretB64: string): Bytes {
-  if (typeof secretB64 !== 'string') throw new SwError('bad_input');
-  const secret = unb64url(secretB64);
+function secretOf(i: Inputs, secretB64: unknown): Bytes {
+  const secret = i.own(unb64url(i.text(secretB64)));
   if (secret.length !== 32) throw new SwError('bad_length');
   return secret;
 }
@@ -597,7 +599,7 @@ export const swFixtureApi = {
       const parsed = parseEnvelope(envelope);
       // every key is decoded and checked before the associated data, as core's `seal_open` reads
       // them; each decoded secret is the scope's, cleared on any refusal too
-      const secrets = i.list(keysB64).map((key) => i.own(secretOf(i.text(key))));
+      const secrets = i.list(keysB64).map((key) => secretOf(i, key));
       const ad = i.own(unb64url(i.text(adB64)));
       const keys = await Promise.all(secrets.map(handleFromSecret));
       return await openParsed(parsed, keys, ad);
@@ -608,7 +610,7 @@ export const swFixtureApi = {
   unwrap: async (keyB64: string, wrappedB64: string, what: string, to: string, contextB64: string): Promise<string> => {
     const i = swInputs();
     try {
-      const secret = i.own(secretOf(i.text(keyB64)));
+      const secret = secretOf(i, keyB64);
       const wrapped = i.own(unb64url(i.text(wrappedB64)));
       const [w, t, c] = [i.text(what), i.text(to), i.text(contextB64)];
       const context = i.own(c === '' ? new Uint8Array(0) : unb64url(c));

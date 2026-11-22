@@ -334,14 +334,29 @@ async function signingKeyOf(text: string): Promise<CryptoKey> {
 
 /** A 32-byte `Kmac` argument, `bad_length` otherwise (not a shorter secret). */
 function kmacOf(text: string): Bytes {
-  return key32(unb64(text));
+  return decodedSecret(text, 32);
 }
 
 /** A Link secret: 16 bytes (§4.2), `bad_length` otherwise. */
 function linkSecretOf(text: string): Bytes {
+  return decodedSecret(text, 16);
+}
+
+/**
+ * A secret decoded from its text, `bad_length` unless it is `length` bytes. The length is judged
+ * inside the `try` whose refusal zeroes the decoded bytes: a 33-byte `Kmac` is still a secret's
+ * bytes, and nothing else could reach them to clear them (laneB F6, Opus 3). An accepted secret is
+ * the caller's to clear (`tagOf`, `checkTag`, `linkKey`).
+ */
+function decodedSecret(text: string, length: number): Bytes {
   const raw = unb64(text);
-  if (raw.length !== 16) throw new SealError('bad_length');
-  return raw;
+  try {
+    if (raw.length !== length) throw new SealError('bad_length');
+    return raw;
+  } catch (e) {
+    raw.fill(0);
+    throw e;
+  }
 }
 
 // ---- the entry points, one per `chorus_core::api` function (same arguments, same answers) ----
