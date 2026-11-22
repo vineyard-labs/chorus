@@ -1591,6 +1591,55 @@ fn an_edit_and_poll_to_a_purged_message_are_refused_not_held() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Hydrogen 5: an owner's out-of-order `reaction.add` carrying `entity_id: None` and only
+/// `payload.target_id = M1` (`target_type: "message"`) must be returned by
+/// `visibility::backfill_for_public_send` when `M1`'s public `message.send` arrives.
+#[test]
+fn backfill_includes_earlier_owner_reaction_keyed_only_by_target_id() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let kai = w.member(&alice, "Kai");
+    let space = w.space(&alice, "shared", "Shared");
+    let scope = format!("space:{space}");
+    w.join(&alice, &space, &bob);
+    let room = w.channel(&alice, &space, "text", "room", json!({}));
+
+    let m1 = w.id();
+    let t1 = w.at();
+    let react = make_op(
+        w.id(),
+        "reaction.add",
+        &scope,
+        None,
+        t1,
+        10,
+        json!({"target_type": "message", "target_id": m1, "member_id": kai, "emoji": "💜"}),
+    );
+    let (ack, accepted) = ingest::accept(&w.c, &session(&alice, t1), react, t1, false).unwrap();
+    let react_op = accepted.expect(&format!("owner out-of-order reaction.add must be accepted: {ack:?}")).op;
+    assert!(!visibility::op_visible_to(&w.c, &bob, &react_op).unwrap(), "hidden before M1 arrives");
+
+    let t2 = w.at();
+    let send = make_op(
+        w.id(),
+        "message.send",
+        &scope,
+        Some(&m1),
+        t2,
+        11,
+        json!({"channel_id": room, "authors": [kai], "text": "late message", "entities": []}),
+    );
+    let send_op = ingest::accept(&w.c, &session(&alice, t2), send, t2, false).unwrap().1.unwrap().op;
+
+    assert!(visibility::op_visible_to(&w.c, &bob, &react_op).unwrap(), "visible once M1 arrives");
+    let backfilled = visibility::backfill_for_public_send(&w.c, &send_op).unwrap();
+    assert!(
+        backfilled.iter().any(|op| op.id == react_op.id),
+        "backfill_for_public_send must include earlier owner reaction keyed only by target_id"
+    );
+}
+
 /// Group F: (1) per owner decision D-273 (2026-11-22), a soft-deleted thread parent (`message.delete`
 /// setting `deleted_at`) leaves its threads OPEN across `read_only`, `identity_load`, notifications,
 /// and `search_view`, while physical erasure closes them (`chat_read_only` / `Kept::Closed` /

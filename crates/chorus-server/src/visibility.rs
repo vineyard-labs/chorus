@@ -604,10 +604,16 @@ pub fn backfill_for_public_send(conn: &Connection, o: &Op) -> anyhow::Result<Vec
     for id in o.payload.get("attachments").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
         earlier.extend(oplog::for_entity(conn, id)?);
     }
-    // (by the op_message_ref index: this runs for every public send)
+    // Indexed by `op_message_ref` and `op_target_ref` (0026_scope_digest.sql): finds earlier
+    // payload-only message references and out-of-order owner reactions keyed only by `target_id`
+    // (Hydrogen 5).
     let mut st = conn.prepare_cached(
         "SELECT id FROM op WHERE json_extract(payload, '$.message_id')=?3
-         AND scope=?1 AND seq<?2 AND status='applied'",
+           AND scope=?1 AND seq<?2 AND status='applied'
+         UNION
+         SELECT id FROM op WHERE json_extract(payload, '$.target_id')=?3
+           AND json_extract(payload, '$.target_type') IS NOT 'post'
+           AND scope=?1 AND seq<?2 AND status='applied'",
     )?;
     let ids: Vec<String> =
         st.query_map(params![o.scope, before, message_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
