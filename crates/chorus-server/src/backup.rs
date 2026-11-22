@@ -319,24 +319,49 @@ pub fn verify_snapshot(snapshot: &Path) -> anyhow::Result<usize> {
             digest(&path).map_err(|_| anyhow::anyhow!("a blob listed in the snapshot manifest could not be read"))?;
         ensure!(hash == blob.hash && size == blob.size, "a blob does not match the snapshot manifest");
     }
-    // Compare with the database as well as the file contents. Otherwise a manifest with a
-    // removed entry could verify an incomplete restore. Both walks are sorted and stream one
-    // database row at a time.
+    check_inventory(&snapshot.join("chorus.db"), &mut blobs)?;
+    Ok(blobs.len())
+}
+
+/// Compare a manifest's blob list with the blobs the database marks complete. Otherwise a manifest
+/// with a removed entry could verify, or apply, an incomplete restore. Both walks are sorted and
+/// stream one database row at a time; `blobs` is left sorted by hash.
+fn check_inventory(database: &Path, blobs: &mut [BlobEntry]) -> anyhow::Result<()> {
     blobs.sort_unstable_by(|a, b| a.hash.cmp(&b.hash));
     let unreadable = |_| anyhow::anyhow!("could not read the restored database's blob inventory");
-    let database = open_immutable_readonly(&snapshot.join("chorus.db")).map_err(unreadable)?;
+    let database = open_immutable_readonly(database).map_err(unreadable)?;
     let mut statement =
         database.prepare("SELECT hash, size FROM blob WHERE is_complete = 1 ORDER BY hash").map_err(unreadable)?;
     let mut rows = statement.query([]).map_err(unreadable)?;
     let mismatch = "the snapshot manifest's blob inventory differs from the complete blobs in its database";
-    for blob in &blobs {
+    for blob in blobs.iter() {
         let row = rows.next().map_err(unreadable)?.context(mismatch)?;
         let hash = row.get_ref(0).map_err(unreadable)?.as_str().map_err(|_| anyhow::anyhow!("{mismatch}"))?;
         let size = u64::try_from(row.get::<_, i64>(1).map_err(unreadable)?).ok();
         ensure!(hash == blob.hash && size == Some(blob.size), "{mismatch}");
     }
     ensure!(rows.next().map_err(unreadable)?.is_none(), "{mismatch}");
-    Ok(blobs.len())
+    Ok(())
+}
+
+/// Copy `source` into `target` (a handle this run created) and return the SHA-256 and length of
+/// the bytes written, so what is checked is exactly what is applied.
+fn copy_hashed(source: &Path, target: &mut File) -> anyhow::Result<(String, u64)> {
+    let mut file = File::open(source).context("opening backup file")?;
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        target.write_all(&buf[..n])?;
+        size += n as u64;
+    }
+    target.sync_all()?;
+    Ok((format!("{:x}", hasher.finalize()), size))
 }
 
 fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
@@ -418,22 +443,21 @@ fn restore_with_hook(from: &Path, into: &Path, before_publish: impl FnOnce()) ->
     let staging = scratch.create_tree()?;
     let result = (|| -> anyhow::Result<()> {
         let manifest = read_bounded_manifest(from)?.manifest;
-        let source_db = from.join("chorus.db");
-        ensure!(digest(&source_db)?.0 == manifest.database_sha256, "database checksum mismatch");
         let database = staging.join("chorus.db");
         {
-            let mut src = File::open(&source_db)?;
             let mut dst = crate::private_fs::create_private_file(&database)?;
             scratch.record_entry(&database, Some(&dst))?;
-            std::io::copy(&mut src, &mut dst)?;
-            dst.sync_all()?;
+            let (hash, _) = copy_hashed(&from.join("chorus.db"), &mut dst)?;
+            ensure!(hash == manifest.database_sha256, "database checksum mismatch");
         }
+        // The copy being applied must list exactly the blobs its database marks complete: a manifest
+        // that lost an entry would otherwise publish a database pointing at an absent attachment.
+        let mut blobs = manifest.blobs;
+        check_inventory(&database, &mut blobs)?;
         let mut created_dirs = HashSet::new();
-        for entry in &manifest.blobs {
+        for entry in &blobs {
             let source = blob_path(&from.parent().unwrap_or(from).join("blobs"), &entry.hash)?;
             let target_blob = blob_path(&staging.join("blobs"), &entry.hash)?;
-            let (hash, size) = digest(&source)?;
-            ensure!(hash == entry.hash && size == entry.size, "backup blob mismatch");
             let relative = target_blob.strip_prefix(&staging)?;
             let mut dir = staging.clone();
             for part in relative.parent().into_iter().flat_map(Path::components) {
@@ -443,11 +467,10 @@ fn restore_with_hook(from: &Path, into: &Path, before_publish: impl FnOnce()) ->
                     scratch.record_entry(&dir, None)?;
                 }
             }
-            let mut src = File::open(&source)?;
             let mut dst = crate::private_fs::create_private_file(&target_blob)?;
             scratch.record_entry(&target_blob, Some(&dst))?;
-            std::io::copy(&mut src, &mut dst)?;
-            dst.sync_all()?;
+            let (hash, size) = copy_hashed(&source, &mut dst)?;
+            ensure!(hash == entry.hash && size == entry.size, "backup blob mismatch");
         }
         {
             let mut conn = db::open(&database)?;
@@ -628,6 +651,62 @@ mod tests {
         manifest.blobs.push(BlobEntry { hash, size: contents.len() as u64 });
         fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         assert_eq!(verify_snapshot(&snapshot).unwrap(), 1);
+    }
+
+    /// A snapshot whose database marks one attachment complete, made by the ordinary `create`.
+    fn snapshot_with_one_attachment(root: &Path) -> (Config, PathBuf) {
+        let mut cfg = Config::default();
+        cfg.server.data_dir = root.to_path_buf();
+        let contents = b"attachment";
+        let hash = format!("{:x}", Sha256::digest(contents));
+        let mut conn = db::open(&cfg.db_path()).unwrap();
+        db::migrate(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO blob (hash, size, mime, stored_at, uploaded_by, received, is_complete)              VALUES (?1, ?2, 'text/plain', 0, 'test', ?2, 1)",
+            (&hash, contents.len() as i64),
+        )
+        .unwrap();
+        drop(conn);
+        let path = blob_path(&cfg.blob_dir(), &hash).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, contents).unwrap();
+        let snapshot = create(&cfg, None).unwrap();
+        (cfg, snapshot)
+    }
+
+    #[test]
+    fn restore_refuses_a_manifest_that_omits_a_complete_attachment() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::private_fs::Tree(target.join(format!("backup-restore-omit-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+        let (_cfg, snapshot) = snapshot_with_one_attachment(&root.0);
+        let original = fs::read(snapshot.join("manifest.json")).unwrap();
+        let mut manifest = read_bounded_manifest(&snapshot).unwrap().manifest;
+        assert_eq!(manifest.blobs.len(), 1);
+        // The recovered manifest lost its one complete entry between `backup` and `restore`.
+        manifest.blobs.clear();
+        fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let into = root.0.join("restored");
+        assert!(restore(&snapshot, &into).is_err(), "a database attachment the manifest omits must fail the restore");
+        assert!(into.symlink_metadata().is_err(), "a failed restore publishes nothing");
+
+        fs::write(snapshot.join("manifest.json"), original).unwrap();
+        restore(&snapshot, &into).unwrap();
+        assert_eq!(verify_snapshot_in(&into).unwrap(), 1);
+    }
+
+    /// The restored tree is a data directory: `chorus.db` and `blobs/` side by side.
+    fn verify_snapshot_in(data_dir: &Path) -> anyhow::Result<usize> {
+        let mut blobs = Vec::new();
+        let conn = Connection::open_with_flags(data_dir.join("chorus.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut stmt = conn.prepare("SELECT hash, size FROM blob WHERE is_complete = 1")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (hash, size) = row?;
+            let (actual, actual_size) = digest(&blob_path(&data_dir.join("blobs"), &hash)?)?;
+            ensure!(actual == hash && actual_size == size as u64, "restored blob mismatch");
+            blobs.push(hash);
+        }
+        Ok(blobs.len())
     }
 
     #[test]
