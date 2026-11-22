@@ -22,6 +22,8 @@ import type { SealKey } from './keys';
 import type { Bytes } from './bytes';
 import { SealError } from './errors';
 import { heldKey } from './handles';
+import { inputs } from './boundary';
+import type { Inputs } from './boundary';
 
 export { SealError, isSealCode, SEAL_CODES } from './errors';
 export type { SealCode } from './errors';
@@ -133,7 +135,18 @@ export interface WrapInput {
 
 /** A symmetric wrap of a secret under a held key's `wrap` handle (§4.9). */
 export async function wrap(input: WrapInput): Promise<Bytes> {
-  return wrapWith(heldKey(input.key).wrap, input.nonce, input.secret, input.what, input.to, input.context ?? EMPTY);
+  // read through the boundary before the first await (laneB F5): the issued key, then copies of the
+  // nonce, the secret and the context in the call's scope, which clears them
+  const i = inputs();
+  try {
+    const o = i.record(input, ['key', 'nonce', 'secret', 'what', 'to', 'context']);
+    const key = heldKey(o.key);
+    const nonce = i.bytes(o.nonce);
+    const secret = i.bytes(o.secret);
+    return await wrapWith(key.wrap, nonce, secret, i.text(o.what), i.text(o.to), i.optBytes(o.context));
+  } finally {
+    i.clear();
+  }
 }
 
 export interface UnwrapInput {
@@ -145,17 +158,25 @@ export interface UnwrapInput {
   context?: Bytes;
 }
 
+/** An unwrap's input in the call's scope: the issued key's `wrap` handle and owned copies. */
+function unwrapInput(i: Inputs, input: UnwrapInput) {
+  const o = i.record(input, ['key', 'wrapped', 'what', 'to', 'context']);
+  const { wrap } = heldKey(o.key);
+  return { wrap, wrapped: i.bytes(o.wrapped), what: i.text(o.what), to: i.text(o.to), context: i.optBytes(o.context) };
+}
+
 /**
  * The secret of a symmetric wrap, as a handle: what a reader keeps. `open_failed` when the `what`,
  * `to` or `context` differs, `bad_length` when the secret is not a 32-byte key.
  */
 export async function unwrap(input: UnwrapInput): Promise<SealKey> {
-  const { wrap } = heldKey(input.key);
-  const secret = await unwrapWith(wrap, input.wrapped, input.what, input.to, input.context ?? EMPTY);
+  const i = inputs();
   try {
+    const { wrap, wrapped, what, to, context } = unwrapInput(i, input);
+    const secret = i.own(await unwrapWith(wrap, wrapped, what, to, context));
     return await importSecret(secret);
   } finally {
-    secret.fill(0);
+    i.clear();
   }
 }
 
@@ -166,14 +187,16 @@ export async function unwrap(input: UnwrapInput): Promise<SealKey> {
  * held key's bytes.
  */
 export async function unwrapSecret(input: UnwrapInput): Promise<Bytes> {
-  const { wrap } = heldKey(input.key);
-  const secret = await unwrapWith(wrap, input.wrapped, input.what, input.to, input.context ?? EMPTY);
-  if (secret.length === 32) {
-    secret.fill(0);
-    throw new SealError('bad_length');
+  const i = inputs();
+  try {
+    const { wrap, wrapped, what, to, context } = unwrapInput(i, input);
+    const secret = await unwrapWith(wrap, wrapped, what, to, context);
+    if (secret.length === 32) {
+      secret.fill(0);
+      throw new SealError('bad_length');
+    }
+    return secret;
+  } finally {
+    i.clear();
   }
-  return secret;
 }
-
-/** The empty context of a wrap that has none. */
-const EMPTY = new Uint8Array(0);

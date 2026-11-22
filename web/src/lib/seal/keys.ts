@@ -10,6 +10,7 @@
 
 import type { Bytes } from './bytes';
 import { deriveAesHandle, kidSecret, key32 } from './crypto';
+import { inputs } from './boundary';
 import { issueHeld } from './handles';
 import type { ContentHandle, SealHandle, WrapHandle } from './handles';
 
@@ -41,13 +42,19 @@ export interface SealKey {
  * kept. `bad_length` for anything but 32 bytes (§4.9).
  */
 export async function importSecret(secret: Bytes): Promise<SealKey> {
-  key32(secret);
-  const [seal, wrap, kid] = await Promise.all([
-    deriveAesHandle('seal', secret, 'chorus/v1/seal', ['encrypt', 'decrypt']),
-    deriveAesHandle('wrap', secret, 'chorus/v1/wrap', ['encrypt', 'decrypt']),
-    kidSecret(secret),
-  ]);
-  return issueHeld(kid, seal, wrap);
+  // the secret is copied inside the scope that clears it, before anything awaits (laneB F5)
+  const i = inputs();
+  try {
+    const owned = key32(i.bytes(secret));
+    const [seal, wrap, kid] = await Promise.all([
+      deriveAesHandle('seal', owned, 'chorus/v1/seal', ['encrypt', 'decrypt']),
+      deriveAesHandle('wrap', owned, 'chorus/v1/wrap', ['encrypt', 'decrypt']),
+      kidSecret(owned),
+    ]);
+    return issueHeld(kid, seal, wrap);
+  } finally {
+    i.clear();
+  }
 }
 
 /**
@@ -65,7 +72,15 @@ export async function sealKeyOf(secret: Bytes, usage: 'encrypt' | 'decrypt' = 'd
  * it can neither be listed as one nor wrap anything.
  */
 export async function contentKey(secret: Bytes, usage: 'encrypt' | 'decrypt'): Promise<ContentHandle> {
-  return deriveAesHandle('content', key32(secret), 'chorus/v1/seal', [usage]);
+  const i = inputs();
+  try {
+    const owned = key32(i.bytes(secret));
+    const use = i.text(usage);
+    if (use !== 'encrypt' && use !== 'decrypt') throw i.fail();
+    return await deriveAesHandle('content', owned, 'chorus/v1/seal', [use]);
+  } finally {
+    i.clear();
+  }
 }
 
 /**
@@ -73,5 +88,10 @@ export async function contentKey(secret: Bytes, usage: 'encrypt' | 'decrypt'): P
  * here either (`kid` is public by design, §4.9).
  */
 export async function kidOf(secret: Bytes): Promise<string> {
-  return kidSecret(secret);
+  const i = inputs();
+  try {
+    return await kidSecret(i.bytes(secret));
+  } finally {
+    i.clear();
+  }
 }

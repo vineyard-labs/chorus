@@ -27,6 +27,7 @@ import {
   verifyWith,
   macStatement,
 } from './crypto';
+import { inputs } from './boundary';
 import { SealError } from './errors';
 
 /** The root fields of a statement (§4.9): what `self`, `chain` and the MAC all cover first. */
@@ -177,6 +178,7 @@ function group4(s: string): string {
 
 /** `"chorus-fingerprint/1" 0x00 lp(account id) lp(SPKI(G))`, hashed by SHA-512 (§4.7). */
 export async function sealFingerprint(o: { account: string; sign_spki: string }): Promise<string[]> {
+  o = record(o);
   // core's order (`api::seal_fingerprint`): the key's text is decoded, then the account is read as
   // text, then `root::fingerprint` judges the key (a compressed one is `bad_point` whatever the
   // account's length) before the account's length (lbf4 H5)
@@ -341,9 +343,20 @@ function linkSecretOf(text: string): Bytes {
 }
 
 // ---- the entry points, one per `chorus_core::api` function (same arguments, same answers) ----
+//
+// Each reads its options object through the seal modules' boundary first (laneB F5): a snapshot of
+// plain JSON data, so a getter is never called, a member is read once, a lone surrogate in any text
+// (a base64url field included) is `bad_input` as core's JSON parser answers, and nothing the caller
+// changes after the call starts can reach a statement, a key or a tag.
+
+/** The options object of an entry point, as the boundary snapshots it. */
+function record<T>(o: T): T {
+  return inputs().jsonRecord(o) as T;
+}
 
 /** `seal_root_fields`: the root fields, base64url (§4.9). */
 export async function sealRootFields(o: RootInput): Promise<string> {
+  o = record(o);
   return b64(rootFields(o));
 }
 
@@ -354,6 +367,7 @@ export async function sealRootMac(o: RootInput & {
   revoked: string[];
   below?: string | null;
 }): Promise<string> {
+  o = record(o);
   const statement = rootMacStatement(o, o.roster, o.revoked, o.below);
   return tagOf(kmacOf(o.kmac), statement);
 }
@@ -362,6 +376,7 @@ export async function sealRootMac(o: RootInput & {
 export async function sealRootMacCheck(
   o: RootInput & { kmac: string; roster: Roster; revoked: string[]; below?: string | null; tag: string },
 ): Promise<boolean> {
+  o = record(o);
   const statement = rootMacStatement(o, o.roster, o.revoked, o.below);
   return checkTag(statement, async () => kmacOf(o.kmac), o.tag);
 }
@@ -382,6 +397,7 @@ function signerPurpose(signer: Signer, epoch: number): { purpose: string; e: num
 export async function sealRootSig(
   o: RootInput & { signer: Signer; signing_pkcs8: string },
 ): Promise<{ statement: string; sig: string }> {
+  o = record(o);
   const { purpose, e } = signerPurpose(o.signer, o.epoch);
   const statement = sigStatement(purpose, o.account, e, rootFields(o));
   const key = await signingKeyOf(o.signing_pkcs8);
@@ -392,6 +408,7 @@ export async function sealRootSig(
 export async function sealRootSigCheck(
   o: RootInput & { signer: Signer; signing_spki: string; sig: string },
 ): Promise<boolean> {
+  o = record(o);
   const { purpose, e } = signerPurpose(o.signer, o.epoch);
   const root = readRootFields(o);
   // everything the answer depends on is read before the first `await`: the caller may reuse its
@@ -418,6 +435,7 @@ export async function sealDeviceMac(o: {
   seal_spki: string;
   kmac: string;
 }): Promise<string> {
+  o = record(o);
   // the seal key before the id's length prefix, as `SealKeyStatement::mac_fields` has it: a
   // compressed key and an overlong id together are bad_point, not too_long (F4 A5)
   const statement = deviceMacStatement(o);
@@ -432,6 +450,7 @@ export async function sealDeviceMacCheck(o: {
   kmac: string;
   tag: string;
 }): Promise<boolean> {
+  o = record(o);
   const statement = deviceMacStatement(o);
   return checkTag(statement, async () => kmacOf(o.kmac), o.tag);
 }
@@ -454,6 +473,7 @@ export function linkedStatement(o: { account: string; device_id: string; seal_sp
 
 /** `seal_linked_statement`: those bytes, base64url. */
 export async function sealLinkedStatement(o: { account: string; device_id: string; seal_spki: string }): Promise<string> {
+  o = record(o);
   return b64(linkedStatement(o));
 }
 
@@ -464,6 +484,7 @@ export async function sealLinked(o: {
   seal_spki: string;
   link_secret: string;
 }): Promise<string> {
+  o = record(o);
   const statement = linkedStatement(o);
   return tagOf(await linkKey(o.link_secret), statement);
 }
@@ -476,12 +497,14 @@ export async function sealLinkedCheck(o: {
   link_secret: string;
   tag: string;
 }): Promise<boolean> {
+  o = record(o);
   const statement = linkedStatement(o);
   return checkTag(statement, () => linkKey(o.link_secret), o.tag);
 }
 
 /** `seal_seal_sig_input`: the text the device key signs (§4.1). */
 export async function sealSealSigInput(o: { device_id: string; seal_spki: string }): Promise<string> {
+  o = record(o);
   return sealSigInput(o);
 }
 
@@ -491,6 +514,7 @@ export async function sealSealSig(o: {
   seal_spki: string;
   device_pkcs8: string;
 }): Promise<{ statement: string; sig: string }> {
+  o = record(o);
   const statement = sealSigInput(o);
   const key = await signingKeyOf(o.device_pkcs8);
   return { statement, sig: b64(await signWith(key, utf8(statement))) };
@@ -503,6 +527,7 @@ export async function sealSealSigCheck(o: {
   device_spki: string;
   sig: string;
 }): Promise<boolean> {
+  o = record(o);
   // Rust's `SealSig::verifies` order, as `sealRootSigCheck` has it: the text (which refuses a bad
   // seal key is `bad_point`), then the signature's own shape, then the device key's text and point
   const deviceId = checkText(o.device_id);
@@ -540,6 +565,7 @@ export async function sealTokenMac(o: {
   revoked: boolean;
   kmac: string;
 }): Promise<string> {
+  o = record(o);
   // the statement before the secret, as Rust's `seal_token_mac` has it (F3 A6)
   const statement = tokenMacStatement(o);
   return tagOf(kmacOf(o.kmac), statement);
@@ -555,6 +581,7 @@ export async function sealTokenMacCheck(o: {
   kmac: string;
   tag: string;
 }): Promise<boolean> {
+  o = record(o);
   const statement = tokenMacStatement(o);
   return checkTag(statement, async () => kmacOf(o.kmac), o.tag);
 }
@@ -617,6 +644,7 @@ export async function sealRecoveryMac(o: {
   holders?: string[] | null;
   kmac: string;
 }): Promise<string> {
+  o = record(o);
   // the statement before the secret, as Rust's `seal_recovery_mac` has it (F3 A6)
   const statement = recoveryMacStatement(o);
   return tagOf(kmacOf(o.kmac), statement);
@@ -634,6 +662,7 @@ export async function sealRecoveryMacCheck(o: {
   kmac: string;
   tag: string;
 }): Promise<boolean> {
+  o = record(o);
   const statement = recoveryMacStatement(o);
   return checkTag(statement, async () => kmacOf(o.kmac), o.tag);
 }
@@ -645,6 +674,7 @@ export async function sealRecoverySecret(o: {
   sign_spki: string;
   private_pkcs8: string;
 }): Promise<string> {
+  o = record(o);
   return recoverySecret(o);
 }
 
@@ -655,17 +685,18 @@ export async function sealRecoverySecretDecode(secretB64: string): Promise<{
   sign_spki: string;
   private_pkcs8: string;
 }> {
-  return recoverySecretDecode(secretB64);
+  return recoverySecretDecode(inputs().text(secretB64));
 }
 
 /** `seal_approve_code`: the 10 secret bytes as a person reads them (§4.9). */
 export async function sealApproveCode(o: { a: string }): Promise<string> {
+  o = record(o);
   return codeText(unb64Len(o.a, 10));
 }
 
 /** `seal_approve_code_decode`: a typed code back to its bytes. */
 export async function sealApproveCodeDecode(typed: string): Promise<string> {
-  return b64(codeBytes(typed));
+  return b64(codeBytes(inputs().text(typed)));
 }
 
 /** `Ka = HKDF(a, "chorus/v1/approve")` (§4.9), where `a` is the code's 10 bytes. */
@@ -689,6 +720,7 @@ function approveStatement(o: { account: string; device_id: string; seal_spki: st
 
 /** `seal_approve`: the tag under that code (§4.9). */
 export async function sealApprove(o: { a: string; account: string; device_id: string; seal_spki: string }): Promise<string> {
+  o = record(o);
   const statement = approveStatement(o);
   return tagOf(await approveKey(o.a), statement);
 }
@@ -701,6 +733,7 @@ export async function sealApproveCheck(o: {
   seal_spki: string;
   tag: string;
 }): Promise<boolean> {
+  o = record(o);
   const statement = approveStatement(o);
   return checkTag(statement, () => approveKey(o.a), o.tag);
 }
@@ -729,6 +762,7 @@ export async function sealRequest(o: {
   seal_spki: string;
   holder: string;
 }): Promise<string> {
+  o = record(o);
   const statement = requestStatement(o);
   return tagOf(await approveKey(o.a), statement);
 }
@@ -742,6 +776,7 @@ export async function sealRequestCheck(o: {
   holder: string;
   tag: string;
 }): Promise<boolean> {
+  o = record(o);
   const statement = requestStatement(o);
   return checkTag(statement, () => approveKey(o.a), o.tag);
 }
@@ -771,6 +806,7 @@ export async function sealProof(o: {
   root_kid: string;
   sign_spki: string;
 }): Promise<string> {
+  o = record(o);
   const statement = proofStatement(o);
   return tagOf(await approveKey(o.a), statement);
 }
@@ -784,6 +820,7 @@ export async function sealProofCheck(o: {
   sign_spki: string;
   tag: string;
 }): Promise<boolean> {
+  o = record(o);
   const statement = proofStatement(o);
   return checkTag(statement, () => approveKey(o.a), o.tag);
 }
