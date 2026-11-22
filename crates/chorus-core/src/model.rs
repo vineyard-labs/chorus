@@ -184,12 +184,7 @@ pub fn fold_message<'a>(existing: impl IntoIterator<Item = &'a Op>, candidate: &
     let Some(row) = proj.row("message", id) else {
         return MessageFold::default();
     };
-    let channel_id = row
-        .fields
-        .get("channel_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let channel_id = row.fields.get("channel_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
     MessageFold { exists: row.exists, channel_id, attribution: message_attribution(&row.fields) }
 }
 

@@ -337,7 +337,10 @@ fn visible_with(account: &str, o: &Op, look: &mut dyn Lookups) -> anyhow::Result
         }
         return o.entity().map_or(Ok(false), |c| look.channel(c));
     }
-    if k.starts_with("message.") || k.starts_with("reaction.") || k.starts_with("handover.") || k.starts_with("checklist.")
+    if k.starts_with("message.")
+        || k.starts_with("reaction.")
+        || k.starts_with("handover.")
+        || k.starts_with("checklist.")
     {
         return chorus_core::op::message_subject(o).map_or(Ok(false), |m| look.message(m));
     }

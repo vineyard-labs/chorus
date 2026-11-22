@@ -120,7 +120,8 @@ pub fn reads(conn: &Connection, p: &Principal, channel: &str) -> Result<Option<V
          WHERE c.id=?1 AND c.deleted_at IS NULL AND s.deleted_at IS NULL AND {})",
         crate::visibility::visible_channel_sql("?2"),
     );
-    let viewable = conn.prepare_cached(&sql)?.query_row(params![channel, p.account_id], |r| r.get::<_, bool>(0)).unwrap_or(false);
+    let viewable =
+        conn.prepare_cached(&sql)?.query_row(params![channel, p.account_id], |r| r.get::<_, bool>(0)).unwrap_or(false);
     if !viewable {
         return Ok(None);
     }

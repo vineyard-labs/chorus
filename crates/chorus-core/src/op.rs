@@ -98,9 +98,7 @@ pub fn message_subject(op: &Op) -> Option<&str> {
         if nonempty_str(&op.payload, "target_type") == Some("post") {
             None
         } else {
-            nonempty_str(&op.payload, "target_id")
-                .or_else(|| nonempty_str(&op.payload, "message_id"))
-                .or(entity)
+            nonempty_str(&op.payload, "target_id").or_else(|| nonempty_str(&op.payload, "message_id")).or(entity)
         }
     } else if k.starts_with("read.") {
         nonempty_str(&op.payload, "message_id").or(entity)
@@ -118,17 +116,8 @@ pub fn message_subject(op: &Op) -> Option<&str> {
 pub fn subject_mismatch(op: &Op) -> Option<&'static str> {
     let differs = |key: &str| op.payload.get(key).is_some_and(|v| !v.is_null() && v.as_str() != op.entity());
     match op.kind.as_str() {
-        "message.send"
-        | "message.forward"
-        | "message.edit"
-        | "message.delete"
-        | "message.restore"
-        | "message.pin"
-        | "message.unpin"
-        | "message.poll_close"
-        | "message.poll_tally"
-        | "handover.ack"
-        | "checklist.set" => {
+        "message.send" | "message.forward" | "message.edit" | "message.delete" | "message.restore" | "message.pin"
+        | "message.unpin" | "message.poll_close" | "message.poll_tally" | "handover.ack" | "checklist.set" => {
             if differs("message_id") {
                 Some("message_id must be the op's entity, the message it changes")
             } else if differs("target_id") {

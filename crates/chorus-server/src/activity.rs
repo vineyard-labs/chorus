@@ -1177,10 +1177,8 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
         // Recheck full current access to the source message/channel/post at delivery (D3 r7 Group
         // D / Astra 2): covers revoked root-channel `view`, hidden/pre-join ancestors, deleted
         // source messages/channels/spaces, and lost scope access.
-        if matches!(
-            kind.as_str(),
-            "mention" | "dm" | "reply" | "message" | "member_dm" | "poll_nudge" | "handover"
-        ) && !source_accessible_for_delivery(conn, &recipient, &p)?
+        if matches!(kind.as_str(), "mention" | "dm" | "reply" | "message" | "member_dm" | "poll_nudge" | "handover")
+            && !source_accessible_for_delivery(conn, &recipient, &p)?
         {
             conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
             continue;
@@ -1225,11 +1223,8 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
                             conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
                             continue;
                         }
-                        let base_title = p
-                            .get("_base_title")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                            .unwrap_or_else(|| {
+                        let base_title =
+                            p.get("_base_title").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| {
                                 let cur = p.get("title").and_then(Value::as_str).unwrap_or("");
                                 cur.rsplit_once(" · for ").map_or(cur, |(base, _)| base).to_string()
                             });

@@ -17,15 +17,7 @@ use chorus_server::{
 use common::identity::{NOW, World};
 use serde_json::{Value, json};
 
-fn make_op(
-    id: String,
-    kind: &str,
-    scope: &str,
-    entity: Option<&str>,
-    at: i64,
-    node: u32,
-    payload: Value,
-) -> Op {
+fn make_op(id: String, kind: &str, scope: &str, entity: Option<&str>, at: i64, node: u32, payload: Value) -> Op {
     Op {
         id,
         kind: kind.into(),
@@ -139,11 +131,14 @@ fn group_a_op_subject_matrix() {
     // `post.poll_close` with mismatched `message_id` or `post_id` is also rejected.
     let post_id = w.id();
     let post_scope = format!("account:{alice}");
-    w.op(&alice, "post.create", &post_scope, &post_id, json!({"authors": [kai], "text": "post poll", "poll": poll_def}));
-    for (field, payload) in [
-        ("message_id", json!({"message_id": pub_msg})),
-        ("post_id", json!({"post_id": pub_msg})),
-    ] {
+    w.op(
+        &alice,
+        "post.create",
+        &post_scope,
+        &post_id,
+        json!({"authors": [kai], "text": "post poll", "poll": poll_def}),
+    );
+    for (field, payload) in [("message_id", json!({"message_id": pub_msg})), ("post_id", json!({"post_id": pub_msg}))] {
         let (code, _) = w.refusal(&alice, "post.poll_close", &post_scope, &post_id, payload);
         assert_eq!(code, "bad_request", "post.poll_close mismatched {field}");
     }
@@ -231,12 +226,16 @@ fn group_a_op_subject_matrix() {
     // Both digest paths for Bob must stay identical to the baseline (zero contribution from hidden ops).
     let after_ref = visibility::visible_digest(&w.c, &bob, &scope).unwrap();
     let after_cached = digests::digest_in(&w.c, &bob, &scope, None).unwrap();
-    assert_eq!(after_ref, baseline_ref, "reference digest must not include historical mismatched ops on hidden messages");
+    assert_eq!(
+        after_ref, baseline_ref,
+        "reference digest must not include historical mismatched ops on hidden messages"
+    );
     assert_eq!(after_cached, baseline_ref, "cached/incremental digest must match reference and exclude hidden ops");
 
     // Backfill for a fresh public send referencing nothing hidden must still not surface hidden ops.
     let late_id = w.id();
-    let late_send = w.op(&alice, "message.send", &scope, &late_id, json!({"channel_id": open, "authors": [kai], "text": "hi"}));
+    let late_send =
+        w.op(&alice, "message.send", &scope, &late_id, json!({"channel_id": open, "authors": [kai], "text": "hi"}));
     let backfilled = visibility::backfill_for_public_send(&w.c, &late_send).unwrap();
     for b in backfilled {
         if b.entity() == Some(secret_msg.as_str()) || b.entity() == Some(aside_poll.as_str()) {
@@ -271,8 +270,7 @@ fn group_a_op_subject_matrix() {
 /// remain accessible; cycles and cross-space hops fail closed.
 #[test]
 fn group_b_ancestor_walk_matrix() {
-    let poll_def =
-        json!({"question": "Deep?", "multiple": false, "options": [{"id": "a", "text": "Yes"}, {"id": "b", "text": "No"}]});
+    let poll_def = json!({"question": "Deep?", "multiple": false, "options": [{"id": "a", "text": "Yes"}, {"id": "b", "text": "No"}]});
 
     for case in [
         "private_aside_ancestor",
@@ -305,11 +303,8 @@ fn group_b_ancestor_walk_matrix() {
         }
 
         // M0 -> T1 -> M1 -> T2 -> M2 -> T3 -> M3 (3 nested threads deep)
-        let m0_extra = if case == "private_aside_ancestor" {
-            json!({"visibility": {"mode": "system_only"}})
-        } else {
-            json!({})
-        };
+        let m0_extra =
+            if case == "private_aside_ancestor" { json!({"visibility": {"mode": "system_only"}}) } else { json!({}) };
         let t0 = w.at();
         let m0 = w.say_at(&alice, &space, &root, &[&kai], "m0 root", t0, m0_extra);
         let t1 = w.channel(&alice, &space, "thread", "t1", json!({"parent_message_id": m0}));
@@ -324,7 +319,13 @@ fn group_b_ancestor_walk_matrix() {
         let m2 = w.say(&alice, &space, &t2, &[&kai], "m2 public");
         let t3_op = {
             let id = w.id();
-            w.op(&alice, "channel.create", &scope, &id, json!({"space_id": space, "kind": "thread", "name": "t3", "parent_message_id": m2}))
+            w.op(
+                &alice,
+                "channel.create",
+                &scope,
+                &id,
+                json!({"space_id": space, "kind": "thread", "name": "t3", "parent_message_id": m2}),
+            )
         };
         let t3 = t3_op.entity().unwrap().to_string();
 
@@ -411,16 +412,52 @@ fn group_b_ancestor_walk_matrix() {
 
         // 4. Related writes (send in T3, react to M3, new thread under M3)
         let t = w.at();
-        let send_t3 = make_op(w.id(), "message.send", &scope, Some(&w.id()), t, 30, json!({"channel_id": t3, "authors": [pat], "text": "reply"}));
-        let react_m3 = make_op(w.id(), "reaction.add", &scope, Some(&m3_id), t, 31, json!({"target_type": "message", "target_id": m3_id, "member_id": pat, "emoji": "heart"}));
-        let thread_m3 = make_op(w.id(), "channel.create", &scope, Some(&w.id()), t, 32, json!({"space_id": space, "kind": "thread", "name": "t4", "parent_message_id": m3_id}));
+        let send_t3 = make_op(
+            w.id(),
+            "message.send",
+            &scope,
+            Some(&w.id()),
+            t,
+            30,
+            json!({"channel_id": t3, "authors": [pat], "text": "reply"}),
+        );
+        let react_m3 = make_op(
+            w.id(),
+            "reaction.add",
+            &scope,
+            Some(&m3_id),
+            t,
+            31,
+            json!({"target_type": "message", "target_id": m3_id, "member_id": pat, "emoji": "heart"}),
+        );
+        let thread_m3 = make_op(
+            w.id(),
+            "channel.create",
+            &scope,
+            Some(&w.id()),
+            t,
+            32,
+            json!({"space_id": space, "kind": "thread", "name": "t4", "parent_message_id": m3_id}),
+        );
         if !matches!(case, "root_view_denied" | "cycle_chain" | "cross_space_parent") {
             // `related_write_allowed` checks aside/history ancestry; root-permission denial,
             // cycles, and cross-space broken chains are refused by `perms::write_decision`
             // (preserving D-271 `chat_read_only` for broken chains, checked right below).
-            assert_eq!(visibility::related_write_allowed(&w.c, &bob, &send_t3).unwrap(), expect, "{case}: related_write send");
-            assert_eq!(visibility::related_write_allowed(&w.c, &bob, &react_m3).unwrap(), expect, "{case}: related_write react");
-            assert_eq!(visibility::related_write_allowed(&w.c, &bob, &thread_m3).unwrap(), expect, "{case}: related_write thread");
+            assert_eq!(
+                visibility::related_write_allowed(&w.c, &bob, &send_t3).unwrap(),
+                expect,
+                "{case}: related_write send"
+            );
+            assert_eq!(
+                visibility::related_write_allowed(&w.c, &bob, &react_m3).unwrap(),
+                expect,
+                "{case}: related_write react"
+            );
+            assert_eq!(
+                visibility::related_write_allowed(&w.c, &bob, &thread_m3).unwrap(),
+                expect,
+                "{case}: related_write thread"
+            );
         }
         // Through ingest, ALL hidden cases refuse Bob's send in T3.
         if !expect {
@@ -430,11 +467,10 @@ fn group_b_ancestor_walk_matrix() {
 
         // 5. Notifications queued for Bob on M3 (skipped for post-send DB corruption cases)
         if !matches!(case, "cycle_chain" | "cross_space_parent") {
-            let queued: i64 = w.c.query_row(
-                "SELECT count(*) FROM notification WHERE recipient_account_id = ?1",
-                [&bob],
-                |r| r.get(0),
-            ).unwrap();
+            let queued: i64 = w
+                .c
+                .query_row("SELECT count(*) FROM notification WHERE recipient_account_id = ?1", [&bob], |r| r.get(0))
+                .unwrap();
             assert_eq!(queued > 0, expect, "{case}: notification queued for Bob on M3 mention");
         }
 
@@ -515,14 +551,14 @@ fn group_c_folded_speaker_and_repeat_send_matrix() {
         w.c.query_row("SELECT text FROM message WHERE id = ?1", [id], |r| r.get(0)).unwrap()
     };
     let stored_authors = |w: &World, id: &str| -> Vec<String> {
-        let mut st = w.c.prepare("SELECT member_id FROM message_author WHERE message_id = ?1 ORDER BY position").unwrap();
+        let mut st =
+            w.c.prepare("SELECT member_id FROM message_author WHERE message_id = ?1 ORDER BY position").unwrap();
         st.query_map([id], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
     };
     let stored_seg_authors = |w: &World, id: &str| -> Vec<String> {
-        let mut st = w
-            .c
-            .prepare("SELECT member_id FROM message_segment_author WHERE message_id = ?1 ORDER BY idx, position")
-            .unwrap();
+        let mut st =
+            w.c.prepare("SELECT member_id FROM message_segment_author WHERE message_id = ?1 ORDER BY idx, position")
+                .unwrap();
         st.query_map([id], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
     };
 
@@ -547,7 +583,11 @@ fn group_c_folded_speaker_and_repeat_send_matrix() {
                 w.id(),
                 json!({"channel_id": room, "authors": [june], "text": "x", "entities": [], "segments": [{"offset": 0, "length": 1, "authors": [""]}]}),
             ),
-            ("message.edit", existing.clone(), json!({"message_id": existing, "authors": [""], "text": "y", "entities": []})),
+            (
+                "message.edit",
+                existing.clone(),
+                json!({"message_id": existing, "authors": [""], "text": "y", "entities": []}),
+            ),
             (
                 "message.edit",
                 existing.clone(),
@@ -768,7 +808,8 @@ fn group_c_folded_speaker_and_repeat_send_matrix() {
         assert_eq!(stored_authors(&w, &m_implicit), vec![june.clone()]);
         assert_eq!(stored_seg_authors(&w, &m_implicit), vec![june.clone()]);
         // Explicit segment: changing only `authors` leaves explicit `[kai]` segment -> MUST BE REFUSED!
-        let why = w.refused(&a, "message.edit", &scope, &m_explicit, json!({"message_id": m_explicit, "authors": [june]}));
+        let why =
+            w.refused(&a, "message.edit", &scope, &m_explicit, json!({"message_id": m_explicit, "authors": [june]}));
         assert!(why.contains(EXCLUDED), "explicit [Kai] segment survives authors-only edit: {why}");
     }
 
@@ -807,7 +848,8 @@ fn group_c_folded_speaker_and_repeat_send_matrix() {
 
         // Distinct repeat send/forward omitting channel_id into archived room -> refused as chat_read_only
         for kind in ["message.send", "message.forward"] {
-            let (code, why) = w.refusal(&a, kind, &scope, &m_arch, json!({"authors": [june], "text": "tampered", "entities": []}));
+            let (code, why) =
+                w.refusal(&a, kind, &scope, &m_arch, json!({"authors": [june], "text": "tampered", "entities": []}));
             assert_eq!(code, READ_ONLY, "repeat {kind} without channel_id into archived room: {why}");
             assert_eq!(stored_text(&w, &m_arch), "original");
 
@@ -823,7 +865,8 @@ fn group_c_folded_speaker_and_repeat_send_matrix() {
             assert_eq!(stored_text(&w, &m_arch), "original");
 
             // Repeat send/forward without channel_id with excluded speaker in live excluded room -> refused
-            let (code3, why3) = w.refusal(&a, kind, &scope, &m_excl, json!({"authors": [kai], "text": "sneak", "entities": []}));
+            let (code3, why3) =
+                w.refusal(&a, kind, &scope, &m_excl, json!({"authors": [kai], "text": "sneak", "entities": []}));
             assert_eq!(code3, "forbidden", "repeat {kind} without channel_id in excluded room: {why3}");
             assert!(why3.contains(EXCLUDED), "{why3}");
             assert_eq!(stored_text(&w, &m_excl), "stay clean");
@@ -860,16 +903,20 @@ fn group_d_notification_delivery_recheck_matrix() {
             [account],
             |r| r.get(0),
         ).unwrap();
-        let delivered: i64 = w.c.query_row(
-            "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND delivered_at IS NOT NULL",
-            [account],
-            |r| r.get(0),
-        ).unwrap();
-        let cancelled: i64 = w.c.query_row(
-            "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND cancelled_at IS NOT NULL",
-            [account],
-            |r| r.get(0),
-        ).unwrap();
+        let delivered: i64 =
+            w.c.query_row(
+                "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND delivered_at IS NOT NULL",
+                [account],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let cancelled: i64 =
+            w.c.query_row(
+                "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND cancelled_at IS NOT NULL",
+                [account],
+                |r| r.get(0),
+            )
+            .unwrap();
         (pending, delivered, cancelled)
     };
 
@@ -973,8 +1020,7 @@ fn group_d_notification_delivery_recheck_matrix() {
     }
 
     // 2. Queued `poll_nudge` after kept chat changes (Astra 7)
-    let poll_def =
-        json!({"question": "Dinner?", "multiple": false, "options": [{"id": "a", "text": "Soup"}, {"id": "b", "text": "Tea"}]});
+    let poll_def = json!({"question": "Dinner?", "multiple": false, "options": [{"id": "a", "text": "Soup"}, {"id": "b", "text": "Tea"}]});
     for scenario in ["sole_removed", "partial_narrowed", "unchanged_control"] {
         let mut w = World::new();
         let a = w.account("system", "a");
@@ -990,13 +1036,7 @@ fn group_d_notification_delivery_recheck_matrix() {
         let poll = w.say_at(&a, &space, &chat, &[&kai], "Dinner?", t, json!({"poll": poll_def}));
 
         let nudged_ids: Vec<&str> = if scenario == "partial_narrowed" { vec![&kai, &june] } else { vec![&kai] };
-        w.op(
-            &a,
-            "poll.nudge",
-            &format!("account:{a}"),
-            &poll,
-            json!({"member_ids": nudged_ids, "by_member_id": kai}),
-        );
+        w.op(&a, "poll.nudge", &format!("account:{a}"), &poll, json!({"member_ids": nudged_ids, "by_member_id": kai}));
         assert_eq!(notif_state(&w, &a), (1, 0, 0), "{scenario}: nudge queued");
 
         if scenario != "unchanged_control" {
@@ -1013,15 +1053,19 @@ fn group_d_notification_delivery_recheck_matrix() {
             "partial_narrowed" => {
                 assert_eq!(notif_state(&w, &a), (0, 1, 0), "remaining eligible member still delivers");
                 assert_eq!(pushes, 1);
-                let payload: String = w.c.query_row(
-                    "SELECT payload FROM notification WHERE recipient_account_id = ?1 AND kind = 'poll_nudge'",
-                    [&a],
-                    |r| r.get(0),
-                ).unwrap();
+                let payload: String =
+                    w.c.query_row(
+                        "SELECT payload FROM notification WHERE recipient_account_id = ?1 AND kind = 'poll_nudge'",
+                        [&a],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
                 let v: Value = serde_json::from_str(&payload).unwrap();
                 let title = v["title"].as_str().unwrap_or("");
-                assert!(title.contains("June") && !title.ends_with("Kai") && !title.contains("Kai and June"),
-                    "narrowed nudge title must drop removed Kai: {title}");
+                assert!(
+                    title.contains("June") && !title.ends_with("Kai") && !title.contains("Kai and June"),
+                    "narrowed nudge title must drop removed Kai: {title}"
+                );
             }
             "unchanged_control" => {
                 assert_eq!(notif_state(&w, &a), (0, 1, 0));
@@ -1059,13 +1103,19 @@ fn group_d_notification_delivery_recheck_matrix() {
             assert_eq!(notif_state(&w, &a), (0, 0, 1), "June not fronting: re-kept member_dm cancels");
             assert_eq!(pushes, 0);
         } else {
-            assert_eq!(notif_state(&w, &a), (0, 1, 0), "June fronting: re-kept member_dm delivers with refreshed title/reply_as");
+            assert_eq!(
+                notif_state(&w, &a),
+                (0, 1, 0),
+                "June fronting: re-kept member_dm delivers with refreshed title/reply_as"
+            );
             assert_eq!(pushes, 1);
-            let payload: String = w.c.query_row(
-                "SELECT payload FROM notification WHERE recipient_account_id = ?1 AND kind = 'member_dm'",
-                [&a],
-                |r| r.get(0),
-            ).unwrap();
+            let payload: String =
+                w.c.query_row(
+                    "SELECT payload FROM notification WHERE recipient_account_id = ?1 AND kind = 'member_dm'",
+                    [&a],
+                    |r| r.get(0),
+                )
+                .unwrap();
             let v: Value = serde_json::from_str(&payload).unwrap();
             let title = v["title"].as_str().unwrap_or("");
             assert!(title.contains("for June") && !title.contains("for Kai"), "refreshed member_dm title: {title}");
@@ -1214,7 +1264,11 @@ fn group_e_refusal_order_matrix() {
             &alice_open,
             json!({"message_id": alice_open, "text": "hijack", "entities": []}),
         );
-        assert_eq!((ecode.as_str(), emsg.as_str()), ("forbidden", "only its author can edit a message"), "{state}: ingest edit");
+        assert_eq!(
+            (ecode.as_str(), emsg.as_str()),
+            ("forbidden", "only its author can edit a message"),
+            "{state}: ingest edit"
+        );
         let t = w.at();
         let edit_op = make_op(
             w.id(),
@@ -1226,7 +1280,11 @@ fn group_e_refusal_order_matrix() {
             json!({"message_id": alice_open, "text": "hijack", "entities": []}),
         );
         let pd = perms::write_decision(&w.c, &bob, &edit_op).unwrap().unwrap();
-        assert_eq!((pd.code, pd.message.as_str()), ("forbidden", "only its author can edit a message"), "{state}: perms edit");
+        assert_eq!(
+            (pd.code, pd.message.as_str()),
+            ("forbidden", "only its author can edit a message"),
+            "{state}: perms edit"
+        );
 
         // 4. Controls: authorized viewer Bob (even read_only role!) on `#open` gets D-271 `chat_read_only`;
         //    owner Alice editing her own message on `#open` gets D-271 `chat_read_only`.
@@ -1238,7 +1296,11 @@ fn group_e_refusal_order_matrix() {
             &id4,
             json!({"channel_id": open, "authors": [pat], "text": "late", "entities": []}),
         );
-        assert_eq!((ok_code.as_str(), ok_msg.as_str()), (READ_ONLY, expected_ro_text), "{state}: viewable #open -> chat_read_only");
+        assert_eq!(
+            (ok_code.as_str(), ok_msg.as_str()),
+            (READ_ONLY, expected_ro_text),
+            "{state}: viewable #open -> chat_read_only"
+        );
         let (own_code, own_msg) = w.refusal(
             &alice,
             "message.edit",
@@ -1246,7 +1308,11 @@ fn group_e_refusal_order_matrix() {
             &alice_open,
             json!({"message_id": alice_open, "text": "late edit", "entities": []}),
         );
-        assert_eq!((own_code.as_str(), own_msg.as_str()), (READ_ONLY, expected_ro_text), "{state}: owner edit -> chat_read_only");
+        assert_eq!(
+            (own_code.as_str(), own_msg.as_str()),
+            (READ_ONLY, expected_ro_text),
+            "{state}: owner edit -> chat_read_only"
+        );
     }
 
     // 5. Guest of `#public` sending into a thread whose parent was physically erased -> `forbidden` (never `chat_read_only`),
@@ -1275,10 +1341,12 @@ fn group_e_refusal_order_matrix() {
     w.c.execute("DELETE FROM message WHERE id = ?1", [&parent]).unwrap();
 
     let gid = w.id();
-    let (gcode, _) = w.refusal(&guest, "message.send", &scope, &gid, json!({"channel_id": thread, "authors": [gmem], "text": "x"}));
+    let (gcode, _) =
+        w.refusal(&guest, "message.send", &scope, &gid, json!({"channel_id": thread, "authors": [gmem], "text": "x"}));
     assert_eq!(gcode, "forbidden", "guest without root channel must get forbidden, not chat_read_only");
     let bid = w.id();
-    let (bcode, bmsg) = w.refusal(&bob, "message.send", &scope, &bid, json!({"channel_id": thread, "authors": [pat], "text": "x"}));
+    let (bcode, bmsg) =
+        w.refusal(&bob, "message.send", &scope, &bid, json!({"channel_id": thread, "authors": [pat], "text": "x"}));
     assert_eq!((bcode.as_str(), bmsg.as_str()), (READ_ONLY, "The message this thread belongs to was deleted"));
 }
 
@@ -1387,7 +1455,11 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
             for acct in [&a, &b] {
                 let pol = identity_load::chat_policy(&w.c, acct, at, ch).unwrap();
                 assert_eq!(pol.kept, perms::Kept::Closed, "is_dm={is_dm}: kept closed on soft-deleted parent");
-                assert_eq!(pol.speakers, chorus_core::identity::access::Speakers::Closed, "is_dm={is_dm}: speakers closed");
+                assert_eq!(
+                    pol.speakers,
+                    chorus_core::identity::access::Speakers::Closed,
+                    "is_dm={is_dm}: speakers closed"
+                );
             }
             if !is_dm {
                 assert!(
@@ -1412,11 +1484,13 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
 
         // Queued notification in T2 is cancelled at delivery because M0 is soft-deleted
         let _ = w.due();
-        let delivered_b: i64 = w.c.query_row(
-            "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND delivered_at IS NOT NULL",
-            [&b],
-            |r| r.get(0),
-        ).unwrap();
+        let delivered_b: i64 =
+            w.c.query_row(
+                "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND delivered_at IS NOT NULL",
+                [&b],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!(delivered_b, 0, "is_dm={is_dm}: queued T2 notification cancelled when parent M0 soft-deleted");
 
         // Normal `message.restore` of M0 reopens T1 and T2 cleanly!
@@ -1425,7 +1499,13 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
         assert_ne!(identity_load::chat_policy(&w.c, &a, at2, &t2).unwrap().kept, perms::Kept::Closed);
         let ok_id = w.id();
         w.op(&b, "message.send", &scope, &ok_id, json!({"channel_id": t2, "authors": [robin], "text": "reopened"}));
-        w.op(&b, "message.edit", &scope, &m2_b, json!({"message_id": m2_b, "text": "edited ok", "authors": [robin], "entities": []}));
+        w.op(
+            &b,
+            "message.edit",
+            &scope,
+            &m2_b,
+            json!({"message_id": m2_b, "text": "edited ok", "authors": [robin], "entities": []}),
+        );
     }
 
     // 2. Persisted pre-upgrade `scope_digest` rows must never be served and must recompute (Astra 11)
@@ -1461,7 +1541,10 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
         ).unwrap();
 
         // Pre-upgrade cached row must be rejected by every digest reader
-        assert!(digests::cached(&w.c, &bob, &scope).unwrap().is_none(), "old_meta={old_meta:?}: cached must reject stale digest");
+        assert!(
+            digests::cached(&w.c, &bob, &scope).unwrap().is_none(),
+            "old_meta={old_meta:?}: cached must reject stale digest"
+        );
         let (seq_at, dig_at) = digests::digest_at(&w.c, &bob, &scope, None).unwrap();
         assert_eq!((seq_at, dig_at), (max_seq, fresh), "old_meta={old_meta:?}: digest_at must refold to fresh");
         let dig_in = digests::digest_in(&w.c, &bob, &scope, None).unwrap();
