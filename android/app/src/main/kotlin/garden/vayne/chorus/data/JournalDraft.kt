@@ -18,7 +18,19 @@ data class ReplyLaunch(
     val accountId: String? = null,
     val handle: String? = null,
 ) {
+    /** As text, so a pending reply survives the activity being recreated (rotation, theme). */
+    fun encode(): String = JSONObject().put("post", postId).put("audience", audience.toJson())
+        .put("account", accountId).put("handle", handle).toString()
+
     companion object {
+        /** The reply [encode] wrote, or null when the text can't be read. */
+        fun decode(text: String): ReplyLaunch? {
+            val j = ProfileAudience.parse(text) as? JSONObject ?: return null
+            val post = j.optString("post").takeIf { j.has("post") && !j.isNull("post") && it.isNotEmpty() } ?: return null
+            fun str(key: String) = if (j.isNull(key)) null else j.optString(key)
+            return ReplyLaunch(post, ProfileAudience.of(j.opt("audience")), str("account"), str("handle"))
+        }
+
         fun forOwn(post: JournalPost, liveBuckets: Set<String>): ReplyLaunch =
             ReplyLaunch(post.id, ProfileAudience.replyAudience(true, post.audience.toJson(), liveBuckets))
 

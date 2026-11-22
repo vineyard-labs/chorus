@@ -293,7 +293,11 @@ private fun App(chorus: Chorus, invite: String?, sharedDraft: SharedDraft?,
     val destinationState = androidx.compose.runtime.key(chorus.device?.accountId) {
         androidx.compose.runtime.saveable.rememberSaveableStateHolder()
     }
-    var journalReplyPost by remember { mutableStateOf<garden.vayne.chorus.data.ReplyLaunch?>(null) }
+    // kept as text so a reply tapped on Home or People survives rotation before Journal takes it
+    var journalReplyPost by rememberSaveable(stateSaver = androidx.compose.runtime.saveable.Saver<garden.vayne.chorus.data.ReplyLaunch?, String>(
+        save = { it?.encode() }, restore = { garden.vayne.chorus.data.ReplyLaunch.decode(it) })) {
+        mutableStateOf<garden.vayne.chorus.data.ReplyLaunch?>(null)
+    }
     var journalOpenPost by rememberSaveable { mutableStateOf<String?>(null) }
     var journalOpenProfile by rememberSaveable { mutableStateOf<String?>(null) }
     var chatShare by remember { mutableStateOf<SharedDraft?>(null) }

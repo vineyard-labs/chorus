@@ -30,4 +30,17 @@ class ReplyLaunchTest {
         val launch = ReplyLaunch.forThread("p1", null, remote("p1", """{"mode":"followers"}""", account = "me"), "me", emptySet())
         assertEquals(ReplyLaunch("p1", Audience("followers")), launch)
     }
+
+    /** MainActivity keeps a pending reply across rotation and theme changes as this text. */
+    @Test fun aPendingReplySurvivesBeingSavedAsText() {
+        for (launch in listOf(ReplyLaunch("p1", Audience("buckets", listOf("close", "family"))),
+            ReplyLaunch("p2", Audience("followers"), "other", "stars"))) {
+            assertEquals(launch, ReplyLaunch.decode(launch.encode()))
+        }
+    }
+
+    @Test fun unreadableSavedReplyIsDropped() {
+        assertNull(ReplyLaunch.decode("not json"))
+        assertNull(ReplyLaunch.decode("""{"audience":{"mode":"friends"}}"""))
+    }
 }
