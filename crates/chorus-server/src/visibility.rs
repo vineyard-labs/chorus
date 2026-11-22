@@ -50,15 +50,15 @@ fn history_cutoff_sql(account: &str, space: &str) -> String {
 /// `history` rule? Its own, any message for an account that isn't a present member (a guest's
 /// channel override already decides), one the server received at or after the account's current
 /// join (`space_member.joined_at`; unknown = never, failing closed), or the `history` permission.
-/// Channels with NULL `space_id` fail closed.
+/// Projected channels with NULL `space_id` fail closed; unprojected early channels pass.
 pub fn history_sql(account: &str, m: &str) -> String {
     let space = crate::ancestry::channel_space_sql(&format!("{m}.channel_id"));
     format!(
         "({m}.account_id = {account}
-          OR ({space} IS NOT NULL AND (
-               coalesce({m}.received_at, 0) >= coalesce((SELECT coalesce(hsm.joined_at, 9223372036854775807)
-                 FROM space_member hsm WHERE hsm.space_id = {space} AND hsm.account_id = {account} AND hsm.is_present), -1)
-               OR {})))",
+          OR (NOT EXISTS (SELECT 1 FROM channel hcn WHERE hcn.id = {m}.channel_id AND hcn.space_id IS NULL)
+              AND (coalesce({m}.received_at, 0) >= coalesce((SELECT coalesce(hsm.joined_at, 9223372036854775807)
+                     FROM space_member hsm WHERE hsm.space_id = {space} AND hsm.account_id = {account} AND hsm.is_present), -1)
+                   OR {})))",
         crate::perms::can_space_sql(account, &space, "history")
     )
 }
