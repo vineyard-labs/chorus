@@ -172,8 +172,12 @@ through the whole seal/open path: `ops_plan_<case>` (what to seal, its AD and ca
 the refusals for a plain sealed path, an envelope at a plain path and an unpadded ciphertext) and
 `ops_open_<case>` (opened with the keys each rule names; a wrong key fails every path). Rust and
 Android (UniFFI, which has the cipher) run all four; the web runs plan, finish and check through
-wasm and names `seal_op_open` in `RUST_ONLY`, because the wasm build has no cipher and the web's own
-op opener is E1d work. The Rust run skips `seal_op_open` without the `seal` feature. The
+wasm and lists the eight `seal_op_open` files by name in `PENDING_ON_THE_WEB` (shown as skipped,
+never counted as passed): the wasm build has no cipher, no keyless export resolves and refills a
+sealed path, and the web's own op opener is E1d work. A ninth `seal_op_open` file fails the web
+run until it is named there. The service worker runs every file whose `fn` it implements
+(`seal_ad`, `seal_envelope_check`, `seal_open`, `seal_unwrap`), chosen by `fn`, not by file name.
+The Rust run skips `seal_op_open` without the `seal` feature. The
 `sig_verify_wrong_statement` case is `false`
 rather than an error: a signature that parses but does not verify is an answer, not a refusal.
 `shamir_combine_too_few` shows that combine cannot know a threshold: one share alone gives a value
