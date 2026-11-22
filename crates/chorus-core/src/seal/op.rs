@@ -527,11 +527,7 @@ mod tests {
         // text, laneB F6)
         assert_eq!(
             failures,
-            vec![
-                ("channel_id".into(), "bad_envelope"),
-                ("entities".into(), "bad_input"),
-                ("text".into(), "must_seal")
-            ]
+            vec![("channel_id".into(), "bad_envelope"), ("entities".into(), "bad_input"), ("text".into(), "must_seal")]
         );
     }
 
