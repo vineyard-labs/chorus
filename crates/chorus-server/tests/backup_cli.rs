@@ -206,3 +206,36 @@ fn restore_migrates_a_snapshot_from_an_older_schema() {
     let old = Connection::open(snapshot.join("chorus.db")).unwrap();
     assert_eq!(db::schema_version(&old).unwrap(), 3, "the snapshot itself is untouched");
 }
+
+/// A snapshot that verifies but fails while it is applied reports a fixed category: neither text
+/// the snapshot's schema supplies nor the destination path reaches stderr (Astra R8-12).
+#[test]
+fn a_restore_that_fails_while_applying_reports_no_schema_text_or_destination() {
+    let fixture = Fixture::new();
+    let backup = fixture.run(&["backup"]);
+    assert!(backup.status.success(), "{}", String::from_utf8_lossy(&backup.stderr));
+    let snapshot = PathBuf::from(String::from_utf8(backup.stdout).unwrap().trim());
+    let marker = "synthetic_schema_marker_7c1e";
+    let snapshot_db = snapshot.join("chorus.db");
+    let edited = Connection::open(&snapshot_db).unwrap();
+    edited
+        .execute_batch(&format!(
+            "CREATE TRIGGER {marker} BEFORE UPDATE ON server_meta BEGIN SELECT RAISE(ABORT, '{marker} refused'); END;"
+        ))
+        .unwrap();
+    drop(edited);
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(snapshot.join("manifest.json")).unwrap()).unwrap();
+    manifest["database_sha256"] = format!("{:x}", Sha256::digest(fs::read(&snapshot_db).unwrap())).into();
+    fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    let path_marker = "synthetic-destination-marker";
+    let destination = fixture.root.join(format!("restored-{path_marker}"));
+    let restore =
+        fixture.run(&["restore", "--from", &snapshot.to_string_lossy(), "--into", &destination.to_string_lossy()]);
+    assert!(!restore.status.success());
+    let stderr = String::from_utf8_lossy(&restore.stderr);
+    assert!(!stderr.contains(marker), "schema text reached stderr: {stderr}");
+    assert!(!stderr.contains(path_marker), "the destination reached stderr: {stderr}");
+    assert!(!destination.exists(), "a failed restore publishes nothing");
+}

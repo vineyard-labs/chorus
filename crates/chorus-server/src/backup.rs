@@ -413,7 +413,9 @@ fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
     let verify_id = crate::private_fs::EntryId::of_handle(&verify_file)
         .context("could not identify the rebuild verification file")?;
     drop(verify_file);
-    let result = (|| -> anyhow::Result<()> {
+    // `Some(table)` is a projection the rebuild did not reproduce; any other failure is reported as
+    // one fixed category, since SQLite's own text can quote what the snapshot's schema supplies.
+    let result = (|| -> anyhow::Result<Option<&'static str>> {
         let source = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let mut target = Connection::open(&verify)?;
         let backup = rusqlite::backup::Backup::new(&source, &mut target)?;
@@ -445,15 +447,21 @@ fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
                 [],
                 |r| r.get(0),
             )?;
-            ensure!(!differs, "projection mismatch after rebuild: {table}");
+            if differs {
+                return Ok(Some(table));
+            }
         }
         drop(rebuilt);
-        Ok(())
+        Ok(None)
     })();
     if crate::private_fs::EntryId::at(&verify) == Some(verify_id) {
         let _ = fs::remove_file(&verify);
     }
-    result
+    match result {
+        Ok(None) => Ok(()),
+        Ok(Some(table)) => anyhow::bail!("projection mismatch after rebuild: {table}"),
+        Err(_) => anyhow::bail!("the snapshot's database could not be rebuilt and compared"),
+    }
 }
 
 /// Restore into a new directory. A failed verification leaves `into` untouched. Uses owner-only
@@ -513,16 +521,25 @@ fn restore_with_hook(from: &Path, into: &Path, before_publish: impl FnOnce()) ->
             ensure!(hash == entry.hash && size == entry.size, "backup blob mismatch");
         }
         {
-            let mut conn = db::open(&database)?;
-            let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            // Fixed categories from here on: SQLite's text can quote what the snapshot's schema
+            // supplies, and the open helper names the staging path (Astra R8-12).
+            let mut conn =
+                db::open(&database).map_err(|_| anyhow::anyhow!("the snapshot's database could not be opened"))?;
+            let integrity: String = conn
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .map_err(|_| anyhow::anyhow!("the snapshot's database could not be checked"))?;
             ensure!(integrity == "ok", "SQLite integrity check failed");
             // a snapshot from an older build: bring the copy (never the snapshot) to this schema
             // first, so the rebuild below and the server that opens it agree on the tables
-            db::migrate(&mut conn)?;
+            db::migrate(&mut conn)
+                .map_err(|_| anyhow::anyhow!("the snapshot's database could not be migrated to this version"))?;
             verify_rebuild(&database)?;
-            let epoch = db::meta(&conn, "epoch")?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(1) + 1;
-            db::set_meta(&conn, "epoch", &epoch.to_string())?;
-            crate::reconcile::start(&conn, crate::now_ms())?;
+            (|| -> anyhow::Result<()> {
+                let epoch = db::meta(&conn, "epoch")?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(1) + 1;
+                db::set_meta(&conn, "epoch", &epoch.to_string())?;
+                crate::reconcile::start(&conn, crate::now_ms())
+            })()
+            .map_err(|_| anyhow::anyhow!("the restored database could not be prepared for serving"))?;
         }
         before_publish();
         scratch.publish(&target)?;
