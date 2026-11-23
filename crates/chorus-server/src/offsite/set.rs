@@ -25,7 +25,12 @@ pub struct Set {
 
 impl Set {
     pub fn open(snapshot: &Path) -> anyhow::Result<Set> {
-        Ok(Set { snapshot: crate::backup::Snapshot::open(snapshot)? })
+        let mut snapshot = crate::backup::Snapshot::open(snapshot)?;
+        // L1: the manifest must name exactly the blobs the database marks complete. A manifest that
+        // lost an entry but is still valid JSON (an operator edit, or corruption) would otherwise get
+        // a receipt and count as a success, and only the owner's monthly check would refuse it.
+        snapshot.check_inventory()?;
+        Ok(Set { snapshot })
     }
 
     /// The snapshot's own id: the random suffix of `chorus-YYYYMMDD-HHMMSS-xxxxxxxx`.
@@ -356,11 +361,12 @@ mod tests {
         let blobs = root.join("blobs");
         std::fs::create_dir_all(&snapshot).unwrap();
         std::fs::create_dir_all(blobs.join("ab").join("ab")).unwrap();
-        std::fs::write(snapshot.join("chorus.db"), b"database bytes").unwrap();
-        let database_sha256 = format!("{:x}", Sha256::digest(b"database bytes"));
         let hash = format!("{:x}", Sha256::digest(b"a blob"));
         std::fs::create_dir_all(blobs.join(&hash[..2]).join(&hash[2..4])).unwrap();
         std::fs::write(blobs.join(&hash[..2]).join(&hash[2..4]).join(&hash), b"a blob").unwrap();
+        // `Set::open` checks the manifest against the database (L1), so the fixture has a real one.
+        database_with_blobs(&snapshot.join("chorus.db"), &[(&hash, 6)]);
+        let database_sha256 = sha256(&snapshot.join("chorus.db"));
         std::fs::write(
             snapshot.join("manifest.json"),
             format!(
@@ -381,17 +387,51 @@ mod tests {
             names,
             vec!["snapshot/manifest.json".to_string(), "snapshot/chorus.db".to_string(), blob_name.clone()]
         );
-        assert_eq!(std::fs::read(into.join("snapshot/chorus.db")).unwrap(), b"database bytes");
+        assert_eq!(
+            std::fs::read(into.join("snapshot/chorus.db")).unwrap(),
+            std::fs::read(snapshot.join("chorus.db")).unwrap()
+        );
         assert_eq!(std::fs::read(into.join(&blob_name)).unwrap(), b"a blob");
 
         // A same-size change after the snapshot was made is refused while packing (Astra R8-4).
         std::fs::write(blobs.join(&hash[..2]).join(&hash[2..4]).join(&hash), b"a blub").unwrap();
         let error = write_tar(&Set::open(&snapshot).unwrap(), &mut Vec::new()).unwrap_err();
         assert_eq!(format!("{error:#}"), "a snapshot file does not match its manifest's digest");
-        std::fs::write(snapshot.join("chorus.db"), b"database bytez").unwrap();
-        let error = write_tar(&Set::open(&snapshot).unwrap(), &mut Vec::new()).unwrap_err();
+        // The database too: changed after it was opened, before it was packed.
+        let set = Set::open(&snapshot).unwrap();
+        let mut database = std::fs::read(snapshot.join("chorus.db")).unwrap();
+        database[0] ^= 1;
+        std::fs::write(snapshot.join("chorus.db"), &database).unwrap();
+        let error = write_tar(&set, &mut Vec::new()).unwrap_err();
         assert_eq!(format!("{error:#}"), "a snapshot file does not match its manifest's digest");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A snapshot database that marks `blobs` complete (the inventory `Set::open` now checks).
+    fn database_with_blobs(path: &Path, blobs: &[(&str, u64)]) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch("CREATE TABLE blob (hash TEXT UNIQUE, size INTEGER, is_complete INTEGER)").unwrap();
+        for (hash, size) in blobs {
+            conn.execute("INSERT INTO blob VALUES (?1, ?2, 1)", rusqlite::params![hash, *size as i64]).unwrap();
+        }
+    }
+
+    /// One database row per hash `{i:064x}` with size 1: the 100,000-blob fixture's inventory.
+    fn database_with_a_hundred_thousand_blobs(path: &Path) {
+        let mut conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch("CREATE TABLE blob (hash TEXT UNIQUE, size INTEGER, is_complete INTEGER)").unwrap();
+        let tx = conn.transaction().unwrap();
+        {
+            let mut insert = tx.prepare("INSERT INTO blob VALUES (?1, 1, 1)").unwrap();
+            for i in 0..100_000u32 {
+                insert.execute([format!("{i:064x}")]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    fn sha256(path: &Path) -> String {
+        format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()))
     }
 
     /// A ustar header built here, exactly as a hostile archive would carry it: no validation.
@@ -509,13 +549,13 @@ mod tests {
         let snapshot = root.join("chorus-20261117-040000-00c0ffee");
         let blobs = root.join("blobs");
         std::fs::create_dir_all(&snapshot).unwrap();
-        std::fs::write(snapshot.join("chorus.db"), b"db").unwrap();
         let hashes = ["ab".repeat(32), "cd".repeat(32)];
         for hash in &hashes {
             let path = blobs.join(&hash[..2]).join(&hash[2..4]);
             std::fs::create_dir_all(&path).unwrap();
             std::fs::write(path.join(hash), b"x").unwrap();
         }
+        database_with_blobs(&snapshot.join("chorus.db"), &[(&hashes[0], 1), (&hashes[1], 1)]);
         std::fs::write(
             snapshot.join("manifest.json"),
             format!(
@@ -539,6 +579,42 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// L1: a manifest that lost an entry (still valid JSON) is refused when the set is opened, before
+    /// a receipt can exist for it.
+    #[test]
+    fn a_set_whose_manifest_omits_a_complete_blob_is_refused_at_open() {
+        let root = crate::offsite::Tree(temp("inventory"));
+        std::fs::create_dir_all(&root.0).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = root.0.join("data");
+        let contents = b"attachment";
+        let hash = format!("{:x}", Sha256::digest(contents));
+        let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO blob (hash, size, mime, stored_at, uploaded_by, received, is_complete)
+             VALUES (?1, ?2, 'text/plain', 0, 'test', ?2, 1)",
+            rusqlite::params![&hash, contents.len() as i64],
+        )
+        .unwrap();
+        drop(conn);
+        let blob = crate::blobs::sharded(&cfg.blob_dir(), &hash);
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        std::fs::write(&blob, contents).unwrap();
+        let snapshot = crate::backup::create(&cfg, None).unwrap();
+        let path = snapshot.join("manifest.json");
+        let mut manifest: crate::backup::Manifest = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(manifest.blobs.len(), 1);
+        // The recovered manifest lost its one complete entry, but is still valid JSON.
+        manifest.blobs.clear();
+        std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let error = Set::open(&snapshot).err().expect("a manifest that omits a complete blob is refused");
+        assert_eq!(
+            format!("{error:#}"),
+            "the snapshot manifest's blob inventory differs from the complete blobs in its database"
+        );
+    }
+
     #[test]
     fn long_names_use_the_prefix_field() {
         let leaf = "x".repeat(90);
@@ -557,7 +633,7 @@ mod tests {
         let root = temp("blobs-100k");
         let snapshot = root.join("chorus-20261117-040000-00c0ffee");
         std::fs::create_dir_all(&snapshot).unwrap();
-        std::fs::write(snapshot.join("chorus.db"), b"db").unwrap();
+        database_with_a_hundred_thousand_blobs(&snapshot.join("chorus.db"));
         let mut blobs = String::new();
         for i in 0..100_000u32 {
             let hash = format!("{i:064x}");
@@ -592,7 +668,7 @@ mod tests {
         let root = crate::offsite::Tree(temp("manifest-changed"));
         let snapshot = root.0.join("chorus-20261117-040000-00c0ffee");
         std::fs::create_dir_all(&snapshot).unwrap();
-        std::fs::write(snapshot.join("chorus.db"), b"db").unwrap();
+        database_with_blobs(&snapshot.join("chorus.db"), &[]);
         let manifest_path = snapshot.join("manifest.json");
         std::fs::write(&manifest_path, "{\"format\":1,\"created_at_ms\":0,\"database_sha256\":\"x\",\"blobs\":[]}")
             .unwrap();
@@ -686,7 +762,8 @@ mod tests {
         // 4. Direct Set::entries missing blob error must not echo blob hash or path marker.
         let snap = root.0.join("chorus-20261122-000000-00000001");
         std::fs::create_dir(&snap).unwrap();
-        std::fs::write(snap.join("chorus.db"), b"db").unwrap();
+        // The database lists it (so `Set::open`'s inventory check passes); the file is missing.
+        database_with_blobs(&snap.join("chorus.db"), &[(&hash, 4)]);
         std::fs::write(
             snap.join("manifest.json"),
             format!(

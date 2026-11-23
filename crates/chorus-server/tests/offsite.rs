@@ -517,20 +517,35 @@ async fn measured_hundred_thousand_blobs_child() {
     let pool = cfg.backup_dir().join("blobs");
     let snapshot = cfg.backup_dir().join("chorus-20261118-000000-0badf00d");
     std::fs::create_dir_all(&snapshot).unwrap();
-    std::fs::copy(cfg.db_path(), snapshot.join("chorus.db")).unwrap();
+    // The snapshot's own database lists all 100,000 blobs: `Set::open` checks the manifest against it
+    // (L1), so a synthetic set has to be an honest one.
+    let mut database = rusqlite::Connection::open(snapshot.join("chorus.db")).unwrap();
+    database.execute_batch("CREATE TABLE blob (hash TEXT UNIQUE, size INTEGER, is_complete INTEGER)").unwrap();
+    {
+        let transaction = database.transaction().unwrap();
+        {
+            let mut insert = transaction.prepare("INSERT INTO blob VALUES (?1, 8, 1)").unwrap();
+            for i in 0..100_000u64 {
+                let content = i.to_le_bytes();
+                let hash = chorus_server::offsite::s3::sha256_hex(&content);
+                insert.execute([&hash]).unwrap();
+                let shard = pool.join(&hash[..2]).join(&hash[2..4]);
+                std::fs::create_dir_all(&shard).unwrap();
+                std::fs::write(shard.join(&hash), content).unwrap();
+            }
+        }
+        transaction.commit().unwrap();
+    }
+    drop(database);
     let database_sha256 = chorus_server::offsite::s3::sha256_hex(&std::fs::read(snapshot.join("chorus.db")).unwrap());
     let mut manifest =
         format!("{{\"format\":1,\"created_at_ms\":0,\"database_sha256\":\"{database_sha256}\",\"blobs\":[");
     for i in 0..100_000u64 {
-        let content = i.to_le_bytes();
-        let hash = chorus_server::offsite::s3::sha256_hex(&content);
         if i > 0 {
             manifest.push(',');
         }
+        let hash = chorus_server::offsite::s3::sha256_hex(&i.to_le_bytes());
         manifest.push_str(&format!("{{\"hash\":\"{hash}\",\"size\":8}}"));
-        let shard = pool.join(&hash[..2]).join(&hash[2..4]);
-        std::fs::create_dir_all(&shard).unwrap();
-        std::fs::write(shard.join(&hash), content).unwrap();
     }
     manifest.push_str("]}");
     std::fs::write(snapshot.join("manifest.json"), &manifest).unwrap();
@@ -589,7 +604,6 @@ async fn an_upload_that_loses_a_blob_mid_stream_aborts_the_multipart() {
     let pool = cfg.backup_dir().join("blobs");
     let snapshot = cfg.backup_dir().join("chorus-20261119-000000-0badf00d");
     std::fs::create_dir_all(&snapshot).unwrap();
-    std::fs::copy(cfg.db_path(), snapshot.join("chorus.db")).unwrap();
     let size = 10u64 * 1024 * 1024;
     let big_content = vec![7u8; size as usize];
     let big = chorus_server::offsite::s3::sha256_hex(&big_content);
@@ -597,6 +611,14 @@ async fn an_upload_that_loses_a_blob_mid_stream_aborts_the_multipart() {
     std::fs::create_dir_all(big_path.parent().unwrap()).unwrap();
     std::fs::write(&big_path, &big_content).unwrap();
     let missing = "bb".repeat(32);
+    // The database lists both blobs, so `Set::open`'s inventory check (L1) passes and the failure is
+    // the second blob's file being gone when the tar reaches it, mid-stream.
+    let mut database = rusqlite::Connection::open(snapshot.join("chorus.db")).unwrap();
+    database.execute_batch("CREATE TABLE blob (hash TEXT UNIQUE, size INTEGER, is_complete INTEGER)").unwrap();
+    for (hash, bytes) in [(&big, size), (&missing, 1)] {
+        database.execute("INSERT INTO blob VALUES (?1, ?2, 1)", rusqlite::params![hash, bytes as i64]).unwrap();
+    }
+    drop(database);
     let database_sha256 = chorus_server::offsite::s3::sha256_hex(&std::fs::read(snapshot.join("chorus.db")).unwrap());
     std::fs::write(
         snapshot.join("manifest.json"),
@@ -1407,8 +1429,8 @@ async fn an_old_receipt_whose_object_is_missing_or_short_is_a_recorded_failure()
         sha256: "b".repeat(64),
         uploaded_at_ms: now - 36 * 86_400_000,
     };
-    let conn = rusqlite::Connection::open(o.cfg.db_path()).unwrap();
-    offsite::record_upload(&conn, &old).unwrap();
+    let mut conn = rusqlite::Connection::open(o.cfg.db_path()).unwrap();
+    offsite::record_upload(&mut conn, &old).unwrap();
     // Tonight's upload lands; the old object the receipt names is not in the bucket (expired, or
     // deleted with a leaked key).
     offsite::run_nightly(&o.cfg, &o.snapshot).await;
@@ -1429,8 +1451,8 @@ async fn an_old_receipt_whose_object_is_missing_or_short_is_a_recorded_failure()
     // The object present but listed short: the same failure, one night later.
     let short = Receipt { uploaded_at_ms: now - 35 * 86_400_000, bytes: 4096, ..old.clone() };
     o.stand.put_raw(&short.object, b"short");
-    let conn = rusqlite::Connection::open(o.cfg.db_path()).unwrap();
-    offsite::record_upload(&conn, &short).unwrap();
+    let mut conn = rusqlite::Connection::open(o.cfg.db_path()).unwrap();
+    offsite::record_upload(&mut conn, &short).unwrap();
     offsite::run_nightly(&o.cfg, &o.snapshot).await;
     assert_eq!(recorded(&o.cfg).len(), 4, "both nights' receipts and both old ones are kept");
     let answer = health::snapshot_db(&conn, 0, &o.cfg.offsite).unwrap();

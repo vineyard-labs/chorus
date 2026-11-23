@@ -138,6 +138,12 @@ impl Snapshot {
             .context("the snapshot's size total is too large")
     }
 
+    /// The manifest names exactly the blobs the database marks complete (L1): the restore's own
+    /// inventory check, used before a set is packed so a broken manifest cannot become a backup.
+    pub(crate) fn check_inventory(&mut self) -> anyhow::Result<()> {
+        check_inventory(&self.database_path(), &mut self.manifest.blobs)
+    }
+
     /// Every member, one at a time and in a fixed order (manifest, database, then each blob the
     /// manifest lists), each stat'd and shape-checked at its own step: a 100,000-blob set costs one
     /// member here, not a `Vec` of names and paths.
@@ -1577,9 +1583,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn sqlite_opens_the_uri_built_for_a_windows_share() {
-        // An address, not a name: the old builder emitted `file://127.0.0.1/…`, which SQLite refuses
-        // as an authority, while the shipped one opens the (absent) share and fails at the file
-        // system.
         let absent = Path::new(r"\\localhost\chorus-absent-share-7c1e\chorus.db");
         let error = open_immutable_readonly(absent).unwrap_err().to_string();
         assert!(!error.contains("authority"), "SQLite refused the URI itself: {error}");
