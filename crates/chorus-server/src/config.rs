@@ -136,6 +136,12 @@ impl Offsite {
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(self.part_bytes >= 5 * 1024 * 1024, "offsite.part_bytes must be at least 5 MiB");
         anyhow::ensure!(self.part_bytes.is_multiple_of(64 * 1024), "offsite.part_bytes must be a multiple of 64 KiB");
+        // N1: `offsite receipts` prints `--object <key>` for the owner to paste into a shell, so the
+        // prefix (the only part of a key an operator writes) must not carry a space or a metacharacter.
+        anyhow::ensure!(
+            self.prefix.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/')),
+            "offsite.prefix may contain only letters, digits, '.', '_', '-' and '/'"
+        );
         if !self.endpoint.trim().is_empty() {
             let url = reqwest::Url::parse(self.endpoint.trim())
                 .map_err(|_| anyhow::anyhow!("offsite.endpoint is not a valid URL"))?;
@@ -415,6 +421,22 @@ mod runtime_tests {
         ] {
             offsite.part_bytes = bytes;
             assert_eq!(offsite.validate().is_ok(), ok, "{bytes}");
+        }
+    }
+
+    /// N1: the receipts print `--object <key>` for the owner to paste, so the prefix cannot carry a
+    /// space or a shell metacharacter.
+    #[test]
+    fn an_offsite_prefix_must_be_safe_to_paste() {
+        let mut offsite = Offsite::default();
+        assert!(offsite.validate().is_ok(), "the default prefix is valid");
+        for good in ["", "chorus", "a/b.c_d-e", "backups/chorus-2"] {
+            offsite.prefix = good.into();
+            assert!(offsite.validate().is_ok(), "{good}");
+        }
+        for bad in ["a b", "x;rm -rf /", "$(id)", "quote'", "back\\slash", "tab\there", "tilde~"] {
+            offsite.prefix = bad.into();
+            assert!(offsite.validate().is_err(), "{bad}");
         }
     }
 }
