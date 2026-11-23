@@ -240,6 +240,46 @@ pub fn walk(conn: &Connection, channel_id: &str) -> rusqlite::Result<WalkOutcome
     }
 }
 
+/// THE per-account rule over a walked chain for sync (D-133, D-442, D-443): may `account` see the
+/// channel `outcome` was walked from? Only a chain that reached its root counts; the account needs
+/// `view` on the root channel (`perms::can`, which resolves every channel to its root), and every
+/// ancestor message the chain passes through must be its own or both public (not an aside) and
+/// not hidden from it by join history. The SQL twin is [`visible_channel_sql`] (the batched digest
+/// path); `fanout_agreement` pins that the two agree.
+pub fn chain_admits(conn: &Connection, account: &str, outcome: &WalkOutcome) -> rusqlite::Result<bool> {
+    let WalkOutcome::Root { space_id, hops } = outcome else { return Ok(false) };
+    let Some(root) = hops.last() else { return Ok(false) };
+    if !crate::perms::can(conn, account, &root.channel.id, "view")? {
+        return Ok(false);
+    }
+    let mut cutoff: Option<Option<i64>> = None;
+    for parent in hops.iter().filter_map(|h| h.via_parent.as_ref()) {
+        if parent.account_id.as_deref() == Some(account) {
+            continue;
+        }
+        if !stored_public(parent.visibility.as_deref()) {
+            return Ok(false);
+        }
+        let floor = match cutoff {
+            Some(floor) => floor,
+            None => *cutoff.insert(crate::visibility::history_cutoff(conn, account, space_id)?),
+        };
+        if !floor.is_some_and(|c| parent.received_at.unwrap_or(0) >= c) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// A stored `message.visibility` that is public, read exactly as [`visible_channel_sql`] reads it:
+/// SQL `NULL`, or JSON whose `mode` is `"all"`.
+fn stored_public(visibility: Option<&str>) -> bool {
+    visibility.is_none_or(|s| {
+        serde_json::from_str::<serde_json::Value>(s)
+            .is_ok_and(|v| v.get("mode").and_then(serde_json::Value::as_str) == Some("all"))
+    })
+}
+
 /// D-442 creation-side depth check: returns `Err(TOO_DEEP_MESSAGE)` if creating a thread under
 /// `parent_message_id` would produce a chain deeper than [`MAX_THREAD_DEPTH`] (32) levels.
 /// Unprojected parents pass (handled by existing parent-presence rules).

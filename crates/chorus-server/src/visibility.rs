@@ -1,6 +1,7 @@
 //! Structured chat visibility shared by notifications and cross-account reads.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use chorus_core::op::Op;
 use chorus_core::sync::Digest;
@@ -92,63 +93,31 @@ pub(crate) fn channel_visible(conn: &Connection, account: &str, channel: &str) -
     conn.prepare_cached(&sql)?.query_row(params![channel, account], |r| r.get(0))
 }
 
-/// Filter `candidates` (other accounts in `o.scope`) to those who can see a public
-/// `message.send`/`message.forward` op `o` in `channel_id`, walking the thread ancestry ONCE via
-/// [`crate::ancestry::walk`] instead of running per-recipient recursive CTEs (`activity::on_op`).
-pub(crate) fn message_op_viewers(
-    conn: &Connection,
-    o: &Op,
-    channel_id: &str,
-    candidates: Vec<String>,
-) -> anyhow::Result<Vec<String>> {
-    if candidates.is_empty() || !is_public(o.payload.get("visibility")) {
-        return Ok(Vec::new());
+/// The join-history floor (D-133) for `account` in `space`, as [`history_cutoff_sql`] computes it:
+/// `i64::MIN` with `history` or for a guest, the join time for a present member without it, and
+/// `None` (fail closed) for a present member whose join time is unknown.
+pub(crate) fn history_cutoff(conn: &Connection, account: &str, space: &str) -> rusqlite::Result<Option<i64>> {
+    conn.prepare_cached(&format!("SELECT {}", history_cutoff_sql("?1", "?2")))?
+        .query_row(params![account, space], |r| r.get(0))
+}
+
+/// Thread-ancestry walks shared by every account one op is judged for (D-443, D3 r9): each channel
+/// is walked once through [`crate::ancestry::walk`] and the outcome reused for every recipient of
+/// a fan-out, by the sync rule and the chat policy alike.
+#[derive(Default)]
+pub struct Chains {
+    walks: HashMap<String, Rc<crate::ancestry::WalkOutcome>>,
+}
+
+impl Chains {
+    pub fn walk(&mut self, conn: &Connection, channel: &str) -> rusqlite::Result<Rc<crate::ancestry::WalkOutcome>> {
+        if let Some(walk) = self.walks.get(channel) {
+            return Ok(walk.clone());
+        }
+        let walk = Rc::new(crate::ancestry::walk(conn, channel)?);
+        self.walks.insert(channel.to_string(), walk.clone());
+        Ok(walk)
     }
-    let crate::ancestry::WalkOutcome::Root { space_id, hops } = crate::ancestry::walk(conn, channel_id)? else {
-        return Ok(Vec::new());
-    };
-    let root_id = hops.last().expect("Root has at least one hop").channel.id.as_str();
-    let msg_received: Option<i64> = match o.entity() {
-        Some(mid) => conn
-            .prepare_cached("SELECT received_at FROM message WHERE id = ?1")?
-            .query_row([mid], |r| r.get(0))
-            .optional()?
-            .flatten()
-            .or(o.received_at),
-        None => o.received_at,
-    };
-    let cutoff_sql = format!("SELECT {}", history_cutoff_sql("?1", "?2"));
-    let mut cutoff_st = conn.prepare_cached(&cutoff_sql)?;
-    let mut viewers = Vec::with_capacity(candidates.len());
-    'acct: for account in candidates {
-        if o.account_id.as_deref() == Some(account.as_str()) {
-            viewers.push(account);
-            continue;
-        }
-        // Root channel is non-thread, so `perms::can` takes the non-thread fast path (zero CTE).
-        if !crate::perms::can(conn, &account, root_id, "view")? {
-            continue;
-        }
-        let cutoff: Option<i64> = cutoff_st.query_row(params![&account, &space_id], |r| r.get(0))?;
-        for step in &hops {
-            let Some(parent) = step.via_parent.as_ref() else { continue };
-            if !own_or_public(parent.account_id.as_deref(), parent.visibility.as_deref(), &account) {
-                continue 'acct;
-            }
-            let hist_ok = parent.account_id.as_deref() == Some(account.as_str())
-                || cutoff.is_some_and(|c| parent.received_at.unwrap_or(0) >= c);
-            if !hist_ok {
-                continue 'acct;
-            }
-        }
-        if let Some(rec) = msg_received
-            && !cutoff.is_some_and(|c| rec >= c)
-        {
-            continue;
-        }
-        viewers.push(account);
-    }
-    Ok(viewers)
 }
 
 /// The ids among `ids` of messages `account` may not read by the history rule alone.
@@ -358,11 +327,13 @@ fn visible_with(account: &str, o: &Op, look: &mut dyn Lookups) -> anyhow::Result
     look.member()
 }
 
-/// Straight from the database, one question at a time.
+/// Straight from the database, one question at a time; channel ancestry is walked once per op
+/// ([`Chains`]) and judged per account by [`crate::ancestry::chain_admits`].
 struct Direct<'a> {
     conn: &'a Connection,
     account: &'a str,
     space: &'a str,
+    chains: &'a mut Chains,
 }
 
 impl Lookups for Direct<'_> {
@@ -374,8 +345,8 @@ impl Lookups for Direct<'_> {
         Ok(self.conn.prepare_cached(&sql)?.query_row(params![self.account, id], |r| r.get(0))?)
     }
     fn channel(&mut self, id: &str) -> anyhow::Result<bool> {
-        let sql = format!("SELECT EXISTS(SELECT 1 FROM channel c WHERE c.id = ?2 AND {})", visible_channel_sql("?1"));
-        Ok(self.conn.prepare_cached(&sql)?.query_row(params![self.account, id], |r| r.get(0))?)
+        let walk = self.chains.walk(self.conn, id)?;
+        Ok(crate::ancestry::chain_admits(self.conn, self.account, &walk)?)
     }
     fn attachment(&mut self, id: &str) -> anyhow::Result<bool> {
         let sql = format!("SELECT {} FROM (SELECT ?2 AS id) a", visible_attachment_sql("?1"));
@@ -387,9 +358,30 @@ impl Lookups for Direct<'_> {
     }
 }
 
-pub fn op_visible_to(conn: &Connection, account: &str, o: &Op) -> anyhow::Result<bool> {
+/// THE answer to "which of these accounts would sync send `o` to" (D-443, NOTIFICATIONS §5): the
+/// accounts among `candidates` for which the sync rule holds. Live sync and catch-up ask it for one
+/// account ([`op_visible_to`]); notification fan-out (`activity::on_op`) asks it for every other
+/// account in the scope at once, so a follower can never be notified of an op sync would not send
+/// them. `chains` walks each channel's ancestry once for the whole set.
+pub fn op_recipients(
+    conn: &Connection,
+    o: &Op,
+    candidates: Vec<String>,
+    chains: &mut Chains,
+) -> anyhow::Result<Vec<String>> {
     let space = o.scope.strip_prefix("space:").unwrap_or_default();
-    visible_with(account, o, &mut Direct { conn, account, space })
+    let mut out = Vec::with_capacity(candidates.len());
+    for account in candidates {
+        if visible_with(&account, o, &mut Direct { conn, account: &account, space, chains })? {
+            out.push(account);
+        }
+    }
+    Ok(out)
+}
+
+/// May `account` receive `o` through sync? [`op_recipients`] for one account.
+pub fn op_visible_to(conn: &Connection, account: &str, o: &Op) -> anyhow::Result<bool> {
+    Ok(!op_recipients(conn, o, vec![account.to_string()], &mut Chains::default())?.is_empty())
 }
 
 /// First pass over a page: answer yes to everything and note what was asked.

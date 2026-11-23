@@ -312,6 +312,21 @@ fn own_kind(
     })
 }
 
+/// The accounts other than its author that a message's fan-out may notify: exactly the accounts
+/// sync would send the op to (D-147, D-443, NOTIFICATIONS §5). Each one's own settings and the
+/// chat policy then narrow who is actually notified.
+pub fn recipients(conn: &Connection, o: &Op) -> anyhow::Result<Vec<String>> {
+    recipients_with(conn, o, &mut crate::visibility::Chains::default())
+}
+
+/// [`recipients`], walking each channel once into `chains` for the rest of the fan-out to reuse.
+fn recipients_with(conn: &Connection, o: &Op, chains: &mut crate::visibility::Chains) -> anyhow::Result<Vec<String>> {
+    let Some(author) = o.account_id.as_deref() else { return Ok(Vec::new()) };
+    let mut st = conn.prepare_cached("SELECT account_id FROM scope_access WHERE scope = ?1 AND account_id <> ?2")?;
+    let others: Vec<String> = st.query_map(params![o.scope, author], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    crate::visibility::op_recipients(conn, o, others, chains)
+}
+
 /// Queue notifications for a freshly accepted op (inside the ingest transaction).
 pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
     let Some(author) = o.account_id.as_deref() else { return Ok(()) };
@@ -362,12 +377,9 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
         }
         // and below, the guests of a channel shared out of it (perms.rs): other accounts only
     }
-    let mut st = conn.prepare_cached("SELECT account_id FROM scope_access WHERE scope = ?1 AND account_id <> ?2")?;
-    let others: Vec<String> = st.query_map(params![o.scope, author], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    // Only accounts sync would send the message to hear about it (D-147, D-443):
-    // walks the thread ancestry ONCE via `ancestry::walk` and checks root `view`, ancestor
-    // audience, and join history for every candidate recipient.
-    let others = crate::visibility::message_op_viewers(conn, o, channel_id, others)?;
+    // one walk of the chain for every recipient the sync rule judges
+    let mut chains = crate::visibility::Chains::default();
+    let others = recipients_with(conn, o, &mut chains)?;
     if others.is_empty() {
         return queue(conn, o, why, &meta, now);
     }
