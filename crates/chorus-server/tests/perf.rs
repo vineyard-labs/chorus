@@ -573,8 +573,9 @@ fn deep_thread_chain_32_budgets() {
 /// **Known gap (D3 r10, docs/NOTES.md "Notification fan-out: the identity_cache gap"):** kept
 /// strict on purpose; do not loosen it. The cost is per recipient × that account's identity data
 /// (`identity_load::load` reads all its prefs, members, groups, states and every chat of every
-/// space it is in), so a realistic account (§13's world: about 2 ms per cold resolve) costs far
-/// more than this bench's small one. It closes with `identity_cache` (IDENTITY.md §3.3) or the
+/// space it is in), so a realistic account (§13's world: 3.7–3.8 ms per cold load and resolve,
+/// `tests/identity_cost.rs`) costs far more than this bench's small one; the worst case is that
+/// cost × the recipients that pay it. It closes with `identity_cache` (IDENTITY.md §3.3) or the
 /// ACCESS.md tables. A deploy containing D3 waits on it until it passes or the owner accepts it.
 ///
 /// Measured at D3 r10 (release, 3 runs): exclusions 1.41–1.74 ms/op at depth 32, 0.38–0.43 flat;

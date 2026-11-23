@@ -2631,11 +2631,20 @@ What the cost is made of:
   In a shared space, an account without a `chat_exclude:` pref is answered from the walk and one
   space read, with no load and no resolve. That answer is exactly the full resolve's
   (`fanout_agreement::the_chat_policy_shortcut_equals_the_full_resolve`).
-- A DM recipient, or one with any `chat_exclude:` pref (cleared ones too), still pays one cold
-  resolve. Its cost is **per recipient × that account's identity data**: `identity_load::load`
-  reads all of its prefs, members, groups and states and every chat of every space it is in. On
-  the benches' tiny accounts that is about 0.05–0.15 ms; on §13's world (500 members, 400 chats)
-  about 2 ms. So the bench's DM case passing says nothing about a real DM.
+- A DM recipient, or one with any `chat_exclude:` pref, still pays one cold load and resolve.
+  The trigger is account-wide and sticky: one `chat_exclude:` row on any channel of any space,
+  even a cleared one (a null value), puts the account on the slow path in every shared space it
+  is in. And it is paid whether or not the recipient is notified: `on_op` works out the policy for
+  every account whose level is not `none`, before it knows whether that account rings, so at the
+  default `mentions` level most members of a large space pay it for nothing. (The bench rings
+  everyone, so it cannot show this.)
+- Its cost is **per recipient × that account's identity data**: `identity_load::load` reads all
+  of its prefs, members, groups and states and every chat of every space it is in. On the
+  benches' tiny accounts that is about 0.05–0.15 ms. On §13's world (500 members, 400 chats) the
+  repo's own measurement (`tests/identity_cost.rs`, release, this machine) is load 2.1–2.2 ms and
+  **cold load + resolve 3.7–3.8 ms**: a DM message costs about 3.8 ms/op (≈7.5× the 0.5 ms
+  budget), and 9 such recipients about 34 ms/op (≈70×). So the bench's DM case passing says
+  nothing about a real DM.
 - The fan-out's per-recipient statements (`pref`, names, the notification insert) are cached
   (D3 r10); uncached, they cost more than the policies.
 
@@ -2651,8 +2660,10 @@ Numbers (release, owner's PC under normal desktop load, ms per op, 3 runs each):
 shared case's margin is thin (0.48 in one run): anything added per recipient on that path needs a
 bench run.
 
-**The gap:** recipients with exclusions (1.4–1.7 ms/op at depth 32 here) and DMs with realistic
-accounts (about 2 ms per cold resolve). It closes with `identity_cache` (IDENTITY.md §3.3) or the
+**The gap:** about 3.7–3.8 ms per recipient that pays a cold resolve on §13's world, times the
+number of such recipients of one message (the bench's 1.4–1.7 ms/op with exclusions at depth 32 is
+its tiny accounts). Who pays: DM recipients, and recipients of accounts with any `chat_exclude:`
+row, notified or not. It closes with `identity_cache` (IDENTITY.md §3.3) or the
 ACCESS.md tables. Any deploy containing D3 waits on it until the measured worst case meets SPEC §9
 or the owner accepts the numbers (PROGRESS.md board).
 

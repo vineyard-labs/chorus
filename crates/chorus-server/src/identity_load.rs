@@ -70,10 +70,12 @@ pub struct Loaded {
 /// empty member lists.
 ///
 /// Most chats are answered without a resolve ([`chat_policy_after`]): a shared space for an
-/// account without a `chat_exclude:` pref. The rest (a DM, or an account with an exclusion) pay a
-/// cold resolve (about 2 ms on §13's world) until `identity_cache` (§3.3) exists, once per
-/// recipient of a message, once per chat notification the delivery worker delivers, and once per
-/// write that needs the speaker rule.
+/// account without a `chat_exclude:` pref. The rest (a DM, or an account with any exclusion row,
+/// even a cleared one on another space's channel) pay a cold load and resolve until
+/// `identity_cache` (§3.3) exists: 3.7–3.8 ms on §13's world (`tests/identity_cost.rs`, release),
+/// against SPEC §9's 0.5 ms for a whole ingested op. A fan-out pays it once per such recipient of a
+/// message, notified or not (the worst case is that cost × those recipients); the delivery worker
+/// once per chat notification it delivers; a write once when it needs the speaker rule.
 pub fn chat_policy(conn: &Connection, account: &str, at: i64, channel: &str) -> anyhow::Result<access::ChatPolicy> {
     chat_policy_after(conn, account, at, channel, &crate::ancestry::walk(conn, channel)?)
 }
