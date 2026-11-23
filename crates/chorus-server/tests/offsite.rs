@@ -1211,9 +1211,10 @@ async fn a_stalled_download_still_times_out_on_an_idle_read() {
 
 #[tokio::test]
 async fn a_small_object_read_keeps_the_control_deadline() {
-    // get_bytes is what reads the manifest; a trickling peer must not hold it - and the nightly
-    // loop that awaits the check - without a bound. 40 bytes at one every 50 ms takes 2 s, far past
-    // the 300 ms control deadline.
+    // A small object read is a control request (the nightly's own probes use a listing; this drives
+    // the bounded read): a trickling peer must not hold the caller - or the nightly loop awaiting it
+    // - without a bound. 40 bytes at one every 50 ms takes 2 s, far past the 300 ms control
+    // deadline.
     let base = slow_body_listener(40, 1, 50, false).await;
     let mut s3 = client(&config(&base), SECRET);
     s3.set_timeouts(std::time::Duration::from_millis(300), std::time::Duration::from_secs(5));

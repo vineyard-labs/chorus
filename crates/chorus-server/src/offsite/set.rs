@@ -178,15 +178,17 @@ pub fn allowed_name(name: &str) -> bool {
 }
 
 /// Unpack a tar stream into `into`, a directory this function creates (so it must not exist yet).
-/// Only the names [`allowed_name`] accepts are written, each once. Returns the entry names.
+/// Only the names [`allowed_name`] accepts are written, each once. Returns the entry names. Test and
+/// tooling use only: the owner's restore goes through [`read_tar_recording`], which records what it
+/// created so an interrupted run cleans up exactly its own entries.
 pub fn read_tar(input: impl Read, into: &Path) -> anyhow::Result<Vec<String>> {
     ensure!(!into.exists(), "the restore destination already exists");
     std::fs::create_dir(into).map_err(|_| anyhow::anyhow!("creating the restore directory failed"))?;
     read_tar_into(input, into)
 }
 
-/// Unpack into a directory the caller created exclusively; it must be empty. Used by the owner's
-/// restore, which owns the directory and must never write into someone else's.
+/// Unpack into a directory the caller created exclusively; it must be empty (a test helper behind
+/// [`read_tar`]).
 pub fn read_tar_into(input: impl Read, into: &Path) -> anyhow::Result<Vec<String>> {
     read_tar_recording(input, into, |_, _| Ok(()))
 }

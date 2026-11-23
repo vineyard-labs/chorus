@@ -60,8 +60,8 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a read may go without data before the request fails (every client, downloads included).
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// The most bytes a control response may carry (a listing page, the sidecar). The sidecar for
-/// 100,000 blobs is about 10.6 MB, so this bounds a misplaced object while leaving room.
+/// The most bytes a control response may carry (a listing page, a completion answer). A listing of
+/// 100,000 keys is about 10.6 MB, so this bounds a misplaced object while leaving room.
 const CONTROL_BODY_LIMIT: usize = 64 * 1024 * 1024;
 /// Error bodies: only the service's message is wanted.
 const ERROR_BODY_LIMIT: usize = 64 * 1024;
