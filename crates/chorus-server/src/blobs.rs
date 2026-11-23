@@ -304,6 +304,39 @@ std::thread_local! {
     /// Deterministic "this file will not unlink yet" for the drop path, so the crash window between
     /// deleting an attribution and unlinking its file is tested identically on both platforms.
     static FAIL_DROP_UNLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Deterministic failure of the finish rename (D1 round 7 finding 4's takeover case).
+    static FAIL_FINISH_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The single filesystem step that turns a verified part into the stored file (a test can make it
+/// fail, as a read-only shard directory or a sharing violation does).
+fn finish_rename(part: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_FINISH_RENAME.with(std::cell::Cell::get) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected finish rename failure"));
+    }
+    fs::rename(part, dest)
+}
+
+/// Delete one account's rename attribution. When no `blob` row owns the destination, record the
+/// destination file for removal in the same transaction (D1 round 7 finding 4): a promotion with no
+/// `blob` row is the only record of the file at `<hash>`, and deleting it alone leaves bytes no
+/// sweep, backup or purge can find. The sweep's own ownership check keeps a file another account's
+/// promotion still owns.
+fn forget_promotion(
+    tx: &rusqlite::Connection,
+    hash: &str,
+    account: &str,
+    dest: &std::path::Path,
+) -> rusqlite::Result<()> {
+    let n = tx.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])?;
+    if n > 0 {
+        let stored: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get(0))?;
+        if !stored {
+            remember_cleanup(tx, hash, account, dest)?;
+        }
+    }
+    Ok(())
 }
 
 /// The unlink a drop performs (a test can make it fail, as a held handle or a permission does).
@@ -499,8 +532,17 @@ pub(crate) fn upload_inventory(
     cfg: &crate::config::Config,
     account: &str,
 ) -> anyhow::Result<Vec<(String, Vec<PathBuf>)>> {
+    // Every hash this account's upload rows or rename attributions name: a promotion with no
+    // `blob_upload` row (a crash left it, or a takeover failed) is still its destination's only
+    // record (D1 round 7 finding 4).
     let rows: Vec<(String, bool)> = {
-        let mut st = conn.prepare("SELECT hash, legacy FROM blob_upload WHERE account_id = ?1 ORDER BY hash")?;
+        let mut st = conn.prepare(
+            "SELECT hash, max(legacy) FROM (
+               SELECT hash, legacy FROM blob_upload WHERE account_id = ?1
+               UNION ALL
+               SELECT hash, 0 FROM blob_promotion WHERE account_id = ?1
+             ) GROUP BY hash ORDER BY hash",
+        )?;
         st.query_map([account], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))?.collect::<Result<_, _>>()?
     };
     let mut out = Vec::new();
@@ -1076,8 +1118,7 @@ fn finish_verified(
             for p in &parts {
                 remember_cleanup(&tx, hash, account, p).map_err(internal)?;
             }
-            tx.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])
-                .map_err(internal)?;
+            forget_promotion(&tx, hash, account, &dest).map_err(internal)?;
             tx.commit().map_err(internal)?;
             Tx1::Gone
         } else if crate::accounts::suspended(&tx, account).map_err(internal)? {
@@ -1158,12 +1199,13 @@ fn finish_verified(
 
     // Single filesystem step: rename our verified `part` into `dest`, replacing any stale
     // unattributed `dest` (Astra #1).
-    if let Err(e) = fs::rename(part, &dest) {
+    if let Err(e) = finish_rename(part, &dest) {
         let extra: Vec<PathBuf> = parts.into_iter().filter(|p| p.as_path() != part).collect();
         let tx =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
-        tx.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])
-            .map_err(internal)?;
+        // the takeover's failure must not lose the previous owner's file: with no `blob` row the
+        // destination is recorded for removal or kept for whoever still owns it (round 7 finding 4)
+        forget_promotion(&tx, hash, account, &dest).map_err(internal)?;
         if e.kind() == std::io::ErrorKind::NotFound {
             for p in &extra {
                 remember_cleanup(&tx, hash, account, p).map_err(internal)?;
@@ -1770,9 +1812,9 @@ fn claim_chunk_with_guard(
     } else {
         if start == 0 {
             // Restarting from byte 0 replaces the part file, so any prior pre-rename promotion
-            // record of ours is no longer valid.
-            tx.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, me.account_id])
-                .map_err(internal)?;
+            // record of ours is no longer valid - and the destination it named is recorded or kept
+            // (round 7 finding 4: a takeover can leave another owner's bytes there).
+            forget_promotion(&tx, hash, &me.account_id, &sharded(&s.cfg.blob_dir(), hash)).map_err(internal)?;
         }
         tx.execute(
             "UPDATE blob_upload SET received = ?3, stored_at = ?4, state = 'receiving'
@@ -4133,6 +4175,117 @@ mod tests {
             )
         };
         assert_eq!((promos, uploads), (0, 0), "failed rename must not orphan blob_promotion or missing blob_upload");
+    }
+
+    /// Round 7 (D1 review finding 4): when a takeover's rename fails, the previous owner's bytes at
+    /// the destination used to lose their last record (both promotions deleted, no blob row, no
+    /// cleanup row) and no sweep or purge could ever find them. The destination is recorded now.
+    #[test]
+    fn a_failed_takeover_rename_keeps_the_destination_tracked() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAIL_FINISH_RENAME.with(|c| c.set(false));
+            }
+        }
+        let _reset = Reset;
+        let bytes = vec![0x5Fu8; 1024];
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let size = bytes.len() as i64;
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-r7-rename-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let s = shared_for_a(&cfg);
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        {
+            let conn = s.db.write(crate::metrics::Class::Other);
+            conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('b','person','b',0)", []).unwrap();
+            conn.execute(
+                "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+                 VALUES (?1,'b',?2,'application/octet-stream',?2,0,'renamed')",
+                rusqlite::params![hash, size],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO blob_promotion(hash,account_id,size,mime,at)
+                 VALUES (?1,'b',?2,'application/octet-stream',0)",
+                rusqlite::params![hash, size],
+            )
+            .unwrap();
+            crate::accounts::suspend(&conn, "b", "takeover", 1).unwrap();
+        }
+        std::fs::write(&dest, &bytes).unwrap();
+
+        // A sends the whole file; its rename fails after it has taken over B's attribution
+        let (_, step) = claim_chunk(&s, &hash, &alice_headers(), (0, size as u64 - 1, size as u64)).unwrap();
+        let Chunk::Write { claim, part } = step else { panic!("expected a write") };
+        assert!(write_chunk(&part, 0, &bytes, true, &hash).unwrap());
+        FAIL_FINISH_RENAME.with(|c| c.set(true));
+        let settled = settle_chunk(&s, &hash, size as u64, true, "a");
+        drop(claim);
+        assert!(settled.is_err(), "the injected rename failure is reported");
+
+        // the bytes at the destination are tracked by something that can remove them
+        {
+            let conn = s.db.write(crate::metrics::Class::Other);
+            let tracked: i64 = conn
+                .query_row(
+                    "SELECT (SELECT count(*) FROM blob_cleanup WHERE hash = ?1 AND name = ?1)
+                          + (SELECT count(*) FROM blob_promotion WHERE hash = ?1)
+                          + (SELECT count(*) FROM blob WHERE hash = ?1)",
+                    [&hash],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(tracked > 0, "nothing records the destination file any more");
+        }
+        // and the sweep actually cleans it up
+        {
+            let conn = s.db.write(crate::metrics::Class::Other);
+            let open = open_set();
+            sweep_cleanup(&conn, &cfg, &open, 200).unwrap();
+            sweep_cleanup(&conn, &cfg, &open, 200).unwrap();
+            let left: i64 =
+                conn.query_row("SELECT count(*) FROM blob_cleanup WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+            assert_eq!(left, 0, "the sweep could not remove the untracked destination");
+        }
+        assert!(!dest.exists(), "the bytes no owner claims are gone");
+        s.shutdown();
+    }
+
+    /// Round 7 (D1 review finding 4, the purge inventory): a promotion with no `blob_upload` row
+    /// (a crash, or a failed takeover) is the destination's only record. Purging the account must
+    /// find it too.
+    #[test]
+    fn purge_removes_an_attributed_destination_without_an_upload_row() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-r7-purge-promo-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let bytes = vec![0x60u8; 512];
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, &bytes).unwrap();
+        conn.execute(
+            "INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,'a',512,'image/png',0)",
+            [&hash],
+        )
+        .unwrap();
+
+        crate::purge::run(&cfg, &mut conn, &crate::purge::Target::Account("a".to_string()), "test").unwrap();
+        assert!(!dest.exists(), "the attributed destination survived the purge");
+        let rows: i64 =
+            conn.query_row("SELECT count(*) FROM blob_promotion WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0);
+        let queued: i64 =
+            conn.query_row("SELECT count(*) FROM blob_cleanup WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!(queued, 0, "and nothing was left queued for a file that is gone");
     }
 
     /// R4 Hyd-3 / R5 Group E (Astra #10) and round 6 (Opus nit N1): a pre-0030 legacy upload whose

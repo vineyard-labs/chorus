@@ -95,8 +95,11 @@ fn blobs_of(conn: &Connection, ids: &[String]) -> anyhow::Result<BTreeSet<String
 ///    destination. Purging a message or one op never deletes a surviving account's file, whether
 ///    that account uploaded it and has not named it yet, or only proved it holds it.
 fn still_needed(conn: &Connection, hash: &str, going: &[String]) -> rusqlite::Result<bool> {
+    // A destination with no `blob` row is not a stored file: nothing can serve or name it, so an op
+    // that still mentions its hash must not keep an orphan on disk (D1 round 7, merge note 5).
     let content: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM op WHERE payload <> ?2 AND instr(payload, ?1) > 0)",
+        "SELECT EXISTS (SELECT 1 FROM blob WHERE hash = ?1)
+            AND EXISTS (SELECT 1 FROM op WHERE payload <> ?2 AND instr(payload, ?1) > 0)",
         params![hash, PURGED],
         |r| r.get(0),
     )?;
