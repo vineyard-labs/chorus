@@ -304,6 +304,18 @@ std::thread_local! {
     /// Deterministic fault injection for legacy `<hash>.part` -> `<hash>.<account>.part` adoption
     /// rename so fallback cleanup is tested identically on Windows and POSIX/Linux (Astra #10).
     static FAIL_LEGACY_ADOPT_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Deterministic "this file will not unlink yet" for the drop path, so the crash window between
+    /// deleting an attribution and unlinking its file is tested identically on both platforms.
+    static FAIL_DROP_UNLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The unlink a drop performs (a test can make it fail, as a held handle or a permission does).
+fn drop_unlink(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_DROP_UNLINK.with(std::cell::Cell::get) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected drop unlink failure"));
+    }
+    fs::remove_file(path)
 }
 
 fn adopt_legacy_rename(old: &std::path::Path, primary: &std::path::Path) -> std::io::Result<()> {
@@ -367,6 +379,7 @@ struct UploadProbe {
 /// Something went wrong while probing an upload. A filesystem error is **not** "nothing to
 /// recover": every caller keeps the row, the attribution and the files and tries again (round 6,
 /// Opus finding 2).
+#[derive(Debug)]
 enum ProbeError {
     Unreadable(std::io::Error),
     Db(rusqlite::Error),
@@ -536,7 +549,7 @@ fn drop_upload(conn: &rusqlite::Connection, probe: &UploadProbe) -> Result<bool,
     }
     let mut stuck = false;
     for file in &files {
-        match fs::remove_file(file) {
+        match drop_unlink(file) {
             Ok(()) => cleanup_done(conn, &probe.hash, &probe.account, file).map_err(internal)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 cleanup_done(conn, &probe.hash, &probe.account, file).map_err(internal)?
@@ -864,8 +877,6 @@ struct UploadRow {
     received: u64,
     mime: String,
     legacy: bool,
-    /// `receiving`, `verified` or `renamed` (migration 0035).
-    state: String,
 }
 
 fn upload_row(conn: &rusqlite::Connection, hash: &str, account: &str) -> Result<Option<UploadRow>, BlobError> {
@@ -874,7 +885,7 @@ fn upload_row(conn: &rusqlite::Connection, hash: &str, account: &str) -> Result<
 
 fn upload_row_raw(conn: &rusqlite::Connection, hash: &str, account: &str) -> rusqlite::Result<Option<UploadRow>> {
     conn.query_row(
-        "SELECT size, received, mime, legacy, state FROM blob_upload WHERE hash = ?1 AND account_id = ?2",
+        "SELECT size, received, mime, legacy FROM blob_upload WHERE hash = ?1 AND account_id = ?2",
         params![hash, account],
         |r| {
             Ok(UploadRow {
@@ -882,7 +893,6 @@ fn upload_row_raw(conn: &rusqlite::Connection, hash: &str, account: &str) -> rus
                 received: r.get::<_, i64>(1)? as u64,
                 mime: r.get(2)?,
                 legacy: r.get::<_, i64>(3)? != 0,
-                state: r.get(4)?,
             })
         },
     )
@@ -2593,6 +2603,74 @@ mod tests {
             assert_eq!(b_row, 1, "{label}: the other account's upload is not touched");
             s.shutdown();
         }
+    }
+
+    /// Round 6 (Hydrogen 3): a drop deletes the attribution in the commit that records the files,
+    /// and only then unlinks them. A crash - or a file that will not unlink yet - therefore leaves a
+    /// row with no attribution, which the probe reads as "retire", never as a finished rename. Before,
+    /// the part went first and a crash there let the next sweep promote a stale `dest` of the right
+    /// length as verified bytes.
+    #[test]
+    fn a_drop_removes_the_attribution_before_it_unlinks() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAIL_DROP_UNLINK.with(|c| c.set(false));
+            }
+        }
+
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-r6-drop-order-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let size = 1024u64;
+        // The stale destination the old crash window could promote: exactly `size` bytes of garbage,
+        // and no blob row for it.
+        let stale = vec![0x11u8; size as usize];
+        let hash = format!("{:064x}", 777u32);
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, &stale).unwrap();
+        let part = part_for(&dest, "a");
+        std::fs::write(&part, vec![0x22u8; size as usize]).unwrap();
+        conn.execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+             VALUES (?1,'a',?2,'image/png',?2,0,'verified')",
+            rusqlite::params![hash, size as i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,'a',?2,'image/png',0)",
+            rusqlite::params![hash, size as i64],
+        )
+        .unwrap();
+
+        // The part will not unlink: as if the process stopped right after the attribution commit.
+        FAIL_DROP_UNLINK.with(|c| c.set(true));
+        let _reset = Reset;
+        let probe = probe_upload(&conn, &cfg, &hash, "a").unwrap().expect("a row");
+        assert!(!drop_upload(&conn, &probe).unwrap(), "the file did not go, so the row stays");
+        let promotion: i64 =
+            conn.query_row("SELECT count(*) FROM blob_promotion WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!(promotion, 0, "the attribution is gone before the unlink was even attempted");
+        let rows: i64 = conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1, "the row keeps the reservation while its file is still here");
+        assert!(dest.exists() && part.exists(), "both files are still on disk");
+
+        // Whatever happens next, the stale destination is never promoted: the probe calls this row
+        // (no attribution, bytes still in the part) a verify, and the hash decides.
+        let probe = probe_upload(&conn, &cfg, &hash, "a").unwrap().expect("a row");
+        assert_eq!(probe.recovery(), Recovery::Verify { part: part.clone() });
+        FAIL_DROP_UNLINK.with(|c| c.set(false));
+        let _sweep = sweep_lock();
+        expire_uploads(&conn, &cfg, 10 * 86_400_000, UPLOAD_TTL_MS, &open_set()).unwrap();
+        let blobs: i64 = conn.query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!(blobs, 0, "garbage bytes were never stored as verified");
+        let rows: i64 = conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "the mismatching part is dropped once it can go");
     }
 
     /// Sol-2: an upgrade keeps every legacy upload. A pre-0030 partial keeps its reservation and its
