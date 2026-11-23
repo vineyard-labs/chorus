@@ -2815,6 +2815,120 @@ mod tests {
         purger.join().unwrap();
     }
 
+    /// Round 6 (Hydrogen 5): purging the uploader never deletes another live account's copy. Bob's
+    /// complete holder row is his proof that he has the bytes; deleting the blob row, his holder row
+    /// and the file would make his next attachment 404 forever.
+    #[test]
+    fn purging_an_uploader_keeps_a_file_another_account_holds() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        for who in ["x", "b"] {
+            conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person',?1,0)", [who]).unwrap();
+        }
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-r6-purge-holder-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let bytes = vec![0x19u8; 512];
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, &bytes).unwrap();
+        conn.execute(
+            "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+             VALUES (?1,512,'image/png',0,'x',512,1)",
+            [&hash],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blob_holder(hash,account_id,received,matches,is_complete) VALUES (?1,'b',512,1,1)",
+            [&hash],
+        )
+        .unwrap();
+
+        crate::purge::run(&cfg, &mut conn, &crate::purge::Target::Account("x".to_string()), "test").unwrap();
+        let blob: i64 = conn.query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        let holder: i64 = conn
+            .query_row("SELECT count(*) FROM blob_holder WHERE hash = ?1 AND account_id = 'b'", [&hash], |r| r.get(0))
+            .unwrap();
+        assert_eq!((blob, holder), (1, 1), "the surviving holder keeps the row and its proof");
+        assert!(dest.exists(), "and the bytes are not deleted under him");
+        assert!(crate::blobs::may_name(&conn, "b", &hash).unwrap(), "he can still name the file");
+    }
+
+    /// Round 6 (D-456, the mirror of the uploader case): B uploads a file and has not named it in an
+    /// op yet; A proves it holds the bytes and names it in a message; purging A must not delete the
+    /// file B uploaded - B still exists and its op is still to come.
+    #[test]
+    fn purging_an_account_keeps_a_file_a_surviving_account_uploaded() {
+        const A: &str = "0192f8c2-0000-7000-8000-0000000000a2";
+        const B: &str = "0192f8c2-0000-7000-8000-0000000000a3";
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-r6-purge-uploader-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let bytes = vec![0x2Bu8; 512];
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, &bytes).unwrap();
+        let now = crate::now_ms();
+        for (who, handle) in [(A, "a"), (B, "b")] {
+            conn.execute(
+                "INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person',?2,0)",
+                rusqlite::params![who, handle],
+            )
+            .unwrap();
+            crate::ingest::grant(&conn, who, &format!("account:{who}")).unwrap();
+        }
+        // B uploaded it; its op that names the file is still in its outbox
+        conn.execute(
+            "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+             VALUES (?1,512,'image/png',0,?2,512,1)",
+            rusqlite::params![hash, B],
+        )
+        .unwrap();
+        // A proved it holds the bytes and attached it in its own space
+        conn.execute(
+            "INSERT INTO blob_holder(hash,account_id,received,matches,is_complete) VALUES (?1,?2,512,1,1)",
+            rusqlite::params![hash, A],
+        )
+        .unwrap();
+        let space = "0192f8c2-0000-7000-8000-0000000000d2";
+        let channel = "0192f8c2-0000-7000-8000-0000000000c2";
+        let message = "0192f8c2-0000-7000-8000-000000000102";
+        let photo = "0192f8c2-0000-7000-8000-000000000202";
+        crate::ingest::grant(&conn, A, &format!("space:{space}")).unwrap();
+        let op = |kind: &str, scope: &str, id: &str, payload: serde_json::Value| {
+            crate::ingest::server_op(&conn, A, kind, scope, Some(id), payload, now).unwrap();
+        };
+        op("space.create", &format!("space:{space}"), space, json!({"kind": "internal", "name": "Home"}));
+        op("channel.create", &format!("space:{space}"), channel, json!({"space_id": space, "kind": "text", "name": "general"}));
+        op(
+            "attachment.create",
+            &format!("space:{space}"),
+            photo,
+            json!({"blob_hash": hash, "filename": "photo.png", "mime": "image/png", "size": 512}),
+        );
+        op(
+            "message.send",
+            &format!("space:{space}"),
+            message,
+            json!({"channel_id": channel, "authors": [], "text": "look", "entities": [], "attachments": [photo]}),
+        );
+
+        crate::purge::run(&cfg, &mut conn, &crate::purge::Target::Account(A.to_string()), "test").unwrap();
+        let blob: i64 = conn.query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!(blob, 1, "the file B uploaded survives A's purge");
+        assert!(dest.exists(), "and so do its bytes");
+        assert!(crate::blobs::may_name(&conn, B, &hash).unwrap(), "B can still name the file it uploaded");
+        let holders: i64 =
+            conn.query_row("SELECT count(*) FROM blob_holder WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!(holders, 0, "the purged account's proof is gone");
+    }
+
     /// Sol-2: an upgrade keeps every legacy upload. A pre-0030 partial keeps its reservation and its
     /// bytes (the old `<hash>.part` name is adopted), and a legacy upload whose verified rename
     /// outran the DB update is still recoverable - the old migration deleted both.

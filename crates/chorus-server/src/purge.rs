@@ -72,25 +72,46 @@ fn blobs_of(conn: &Connection, ids: &[String]) -> anyhow::Result<BTreeSet<String
     Ok(out)
 }
 
-/// Delete a blob's row and file when no attachment, avatar, emoji or banner still uses it.
+/// Who still needs the bytes behind `hash`, other than the account whose purge is running: the ONE
+/// answer to "may this stored file go" (D-443; round 6, Hydrogen 5 and the mirror finding, D-456).
 ///
-/// "Uses it" is read from the OP LOG, not from the projections: every attachment, avatar, emoji and
-/// banner row is caused by a live op that names the hash, and this runs before the projection
-/// rebuild (so the projections still describe the purged content). A purged payload no longer names
-/// anything, which is what releases the file.
+/// 1. **Content.** A live op (payload not a tombstone) names the hash. Attachments, avatars, emoji
+///    and banners are all caused by such an op, and this runs before the projection rebuild, so the
+///    log - not a projection describing the purged content - is the authority.
+/// 2. **Accounts.** An account other than the purge target still claims the bytes: it uploaded the
+///    stored file, it proved it holds them, its upload is in progress, or its rename owns the
+///    destination. Purging one account never deletes another live account's file, whether the
+///    surviving account uploaded it and has not named it yet, or only proved it holds it.
+fn still_needed(conn: &Connection, hash: &str, purge_account: Option<&str>) -> rusqlite::Result<bool> {
+    let content: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM op WHERE payload <> ?2 AND instr(payload, ?1) > 0)",
+        params![hash, PURGED],
+        |r| r.get(0),
+    )?;
+    if content {
+        return Ok(true);
+    }
+    let Some(except) = purge_account else { return Ok(false) };
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM blob b WHERE b.hash = ?1 AND b.uploaded_by <> ?2
+                          AND EXISTS (SELECT 1 FROM account a WHERE a.id = b.uploaded_by))
+             OR EXISTS (SELECT 1 FROM blob_holder h WHERE h.hash = ?1 AND h.account_id <> ?2 AND h.is_complete
+                          AND EXISTS (SELECT 1 FROM account a WHERE a.id = h.account_id))
+             OR EXISTS (SELECT 1 FROM blob_upload u WHERE u.hash = ?1 AND u.account_id <> ?2)
+             OR EXISTS (SELECT 1 FROM blob_promotion p WHERE p.hash = ?1 AND p.account_id <> ?2)",
+        params![hash, except],
+        |r| r.get(0),
+    )
+}
+
+/// Delete a blob's row and file when nothing still needs it ([`still_needed`], the one rule).
 fn drop_unused_blob(
     cfg: &Config,
     conn: &Connection,
     hash: &str,
     purge_account: Option<&str>,
 ) -> anyhow::Result<bool> {
-    let _ = purge_account;
-    let used: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM op WHERE payload <> ?2 AND instr(payload, ?1) > 0)",
-        params![hash, PURGED],
-        |r| r.get(0),
-    )?;
-    if used {
+    if still_needed(conn, hash, purge_account)? {
         return Ok(false);
     }
     let path = crate::blobs::valid_hash(hash).then(|| crate::blobs::sharded(&cfg.blob_dir(), hash));
@@ -100,7 +121,16 @@ fn drop_unused_blob(
             crate::blobs::remember_cleanup(&tx, hash, "_purge", p)?;
         }
         tx.execute("DELETE FROM blob WHERE hash = ?1", [hash])?;
-        tx.execute("DELETE FROM blob_holder WHERE hash = ?1", [hash])?;
+        match purge_account {
+            // Only the purged account's own proof goes with it; a surviving account's claim is a
+            // reason the file was kept above.
+            Some(account) => {
+                tx.execute("DELETE FROM blob_holder WHERE hash = ?1 AND account_id = ?2", params![hash, account])?;
+            }
+            None => {
+                tx.execute("DELETE FROM blob_holder WHERE hash = ?1", [hash])?;
+            }
+        }
         tx.commit()?;
     }
     if let Some(p) = &path {
