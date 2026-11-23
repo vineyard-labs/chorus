@@ -121,16 +121,6 @@ pub fn check(conn: &Connection, target: &Target) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An unfinished upload's part files: the per-account name, and the pre-0030 one for a legacy row.
-fn part_paths(cfg: &Config, account: &str, hash: &str, legacy: bool) -> Vec<std::path::PathBuf> {
-    let dest = crate::blobs::sharded(&cfg.blob_dir(), hash);
-    let mut paths = vec![crate::blobs::part_for(&dest, account)];
-    if legacy {
-        paths.push(dest.with_extension("part"));
-    }
-    paths
-}
-
 /// The server-side records of an account that no op carries.
 fn drop_account_rows(conn: &Connection, account: &str) -> anyhow::Result<()> {
     let devices = "(SELECT id FROM device WHERE account_id = ?1)";
@@ -166,47 +156,26 @@ fn drop_account_rows(conn: &Connection, account: &str) -> anyhow::Result<()> {
 /// upload can start, create a part file, or settle during an account purge (R5 Group C, Astra #4/#5).
 pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) -> anyhow::Result<Vec<String>> {
     let _purge_guard = crate::blobs::UploadPurgeGuard::exclusive(cfg)?;
-    let (ids, blobs, parts, promoted_dests) = {
+    let (ids, blobs, upload_files) = {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         check(&tx, target)?;
         let ids = ops_for(&tx, target)?;
         let mut blobs = blobs_of(&tx, &ids)?;
-        let mut parts: Vec<(String, bool)> = Vec::new();
-        let mut promoted_dests: Vec<String> = Vec::new();
+        let mut upload_files: Vec<(String, Vec<std::path::PathBuf>)> = Vec::new();
         if let Target::Account(account) = target {
             {
                 let mut st = tx.prepare("SELECT hash FROM blob WHERE uploaded_by = ?1")?;
                 blobs.extend(st.query_map([account], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?);
             }
-            {
-                let mut st = tx.prepare("SELECT hash, legacy FROM blob_upload WHERE account_id = ?1")?;
-                parts = st
-                    .query_map([account], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)))?
-                    .collect::<Result<Vec<_>, _>>()?;
-            }
-            {
-                // Attributed post-rename destinations whose `blob` row was never committed yet
-                // (Astra #4): persist ownership-checked cleanup before deleting attribution.
-                let mut st = tx.prepare(
-                    "SELECT p.hash FROM blob_promotion p
-                      WHERE p.account_id = ?1
-                        AND NOT EXISTS(SELECT 1 FROM blob b WHERE b.hash = p.hash)",
-                )?;
-                promoted_dests = st.query_map([account], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-            }
-            // Every part and every attributed unpromoted destination is recorded for cleanup in the
-            // same IMMEDIATE commit that forgets the account's rows (Sol-7, R5 Group C).
-            for (hash, legacy) in &parts {
-                if crate::blobs::valid_hash(hash) {
-                    for part in part_paths(cfg, account, hash, *legacy) {
-                        crate::blobs::remember_cleanup(&tx, hash, account, &part)?;
-                    }
-                }
-            }
-            for hash in &promoted_dests {
-                if crate::blobs::valid_hash(hash) {
-                    let dest = crate::blobs::sharded(&cfg.blob_dir(), hash);
-                    crate::blobs::remember_cleanup(&tx, hash, account, &dest)?;
+            // Every file each unfinished upload can own, from the ONE probe every other entry
+            // point reads: its part names, and the shared destination when this account's
+            // attribution owns it and no `blob` row exists (round 6).
+            upload_files = crate::blobs::upload_inventory(&tx, cfg, account)?;
+            // Recorded for cleanup in the same IMMEDIATE commit that forgets the account's rows
+            // (Sol-7, R5 Group C).
+            for (hash, files) in &upload_files {
+                for file in files {
+                    crate::blobs::remember_cleanup(&tx, hash, account, file)?;
                 }
             }
             crate::digests::clear(&tx)?;
@@ -231,49 +200,36 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
             }
         }
         tx.commit()?;
-        (ids, blobs, parts, promoted_dests)
+        (ids, blobs, upload_files)
     };
     project::rebuild(conn)?;
     if let Target::Account(account) = target {
-        for (hash, legacy) in &parts {
-            if crate::blobs::valid_hash(hash) {
-                for part in part_paths(cfg, account, hash, *legacy) {
-                    match std::fs::remove_file(&part) {
-                        Ok(()) => crate::blobs::cleanup_done(conn, hash, account, &part)?,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            crate::blobs::cleanup_done(conn, hash, account, &part)?
-                        }
-                        Err(e) => tracing::warn!(
-                            blob = %hash,
-                            error = %e,
-                            "purge: an unfinished upload's part cannot be removed yet; the expiry sweep retries it"
-                        ),
+        for (hash, files) in &upload_files {
+            for file in files {
+                let is_dest = file.file_name().is_some_and(|n| n == hash.as_str());
+                if is_dest {
+                    // A surviving account may have promoted the same bytes since: then the file is
+                    // the stored blob's, not this purge's to remove.
+                    let owned_now: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)
+                             OR EXISTS(SELECT 1 FROM blob_promotion WHERE hash = ?1)",
+                        [hash],
+                        |r| r.get(0),
+                    )?;
+                    if owned_now {
+                        crate::blobs::cleanup_done(conn, hash, account, file)?;
+                        continue;
                     }
                 }
-            }
-        }
-        for hash in &promoted_dests {
-            if crate::blobs::valid_hash(hash) {
-                let owned_now: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)
-                         OR EXISTS(SELECT 1 FROM blob_promotion WHERE hash = ?1)",
-                    [hash],
-                    |r| r.get(0),
-                )?;
-                let dest = crate::blobs::sharded(&cfg.blob_dir(), hash);
-                if owned_now {
-                    crate::blobs::cleanup_done(conn, hash, account, &dest)?;
-                    continue;
-                }
-                match std::fs::remove_file(&dest) {
-                    Ok(()) => crate::blobs::cleanup_done(conn, hash, account, &dest)?,
+                match std::fs::remove_file(file) {
+                    Ok(()) => crate::blobs::cleanup_done(conn, hash, account, file)?,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        crate::blobs::cleanup_done(conn, hash, account, &dest)?
+                        crate::blobs::cleanup_done(conn, hash, account, file)?
                     }
                     Err(e) => tracing::warn!(
                         blob = %hash,
                         error = %e,
-                        "purge: an attributed post-rename blob cannot be removed yet; the expiry sweep retries it"
+                        "purge: an upload's file cannot be removed yet; the expiry sweep retries it"
                     ),
                 }
             }
