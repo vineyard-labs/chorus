@@ -135,6 +135,10 @@ chorus-server purge --message <id> | --op <id> | --account <id> [--yes]   # the 
                                         # logs to data/purge.log; devices and old backups keep copies
                                         # --account removes a non-admin account (e.g. a test
                                         # account) with everything it wrote; admins are refused
+                                        # an account purge takes data/.upload-purge.lock, which the
+                                        # server creates (0644, owned by the service). Run every
+                                        # CLI subcommand on a service host as `sudo -u chorus
+                                        # chorus-server ...` so files it creates stay the service's.
 chorus-server seed --to <new dir>       # test data for the SPEC §9 budgets
 chorus-server reconcile-status          # after a restore: is the restore window open, which devices are back
 chorus-server reconcile-close           # close it once they all are (it closes by itself 7 days after)

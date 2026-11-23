@@ -1520,22 +1520,52 @@ pub(crate) struct UploadPurgeGuard {
 }
 
 impl UploadPurgeGuard {
-    fn open(cfg: &crate::config::Config) -> std::io::Result<fs::File> {
-        let path = cfg.server.data_dir.join(".upload-purge.lock");
+    const FILE: &str = ".upload-purge.lock";
+
+    /// Create the lock file the service owns: group-writable on Unix so an operator in the service's
+    /// group can still open it for an exclusive purge.
+    fn create(path: &std::path::Path) -> std::io::Result<fs::File> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o664);
+        }
+        options.open(path)
+    }
+
+    /// Open the lock file. A SHARED lock needs only read access when the file exists, so a file an
+    /// operator's root-run purge created first (0644, root:root) cannot lock the service out of
+    /// every upload (round 6, Hydrogen 6 / N5). The server creates the file at startup, so the
+    /// usual case is a file it owns, opened the same way.
+    fn open(cfg: &crate::config::Config, exclusive: bool) -> std::io::Result<fs::File> {
+        let path = cfg.server.data_dir.join(Self::FILE);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)
+        let attempt = if exclusive {
+            OpenOptions::new().read(true).write(true).open(&path)
+        } else {
+            OpenOptions::new().read(true).open(&path)
+        };
+        match attempt {
+            Ok(file) => Ok(file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::create(&path),
+            // an existing file we may read but not write: a shared lock is still ours to take
+            Err(shared_err) if !exclusive => OpenOptions::new().read(true).write(true).open(&path).map_err(|_| shared_err),
+            Err(e) => Err(e),
+        }
     }
 
     pub(crate) fn shared(cfg: &crate::config::Config) -> std::io::Result<Self> {
-        let file = Self::open(cfg)?;
+        let file = Self::open(cfg, false)?;
         file.lock_shared()?;
         Ok(Self { _file: file })
     }
 
     pub(crate) fn try_shared(cfg: &crate::config::Config) -> std::io::Result<Option<Self>> {
-        let file = Self::open(cfg)?;
+        let file = Self::open(cfg, false)?;
         match file.try_lock_shared() {
             Ok(()) => Ok(Some(Self { _file: file })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
@@ -1544,7 +1574,7 @@ impl UploadPurgeGuard {
     }
 
     pub(crate) fn exclusive(cfg: &crate::config::Config) -> std::io::Result<Self> {
-        let file = Self::open(cfg)?;
+        let file = Self::open(cfg, true)?;
         file.lock()?;
         Ok(Self { _file: file })
     }
@@ -2927,6 +2957,36 @@ mod tests {
         let holders: i64 =
             conn.query_row("SELECT count(*) FROM blob_holder WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
         assert_eq!(holders, 0, "the purged account's proof is gone");
+    }
+
+    /// Round 6 (Hydrogen 6 / N5): a lock file another user created (an operator's root-run purge
+    /// before the service ever started) is not a reason for every upload to answer 500. A shared
+    /// lock needs only read access, so the service takes it on a file it cannot write.
+    #[test]
+    fn a_read_only_lock_file_does_not_lock_the_service_out() {
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-r6-lock-file-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let path = dir.0.join(UploadPurgeGuard::FILE);
+        std::fs::write(&path, b"").unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+
+        let held = UploadPurgeGuard::shared(&cfg).expect("read-only lock file, shared lock");
+        assert!(UploadPurgeGuard::try_shared(&cfg).unwrap().is_some(), "a second shared lock is granted");
+        drop(held);
+
+        // and the server's own startup path works from that state too
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        crate::blobs::recover_on_startup(&conn, &cfg).expect("startup recovery on a read-only lock file");
+
+        // leaving it read-only for the next test run is not wanted
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions).unwrap();
     }
 
     /// Sol-2: an upgrade keeps every legacy upload. A pre-0030 partial keeps its reservation and its
