@@ -341,7 +341,11 @@ move (Windows, Linux, macOS), syncing what it made first. Cleanup removes only e
 still identify as its own. A wrong key, a changed object, an unlisted extra file in the archive, a
 corrupt final `age` chunk, or any check the ordinary restore makes leaves the destination absent.
 Choose a trusted destination parent: on Unix a group- or other-writable parent is refused; Windows
-needs a volume with persistent ACLs.
+needs a volume with persistent ACLs. A run that is **interrupted** (Ctrl-C, a crash, power loss) is
+the one case cleanup cannot cover: it can leave a `chorus-offsite-<id>/` (and possibly a
+`chorus-restore-<id>/`) in the `--work` directory or beside the destination. They are owner-only, but
+delete them by hand before you retry, and do not keep the work folder in a synced one if you would
+rather not have it there at all.
 
 **Space needed.** The ciphertext and the unpacked tree are on the destination's volume together
 while decrypting (the ciphertext is then removed), and the unpacked tree and the restore's staged
