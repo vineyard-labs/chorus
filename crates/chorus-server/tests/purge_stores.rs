@@ -523,19 +523,39 @@ fn backups_and_pre_migration_snapshots_carry_no_free_pages() {
     let snapshot = backup::create(&w.cfg, Some(&w.scratch().join("backups"))).unwrap();
     assert!(files_with(&snapshot, "zqxjunk").is_empty(), "a backup copied free pages");
 
-    // a genuinely older schema: one migration short
+    // a database genuinely one migration behind (built by applying all but the last, so it
+    // lacks that migration's indexes), with deleted bytes in its free space
     let len = db::MIGRATIONS.len();
-    db::set_meta(&w.c, "schema_version", &(len - 1).to_string()).unwrap();
-    drop(w.c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())));
     let mut cfg = w.cfg.clone();
+    cfg.server.data_dir = w.scratch().join("old");
     cfg.backup.dir = Some(w.scratch().join("pre"));
+    {
+        let old = db::open(&cfg.db_path()).unwrap();
+        for (_, sql) in &db::MIGRATIONS[..len - 1] {
+            old.execute_batch(sql).unwrap();
+        }
+        db::set_meta(&old, "schema_version", &(len - 1).to_string()).unwrap();
+        db::set_meta(&old, "zqxjunk", &junk).unwrap();
+        old.execute("DELETE FROM server_meta WHERE key = 'zqxjunk'", []).unwrap();
+        old.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+    }
+    assert!(contains(&fs::read(cfg.db_path()).unwrap(), "zqxjunk"), "the test needs free-page residue");
+    let index = |c: &Connection| -> bool {
+        c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'message_time'", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+            == 1
+    };
     let conn = chorus_server::open_and_migrate(&cfg).unwrap();
+    assert!(index(&conn), "migrated");
     drop(conn);
     let pre: Vec<PathBuf> = fs::read_dir(w.scratch().join("pre")).unwrap().flatten().map(|e| e.path()).collect();
     assert_eq!(pre.len(), 1, "{pre:?}");
     assert!(files_with(&w.scratch().join("pre"), "zqxjunk").is_empty(), "the pre-migration snapshot copied free pages");
     let old = Connection::open(&pre[0]).unwrap();
     assert_eq!(db::schema_version(&old).unwrap(), len - 1, "it is the database from before the migration");
+    assert!(!index(&old), "with the older schema");
 }
 
 // ─── finding 5: no reader serves purged text once purge has reported ─────────────────────────
