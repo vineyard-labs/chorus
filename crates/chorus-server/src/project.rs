@@ -1721,7 +1721,7 @@ fn read_state_scan(
 /// Derived tables that may also hold rows no op can rebuild (legacy post history whose source
 /// ops are gone, D-107): a rebuild keeps them, and `post_history::write` drops them only once a
 /// complete reconstruction from the log replaces them.
-const RETAINED: &[&str] = &["post_revision"];
+pub(crate) const RETAINED: &[&str] = &["post_revision"];
 
 pub(crate) const DERIVED: &[&str] = &[
     "scope_digest",

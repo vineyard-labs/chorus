@@ -107,11 +107,20 @@ pub const TABLES: &[Table] = &[
         name: "post_revision",
         content: &["title", "text", "entities"],
         plain: &[("post_id", ID), ("hlc", CLOCKS)],
-        // legacy history no op can rebuild: a rebuild keeps it, so a purge drops the target's
-        erase: Erase::Rules(&[Rule {
-            targets: POSTS,
-            sql: "DELETE FROM post_revision WHERE post_id IN (SELECT id FROM temp.purge_entity)",
-        }]),
+        // legacy history no op can rebuild: a rebuild keeps it, so a purge drops the target's -
+        // and a purged `post.edit` takes its own retained revision with it, which no rebuild would
+        // (the reconstruction is incomplete without the edit, so `post_history::write` keeps it)
+        erase: Erase::Rules(&[
+            Rule {
+                targets: POSTS,
+                sql: "DELETE FROM post_revision WHERE post_id IN (SELECT id FROM temp.purge_entity)",
+            },
+            Rule {
+                targets: POSTS,
+                sql: "DELETE FROM post_revision WHERE (post_id, hlc) IN
+                        (SELECT entity_id, hlc FROM op WHERE id IN (SELECT id FROM temp.purge_op) AND kind = 'post.edit')",
+            },
+        ]),
         unreached: &[(TargetKind::Message, "a message target names no post: `ops_for` selects ops on the message, never a post op")],
         export: Some(
             "post_id IN (SELECT id FROM post WHERE account_id=?1)
@@ -509,6 +518,28 @@ pub const TABLES: &[Table] = &[
 /// and makes again.
 pub const SEARCH: &[&str] = &["message_fts", "post_fts"];
 
+/// SQLite's own statistics tables. They are not user tables, but `sqlite_stat4` keeps sampled index
+/// keys (an account handle, a custom emoji name) and `VACUUM INTO` copies them, so a purge clears
+/// them in its transaction (round 2 L3).
+pub const STATISTICS: &[&str] = &["sqlite_stat1", "sqlite_stat4"];
+
+/// Clear SQLite's statistics tables when they exist. `PRAGMA optimize` (run by `chorus-server
+/// migrate`) fills them, and they are the one place outside the schema a value can sit in a form no
+/// erase rule reaches.
+pub fn clear_statistics(conn: &Connection) -> anyhow::Result<()> {
+    for table in STATISTICS {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [table],
+            |r| r.get(0),
+        )?;
+        if exists {
+            conn.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+    }
+    Ok(())
+}
+
 /// Every projection of the op log (cleared and replayed by `project::rebuild`).
 pub fn projections() -> &'static [&'static str] {
     crate::project::DERIVED
@@ -528,6 +559,7 @@ pub fn declared(table: &str) -> bool {
     TABLES.iter().any(|t| t.name == table)
         || projections().contains(&table)
         || SEARCH.iter().any(|s| table == *s || table.strip_prefix(s).is_some_and(|r| r.starts_with('_')))
+        || STATISTICS.contains(&table)
 }
 
 // ─── files and directories ───────────────────────────────────────────────────────────────────
@@ -610,6 +642,9 @@ fn tls(cfg: &Config) -> PathBuf {
 }
 fn backups(cfg: &Config) -> PathBuf {
     cfg.backup_dir()
+}
+fn old_data_dir(cfg: &Config) -> PathBuf {
+    cfg.server.data_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")).to_path_buf()
 }
 fn rebuild_files(cfg: &Config) -> PathBuf {
     cfg.db_path().with_extension("db.rebuild")
@@ -728,6 +763,33 @@ pub const FILES: &[Location] = &[
         ),
         backup: InBackup::No("temporary"),
     },
+    Location {
+        name: "server logs",
+        path: None,
+        shape: Shape::Tree,
+        erase: FileErase::NoContent(
+            "Chorus Home's chorus.log beside chorus.toml, and journald on a Linux service: no handler logs a payload, and FCM logs only Google's reply (round 2 L3)",
+        ),
+        backup: InBackup::No("an operational log beside the data"),
+    },
+    Location {
+        name: "data directory left by install.sh --replace-data",
+        path: Some(old_data_dir),
+        shape: Shape::Named("data.before-import-"),
+        erase: FileErase::OutOfReach(
+            "`deploy/linux/install.sh --replace-data` moves the old directory beside the new one and keeps it for good, with its WAL and free pages; the operator deletes it (OPS §5), no purge can",
+        ),
+        backup: InBackup::No("the previous install's data"),
+    },
+    Location {
+        name: "in-memory copies (webhook retries, socket queues)",
+        path: None,
+        shape: Shape::Tree,
+        erase: FileErase::OutOfReach(
+            "the webhook retry queue keeps a body for about 14 h and per-socket queues hold a page of ops until delivered or the socket closes; like the catch-up spools, a purge reaches neither",
+        ),
+        backup: InBackup::No("in memory"),
+    },
 ];
 
 impl Location {
@@ -777,12 +839,21 @@ pub fn select(conn: &Connection, ids: &[String], account: Option<&str>) -> anyho
         }
     }
     // what the ops created (their own content), not what they pointed at: a purged reaction
-    // takes its own notification, not the message's
+    // takes its own notification, not the message's. The kinds are the catalogue's creates and
+    // appends - `message.send`, `message.forward`, every `*.create`, `post.attachment` - so a new
+    // kind cannot be forgotten here (D-443; round 2 L2).
+    let created: Vec<&str> = chorus_core::op::CATALOGUE
+        .iter()
+        .filter(|k| matches!(k.action, chorus_core::op::Action::Create | chorus_core::op::Action::Append))
+        .map(|k| k.kind)
+        .collect();
+    let marks = vec!["?"; created.len()].join(",");
     conn.execute(
-        "INSERT OR IGNORE INTO temp.purge_entity(id) SELECT entity_id FROM op
-         WHERE id IN (SELECT id FROM temp.purge_op) AND entity_id IS NOT NULL
-           AND (kind = 'message.send' OR kind LIKE '%.create')",
-        [],
+        &format!(
+            "INSERT OR IGNORE INTO temp.purge_entity(id) SELECT entity_id FROM op
+             WHERE id IN (SELECT id FROM temp.purge_op) AND entity_id IS NOT NULL AND kind IN ({marks})"
+        ),
+        rusqlite::params_from_iter(created.iter()),
     )?;
     conn.execute(
         "INSERT OR IGNORE INTO temp.purge_author(id) SELECT account_id FROM op
@@ -1078,6 +1149,37 @@ mod tests {
         let mut out = Vec::new();
         walk(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").as_path(), &mut out);
         out
+    }
+
+    /// L1 (round 2): every table the rebuild keeps (`project::RETAINED`) is a registry entry, so a
+    /// second retained table cannot exist as a projection that no rule would ever erase.
+    #[test]
+    fn every_retained_table_is_registered() {
+        for table in crate::project::RETAINED {
+            assert!(
+                TABLES.iter().any(|t| t.name == *table),
+                "{table} is retained by the rebuild but is not a registry entry with an erase rule"
+            );
+        }
+    }
+
+    /// L3 (round 2): SQLite's statistics tables are declared, and clearing them works whether they
+    /// exist or not (a fresh database has none until `PRAGMA optimize`).
+    #[test]
+    fn the_statistics_tables_are_declared_and_cleared() {
+        let mut c = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut c).unwrap();
+        for table in STATISTICS {
+            assert!(declared(table), "{table} is not declared");
+        }
+        clear_statistics(&c).unwrap();
+        c.execute_batch("ANALYZE").unwrap();
+        let before: i64 =
+            c.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'sqlite_stat1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(before, 1, "ANALYZE made the statistics table");
+        clear_statistics(&c).unwrap();
+        let left: i64 = c.query_row("SELECT count(*) FROM sqlite_stat1", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "a purge clears it");
     }
 
     /// Every erase rule is valid SQL against the current schema (an empty selection).

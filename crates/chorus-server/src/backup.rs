@@ -337,6 +337,60 @@ pub fn rotate(cfg: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Pre-migration snapshots kept once a nightly snapshot on the current schema exists: the newest
+/// two. They held the database as it was before an upgrade; a purge cannot reach them, so every one
+/// older than the purge keeps its content until rotation removes it (M4, M5).
+pub const KEEP_PRE_MIGRATION: usize = 2;
+
+/// Delete all but the newest [`KEEP_PRE_MIGRATION`] pre-migration snapshots. Called after a nightly
+/// snapshot has been taken on the current schema: from that point the old databases are a rollback
+/// aid for one or two upgrades, not an archive that keeps everything purged for ever (M4).
+pub fn rotate_pre_migration(cfg: &Config) -> anyhow::Result<usize> {
+    let root = cfg.backup_dir();
+    let Ok(entries) = fs::read_dir(&root) else { return Ok(0) };
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name().is_some_and(|n| {
+                    let n = n.to_string_lossy();
+                    n.starts_with("pre-migrate-") && n.ends_with(".db")
+                })
+        })
+        .collect();
+    // `pre-migrate-<unix ms>.db`: the name sorts by age
+    found.sort();
+    let mut removed = 0;
+    while found.len() > KEEP_PRE_MIGRATION {
+        let oldest = found.remove(0);
+        if fs::remove_file(&oldest).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// The snapshots that exist now and so predate a purge about to run: nightly snapshots and
+/// pre-migration databases. A purge never writes them; each one also holds a copy of its target
+/// until rotation removes it (M4). The CLI prints this before it asks to go on.
+pub fn snapshots_before_purge(cfg: &Config) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let root = cfg.backup_dir();
+    let mut nightly = Vec::new();
+    let mut pre = Vec::new();
+    for path in fs::read_dir(&root).into_iter().flatten().flatten().map(|e| e.path()) {
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+        if path.is_dir() && name.starts_with("chorus-") {
+            nightly.push(path);
+        } else if name.starts_with("pre-migrate-") && name.ends_with(".db") {
+            pre.push(path);
+        }
+    }
+    nightly.sort();
+    pre.sort();
+    (nightly, pre)
+}
+
 /// Check once a minute; missed backup time is caught up when `serve` starts later that day.
 pub fn start_nightly(cfg: Config) -> anyhow::Result<()> {
     ensure!(valid_time(&cfg.backup.time), "backup.time must be HH:MM");
@@ -355,6 +409,12 @@ pub fn start_nightly(cfg: Config) -> anyhow::Result<()> {
                     let snapshot = create(&cfg, None)?;
                     tracing::info!(backup = %snapshot.display(), "nightly backup complete");
                     rotate(&cfg)?;
+                    // a nightly snapshot on the current schema exists: the pre-migration databases
+                    // are a rollback aid for the newest upgrades only (M4)
+                    let old = rotate_pre_migration(&cfg)?;
+                    if old > 0 {
+                        tracing::info!(removed = old, "rotated old pre-migration snapshots");
+                    }
                 }
                 Ok::<_, anyhow::Error>(())
             })
@@ -376,6 +436,37 @@ pub fn start_nightly(cfg: Config) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M4 (round 2): pre-migration snapshots are a rollback aid for the newest upgrades, not an
+    /// archive: once a nightly snapshot on the current schema exists the oldest of them rotate away
+    /// (the newest two stay), so a purge's target does not live on in every one ever written.
+    #[test]
+    fn a_nightly_snapshot_rotates_old_pre_migration_ones() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = target.join(format!("backup-premigrate-test-{:016x}", rand::random::<u64>()));
+        fs::create_dir_all(&root).unwrap();
+        for stamp in 1..=4 {
+            fs::write(root.join(format!("pre-migrate-{stamp:013}.db")), b"old").unwrap();
+        }
+        // the newest two stay
+        fs::write(root.join("pre-migrate-0000000000005.db"), b"old").unwrap();
+        fs::write(root.join("chorus-20260101-040000-00000001.tmp"), b"not a snapshot").unwrap();
+        let mut cfg = Config::default();
+        cfg.backup.dir = Some(root.clone());
+        let removed = rotate_pre_migration(&cfg).unwrap();
+        assert_eq!(removed, 3, "everything but the newest two went");
+        let left: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("pre-migrate-"))
+            .collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(root.join("chorus-20260101-040000-00000001.tmp").exists(), "and nothing else is touched");
+        let (nightly, pre) = snapshots_before_purge(&cfg);
+        assert!(nightly.is_empty() && pre.len() == 2, "a purge is told what predates it");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn rotation_keeps_configured_daily_count_and_never_touches_blob_pool() {

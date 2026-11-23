@@ -290,6 +290,7 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
         data_locations::select(&tx, &ids, account)?;
         crate::digests::clear(&tx)?;
         data_locations::erase_rows(&tx, target.kind(), account, PURGED)?;
+        data_locations::clear_statistics(&tx)?;
         // a nightly backup that overlapped this purge can tell its copy predates it (M1)
         let generation: i64 = crate::db::meta(&tx, "purge_generation")?.and_then(|v| v.parse().ok()).unwrap_or(0) + 1;
         crate::db::set_meta(&tx, "purge_generation", &generation.to_string())?;

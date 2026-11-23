@@ -110,6 +110,10 @@ enum Cmd {
         /// One op.
         #[arg(long)]
         op: Option<String>,
+        /// Go on even though the server is running: every server write fails for the duration
+        /// (about a minute per GB), so prefer a quiet time or stopping the service.
+        #[arg(long)]
+        online: bool,
         #[arg(long)]
         yes: bool,
     },
@@ -322,6 +326,7 @@ fn main() -> anyhow::Result<()> {
             println!("{}", snapshot.display());
             if to.is_none() {
                 backup::rotate(&cfg)?;
+                backup::rotate_pre_migration(&cfg)?;
             }
         }
         Cmd::Restore { from, into } => {
@@ -409,7 +414,7 @@ fn main() -> anyhow::Result<()> {
             println!("Account unread badges count other accounts only: see shared spaces and the Junipers DM.");
             println!("Skipped: internal account unread badges (same-account messages are excluded by clients).");
         }
-        Cmd::Purge { message, op, account, yes } => {
+        Cmd::Purge { message, op, account, online, yes } => {
             use chorus_server::purge::{self, Target};
             let (target, asked) = match (message, op, account) {
                 (Some(m), None, None) => (Target::Message(m.clone()), format!("message {m}")),
@@ -454,6 +459,36 @@ fn main() -> anyhow::Result<()> {
             }
             println!("This erases {} op(s) for {asked} from the server for good.", ids.len());
             println!("Devices that already synced them keep their copies. Projections are rebuilt.");
+            // what a purge cannot reach, said plainly (M4, M5, D-460)
+            let (nightly, pre) = backup::snapshots_before_purge(&cfg);
+            if !nightly.is_empty() || !pre.is_empty() {
+                println!(
+                    "{} backup snapshot(s) and {} pre-migration snapshot(s) predate this purge and keep a copy \
+                     of it until rotation removes them (see docs/OPS.md §5).",
+                    nightly.len(),
+                    pre.len()
+                );
+            }
+            // A running server holds the database: every write of it fails for the whole purge
+            // (about a minute per GB), so refusing unless the operator asked for it is the safe
+            // default (M3).
+            let live = {
+                let free = conn.execute_batch("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE; COMMIT").is_ok();
+                let _ = conn.execute_batch("PRAGMA busy_timeout = 5000");
+                !free
+            };
+            if live && !online {
+                anyhow::bail!(
+                    "the database is in use (is the server running?). A purge while it runs stops every server \
+                     write for about a minute per GB; run it at a quiet time, stop the service first, or pass \
+                     --online to go on anyway"
+                );
+            }
+            println!(
+                "Writes stop for the whole purge: about a minute per GB of database. Devices retry; web \
+                 actions fail. It needs free RAM and disk about the size of the database."
+            );
+            println!("Quotes and forwards of a purged message are other people's own copies and stay (D-460).");
             if !yes {
                 print!("Type purge to go on: ");
                 std::io::Write::flush(&mut std::io::stdout())?;

@@ -733,7 +733,7 @@ fn the_purge_cli_finishes_what_an_earlier_run_left() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_chorus-server"))
         .arg("--config")
         .arg(&toml)
-        .args(["purge", "--account", A, "--yes"])
+        .args(["purge", "--account", A, "--yes", "--online"])
         .output()
         .unwrap();
     let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -828,6 +828,28 @@ fn a_cancelled_export_job_does_not_finish_done() {
         )
         .unwrap();
     assert_eq!(told, 0, "and nobody is told it is ready");
+}
+
+/// L1 (round 2): a purged `post.edit` takes its own retained revision. `post_history::write` keeps
+/// legacy rows unless the reconstruction is complete, and with the edit purged it never is, so the
+/// edit's text used to stay in `post_revision` for good.
+#[test]
+fn an_op_purge_of_a_post_edit_takes_its_retained_revision() {
+    let mut w = world();
+    let edit = w.push(A, "post.edit", &format!("account:{A}"), P, json!({"text": "zqxolegacyedit", "entities": []}));
+    // legacy history of that edit, keyed by the op's own clock, which no op can rebuild (D-107);
+    // `post_history::write` keeps it because the reconstruction is incomplete once the edit is gone
+    let hlc = edit.hlc.to_string();
+    exec(
+        &w.c,
+        "INSERT INTO post_revision(post_id, rev, title, text, entities, edited_at, hlc) VALUES (?1, 99, NULL, 'zqxolegacyedit', '[]', 2, ?2)",
+        params![P, hlc],
+    );
+    let before = rows_with(&w.c, "zqxolegacyedit");
+    assert!(before.iter().any(|r| r.starts_with("post_revision.")), "the world seeds retained history: {before:?}");
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Op(edit.id.clone()), "test").unwrap();
+    let after = rows_with(&w.c, "zqxolegacyedit");
+    assert!(after.is_empty(), "the purged edit's retained text is still in {after:?}");
 }
 
 // ─── finding 7: no snapshot of what a purge is asked to erase ────────────────────────────────
