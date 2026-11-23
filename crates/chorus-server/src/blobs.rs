@@ -2876,6 +2876,8 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(b_row, 1, "{label}: the other account's upload is not touched");
+            assert_files_accounted(&conn, &cfg);
+            drop(conn);
             s.shutdown();
         }
     }
@@ -3584,6 +3586,7 @@ mod tests {
                 let blobs = read("SELECT count(*) FROM blob WHERE hash = ?1");
                 let uploads = read("SELECT count(*) FROM blob_upload WHERE hash = ?1");
                 let promotions = read("SELECT count(*) FROM blob_promotion WHERE hash = ?1");
+                assert_files_accounted(&conn, &cfg);
                 drop(conn);
 
                 if entry == Entry::Purge {
@@ -4427,6 +4430,7 @@ mod tests {
             let left: i64 =
                 conn.query_row("SELECT count(*) FROM blob_cleanup WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
             assert_eq!(left, 0, "the sweep could not remove the tracked destination");
+            assert_files_accounted(&conn, &cfg);
         }
         assert!(!dest.exists(), "the bytes no owner claims are gone");
         s.shutdown();
@@ -4598,6 +4602,52 @@ mod tests {
             .expect("a fresh start from zero must not be refused");
         assert!(matches!(step, Chunk::Write { .. }), "the client may send the file again");
         s.shutdown();
+    }
+
+    /// Every file under the blob directory is accounted for: a `blob` row's file, a live upload's
+    /// part (or the legacy name), an attributed destination, or a `blob_cleanup` record. A file no
+    /// row and no record names is the leak round 5's finding 2 was about, and every crash cell (and
+    /// the two-account cases) must leave none (D1 round 7 finding 8).
+    fn assert_files_accounted(conn: &rusqlite::Connection, cfg: &crate::config::Config) {
+        let mut st =
+            conn.prepare("SELECT hash, '' FROM blob UNION ALL SELECT hash, account_id FROM blob_promotion").unwrap();
+        let named: Vec<(String, String)> =
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();
+        let mut st = conn.prepare("SELECT hash, account_id, legacy FROM blob_upload").unwrap();
+        let uploads: Vec<(String, String, bool)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut st = conn.prepare("SELECT hash, name FROM blob_cleanup").unwrap();
+        let queued: Vec<(String, String)> =
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();
+        let mut stray = Vec::new();
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&cfg.blob_dir(), &mut files);
+        for path in files {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let hash = name.split('.').next().unwrap_or_default().to_string();
+            let stored = named.iter().any(|(h, a)| *h == hash && (name == hash || a.is_empty() || a == &hash));
+            let part = uploads.iter().any(|(h, account, legacy)| {
+                h == &hash && (name == format!("{hash}.{account}.part") || (*legacy && name == format!("{hash}.part")))
+            });
+            let tracked = queued.iter().any(|(h, n)| *h == hash && *n == name);
+            if !(stored || part || tracked) {
+                stray.push(path);
+            }
+        }
+        assert!(stray.is_empty(), "files no row and no cleanup record names: {stray:?}");
     }
 
     /// R4 Hyd-3 / R5 Group E (Astra #10) and round 6 (Opus nit N1): a pre-0030 legacy upload whose
