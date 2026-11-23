@@ -1577,6 +1577,55 @@ fn an_edit_and_poll_to_a_purged_message_are_refused_not_held() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// D3 r9 item 5 (r8 Opus 5): only the creating op in the log means "erased". An early
+/// `message.pin` or `message.delete` on a message whose send is still held (slow mode, an upload)
+/// puts its id in the log before the send; an edit or a vote arriving then must still be held
+/// (`unknown_parent`, retry), not refused for good as "erased".
+#[test]
+fn an_early_pin_or_delete_does_not_make_a_held_message_look_erased() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let kai = w.member(&alice, "Kai");
+    let space = w.space(&alice, "shared", "Shared");
+    let scope = format!("space:{space}");
+    let _room = w.channel(&alice, &space, "text", "room", json!({}));
+
+    // the pin reaches the server before the message it pins
+    let pinned = w.id();
+    let t = w.at();
+    let pin = make_op(w.id(), "message.pin", &scope, Some(&pinned), t, 90, json!({"pinned": true}));
+    let (ack, accepted) = ingest::accept(&w.c, &session(&alice, t), pin, t, false).unwrap();
+    assert!(ack.error.is_none() && accepted.is_some(), "an early pin is stored: {:?}", ack.error);
+    let edit = make_op(
+        w.id(),
+        "message.edit",
+        &scope,
+        Some(&pinned),
+        t + 1,
+        91,
+        json!({"message_id": pinned, "text": "edited", "entities": []}),
+    );
+    let err = ingest::accept(&w.c, &session(&alice, t + 1), edit, t + 1, false).unwrap().0.error.expect("held");
+    assert!(err.retry && err.code == "unknown_parent", "an edit behind an early pin must wait: {err:?}");
+
+    // the delete reaches the server before the poll message it deletes
+    let poll_msg = w.id();
+    let delete = make_op(w.id(), "message.delete", &scope, Some(&poll_msg), t + 2, 92, json!({}));
+    let (ack, accepted) = ingest::accept(&w.c, &session(&alice, t + 2), delete, t + 2, false).unwrap();
+    assert!(ack.error.is_none() && accepted.is_some(), "an early delete is stored: {:?}", ack.error);
+    let vote = make_op(
+        w.id(),
+        "poll.vote",
+        &format!("account:{alice}"),
+        Some(&poll_msg),
+        t + 3,
+        93,
+        json!({"member_id": kai, "choices": ["a"]}),
+    );
+    let err = ingest::accept(&w.c, &session(&alice, t + 3), vote, t + 3, false).unwrap().0.error.expect("held");
+    assert!(err.retry, "a vote behind an early delete must wait for its poll: {err:?}");
+}
+
 /// Hydrogen 5: an owner's out-of-order `reaction.add` carrying `entity_id: None` and only
 /// `payload.target_id = M1` (`target_type: "message"`) must be returned by
 /// `visibility::backfill_for_public_send` when `M1`'s public `message.send` arrives.

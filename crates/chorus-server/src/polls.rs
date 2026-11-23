@@ -73,10 +73,6 @@ fn can_read(conn: &Connection, account: &str, id: &str, parent: &Parent) -> anyh
     Ok(conn.prepare_cached(&sql)?.query_row(params![id, account], |r| r.get(0))?)
 }
 
-fn entity_seen_in_log(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
-    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM op WHERE entity_id = ?1)")?.query_row([id], |r| r.get(0))
-}
-
 fn closed(parent: &Parent, now: i64) -> bool {
     parent.closed_at.is_some_and(|t| now >= t)
 }
@@ -97,7 +93,7 @@ pub fn vote_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow:
     }
     let id = o.entity().unwrap_or_default();
     let Some(parent) = parent(conn, id)? else {
-        if entity_seen_in_log(conn, id)? {
+        if crate::perms::target_erased(conn, id)? {
             return Ok(Some(("that poll was erased".into(), false)));
         }
         return Ok(Some(("that poll isn't here yet".into(), true)));
@@ -121,7 +117,7 @@ pub fn close_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
     }
     let id = o.entity().unwrap_or_default();
     let Some(parent) = parent(conn, id)? else {
-        if entity_seen_in_log(conn, id)? {
+        if crate::perms::target_erased(conn, id)? {
             return Ok(Some(("that poll was erased".into(), false)));
         }
         return Ok(Some(("that poll isn't here yet".into(), true)));
@@ -148,7 +144,7 @@ pub fn nudge_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow
     let later = |code: &str, why: &str, wait: i64| Ok(Some(AckResult::later(o.id.clone(), code, why.into(), wait)));
     let id = o.entity().unwrap_or_default();
     let Some(parent) = parent(conn, id)? else {
-        if entity_seen_in_log(conn, id)? {
+        if crate::perms::target_erased(conn, id)? {
             return refuse("that poll was erased");
         }
         return later("unknown_parent", "that poll isn't here yet", 30_000);

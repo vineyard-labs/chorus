@@ -239,8 +239,17 @@ fn message_channel(conn: &Connection, message: &str) -> rusqlite::Result<Option<
 /// Whether the op log has ever recorded an op for `entity_id` (including purged tombstones
 /// rewritten to `{"purged":true}` by `purge::run`), so a missing projection row is known erased
 /// rather than late-arriving (Opus 3 / Hydrogen 4).
-fn entity_seen_in_log(conn: &Connection, entity_id: &str) -> rusqlite::Result<bool> {
-    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM op WHERE entity_id = ?1)")?.query_row([entity_id], |r| r.get(0))
+/// THE "was this target erased?" answer for a dependent op whose target is not projected (D-443,
+/// D3 r9): the log holds the op that CREATED it (`message.send` / `message.forward` / `post.create`;
+/// purge rewrites a payload but keeps the kind), so it existed and is gone, and waiting cannot
+/// help. Any other op on the id (an early `message.pin` or `message.delete` that reached the server
+/// before a held send) does not count: the target may still arrive. `polls` asks it too.
+pub(crate) fn target_erased(conn: &Connection, entity_id: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM op WHERE entity_id = ?1
+           AND kind IN ('message.send', 'message.forward', 'post.create'))",
+    )?
+    .query_row([entity_id], |r| r.get(0))
 }
 
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -357,7 +366,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             }
             Some(_) => {}
             None => {
-                if entity_seen_in_log(conn, id)? {
+                if target_erased(conn, id)? {
                     return Ok(Some(WriteDenial::forbidden("that message was erased")));
                 }
                 let is_space_member = owner == author || role(conn, author, space)?.is_some();
