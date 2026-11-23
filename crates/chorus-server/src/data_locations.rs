@@ -514,6 +514,15 @@ pub fn projections() -> &'static [&'static str] {
     crate::project::DERIVED
 }
 
+/// Projection content a purge deliberately does not reach, with the decision that settles it
+/// (D-443: declared here, not only in a review). Quotes and forwards are the quoter's own copy of
+/// what they quoted (D-048): purging A's message does not rewrite B's message, so B's `quote` and
+/// `forward_snapshot` keep its text (D-460).
+pub const OUT_OF_REACH: &[(&str, &str, &str)] = &[
+    ("message", "quote", "another account's quotation is the quoter's own copy (D-048, D-460)"),
+    ("message", "forward_snapshot", "a forwarded copy is the forwarder's own message (D-048, D-460)"),
+];
+
 /// Is `table` declared here (a [`Table`], a projection, a search index or one of its shadows)?
 pub fn declared(table: &str) -> bool {
     TABLES.iter().any(|t| t.name == table)
@@ -977,6 +986,23 @@ mod tests {
         for p in projections() {
             if !tables.contains(&p.to_string()) {
                 problems.push(format!("projection {p} is not in the schema"));
+            }
+        }
+        // a projection column declared out of a purge's reach exists, and its reason is a decision
+        for (table, column, reason) in OUT_OF_REACH {
+            let present: bool = c
+                .query_row(
+                    &format!("SELECT count(*) FROM pragma_table_xinfo('{table}') WHERE name = '{column}'"),
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                > 0;
+            if !present {
+                problems.push(format!("{table}.{column} is declared out of reach but not in the schema"));
+            }
+            if !reason.contains("D-") {
+                problems.push(format!("{table}.{column} says why it is out of reach but names no decision"));
             }
         }
         assert!(problems.is_empty(), "{}", problems.join("\n"));

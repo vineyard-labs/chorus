@@ -743,6 +743,93 @@ fn the_purge_cli_finishes_what_an_earlier_run_left() {
     assert!(!said.contains("no account"), "{said}");
 }
 
+// ─── H3 (round 2): the scrub uses disk, and a scrub that cannot run never stops the server ──────
+
+/// The VACUUM builds the new database in a temporary copy. In RAM that copy was the whole database
+/// on top of the rebuild's cache (an OOM kill that then left `purge_scrub` set and stopped the
+/// server from starting: a systemd restart loop). It is on disk now, and the scrub's own log line
+/// says so.
+#[test]
+fn the_scrub_builds_the_database_on_disk_not_in_ram() {
+    use std::sync::atomic::Ordering;
+    let w = world();
+    let before: i64 = w.c.query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap();
+    purge::SCRUB_TEMP_STORE.store(-1, Ordering::Relaxed);
+    purge::scrub(&w.cfg, &w.c).unwrap();
+    assert_eq!(purge::SCRUB_TEMP_STORE.load(Ordering::Relaxed), 1, "the scrub ran with temp_store = FILE");
+    let after: i64 = w.c.query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap();
+    assert_eq!(after, before, "and the connection goes back to the server's setting");
+}
+
+/// A failed scrub is recorded and retried, never fatal: the server starts, serves, and the next
+/// purge or start tries again (D-462).
+#[test]
+fn a_scrub_that_cannot_run_does_not_stop_the_server() {
+    let w = world();
+    db::set_meta(&w.c, "purge_scrub", "1").unwrap();
+    // a second connection holds the write lock, so the VACUUM cannot take it (busy timeout 5 s)
+    let other = Connection::open(w.cfg.db_path()).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = std::time::Instant::now();
+    purge::finish_if_pending(&w.cfg, &w.c); // open_and_migrate calls this and ignores its outcome
+    let waited = started.elapsed();
+    other.execute_batch("ROLLBACK").unwrap();
+    assert!(waited >= std::time::Duration::from_secs(1), "the scrub did try (and waited)");
+    let state = purge::state(&w.c).unwrap();
+    assert_eq!(state["scrub_pending"], true, "the scrub stays pending for the next attempt");
+    let health = chorus_server::health::snapshot_db(&w.c, 0).unwrap();
+    assert_eq!(health["purge"]["scrub_pending"], true, "/admin/health shows it: {health}");
+    // and once the lock is free, the same call finishes it
+    purge::finish_if_pending(&w.cfg, &w.c);
+    assert_eq!(purge::state(&w.c).unwrap()["scrub_pending"], false);
+}
+
+// ─── M1/M2 (round 2): a backup that overlaps a purge, an export that finishes during one ──────
+
+/// A nightly `VACUUM INTO` takes its read snapshot at the start; a purge committing while it runs
+/// leaves the copy holding what the purge erased, dated after it. The purge bumps a generation in
+/// its transaction and the copy carries the value it was taken at, so a stale one is recognised
+/// and never published (M1).
+#[test]
+fn a_backup_taken_before_a_purge_committed_is_stale() {
+    let mut w = world();
+    let copy = w.scratch().join("during.db");
+    db::backup_to(&w.c, &copy).unwrap();
+    assert!(backup::copy_is_current(&copy, &w.c).unwrap(), "nothing purged yet, so it is current");
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Message(M.into()), "test").unwrap();
+    assert!(!backup::copy_is_current(&copy, &w.c).unwrap(), "the copy predates the purge and is stale");
+    // and a fresh backup is current again
+    let snapshot = backup::create(&w.cfg, Some(&w.scratch().join("b"))).unwrap();
+    let live = db::open(&w.cfg.db_path()).unwrap();
+    assert!(backup::copy_is_current(&snapshot.join("chorus.db"), &live).unwrap());
+}
+
+/// An export whose last report passes just before a purge cancels its job, and whose `finish` write
+/// waits on the purge's lock, must not publish the bundle the purge cancelled (M2).
+#[test]
+fn a_cancelled_export_job_does_not_finish_done() {
+    let w = world();
+    let id = match export_job::create(&w.c, A, NOW).unwrap() {
+        export_job::Created::New(id) => id,
+        export_job::Created::Busy(id) => id,
+    };
+    assert!(export_job::cancel(&w.c, &w.cfg, A, &id, NOW).unwrap());
+    export_job::finish(&w.c, &id, Ok(("late.zip".into(), 10)), NOW).unwrap();
+    let (status, key): (String, Option<String>) = w
+        .c
+        .query_row("SELECT status, download_key FROM export_job WHERE id = ?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!((status.as_str(), key), ("cancelled", None), "a cancelled job must not become done");
+    let told: i64 =
+        w.c.query_row(
+            "SELECT count(*) FROM notification WHERE kind = 'export_ready' AND instr(payload, ?1) > 0",
+            [&id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(told, 0, "and nobody is told it is ready");
+}
+
 // ─── finding 7: no snapshot of what a purge is asked to erase ────────────────────────────────
 
 #[test]

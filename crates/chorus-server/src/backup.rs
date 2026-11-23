@@ -102,12 +102,44 @@ fn copy_blobs(cfg: &Config, root: &Path, database: &Path) -> anyhow::Result<Vec<
     Ok(blobs)
 }
 
+/// The purge counter (`server_meta.purge_generation`): a purge increments it inside its transaction,
+/// so a copy holding a lower value was taken before that purge committed (D-461's sibling rule for
+/// backups: M1, round 2).
+fn generation(conn: &Connection) -> i64 {
+    db::meta(conn, "purge_generation").ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+/// Is `copy` (a database copy) as new as `live`? False when a purge committed while the copy was
+/// being made, so the copy may hold rows the purge erased: it must not be published (M1).
+pub fn copy_is_current(copy: &Path, live: &Connection) -> anyhow::Result<bool> {
+    let copied = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    Ok(generation(&copied) == generation(live))
+}
+
 /// Create one self-describing snapshot directory inside `to` (or configured `backup.dir`).
-/// The DB copy is made through SQLite's online backup API; blobs are copied by content hash.
+/// The DB copy is made through SQLite's online backup API; blobs are copied by content hash. A
+/// snapshot a purge overlapped is discarded and taken once more (M1).
 pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
     ensure!(cfg.db_path().is_file(), "database does not exist: {}", cfg.db_path().display());
     let root = to.map(Path::to_path_buf).unwrap_or_else(|| cfg.backup_dir());
     fs::create_dir_all(&root)?;
+    for attempt in 0..2 {
+        let snapshot = take(cfg, &root)?;
+        let live = db::open(&cfg.db_path())?;
+        if copy_is_current(&snapshot.join("chorus.db"), &live)? {
+            return Ok(snapshot);
+        }
+        // a purge committed while the copy was taken: the snapshot predates it and kept what it
+        // erased. Nothing of it is published; take it again once.
+        safe_remove_snapshot(&root, &snapshot)?;
+        if attempt == 0 {
+            tracing::warn!("a purge committed while the backup was taken; taking the snapshot again");
+        }
+    }
+    anyhow::bail!("a purge kept committing while the backup was taken; no snapshot was kept")
+}
+
+fn take(cfg: &Config, root: &Path) -> anyhow::Result<PathBuf> {
     let (stamp, _) = local_stamp()?;
     let snapshot = root.join(format!("chorus-{stamp}-{:08x}", rand::random::<u32>()));
     fs::create_dir(&snapshot)?;
@@ -124,7 +156,7 @@ pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
                     db::backup_to(&source, &database)?;
                     database_sha256 = digest(&database)?.0;
                 }
-                InBackup::Blobs => blobs = copy_blobs(cfg, &root, &database)?,
+                InBackup::Blobs => blobs = copy_blobs(cfg, root, &database)?,
                 InBackup::No(_) => {}
             }
         }
@@ -135,7 +167,7 @@ pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
         Ok(())
     })();
     if let Err(error) = result {
-        safe_remove_snapshot(&root, &snapshot)?;
+        safe_remove_snapshot(root, &snapshot)?;
         return Err(error);
     }
     Ok(snapshot)

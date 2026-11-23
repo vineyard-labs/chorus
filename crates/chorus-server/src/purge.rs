@@ -290,6 +290,9 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
         data_locations::select(&tx, &ids, account)?;
         crate::digests::clear(&tx)?;
         data_locations::erase_rows(&tx, target.kind(), account, PURGED)?;
+        // a nightly backup that overlapped this purge can tell its copy predates it (M1)
+        let generation: i64 = crate::db::meta(&tx, "purge_generation")?.and_then(|v| v.parse().ok()).unwrap_or(0) + 1;
+        crate::db::set_meta(&tx, "purge_generation", &generation.to_string())?;
         let authors = data_locations::authors(&tx)?;
         // every step after the commit, recorded here so nothing of the target can outlive a crash
         // or a failure in them (D-462). Files are `blob_cleanup`'s, as D1's sweep retries those.
@@ -435,6 +438,11 @@ fn log_once(cfg: &Config, pending: &Pending, deleted: &[String]) -> anyhow::Resu
 /// One scrub at a time in a process: `PRAGMA temp_store_directory` is global to every connection.
 static SCRUB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// `PRAGMA temp_store` as the last scrub set it (1 = FILE), for the test that the VACUUM's copy of
+/// the database is on disk and never in RAM (D-462).
+#[doc(hidden)]
+pub static SCRUB_TEMP_STORE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+
 /// Rewrite the database file whole (`VACUUM`) and fold its WAL back in and empty it, so the
 /// bytes of what a purge erased are in no free page, no freed cell and no old WAL frame (D-457).
 /// Measured cost: docs/NOTES.md "Purge scrub". False when a reader kept old pages in use for
@@ -470,6 +478,11 @@ pub fn scrub(cfg: &Config, conn: &Connection) -> anyhow::Result<bool> {
         cfg.server.data_dir.display().to_string().replace('\'', "''")
     ))?;
     let result = (|| -> anyhow::Result<bool> {
+        // recorded for the test that the whole database is built on disk, never in RAM (D-462)
+        SCRUB_TEMP_STORE.store(
+            conn.query_row("PRAGMA temp_store", [], |r| r.get::<_, i64>(0)).unwrap_or(-1),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         conn.execute_batch("VACUUM")?;
         let started = std::time::Instant::now();
         loop {

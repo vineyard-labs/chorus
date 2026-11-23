@@ -257,11 +257,17 @@ pub fn finish(conn: &Connection, id: &str, outcome: Result<(String, u64), String
     match outcome {
         Ok((name, bytes)) => {
             let key: String = (0..16).map(|_| format!("{:02x}", rand::random::<u8>())).collect();
-            conn.execute(
+            // Guarded: a purge (or the account) may have cancelled the job between the read above
+            // and this write, and a cancelled job must not become downloadable (M2).
+            let n = conn.execute(
                 "UPDATE export_job SET status = 'done', phase = NULL, bytes = ?2, file_name = ?3, download_key = ?4,
-                   finished_at = ?5, expires_at = ?6, error = NULL WHERE id = ?1",
+                   finished_at = ?5, expires_at = ?6, error = NULL
+                 WHERE id = ?1 AND status IN ('queued', 'running')",
                 params![id, bytes as i64, name, key, now, now + KEEP_MS],
             )?;
+            if n == 0 {
+                return Ok(());
+            }
             // an in-app notice, not a push: the account asked for it moments ago
             let payload = json!({"t": "export_ready", "title": "Your export is ready",
                 "text": format!("{name} · {:.1} MB, on the Your data page for a day", bytes as f64 / 1_048_576.0),
@@ -274,7 +280,8 @@ pub fn finish(conn: &Connection, id: &str, outcome: Result<(String, u64), String
         }
         Err(e) => {
             conn.execute(
-                "UPDATE export_job SET status = 'failed', error = ?2, finished_at = ?3 WHERE id = ?1",
+                "UPDATE export_job SET status = 'failed', error = ?2, finished_at = ?3
+                 WHERE id = ?1 AND status IN ('queued', 'running')",
                 params![id, e, now],
             )?;
         }
