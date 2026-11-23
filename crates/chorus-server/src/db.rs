@@ -121,18 +121,25 @@ pub fn set_meta(conn: &Connection, key: &str, value: &str) -> anyhow::Result<()>
     Ok(())
 }
 
-/// Consistent online copy (used for backups and pre-migration safety).
+/// Consistent online copy (used for backups and pre-migration safety). The destination is created
+/// exclusively, owner-only, before SQLite writes into it: a copy of the whole database must not be
+/// readable by another OS user (D-424; the pre-migration copy is one too).
 pub fn backup_to(conn: &Connection, dest: &Path) -> anyhow::Result<()> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    anyhow::ensure!(!dest.exists(), "backup destination already exists: {}", dest.display());
-    let mut target = Connection::open(dest)?;
+    // SQLite accepts an existing empty file, so create it here rather than letting `Connection::open`
+    // make it with the process's default mode.
+    let file = crate::private_fs::create_private_file(dest)
+        .context("the backup destination already exists or could not be created")?;
+    drop(file);
+    let mut target = Connection::open(dest).context("opening the backup destination")?;
     let backup = rusqlite::backup::Backup::new(conn, &mut target)?;
     let result = backup.run_to_completion(100, std::time::Duration::from_millis(25), None);
     drop(backup);
     drop(target);
     if let Err(error) = result {
+        // The file is this call's own (created exclusively above), so it may remove it.
         let _ = std::fs::remove_file(dest);
         return Err(error.into());
     }

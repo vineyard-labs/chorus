@@ -86,10 +86,12 @@ fn safe_remove_snapshot(root: &Path, snapshot: &Path) -> anyhow::Result<()> {
 }
 
 /// Snapshots and the blob pool hold plaintext (D-424: other OS users are in scope). A backup
-/// directory this creates is owner-only; the shared pool is created owner-only, or made so when an
-/// older build left it readable; and each snapshot directory is created owner-only. So neither the
-/// database nor a blob is readable by another account, even under a readable `--to` parent.
-fn prepare_private_root(root: &Path) -> anyhow::Result<()> {
+/// directory this creates is owner-only; an existing one (an older build's, or a `--to` the operator
+/// named) is made so too, since it holds only Chorus-made entries. The shared pool is created
+/// owner-only, or made so when an older build left it readable, and each snapshot directory is
+/// created owner-only. So neither the database nor a blob is readable by another account, even under
+/// a readable `--to` parent.
+pub(crate) fn prepare_private_root(root: &Path) -> anyhow::Result<()> {
     let create = |dir: &Path, what: &str| match crate::private_fs::create_private_dir(dir) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
@@ -101,6 +103,8 @@ fn prepare_private_root(root: &Path) -> anyhow::Result<()> {
         }
         create(root, "backup directory")?;
     }
+    crate::private_fs::ensure_private_dir(root)
+        .map_err(|_| anyhow::anyhow!("the backup directory could not be made owner-only"))?;
     let pool = root.join("blobs");
     if pool.symlink_metadata().is_err() {
         create(&pool, "backup blob pool")?;
@@ -151,7 +155,9 @@ pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
             blobs.push(entry);
         }
         let manifest = Manifest { format: 1, created_at_ms: now_ms(), database_sha256, blobs };
-        let mut file = File::create(snapshot.join("manifest.json"))?;
+        // Owner-only, like the database: a copy of every hash and size is a plaintext record of what
+        // the system holds (D-424).
+        let mut file = crate::private_fs::create_private_file(&snapshot.join("manifest.json"))?;
         file.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
         file.sync_all()?;
         // The new blobs' entries, the snapshot's own and its entry in the backup directory are on
@@ -831,24 +837,39 @@ mod tests {
             fs::set_permissions(&parent.0, fs::Permissions::from_mode(0o755)).unwrap();
             fs::set_permissions(&pool, fs::Permissions::from_mode(0o755)).unwrap();
         }
+        #[cfg(windows)]
+        assert!(
+            crate::private_fs::windows::tests::readable_by_authenticated_users(&parent.0),
+            "the fixture parent is readable by other accounts"
+        );
 
         // `chorus-server backup --to <readable parent>`
         let snapshot = create(&cfg, Some(&parent.0)).unwrap();
         let blob = blob_path(&pool, &hash).unwrap();
         assert!(blob.is_file());
+        // H2: the root is tightened too, and every file the backup wrote is owner-only, not just the
+        // directories that hold them.
         #[cfg(windows)]
         {
             use crate::private_fs::windows::tests::readable_by_authenticated_users as readable;
-            assert!(readable(&parent.0), "the fixture parent is readable by other accounts");
-            for path in [&snapshot, &snapshot.join("chorus.db"), &snapshot.join("manifest.json"), &pool, &blob] {
+            let files = [&snapshot, &snapshot.join("chorus.db"), &snapshot.join("manifest.json"), &pool, &blob];
+            for path in files.into_iter().chain(std::iter::once(&parent.0)) {
                 assert!(!readable(path), "readable by other accounts: {}", path.display());
             }
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            for path in [&snapshot, &pool] {
+            for path in [&parent.0, &snapshot, &pool] {
                 assert_eq!(fs::symlink_metadata(path).unwrap().mode() & 0o077, 0, "{}", path.display());
+            }
+            for path in [&snapshot.join("chorus.db"), &snapshot.join("manifest.json"), &blob] {
+                assert_eq!(
+                    fs::symlink_metadata(path).unwrap().mode() & 0o777,
+                    0o600,
+                    "owner-only file: {}",
+                    path.display()
+                );
             }
         }
     }
