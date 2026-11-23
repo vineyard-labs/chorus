@@ -944,7 +944,6 @@ enum FinishOutcome {
     Finished,
     Suspended,
     OverQuota,
-    ForeignOwner,
     PartMissing,
     /// The account or its `blob_upload` reservation disappeared (e.g. account purged, Astra #5).
     Gone,
@@ -1059,7 +1058,6 @@ fn finish_verified(
         RenameNow,
         Suspended,
         OverQuota,
-        ForeignOwner,
         Gone,
     }
 
@@ -1112,23 +1110,25 @@ fn finish_verified(
                     [hash],
                 )
                 .map_err(internal)?;
+                // The caller's part has just been hash-checked, so its bytes are the file: another
+                // account's stale attribution is taken over rather than answered 409 (round 6,
+                // Opus 1 / D-455). The old owner is left consistent - its next touch finds an
+                // attribution that is not its own and retires its row, or becomes a holder of the
+                // stored file. No existence oracle: the answer is the absent hash's answer.
                 tx.execute(
                     "INSERT INTO blob_promotion(hash, account_id, size, mime, at) VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(hash) DO NOTHING",
+                     ON CONFLICT(hash) DO UPDATE SET account_id = excluded.account_id, size = excluded.size,
+                       mime = excluded.mime, at = excluded.at",
                     params![hash, account, size as i64, mime, now],
                 )
                 .map_err(internal)?;
-                if promotion_owner(&tx, hash)?.as_deref() != Some(account) {
-                    Tx1::ForeignOwner
-                } else {
-                    tx.execute(
-                        "UPDATE blob_upload SET state = 'verified', received = size WHERE hash = ?1 AND account_id = ?2",
-                        params![hash, account],
-                    )
-                    .map_err(internal)?;
-                    tx.commit().map_err(internal)?;
-                    Tx1::RenameNow
-                }
+                tx.execute(
+                    "UPDATE blob_upload SET state = 'verified', received = size WHERE hash = ?1 AND account_id = ?2",
+                    params![hash, account],
+                )
+                .map_err(internal)?;
+                tx.commit().map_err(internal)?;
+                Tx1::RenameNow
             }
         }
     };
@@ -1147,7 +1147,6 @@ fn finish_verified(
         }
         Tx1::Suspended => return Ok(FinishOutcome::Suspended),
         Tx1::OverQuota => return Ok(FinishOutcome::OverQuota),
-        Tx1::ForeignOwner => return Ok(FinishOutcome::ForeignOwner),
         Tx1::RenameNow => {}
     }
 
@@ -1418,9 +1417,6 @@ fn head_lookup_with_guard(
                         HeadStep::Answer(StatusCode::NOT_FOUND.into_response())
                     }
                     FinishOutcome::OverQuota => return Err(quota()),
-                    FinishOutcome::ForeignOwner => {
-                        return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
-                    }
                 });
             }
             // Every byte is on disk (including pre-rename crashes with or without our attribution):
@@ -1499,7 +1495,6 @@ fn head_settle(
             Ok(StatusCode::NOT_FOUND.into_response())
         }
         FinishOutcome::OverQuota => Err(quota()),
-        FinishOutcome::ForeignOwner => Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict")),
     }
 }
 
@@ -1667,7 +1662,7 @@ fn claim_chunk_with_guard(
                     FinishOutcome::Finished => (me.account_id, Chunk::Answer(StatusCode::OK.into_response())),
                     FinishOutcome::Suspended => return Err(suspended()),
                     FinishOutcome::OverQuota => return Err(quota()),
-                    FinishOutcome::PartMissing | FinishOutcome::Gone | FinishOutcome::ForeignOwner => {
+                    FinishOutcome::PartMissing | FinishOutcome::Gone => {
                         return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
                     }
                 });
@@ -1823,7 +1818,7 @@ fn settle_chunk(s: &AppState, hash: &str, total: u64, matches: bool, account: &s
         FinishOutcome::Finished => Ok(StatusCode::CREATED.into_response()),
         FinishOutcome::Suspended => Err(suspended()),
         FinishOutcome::OverQuota => Err(quota()),
-        FinishOutcome::ForeignOwner | FinishOutcome::PartMissing | FinishOutcome::Gone => {
+        FinishOutcome::PartMissing | FinishOutcome::Gone => {
             Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"))
         }
     }
@@ -2517,6 +2512,87 @@ mod tests {
             .unwrap();
         assert_eq!(complete, 1, "after resume the deferred rename is finished");
         assert!(file_matches(&dest, &hash).unwrap());
+    }
+
+    /// Round 6 (Opus 1, D-455): another account's stale `blob_promotion` must not answer a verified
+    /// sender 409. The caller's own part has been hash-checked, so its bytes are identical to
+    /// anything the other account renamed; in the same transaction that would have recorded the
+    /// conflict, the caller takes the attribution over, renames its part into place and is granted
+    /// the file. The answer is then the same as for an absent hash - no existence oracle, no client
+    /// loop.
+    #[test]
+    fn a_verified_sender_takes_over_a_stale_foreign_promotion() {
+        let bytes = vec![0x5Eu8; 2048];
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let size = bytes.len() as i64;
+        // the states another account can be stuck in: a crash after recording the rename (part on
+        // disk), the rename done but deferred by suspension, and the rename done and waiting
+        for (label, state, destination, suspended) in [
+            ("crashed_after_the_record", "verified", false, false),
+            ("renamed_while_suspended", "renamed", true, true),
+            ("renamed_and_waiting", "renamed", true, false),
+        ] {
+            let dir = TempDir(
+                std::env::temp_dir().join(format!("chorus-r6-takeover-{state}-{suspended}-{}", rand::random::<u64>())),
+            );
+            std::fs::create_dir_all(dir.0.clone()).unwrap();
+            let mut cfg = crate::config::Config::default();
+            cfg.server.data_dir = dir.0.clone();
+            let s = shared_for_a(&cfg);
+            let dest = sharded(&cfg.blob_dir(), &hash);
+            let part_b = part_for(&dest, "b");
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            {
+                let conn = s.db.write(crate::metrics::Class::Other);
+                conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('b','person','b',0)", []).unwrap();
+                conn.execute(
+                    "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+                     VALUES (?1,'b',?2,'application/octet-stream',?2,0,?3)",
+                    rusqlite::params![hash, size, state],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO blob_promotion(hash,account_id,size,mime,at)
+                     VALUES (?1,'b',?2,'application/octet-stream',0)",
+                    rusqlite::params![hash, size],
+                )
+                .unwrap();
+                if suspended {
+                    crate::accounts::suspend(&conn, "b", "takeover-test", 1).unwrap();
+                }
+            }
+            if destination {
+                std::fs::write(&dest, &bytes).unwrap();
+            } else {
+                std::fs::write(&part_b, &bytes).unwrap();
+            }
+
+            // A sends the whole file in one chunk: its part is hash-checked, then settled.
+            let (_, step) = claim_chunk(&s, &hash, &alice_headers(), (0, size as u64 - 1, size as u64)).unwrap();
+            let Chunk::Write { claim, part } = step else { panic!("{label}: expected a write") };
+            assert!(write_chunk(&part, 0, &bytes, true, &hash).unwrap());
+            let settled = settle_chunk(&s, &hash, size as u64, true, "a");
+            drop(claim);
+            let response = settled.unwrap_or_else(|e| panic!("{label}: {} {}", e.0, e.1));
+            assert_eq!(response.status(), StatusCode::CREATED, "{label}: the same answer as an absent hash");
+
+            let conn = s.db.write(crate::metrics::Class::Other);
+            let donor: Option<String> =
+                conn.query_row("SELECT uploaded_by FROM blob WHERE hash = ?1", [&hash], |r| r.get(0)).ok();
+            let promotions: i64 =
+                conn.query_row("SELECT count(*) FROM blob_promotion WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+            assert_eq!(donor.as_deref(), Some("a"), "{label}: the verified sender's file is stored");
+            assert_eq!(promotions, 0, "{label}: the stale attribution is gone");
+            assert!(file_matches(&dest, &hash).unwrap(), "{label}: the stored bytes are the verified ones");
+            // the other account keeps its own row and bytes: its next touch makes it a holder
+            let b_row: i64 =
+                conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1 AND account_id = 'b'", [&hash], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(b_row, 1, "{label}: the other account's upload is not touched");
+            s.shutdown();
+        }
     }
 
     /// Sol-2: an upgrade keeps every legacy upload. A pre-0030 partial keeps its reservation and its
@@ -3667,8 +3743,10 @@ mod tests {
             assert_eq!((blob_ok, promo_left), (1, 0), "{label}: promoted and lock cleared");
         }
 
-        // 2. Foreign owner guard preserved: when 'b' owns `blob_promotion` (with a live upload row),
-        //    'a' must still get 409 and must not overwrite `dest`.
+        // 2. A stale foreign attribution no longer locks anyone out (round 6, Opus 1 / D-455): 'b'
+        //    owns `blob_promotion` with its own live row, and 'a' settles a hash-verified part. 'a'
+        //    takes the attribution over and is granted the file; the stale (unverified) `dest` is
+        //    replaced by the verified bytes, not adopted.
         {
             let dir = TempDir(std::env::temp_dir().join(format!("chorus-gb-foreign-{}", rand::random::<u64>())));
             std::fs::create_dir_all(dir.0.clone()).unwrap();
@@ -3699,11 +3777,16 @@ mod tests {
                 .unwrap();
             }
             let claim = s.claim_upload(&good_hash, "a").unwrap();
-            let err =
-                head_settle(&s, &good_hash, "a", good.len() as u64, "application/octet-stream", &part, true, claim)
-                    .unwrap_err();
-            assert_eq!(err.0, StatusCode::CONFLICT, "foreign promotion owner must keep 409 guard");
-            assert_eq!(std::fs::read(&dest).unwrap(), stale_dest_bytes, "foreign dest must not be overwritten");
+            let r = head_settle(&s, &good_hash, "a", good.len() as u64, "application/octet-stream", &part, true, claim)
+                .unwrap_or_else(|e| panic!("a verified sender must not be refused: {:?} {}", e.0, e.1));
+            assert_eq!(r.status(), StatusCode::OK, "the same answer as an absent hash");
+            assert!(file_matches(&dest, &good_hash).unwrap(), "the verified bytes are stored, not the stale ones");
+            let donor: String = s
+                .db
+                .write(crate::metrics::Class::Other)
+                .query_row("SELECT uploaded_by FROM blob WHERE hash = ?1", [&good_hash], |r| r.get(0))
+                .unwrap();
+            assert_eq!(donor, "a");
             s.shutdown();
         }
 

@@ -681,7 +681,10 @@ CREATE TABLE blob_upload (
 
 -- A verified upload's rename into the shared path is attributed before it happens (migration 0032,
 -- review round 2 Sol-1): a crash between the rename and the `blob` row leaves this record, and only
--- its account may finish the promotion. A record whose `blob` row exists is stale.
+-- its account may finish the promotion. A record whose `blob` row exists is stale. One exception
+-- (D-455): an account whose own part has just been hash-checked takes the record over when no `blob`
+-- row exists, because its bytes are the same file - the answer then matches an absent hash instead
+-- of a 409 that leaks another account's state.
 CREATE TABLE blob_promotion (
   hash TEXT PRIMARY KEY, account_id TEXT NOT NULL,
   size INTEGER NOT NULL, mime TEXT NOT NULL, at INTEGER NOT NULL
