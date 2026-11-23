@@ -219,9 +219,24 @@ fn recover_upload(
 ) -> Result<(), BlobError> {
     match probe.recovery() {
         // The whole file is at the destination under this account's attribution: finish the grant.
-        // Suspension and a lowered quota defer it without dropping the bytes.
+        // Suspension and a lowered quota defer it without dropping the bytes. A filesystem error
+        // here (a directory the service may not write in) keeps the row and its bytes and is
+        // retried: it must never stop the server from starting or stall the sweep (D1 round 7
+        // finding 5).
         Recovery::FinishRename => {
-            recover_renamed(conn, cfg, &probe.hash, &probe.account, probe.size, &probe.mime, probe.legacy, None, now)?;
+            if let Err(e) = recover_renamed(
+                conn,
+                cfg,
+                &probe.hash,
+                &probe.account,
+                probe.size,
+                &probe.mime,
+                probe.legacy,
+                None,
+                now,
+            ) {
+                tracing::warn!(blob = %probe.hash, error = %e.1, "recovery: the rename is refused for now; kept for the next sweep");
+            }
         }
         // A complete part is a finished upload waiting for its grant, whatever its stored state
         // says (round 6, Hydrogen finding 1): an expired upload with every byte on disk is finished
@@ -232,7 +247,7 @@ fn recover_upload(
             }
             match file_matches(&part, &probe.hash) {
                 Ok(true) => {
-                    finish_verified(
+                    let settled = finish_verified(
                         conn,
                         cfg,
                         open,
@@ -243,7 +258,10 @@ fn recover_upload(
                         &part,
                         probe.legacy,
                         now,
-                    )?;
+                    );
+                    if let Err(e) = settled {
+                        tracing::warn!(blob = %probe.hash, error = %e.1, "recovery: the rename is refused for now; kept for the next sweep");
+                    }
                 }
                 Ok(false) => {
                     drop_upload(conn, probe)?;
@@ -4286,6 +4304,52 @@ mod tests {
         let queued: i64 =
             conn.query_row("SELECT count(*) FROM blob_cleanup WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
         assert_eq!(queued, 0, "and nothing was left queued for a file that is gone");
+    }
+
+    /// Round 7 (D1 review finding 5): a rename the filesystem refuses (a shard directory root made,
+    /// a sharing violation) must not stop the server from starting or stall the sweep on the same
+    /// row for ever. The row and its bytes are kept, and the next attempt tries again.
+    #[test]
+    fn startup_keeps_running_when_a_finish_rename_is_refused() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAIL_FINISH_RENAME.with(|c| c.set(false));
+            }
+        }
+        let _reset = Reset;
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-r7-rename-startup-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let bytes = vec![0x61u8; 2048];
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        let part = part_for(&dest, "a");
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::fs::write(&part, &bytes).unwrap();
+        {
+            let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+            crate::db::migrate(&mut conn).unwrap();
+            conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+            conn.execute(
+                "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+                 VALUES (?1,'a',?2,'application/octet-stream',?2,0,'verified')",
+                rusqlite::params![hash, bytes.len() as i64],
+            )
+            .unwrap();
+        }
+        FAIL_FINISH_RENAME.with(|c| c.set(true));
+        let conn = crate::db::open(&cfg.db_path()).unwrap();
+        let s = crate::app::Shared::new(conn, cfg.clone()).expect("a refused rename must not stop the server");
+        {
+            let conn = s.db.write(crate::metrics::Class::Other);
+            let rows: i64 =
+                conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+            assert_eq!(rows, 1, "the upload and its bytes are kept for the next attempt");
+        }
+        assert!(part.is_file(), "its bytes are not thrown away");
+        s.shutdown();
     }
 
     /// R4 Hyd-3 / R5 Group E (Astra #10) and round 6 (Opus nit N1): a pre-0030 legacy upload whose
