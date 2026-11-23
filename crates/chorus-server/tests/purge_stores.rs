@@ -636,10 +636,38 @@ fn backups_and_pre_migration_snapshots_carry_no_free_pages() {
     assert!(files_with(&w.scratch().join("pre"), "zqxjunk").is_empty(), "the pre-migration snapshot copied free pages");
     let old = Connection::open(&pre[0]).unwrap();
     assert_eq!(db::schema_version(&old).unwrap(), len - 1, "it is the database from before the migration");
-    // the last migration is D1's 0038_blob_cleanup; a database without it has no such table
-    let last_table: i64 =
-        old.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'blob_cleanup'", [], |r| r.get(0)).unwrap();
-    assert_eq!(last_table, 0, "with the older schema");
+    // and it lacks whatever the last migration creates, read from the migration itself rather than
+    // hard-coded (D1/D3 append migrations; round 2 nit)
+    let created = created_object(db::MIGRATIONS[len - 1].1);
+    let present: i64 =
+        old.query_row("SELECT count(*) FROM sqlite_master WHERE name = ?1", [&created], |r| r.get(0)).unwrap();
+    assert_eq!(present, 0, "{created} comes from the last migration, so the older schema has none");
+}
+
+/// The name of the first object a migration's SQL creates (`CREATE TABLE`/`INDEX`/`VIEW`, optional
+/// `IF NOT EXISTS`), so a test can prove an older database lacks it without hard-coding a name.
+fn created_object(sql: &str) -> String {
+    for keyword in [
+        "CREATE TABLE IF NOT EXISTS",
+        "CREATE INDEX IF NOT EXISTS",
+        "CREATE UNIQUE INDEX IF NOT EXISTS",
+        "CREATE TABLE",
+        "CREATE INDEX",
+        "CREATE UNIQUE INDEX",
+        "CREATE VIEW",
+    ] {
+        if let Some(at) = sql.find(keyword) {
+            let rest = &sql[at + keyword.len()..];
+            let name: String = rest
+                .trim_start()
+                .split(|c: char| c.is_whitespace() || c == '(' || c == ';')
+                .next()
+                .unwrap_or("")
+                .into();
+            return name.trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']').to_string();
+        }
+    }
+    panic!("the last migration creates no object the test can look for");
 }
 
 // ─── finding 5: no reader serves purged text once purge has reported ─────────────────────────
@@ -852,6 +880,108 @@ fn an_op_purge_of_a_post_edit_takes_its_retained_revision() {
     assert!(after.is_empty(), "the purged edit's retained text is still in {after:?}");
 }
 
+// ─── addendum 2/3: the tombstone keeps the structure, never the content ───────────────────────
+
+/// A purged op's tombstone keeps the structural fields (channel, reply, visibility) so a rebuild
+/// keeps the thread/channel structure the message was part of - and nothing it said.
+#[test]
+fn a_purged_message_keeps_its_structure_and_loses_its_content() {
+    let mut w = world();
+    // a thread under M, and a reply to M
+    let thread = "0192f8c2-0000-7000-8000-000000000601";
+    let in_thread = "0192f8c2-0000-7000-8000-000000000602";
+    w.push(
+        A,
+        "channel.create",
+        &format!("space:{SHARED}"),
+        thread,
+        json!({"space_id": SHARED, "kind": "thread", "name": "zqxmthread", "parent_message_id": M}),
+    );
+    w.push(
+        A,
+        "message.send",
+        &format!("space:{SHARED}"),
+        in_thread,
+        json!({"channel_id": thread, "authors": [KAI], "text": "zqxminthead", "entities": []}),
+    );
+    let reply = "0192f8c2-0000-7000-8000-000000000603";
+    w.push(
+        A,
+        "message.send",
+        &format!("space:{SHARED}"),
+        reply,
+        json!({"channel_id": GENERAL, "authors": [KAI], "text": "zqxmreply", "entities": [],
+               "reply_to": M}),
+    );
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Message(M.into()), "test").unwrap();
+
+    // the tombstone: structure kept, content gone
+    let payload: String = w.c.query_row("SELECT payload FROM op WHERE id = ?1", [&w.send_op.id], |r| r.get(0)).unwrap();
+    let v: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(v["purged"], json!(true), "{payload}");
+    assert_eq!(v["channel_id"], json!(GENERAL), "where it was is kept: {payload}");
+    assert!(v.get("text").is_none() && v.get("authors").is_none() && v.get("entities").is_none(), "{payload}");
+    assert!(!payload.contains("zqxmone"), "{payload}");
+
+    // the thread channel and its messages keep their structure
+    let thread_channel: String =
+        w.c.query_row("SELECT parent_message_id FROM channel WHERE id = ?1", [thread], |r| r.get(0)).unwrap();
+    assert_eq!(thread_channel, M, "the thread is still the thread of M");
+    let still_there = messages::one(&w.c, &api_data::Principal::owner(B), in_thread).unwrap();
+    assert!(still_there.is_some(), "a thread under a purged public message is still readable");
+    // the reply keeps pointing at where M was
+    let reply_row: (String, Option<String>) = w
+        .c
+        .query_row("SELECT channel_id, reply_to_id FROM message WHERE id = ?1", [reply], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!(reply_row, (GENERAL.to_string(), Some(M.to_string())), "the reply's structure is unchanged");
+    // and no content of M survives anywhere
+    for marker in ["zqxmone", "zqxmtwo", "zqxmfile"] {
+        assert!(rows_with(&w.c, marker).is_empty(), "{marker} survived: {:?}", rows_with(&w.c, marker));
+    }
+}
+
+/// Addendum 3: a thread under an erased ASIDE stays invisible to an account that could not see the
+/// aside. The parent row is gone, so the aside check reads the tombstone's visibility mode.
+#[test]
+fn a_thread_under_an_erased_aside_stays_hidden() {
+    let mut w = world();
+    let aside = "0192f8c2-0000-7000-8000-000000000701";
+    let thread = "0192f8c2-0000-7000-8000-000000000702";
+    let in_thread = "0192f8c2-0000-7000-8000-000000000703";
+    let op = w.push(
+        A,
+        "message.send",
+        &format!("space:{SHARED}"),
+        aside,
+        json!({"channel_id": GENERAL, "authors": [KAI], "text": "zqxmaside", "entities": [],
+               "visibility": {"mode": "aside"}}),
+    );
+    w.push(
+        A,
+        "channel.create",
+        &format!("space:{SHARED}"),
+        thread,
+        json!({"space_id": SHARED, "kind": "thread", "name": "zqxmasidethread", "parent_message_id": aside}),
+    );
+    w.push(
+        A,
+        "message.send",
+        &format!("space:{SHARED}"),
+        in_thread,
+        json!({"channel_id": thread, "authors": [KAI], "text": "zqxminthead", "entities": []}),
+    );
+    // B (another member of the space) cannot see the aside's thread, before or after the purge
+    assert!(messages::one(&w.c, &api_data::Principal::owner(B), in_thread).unwrap().is_none(), "hidden as an aside");
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Op(op.id.clone()), "test").unwrap();
+    let seen = messages::one(&w.c, &api_data::Principal::owner(B), in_thread).unwrap();
+    assert!(seen.is_none(), "erasing the aside made its thread public: {seen:?}");
+    let payload: String = w.c.query_row("SELECT payload FROM op WHERE id = ?1", [&op.id], |r| r.get(0)).unwrap();
+    assert!(payload.contains("\"mode\":\"aside\""), "the tombstone keeps the mode the check reads: {payload}");
+    // the author still reads their own thread
+    assert!(messages::one(&w.c, &api_data::Principal::owner(A), in_thread).unwrap().is_some());
+}
+
 // ─── finding 7: no snapshot of what a purge is asked to erase ────────────────────────────────
 
 #[test]
@@ -963,8 +1093,6 @@ fn assert_seeded(w: &World, kind: Kind) {
     assert!(missing.is_empty(), "{kind:?}: the world seeds nothing of the target in: {missing:?}");
 }
 
-const PURGED: &str = r#"{"purged":true}"#;
-
 #[test]
 fn every_store_is_clean_after_every_purge_kind() {
     for kind in [Kind::Post, Kind::Member, Kind::Message, Kind::Account] {
@@ -990,6 +1118,20 @@ fn every_store_is_clean_after_every_purge_kind() {
         for marker in kind.kept() {
             assert!(!rows_with(&w.c, marker).is_empty(), "{kind:?}: {marker} should have stayed");
         }
+        // the search index is searched, not just scanned: a VACUUM must not leave a findable row
+        // behind (round 2 nit)
+        let search = match kind {
+            Kind::Post => Some(("post_fts", "zqxopost")),
+            Kind::Message => Some(("message_fts", "zqxmtwo")),
+            Kind::Account => Some(("message_fts", "zqxaprivate")),
+            Kind::Member => None,
+        };
+        if let Some((fts, term)) = search {
+            let found: i64 =
+                w.c.query_row(&format!("SELECT count(*) FROM {fts} WHERE {fts} MATCH ?1"), [term], |r| r.get(0))
+                    .unwrap();
+            assert_eq!(found, 0, "{kind:?}: search still finds {term}");
+        }
 
         // the target can't come back: a device retrying its op gets a duplicate ack, and the
         // account's old bundle can't be imported over the tombstones
@@ -1004,7 +1146,10 @@ fn every_store_is_clean_after_every_purge_kind() {
                 let _ = ingest::accept(&w.c, &session(A, at), o.clone(), at, false).unwrap();
                 let payload: String =
                     w.c.query_row("SELECT payload FROM op WHERE id = ?1", [&o.id], |r| r.get(0)).unwrap();
-                assert_eq!(payload, PURGED, "{kind:?}: a retried op brought its payload back");
+                assert!(
+                    payload.contains("\"purged\":true") && !payload.contains(kind.gone()[0]),
+                    "{kind:?}: a retried op brought its content back: {payload}"
+                );
                 for marker in kind.gone() {
                     assert!(rows_with(&w.c, marker).is_empty(), "{kind:?}: the retry restored {marker}");
                 }

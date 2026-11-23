@@ -9,13 +9,38 @@ use serde_json::Value;
 
 use crate::oplog;
 
+/// A message's own visibility JSON as TEXT: its projected row, or - when a purge erased the row -
+/// the tombstone, which keeps the mode (data_locations::TOMBSTONE_KEYS; addendum 2/3). NULL is the
+/// legacy public value; any mode other than `all` is private (an aside).
+fn visibility_of_sql(id: &str) -> String {
+    format!(
+        "coalesce((SELECT vis.visibility FROM message vis WHERE vis.id = {id}),
+                  (SELECT json_extract(t.payload, '$.visibility') FROM op t
+                    WHERE t.entity_id = {id} AND t.kind = 'message.send' AND json_valid(t.payload)
+                      AND json_extract(t.payload, '$.purged') = 1
+                    ORDER BY t.hlc LIMIT 1))"
+    )
+}
+
+/// [`visibility_of_sql`]'s answer is public (NULL, or mode `all`).
+fn public_visibility_sql(id: &str) -> String {
+    let vis = visibility_of_sql(id);
+    format!("({vis} IS NULL OR json_extract({vis}, '$.mode') = 'all')")
+}
+
 /// A message that every member of its space may see: its own visibility is public (NULL is the
 /// legacy/default public value), and it isn't in a thread under a message that isn't — a thread is
-/// as private as its parent.
-pub const PUBLIC_MESSAGE_SQL: &str = "((m.visibility IS NULL OR json_extract(m.visibility, '$.mode') = 'all')
-    AND NOT EXISTS (SELECT 1 FROM channel tc JOIN message pm ON pm.id = tc.parent_message_id
-        WHERE tc.id = m.channel_id AND tc.kind = 'thread'
-          AND NOT (pm.visibility IS NULL OR json_extract(pm.visibility, '$.mode') = 'all')))";
+/// as private as its parent. The parent is read from its row, or from a purged parent's tombstone,
+/// so erasing an aside cannot make its thread public (addendum 3).
+pub fn public_message_sql() -> String {
+    format!(
+        "((m.visibility IS NULL OR json_extract(m.visibility, '$.mode') = 'all')
+           AND NOT EXISTS (SELECT 1 FROM channel tc
+             WHERE tc.id = m.channel_id AND tc.kind = 'thread'
+               AND NOT {}))",
+        public_visibility_sql("tc.parent_message_id")
+    )
+}
 
 pub fn is_public(value: Option<&Value>) -> bool {
     value.is_none_or(|v| v.is_null() || v.get("mode").and_then(Value::as_str) == Some("all"))
@@ -27,8 +52,9 @@ pub fn is_public(value: Option<&Value>) -> bool {
 /// add "or it's their own".
 pub fn visible_message_sql(account: &str) -> String {
     format!(
-        "({PUBLIC_MESSAGE_SQL} AND {} AND {} AND NOT EXISTS (SELECT 1 FROM channel htc JOIN message hpm
+        "({} AND {} AND {} AND NOT EXISTS (SELECT 1 FROM channel htc JOIN message hpm
              ON hpm.id = htc.parent_message_id WHERE htc.id = m.channel_id AND htc.kind = 'thread' AND NOT {}))",
+        public_message_sql(),
         crate::perms::can_sql(account, "m.channel_id", "view"),
         history_sql(account, "m"),
         history_sql(account, "hpm"),
@@ -62,14 +88,18 @@ pub fn history_sql(account: &str, m: &str) -> String {
 
 /// A channel the account may view that isn't a thread under a message it can't see (a thread
 /// whose parent hasn't arrived yet stays hidden until it does, and one under a message from before
-/// the account joined stays hidden without `history`). `c` is the channel.
+/// the account joined stays hidden without `history`). `c` is the channel. A thread whose parent a
+/// purge erased is judged by the tombstone's mode: a public parent keeps the thread readable (its
+/// structure survives the purge), an erased aside keeps it hidden (addendum 2/3).
 pub(crate) fn visible_channel_sql(account: &str) -> String {
     format!(
-        "({} AND NOT (c.kind = 'thread' AND c.parent_message_id IS NOT NULL
-               AND NOT EXISTS (SELECT 1 FROM message m WHERE m.id = c.parent_message_id AND {PUBLIC_MESSAGE_SQL}
-                               AND {})))",
+        "({} AND NOT (c.kind = 'thread' AND c.parent_message_id IS NOT NULL AND NOT (
+               EXISTS (SELECT 1 FROM message m WHERE m.id = c.parent_message_id AND {} AND {})
+               OR {})))",
         crate::perms::can_sql(account, "c.id", "view"),
+        public_message_sql(),
         history_sql(account, "m"),
+        public_visibility_sql("c.parent_message_id"),
     )
 }
 

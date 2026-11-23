@@ -80,6 +80,14 @@ const CLOCKS: &str = "hybrid clock stamps";
 /// stored file go" rule (`blobs::destination_may_go`) read it.
 pub const PURGED_PAYLOAD: &str = "{\"purged\":true}";
 
+/// The structural payload fields a purged op's tombstone KEEPS (addendum 2/3; D-457): where the
+/// content was and who could see it, never what it said. A projection rebuild keeps the channel and
+/// thread structure that depends on them, and the aside check can still evaluate an erased ancestor
+/// (a thread under a purged aside stays hidden from accounts that could not see the aside).
+/// Everything else in the payload - text, names, notes, entities, attachments' ids - goes.
+pub const TOMBSTONE_KEYS: &[&str] =
+    &["channel_id", "reply_to", "visibility", "thread_id", "parent_message_id", "space_id"];
+
 /// The non-derived tables, in the order a purge erases them (sessions before their devices,
 /// devices before their account). Plus `post_revision`, a projection the rebuild keeps (D-107).
 pub const TABLES: &[Table] = &[
@@ -913,8 +921,16 @@ pub fn erase_table(
     let mut n = 0;
     match &t.erase {
         Erase::OpLog => {
+            // The tombstone keeps the structural fields and nothing else (TOMBSTONE_KEYS).
+            let keys = TOMBSTONE_KEYS.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(", ");
             n += conn.execute(
-                &format!("UPDATE {} SET payload = ?1 WHERE id IN (SELECT id FROM temp.purge_op)", t.name),
+                &format!(
+                    "UPDATE {} SET payload = json_patch(?1, coalesce(
+                        (SELECT json_group_object(key, value) FROM json_each({}.payload) WHERE key IN ({keys})),
+                        '{{}}'))
+                     WHERE id IN (SELECT id FROM temp.purge_op)",
+                    t.name, t.name
+                ),
                 [purged],
             )?;
         }
