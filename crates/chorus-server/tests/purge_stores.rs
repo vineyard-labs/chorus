@@ -686,6 +686,63 @@ fn an_op_purge_takes_its_content_out_of_followers_views_log_and_switch_notificat
     assert!(!rows_with(&w.c, "zqxbkeep").is_empty());
 }
 
+// ─── H2 (round 2): everything after the commit is durable and a rerun finishes it ─────────────
+
+/// A purge that dies after its commit used to leave the target's attachment, its bundles and no
+/// audit line for good: a rerun said "nothing to purge". The pending work is recorded in the
+/// commit now, and any later purge, start or CLI run finishes it. One test per step.
+#[test]
+fn a_purge_cut_short_after_its_commit_is_finished_later() {
+    for step in purge::CRASH_STEPS {
+        let mut w = world();
+        purge::crashes_after(*step);
+        let err = purge::run(&w.cfg, &mut w.c, &purge::Target::Message(M.into()), "cut short").unwrap_err();
+        assert!(err.to_string().contains("stopped after step"), "step {step}: {err}");
+        assert!(purge::pending(&w.c).unwrap(), "step {step}: the committed purge left no record of its work");
+        // the purge is over in the database whoever finishes the files
+        assert!(rows_with(&w.c, "zqxmtwo").is_empty(), "step {step}: the transaction did not commit");
+
+        let done = purge::finish_pending(&w.cfg, &w.c).unwrap();
+        assert!(done.is_some(), "step {step}: a rerun found nothing to finish");
+        assert!(!purge::pending(&w.c).unwrap(), "step {step}: the key stays set");
+        for marker in ["zqxmblob", "zqxmfile", "zqxmone"] {
+            let left = files_with(&w.data(), marker);
+            assert!(left.is_empty(), "step {step}: {marker} is still under data/: {left:?}");
+        }
+        let snapshot = backup::create(&w.cfg, Some(&w.scratch().join(format!("b-{step}")))).unwrap();
+        for marker in ["zqxmblob", "zqxmfile", "zqxmone"] {
+            let left = files_with(snapshot.parent().unwrap(), marker);
+            assert!(left.is_empty(), "step {step}: the next backup holds {marker}: {left:?}");
+        }
+        // one audit line for the purge, however many times it was retried
+        let log = fs::read_to_string(w.data().join("purge.log")).unwrap();
+        let lines = log.lines().filter(|l| l.contains(&w.send_op.id)).count();
+        assert_eq!(lines, 1, "step {step}: purge.log has {lines} line(s) for the purge:\n{log}");
+    }
+}
+
+/// The CLI finds a purge an earlier run could not finish, even when the target is gone by now: it
+/// finishes it instead of saying there is nothing to purge.
+#[test]
+fn the_purge_cli_finishes_what_an_earlier_run_left() {
+    let mut w = world();
+    purge::crashes_after(1);
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Account(A.into()), "cut short").unwrap_err();
+    let toml = w.root.join("chorus.toml");
+    fs::write(&toml, format!("[server]\ndata_dir = '{}'\n", w.data().to_string_lossy().replace('\\', "/"))).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_chorus-server"))
+        .arg("--config")
+        .arg(&toml)
+        .args(["purge", "--account", A, "--yes"])
+        .output()
+        .unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{said}");
+    let left = files_with(&w.data(), "zqxapart");
+    assert!(left.is_empty(), "the earlier purge's part file is still there: {left:?}\n{said}");
+    assert!(!said.contains("no account"), "{said}");
+}
+
 // ─── finding 7: no snapshot of what a purge is asked to erase ────────────────────────────────
 
 #[test]

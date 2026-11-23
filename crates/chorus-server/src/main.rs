@@ -424,7 +424,24 @@ fn main() -> anyhow::Result<()> {
                 db::pending_migrations(&conn)? == 0,
                 "the database needs migrating first: start the server once (it backs up and migrates), then purge"
             );
-            purge::check(&conn, &target)?;
+            // A purge an earlier run could not finish is finished here first, whatever this
+            // command then finds to purge (D-462). It is also why a target that is already gone
+            // reports the earlier purge as done instead of "no account".
+            let finished = purge::finish_pending(&cfg, &conn)?;
+            if let Some(p) = &finished {
+                println!(
+                    "finished an earlier purge ({} op(s), asked {}): its files, its audit line and the scrub are done",
+                    p.ids.len(),
+                    p.asked
+                );
+            }
+            if let Err(error) = purge::check(&conn, &target) {
+                if finished.is_some() && matches!(target, Target::Account(_)) {
+                    println!("nothing left to purge for {asked}: it was purged before");
+                    return Ok(());
+                }
+                return Err(error);
+            }
             let ids = purge::ops_for(&conn, &target)?;
             let whole_account = matches!(target, Target::Account(_));
             if whole_account {
