@@ -880,11 +880,7 @@ fn foreign_space(conn: &Connection, o: &Op, space: &str) -> anyhow::Result<Optio
             return Ok(Some("channel"));
         }
         if let Some(id) = o.entity() {
-            type Structural = (Option<String>, Option<String>, Option<String>, Option<String>);
-            let existing: Option<Structural> = conn
-                .prepare_cached("SELECT space_id, kind, parent_message_id, special FROM channel WHERE id = ?1")?
-                .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                .optional()?;
+            let existing = crate::ancestry::channel_structure(conn, id)?;
             if let Some((home, kind, parent, special)) = existing {
                 if home.as_deref().is_some_and(|home| home != space) {
                     return Ok(Some("channel"));

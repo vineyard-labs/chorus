@@ -560,7 +560,6 @@ struct ChannelMeta {
     icon: Option<String>,
     color: Option<String>,
     avatar_blob: Option<String>,
-    parent_message_id: Option<String>,
     member_ids: Option<String>,
 }
 
@@ -568,7 +567,7 @@ fn load_channel_meta(conn: &Connection, channel_id: &str) -> anyhow::Result<Chan
     let mut m = conn
         .query_row(
             "SELECT c.space_id, s.kind, s.owner_account_id, s.name, s.icon, s.color,
-                    c.kind, c.name, c.icon, c.color, c.avatar_blob, c.parent_message_id, c.member_ids
+                    c.kind, c.name, c.icon, c.color, c.avatar_blob, c.member_ids
              FROM channel c LEFT JOIN space s ON s.id = c.space_id WHERE c.id = ?1",
             [channel_id],
             |r| {
@@ -584,16 +583,14 @@ fn load_channel_meta(conn: &Connection, channel_id: &str) -> anyhow::Result<Chan
                     icon: r.get(8)?,
                     color: r.get(9)?,
                     avatar_blob: r.get(10)?,
-                    parent_message_id: r.get(11)?,
-                    member_ids: r.get(12)?,
+                    member_ids: r.get(11)?,
                 })
             },
         )
         .optional()?
         .unwrap_or_default();
     if m.kind.as_deref() == Some("thread")
-        && let Some(parent_msg) = m.parent_message_id.as_deref()
-        && let Some((pname, picon, pcolor, pavatar)) = crate::ancestry::immediate_parent_meta(conn, parent_msg)?
+        && let Some((pname, picon, pcolor, pavatar)) = crate::ancestry::thread_parent_meta(conn, channel_id)?
     {
         if m.name.as_deref().is_none_or(|n| n.eq_ignore_ascii_case("thread") || n.trim().is_empty()) {
             m.name = pname;

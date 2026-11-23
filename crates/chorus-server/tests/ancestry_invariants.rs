@@ -1,8 +1,10 @@
 //! Single-choke-point invariants for thread ancestry (`crates/chorus-server/src/ancestry.rs`, D-442, D-273, D-443).
 //!
 //! 1. Source-scan guard: fails if any source file under `crates/chorus-server/src/` other than
-//!    `ancestry.rs` contains a recursive CTE (`WITH RECURSIVE`) or a thread parent-walk over
-//!    `channel`/`message`.
+//!    `ancestry.rs` (the whole allow-list) contains a recursive CTE (`WITH RECURSIVE`) or a thread
+//!    parent-walk over `channel`/`message` (SQL in any line layout, a Rust loop, a recursive fn).
+//!    Whole files are scanned; only inline `#[cfg(test)] mod … { … }` blocks are removed, by
+//!    parsing. Planted fixtures prove a walk in `app/sync.rs` / `app/paged.rs` is caught.
 //! 2. D-442 nesting cap: creating a thread at depth 32 succeeds; depth 33 is refused with code
 //!    `thread_too_deep` and `"Threads can't nest deeper than 32 levels"`.
 //! 3. Per-site matrix: every server consumer × `{at_cap_32, cap_plus_1_33, cycle, cross_space,
@@ -68,12 +70,315 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Strip `#[cfg(test)] mod tests { ... }` tail if present so test fixtures in src/ don't trigger false positives.
-fn production_source(text: &str) -> &str {
-    match text.find("#[cfg(test)]") {
-        Some(idx) => &text[..idx],
-        None => text,
+/// A Rust source file split for the guard (D-443). `code` is the text with every comment and the
+/// contents of every string literal blanked (same positions, newlines kept), so braces and keywords
+/// are only ever read from code; `strings` are the `(start, end)` char ranges of literal contents.
+struct Lexed {
+    chars: Vec<char>,
+    code: Vec<char>,
+    strings: Vec<(usize, usize)>,
+}
+
+fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn blank(code: &mut [char], from: usize, to: usize) {
+    let to = to.min(code.len());
+    for c in code.iter_mut().take(to).skip(from) {
+        if *c != '\n' {
+            *c = ' ';
+        }
     }
+}
+
+fn lex(text: &str) -> Lexed {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut code = chars.clone();
+    let mut strings = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let c = chars[i];
+        if c == '/' && chars.get(i + 1) == Some(&'/') {
+            let start = i;
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            blank(&mut code, start, i);
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            let start = i;
+            let mut depth = 0usize;
+            while i < n {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            blank(&mut code, start, i);
+            continue;
+        }
+        // raw strings: r"…", r#"…"#, br"…" (the `r` must start a token)
+        let starts_token =
+            i == 0 || !is_ident(chars[i - 1]) || (chars[i - 1] == 'b' && (i < 2 || !is_ident(chars[i - 2])));
+        if c == 'r' && starts_token {
+            let mut j = i + 1;
+            let mut hashes = 0;
+            while j < n && chars[j] == '#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < n && chars[j] == '"' {
+                let start = j + 1;
+                let mut k = start;
+                while k < n && !(chars[k] == '"' && (0..hashes).all(|h| chars.get(k + 1 + h) == Some(&'#'))) {
+                    k += 1;
+                }
+                strings.push((start, k.min(n)));
+                blank(&mut code, start, k);
+                i = (k + 1 + hashes).min(n);
+                continue;
+            }
+        }
+        if c == '"' {
+            let start = i + 1;
+            let mut k = start;
+            while k < n && chars[k] != '"' {
+                if chars[k] == '\\' {
+                    k += 1;
+                }
+                k += 1;
+            }
+            let end = k.min(n);
+            strings.push((start, end));
+            blank(&mut code, start, end);
+            i = end + 1;
+            continue;
+        }
+        if c == '\'' {
+            // a char literal ('x', '\n', '{'); anything else is a lifetime
+            if chars.get(i + 1) == Some(&'\\') {
+                let mut k = i + 2;
+                while k < n && chars[k] != '\'' {
+                    k += 1;
+                }
+                blank(&mut code, i + 1, k);
+                i = k + 1;
+                continue;
+            }
+            if chars.get(i + 2) == Some(&'\'') {
+                blank(&mut code, i + 1, i + 2);
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    Lexed { chars, code, strings }
+}
+
+/// The index just past the `}` matching the `{` at `open` (or the end of the file).
+fn block_end(code: &[char], open: usize) -> usize {
+    let mut depth = 0usize;
+    for (k, c) in code.iter().enumerate().skip(open) {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return k + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    code.len()
+}
+
+fn skip_ws(code: &[char], mut i: usize) -> usize {
+    while i < code.len() && code[i].is_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn starts_with_at(code: &[char], i: usize, word: &str) -> bool {
+    let w: Vec<char> = word.chars().collect();
+    code.len() >= i + w.len() && code[i..i + w.len()] == w[..]
+}
+
+/// Every occurrence of `word` in `code` that stands alone as a token.
+fn keyword_at(code: &[char], word: &str) -> Vec<usize> {
+    let len = word.chars().count();
+    (0..code.len())
+        .filter(|&i| {
+            starts_with_at(code, i, word)
+                && (i == 0 || !is_ident(code[i - 1]))
+                && code.get(i + len).is_none_or(|c| !is_ident(*c))
+        })
+        .collect()
+}
+
+/// The char ranges of `#[cfg(test)] mod name { … }` blocks (inline test modules). Only modules
+/// are excluded: any other `#[cfg(test)]` item (a `use`, a helper fn) is still scanned.
+fn test_module_ranges(code: &[char]) -> Vec<(usize, usize)> {
+    let attr: Vec<char> = "#[cfg(test)]".chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + attr.len() <= code.len() {
+        if code[i..i + attr.len()] != attr[..] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut j = skip_ws(code, i + attr.len());
+        // further attributes, then `pub` / `pub(…)`
+        while j < code.len() && code[j] == '#' {
+            while j < code.len() && code[j] != ']' {
+                j += 1;
+            }
+            j = skip_ws(code, j + 1);
+        }
+        if starts_with_at(code, j, "pub") {
+            j += 3;
+            if code.get(j) == Some(&'(') {
+                while j < code.len() && code[j] != ')' {
+                    j += 1;
+                }
+                j += 1;
+            }
+            j = skip_ws(code, j);
+        }
+        if starts_with_at(code, j, "mod") && code.get(j + 3).is_some_and(|c| c.is_whitespace()) {
+            let mut k = skip_ws(code, j + 3);
+            while k < code.len() && is_ident(code[k]) {
+                k += 1;
+            }
+            k = skip_ws(code, k);
+            if code.get(k) == Some(&'{') {
+                let end = block_end(code, k);
+                out.push((start, end));
+                i = end;
+                continue;
+            }
+        }
+        i += attr.len();
+    }
+    out
+}
+
+fn normalize(s: &str) -> String {
+    s.to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `id = ?` / `c.id=?1`: SQL naming one row by its own `id` (not `space_id = ?1`).
+fn filters_one_id(sql: &str) -> bool {
+    let b: Vec<char> = sql.chars().collect();
+    keyword_at(&b, "id").into_iter().any(|i| {
+        let j = skip_ws(&b, i + 2);
+        b.get(j) == Some(&'=') && b.get(skip_ws(&b, j + 1)) == Some(&'?')
+    })
+}
+
+/// Names that read one thread hop: the parent link column or a one-hop helper.
+const PARENT_TOKENS: [&str; 4] = ["parent_message_id", "parent_channel", "parent_meta", "thread_parent"];
+
+/// The guard's verdict on one source file (`rel` is its path under `src/`). Scans the WHOLE file
+/// except inline `#[cfg(test)]` modules, which are removed by parsing (D-443, D3 r9):
+/// 1. a recursive CTE in any string literal;
+/// 2. SQL that joins a channel's `parent_message_id` to its parent `message` (any line layout);
+/// 3. SQL that reads one channel's `parent_message_id` by id (the step of a Rust walk);
+/// 4. a `loop` / `while` / counting `for` whose header or body reads a parent link or a one-hop
+///    helper;
+/// 5. a function that reads a parent link and calls itself (a recursive walk).
+fn scan_source(rel: &str, full: &str) -> Vec<String> {
+    let lexed = lex(full);
+    let excluded = test_module_ranges(&lexed.code);
+    let in_test = |pos: usize| excluded.iter().any(|&(s, e)| pos >= s && pos < e);
+    let line_of = |pos: usize| lexed.chars[..pos].iter().filter(|c| **c == '\n').count() + 1;
+    let text = |from: usize, to: usize| lexed.chars[from..to].iter().collect::<String>();
+    let mut violations = Vec::new();
+
+    for &(s, e) in lexed.strings.iter().filter(|(s, _)| !in_test(*s)) {
+        let sql = normalize(&text(s, e));
+        let line = line_of(s);
+        if sql.contains("with recursive") {
+            violations.push(format!("{rel}:{line}: recursive CTE outside {ALLOWED}"));
+        }
+        if sql.contains("parent_message_id") && (sql.contains("join message") || sql.contains("from message")) {
+            violations
+                .push(format!("{rel}:{line}: SQL joins a thread's parent_message_id to its message outside {ALLOWED}"));
+        }
+        if sql.contains("select")
+            && sql.contains("parent_message_id")
+            && sql.contains("from channel")
+            && filters_one_id(&sql)
+        {
+            violations.push(format!("{rel}:{line}: one channel's parent_message_id read by id outside {ALLOWED}"));
+        }
+    }
+
+    let code = &lexed.code;
+    // code (comments blanked) plus the string literals inside the range: a comment that names a
+    // parent link is not a walk
+    let reads_parent = |from: usize, to: usize| {
+        let mut body: String = code[from..to].iter().collect();
+        for &(s, e) in lexed.strings.iter().filter(|(s, e)| *s >= from && *e <= to) {
+            body.push(' ');
+            body.push_str(&text(s, e));
+        }
+        let body = normalize(&body);
+        PARENT_TOKENS.iter().any(|t| body.contains(t))
+    };
+    let mut loops: Vec<usize> = keyword_at(code, "loop");
+    loops.extend(keyword_at(code, "while"));
+    for f in keyword_at(code, "for") {
+        // only counting loops (`for _ in 0..32`): iterating a collection is not a walk
+        let Some(open) = (f..code.len()).find(|&k| code[k] == '{' || code[k] == ';') else { continue };
+        let header: String = code[f..open].iter().collect();
+        if code[open] == '{' && header.contains(" in ") && header.contains("..") {
+            loops.push(f);
+        }
+    }
+    loops.sort_unstable();
+    for kw in loops.into_iter().filter(|k| !in_test(*k)) {
+        let Some(open) = (kw..code.len()).find(|&k| code[k] == '{') else { continue };
+        let end = block_end(code, open);
+        if reads_parent(kw, end) {
+            violations.push(format!("{rel}:{}: a loop over thread parents outside {ALLOWED}", line_of(kw)));
+        }
+    }
+    for f in keyword_at(code, "fn").into_iter().filter(|k| !in_test(*k)) {
+        let mut k = skip_ws(code, f + 2);
+        let name_start = k;
+        while k < code.len() && is_ident(code[k]) {
+            k += 1;
+        }
+        let name: String = code[name_start..k].iter().collect();
+        let Some(open) = (k..code.len()).find(|&j| code[j] == '{' || code[j] == ';') else { continue };
+        if name.is_empty() || code[open] == ';' {
+            continue;
+        }
+        let end = block_end(code, open);
+        let body = &code[open..end];
+        let calls_itself = keyword_at(body, &name)
+            .into_iter()
+            .any(|p| body.get(skip_ws(body, p + name.chars().count())) == Some(&'('));
+        if calls_itself && reads_parent(open, end) {
+            violations.push(format!("{rel}:{}: recursive function over thread parents outside {ALLOWED}", line_of(f)));
+        }
+    }
+    violations
 }
 
 /// D-443 choke-point guard: NO file under `crates/chorus-server/src/` except `ancestry.rs` may
@@ -89,52 +394,12 @@ fn no_second_ancestry_walk_outside_ancestry_module() {
     let mut found_ancestry = false;
     for path in files {
         let rel = path.strip_prefix(&src_dir).unwrap().to_string_lossy().replace('\\', "/");
-        if rel == "ancestry.rs" {
+        if rel == ALLOWED {
             found_ancestry = true;
             continue;
         }
         let full = std::fs::read_to_string(&path).expect("read src file");
-        let prod = production_source(&full);
-        let lower = prod.to_ascii_lowercase();
-
-        // 1. No recursive CTE anywhere outside ancestry.rs.
-        if lower.contains("with recursive") {
-            violations.push(format!("{rel}: contains `WITH RECURSIVE` outside ancestry.rs"));
-        }
-
-        // 2. No SQL joining message on parent_message_id outside ancestry.rs.
-        if lower.contains("parent_message_id") && (lower.contains("join message") || lower.contains("from message")) {
-            // Allow non-walk queries only if they don't resolve a channel's parent_message_id to a parent channel.
-            for (idx, line) in prod.lines().enumerate() {
-                let l = line.to_ascii_lowercase();
-                if l.contains("join message") && l.contains("parent_message_id") {
-                    violations.push(format!("{rel}:{}: SQL parent-walk join outside ancestry.rs", idx + 1));
-                }
-            }
-        }
-
-        // 3. No single-channel SELECT of parent_message_id inside a parent-walk query (outside project.rs's thread_parent link helper and perms.rs's create-only structural check).
-        for (idx, line) in prod.lines().enumerate() {
-            let l = line.to_ascii_lowercase();
-            if l.contains("select ")
-                && l.contains("parent_message_id")
-                && l.contains("from channel")
-                && l.contains("where")
-                && l.contains("id = ?1")
-                && rel != "project.rs"
-                && rel != "perms.rs"
-            {
-                violations
-                    .push(format!("{rel}:{}: direct channel parent_message_id lookup outside ancestry.rs", idx + 1));
-            }
-        }
-
-        // 4. No bare thread-parent message->channel lookup outside ancestry.rs.
-        if (lower.contains("select m.channel_id from message m join channel c") && lower.contains("c.space_id ="))
-            || lower.contains("select ch.name, ch.icon, ch.color, ch.avatar_blob\n")
-        {
-            violations.push(format!("{rel}: thread parent message->channel lookup outside ancestry.rs"));
-        }
+        violations.extend(scan_source(&rel, &full));
     }
 
     assert!(found_ancestry, "crates/chorus-server/src/ancestry.rs must exist as the single ancestry choke point");
@@ -143,6 +408,116 @@ fn no_second_ancestry_walk_outside_ancestry_module() {
         "Found ancestry walks outside crates/chorus-server/src/ancestry.rs:\n{}",
         violations.join("\n")
     );
+}
+
+/// The one file the guard allows a walk in (D-443: the allow-list names only the module).
+const ALLOWED: &str = "ancestry.rs";
+
+/// A planted second walk in the sync socket file, after a `#[cfg(test)]` module at its top (the
+/// real `app/sync.rs` opens with `#[cfg(test)] pub(crate) mod test_hooks`). Fixture text, not code.
+const PLANTED_SYNC: &str = r##"use crate::db::Db;
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    pub fn hook() {}
+}
+
+pub fn root_of(conn: &rusqlite::Connection, mut channel: String) -> rusqlite::Result<String> {
+    loop {
+        let parent: Option<String> = conn.query_row(
+            "SELECT p.channel_id
+               FROM channel c
+               JOIN message p
+                 ON p.id = c.parent_message_id
+              WHERE c.id = ?1",
+            [&channel],
+            |r| r.get(0),
+        )?;
+        match parent {
+            Some(p) => channel = p,
+            None => return Ok(channel),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() {}
+}
+"##;
+
+/// A planted second walk in the paged catch-up file, after a non-module `#[cfg(test)]` item (the
+/// real `app/paged.rs` has `#[cfg(test)] use std::io::Read;` near its top). Fixture text, not code.
+const PLANTED_PAGED: &str = r##"use std::collections::HashSet;
+#[cfg(test)]
+use std::io::Read;
+
+fn top(conn: &rusqlite::Connection, start: &str) -> rusqlite::Result<String> {
+    let mut cur = start.to_string();
+    let mut seen = HashSet::new();
+    while seen.insert(cur.clone()) {
+        let row: Option<(String, Option<String>)> = conn
+            .prepare_cached(
+                "SELECT kind, parent_message_id
+                 FROM channel
+                 WHERE id = ?1",
+            )?
+            .query_row([&cur], |r| Ok((r.get(0)?, r.get(1)?)))
+            .ok();
+        let Some((_, Some(parent))) = row else { break };
+        cur = conn.query_row("SELECT channel_id FROM message WHERE id = ?1", [&parent], |r| r.get(0))?;
+    }
+    Ok(cur)
+}
+"##;
+
+#[test]
+fn guard_catches_a_planted_walk_in_app_sync() {
+    let found = scan_source("app/sync.rs", PLANTED_SYNC);
+    assert!(
+        found.iter().any(|v| v.starts_with("app/sync.rs:11:") && v.contains("joins a thread's parent_message_id")),
+        "the multi-line SQL hop after a #[cfg(test)] module must be caught: {found:?}"
+    );
+    assert!(
+        found.iter().any(|v| v.starts_with("app/sync.rs:9:") && v.contains("a loop over thread parents")),
+        "the Rust loop around it must be caught: {found:?}"
+    );
+}
+
+#[test]
+fn guard_catches_a_planted_walk_in_app_paged() {
+    let found = scan_source("app/paged.rs", PLANTED_PAGED);
+    assert!(
+        found.iter().any(|v| v.starts_with("app/paged.rs:11:") && v.contains("parent_message_id read by id")),
+        "the per-hop lookup after a #[cfg(test)] use must be caught: {found:?}"
+    );
+    assert!(
+        found.iter().any(|v| v.starts_with("app/paged.rs:8:") && v.contains("a loop over thread parents")),
+        "the while loop must be caught: {found:?}"
+    );
+}
+
+/// Only inline `#[cfg(test)]` modules are skipped, and comments naming the parent link are not walks;
+/// a recursive function over the link is.
+#[test]
+fn guard_skips_only_test_modules() {
+    let inside_tests_only = "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn walk() { loop { let _ = \"SELECT parent_message_id FROM channel WHERE id = ?1\"; } }\n}\n";
+    assert!(scan_source("x.rs", inside_tests_only).is_empty(), "a walk inside a test module is a fixture");
+
+    let comment_only = "fn a() {\n    loop {\n        // the thread's parent_message_id is read by ancestry::walk\n        break;\n    }\n}\n";
+    assert!(scan_source("x.rs", comment_only).is_empty(), "a comment is not a walk");
+
+    let recursive = "fn up(c: &C, id: &str) -> String {\n    match c.parent_channel(id) { Some(p) => up(c, &p), None => id.into() }\n}\n";
+    let found = scan_source("x.rs", recursive);
+    assert!(found.iter().any(|v| v.contains("recursive function")), "{found:?}");
+
+    // braces inside a string, a raw string and a char must not end the test module early (the walk
+    // after them is still inside it); the walk after the module is caught
+    let braces_in_strings = "#[cfg(test)]\nmod tests {\n    const S: &str = \"}}}\";\n    const R: &str = r#\"}\"#;\n    const C: char = '}';\n    fn w() { loop { let _ = \"SELECT parent_message_id FROM channel WHERE id = ?1\"; } }\n}\nfn b() { while true { let _ = \"SELECT x FROM message m JOIN channel c ON m.id = c.parent_message_id\"; } }\n";
+    let found = scan_source("x.rs", braces_in_strings);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.iter().all(|v| v.starts_with("x.rs:8:")), "{found:?}");
 }
 
 /// D-442: threads nest at most 32 levels. Creating depth 32 succeeds; depth 33 is refused for both

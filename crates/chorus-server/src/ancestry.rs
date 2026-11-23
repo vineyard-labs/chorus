@@ -298,35 +298,57 @@ pub fn channel_space(conn: &Connection, channel_id: &str) -> rusqlite::Result<Op
     }
 }
 
-/// Direct 1-hop parent channel lookup for `identity_load::load` (`Chat.thread_parent_channel`).
-/// Per D-273, a soft-deleted parent message still resolves to its channel; only physical erasure
-/// yields `None`.
-pub fn direct_parent_channel(
-    conn: &Connection,
-    parent_message_id: &str,
-    space: &str,
-) -> rusqlite::Result<Option<String>> {
-    conn.prepare_cached(
-        "SELECT m.channel_id FROM message m JOIN channel c ON c.id = m.channel_id
-         WHERE m.id = ?1 AND c.space_id = ?2",
-    )?
-    .query_row(params![parent_message_id, space], |r| r.get::<_, Option<String>>(0))
-    .optional()
-    .map(Option::flatten)
-}
+/// The chats `identity_load::load` reads for an account (`?1`): every channel of a live space in
+/// its `scope_access`, as `(id, kind, space kind, member_ids, thread parent channel, archived,
+/// deleted)`. The thread parent channel is the ONE hop the core resolver takes per chat
+/// (`Chat.thread_parent_channel`): the parent message's channel when it is in the same space. Per
+/// D-273 a soft-deleted parent message still resolves; only physical erasure yields `NULL`.
+pub const ACCOUNT_CHATS: &str = "SELECT c.id, c.kind, s.kind, c.member_ids,
+        CASE WHEN c.kind = 'thread' THEN
+          (SELECT pm.channel_id FROM message pm JOIN channel pc ON pc.id = pm.channel_id
+            WHERE pm.id = c.parent_message_id AND pc.space_id = c.space_id)
+        END,
+        c.archived_at IS NOT NULL, c.deleted_at IS NOT NULL
+        FROM channel c JOIN space s ON s.id = c.space_id
+        WHERE s.deleted_at IS NULL
+          AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?1 AND sa.scope = 'space:' || s.id)
+        ORDER BY c.id";
 
 /// Display metadata fallback `(name, icon, color, avatar_blob)` for a thread's immediate parent channel.
 pub type ParentMeta = (Option<String>, Option<String>, Option<String>, Option<String>);
 
-/// Display metadata fallback (name, icon, color, avatar_blob) from a thread's immediate parent
-/// channel, for notification titles (`activity::load_channel_meta`).
-pub fn immediate_parent_meta(conn: &Connection, parent_message_id: &str) -> rusqlite::Result<Option<ParentMeta>> {
+/// Display metadata fallback (name, icon, color, avatar_blob) from the immediate parent channel of
+/// the thread `thread_id`, for notification titles (`activity::load_channel_meta`). `None` for a
+/// channel that is not a thread or whose parent message is gone.
+pub fn thread_parent_meta(conn: &Connection, thread_id: &str) -> rusqlite::Result<Option<ParentMeta>> {
     conn.prepare_cached(
         "SELECT ch.name, ch.icon, ch.color, ch.avatar_blob
-         FROM message msg JOIN channel ch ON ch.id = msg.channel_id WHERE msg.id = ?1",
+         FROM channel t JOIN message msg ON msg.id = t.parent_message_id JOIN channel ch ON ch.id = msg.channel_id
+         WHERE t.id = ?1 AND t.kind = 'thread'",
     )?
-    .query_row([parent_message_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+    .query_row([thread_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
     .optional()
+}
+
+/// The parent message id of the thread `channel_id` (`None` for a non-thread or unknown channel):
+/// the projector's reverse-link refresh (`project::refresh_thread_link`) reads it before and after
+/// a channel write. One hop, never a walk.
+pub fn thread_parent_id(conn: &Connection, channel_id: &str) -> rusqlite::Result<Option<String>> {
+    conn.prepare_cached("SELECT parent_message_id FROM channel WHERE id = ?1 AND kind = 'thread'")?
+        .query_row([channel_id], |r| r.get(0))
+        .optional()
+        .map(Option::flatten)
+}
+
+/// A channel's create-only structural fields `(space_id, kind, parent_message_id, special)`, for
+/// `perms::foreign_space`'s check that a repeated `channel.create` changes none of them.
+pub type Structural = (Option<String>, Option<String>, Option<String>, Option<String>);
+
+/// [`Structural`] for `channel_id`, or `None` when the channel is not projected.
+pub fn channel_structure(conn: &Connection, channel_id: &str) -> rusqlite::Result<Option<Structural>> {
+    conn.prepare_cached("SELECT space_id, kind, parent_message_id, special FROM channel WHERE id = ?1")?
+        .query_row([channel_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .optional()
 }
 
 /// Downward iterative traversal for `visibility::backfill_for_public_send`: collects descendant

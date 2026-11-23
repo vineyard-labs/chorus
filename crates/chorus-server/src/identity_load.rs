@@ -233,33 +233,8 @@ pub fn load(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Loaded>
                 None => Ok(Vec::new()),
                 Some(raw) => listed(&raw),
             };
-            let thread = row.get::<_, Option<String>>(4)?;
-            let parent = match (kind.as_deref(), thread) {
-                (Some("thread"), Some(message)) => parent_channel(conn, &message, row.get_ref(7)?.as_str()?)?,
-                _ => None,
-            };
-            chats.insert(
-                id.clone(),
-                Chat {
-                    id,
-                    kind: match kind.as_deref() {
-                        Some("thread") => ChannelKind::Thread,
-                        Some("member_dm") => ChannelKind::MemberDm,
-                        Some("text") | None => ChannelKind::Text,
-                        Some(_) => ChannelKind::Other,
-                    },
-                    space: match space.as_deref() {
-                        Some("dm") => SpaceKind::Dm,
-                        Some("shared") => SpaceKind::Shared,
-                        Some("internal") | None => SpaceKind::Internal,
-                        Some(_) => SpaceKind::Other,
-                    },
-                    listed,
-                    thread_parent_channel: parent,
-                    archived: row.get(5)?,
-                    deleted: row.get(6)?,
-                },
-            );
+            let chat = chat(id.clone(), kind, space, listed, row.get(4)?, row.get(5)?, row.get(6)?);
+            chats.insert(id, chat);
         }
     }
 
@@ -286,8 +261,36 @@ fn listed(raw: &str) -> Result<Vec<String>, Malformed> {
     Ok(ids)
 }
 
-fn parent_channel(conn: &Connection, message: &str, space: &str) -> anyhow::Result<Option<String>> {
-    Ok(crate::ancestry::direct_parent_channel(conn, message, space)?)
+/// One chat row of [`crate::ancestry::ACCOUNT_CHATS`] as the core resolver reads it; the thread
+/// parent channel (one hop) is resolved by that statement, inside the ancestry module (D-443).
+fn chat(
+    id: String,
+    kind: Option<String>,
+    space: Option<String>,
+    listed: Result<Vec<String>, Malformed>,
+    parent: Option<String>,
+    archived: bool,
+    deleted: bool,
+) -> Chat {
+    Chat {
+        id,
+        kind: match kind.as_deref() {
+            Some("thread") => ChannelKind::Thread,
+            Some("member_dm") => ChannelKind::MemberDm,
+            Some("text") | None => ChannelKind::Text,
+            Some(_) => ChannelKind::Other,
+        },
+        space: match space.as_deref() {
+            Some("dm") => SpaceKind::Dm,
+            Some("shared") => SpaceKind::Shared,
+            Some("internal") | None => SpaceKind::Internal,
+            Some(_) => SpaceKind::Other,
+        },
+        listed,
+        thread_parent_channel: parent,
+        archived,
+        deleted,
+    }
 }
 
 /// Stage 2's input: a configured account's current front system (refolded for a past time, as
@@ -364,13 +367,9 @@ const SHARED_WRITE_SPACE_OK: &str = "SELECT EXISTS (
       AND EXISTS (SELECT 1 FROM scope_access WHERE account_id = ?1 AND scope = 'space:' || ?2)
 )";
 
-/// The account's own spaces come from `scope_access` (primary key `(account_id, scope)`).
-const CHANNELS: &str = "SELECT c.id, c.kind, s.kind, c.member_ids, c.parent_message_id,
-        c.archived_at IS NOT NULL, c.deleted_at IS NOT NULL, c.space_id
-        FROM channel c JOIN space s ON s.id = c.space_id
-        WHERE s.deleted_at IS NULL
-          AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?1 AND sa.scope = 'space:' || s.id)
-        ORDER BY c.id";
+/// The account's own spaces come from `scope_access` (primary key `(account_id, scope)`); each
+/// thread's parent channel is one primary-key hop, resolved in the ancestry module (D-443).
+const CHANNELS: &str = crate::ancestry::ACCOUNT_CHATS;
 
 /// `fi_account_end` / `fi_account_time` cover these rows.
 const LEGACY_FRONT: &str = "SELECT subject_type, subject_id, level, is_primary FROM front_interval
