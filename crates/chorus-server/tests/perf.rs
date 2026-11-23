@@ -348,17 +348,35 @@ fn history_rule_budget() {
     }
 }
 
-/// A space with 10 member accounts and a thread chain `depth` levels deep under its root channel,
-/// with `msgs` messages (and their ops) at the leaf; returns the connection, the leaf channel and
-/// up to 500 of those ops for the timings.
+/// Which chat policy path a fan-out world's recipients take (`identity_load::chat_policy_after`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Shape {
+    /// A shared space, nobody with a `chat_exclude:` pref: every policy is answered from the walk.
+    Shared,
+    /// The same space, every account with an exclusion (on another channel): each recipient pays
+    /// one cold resolve.
+    SharedExcluding,
+    /// A DM space between two accounts: its one recipient pays one cold resolve.
+    Dm,
+}
+
+/// A space with 10 member accounts (2 for [`Shape::Dm`]) and a thread chain `depth` levels deep
+/// under its root channel, with `msgs` messages (and their ops) at the leaf; every account rings
+/// for every message at the leaf (`notify_channel: all`), so a fan-out notifies every recipient.
+/// Returns the connection, the leaf channel and up to 500 of those ops for the timings.
 fn chain_world(depth: usize, msgs: i64) -> (rusqlite::Connection, String, Vec<Op>) {
+    chain_world_shaped(depth, msgs, Shape::Shared)
+}
+
+fn chain_world_shaped(depth: usize, msgs: i64, shape: Shape) -> (rusqlite::Connection, String, Vec<Op>) {
     let mut c = db::open_memory().unwrap();
     db::migrate(&mut c).unwrap();
     let tx = c.transaction().unwrap();
-    tx.execute("INSERT INTO space(id,kind,owner_account_id,created_at) VALUES ('s','shared','a0',0)", []).unwrap();
+    let (kind, accounts) = if shape == Shape::Dm { ("dm", 2) } else { ("shared", 10) };
+    tx.execute("INSERT INTO space(id,kind,owner_account_id,created_at) VALUES ('s',?1,'a0',0)", [kind]).unwrap();
     tx.execute("INSERT INTO channel(id,space_id,kind,name,created_at) VALUES ('root','s','text','root',0)", [])
         .unwrap();
-    for i in 0..10 {
+    for i in 0..accounts {
         let acct = format!("a{i}");
         tx.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'system',0)", [&acct]).unwrap();
         tx.execute("INSERT INTO scope_access(account_id,scope) VALUES (?1,'space:s')", [&acct]).unwrap();
@@ -389,6 +407,21 @@ fn chain_world(depth: usize, msgs: i64) -> (rusqlite::Connection, String, Vec<Op
         .unwrap();
         leaf = th;
     }
+    for i in 0..accounts {
+        let acct = format!("a{i}");
+        tx.execute(
+            "INSERT INTO pref(account_id,device_id,key,value,hlc) VALUES (?1,'',?2,'\"all\"','1')",
+            [&acct, &format!("notify_channel:{leaf}")],
+        )
+        .unwrap();
+        if shape == Shape::SharedExcluding {
+            tx.execute(
+                "INSERT INTO pref(account_id,device_id,key,value,hlc) VALUES (?1,'','chat_exclude:elsewhere',?2,'1')",
+                [&acct, &json!([format!("mem{i}")]).to_string()],
+            )
+            .unwrap();
+        }
+    }
     let mut sample_ops = Vec::with_capacity(500);
     for i in 0..msgs {
         let id = format!("dm{i:06}");
@@ -418,34 +451,38 @@ fn chain_world(depth: usize, msgs: i64) -> (rusqlite::Connection, String, Vec<Op
     (c, leaf, sample_ops)
 }
 
-/// Milliseconds per op of `activity::on_op` over the first 200 sample ops (9 recipients each).
-fn fanout_ms_per_op(c: &rusqlite::Connection, ops: &[Op]) -> f64 {
+/// Milliseconds per op of `activity::on_op` over the first 200 sample ops, and how many
+/// notifications each queued (the world rings every recipient, so the queue runs for each).
+fn fanout_ms_per_op(c: &rusqlite::Connection, ops: &[Op]) -> (f64, f64) {
     // warm the statement cache first, as a running server has it
     for (idx, o) in ops.iter().skip(200).take(20).enumerate() {
         chorus_server::activity::on_op(c, o, 5_000 + idx as i64).unwrap();
     }
+    let queued = || -> i64 { c.query_row("SELECT count(*) FROM notification", [], |r| r.get(0)).unwrap() };
+    let before = queued();
     let t = Instant::now();
     for (idx, o) in ops.iter().take(200).enumerate() {
         chorus_server::activity::on_op(c, o, 10_000 + idx as i64).unwrap();
     }
-    t.elapsed().as_secs_f64() * 1000.0 / 200.0
+    let ms = t.elapsed().as_secs_f64() * 1000.0 / 200.0;
+    (ms, (queued() - before) as f64 / 200.0)
 }
 
 /// SPEC §9 "server op ingestion ≥ 2 000 ops/s sustained": 0.5 ms per op, amortised. Notification
 /// fan-out (`activity::on_op`) runs inside the ingest call, so it must fit in it on its own.
 const INGEST_MS_PER_OP: f64 = 1000.0 / 2000.0;
 
-/// D-442 32-deep nested thread chain budgets (SPEC §9, D3 r8, r9):
+/// D-442 32-deep nested thread chain budgets (SPEC §9, D3 r8, r9, r10):
 /// measures sync visibility filtering (`op_visible_to`, `messages::list`), digest computation
 /// (`digests::digest_in` cold & warm over 5,000 deep-thread ops), and notification fan-out
-/// (`activity::on_op` across 10 space members) at the maximum 32-level nesting depth, against a
-/// depth-0 control so the cost depth adds is visible apart from the per-recipient chat policy.
+/// (`activity::on_op` across 10 space members, every one of the 9 recipients ringing, so the
+/// queue runs and inserts for each) at the maximum 32-level nesting depth, against a depth-0
+/// control so the cost depth adds is visible apart from the per-recipient work.
 ///
-/// **Known gap (D3 r9, docs/NOTES.md "Notification fan-out at depth 32"):** the fan-out assertion
-/// fails today, and is kept strict on purpose. Each recipient still pays one cold identity resolve
-/// (`identity_load::chat_policy_after`), which grows with the chats on the chain; release runs on
-/// the owner's PC measure 1.43–1.77 ms/op at depth 32 against 0.43–0.54 ms/op flat. It closes with
-/// `identity_cache` (IDENTITY.md §3.3) or the ACCESS.md tables, not by loosening this line.
+/// This is the shared-space case: no recipient has a `chat_exclude:` pref, so every chat policy is
+/// answered from the op's one walk without a resolve (`identity_load::chat_policy_after`, D3 r10).
+/// A DM and recipients with exclusions still pay one cold resolve each: that is
+/// [`fanout_identity_cache_gap`], the named `identity_cache` gap.
 ///
 /// Run in release mode:
 /// `cargo test --release -p chorus-server --test perf deep_thread_chain_32_budgets -- --ignored --nocapture`
@@ -489,10 +526,11 @@ fn deep_thread_chain_32_budgets() {
     let warm_digest_ms = t.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(warm_d, cold_d);
 
-    // 3. Notification fan-out at depth 32 and, as a control, in a flat channel
-    let deep_fanout = fanout_ms_per_op(&c, &sample_ops);
+    // 3. Notification fan-out at depth 32 and, as a control, in a flat channel; everyone rings
+    let (deep_fanout, deep_rings) = fanout_ms_per_op(&c, &sample_ops);
     let (flat, _, flat_ops) = chain_world(0, 300);
-    let flat_fanout = fanout_ms_per_op(&flat, &flat_ops);
+    let (flat_fanout, flat_rings) = fanout_ms_per_op(&flat, &flat_ops);
+    assert_eq!((deep_rings, flat_rings), (9.0, 9.0), "every recipient is notified, so the queue runs for each");
 
     println!(
         "32-deep thread budgets ({msgs_at_depth} msgs, 10 members):\n  \
@@ -500,7 +538,7 @@ fn deep_thread_chain_32_budgets() {
          REST messages::list (100 rows): {page_ms:.2} ms (budget <= 150 ms)\n  \
          digest_in cold ({msgs_at_depth} ops): {cold_digest_ms:.2} ms (budget <= 10000 ms)\n  \
          digest_in warm: {warm_digest_ms:.3} ms\n  \
-         activity::on_op fan-out, 9 recipients: depth 32 {deep_fanout:.3} ms/op ({:.0} ops/s), \
+         activity::on_op fan-out, 9 recipients all notified: depth 32 {deep_fanout:.3} ms/op ({:.0} ops/s), \
          depth 0 {flat_fanout:.3} ms/op ({:.0} ops/s); budget <= {INGEST_MS_PER_OP} ms/op",
         vis_ms / 500.0,
         1000.0 / deep_fanout,
@@ -520,6 +558,50 @@ fn deep_thread_chain_32_budgets() {
     assert!(
         deep_fanout <= INGEST_MS_PER_OP,
         "SPEC §9 ingest (2 000 ops/s): notification fan-out {deep_fanout:.3} ms/op at depth 32 \
-         (depth 0: {flat_fanout:.3} ms/op); known gap until identity_cache, see docs/NOTES.md"
+         (depth 0: {flat_fanout:.3} ms/op), shared space, every recipient notified"
+    );
+    assert!(
+        flat_fanout <= INGEST_MS_PER_OP,
+        "SPEC §9 ingest (2 000 ops/s): notification fan-out {flat_fanout:.3} ms/op flat, every recipient notified"
+    );
+}
+
+/// The fan-out cases that still pay a cold identity resolve per recipient (SPEC §9 ingest budget,
+/// D3 r10): a DM (its one recipient) and a shared space whose 9 recipients each have a
+/// `chat_exclude:` pref, at depth 32 and flat, every recipient notified.
+///
+/// **Known gap (D3 r10, docs/NOTES.md "Notification fan-out: the identity_cache gap"):** kept
+/// strict on purpose; do not loosen it. The cost is per recipient × that account's identity data
+/// (`identity_load::load` reads all its prefs, members, groups, states and every chat of every
+/// space it is in), so a realistic account (§13's world: about 2 ms per cold resolve) costs far
+/// more than this bench's small one. It closes with `identity_cache` (IDENTITY.md §3.3) or the
+/// ACCESS.md tables. A deploy containing D3 waits on it until it passes or the owner accepts it.
+///
+/// `cargo test --release -p chorus-server --test perf fanout_identity_cache_gap -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn fanout_identity_cache_gap() {
+    let mut lines = Vec::new();
+    let mut over = Vec::new();
+    for shape in [Shape::Dm, Shape::SharedExcluding] {
+        for depth in [32usize, 0] {
+            let (c, _, ops) = chain_world_shaped(depth, 300, shape);
+            let (ms, rings) = fanout_ms_per_op(&c, &ops);
+            let recipients = if shape == Shape::Dm { 1.0 } else { 9.0 };
+            assert_eq!(rings, recipients, "{shape:?} depth {depth}: every recipient is notified");
+            lines.push(format!("{shape:?} depth {depth}: {ms:.3} ms/op ({:.0} ops/s), {rings} rings", 1000.0 / ms));
+            if ms > INGEST_MS_PER_OP {
+                over.push(format!("{shape:?} depth {depth} {ms:.3} ms/op"));
+            }
+        }
+    }
+    println!(
+        "fan-out with a cold resolve per recipient (budget <= {INGEST_MS_PER_OP} ms/op):\n  {}",
+        lines.join("\n  ")
+    );
+    assert!(
+        over.is_empty(),
+        "SPEC §9 ingest (2 000 ops/s): {}; the identity_cache gap, see docs/NOTES.md",
+        over.join(", ")
     );
 }
