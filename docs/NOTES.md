@@ -3261,3 +3261,42 @@ which `VACUUM` alone is 18.8 s, so the scrub is about 40% of a purge at this siz
 The purge already held the write lock for its rebuild; writes from a running server wait (or hit
 `busy_timeout`) during the scrub as they did during the rebuild. A reader holding old pages for longer
 than 30 s leaves `purge_scrub` set in `server_meta`; the next start scrubs before serving.
+
+### Round 2 and D1 round 7 (2026-11-23/24)
+
+- **The scrub built the database in RAM.** `db.rs`'s `pragmas` set `temp_store = MEMORY` on every
+  connection, so the `VACUUM`'s new-database copy lived in memory: at the seed that was a ~900 MB
+  temp database on top of the rebuild's 256 MB cache, and on the 955 MB VPS it is an OOM kill that
+  leaves `purge_scrub` set - which then stopped the server from starting, every restart (systemd
+  `Restart=always`). Measured on a copy of the 500k seed (943 MB, gate-profile binary, this PC):
+  a one-message purge end to end **82.7 s, peak RSS 688 MB**; the same database's scrub alone
+  (`purge_scrub` set, then `chorus-server migrate`) **15.4 s, peak RSS 275 MB**, with
+  `temp_store = FILE` and the temp directory in the data directory. The scrub restores the
+  connection's pragmas after itself; the temp directory is one process-global (SQLite), so scrubs
+  in one process take a mutex (tests run in parallel).
+- **`PRAGMA temp_store_directory` is still supported** by the bundled SQLite 3.53.2 (it is
+  deprecated, and the pragma fails with "not a writable directory" if the path it is *restored* to
+  no longer exists - restore it best-effort only).
+- **Do not trust `state = 'verified'` instead of hashing.** It looked like a cheap way to stop
+  re-hashing parked uploads, but the drop-order crash state (row kept, attribution gone, stale
+  destination, part present) is exactly a `verified` row whose part no longer matches; trusting it
+  promotes garbage as verified bytes (`a_drop_removes_the_attribution_before_it_unlinks` catches
+  it). The quota check before the hash is the safe saving.
+- **The purge's file phase needs the upload lock for every target kind**, not only account purges:
+  a Message or Op purge unlinks a shared destination too, and a rename landing between the check
+  and the unlink loses the file the uploader just promoted. The guard is taken after the commit
+  (the rebuild is inside the transaction) and released before the scrub.
+- **`still_needed` is `blobs::destination_may_go` now** (one answer for the purge, a dropped
+  upload, the orphan repair and the cleanup sweep), and `forget_promotion` is the one step that
+  deletes a rename record while keeping its destination tracked. Two source-scan tests fail if a
+  module outside `blobs.rs` re-derives either question.
+- **A D1-built database must be discarded at this merge.** Its 33 entries and this line's 35 have
+  the same prefix by number only; `migrate` now records `last_migration` and refuses a name this
+  binary does not know (a D1 name is one of those). Nothing else detects it.
+- **`PRAGMA temp_store` is per connection, `temp_store_directory` is not**: a second connection
+  that scrubs while the first is still in its VACUUM sees the other's directory.
+- **The tombstone keeps structure, not content.** `TOMBSTONE_KEYS` is the one list; the aside
+  check reads a purged parent's visibility from the tombstone when its row is gone, or erasing an
+  aside would make its whole thread public.
+- **`PRAGMA optimize`/`ANALYZE` fill `sqlite_stat4`** with sampled index keys (a handle, an emoji
+  name) that `VACUUM INTO` copies: the purge clears the statistics tables in its transaction.

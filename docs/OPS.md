@@ -132,19 +132,35 @@ chorus-server import-account --from <bundle.zip> [--handle NEW] [--check]   # on
                                         # times and files kept; any clash or damage refuses it all;
                                         # prints a one-time device invite. --check: report only
 chorus-server check                     # integrity_check, digests, orphan blobs, config
-chorus-server purge --message <id> | --op <id> | --account <id> [--yes]   # the only true erase (D-053): asks to
-                                        # confirm; erases every store data_locations.rs declares and
-                                        # rebuilds projections in one transaction (D-457), drops the
-                                        # authors' export bundles (D-458), deletes files nothing uses,
-                                        # rewrites the database file (VACUUM: ~20 s per GB), logs to
-                                        # data/purge.log; devices and old backups keep copies. Refuses
-                                        # a database that needs migrating: start the server once first
+chorus-server purge --message <id> | --op <id> | --account <id> [--yes] [--online]
+                                        # the only true erase (D-053): asks to confirm; erases every
+                                        # store data_locations.rs declares and rebuilds projections in
+                                        # one transaction (D-457), then finishes the files, the audit
+                                        # line and the scrub - recorded in the same commit, so a run
+                                        # that dies there is finished by the next purge or start
+                                        # (D-462). Drops the authors' export bundles (D-458). Logs to
+                                        # data/purge.log.
+                                        # Refuses while the server is running unless --online: writes
+                                        # stop for the whole purge, about a minute per GB of database
+                                        # (device pushes retry, web actions fail), so prefer a quiet
+                                        # time or stop the service. Needs free RAM and disk about the
+                                        # size of the database (a VACUUM copies it, on disk, into the
+                                        # data directory). Refuses a database that needs migrating:
+                                        # start the server once first.
                                         # --account removes a non-admin account (e.g. a test
-                                        # account) with everything it wrote; admins are refused
-                                        # an account purge takes data/.upload-purge.lock, which the
-                                        # server creates (0644, owned by the service). Run every
+                                        # account) with everything it wrote; admins are refused.
+                                        # An account purge takes data/.upload-purge.lock, which the
+                                        # server creates (0664, owned by the service). Run every
                                         # CLI subcommand on a service host as `sudo -u chorus
                                         # chorus-server ...` so files it creates stay the service's.
+                                        # What stays: devices that synced keep their copy; backup and
+                                        # pre-migration snapshots taken before the purge keep a copy
+                                        # until rotation removes them (the command lists how many);
+                                        # quotes and forwards of a purged message are other people's
+                                        # own messages (D-460); the webhook retry queue and socket
+                                        # buffers hold a copy for up to about 14 h; and a follower's
+                                        # front history about a purged member/state/front op goes
+                                        # (D-461).
 chorus-server seed --to <new dir>       # test data for the SPEC §9 budgets
 chorus-server reconcile-status          # after a restore: is the restore window open, which devices are back
 chorus-server reconcile-close           # close it once they all are (it closes by itself 7 days after)
@@ -155,12 +171,22 @@ chorus-server migrate                   # run pending schema migrations (also au
 ## 5. Backups (D-043)
 
 - Nightly at `backup.time`: a snapshot directory `backups/chorus-<stamp>-<rand>/` with
-  `chorus.db` (SQLite online backup) and `manifest.json` (database sha256, blob list); blobs are
-  immutable and copied once into `backups/blobs/` (D-064). `chorus-server restore --from <snapshot>
-  --into <new dir>` verifies checksums, integrity and a projection rebuild, then bumps the epoch.
-- Rotation per `keep_*`.
-- Before every migration: automatic backup, refuse to migrate if it fails.
-- `GET /admin/health` and Settings → Data show "Last backup: 04:00 today · 212 MB".
+  `chorus.db` (`VACUUM INTO`: rows and none of the source's free pages or WAL, D-457) and
+  `manifest.json` (database sha256, blob list); blobs are immutable and copied once into
+  `backups/blobs/` (D-064). A purge that commits while a snapshot is being taken bumps
+  `purge_generation`; the copy carries the value it was taken at, so the backup notices it is
+  stale and takes the snapshot once more instead of publishing one that keeps what the purge
+  erased. `chorus-server restore --from <snapshot> --into <new dir>` verifies checksums, integrity
+  and a projection rebuild, then bumps the epoch.
+- Rotation per `keep_*`. **Pre-migration snapshots** (`pre-migrate-<ms>.db`, taken before every
+  migration) are kept two-deep once a nightly snapshot on the current schema exists: they are a
+  rollback aid, not an archive. A purge never writes them, so a snapshot taken before it keeps a
+  copy of its target until rotation removes it; the purge command says how many predate it.
+- Before every migration: automatic backup, refuse to migrate if it fails. A database migrated by
+  another build (its `last_migration` name is not one of this binary's) is refused rather than
+  silently skipped.
+- `GET /admin/health` and Settings → Data show "Last backup: 04:00 today · 212 MB", and the purge
+  state (`purge.scrub_pending`, what work remains, the last failure).
 - Phone replica: the owner's Android holds the full account scope; after a restore, it
   reconciles anything newer than the backup (SYNC.md §7.3). While the restore window is open, an
   admin's *Your data* page shows "Restore in progress — N of M devices back" with a Close button

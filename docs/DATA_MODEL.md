@@ -75,7 +75,10 @@ Rules:
 
 - Ops are never updated except `status`. Never deleted except by an explicit purge from the
   server CLI only (`chorus-server purge`, `purge.rs`; logged to `data/purge.log`): it rewrites
-  the payloads of purged ops to `{"purged":true}` and keeps their ids, so plain digests retain
+  the payloads of purged ops to `{"purged":true}` plus the structural fields it must keep
+  (`data_locations::TOMBSTONE_KEYS`: `channel_id`, `reply_to`, `visibility`, `thread_id`,
+  `parent_message_id`, `space_id` - where the content was and who could see it, never text, names,
+  notes or attachment ids) and keeps their ids, so plain digests retain
   those ids. Filtered per-account digests can change when projections disappear; their cache is
   cleared with the purge. Core treats such an op as opaque (`op::is_purged`): stored, never projected, on the
   server and on every device that receives it. Apps cannot purge (D-053). Everything else that
