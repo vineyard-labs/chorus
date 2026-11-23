@@ -348,22 +348,12 @@ fn history_rule_budget() {
     }
 }
 
-/// D-442 32-deep nested thread chain budgets (SPEC §9, D3 r8):
-/// measures sync visibility filtering (`op_visible_to`, `messages::list`), digest computation
-/// (`digests::digest_in` cold & warm over 5,000 deep-thread ops), and notification fan-out
-/// (`activity::on_op` across 10 space members) at the maximum 32-level nesting depth.
-///
-/// Run in release mode:
-/// `cargo test --release -p chorus-server --test perf deep_thread_chain_32_budgets -- --ignored --nocapture`
-#[test]
-#[ignore]
-fn deep_thread_chain_32_budgets() {
-    use chorus_server::{activity, api_data::Principal, digests, messages, visibility};
-
-    let msgs_at_depth: i64 = std::env::var("CHORUS_PERF_DEEP_MSGS").ok().and_then(|s| s.parse().ok()).unwrap_or(5_000);
+/// A space with 10 member accounts and a thread chain `depth` levels deep under its root channel,
+/// with `msgs` messages (and their ops) at the leaf; returns the connection, the leaf channel and
+/// up to 500 of those ops for the timings.
+fn chain_world(depth: usize, msgs: i64) -> (rusqlite::Connection, String, Vec<Op>) {
     let mut c = db::open_memory().unwrap();
     db::migrate(&mut c).unwrap();
-
     let tx = c.transaction().unwrap();
     tx.execute("INSERT INTO space(id,kind,owner_account_id,created_at) VALUES ('s','shared','a0',0)", []).unwrap();
     tx.execute("INSERT INTO channel(id,space_id,kind,name,created_at) VALUES ('root','s','text','root',0)", [])
@@ -380,37 +370,34 @@ fn deep_thread_chain_32_budgets() {
         tx.execute("INSERT INTO member(id,account_id,name,created_at) VALUES (?1,?2,?1,0)", [format!("mem{i}"), acct])
             .unwrap();
     }
-
-    // Build a 32-deep nested thread chain: root -> t01 -> t02 -> ... -> t32
-    let mut prev_ch = "root".to_string();
-    for depth in 1..=32usize {
-        let pm = format!("p{depth:02}");
-        let th = format!("t{depth:02}");
+    // root -> t01 -> t02 -> ... -> t{depth}
+    let mut leaf = "root".to_string();
+    for level in 1..=depth {
+        let pm = format!("p{level:02}");
+        let th = format!("t{level:02}");
         tx.execute(
             "INSERT INTO message(id,channel_id,account_id,occurred_at,received_at,text,entities)
              VALUES (?1,?2,'a0',?3,?3,'parent','[]')",
-            rusqlite::params![pm, prev_ch, depth as i64],
+            rusqlite::params![pm, leaf, level as i64],
         )
         .unwrap();
         tx.execute(
             "INSERT INTO channel(id,space_id,kind,name,parent_message_id,created_at)
              VALUES (?1,'s','thread',?1,?2,?3)",
-            rusqlite::params![th, pm, depth as i64],
+            rusqlite::params![th, pm, level as i64],
         )
         .unwrap();
-        prev_ch = th;
+        leaf = th;
     }
-
-    // Populate `msgs_at_depth` messages + ops in `t32`
     let mut sample_ops = Vec::with_capacity(500);
-    for i in 0..msgs_at_depth {
+    for i in 0..msgs {
         let id = format!("dm{i:06}");
         let at = 100 + i;
-        let payload = json!({"channel_id": "t32", "authors": ["mem0"], "text": "deep msg", "entities": []});
+        let payload = json!({"channel_id": leaf, "authors": ["mem0"], "text": "deep msg", "entities": []});
         tx.execute(
             "INSERT INTO message(id,channel_id,account_id,occurred_at,received_at,text,entities)
-             VALUES (?1,'t32','a0',?2,?2,'deep msg','[]')",
-            rusqlite::params![id, at],
+             VALUES (?1,?2,'a0',?3,?3,'deep msg','[]')",
+            rusqlite::params![id, leaf, at],
         )
         .unwrap();
         tx.execute(
@@ -428,6 +415,42 @@ fn deep_thread_chain_32_budgets() {
         }
     }
     tx.commit().unwrap();
+    (c, leaf, sample_ops)
+}
+
+/// Milliseconds per op of `activity::on_op` over the first 200 sample ops (9 recipients each).
+fn fanout_ms_per_op(c: &rusqlite::Connection, ops: &[Op]) -> f64 {
+    // warm the statement cache first, as a running server has it
+    for (idx, o) in ops.iter().skip(200).take(20).enumerate() {
+        chorus_server::activity::on_op(c, o, 5_000 + idx as i64).unwrap();
+    }
+    let t = Instant::now();
+    for (idx, o) in ops.iter().take(200).enumerate() {
+        chorus_server::activity::on_op(c, o, 10_000 + idx as i64).unwrap();
+    }
+    t.elapsed().as_secs_f64() * 1000.0 / 200.0
+}
+
+/// SPEC §9 "server op ingestion ≥ 2 000 ops/s sustained": 0.5 ms per op, amortised. Notification
+/// fan-out (`activity::on_op`) runs inside the ingest call, so it must fit in it on its own.
+const INGEST_MS_PER_OP: f64 = 1000.0 / 2000.0;
+
+/// D-442 32-deep nested thread chain budgets (SPEC §9, D3 r8, r9):
+/// measures sync visibility filtering (`op_visible_to`, `messages::list`), digest computation
+/// (`digests::digest_in` cold & warm over 5,000 deep-thread ops), and notification fan-out
+/// (`activity::on_op` across 10 space members) at the maximum 32-level nesting depth, against a
+/// depth-0 control so the cost depth adds is visible apart from the per-recipient chat policy.
+///
+/// Run in release mode:
+/// `cargo test --release -p chorus-server --test perf deep_thread_chain_32_budgets -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn deep_thread_chain_32_budgets() {
+    use chorus_server::{api_data::Principal, digests, messages, visibility};
+
+    let msgs_at_depth: i64 = std::env::var("CHORUS_PERF_DEEP_MSGS").ok().and_then(|s| s.parse().ok()).unwrap_or(5_000);
+    let (c, leaf, sample_ops) = chain_world(32, msgs_at_depth);
+    assert_eq!(leaf, "t32");
 
     // 1. Sync visibility filtering at depth 32 (`op_visible_to` x 500) + REST page of 100
     let t = Instant::now();
@@ -460,13 +483,10 @@ fn deep_thread_chain_32_budgets() {
     let warm_digest_ms = t.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(warm_d, cold_d);
 
-    // 3. Notification fan-out at depth 32 (200 messages across 10 space members)
-    let t = Instant::now();
-    for (idx, o) in sample_ops.iter().take(200).enumerate() {
-        activity::on_op(&c, o, 10_000 + idx as i64).unwrap();
-    }
-    let fanout_ms = t.elapsed().as_secs_f64() * 1000.0;
-    let fanout_ops_per_s = 200.0 / (fanout_ms / 1000.0);
+    // 3. Notification fan-out at depth 32 and, as a control, in a flat channel
+    let deep_fanout = fanout_ms_per_op(&c, &sample_ops);
+    let (flat, _, flat_ops) = chain_world(0, 300);
+    let flat_fanout = fanout_ms_per_op(&flat, &flat_ops);
 
     println!(
         "32-deep thread budgets ({msgs_at_depth} msgs, 10 members):\n  \
@@ -474,9 +494,11 @@ fn deep_thread_chain_32_budgets() {
          REST messages::list (100 rows): {page_ms:.2} ms (budget <= 150 ms)\n  \
          digest_in cold ({msgs_at_depth} ops): {cold_digest_ms:.2} ms (budget <= 10000 ms)\n  \
          digest_in warm: {warm_digest_ms:.3} ms\n  \
-         activity::on_op fan-out (200 ops x 9 recipients): {fanout_ms:.2} ms ({:.3} ms/op, {fanout_ops_per_s:.0} ops/s)",
+         activity::on_op fan-out, 9 recipients: depth 32 {deep_fanout:.3} ms/op ({:.0} ops/s), \
+         depth 0 {flat_fanout:.3} ms/op ({:.0} ops/s); budget <= {INGEST_MS_PER_OP} ms/op",
         vis_ms / 500.0,
-        fanout_ms / 200.0,
+        1000.0 / deep_fanout,
+        1000.0 / flat_fanout,
     );
 
     assert!(page_ms <= 150.0, "SPEC §9: deep-thread page {page_ms:.1} ms exceeded 150 ms budget");
@@ -484,6 +506,14 @@ fn deep_thread_chain_32_budgets() {
         cold_digest_ms <= 10_000.0,
         "SPEC §9: deep-thread digest {cold_digest_ms:.1} ms exceeded 10 s reconnect budget"
     );
-    assert!(vis_ms <= 2_000.0, "SPEC §9: 500 deep-thread visibility checks {vis_ms:.1} ms exceeded 2 s");
-    assert!(fanout_ms <= 2_000.0, "SPEC §9: 200 deep-thread fan-outs {fanout_ms:.1} ms exceeded 2 s");
+    assert!(
+        vis_ms / 500.0 <= INGEST_MS_PER_OP,
+        "SPEC §9 ingest (2 000 ops/s): sync visibility {:.3} ms/op at depth 32",
+        vis_ms / 500.0
+    );
+    assert!(
+        deep_fanout <= INGEST_MS_PER_OP,
+        "SPEC §9 ingest (2 000 ops/s): notification fan-out {deep_fanout:.3} ms/op at depth 32 \
+         (depth 0: {flat_fanout:.3} ms/op)"
+    );
 }
