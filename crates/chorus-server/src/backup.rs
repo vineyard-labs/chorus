@@ -315,6 +315,16 @@ pub(crate) fn prepare_private_root(root: &Path) -> anyhow::Result<()> {
 /// Create one self-describing snapshot directory inside `to` (or configured `backup.dir`).
 /// The DB copy is made through SQLite's online backup API; blobs are copied by content hash.
 pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
+    create_with(cfg, to, |file| file.sync_all())
+}
+
+/// [`create`], with the call that makes a written blob durable replaceable: the test below injects a
+/// failure the way the restore test injects a directory-sync failure.
+fn create_with(
+    cfg: &Config,
+    to: Option<&Path>,
+    sync_file: impl Fn(&File) -> std::io::Result<()>,
+) -> anyhow::Result<PathBuf> {
     ensure!(cfg.db_path().is_file(), "the server database does not exist");
     let root = to.map(Path::to_path_buf).unwrap_or_else(|| cfg.backup_dir());
     prepare_private_root(&root)?;
@@ -337,19 +347,39 @@ pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
             let target = blob_path(&root.join("blobs"), &entry.hash)?;
             let (actual_hash, actual_size) = digest(&source)?;
             ensure!(actual_hash == entry.hash && actual_size == entry.size, "source blob mismatch");
-            if target.exists() {
-                let (existing_hash, existing_size) = digest(&target)?;
-                ensure!(existing_hash == entry.hash && existing_size == entry.size, "backup blob mismatch");
-            } else {
-                fs::create_dir_all(target.parent().unwrap())?;
-                let part = target.with_extension(format!("part-{:08x}", rand::random::<u32>()));
-                fs::copy(&source, &part)?;
-                let (copied_hash, copied_size) = digest(&part)?;
-                ensure!(copied_hash == entry.hash && copied_size == entry.size, "blob changed during backup");
-                fs::rename(part, &target)?;
+            // A pool entry with the right name and the wrong bytes is what a power loss (or an older
+            // build) leaves. Keep it aside for inspection and write the good copy: one bad entry must
+            // not fail every later backup, local and offsite (M1).
+            if target.exists()
+                && !matches!(digest(&target), Ok((hash, size)) if hash == entry.hash && size == entry.size)
+            {
+                let aside = target.with_extension(format!("bad-{:08x}", rand::random::<u32>()));
+                fs::rename(&target, &aside)?;
+            }
+            if !target.exists() {
                 let shard = target.parent().unwrap();
+                fs::create_dir_all(shard)?;
                 new_dirs.insert(shard.to_path_buf());
                 new_dirs.extend(shard.parent().map(Path::to_path_buf));
+                let part = target.with_extension(format!("part-{:08x}", rand::random::<u32>()));
+                // One pass writes, hashes and syncs, and the name exists only after the data is on
+                // disk (M1): a crash can leave a `part-` file, never a short blob under its hash that
+                // every later backup then reads and refuses.
+                let mut file = crate::private_fs::create_private_file(&part)?;
+                let copied = copy_hashed_with(&source, &mut file, &sync_file);
+                drop(file);
+                let (copied_hash, copied_size) = match copied {
+                    Ok(copied) => copied,
+                    Err(error) => {
+                        let _ = fs::remove_file(&part);
+                        return Err(error);
+                    }
+                };
+                if copied_hash != entry.hash || copied_size != entry.size {
+                    let _ = fs::remove_file(&part);
+                    anyhow::bail!("blob changed during backup");
+                }
+                fs::rename(&part, &target)?;
             }
             blobs.push(entry);
         }
@@ -592,8 +622,17 @@ fn check_inventory(database: &Path, blobs: &mut [BlobEntry]) -> anyhow::Result<(
 }
 
 /// Copy `source` into `target` (a handle this run created) and return the SHA-256 and length of
-/// the bytes written, so what is checked is exactly what is applied.
+/// the bytes written, so what is checked is exactly what is applied. The data is synced to disk
+/// before the caller publishes the name (M1).
 fn copy_hashed(source: &Path, target: &mut File) -> anyhow::Result<(String, u64)> {
+    copy_hashed_with(source, target, |file| file.sync_all())
+}
+
+fn copy_hashed_with(
+    source: &Path,
+    target: &mut File,
+    sync: impl Fn(&File) -> std::io::Result<()>,
+) -> anyhow::Result<(String, u64)> {
     let mut file = File::open(source).context("opening backup file")?;
     let mut hasher = Sha256::new();
     let mut size = 0u64;
@@ -607,7 +646,7 @@ fn copy_hashed(source: &Path, target: &mut File) -> anyhow::Result<(String, u64)
         target.write_all(&buf[..n])?;
         size += n as u64;
     }
-    target.sync_all()?;
+    sync(target)?;
     Ok((format!("{:x}", hasher.finalize()), size))
 }
 
@@ -1138,6 +1177,73 @@ mod tests {
             snapshot.content_bytes().unwrap(),
             fs::metadata(snapshot.database_path()).unwrap().len() + b"attachment".len() as u64
         );
+    }
+
+    /// M1 (R8-9): a pool entry whose name is right and whose bytes are wrong is what a power loss
+    /// leaves behind. It must be replaced (kept aside for inspection), not a permanent failure that
+    /// wedges every later backup, local and offsite.
+    #[test]
+    fn a_pool_entry_with_the_wrong_bytes_is_replaced_not_refused_for_ever() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::private_fs::Tree(target.join(format!("backup-bad-pool-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+        let (cfg, hash) = data_with_one_attachment(&root.0);
+        let pool = cfg.backup_dir().join("blobs");
+        let blob = blob_path(&pool, &hash).unwrap();
+        fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        fs::write(&blob, b"short").unwrap();
+
+        let snapshot = create(&cfg, None).unwrap();
+        assert_eq!(digest(&blob).unwrap(), (hash.clone(), b"attachment".len() as u64), "the good bytes are back");
+        let aside: Vec<PathBuf> = fs::read_dir(blob.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name().is_some_and(|name| {
+                    let name = name.to_string_lossy();
+                    name.starts_with(&hash) && name.contains(".bad-")
+                })
+            })
+            .collect();
+        assert_eq!(aside.len(), 1, "the bad entry is kept aside, not deleted: {aside:?}");
+        assert_eq!(fs::read(&aside[0]).unwrap(), b"short");
+        // The snapshot made under that condition restores.
+        let into = root.0.join("restored");
+        restore(&snapshot, &into).unwrap();
+        assert_eq!(restored_blob_count(&into).unwrap(), 1);
+    }
+
+    /// M1 (R8-9): a new pool blob's data is synced before its name is published. A sync failure
+    /// therefore leaves nothing at the final name (a crash at that moment leaves a `part-` file, which
+    /// no snapshot lists), and no snapshot is published either.
+    #[test]
+    fn a_blob_that_is_not_durable_is_never_published_under_its_name() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::private_fs::Tree(target.join(format!("backup-blob-sync-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+        let (cfg, hash) = data_with_one_attachment(&root.0);
+        let error = create_with(&cfg, None, |_| Err(std::io::Error::other("injected sync failure"))).unwrap_err();
+        assert_eq!(format!("{error:#}"), "injected sync failure");
+        let pool = cfg.backup_dir().join("blobs");
+        assert!(!blob_path(&pool, &hash).unwrap().exists(), "a blob whose data is not durable has no name");
+        let leftovers: Vec<PathBuf> = if pool.is_dir() { walk_files(&pool) } else { Vec::new() };
+        assert!(leftovers.is_empty(), "the failed copy leaves nothing in the pool: {leftovers:?}");
+        assert!(snapshots(&cfg.backup_dir()).unwrap().is_empty(), "and no snapshot is published");
+    }
+
+    /// Every file under `dir`, recursively (test helper).
+    fn walk_files(dir: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files.extend(walk_files(&path));
+            } else {
+                files.push(path);
+            }
+        }
+        files
     }
 
     /// The restored tree is a data directory: `chorus.db` and `blobs/` side by side.
