@@ -257,6 +257,21 @@ success. A failure never touches the local snapshot: the error is logged without
 failure time is recorded, and the next night tries again under a new key (a retry never replaces a
 completed object, so a receipt you already hold stays valid).
 
+**What the night proves storage holds (D-459).** Two checks, both a listing of one exact key: no
+download, no key, no new state.
+
+- **Now (a):** right after the provider answers the completion, the server lists the object it just
+  completed and requires its size to equal the ciphertext bytes it sent, *before* it writes the
+  receipt. A provider that acknowledged a completion it did not store, or stored short, makes that
+  night fail with no receipt. When the receipt list shows a gap, that is the first thing to suspect.
+- **About 35 days old (b):** after a good night, the server lists the newest receipt at least about
+  35 days old and records a failure if the object is missing or shorter than the receipt says. This
+  is what catches a lifecycle rule set to a few days by mistake, or a leaked key that deleted the
+  older objects: last night's object is always still there, so every monthly check would pass.
+  `GET /admin/health` then says `"last_failure": "an older offsite copy is missing or short"`.
+  Nothing is repaired or deleted: check a newer receipt, then fix the bucket's rule or credentials
+  and keep a copy of the older objects you still need.
+
 **Reading the result.** `GET /admin/health` has an `offsite` object: whether it is configured, the
 public recipient, `last_success_at` (the newest receipt's time), `last_upload` (its bytes and
 SHA-256), `last_failure_at`, and `receipts_readable`. `/metrics` (admin, `[server] metrics = true`)
@@ -287,6 +302,14 @@ it downloads is the one this server uploaded.
 ssh root@ns2-up-net-nz sudo -u chorus /opt/chorus/app/chorus-server --config /etc/chorus/chorus.toml offsite receipts | head -1
 chorus-server --config chorus.toml offsite check --identity offsite.key --work D:\chorus-check <paste the line>
 ```
+
+Then check one old receipt as well, because the newest object is the one a too-short lifecycle rule
+or a leaked key cannot have removed: the server's own nightly probe (D-459) does this, and your
+monthly pass should prove it downloads and restores too. Take the 35th newest receipt (about a month
+old) and paste it the same way; on Linux the receipts pipe is
+`... offsite receipts | sed -n 35p`. A missing object there means the bucket's expiry rule is too
+short; a failure after decryption means that older snapshot itself is broken, which is why the local
+snapshots are kept.
 
 `--work` is an existing directory with room for the backup twice; nothing is left in it. The check
 downloads the object (only while it keeps making progress: at least 32 KiB in any 60 s window, and

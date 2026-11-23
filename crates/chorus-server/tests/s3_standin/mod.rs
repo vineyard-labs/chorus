@@ -66,6 +66,9 @@ struct Inner {
     /// Escape keys and tokens in listing XML, as a standards-compliant provider does.
     escape_listing: AtomicBool,
     listing: Mutex<Listing>,
+    /// For the D-459 tests: report every listed key under this prefix at this size (a provider that
+    /// stored the object short), or hide it from the listing entirely (`None`).
+    listed_size: Mutex<Option<(String, Option<u64>)>>,
     echo_next_error: Mutex<Option<String>>,
     requests: AtomicUsize,
     refused: AtomicUsize,
@@ -105,6 +108,7 @@ impl StandIn {
             page_size: AtomicUsize::new(usize::MAX),
             escape_listing: AtomicBool::new(false),
             listing: Mutex::new(Listing::Normal),
+            listed_size: Mutex::new(None),
             echo_next_error: Mutex::new(None),
             requests: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
@@ -136,6 +140,12 @@ impl StandIn {
 
     pub fn requests(&self) -> usize {
         self.inner.requests.load(Ordering::Relaxed)
+    }
+
+    /// D-459: make the listing report every key under `prefix` at `size` (a provider that stored the
+    /// object short), or hide it from the listing when `None` - although the object is there to GET.
+    pub fn misreport_listed_size(&self, prefix: &str, size: Option<u64>) {
+        *self.inner.listed_size.lock().unwrap() = Some((prefix.to_string(), size));
     }
 
     pub fn refused(&self) -> usize {
@@ -455,9 +465,14 @@ async fn handle(
             let page = inner.page_size.load(Ordering::Relaxed).max(1);
             let escape_listing = inner.escape_listing.load(Ordering::Relaxed);
             let objects = inner.objects.lock().unwrap();
+            let misreport = inner.listed_size.lock().unwrap().clone();
             let mut names: Vec<&String> = objects
                 .keys()
-                .filter(|name| name.starts_with(&prefix) && (after.is_empty() || name.as_str() > after.as_str()))
+                .filter(|name| {
+                    name.starts_with(&prefix)
+                        && (after.is_empty() || name.as_str() > after.as_str())
+                        && !matches!(&misreport, Some((p, None)) if name.starts_with(p))
+                })
                 .collect();
             let more = names.len() > page;
             names.truncate(page);
@@ -468,9 +483,13 @@ async fn handle(
             for name in &names {
                 let meta = &objects[*name];
                 let key = if escape_listing { xml_escape(name) } else { (*name).clone() };
+                let size = match &misreport {
+                    Some((p, Some(size))) if name.starts_with(p) => *size,
+                    _ => meta.size,
+                };
                 xml.push_str(&format!(
-                    "<Contents><Key>{key}</Key><LastModified>{}</LastModified><Size>{}</Size></Contents>",
-                    meta.last_modified, meta.size
+                    "<Contents><Key>{key}</Key><LastModified>{}</LastModified><Size>{size}</Size></Contents>",
+                    meta.last_modified
                 ));
             }
             if more {

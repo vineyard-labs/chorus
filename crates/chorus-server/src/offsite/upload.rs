@@ -189,6 +189,15 @@ pub async fn upload(cfg: &Config, snapshot: &Path) -> anyhow::Result<Uploaded> {
         anyhow::bail!("the upload sent different bytes than it encrypted");
     }
     client.complete_multipart(&object, &upload_id, &etags).await?;
+    // D-459 (a): the completion answer is the provider's word; one listing of the exact key is the
+    // object. Confirm it is there at the size that was sent before the night can count as a success:
+    // a provider that acknowledged a completion it did not store, or stored short, fails here with no
+    // receipt instead of hiding behind a month of green nights.
+    match client.listed_size(&object).await? {
+        Some(size) if size == ciphertext_bytes => {}
+        Some(_) => anyhow::bail!("storage lists the completed object at a different size than was sent"),
+        None => anyhow::bail!("storage acknowledged the completion but does not list the object"),
+    }
     Ok(Uploaded {
         receipt: Receipt {
             object,
@@ -294,8 +303,8 @@ async fn record(
     .context("recording the offsite result")?
 }
 
-/// The nightly hook: upload one finished snapshot and record its receipt, then the result for
-/// `/metrics`. A failure leaves the local backup alone; the next night tries again.
+/// The nightly hook: upload one finished snapshot and record its receipt, then one old receipt is
+/// probed (D-459); a failure leaves the local backup alone and the next night tries again.
 pub async fn run_nightly(cfg: &Config, snapshot: &Path) {
     if !cfg.offsite.configured() {
         return;
@@ -327,6 +336,47 @@ pub async fn run_nightly(cfg: &Config, snapshot: &Path) {
         if record(cfg, move |conn| crate::offsite::record_failure(conn, started)).await.is_err() {
             tracing::error!("the offsite failure could not be recorded");
         }
+        return;
+    }
+    // D-459 (b): after a good night, ask storage for the newest receipt about 35 days old - a
+    // listing, so no download and no key. A lifecycle rule set too short, or a leaked key deleting
+    // the older objects, is otherwise invisible: last night's object is always still there. A
+    // failed upload already recorded its own reason, so this only runs after a success.
+    let probed = probe_old_copy(cfg, crate::now_ms()).await;
+    match probed {
+        Ok(None) => {}
+        Ok(Some(_)) => tracing::info!("the old offsite copy is still in storage at its recorded size"),
+        Err(_) => {
+            tracing::error!("an older offsite copy is missing or short");
+            if record(cfg, move |conn| crate::offsite::record_old_copy_failure(conn, crate::now_ms())).await.is_err() {
+                tracing::error!("the offsite failure could not be recorded");
+            }
+        }
+    }
+}
+
+/// How old the receipt a nightly probe looks at is: about five weeks, so the object is past the
+/// shortest sane lifecycle rule and the probe sees what the owner's monthly check would not (D-459).
+const PROBE_AFTER_MS: i64 = 35 * 86_400_000;
+
+/// Check the newest receipt at least [`PROBE_AFTER_MS`] old by listing its exact key, and return its
+/// object when there was one to check. A missing or short object is an error.
+async fn probe_old_copy(cfg: &Config, now: i64) -> anyhow::Result<Option<String>> {
+    let path = cfg.db_path();
+    let candidate = tokio::task::spawn_blocking(move || {
+        note_blocking_job();
+        let conn = crate::db::open(&path).map_err(|_| anyhow::anyhow!("the server database could not be opened"))?;
+        let receipts = crate::offsite::receipts(&conn)?;
+        Ok::<_, anyhow::Error>(receipts.into_iter().find(|receipt| now - receipt.uploaded_at_ms >= PROBE_AFTER_MS))
+    })
+    .await
+    .context("reading the offsite receipts")??;
+    let Some(receipt) = candidate else { return Ok(None) };
+    let client = S3::new(&cfg.offsite, credentials(&cfg.offsite).await?)?;
+    match client.listed_size(&receipt.object).await? {
+        Some(size) if size == receipt.bytes => Ok(Some(receipt.object)),
+        Some(_) => anyhow::bail!("an older offsite object is listed at a different size than its receipt"),
+        None => anyhow::bail!("an older offsite object is not in storage"),
     }
 }
 

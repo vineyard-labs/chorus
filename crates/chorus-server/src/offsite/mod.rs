@@ -86,9 +86,11 @@ impl Receipt {
     }
 }
 
-/// The `server_meta` keys: the receipts (newest first, JSON) and the last failed upload's time.
+/// The `server_meta` keys: the receipts (newest first, JSON), the last failed night's time and its
+/// kind (no content, D-459).
 const RECEIPTS: &str = "offsite_receipts";
 const LAST_FAILURE: &str = "offsite_last_failure_at";
+const LAST_FAILURE_KIND: &str = "offsite_last_failure_kind";
 /// About a year of nightly uploads; a bucket's lifecycle rule has usually expired older objects.
 pub const KEEP_RECEIPTS: usize = 400;
 
@@ -114,7 +116,17 @@ pub fn record_upload(conn: &Connection, receipt: &Receipt) -> anyhow::Result<()>
 }
 
 pub fn record_failure(conn: &Connection, at_ms: i64) -> anyhow::Result<()> {
-    db::set_meta(conn, LAST_FAILURE, &at_ms.to_string())
+    record_failure_kind(conn, at_ms, "upload")
+}
+
+/// D-459 (b): the recorded failure was an old object that is missing or short, not tonight's upload.
+pub fn record_old_copy_failure(conn: &Connection, at_ms: i64) -> anyhow::Result<()> {
+    record_failure_kind(conn, at_ms, "old_copy")
+}
+
+fn record_failure_kind(conn: &Connection, at_ms: i64, kind: &str) -> anyhow::Result<()> {
+    db::set_meta(conn, LAST_FAILURE, &at_ms.to_string())?;
+    db::set_meta(conn, LAST_FAILURE_KIND, kind)
 }
 
 /// The times `/admin/health` and `/metrics` report, from one place: the newest receipt's upload time
@@ -134,6 +146,7 @@ pub fn health(o: &crate::config::Offsite, conn: &Connection) -> serde_json::Valu
     let receipts = receipts(conn);
     let newest = receipts.as_ref().ok().and_then(|list| list.first());
     let (_, last_failure_at) = recorded_times(conn);
+    let last_failure_kind = db::meta(conn, LAST_FAILURE_KIND).ok().flatten();
     serde_json::json!({
         "configured": o.configured(),
         "recipient": if o.configured() { recipient } else { None },
@@ -141,7 +154,11 @@ pub fn health(o: &crate::config::Offsite, conn: &Connection) -> serde_json::Valu
         "part_bytes": o.part_size().min(MAX_BUFFERED),
         "last_success_at": newest.map(|receipt| receipt.uploaded_at_ms),
         "last_failure_at": last_failure_at,
-        "last_failure": last_failure_at.map(|_| "an offsite upload failed"),
+        // A fixed phrase per recorded kind, never a stored message (D-424: no untrusted text).
+        "last_failure": last_failure_at.map(|_| match last_failure_kind.as_deref() {
+            Some("old_copy") => "an older offsite copy is missing or short",
+            _ => "an offsite upload failed",
+        }),
         "last_upload": newest.map(|receipt| serde_json::json!({"bytes": receipt.bytes, "sha256": receipt.sha256})),
         "receipts_readable": receipts.is_ok(),
     })

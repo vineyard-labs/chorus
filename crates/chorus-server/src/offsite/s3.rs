@@ -536,6 +536,25 @@ impl S3 {
         .await
     }
 
+    /// The size storage reports for exactly `key`, from a listing, and `None` when no object has that
+    /// key: D-459's proof that a completion was really stored, without a download or the owner's key.
+    pub async fn listed_size(&self, key: &str) -> Result<Option<u64>, S3Error> {
+        let mut token: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            let (objects, next) = self.list_page(key, token.as_deref()).await?;
+            if let Some(object) = objects.iter().find(|object| object.key == key) {
+                return Ok(Some(object.size));
+            }
+            match self.advance(next, &mut seen, pages)? {
+                Some(next) => token = Some(next),
+                None => return Ok(None),
+            }
+        }
+    }
+
     /// One page of objects under `prefix`, and the token for the next page when there is one. A
     /// truncated page without a usable token is an error: treating it as the end silently loses
     /// objects (and a check or restore would then judge an incomplete listing).

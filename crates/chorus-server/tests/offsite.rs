@@ -1374,6 +1374,70 @@ async fn the_nightly_hook_records_a_receipt_that_reaches_health_and_metrics_with
 }
 
 #[tokio::test]
+async fn an_upload_storage_does_not_hold_at_the_sent_size_is_not_recorded() {
+    // D-459 (a): the completion answer is the provider's word; one listing of the exact key is the
+    // object. A provider that acknowledged a completion it stored short, or lost, fails that night
+    // instead of hiding behind a month of green nights.
+    let o = owner("listed-size").await;
+    o.stand.misreport_listed_size("chorus/", Some(1));
+    offsite::run_nightly(&o.cfg, &o.snapshot).await;
+    assert!(recorded(&o.cfg).is_empty(), "no receipt for an object storage lists at another size");
+    let conn = rusqlite::Connection::open(o.cfg.db_path()).unwrap();
+    let answer = health::snapshot_db(&conn, 0, &o.cfg.offsite).unwrap();
+    assert!(answer["offsite"]["last_failure_at"].as_i64().is_some(), "{answer}");
+    assert_eq!(answer["offsite"]["last_failure"], "an offsite upload failed");
+
+    // Acknowledge the completion, then do not list the object at all.
+    o.stand.misreport_listed_size("chorus/", None);
+    offsite::run_nightly(&o.cfg, &o.snapshot).await;
+    assert!(recorded(&o.cfg).is_empty(), "and none for an object storage does not list");
+    assert_eq!(o.stand.keys().len(), 2, "both attempts are in the bucket; neither got a receipt");
+}
+
+#[tokio::test]
+async fn an_old_receipt_whose_object_is_missing_or_short_is_a_recorded_failure() {
+    // D-459 (b): each night, the newest receipt at least 35 days old is checked by listing its exact
+    // key (no download, no key). It is the only automatic signal for a lifecycle rule set too short
+    // or a leaked key deleting the older objects (M2).
+    let o = owner("probe-old").await;
+    let now = chorus_server::now_ms();
+    let old = Receipt {
+        object: "chorus/server/2026-10-19-0ld0-0.age".into(),
+        bytes: 4096,
+        sha256: "b".repeat(64),
+        uploaded_at_ms: now - 36 * 86_400_000,
+    };
+    let conn = rusqlite::Connection::open(o.cfg.db_path()).unwrap();
+    offsite::record_upload(&conn, &old).unwrap();
+    // Tonight's upload lands; the old object the receipt names is not in the bucket (expired, or
+    // deleted with a leaked key).
+    offsite::run_nightly(&o.cfg, &o.snapshot).await;
+    assert_eq!(recorded(&o.cfg).len(), 2, "tonight's receipt is there and the old one is kept");
+    let answer = health::snapshot_db(&conn, 0, &o.cfg.offsite).unwrap();
+    assert!(answer["offsite"]["last_failure_at"].as_i64().is_some(), "{answer}");
+    assert_eq!(answer["offsite"]["last_failure"], "an older offsite copy is missing or short");
+    // The same recorded time reaches /metrics as the failure gauge.
+    let (success, failure) = offsite::recorded_times(&conn);
+    assert!(success.is_some() && failure.is_some());
+    let live =
+        metrics::Live { offsite_last_success_ms: success, offsite_last_failure_ms: failure, ..Default::default() };
+    assert!(
+        metrics::render(&live).contains(&format!("chorus_offsite_last_failure_timestamp {}", failure.unwrap() / 1000)),
+        "the failure gauge is the recorded time"
+    );
+
+    // The object present but listed short: the same failure, one night later.
+    let short = Receipt { uploaded_at_ms: now - 35 * 86_400_000, bytes: 4096, ..old.clone() };
+    o.stand.put_raw(&short.object, b"short");
+    let conn = rusqlite::Connection::open(o.cfg.db_path()).unwrap();
+    offsite::record_upload(&conn, &short).unwrap();
+    offsite::run_nightly(&o.cfg, &o.snapshot).await;
+    assert_eq!(recorded(&o.cfg).len(), 4, "both nights' receipts and both old ones are kept");
+    let answer = health::snapshot_db(&conn, 0, &o.cfg.offsite).unwrap();
+    assert_eq!(answer["offsite"]["last_failure"], "an older offsite copy is missing or short");
+}
+
+#[tokio::test]
 async fn a_retry_never_replaces_a_completed_object() {
     // Astra R8-6: the same snapshot uploaded again gets a key of its own, so the first completed
     // object and its receipt stay valid whatever happens to the second attempt.
