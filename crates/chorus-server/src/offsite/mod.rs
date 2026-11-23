@@ -105,8 +105,11 @@ pub fn receipts(conn: &Connection) -> anyhow::Result<Vec<Receipt>> {
 }
 
 /// Add a completed upload's receipt, in one transaction (a reader never sees half of it).
-pub fn record_upload(conn: &Connection, receipt: &Receipt) -> anyhow::Result<()> {
-    let tx = conn.unchecked_transaction()?;
+pub fn record_upload(conn: &mut Connection, receipt: &Receipt) -> anyhow::Result<()> {
+    // IMMEDIATE, not DEFERRED (L2): the transaction writes, and in WAL mode a commit by the server's
+    // writer between a deferred read and its upgrade returns SQLITE_BUSY_SNAPSHOT, which
+    // `busy_timeout` does not retry - the upload completed and its receipt would be lost.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut list = receipts(&tx)?;
     list.insert(0, receipt.clone());
     list.truncate(KEEP_RECEIPTS);
@@ -214,10 +217,10 @@ mod tests {
 
     #[test]
     fn receipts_are_kept_newest_first_and_bounded() {
-        let conn = migrated();
+        let mut conn = migrated();
         assert!(receipts(&conn).unwrap().is_empty());
         for n in 1..=(KEEP_RECEIPTS as u64 + 2) {
-            record_upload(&conn, &receipt(n)).unwrap();
+            record_upload(&mut conn, &receipt(n)).unwrap();
         }
         let list = receipts(&conn).unwrap();
         assert_eq!(list.len(), KEEP_RECEIPTS);
@@ -226,7 +229,7 @@ mod tests {
 
         db::set_meta(&conn, RECEIPTS, "{").unwrap();
         assert!(receipts(&conn).is_err(), "an unreadable value is an error, not an empty list");
-        assert!(record_upload(&conn, &receipt(1)).is_err(), "and is never silently replaced");
+        assert!(record_upload(&mut conn, &receipt(1)).is_err(), "and is never silently replaced");
         assert_eq!(db::meta(&conn, RECEIPTS).unwrap().as_deref(), Some("{"));
     }
 
@@ -238,11 +241,11 @@ mod tests {
         cfg.offsite.bucket = marker.into();
         cfg.offsite.prefix = marker.into();
         cfg.offsite.recipient = crypto::keygen().1;
-        let conn = migrated();
+        let mut conn = migrated();
         assert_eq!(health(&cfg.offsite, &conn)["last_success_at"], serde_json::Value::Null);
         let newest = Receipt { object: format!("{marker}/s/2026-11-22-a-7.age"), ..receipt(7) };
-        record_upload(&conn, &receipt(5)).unwrap();
-        record_upload(&conn, &newest).unwrap();
+        record_upload(&mut conn, &receipt(5)).unwrap();
+        record_upload(&mut conn, &newest).unwrap();
         record_failure(&conn, 9).unwrap();
         let health = health(&cfg.offsite, &conn);
         assert_eq!(health["last_success_at"], 7);

@@ -290,14 +290,15 @@ pub fn keygen(out: &Path) -> anyhow::Result<String> {
 /// disk before the upload counts as a success (Astra R8-9).
 async fn record(
     cfg: &Config,
-    write: impl FnOnce(&rusqlite::Connection) -> anyhow::Result<()> + Send + 'static,
+    write: impl FnOnce(&mut rusqlite::Connection) -> anyhow::Result<()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let path = cfg.db_path();
     tokio::task::spawn_blocking(move || {
         note_blocking_job();
-        let conn = crate::db::open(&path).map_err(|_| anyhow::anyhow!("the server database could not be opened"))?;
+        let mut conn =
+            crate::db::open(&path).map_err(|_| anyhow::anyhow!("the server database could not be opened"))?;
         conn.execute_batch("PRAGMA synchronous = FULL")?;
-        write(&conn)
+        write(&mut conn)
     })
     .await
     .context("recording the offsite result")?
