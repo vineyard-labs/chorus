@@ -70,12 +70,13 @@ pub struct Loaded {
 /// empty member lists.
 ///
 /// Most chats are answered without a resolve ([`chat_policy_after`]): a shared space for an
-/// account without a `chat_exclude:` pref. The rest (a DM, or an account with any exclusion row,
-/// even a cleared one on another space's channel) pay a cold load and resolve until
+/// account without a `chat_exclude:` row on this chain. The rest (a DM, or an account with an
+/// exclusion row on the chain, even a cleared one) pay a cold load and resolve until
 /// `identity_cache` (§3.3) exists: 3.7–3.8 ms on §13's world (`tests/identity_cost.rs`, release),
 /// against SPEC §9's 0.5 ms for a whole ingested op. A fan-out pays it once per such recipient of a
-/// message, notified or not (the worst case is that cost × those recipients); the delivery worker
-/// once per chat notification it delivers; a write once when it needs the speaker rule.
+/// message (outside a DM only for recipients it notifies; the worst case is that cost × those
+/// recipients); the delivery worker once per chat notification it delivers; a write once when it
+/// needs the speaker rule.
 pub fn chat_policy(conn: &Connection, account: &str, at: i64, channel: &str) -> anyhow::Result<access::ChatPolicy> {
     chat_policy_after(conn, account, at, channel, &crate::ancestry::walk(conn, channel)?)
 }
@@ -84,16 +85,19 @@ pub fn chat_policy(conn: &Connection, account: &str, at: i64, channel: &str) -> 
 /// judges every recipient's policy against the same outcome (D3 r9).
 ///
 /// A chain that does not reach its root is closed. In a shared (or any non-DM, non-internal)
-/// space, an account without a `chat_exclude:` pref is answered from the walk and one primary-key
-/// read of the space, without loading or resolving anything (D3 r10; it was the write path's own
-/// shortcut, now the one copy). That answer is exactly the full resolve's
+/// space, an account without a `chat_exclude:` row on one of the walk's hops is answered from the
+/// walk, one primary-key read of the space and one range read of its `chat_exclude:` rows,
+/// without loading or resolving anything (D3 r10; it was the
+/// write path's own shortcut, now the one copy; since the D3 merge exclusions off the chain no
+/// longer turn it off). That answer is exactly the full resolve's
 /// (`fanout_agreement::the_chat_policy_shortcut_equals_the_full_resolve` checks it on generated
 /// worlds), because there stage 4 reads nothing the resolve computes:
 ///
 /// - D-098's speaker limit and kept set exist only in a DM space (`limits` needs a DM or internal
 ///   space, `speaker_limited` a DM), so `Kept::Members` and `Speakers::Members` cannot arise.
-/// - With no `chat_exclude:` row the loader's exclusion map is empty, so no exclusion hides the
-///   chat or narrows its speakers (`Speakers::Except`, the malformed nested thread rule).
+/// - With no `chat_exclude:` row on the chain, the exclusion map has no key stage 4 reads here
+///   (it reads only the channel's and its thread parents' keys, the walk's hops), so no exclusion
+///   hides the chat or narrows its speakers (`Speakers::Except`, the malformed nested thread rule).
 /// - A malformed `member_ids` is ignored in a shared space on the server (`Membership::Server`),
 ///   and a walked chain stays in one space, so no hop is indeterminate for it.
 /// - What is left is whether the chat could be read at all: a hop archived or deleted, the space
@@ -137,7 +141,7 @@ fn policy(
     // a space that is not projected has no chats to load: the full resolve finds none either
     let Some((kind, readable)) = space else { return Ok(CLOSED) };
     let shared = !matches!(kind.as_deref(), None | Some("internal" | "dm"));
-    if shared && !has_exclusions(conn, account)? {
+    if shared && !excluded_on_chain(conn, account, hops)? {
         let open = readable && !hops.iter().any(|h| h.channel.archived || h.channel.deleted);
         return Ok(if open {
             access::ChatPolicy { kept: access::Kept::Open, speakers: access::Speakers::Open }
@@ -170,11 +174,23 @@ pub fn loads_on_this_thread() -> u64 {
     LOADS.with(std::cell::Cell::get)
 }
 
-/// Whether `account` has any `chat_exclude:` pref (cleared ones included: a row with a null value
-/// still counts, which only makes a caller resolve when it need not). One range read of `pref`'s
-/// primary key; the exact keys the loader turns into `Config.prefs.chat_exclude`.
-fn has_exclusions(conn: &Connection, account: &str) -> anyhow::Result<bool> {
-    Ok(conn.prepare_cached(HAS_EXCLUSIONS)?.query_row(params![account], |r| r.get(0))?)
+/// Whether `account` has a `chat_exclude:` row (cleared ones included: a row with a null value
+/// still counts, which only makes a caller resolve when it need not) on one of a `Root` walk's
+/// hops. Stage 4 reads `chat_exclude:<ch>` only for the channel and its thread parent channels,
+/// which for a `Root` walk are exactly its hops, so a row anywhere else changes no answer here
+/// (D3 merge, review finding 4b; before, any row of the account turned the shortcut off). One range
+/// read of `pref`'s primary key, over the exact keys the loader turns into
+/// `Config.prefs.chat_exclude` (an account has few), matched against the hops in memory.
+fn excluded_on_chain(conn: &Connection, account: &str, hops: &[crate::ancestry::ChainStep]) -> anyhow::Result<bool> {
+    let mut st = conn.prepare_cached(EXCLUDED_CHANNELS)?;
+    let mut rows = st.query(params![account])?;
+    while let Some(row) = rows.next()? {
+        let channel = row.get_ref(0)?.as_str()?;
+        if hops.iter().any(|h| h.channel.id == channel) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Build the resolver's inputs for `account` at `at` from today's tables. Read-only.
@@ -415,10 +431,11 @@ const STATES: &str = "SELECT id, deleted_at IS NOT NULL FROM custom_state WHERE 
 /// Keyed `(account_id, device_id, key)`: one account's own preferences.
 const PREFS: &str = "SELECT key, value, hlc FROM pref WHERE account_id = ?1 AND device_id = '' ORDER BY key";
 
-/// The same rows as `PREFS`'s `chat_exclude:` keys: `':'` is followed by `';'` in byte order, so the
-/// range is exactly the prefix, served by the primary key `(account_id, device_id, key)`.
-const HAS_EXCLUSIONS: &str = "SELECT EXISTS (SELECT 1 FROM pref WHERE account_id = ?1 AND device_id = ''
-        AND key >= 'chat_exclude:' AND key < 'chat_exclude;')";
+/// The channels of `PREFS`'s `chat_exclude:` keys (the key after its 13-character prefix): `':'` is
+/// followed by `';'` in byte order, so the range is exactly the prefix, served by the primary key
+/// `(account_id, device_id, key)`.
+const EXCLUDED_CHANNELS: &str = "SELECT substr(key, 14) FROM pref WHERE account_id = ?1 AND device_id = ''
+        AND key >= 'chat_exclude:' AND key < 'chat_exclude;'";
 
 /// A walked chain's space for [`chat_policy_after`]: its kind, and whether the loader would load
 /// its chats for `?1` (live, and in the account's `scope_access`, as [`CHANNELS`] reads them).
@@ -449,7 +466,7 @@ pub const STATEMENTS: &[(&str, &str)] = &[
     ("group members", GROUP_MEMBERS),
     ("states", STATES),
     ("prefs", PREFS),
-    ("has exclusions", HAS_EXCLUSIONS),
+    ("excluded channels", EXCLUDED_CHANNELS),
     ("space for policy", SPACE_FOR_POLICY),
     ("channels", CHANNELS),
     ("legacy front", LEGACY_FRONT),

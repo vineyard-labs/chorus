@@ -7,7 +7,8 @@
 //! - core's policy entry points: `server_chat_policy`, `may_speak`, `chat_at`, and `access::chat`
 //!   (by path, by `use` list, by alias, or through a glob import of `identity::access`);
 //! - the loader and the reference path: `identity_load::load`, `identity_load::resolved`;
-//! - the shortcut's own pieces: `has_exclusions`, `HAS_EXCLUSIONS`, `resolve_policy`;
+//! - the shortcut's own pieces (and round nine's): `excluded_on_chain`, `EXCLUDED_CHANNELS`,
+//!   `has_exclusions`, `HAS_EXCLUSIONS`, `resolve_policy`;
 //! - any string literal containing `chat_exclude` (reading the exclusion prefs).
 //!
 //! Comments and inline `#[cfg(test)] mod` blocks are not scanned. A planted copy of round nine's
@@ -23,13 +24,21 @@ use common::source_scan::{collect_rs_files, is_ident, keyword_at, lex, skip_ws, 
 const ALLOWED: &str = "identity_load.rs";
 
 /// Identifiers that only the chat-policy module may name.
-const BANNED_IDENTS: &[&str] =
-    &["server_chat_policy", "may_speak", "chat_at", "has_exclusions", "HAS_EXCLUSIONS", "resolve_policy"];
+const BANNED_IDENTS: &[&str] = &[
+    "server_chat_policy",
+    "may_speak",
+    "chat_at",
+    "has_exclusions",
+    "HAS_EXCLUSIONS",
+    "excluded_on_chain",
+    "EXCLUDED_CHANNELS",
+    "resolve_policy",
+];
 
 /// `module::item` paths (and `use module::{…}` lists) the chat-policy module alone may use.
 const BANNED_PATHS: &[(&str, &[&str])] = &[
     ("access", &["chat", "chat_at", "may_speak", "server_chat_policy", "*"]),
-    ("identity_load", &["load", "resolved", "has_exclusions", "resolve_policy", "*"]),
+    ("identity_load", &["load", "resolved", "has_exclusions", "excluded_on_chain", "resolve_policy", "*"]),
 ];
 
 /// The items named right after `module::` at `at` (one item, or each item of a `{…}` list; `*` for

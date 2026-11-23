@@ -419,8 +419,8 @@ fn fanout_cost(w: &World, o: &Op) -> (u64, usize) {
 }
 
 /// D3 r10 (r9 Opus 1): a fan-out pays at most one cold resolve per recipient, and none at all for
-/// one in a shared space without a `chat_exclude:` pref (the chain walk and one `pref` read
-/// answer it exactly, `identity_load::chat_policy_after`). Every recipient rings, so the queue runs
+/// one in a shared space without a `chat_exclude:` row on the chain (the chain walk and one `pref`
+/// read answer it exactly, `identity_load::chat_policy_after`), nor for one it does not notify. Every recipient rings, so the queue runs
 /// for each of them: before, `queue` resolved each one a second time.
 #[test]
 fn on_op_resolves_at_most_once_per_recipient() {
@@ -445,11 +445,19 @@ fn on_op_resolves_at_most_once_per_recipient() {
     let o = try_say(&mut w, &alice, &space, &thread, &members[0], json!({})).unwrap();
     assert_eq!(fanout_cost(&w, &o), (0, 3), "thread in a shared room: no resolve");
 
-    // one recipient with an exclusion (elsewhere) resolves once, the others still not at all
+    // an exclusion elsewhere changes nothing here (D3 merge, review finding 4b); one on this chain
+    // makes that one recipient resolve once, the others still not at all
     let elsewhere = w.id();
     w.pref(&others[0], &format!("chat_exclude:{elsewhere}"), json!([members[1]]));
     let o = try_say(&mut w, &alice, &space, &room, &members[0], json!({})).unwrap();
-    assert_eq!(fanout_cost(&w, &o), (1, 3), "one account with an exclusion: one resolve");
+    assert_eq!(fanout_cost(&w, &o), (0, 3), "one account with an exclusion elsewhere: no resolve");
+    w.pref(&others[0], &format!("chat_exclude:{room}"), json!([members[1]]));
+    let o = try_say(&mut w, &alice, &space, &room, &members[0], json!({})).unwrap();
+    assert_eq!(fanout_cost(&w, &o), (1, 3), "one account with an exclusion on this chain: one resolve");
+    // a recipient that is not notified needs no policy (review finding 4a)
+    w.pref(&others[0], &format!("notify_channel:{room}"), json!("mentions"));
+    let o = try_say(&mut w, &alice, &space, &room, &members[0], json!({})).unwrap();
+    assert_eq!(fanout_cost(&w, &o), (0, 2), "the excluding account, not notified: no resolve");
 
     // a DM: its one recipient resolves once, not twice
     let dm = w.space(&alice, "dm", "dm");
@@ -465,8 +473,9 @@ fn on_op_resolves_at_most_once_per_recipient() {
 
 /// Every account's chat policy in every channel through `identity_load::chat_policy` (with its
 /// no-resolve shortcut) and through the full resolve; they must be equal. Counts which way each
-/// answer went: `(answered without a resolve, resolved)`.
-fn compare_policies(b: &Built, seed: u64, stage: &str, counts: &mut (usize, usize)) {
+/// answer went: `(answered without a resolve, resolved, answered without a resolve for an account
+/// that has `chat_exclude:` rows, none of them on the chain)`.
+fn compare_policies(b: &Built, seed: u64, stage: &str, counts: &mut (usize, usize, usize)) {
     use chorus_server::identity_load;
     let at = common::identity::NOW + 1_000_000_000;
     let mut st = b.w.c.prepare("SELECT id FROM channel ORDER BY id").unwrap();
@@ -480,6 +489,12 @@ fn compare_policies(b: &Built, seed: u64, stage: &str, counts: &mut (usize, usiz
             assert_eq!(fast, full, "seed {seed}, {stage}: {a} in {ch} ({loads} loads)");
             if loads == 0 {
                 counts.0 += 1;
+                counts.2 += usize::from(
+                    b.w.count(
+                        "SELECT count(*) FROM pref WHERE account_id = ?1 AND key LIKE 'chat_exclude:%'",
+                        &[a as &dyn rusqlite::ToSql],
+                    ) > 0,
+                );
             } else {
                 counts.1 += 1;
             }
@@ -488,14 +503,16 @@ fn compare_policies(b: &Built, seed: u64, stage: &str, counts: &mut (usize, usiz
 }
 
 /// D3 r10 (r9 Opus 1): `identity_load::chat_policy`'s shortcut (a shared space, an account
-/// without a `chat_exclude:` pref: no load, no resolve) gives exactly the full stage 4 answer, for
+/// without a `chat_exclude:` row on the chain: no load, no resolve) gives exactly the full stage 4 answer, for
 /// every account and channel of the generated worlds (shared chains up to and past the cap, asides,
 /// late joiners, a DM with a kept chat and a thread), then again with fronting members,
-/// subsystems and exclusions (set and cleared), and again as the chains break: an archived or
-/// deleted channel, an erased parent message, a malformed list, a lost scope, a deleted space.
+/// subsystems and exclusions (set and cleared), with exclusions on a thread chain against ones off
+/// it (the D3 merge: only exclusions on the chain turn the shortcut off, review finding 4b), and
+/// again as the chains break: an archived or deleted channel, an erased parent message, a
+/// malformed list, a lost scope, a deleted space.
 #[test]
 fn the_chat_policy_shortcut_equals_the_full_resolve() {
-    let mut counts = (0usize, 0usize);
+    let mut counts = (0usize, 0usize, 0usize);
     for seed in 1..=24u64 {
         let mut b = build(seed);
         let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1);
@@ -533,6 +550,29 @@ fn the_chat_policy_shortcut_equals_the_full_resolve() {
             b.w.pref(&a, &format!("chat_exclude:{ch}"), json!(null));
         }
         compare_policies(&b, seed, "an exclusion cleared", &mut counts);
+        // exclusions on a thread chain (the thread itself, or the channel its parent message is in)
+        // against ones off it: each is on the chain for that thread and its descendants and off
+        // it for every other channel
+        let mut st =
+            b.w.c
+                .prepare(
+                    "SELECT t.id, m.channel_id FROM channel t JOIN message m ON m.id = t.parent_message_id
+                 WHERE t.kind = 'thread' ORDER BY t.id",
+                )
+                .unwrap();
+        let threads: Vec<(String, String)> =
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();
+        drop(st);
+        if !threads.is_empty() {
+            for i in 0..b.accounts.len() {
+                if rng.chance(60) {
+                    let (thread, parent_channel) = threads[rng.below(threads.len() as u64) as usize].clone();
+                    let on = if rng.chance(50) { thread } else { parent_channel };
+                    b.w.pref(&b.accounts[i].clone(), &format!("chat_exclude:{on}"), json!([b.members[i].clone()]));
+                }
+            }
+            compare_policies(&b, seed, "exclusions on a thread chain", &mut counts);
+        }
 
         // break the chains, one way at a time (straight in the tables: a projection may hold
         // states the ops of today would refuse)
@@ -569,4 +609,71 @@ fn the_chat_policy_shortcut_equals_the_full_resolve() {
     // both ways must actually be taken, many times
     assert!(counts.0 > 2_000, "only {} answers took the shortcut", counts.0);
     assert!(counts.1 > 1_000, "only {} answers resolved", counts.1);
+    // the D3 merge's narrowing (only exclusions on the chain count) is taken, many times
+    assert!(counts.2 > 500, "only {} shortcut answers for accounts with exclusions elsewhere", counts.2);
+}
+
+/// D3 merge (review finding 4a): outside a DM, `activity::on_op` works out the chat policy only
+/// for the accounts it would notify, because there the policy can only take an account out
+/// (`Kept::Members` needs a DM space). Over the generated worlds, with about half the accounts
+/// quiet (no ring preference, so only a mention reaches them) and most accounts excluding one of
+/// their members on the shared space's root channels (so on its ops' chains, where an exclusion
+/// costs a resolve), every op queues exactly what it queued when every recipient was judged, and
+/// skipping saves resolves.
+#[test]
+fn judging_only_notified_recipients_queues_the_same() {
+    use chorus_server::identity_load::loads_on_this_thread;
+    let rows = |w: &World, o: &Op| -> BTreeSet<(String, String, String)> {
+        let mut st =
+            w.c.prepare("SELECT recipient_account_id, kind, payload FROM notification WHERE source_op_id = ?1")
+                .unwrap();
+        st.query_map([&o.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    let (mut compared, mut queued, mut saved) = (0usize, 0usize, 0u64);
+    for seed in 1..=24u64 {
+        let mut b = build(seed);
+        let mut rng = Rng(seed.wrapping_mul(0x5851_f42d_4c95_7f2d) | 1);
+        let roots: Vec<String> = {
+            let mut st =
+                b.w.c
+                    .prepare("SELECT id FROM channel WHERE kind <> 'thread' AND 'space:' || space_id = ?1 ORDER BY id")
+                    .unwrap();
+            st.query_map([&b.scopes[0]], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+        };
+        for i in 0..b.accounts.len() {
+            let a = b.accounts[i].clone();
+            if rng.chance(50) {
+                b.w.c.execute("DELETE FROM pref WHERE account_id = ?1 AND key LIKE 'notify_channel:%'", [&a]).unwrap();
+            }
+            if rng.chance(60) {
+                for ch in &roots {
+                    b.w.pref(&a, &format!("chat_exclude:{ch}"), json!([b.members[i].clone()]));
+                }
+            }
+        }
+        for o in &b.ops {
+            let run = |every: bool| {
+                b.w.c.execute("DELETE FROM notification WHERE source_op_id = ?1", [&o.id]).unwrap();
+                activity::judge_every_recipient_on_this_thread(every);
+                let before = loads_on_this_thread();
+                activity::on_op(&b.w.c, o, o.time()).unwrap();
+                activity::judge_every_recipient_on_this_thread(false);
+                (rows(&b.w, o), loads_on_this_thread() - before)
+            };
+            let (every, every_loads) = run(true);
+            let (notified, notified_loads) = run(false);
+            assert_eq!(
+                notified, every,
+                "seed {seed}: op {} queued differently when quiet recipients were skipped",
+                o.id
+            );
+            assert!(notified_loads <= every_loads, "seed {seed}: op {} resolved more", o.id);
+            compared += 1;
+            queued += notified.len();
+            saved += every_loads - notified_loads;
+        }
+    }
+    assert!(compared > 300, "only {compared} ops compared");
+    assert!(queued > 300, "only {queued} notifications queued");
+    assert!(saved > 100, "skipping quiet recipients saved only {saved} resolves");
 }

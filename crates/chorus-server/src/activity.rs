@@ -419,6 +419,12 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
         if level == "all" && !why.contains_key(a) && !is_dm && kind_wanted(conn, a, "message")? {
             why.insert(a.clone(), "message");
         }
+        // Outside a DM the policy can only take an account out of `why` (`Kept::Members` needs a DM
+        // space, D-098), so one that will not be notified needs none worked out (D3 merge, review
+        // finding 4a; `fanout_agreement::judging_only_notified_recipients_queues_the_same`).
+        if !is_dm && !why.contains_key(a) && !JUDGE_EVERY_RECIPIENT.with(std::cell::Cell::get) {
+            continue;
+        }
         // a private chat kept to some of their members (D-098) pings under those members' DM
         // rule (default: only while one of them fronts), whatever else it would have been. A closed
         // or indeterminate chat, or one an exclusion hides while the excluded member is here (§5.7,
@@ -447,6 +453,18 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
         }
     }
     queue(conn, o, why, &meta, &mut chains, policies, now)
+}
+
+thread_local! {
+    static JUDGE_EVERY_RECIPIENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests only: make `on_op` on this thread work out every recipient's chat policy, notified or not,
+/// as it did before the D3 merge, so a test can show that skipping the quiet ones outside a DM
+/// changes no notification. Nothing else calls it.
+#[doc(hidden)]
+pub fn judge_every_recipient_on_this_thread(on: bool) {
+    JUDGE_EVERY_RECIPIENT.with(|c| c.set(on));
 }
 
 /// The chat policy of each account one fan-out judges, worked out once

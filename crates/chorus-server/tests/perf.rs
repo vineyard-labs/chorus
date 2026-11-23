@@ -353,9 +353,17 @@ fn history_rule_budget() {
 enum Shape {
     /// A shared space, nobody with a `chat_exclude:` pref: every policy is answered from the walk.
     Shared,
-    /// The same space, every account with an exclusion (on another channel): each recipient pays
-    /// one cold resolve.
+    /// The same space, every account with an exclusion on another channel (off this chain): each
+    /// recipient paid one cold resolve until the D3 merge; now the shortcut answers it (review
+    /// finding 4b: only exclusions on the chain count).
     SharedExcluding,
+    /// The same space, every account with an exclusion on the chain's root: each ringing
+    /// recipient pays one cold resolve.
+    SharedExcludingHere,
+    /// As [`Shape::SharedExcludingHere`], but nobody rings (every account at the default level, no
+    /// mention): until the D3 merge each recipient still paid a cold resolve; now none is worked
+    /// out (review finding 4a).
+    SharedExcludingHereQuiet,
     /// A DM space between two accounts: its one recipient pays one cold resolve.
     Dm,
 }
@@ -409,15 +417,22 @@ fn chain_world_shaped(depth: usize, msgs: i64, shape: Shape) -> (rusqlite::Conne
     }
     for i in 0..accounts {
         let acct = format!("a{i}");
-        tx.execute(
-            "INSERT INTO pref(account_id,device_id,key,value,hlc) VALUES (?1,'',?2,'\"all\"','1')",
-            [&acct, &format!("notify_channel:{leaf}")],
-        )
-        .unwrap();
-        if shape == Shape::SharedExcluding {
+        if shape != Shape::SharedExcludingHereQuiet {
             tx.execute(
-                "INSERT INTO pref(account_id,device_id,key,value,hlc) VALUES (?1,'','chat_exclude:elsewhere',?2,'1')",
-                [&acct, &json!([format!("mem{i}")]).to_string()],
+                "INSERT INTO pref(account_id,device_id,key,value,hlc) VALUES (?1,'',?2,'\"all\"','1')",
+                [&acct, &format!("notify_channel:{leaf}")],
+            )
+            .unwrap();
+        }
+        let excluded = match shape {
+            Shape::SharedExcluding => Some("elsewhere"),
+            Shape::SharedExcludingHere | Shape::SharedExcludingHereQuiet => Some("root"),
+            Shape::Shared | Shape::Dm => None,
+        };
+        if let Some(on) = excluded {
+            tx.execute(
+                "INSERT INTO pref(account_id,device_id,key,value,hlc) VALUES (?1,'',?2,?3,'1')",
+                [&acct, &format!("chat_exclude:{on}"), &json!([format!("mem{i}")]).to_string()],
             )
             .unwrap();
         }
@@ -566,9 +581,13 @@ fn deep_thread_chain_32_budgets() {
     );
 }
 
-/// The fan-out cases that still pay a cold identity resolve per recipient (SPEC §9 ingest budget,
-/// D3 r10): a DM (its one recipient) and a shared space whose 9 recipients each have a
-/// `chat_exclude:` pref, at depth 32 and flat, every recipient notified.
+/// The fan-out cases that pay, or paid, a cold identity resolve per recipient (SPEC §9 ingest
+/// budget, D3 r10, D3 merge), at depth 32 and flat: a DM (its one recipient); a shared space whose
+/// 9 recipients each exclude one of their members on the chain's root, all notified
+/// (`SharedExcludingHere`) and none notified (`SharedExcludingHereQuiet`); and the same space with
+/// the exclusions on another channel (`SharedExcluding`). Since the D3 merge the last two take no
+/// resolve (review finding 4: a quiet recipient outside a DM needs no policy, and only exclusions
+/// on the chain count), so they are the before/after witnesses; the first two are the gap.
 ///
 /// **Known gap (D3 r10, docs/NOTES.md "Notification fan-out: the identity_cache gap"):** kept
 /// strict on purpose; do not loosen it. The cost is per recipient × that account's identity data
@@ -579,7 +598,12 @@ fn deep_thread_chain_32_budgets() {
 /// ACCESS.md tables. A deploy containing D3 waits on it until it passes or the owner accepts it.
 ///
 /// Measured at D3 r10 (release, 3 runs): exclusions 1.41–1.74 ms/op at depth 32, 0.38–0.43 flat;
-/// the DM passes here (0.15–0.17 / 0.05–0.07) only because this account is tiny.
+/// the DM passes here (0.15–0.17 / 0.05–0.07) only because this account is tiny. At the D3 merge
+/// (release, 3 runs, ms/op at depth 32 / flat), before → after finding 4:
+/// `SharedExcludingHere` 1.46–1.90 / 0.40–0.61 → 1.62–1.67 / 0.41–0.44 (unchanged: the gap);
+/// `SharedExcludingHereQuiet` 1.30–1.85 / 0.28–0.36 → 0.26–0.32 / 0.14–0.17;
+/// `SharedExcluding` 1.54–1.77 / 0.39–0.43 → 0.39–0.42 / 0.26–0.26; DM 0.17–0.22 / 0.05–0.06 →
+/// 0.17–0.21 / 0.05–0.05.
 ///
 /// `cargo test --release -p chorus-server --test perf fanout_identity_cache_gap -- --ignored --nocapture`
 #[test]
@@ -587,12 +611,16 @@ fn deep_thread_chain_32_budgets() {
 fn fanout_identity_cache_gap() {
     let mut lines = Vec::new();
     let mut over = Vec::new();
-    for shape in [Shape::Dm, Shape::SharedExcluding] {
+    for shape in [Shape::Dm, Shape::SharedExcludingHere, Shape::SharedExcludingHereQuiet, Shape::SharedExcluding] {
         for depth in [32usize, 0] {
             let (c, _, ops) = chain_world_shaped(depth, 300, shape);
             let (ms, rings) = fanout_ms_per_op(&c, &ops);
-            let recipients = if shape == Shape::Dm { 1.0 } else { 9.0 };
-            assert_eq!(rings, recipients, "{shape:?} depth {depth}: every recipient is notified");
+            let recipients = match shape {
+                Shape::Dm => 1.0,
+                Shape::SharedExcludingHereQuiet => 0.0,
+                _ => 9.0,
+            };
+            assert_eq!(rings, recipients, "{shape:?} depth {depth}: who is notified");
             lines.push(format!("{shape:?} depth {depth}: {ms:.3} ms/op ({:.0} ops/s), {rings} rings", 1000.0 / ms));
             if ms > INGEST_MS_PER_OP {
                 over.push(format!("{shape:?} depth {depth} {ms:.3} ms/op"));

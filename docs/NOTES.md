@@ -2628,16 +2628,22 @@ What the cost is made of:
 - The sync rule (`visibility::op_recipients`) walks the chain once per op (`visibility::Chains`).
 - Each recipient's chat policy is worked out once per op (`identity_load::chat_policy_after`, D3
   r10; before, `queue` resolved every notified recipient a second time and walked the chain again).
-  In a shared space, an account without a `chat_exclude:` pref is answered from the walk and one
-  space read, with no load and no resolve. That answer is exactly the full resolve's
+  In a shared space, an account without a `chat_exclude:` row on this chain is answered from the
+  walk, one space read and one `pref` range read, with no load and no resolve. That answer is exactly the full resolve's
   (`fanout_agreement::the_chat_policy_shortcut_equals_the_full_resolve`).
-- A DM recipient, or one with any `chat_exclude:` pref, still pays one cold load and resolve.
-  The trigger is account-wide and sticky: one `chat_exclude:` row on any channel of any space,
-  even a cleared one (a null value), puts the account on the slow path in every shared space it
-  is in. And it is paid whether or not the recipient is notified: `on_op` works out the policy for
-  every account whose level is not `none`, before it knows whether that account rings, so at the
-  default `mentions` level most members of a large space pay it for nothing. (The bench rings
-  everyone, so it cannot show this.)
+- A DM recipient, or one with a `chat_exclude:` row on the message's chain, still pays one cold
+  load and resolve. Until the D3 merge's review finding 4 the trigger was account-wide and
+  sticky (one row on any channel of any space, even a cleared one, put the account on the slow
+  path in every shared space it is in) and paid whether or not the recipient was notified (`on_op`
+  worked out the policy for every account whose level is not `none`, before knowing whether it
+  rang). Now: (a) outside a DM, `on_op` works out a policy only for an account it would notify
+  (there the policy can only take an account out; `Kept::Members` needs a DM space), and (b)
+  only a row on one of the walk's hops counts (stage 4 reads no other key there). Both are exact:
+  `fanout_agreement::judging_only_notified_recipients_queues_the_same` and
+  `the_chat_policy_shortcut_equals_the_full_resolve` (with exclusions on and off a chain). What
+  is left: DMs, and notified recipients who excluded someone on this very chain. A larger DM
+  shortcut (review finding 4c: well-formed lists, no own members on the root's list, no exclusion
+  on the chain → open) was not done.
 - Its cost is **per recipient × that account's identity data**: `identity_load::load` reads all
   of its prefs, members, groups and states and every chat of every space it is in. On the
   benches' tiny accounts that is about 0.05–0.15 ms. On §13's world (500 members, 400 chats) the
@@ -2662,8 +2668,11 @@ bench run.
 
 **The gap:** about 3.7–3.8 ms per recipient that pays a cold resolve on §13's world, times the
 number of such recipients of one message (the bench's 1.4–1.7 ms/op with exclusions at depth 32 is
-its tiny accounts). Who pays: DM recipients, and recipients of accounts with any `chat_exclude:`
-row, notified or not. It closes with `identity_cache` (IDENTITY.md §3.3) or the
+its tiny accounts). Who pays: DM recipients, and notified recipients with an exclusion on the
+message's own chain. Bench at the D3 merge (release, 3 runs, ms/op at depth 32), before → after
+finding 4: exclusions off the chain 1.54–1.77 → 0.39–0.42; exclusions on the chain with nobody
+notified 1.30–1.85 → 0.26–0.32; exclusions on the chain, everyone notified, 1.46–1.90 → 1.62–1.67
+(unchanged, the gap); DM 0.17–0.22 → 0.17–0.21 (tiny account). It closes with `identity_cache` (IDENTITY.md §3.3) or the
 ACCESS.md tables. Any deploy containing D3 waits on it until the measured worst case meets SPEC §9
 or the owner accepts the numbers (PROGRESS.md board).
 
