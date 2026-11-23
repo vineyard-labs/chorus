@@ -110,6 +110,21 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
         "this database was written by a newer build (schema version {from}, this binary knows {}): refusing to touch it",
         MIGRATIONS.len()
     );
+    // The version is a count, so a database built by ANOTHER line (D1's provisional migrations, a
+    // lane's renumbered ones) has the right number and the wrong entries: this binary would silently
+    // skip exactly the migrations the other line has not got (D1 round 7 finding 7). The last name
+    // it applied says which line it came from; one this binary does not know is refused loudly.
+    if from > 0
+        && let Some(recorded) = meta(conn, "last_migration")?
+        && !recorded.is_empty()
+        && !MIGRATIONS.iter().any(|(name, _)| *name == recorded)
+    {
+        anyhow::bail!(
+            "this database was migrated by a different build (its last migration is {recorded}, which this \
+             binary does not know): refusing to touch it - start it on the build that wrote it, or restore \
+             a backup taken by this one"
+        );
+    }
     for (i, (name, sql)) in MIGRATIONS.iter().enumerate().skip(from) {
         let tx = conn.transaction()?;
         tx.execute_batch(sql).with_context(|| format!("migration {name}"))?;
@@ -123,6 +138,11 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
             "INSERT INTO server_meta(key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![(i + 1).to_string()],
+        )?;
+        tx.execute(
+            "INSERT INTO server_meta(key, value) VALUES ('last_migration', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![name],
         )?;
         tx.commit()?;
         tracing::info!(migration = name, "applied");
@@ -251,6 +271,29 @@ mod tests {
             }
             last = Some(number);
         }
+    }
+
+    /// D1 round 7 (finding 7): the version is a count, so a database built by another migration
+    /// line has the same number and different entries. A last-migration name this binary does not
+    /// know is refused; a database whose recorded name is one of ours (a backup one migration
+    /// behind, or a rewound test database) still migrates.
+    #[test]
+    fn a_database_from_another_migration_line_is_refused() {
+        let mut c = open_memory().unwrap();
+        migrate(&mut c).unwrap();
+        let len = MIGRATIONS.len();
+        // D1's own name for the migration its line ended with
+        set_meta(&c, "last_migration", "0034_blob_upload_sweep_index").unwrap();
+        set_meta(&c, "schema_version", &(len - 1).to_string()).unwrap();
+        let error = migrate(&mut c).unwrap_err().to_string();
+        assert!(error.contains("different build"), "{error}");
+        assert_eq!(schema_version(&c).unwrap(), len - 1, "and nothing was run against it");
+
+        // a database of ours, one migration behind, migrates as before
+        set_meta(&c, "last_migration", MIGRATIONS[len - 2].0).unwrap();
+        assert_eq!(migrate(&mut c).unwrap(), 1);
+        assert_eq!(schema_version(&c).unwrap(), len);
+        assert_eq!(meta(&c, "last_migration").unwrap().as_deref(), Some(MIGRATIONS[len - 1].0));
     }
 
     #[test]

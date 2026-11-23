@@ -381,14 +381,21 @@ fn forget_promotion(
 ///    the stored file, proved it holds it, has an upload in progress, or owns the destination's
 ///    rename. `going` is the accounts whose records are being erased (a purge's authors, the
 ///    account whose upload is being dropped or repaired).
-pub(crate) fn destination_may_go(conn: &rusqlite::Connection, hash: &str, going: &[String]) -> rusqlite::Result<bool> {
-    if conn.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get::<_, bool>(0))?
-        && conn.query_row(
+pub(crate) fn destination_may_go(
+    conn: &rusqlite::Connection,
+    hash: &str,
+    going: &[String],
+    named: Option<&std::collections::HashSet<String>>,
+) -> rusqlite::Result<bool> {
+    let live = match named {
+        Some(set) => set.contains(hash),
+        None => conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM op WHERE payload <> ?2 AND instr(payload, ?1) > 0)",
             params![hash, crate::data_locations::PURGED_PAYLOAD],
             |r| r.get::<_, bool>(0),
-        )?
-    {
+        )?,
+    };
+    if live && conn.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get::<_, bool>(0))? {
         return Ok(false);
     }
     if going.is_empty() {
@@ -412,6 +419,20 @@ pub(crate) fn destination_may_go(conn: &rusqlite::Connection, hash: &str, going:
         |r| r.get(0),
     )?;
     Ok(!claimed)
+}
+
+/// Every hash a live op still names, from ONE pass over the log (D1 round 7 finding 9). A purge
+/// asks this once and hands the set to [`destination_may_go`] for its whole file phase, instead of
+/// the rule scanning every op payload once per candidate hash under the exclusive lock.
+pub(crate) fn named_hashes(conn: &rusqlite::Connection) -> rusqlite::Result<std::collections::HashSet<String>> {
+    let mut st = conn.prepare_cached(
+        "SELECT DISTINCT je.value FROM op o, json_each(o.payload) je
+         WHERE o.payload <> ?1 AND json_valid(o.payload)
+           AND je.key IN ('blob_hash', 'thumb_blob_hash', 'avatar_blob', 'banner_blob')
+           AND typeof(je.value) = 'text' AND length(je.value) BETWEEN 1 AND 128",
+    )?;
+    let rows = st.query_map([crate::data_locations::PURGED_PAYLOAD], |r| r.get::<_, String>(0))?;
+    rows.collect()
 }
 
 /// The unlink a drop performs (a test can make it fail, as a held handle or a permission does).
@@ -652,7 +673,7 @@ fn drop_upload(conn: &rusqlite::Connection, probe: &UploadProbe) -> Result<bool,
         // account's records going: a file another account uploaded, holds or is promoting stays
         // (D-443, D-456; D1 round 7 finding 2). Parts are this upload's alone.
         let going = [probe.account.clone()];
-        if probe.attributed && !probe.stored && !destination_may_go(&tx, &probe.hash, &going).map_err(internal)? {
+        if probe.attributed && !probe.stored && !destination_may_go(&tx, &probe.hash, &going, None).map_err(internal)? {
             files.retain(|f| f != &probe.dest);
         }
         for file in &files {
@@ -945,7 +966,7 @@ fn sweep_cleanup(
             if open.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(h, _)| h == &hash) {
                 continue;
             }
-            if !destination_may_go(conn, &hash, std::slice::from_ref(&account))? {
+            if !destination_may_go(conn, &hash, std::slice::from_ref(&account), None)? {
                 // a stored file a live op names, or an account that still claims it: own it again.
                 // The record stays for the next pass if the live blob row is gone by then.
                 let has_blob: bool =

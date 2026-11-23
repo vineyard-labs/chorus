@@ -87,11 +87,20 @@ fn blobs_of(conn: &Connection, ids: &[String]) -> anyhow::Result<BTreeSet<String
 /// an upload that settles between them is either seen by the check or waits for it (D1 round 7
 /// finding 3); the caller holds the upload/purge lock, so the unlink cannot race a rename onto the
 /// same file either.
-fn drop_unused_blob(cfg: &Config, conn: &Connection, hash: &str, going: &[String]) -> anyhow::Result<bool> {
+fn drop_unused_blob(
+    cfg: &Config,
+    conn: &Connection,
+    hash: &str,
+    going: &[String],
+    named: &mut Option<std::collections::HashSet<String>>,
+) -> anyhow::Result<bool> {
     let path = crate::blobs::valid_hash(hash).then(|| crate::blobs::sharded(&cfg.blob_dir(), hash));
     {
         let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-        if !crate::blobs::destination_may_go(&tx, hash, going)? {
+        if named.is_none() {
+            *named = Some(crate::blobs::named_hashes(&tx)?);
+        }
+        if !crate::blobs::destination_may_go(&tx, hash, going, named.as_ref())? {
             return Ok(false);
         }
         if let Some(p) = &path {
@@ -350,6 +359,9 @@ fn finish_recorded(
     // a part or rename onto the destination while the one rule and the unlinks run (D1 round 7
     // finding 3). It is taken after the commit - the projections are already rebuilt inside the
     // transaction - and released before the scrub, so it never spans either.
+    // every hash a live op still names, one pass over the log: the rule below reads this set per
+    // candidate instead of scanning the whole log once per file (D1 round 7 finding 9)
+    let mut named: Option<std::collections::HashSet<String>> = None;
     let file_guard = if pending.uploads.is_empty() && pending.blobs.is_empty() {
         None
     } else {
@@ -366,7 +378,7 @@ fn finish_recorded(
         if name == hash {
             // the shared destination is a stored file: the one "who still needs these bytes" rule
             // decides, never this loop (D-456)
-            if drop_unused_blob(cfg, conn, hash, &pending.authors)? {
+            if drop_unused_blob(cfg, conn, hash, &pending.authors, &mut named)? {
                 deleted.push(hash.clone());
             }
             crate::blobs::cleanup_done(conn, hash, account, &file)?;
@@ -386,7 +398,7 @@ fn finish_recorded(
     }
     step(3)?;
     for h in &pending.blobs {
-        if drop_unused_blob(cfg, conn, h, &pending.authors)? {
+        if drop_unused_blob(cfg, conn, h, &pending.authors, &mut named)? {
             deleted.push(h.clone());
         }
     }
