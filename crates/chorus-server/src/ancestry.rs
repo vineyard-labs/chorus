@@ -11,7 +11,8 @@
 //! - **D-442 cap**: threads nest at most [`MAX_THREAD_DEPTH`] (32) levels under a root channel
 //!   (root = 0, up to 32 thread hops). Creating a thread whose chain would exceed 32 levels is
 //!   refused with [`TOO_DEEP_CODE`] / [`TOO_DEEP_MESSAGE`]. Any pre-existing chain longer than 32
-//!   levels fails **closed** (treated as not visible / no root) and is logged once.
+//!   levels fails **closed** (treated as not visible / no root) and is logged, once per channel
+//!   where the cap is hit and at most 32 lines a minute.
 //! - **Same-space & non-null IDs**: every channel hop must have a non-null `space_id` equal to the
 //!   starting channel's `space_id`, and every thread parent message must have a non-null `channel_id`.
 //! - **Cycle safety**: repeated channel IDs fail closed (`WalkOutcome::Cycle` in Rust; bounded by
@@ -36,17 +37,96 @@ pub const TOO_DEEP_CODE: &str = "thread_too_deep";
 /// User-facing refusal text when `channel.create` would exceed [`MAX_THREAD_DEPTH`] (D-442).
 pub const TOO_DEEP_MESSAGE: &str = "Threads can't nest deeper than 32 levels";
 
-/// Log an over-deep pre-existing chain at most once per channel ID (bounded set to prevent growth).
-fn log_too_deep_once(channel_id: &str) {
-    static LOGGED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let set = LOGGED.get_or_init(|| Mutex::new(HashSet::new()));
-    let Ok(mut guard) = set.lock() else { return };
-    if guard.len() < 1024 && guard.insert(channel_id.to_string()) {
+/// At most this many too-deep log lines a minute; the rest are counted and the count rides on the
+/// next line (D-442, D3 r9).
+const TOO_DEEP_LINES_PER_MINUTE: u32 = 32;
+/// The capped chains remembered so each is named once; past this many the memory is dropped (a
+/// chain may then be named again), so it stays bounded without ever going silent.
+const TOO_DEEP_REMEMBERED: usize = 1024;
+
+/// Which over-deep chains get a log line (D-442). Kept apart from the logging so it can be tested.
+#[derive(Default)]
+struct TooDeepLog {
+    /// Channels at which a cap was hit and already named.
+    seen: HashSet<String>,
+    window_start: Option<u64>,
+    in_window: u32,
+    /// Lines left out by the rate limit since the last line written.
+    suppressed: u64,
+}
+
+impl TooDeepLog {
+    /// Whether to log the chain capped at `capped_at`, `now_ms` into the process. A chain is named
+    /// once; a new one is named unless this minute's lines are used up, and then it is counted in
+    /// [`TooDeepLog::take_suppressed`] and named once the limit allows.
+    fn should_log(&mut self, capped_at: &str, now_ms: u64) -> bool {
+        if self.window_start.is_none_or(|start| now_ms.saturating_sub(start) >= 60_000) {
+            self.window_start = Some(now_ms);
+            self.in_window = 0;
+        }
+        if self.seen.contains(capped_at) {
+            return false;
+        }
+        if self.in_window >= TOO_DEEP_LINES_PER_MINUTE {
+            self.suppressed += 1;
+            return false;
+        }
+        if self.seen.len() >= TOO_DEEP_REMEMBERED {
+            self.seen.clear();
+        }
+        self.seen.insert(capped_at.to_string());
+        self.in_window += 1;
+        true
+    }
+
+    fn take_suppressed(&mut self) -> u64 {
+        std::mem::take(&mut self.suppressed)
+    }
+}
+
+/// Log a pre-existing chain deeper than the D-442 cap, keyed by the channel where the cap is hit
+/// (so one very deep chain is one line whichever thread under it is asked about), rate-limited.
+fn log_too_deep(start: &str, capped_at: &str) {
+    static LOG: OnceLock<Mutex<TooDeepLog>> = OnceLock::new();
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    let now_ms = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let log = LOG.get_or_init(|| Mutex::new(TooDeepLog::default()));
+    let Ok(mut guard) = log.lock() else { return };
+    if guard.should_log(capped_at, now_ms) {
+        let suppressed = guard.take_suppressed();
         tracing::warn!(
-            channel_id,
+            channel_id = start,
+            capped_at,
             max_depth = MAX_THREAD_DEPTH,
+            suppressed,
             "thread ancestry exceeds D-442 nesting cap; failing closed"
         );
+    }
+}
+
+#[cfg(test)]
+mod too_deep_log_tests {
+    use super::TooDeepLog;
+
+    /// D3 r9 item 5 (r8 Opus 7): the too-deep log never goes silent for good. It names each capped
+    /// chain once, writes at most 32 lines a minute, and still reports new chains after 1,024.
+    #[test]
+    fn the_too_deep_log_is_rate_limited_not_silenced() {
+        let mut log = TooDeepLog::default();
+        let mut lines: Vec<(usize, u64)> = Vec::new();
+        for i in 0..2_000usize {
+            let at = i as u64 * 1_000;
+            if log.should_log(&format!("c{i}"), at) {
+                lines.push((i, at));
+            }
+            // the same chain again a moment later is not a new line
+            assert!(!log.should_log(&format!("c{i}"), at + 1), "c{i} logged twice");
+        }
+        assert!(lines.iter().any(|(i, _)| *i >= 1_100), "silent after 1,024 chains: {} lines", lines.len());
+        for (_, start) in &lines {
+            let in_minute = lines.iter().filter(|(_, at)| *at >= *start && *at < start + 60_000).count();
+            assert!(in_minute <= 32, "{in_minute} lines in one minute");
+        }
     }
 }
 
@@ -105,7 +185,8 @@ pub enum WalkOutcome {
     CrossSpace { hops: Vec<ChainStep> },
     /// A cycle was detected among thread channels.
     Cycle { hops: Vec<ChainStep> },
-    /// Thread nesting exceeded [`MAX_THREAD_DEPTH`] (32) levels; fails closed and logged once.
+    /// Thread nesting exceeded [`MAX_THREAD_DEPTH`] (32) levels; fails closed and is logged (once
+    /// per capped channel, rate-limited).
     TooDeep { hops: Vec<ChainStep> },
 }
 
@@ -207,7 +288,7 @@ pub fn walk(conn: &Connection, channel_id: &str) -> rusqlite::Result<WalkOutcome
         }
         if hops.len() >= MAX_THREAD_DEPTH {
             hops.push(ChainStep { channel: hop_channel, via_parent: None });
-            log_too_deep_once(channel_id);
+            log_too_deep(channel_id, &cur);
             return Ok(WalkOutcome::TooDeep { hops });
         }
         let Some(parent_id) = parent_message_id.filter(|s| !s.is_empty()) else {
