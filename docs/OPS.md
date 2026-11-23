@@ -124,7 +124,7 @@ chorus-server purge --message <id> | --op <id> | --account <id> [--yes]   # the 
                                         # confirm; erases every store data_locations.rs declares and
                                         # rebuilds projections in one transaction (D-457), drops the
                                         # authors' export bundles (D-458), deletes files nothing uses,
-                                        # rewrites the database file (VACUUM: ~35 s per GB), logs to
+                                        # rewrites the database file (VACUUM: ~20 s per GB), logs to
                                         # data/purge.log; devices and old backups keep copies. Refuses
                                         # a database that needs migrating: start the server once first
                                         # --account removes a non-admin account (e.g. a test

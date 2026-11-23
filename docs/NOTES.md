@@ -2594,9 +2594,11 @@ enough; the purge rewrites the whole file (`VACUUM`) and truncates the WAL, and 
 database (`db::backup_to`: backups, pre-migration snapshots, the restore verifier) is `VACUUM
 INTO`, which writes rows, not pages.
 
-Measured on a copy of the 500k-op seed (899 MB, SQLite 3.53, this PC, other lanes' tests running):
-backup API copy 10.3 s, `VACUUM INTO` 10.9 s (and 5% smaller); in-place `VACUUM` 32.6 s, then
-`wal_checkpoint(TRUNCATE)` 0.1 s. The purge already held the write lock for a full rebuild, so the
-scrub adds about a third to a purge's time on this size; writes from a running server wait (or hit
-`busy_timeout`) meanwhile, as they did for the rebuild. A reader holding old pages for longer
+Measured on a copy of the 500k-op seed (510k ops, 899 MB, SQLite 3.53, this PC). With other lanes'
+tests running: backup API copy 10.3 s, `VACUUM INTO` 10.9 s (and 5% smaller), in-place `VACUUM`
+32.6 s, `wal_checkpoint(TRUNCATE)` 0.1 s. Quiet machine, gate-profile binary: `chorus-server purge
+--message` 44.5 s end to end (one transaction for the rewrite and the rebuild, then the scrub), of
+which `VACUUM` alone is 18.8 s, so the scrub is about 40% of a purge at this size (~20 s per GB).
+The purge already held the write lock for its rebuild; writes from a running server wait (or hit
+`busy_timeout`) during the scrub as they did during the rebuild. A reader holding old pages for longer
 than 30 s leaves `purge_scrub` set in `server_meta`; the next start scrubs before serving.
