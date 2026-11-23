@@ -4,11 +4,12 @@
 //!
 //! Over generated worlds — thread chains up to and past the D-442 cap (32 and 33 deep), private
 //! asides at random ancestor hops, accounts that join part-way through with `history` denied
-//! (D-133), `view` denied on the root, and kept chats (D-098) — every message op's fan-out
+//! (D-133), `view` denied on the root, guests (an account outside the space with `view` on the
+//! root), and a kept chat (D-098) with a thread under it — every message op's fan-out
 //! recipient set (`activity::recipients`) must equal the set of accounts sync would send it to
 //! (`visibility::op_visible_to` over the scope's accounts), the notifications queued must stay
-//! inside that set, and each account's batched digest (the SQL page path) must equal the digest
-//! of the ops `op_visible_to` lets it receive.
+//! inside that set, and each account's batched digest (the SQL page path), whole and windowed,
+//! must equal the digest of the ops `op_visible_to` lets it receive.
 
 mod common;
 
@@ -147,6 +148,8 @@ struct Built {
     accounts: Vec<String>,
     /// One member of each account, in `accounts`' order.
     members: Vec<String>,
+    /// Accounts with `view` on the shared root and no membership.
+    guests: Vec<String>,
 }
 
 fn build(seed: u64) -> Built {
@@ -182,6 +185,20 @@ fn build(seed: u64) -> Built {
         } else {
             late.push(a.clone());
         }
+    }
+    // a guest (D3 r10, r9 Opus 4): never in the space, `view` on the root channel alone; the
+    // history rule has its own branch for it (no join time: everything)
+    let mut guests = Vec::new();
+    if !late.is_empty() && rng.chance(50) {
+        let g = late.remove(rng.below(late.len() as u64) as usize);
+        w.op(
+            &alice,
+            "channel.set_permission",
+            &scope,
+            &root,
+            json!({"target_type": "account", "target_id": g, "allow": ["view"], "deny": []}),
+        );
+        guests.push(g);
     }
     if rng.chance(40) && joined.len() > 1 {
         let who = joined[1 + rng.below(joined.len() as u64 - 1) as usize].clone();
@@ -277,15 +294,25 @@ fn build(seed: u64) -> Built {
     let general = w.channel(&alice, &dm, "text", "dm", json!({}));
     ring_all(&mut w, &accounts, &kept);
     ring_all(&mut w, &accounts, &general);
+    let mut in_kept = None;
     for ch in [&kept, &general] {
         for (a, m) in [(&alice, &members[0]), (&others[0], &members[1])] {
             if let Some(o) = try_say(&mut w, a, &dm, ch, m, json!({})) {
+                if ch == &kept {
+                    in_kept = o.entity_id.clone();
+                }
                 ops.push(o);
             }
         }
     }
-    if let Some(parent) = ops.last().and_then(|o| o.entity_id.clone())
-        && let Some(t) = try_thread(&mut w, &alice, &dm, &parent)
+    // the thread hangs under a message IN the kept chat (D3 r10, r9 Opus 4: before, it hung under
+    // the DM's ordinary channel)
+    let parent = in_kept.expect("a message in the kept chat");
+    assert_eq!(
+        w.c.query_row("SELECT channel_id FROM message WHERE id = ?1", [&parent], |r| r.get::<_, String>(0)).unwrap(),
+        kept
+    );
+    if let Some(t) = try_thread(&mut w, &alice, &dm, &parent)
         && {
             ring_all(&mut w, &accounts, &t);
             true
@@ -295,7 +322,7 @@ fn build(seed: u64) -> Built {
         ops.push(o);
     }
 
-    Built { w, scopes: vec![scope, format!("space:{dm}")], ops, accounts, members }
+    Built { w, scopes: vec![scope, format!("space:{dm}")], ops, accounts, members, guests }
 }
 
 #[test]
@@ -303,8 +330,19 @@ fn fanout_recipients_equal_sync_recipients_over_generated_worlds() {
     let mut checked = 0usize;
     let mut nonempty = 0usize;
     let mut hidden = 0usize;
+    let mut guest_worlds = 0usize;
+    let mut guest_reached = 0usize;
+    let mut kept_threads = 0usize;
     for seed in 1..=60u64 {
         let b = build(seed);
+        guest_worlds += usize::from(!b.guests.is_empty());
+        kept_threads += usize::from(
+            b.w.count(
+                "SELECT count(*) FROM channel t JOIN message m ON m.id = t.parent_message_id
+                 JOIN channel k ON k.id = m.channel_id WHERE t.kind = 'thread' AND k.kind = 'member_dm'",
+                &[],
+            ) > 0,
+        );
         for o in &b.ops {
             let fan: BTreeSet<String> = activity::recipients(&b.w.c, o).unwrap().into_iter().collect();
             let sync = sync_set(&b.w, o);
@@ -323,18 +361,26 @@ fn fanout_recipients_equal_sync_recipients_over_generated_worlds() {
             );
             checked += 1;
             nonempty += usize::from(!sync.is_empty());
+            guest_reached += usize::from(b.guests.iter().any(|g| sync.contains(g)));
             let scope_accounts =
                 b.w.count("SELECT count(*) FROM scope_access WHERE scope = ?1", &[&o.scope as &dyn rusqlite::ToSql])
                     as usize;
             hidden += usize::from(sync.len() + 1 < scope_accounts);
         }
-        // the SQL page path (digests) agrees with the per-op rule both sides now share
+        // the SQL page path (digests) agrees with the per-op rule both sides now share, for a whole
+        // replica and for one windowed at the middle message of the scope (SYNC §6.5)
         for scope in &b.scopes {
             let all = oplog::scope_after(&b.w.c, scope, 0, 100_000).unwrap();
+            let sends: Vec<&Op> = all.iter().filter(|o| o.kind == "message.send").collect();
+            let window = sends.get(sends.len() / 2).map(|o| o.received_at.or(o.occurred_at).unwrap_or(o.device_at));
             for a in &b.accounts {
                 let mut expected = Digest::default();
+                let mut windowed = Digest::default();
                 for o in all.iter().filter(|o| visibility::op_visible_to(&b.w.c, a, o).unwrap()) {
                     expected.add(&o.id);
+                    if !chorus_core::sync::outside_window(o, window) {
+                        windowed.add(&o.id);
+                    }
                 }
                 let has_scope = b.w.count(
                     "SELECT count(*) FROM scope_access WHERE scope = ?1 AND account_id = ?2",
@@ -346,6 +392,11 @@ fn fanout_recipients_equal_sync_recipients_over_generated_worlds() {
                         expected,
                         "seed {seed}: digest of {a} in {scope} disagrees with op_visible_to"
                     );
+                    assert_eq!(
+                        visibility::visible_digest_in(&b.w.c, a, scope, window).unwrap(),
+                        windowed,
+                        "seed {seed}: digest of {a} in {scope} windowed at {window:?} disagrees with op_visible_to"
+                    );
                 }
             }
         }
@@ -354,6 +405,8 @@ fn fanout_recipients_equal_sync_recipients_over_generated_worlds() {
     assert!(checked > 300, "only {checked} ops checked");
     assert!(nonempty > 100, "only {nonempty} ops reached anyone");
     assert!(hidden > 50, "only {hidden} ops were hidden from someone");
+    assert!(guest_worlds > 10 && guest_reached > 30, "guests: {guest_worlds} worlds, reached by {guest_reached} ops");
+    assert_eq!(kept_threads, 60, "every world has a thread under its kept chat");
 }
 
 /// How many cold identity resolves (`identity_load::load`) one `activity::on_op` pays, and how
