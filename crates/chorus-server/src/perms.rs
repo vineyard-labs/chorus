@@ -617,6 +617,17 @@ pub fn kept_answer(conn: &Connection, account: &str, channel: &str) -> anyhow::R
     Ok(crate::identity_load::chat_policy(conn, account, crate::now_ms(), channel)?.kept)
 }
 
+/// [`kept_answer`] with the channel's ancestry already walked (`activity::on_op` walks it once per
+/// op for every recipient, D3 r9).
+pub(crate) fn kept_answer_after(
+    conn: &Connection,
+    account: &str,
+    channel: &str,
+    walk: &crate::ancestry::WalkOutcome,
+) -> anyhow::Result<Kept> {
+    Ok(crate::identity_load::chat_policy_after(conn, account, crate::now_ms(), channel, walk)?.kept)
+}
+
 /// A chat with a member who is a subsystem (D-092) includes everyone inside them, recursively
 /// (owner, 2026-11-02): the `member_subsystem:<id>` account pref names their subsystem group, and
 /// its present, active members are inside. One with someone inside never reaches the subsystem.

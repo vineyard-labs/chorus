@@ -258,6 +258,12 @@ impl Answer {
 /// lineage reading (§5.7, Current) needs the moment stage 4's signature does not carry yet and
 /// lands with I3. Entries naming members that are not ours are ignored, as today.
 pub fn exclusions(cfg: &Config, c: &Counted, chats: &Chats, channel: &str) -> Vec<String> {
+    // Only `chat_exclude` entries start the list (the closure below adds to it, never seeds it):
+    // with none, there is nothing to find on the chain, so it is not walked (a thread at depth n
+    // asks this at each of its n levels, D3 r9).
+    if cfg.prefs.chat_exclude.is_empty() {
+        return Vec::new();
+    }
     let mut chain = vec![channel.to_string()];
     let mut seen = BTreeSet::new();
     seen.insert(channel.to_string());
@@ -348,10 +354,11 @@ fn chat_at(
         // §5.7: a thread is hard exactly as its parent is, whatever its own `space` says (a thread
         // row may carry the default; the parent channel's space is the authority). The parent's
         // answer already carries its space, so it is kept, not recomputed.
-        if answer.determined {
-            let internal = answer.space == SpaceKind::Internal;
+        // (`apply_exclusions` does nothing without exclusions or in our own space, so the `here`
+        // pool is only built when it will be read.)
+        if answer.determined && !answer.excluded.is_empty() && answer.space != SpaceKind::Internal {
             let here = here_pool(cfg, c);
-            apply_exclusions(&mut answer, channel, &here, internal);
+            apply_exclusions(&mut answer, channel, &here, false);
         }
         return answer;
     }

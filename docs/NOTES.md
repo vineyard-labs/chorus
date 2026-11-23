@@ -2045,3 +2045,25 @@ is what the tie-break compares.
 passes alone at 117–132 ms; four gate attempts tonight failed only on it (154–171 ms) with every
 other stage green. The common brief's rule applies: run it alone twice, gate once more, then report
 without looping.
+
+## Notification fan-out at depth 32: a known gap against the ingest budget (2026-11-23, D3 r9)
+
+SPEC §9 asks for 2 000 ops/s of ingestion, 0.5 ms per op, and `activity::on_op` runs inside the
+ingest call. `tests/perf.rs::deep_thread_chain_32_budgets` (release, `--ignored`) asserts that for
+a message in a 32-deep thread with 9 other members, against a flat-channel control. It fails today
+and is kept strict on purpose.
+
+- Round 9 cut the cost from 1.98 to about 1.45–1.77 ms/op. The chain is walked once per op
+  (`visibility::Chains`) and the walk is shared by the sync rule (`visibility::op_recipients`) and
+  every recipient's chat policy (`identity_load::chat_policy_after`). Core `access::exclusions`
+  skips the chain walk when the account has no `chat_exclude` prefs, and a thread level builds the
+  `here` pool only when there are exclusions to apply. Both shortcuts give exactly the same answers.
+- The flat control is 0.43–0.54 ms/op on the owner's PC under normal desktop load, so it is
+  already at the edge.
+- What is left is per recipient: one cold identity resolve. At depth 32 that is about 0.06 ms of
+  `identity_load::load`, because every chat on the chain is loaded with its parent, and about
+  0.07 ms of resolve and stage 4 over the 33 chats. Per op, the sync rule costs about 0.1 ms more
+  than flat.
+- Nine recipients times that cost is the gap. It closes with `identity_cache` (IDENTITY.md §3.3)
+  or the ACCESS.md tables, which answer "kept / closed" without a resolve per recipient. Do not
+  loosen the assertion to make it pass.

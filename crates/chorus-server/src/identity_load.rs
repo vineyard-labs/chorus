@@ -71,7 +71,19 @@ pub struct Loaded {
 /// `activity::on_op` and `queue` pay one per recipient of a message, the delivery worker one per
 /// chat notification it delivers, and a write one when it needs the speaker rule.
 pub fn chat_policy(conn: &Connection, account: &str, at: i64, channel: &str) -> anyhow::Result<access::ChatPolicy> {
-    if !matches!(crate::ancestry::walk(conn, channel)?, crate::ancestry::WalkOutcome::Root { .. }) {
+    chat_policy_after(conn, account, at, channel, &crate::ancestry::walk(conn, channel)?)
+}
+
+/// [`chat_policy`] with `channel`'s ancestry already walked: a fan-out walks it once per op and
+/// judges every recipient's policy against the same outcome (D3 r9).
+pub fn chat_policy_after(
+    conn: &Connection,
+    account: &str,
+    at: i64,
+    channel: &str,
+    walk: &crate::ancestry::WalkOutcome,
+) -> anyhow::Result<access::ChatPolicy> {
+    if !matches!(walk, crate::ancestry::WalkOutcome::Root { .. }) {
         return Ok(access::ChatPolicy { kept: access::Kept::Closed, speakers: access::Speakers::Closed });
     }
     let loaded = load(conn, account, at)?;

@@ -377,9 +377,10 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
         }
         // and below, the guests of a channel shared out of it (perms.rs): other accounts only
     }
-    // one walk of the chain for every recipient the sync rule judges
+    // one walk of the chain for the whole fan-out: the sync rule and every chat policy reuse it
     let mut chains = crate::visibility::Chains::default();
     let others = recipients_with(conn, o, &mut chains)?;
+    let walk = chains.walk(conn, channel_id)?;
     if others.is_empty() {
         return queue(conn, o, why, &meta, now);
     }
@@ -424,7 +425,7 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
         // or indeterminate chat, or one an exclusion hides while the excluded member is here (§5.7,
         // D-264), has no notification at all: not even the ordinary DM reason may survive, because
         // the queue copies the message text into it (Astra 2).
-        match crate::perms::kept_answer(conn, a, channel_id)? {
+        match crate::perms::kept_answer_after(conn, a, channel_id, &walk)? {
             Kept::Closed => {
                 why.remove(a);
             }

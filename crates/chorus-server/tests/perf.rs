@@ -441,6 +441,12 @@ const INGEST_MS_PER_OP: f64 = 1000.0 / 2000.0;
 /// (`activity::on_op` across 10 space members) at the maximum 32-level nesting depth, against a
 /// depth-0 control so the cost depth adds is visible apart from the per-recipient chat policy.
 ///
+/// **Known gap (D3 r9, docs/NOTES.md "Notification fan-out at depth 32"):** the fan-out assertion
+/// fails today, and is kept strict on purpose. Each recipient still pays one cold identity resolve
+/// (`identity_load::chat_policy_after`), which grows with the chats on the chain; release runs on
+/// the owner's PC measure 1.43–1.77 ms/op at depth 32 against 0.43–0.54 ms/op flat. It closes with
+/// `identity_cache` (IDENTITY.md §3.3) or the ACCESS.md tables, not by loosening this line.
+///
 /// Run in release mode:
 /// `cargo test --release -p chorus-server --test perf deep_thread_chain_32_budgets -- --ignored --nocapture`
 #[test]
@@ -514,6 +520,6 @@ fn deep_thread_chain_32_budgets() {
     assert!(
         deep_fanout <= INGEST_MS_PER_OP,
         "SPEC §9 ingest (2 000 ops/s): notification fan-out {deep_fanout:.3} ms/op at depth 32 \
-         (depth 0: {flat_fanout:.3} ms/op)"
+         (depth 0: {flat_fanout:.3} ms/op); known gap until identity_cache, see docs/NOTES.md"
     );
 }
