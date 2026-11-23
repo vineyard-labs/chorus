@@ -3003,6 +3003,112 @@ mod tests {
         assert_eq!(holders, 0, "the purged account's proof is gone");
     }
 
+    /// Round 7 (D1 review finding 1a): the same uploader case on a MESSAGE purge. B uploaded the
+    /// file and has not sent its op yet; A attached the same bytes to a message it is purged for.
+    /// The message purge must keep B's upload (D-456 applies to every target kind).
+    #[test]
+    fn purging_a_message_keeps_a_file_a_surviving_account_uploaded() {
+        const A: &str = "0192f8c2-0000-7000-8000-0000000000a4";
+        const B: &str = "0192f8c2-0000-7000-8000-0000000000a5";
+        let (mut conn, cfg, _dir, hash, dest) = attached_message(A, B, false);
+        crate::purge::run(&cfg, &mut conn, &crate::purge::Target::Message(MESSAGE.to_string()), "test").unwrap();
+        let blob: i64 = conn.query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!(blob, 1, "a message purge deleted the file B uploaded");
+        assert!(dest.exists(), "and its bytes");
+        assert!(crate::blobs::may_name(&conn, B, &hash).unwrap(), "B can still name the file it uploaded");
+    }
+
+    /// Round 7 (D1 review finding 1b): the holder case on a MESSAGE purge. A uploaded and attached
+    /// the bytes; B proved it holds them (its op is still unsent). B's proof and the bytes stay.
+    #[test]
+    fn purging_a_message_keeps_a_file_another_account_holds() {
+        const A: &str = "0192f8c2-0000-7000-8000-0000000000a6";
+        const B: &str = "0192f8c2-0000-7000-8000-0000000000a7";
+        let (mut conn, cfg, _dir, hash, dest) = attached_message(A, B, true);
+        crate::purge::run(&cfg, &mut conn, &crate::purge::Target::Message(MESSAGE.to_string()), "test").unwrap();
+        let blob: i64 = conn.query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        let holder: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM blob_holder WHERE hash = ?1 AND account_id = ?2",
+                rusqlite::params![hash, B],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!((blob, holder), (1, 1), "a surviving holder keeps the bytes and its proof");
+        assert!(dest.exists(), "the bytes are not deleted under the holder");
+        assert!(crate::blobs::may_name(&conn, B, &hash).unwrap());
+    }
+
+    const MESSAGE: &str = "0192f8c2-0000-7000-8000-000000000103";
+
+    /// A's message with an attachment of the bytes; `b_holds` = A uploaded and B holds, otherwise
+    /// B uploaded and A holds (finding 1's two cases). Returns (conn, cfg, dir, hash, dest).
+    fn attached_message(
+        a: &str,
+        b: &str,
+        b_holds: bool,
+    ) -> (rusqlite::Connection, crate::config::Config, TempDir, String, std::path::PathBuf) {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-r7-purge-blob-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let bytes = vec![0x2Du8; 512];
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, &bytes).unwrap();
+        let now = crate::now_ms();
+        for (who, handle) in [(a, "a"), (b, "b")] {
+            conn.execute(
+                "INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person',?2,0)",
+                rusqlite::params![who, handle],
+            )
+            .unwrap();
+            crate::ingest::grant(&conn, who, &format!("account:{who}")).unwrap();
+        }
+        let (uploader, holder) = if b_holds { (a, b) } else { (b, a) };
+        conn.execute(
+            "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+             VALUES (?1,512,'image/png',0,?2,512,1)",
+            rusqlite::params![hash, uploader],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blob_holder(hash,account_id,received,matches,is_complete) VALUES (?1,?2,512,1,1)",
+            rusqlite::params![hash, holder],
+        )
+        .unwrap();
+        let space = "0192f8c2-0000-7000-8000-0000000000d4";
+        let channel = "0192f8c2-0000-7000-8000-0000000000c4";
+        let photo = "0192f8c2-0000-7000-8000-000000000203";
+        crate::ingest::grant(&conn, a, &format!("space:{space}")).unwrap();
+        let op = |kind: &str, scope: &str, id: &str, payload: serde_json::Value| {
+            crate::ingest::server_op(&conn, a, kind, scope, Some(id), payload, now).unwrap();
+        };
+        op("space.create", &format!("space:{space}"), space, json!({"kind": "internal", "name": "Home"}));
+        op(
+            "channel.create",
+            &format!("space:{space}"),
+            channel,
+            json!({"space_id": space, "kind": "text", "name": "general"}),
+        );
+        op(
+            "attachment.create",
+            &format!("space:{space}"),
+            photo,
+            json!({"blob_hash": hash, "filename": "photo.png", "mime": "image/png", "size": 512}),
+        );
+        op(
+            "message.send",
+            &format!("space:{space}"),
+            MESSAGE,
+            json!({"channel_id": channel, "authors": [], "text": "look", "entities": [], "attachments": [photo]}),
+        );
+        (conn, cfg, dir, hash, dest)
+    }
+
     /// Round 6 (Hydrogen 6 / N5): a lock file another user created (an operator's root-run purge
     /// before the service ever started) is not a reason for every upload to answer 500. A shared
     /// lock needs only read access, so the service takes it on a file it cannot write.
