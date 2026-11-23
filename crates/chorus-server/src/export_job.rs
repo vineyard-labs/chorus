@@ -177,20 +177,6 @@ pub fn expire(conn: &Connection, cfg: &Config, now: i64) -> rusqlite::Result<usi
     Ok(ids.len())
 }
 
-/// Drop an account's jobs and files (purge).
-pub fn forget_account(conn: &Connection, cfg: &Config, account: &str) -> rusqlite::Result<()> {
-    let ids: Vec<String> = conn
-        .prepare("SELECT id FROM export_job WHERE account_id = ?1")?
-        .query_map([account], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    for id in ids {
-        let _ = fs::remove_file(file(cfg, &id));
-        let _ = fs::remove_file(part(cfg, &id));
-    }
-    conn.execute("DELETE FROM export_job WHERE account_id = ?1", [account])?;
-    Ok(())
-}
-
 /// Remove every bundle file no job stands behind any more: a file whose job expired, was
 /// cancelled or purged (D-458) or is gone, a partial one whose job is not queued or running.
 /// A purge expires the jobs in its transaction and calls this after; the expiry loop calls it

@@ -2,11 +2,15 @@
 //!
 //! Purged ops keep their ids, seq and scope, but their payload becomes `{"purged":true}` (an op
 //! no longer valid, so every projection drops it). Plain digests retain those ids; filtered
-//! subsets may change when their message/channel lookups disappear. Projections are rebuilt, removing
-//! the content from every derived table and the search index; a purged message's attachment
-//! files are deleted when nothing else uses them. Devices that already synced the original keep
-//! their copy, and existing backup snapshots keep theirs: a purge can't reach into either. Each
-//! purge is appended to `<data_dir>/purge.log` (JSON lines: when, what was asked, which op ids).
+//! subsets may change when their message/channel lookups disappear. Every store that can hold the
+//! target's content is declared in [`crate::data_locations`], and a purge erases it from each
+//! (D-457): projections and the search index are rebuilt in the same transaction, other accounts'
+//! notification rows and the target account's server rows go, export bundles of the accounts
+//! that wrote it are discarded (D-458), a purged message's attachment files are deleted when
+//! nothing else uses them, and the database file is rewritten so its free pages keep nothing.
+//! Devices that already synced the original keep their copy, and existing backup snapshots keep
+//! theirs: a purge can't reach into either. Each purge is appended to `<data_dir>/purge.log`
+//! (JSON lines: when, what was asked, which op ids).
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -14,6 +18,7 @@ use std::io::Write as _;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
+use crate::data_locations::{self, TargetKind};
 use crate::{config::Config, project};
 
 const PURGED: &str = "{\"purged\":true}";
@@ -108,69 +113,104 @@ pub fn check(conn: &Connection, target: &Target) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The server-side records of an account that no op carries.
-fn drop_account_rows(conn: &Connection, account: &str) -> anyhow::Result<()> {
-    let devices = "(SELECT id FROM device WHERE account_id = ?1)";
-    for sql in [
-        format!("DELETE FROM session WHERE device_id IN {devices}"),
-        format!("DELETE FROM auth_nonce WHERE device_id IN {devices}"),
-        format!("DELETE FROM invite WHERE account_id = ?1 OR created_by IN {devices}"),
-        "DELETE FROM api_token WHERE account_id = ?1".into(),
-        "DELETE FROM webhook WHERE account_id = ?1".into(),
-        "DELETE FROM notification WHERE recipient_account_id = ?1".into(),
-        "DELETE FROM post_alert WHERE subscriber_account_id = ?1 OR owner_account_id = ?1".into(),
-        "DELETE FROM follower_front_view WHERE follower_account_id = ?1 OR target_account_id = ?1".into(),
-        "DELETE FROM follower_front_log WHERE follower_account_id = ?1 OR target_account_id = ?1".into(),
-        "DELETE FROM scope_access WHERE account_id = ?1 OR scope = 'account:' || ?1
-           OR scope IN (SELECT 'space:' || id FROM space WHERE owner_account_id = ?1)"
-            .into(),
-        "DELETE FROM blob_holder WHERE account_id = ?1".into(),
-        "DELETE FROM device WHERE account_id = ?1".into(),
-        "DELETE FROM account WHERE id = ?1".into(),
-    ] {
-        conn.execute(&sql, [account])?;
+/// `server_meta` key set while a committed purge's database file may still hold erased bytes
+/// (free pages, the WAL); cleared once [`scrub`] has rewritten it.
+const SCRUB: &str = "purge_scrub";
+
+impl Target {
+    pub fn kind(&self) -> TargetKind {
+        match self {
+            Target::Op(_) => TargetKind::Op,
+            Target::Message(_) => TargetKind::Message,
+            Target::Account(_) => TargetKind::Account,
+        }
     }
-    Ok(())
 }
 
-/// Rewrite the target's ops as purged, rebuild every projection, drop files nothing uses any
-/// more, and log it. Returns the op ids.
+/// Rewrite the target's ops as purged, erase it from every store [`crate::data_locations`]
+/// declares and rebuild every projection, all in one transaction (D-457): until it commits
+/// every reader sees the target as it was, after it nobody does, and a failure changes nothing.
+/// Then: export bundles and scratch copies of the accounts that wrote it (D-458), files nothing
+/// uses any more, and the database file rewritten so no free page or WAL frame keeps a byte of
+/// it. Logged to `purge.log`. Returns the op ids.
 pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) -> anyhow::Result<Vec<String>> {
     check(conn, target)?;
-    let ids = ops_for(conn, target)?;
-    let mut blobs = blobs_of(conn, &ids)?;
-    if let Target::Account(account) = target {
-        let mut st = conn.prepare("SELECT hash FROM blob WHERE uploaded_by = ?1")?;
-        blobs.extend(st.query_map([account], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?);
-    } else if ids.is_empty() {
-        return Ok(ids);
-    }
-    {
-        let tx = conn.transaction()?;
+    // a migration would first copy the whole database into a snapshot nothing rotates away:
+    // never one holding what this purge erases (D-458)
+    anyhow::ensure!(
+        crate::db::pending_migrations(conn)? == 0,
+        "the database needs migrating first: start the server once, then purge"
+    );
+    let account = match target {
+        Target::Account(a) => Some(a.as_str()),
+        _ => None,
+    };
+    let (ids, blobs, authors) = {
+        // chosen under the write lock, so nothing arriving meanwhile is missed
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ids = ops_for(&tx, target)?;
+        if ids.is_empty() && account.is_none() {
+            return Ok(ids);
+        }
+        let mut blobs = blobs_of(&tx, &ids)?;
+        if let Some(account) = account {
+            let mut st = tx.prepare("SELECT hash FROM blob WHERE uploaded_by = ?1")?;
+            blobs.extend(st.query_map([account], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?);
+        }
+        data_locations::select(&tx, &ids, account)?;
         crate::digests::clear(&tx)?;
-        {
-            let mut st = tx.prepare("UPDATE op SET payload = ?2 WHERE id = ?1")?;
-            for id in &ids {
-                st.execute(params![id, PURGED])?;
-            }
-        }
-        if let Target::Account(account) = target {
-            // (the space ids are needed for scope_access, so before the rebuild drops them)
-            drop_account_rows(&tx, account)?;
-            // and its export bundles: they hold everything the purge removes
-            crate::export_job::forget_account(&tx, cfg, account)?;
-        }
+        data_locations::erase_rows(&tx, target.kind(), account, PURGED)?;
+        crate::db::set_meta(&tx, SCRUB, "1")?;
+        let set: std::collections::HashSet<String> = ids.iter().cloned().collect();
+        project::rebuild_within(&tx, &set, PURGED)?;
+        let authors = data_locations::authors(&tx)?;
         tx.commit()?;
-    }
-    project::rebuild(conn)?;
+        (ids, blobs, authors)
+    };
+    data_locations::erase_files(cfg, conn, &authors)?;
     let mut files = Vec::new();
     for h in &blobs {
         if drop_unused_blob(cfg, conn, h)? {
             files.push(h.clone());
         }
     }
-    let line = json!({"at": crate::now_ms(), "asked": asked, "ops": ids, "blobs_deleted": files});
+    let scrubbed = scrub(conn)?;
+    let line = json!({"at": crate::now_ms(), "asked": asked, "ops": ids, "blobs_deleted": files, "scrubbed": scrubbed});
     let mut log = std::fs::OpenOptions::new().create(true).append(true).open(cfg.server.data_dir.join("purge.log"))?;
     writeln!(log, "{line}")?;
+    if !scrubbed {
+        tracing::warn!("purge: readers kept the old database pages; they are overwritten when the server next starts");
+    }
     Ok(ids)
+}
+
+/// Rewrite the database file whole (`VACUUM`) and fold its WAL back in and empty it, so the
+/// bytes of what a purge erased are in no free page, no freed cell and no old WAL frame (D-457).
+/// Measured cost: docs/NOTES.md "Purge scrub". False when a reader kept old pages in use for
+/// longer than it waits; the key stays set and the server's next start scrubs again.
+pub fn scrub(conn: &Connection) -> anyhow::Result<bool> {
+    conn.execute_batch("VACUUM")?;
+    let started = std::time::Instant::now();
+    loop {
+        let (busy, log, done): (i64, i64, i64) =
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        if busy == 0 && log == done {
+            conn.execute("DELETE FROM server_meta WHERE key = ?1", [SCRUB])?;
+            return Ok(true);
+        }
+        if started.elapsed() > std::time::Duration::from_secs(30) {
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// At start, before serving: finish the scrub of a purge whose readers kept old pages (or that
+/// stopped before its scrub).
+pub fn scrub_if_pending(conn: &Connection) -> anyhow::Result<()> {
+    if crate::db::meta(conn, SCRUB)?.is_some() {
+        tracing::info!("finishing a purge's scrub of the database file");
+        scrub(conn)?;
+    }
+    Ok(())
 }
