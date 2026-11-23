@@ -295,7 +295,7 @@ fn public_author_source(space: Option<&str>) -> String {
  JOIN space_member sm ON sm.space_id = c.space_id AND sm.account_id = lm.account_id AND sm.is_present
  WHERE c.deleted_at IS NULL{only} AND {}",
         crate::visibility::visible_message_sql("?2"),
-        crate::perms::can_sql("?2", "c.id", "view")
+        crate::visibility::visible_channel_sql("?2")
     )
 }
 

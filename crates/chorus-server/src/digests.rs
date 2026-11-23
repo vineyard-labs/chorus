@@ -22,6 +22,23 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Digest, i64)> {
 /// Read a usable row without filling a missing one (also usable on a read-only snapshot).
 const FULL: i64 = i64::MIN;
 
+/// Visibility-predicate rule version stamped in `server_meta` (D3 r7 Group F / Astra 11, D-442).
+/// Bump whenever sync visibility changes so persisted `scope_digest` rows computed under an older
+/// rule are never served and are recomputed cleanly after upgrade:
+/// - v1 (implicit / absent): original 1-hop visibility and payload-first message subject.
+/// - v2: entity-first `chorus_core::op::message_subject` (Group A) and cycle-safe recursive
+///   ancestor visibility/history/perms with no 32-hop cap (Group B).
+/// - v3: unified bounded `ancestry.rs` walk enforcing D-442's 32-level nesting cap (depth > 32
+///   and NULL `space_id` fail closed).
+///
+/// Rollback note (D3 r7 Opus 8): because the rule stamp lives once in `server_meta` rather than
+/// per row, downgrading to an older binary that still leaves `digest_rule_version` untouched and
+/// then upgrading back to this binary without clearing `scope_digest` could observe rows written
+/// by the older binary; operators rolling back across visibility-rule versions should run a
+/// `scope_digest` clear (or `project::rebuild`) before serving traffic.
+pub const RULE_VERSION: &str = "3";
+const RULE_VERSION_KEY: &str = "digest_rule_version";
+
 /// How many D-075 cutoffs one pair keeps beside its full row (the full row does not count).
 pub const WINDOWS_PER_PAIR: usize = 4;
 
@@ -33,9 +50,10 @@ fn cached_in(conn: &Connection, account: &str, scope: &str, window: i64) -> anyh
     let entry = conn
         .prepare_cached(
             "SELECT op_count, xor FROM scope_digest WHERE scope=?1 AND account_id=?2 AND window_at=?3
-             AND at_seq = (SELECT coalesce(max(seq), 0) FROM op WHERE scope = ?1)",
+             AND at_seq = (SELECT coalesce(max(seq), 0) FROM op WHERE scope = ?1)
+             AND (SELECT value FROM server_meta WHERE key = 'digest_rule_version') = ?4",
         )?
-        .query_row(params![scope, account, window], |r| {
+        .query_row(params![scope, account, window, RULE_VERSION], |r| {
             Ok(Digest { count: r.get::<_, i64>(0)? as u64, xor: r.get(1)? })
         })
         .optional()?;
@@ -172,7 +190,21 @@ fn evict(conn: &Connection, account: &str, scope: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Drop any `scope_digest` rows computed under an older visibility rule and stamp [`RULE_VERSION`].
+/// Safe and fast to call at startup and before any cache write: a no-op once stamped.
+pub fn ensure_rule_version(conn: &Connection) -> anyhow::Result<bool> {
+    if crate::db::meta(conn, RULE_VERSION_KEY)?.as_deref() == Some(RULE_VERSION) {
+        return Ok(false);
+    }
+    change_visibility_version(conn)?;
+    let n = conn.execute("DELETE FROM scope_digest", [])?;
+    metrics::get().digests_dropped.fetch_add(n as u64, Relaxed);
+    crate::db::set_meta(conn, RULE_VERSION_KEY, RULE_VERSION)?;
+    Ok(true)
+}
+
 fn store(conn: &Connection, account: &str, scope: &str, window: i64, digest: &Digest, seq: i64) -> anyhow::Result<()> {
+    ensure_rule_version(conn)?;
     conn.prepare_cached("INSERT INTO scope_digest(scope,account_id,window_at,op_count,xor,at_seq) VALUES (?1,?2,?3,?4,?5,?6)
         ON CONFLICT(scope,account_id,window_at) DO UPDATE SET op_count=excluded.op_count,xor=excluded.xor,at_seq=excluded.at_seq")?
         .execute(params![scope, account, window, i64::try_from(digest.count)?, digest.xor, seq])?;
@@ -183,13 +215,16 @@ pub fn clear(conn: &Connection) -> anyhow::Result<()> {
     change_visibility_version(conn)?;
     let n = conn.execute("DELETE FROM scope_digest", [])?;
     metrics::get().digests_dropped.fetch_add(n as u64, Relaxed);
+    crate::db::set_meta(conn, RULE_VERSION_KEY, RULE_VERSION)?;
     Ok(())
 }
 
 /// A transactionally updated witness for snapshot catch-up. Ordinary appends do not move it.
-/// Missing on older databases means zero; no log or projection migration is needed.
+/// Missing on older databases means zero; includes [`RULE_VERSION`] so upgrades invalidate
+/// in-flight snapshot bases as well as persisted rows.
 pub(crate) fn visibility_version(conn: &Connection) -> anyhow::Result<String> {
-    Ok(crate::db::meta(conn, "digest_visibility_version")?.unwrap_or_else(|| "0".into()))
+    let v = crate::db::meta(conn, "digest_visibility_version")?.unwrap_or_else(|| "0".into());
+    Ok(format!("{RULE_VERSION}:{v}"))
 }
 
 fn change_visibility_version(conn: &Connection) -> anyhow::Result<()> {
@@ -459,6 +494,9 @@ fn invalidate(conn: &Connection, o: &Op) -> anyhow::Result<usize> {
 
 /// After all projections for this op; hidden appends still advance the row's watermark.
 pub(crate) fn after_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+    if ensure_rule_version(conn)? {
+        return Ok(());
+    }
     let rows = conn
         .prepare_cached("SELECT account_id,op_count,xor,at_seq,window_at FROM scope_digest WHERE scope=?1")?
         .query_map([&o.scope], |r| {

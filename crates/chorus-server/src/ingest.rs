@@ -109,6 +109,9 @@ fn accept_op(
         return Ok((AckResult::err(o.id, e.code(), e.to_string(), false), None));
     }
     let preserved = restoring && o.account_id.is_some() && o.occurred_at.is_some();
+    if !preserved && let Some(why) = op::subject_mismatch(&o) {
+        return Ok((AckResult::err(o.id, "bad_request", format!("invalid payload: {why}"), false), None));
+    }
     let author = if preserved { o.account_id.clone().unwrap_or_default() } else { s.account_id.clone() };
     let allowed = Scope::parse(&o.scope).is_some()
         && can_write(conn, &author, &o.scope)?
@@ -141,8 +144,19 @@ fn accept_op(
     if !preserved && let Some(why) = unproven_blob(conn, &author, &o)? {
         return Ok((AckResult::later(o.id, "blob_pending", why, 30_000), None));
     }
-    // speaking as someone else's member (impersonation in a shared space)
-    if !preserved && let Some(why) = foreign_item(conn, &author, &o)? {
+    // speaking as someone else's member (impersonation in a shared space); for space-scoped
+    // `message.send`/`message.forward` on an existing projected space, `perms::write_decision`
+    // enforces message ownership AFTER checking channel `view` so hidden channels never leak
+    // message existence (D3 r8 / Opus 5).
+    let defer_message_owner = o.scope.starts_with("space:")
+        && matches!(o.kind.as_str(), "message.send" | "message.forward")
+        && conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM space WHERE id = ?1)")?
+            .query_row([o.scope.strip_prefix("space:").unwrap_or_default()], |r| r.get::<_, bool>(0))?;
+    if !preserved
+        && !defer_message_owner
+        && let Some(why) = foreign_item(conn, &author, &o)?
+    {
         return Ok((AckResult::err(o.id, "forbidden", why, false), None));
     }
     if let Some(why) = foreign_speaker(conn, &author, &o)? {
@@ -155,9 +169,13 @@ fn accept_op(
     if let Some(why) = crate::handles::refused(conn, &author, &o)? {
         return Ok((AckResult::err(o.id, "conflict", why, false), None));
     }
-    // channel permissions (perms.rs, D-047)
-    if !preserved && let Some(why) = crate::perms::write_denied(conn, &author, &o)? {
-        return Ok((AckResult::err(o.id, "forbidden", why, false), None));
+    // channel permissions, read-only, speaker policy, and early-edit holds (perms.rs, D-047, D-271)
+    if !preserved && let Some(denial) = crate::perms::write_decision(conn, &author, &o)? {
+        let ack = match denial.retry_after_ms {
+            Some(wait) => AckResult::later(o.id, denial.code, denial.message, wait),
+            None => AckResult::err(o.id, denial.code, denial.message, false),
+        };
+        return Ok((ack, None));
     }
     // slow mode (perms.rs, R22.7 default): on when the server receives it, not when it was written
     // slow mode (D-076): not refused, held: the device sends it again when the wait is over

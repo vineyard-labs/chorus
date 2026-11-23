@@ -474,6 +474,18 @@ together into a slow-mode channel are both held, not the parent held and the chi
 own ids, which ingest accepts idempotently. New clients will not batch a dependent with its parent;
 installed ones still do.
 
+**A dependent across batches (`unknown_parent`).** When the parent is not in the same batch, the
+device decides from what it knows of the op that creates the entity (`ClientStore::parent_state`):
+its own creating op still unconfirmed (held by slow mode, waiting for an upload, offline, or being
+restored) — the dependent waits for it with no time or attempt cap, because the parent's own hold
+already bounds the wait; a creating op it rejected or dismissed from *Sync issues* — the dependent
+goes to *Sync issues* at once; a creating op it has confirmed that the server no longer knows (it
+was erased) — the same; a parent it has never had — the dependent waits at most 5 answers or
+5 minutes (`UNKNOWN_PARENT_MAX_RETRIES`, `UNKNOWN_PARENT_MAX_HOLD_MS`), then goes to *Sync issues*.
+This holds only for ops the server answers with `unknown_parent`: today `message.edit` and poll
+vote, close and nudge. A reaction, a pin or a new thread on a message the server has not accepted
+yet is refused for good (`forbidden`) — a known gap, PROGRESS.md I-D3c.
+
 Local tables mirror the server's (`op` with `seq` nullable for pending ops, plus projections).
 
 ```

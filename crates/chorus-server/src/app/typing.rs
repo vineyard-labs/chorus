@@ -45,15 +45,17 @@ pub(super) struct DeviceTyping {
 #[derive(Default)]
 pub(super) struct Starts(HashMap<(String, String), i64>);
 
-fn channel(conn: &Connection, account: &str, channel: &str) -> Option<(String, String)> {
-    if !crate::perms::can(conn, account, channel, "view").unwrap_or(false) {
+pub(crate) fn channel(conn: &Connection, account: &str, channel: &str) -> Option<(String, String)> {
+    if !crate::visibility::channel_visible(conn, account, channel).unwrap_or(false) {
         return None;
     }
-    let row: (String, String) = conn.query_row(
+    conn.query_row(
         "SELECT s.id, s.kind FROM channel c JOIN space s ON s.id=c.space_id WHERE c.id=?1 AND c.deleted_at IS NULL AND s.deleted_at IS NULL",
-        [channel], |r| Ok((r.get(0)?, r.get(1)?)),
-    ).optional().ok()??;
-    crate::ingest::can_access(conn, account, &format!("space:{}", row.0)).unwrap_or(false).then_some(row)
+        [channel],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .ok()?
 }
 
 fn shared(conn: &Connection, account: &str) -> bool {
@@ -356,5 +358,90 @@ mod tests {
         assert!(f.take("desk").is_empty());
         f.send(Some("kai"), Audience::All, State::Start, 5000);
         assert_eq!(f.take("desk")[0]["state"], "start");
+    }
+
+    #[test]
+    fn live_typing_respects_ancestor_visibility() {
+        let mut f = Fixture::new("shared");
+        f.opt_in();
+        // Private aside ancestor M0 -> thread T1 -> M1 -> thread T2
+        f.conn
+            .execute(
+                "INSERT INTO message(id,channel_id,account_id,occurred_at,received_at,text,entities,visibility)
+                 VALUES ('m_aside','ch','own',10,10,'secret','[]','{\"mode\":\"system_only\"}')",
+                [],
+            )
+            .unwrap();
+        f.conn
+            .execute(
+                "INSERT INTO channel(id,space_id,kind,parent_message_id,created_at) VALUES ('t_aside','space','thread','m_aside',11)",
+                [],
+            )
+            .unwrap();
+        // `own` typing in `t_aside` reaches own devices (`desk`) but NEVER `friend` (`other`).
+        receive(
+            &f.conn,
+            &mut f.peers,
+            "sender",
+            Input {
+                channel: "t_aside".into(),
+                member: Some("kai".into()),
+                audience: Audience::All,
+                state: State::Start,
+            },
+            1000,
+            &mut f.starts,
+        );
+        assert_eq!(f.take("desk").len(), 1, "own device receives typing in own aside thread");
+        assert!(f.take("friend").is_empty(), "other account must not receive typing for private aside thread");
+        // `friend` typing into `t_aside` is silently dropped.
+        receive(
+            &f.conn,
+            &mut f.peers,
+            "friend",
+            Input {
+                channel: "t_aside".into(),
+                member: Some("foreign".into()),
+                audience: Audience::All,
+                state: State::Start,
+            },
+            1000,
+            &mut f.starts,
+        );
+        assert!(f.take("sender").is_empty(), "friend typing into hidden aside thread must be dropped");
+
+        // Pre-join ancestor M_pre (received_at=10) when `other` joined at 50 and `history` is denied.
+        f.conn
+            .execute(
+                "INSERT INTO space_permission(space_id,target_type,target_id,allow,deny,hlc)
+                 VALUES ('space','role','everyone','[]','[\"history\"]','a')",
+                [],
+            )
+            .unwrap();
+        f.conn
+            .execute("UPDATE space_member SET joined_at=50 WHERE space_id='space' AND account_id='other'", [])
+            .unwrap();
+        f.conn
+            .execute(
+                "INSERT INTO message(id,channel_id,account_id,occurred_at,received_at,text,entities)
+                 VALUES ('m_pre','ch','own',10,10,'old','[]')",
+                [],
+            )
+            .unwrap();
+        f.conn
+            .execute(
+                "INSERT INTO channel(id,space_id,kind,parent_message_id,created_at) VALUES ('t_pre','space','thread','m_pre',11)",
+                [],
+            )
+            .unwrap();
+        receive(
+            &f.conn,
+            &mut f.peers,
+            "sender",
+            Input { channel: "t_pre".into(), member: Some("kai".into()), audience: Audience::All, state: State::Start },
+            4000,
+            &mut f.starts,
+        );
+        assert!(f.take("friend").is_empty(), "other account must not receive typing for pre-join hidden thread");
     }
 }

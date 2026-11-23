@@ -7,7 +7,7 @@
 //! | `activity::fronting` | who a `fronting` chat rule counts at `at`: a configured account's `chat_alerts` pool of the channel's selected front; otherwise the legacy `front_interval` members at level `front`/`cocon` with **`end_at IS NULL`**, ignoring `at` entirely (IDENTITY.md §2's compatibility note). |
 //! | `activity::member_rule` | `pref notify_member:<id>` → `mentions` (default `always`) and `dms` (default `fronting`); anything else is the default. |
 //! | `activity::own_kind` | the internal-space owner's own ping: channel level `none` → nothing; a mention of an own member under that member's `mentions` rule; a `member_dm` under the `dms` rule; level `all` → `message`; then `notify_chat`'s per-kind switch. The message's own authors are never pinged for. |
-//! | `activity::on_op`, `queue` | other accounts: only `scope_access` holders sync would send the message to; `reply`/`mention`/`dm`; a private chat (D-098) pings under the kept members' `dms` rule instead; `reply_as` from the `reply_as_mentioned` pref (first mentioned member of theirs, not an author), overridden by `kept_to(…).first()` which also titles it "· for {name}". |
+//! | `activity::on_op`, `queue` | other accounts: only `scope_access` holders sync would send the message to; `reply`/`mention`/`dm`; a private chat (D-098) pings under the kept members' `dms` rule instead; `reply_as` from the `reply_as_mentioned` pref (first mentioned member of theirs, not an author), overridden by the first eligible kept speaker; the first kept member titles it "· for {name}". |
 //! | `activity::poll_nudge` | one notification naming the nudged own members whose `mentions` rule rings at `now` and who have not voted. |
 //! | `activity::own_switch_text`, `named_front_text`, `legacy_front_text` | the text of an own-switch notification: a configured account's Body presence by layer (`front` first, then other layers in level order, each by its own name); a legacy account's `front` names and a `· co-con …` part, `present` never mentioned. |
 //!
@@ -16,8 +16,39 @@
 
 mod common;
 
+use chorus_core::hlc::Hlc;
+use chorus_core::id::new_id;
+use chorus_core::op::Op;
+use chorus_core::time::TimeSource;
 use common::identity::{World, dm, internal};
 use serde_json::{Value, json};
+
+/// A `message.send` op built outside ingest, as a preserved (restore) push arrives: `activity::on_op`
+/// is called directly so the notification decision is exercised even though the write check would
+/// refuse a new send into a closed chat.
+fn message_op(account: &str, space: &str, channel: &str, member: &str, at: i64) -> Op {
+    Op {
+        id: new_id(at as u64, [0x71; 10]),
+        kind: "message.send".into(),
+        v: 1,
+        scope: format!("space:{space}"),
+        entity_id: Some(new_id(at as u64, [0x72; 10])),
+        hlc: Hlc::new(at as u64, 0, 7),
+        device_at: at,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload: json!({"channel_id": channel, "authors": [member], "text": "secret", "entities": []}),
+        seq: None,
+        account_id: Some(account.into()),
+        device_id: Some("phone".into()),
+        occurred_at: None,
+        received_at: None,
+    }
+}
 
 const POLL: &str = r#"{"question": "Dinner?", "options": [{"id": "a", "text": "Soup"}, {"id": "b", "text": "Rice"}]}"#;
 
@@ -366,4 +397,304 @@ fn the_internal_channels_level_decides() {
     let default = w.channel(&a, &own, "text", "plain", json!({}));
     w.say(&a, &own, &default, &[&kai], "nothing to see");
     assert_eq!(delivered(&w, &a, "message").len(), 1);
+}
+
+/// Astra 2: a closed or indeterminate private chat must queue no notification at all. Before the
+/// fix the ordinary DM reason survived the (then empty) kept list and the queue copied the message
+/// text into it; the write check closing new sends is not enough, because a preserved push reaches
+/// `activity::on_op` without it.
+#[test]
+fn a_closed_private_chat_queues_no_notification() {
+    for malformed in [false, true] {
+        let mut w = World::new();
+        let a = w.account("system", "a");
+        let b = w.account("person", "b");
+        let (space, _general) = dm(&mut w, &a, &b);
+        let kai = w.member(&a, "Kai");
+        let chat = w.private_channel(&a, &space, "Kai", &[kai.as_str()]);
+        if malformed {
+            w.c.execute("UPDATE channel SET member_ids = ?2 WHERE id = ?1", rusqlite::params![chat, r#"{"a": 1}"#])
+                .unwrap();
+        } else {
+            w.op(&a, "channel.archive", &format!("space:{space}"), &chat, json!({}));
+        }
+        let at = w.at();
+        let op = message_op(&a, &space, &chat, &kai, at);
+        chorus_server::activity::on_op(&w.c, &op, at).unwrap();
+        for kind in ["dm", "member_dm", "message", "mention"] {
+            assert!(
+                delivered(&w, &b, kind).is_empty(),
+                "malformed={malformed}: a closed private chat queued a {kind} notification"
+            );
+        }
+    }
+}
+
+/// D3 r3 finding 3: D-264's notification half. §5.7: a chat with an excluded member here "sends our
+/// account no notification for that chat while an excluded member is here" and "sends no
+/// `member_dm` ping while one is here". The write half already refused the excluded author; the
+/// notification path still queued the message text — under `Open` (a shared room, a DM kept to
+/// nobody) and under `Members` (the kept members' DM rule). Each case has a control with the
+/// excluded member away, which must still ring.
+#[test]
+fn a_chat_hidden_by_an_exclusion_queues_no_notification() {
+    const KINDS: [&str; 4] = ["dm", "member_dm", "message", "mention"];
+    let count = |w: &World, account: &str| KINDS.iter().map(|k| delivered(w, account, k).len()).sum::<usize>();
+    let front = |w: &mut World, account: &str, member: &str| {
+        w.legacy_switch(account, json!([{"subject_type": "member", "subject_id": member, "level": "front"}]));
+    };
+
+    // `Open` in a shared space: the room is not a private chat at all
+    let mut s = shared();
+    let (a, b, kai, june, robin) = (s.a.clone(), s.b.clone(), s.kai.clone(), s.june.clone(), s.robin.clone());
+    let room = s.general.clone();
+    s.w.pref(&a, &format!("notify_channel:{room}"), json!("all"));
+    s.w.pref(&a, &format!("chat_exclude:{room}"), json!([kai]));
+    front(&mut s.w, &a, &june);
+    let at = s.w.at();
+    s.w.say_at(&b, &s.space, &room, &[&robin], "hi", at, json!({"entities": [World::mention(&june)]}));
+    assert_eq!(count(&s.w, &a), 1, "control: Kai away, the room rings");
+    front(&mut s.w, &a, &kai);
+    let at = s.w.at();
+    s.w.say_at(&b, &s.space, &room, &[&robin], "secret", at, json!({"entities": [World::mention(&june)]}));
+    assert_eq!(count(&s.w, &a), 1, "Kai here: the room is hidden, so nothing is queued");
+
+    // `Open` in a DM kept to nobody, and `Members` in a DM's private chat
+    for private in [false, true] {
+        let mut w = World::new();
+        let a = w.account("system", "a");
+        let b = w.account("person", "b");
+        let (space, general) = dm(&mut w, &a, &b);
+        let kai = w.member(&a, "Kai");
+        let june = w.member(&a, "June");
+        let robin = w.member(&b, "Robin");
+        let chat =
+            if private { w.private_channel(&a, &space, "Kept", &[kai.as_str(), june.as_str()]) } else { general };
+        w.pref(&a, &format!("notify_member:{june}"), json!({"dms": "always"}));
+        w.pref(&a, &format!("chat_exclude:{chat}"), json!([kai]));
+        front(&mut w, &a, &june);
+        w.say(&b, &space, &chat, &[&robin], "hi");
+        assert_eq!(count(&w, &a), 1, "private={private}: control: Kai away, the chat rings");
+        front(&mut w, &a, &kai);
+        w.say(&b, &space, &chat, &[&robin], "secret");
+        assert_eq!(count(&w, &a), 1, "private={private}: Kai here: nothing is queued");
+    }
+}
+
+/// D3 r3 finding 4: a shared room's `member_ids` has no effect (D-155), so an unreadable one must not
+/// close the room's notifications. `kept_answer` checked the list before the space kind and
+/// answered `Closed`, which dropped every notification for the room (and for a thread in it whose
+/// own list is unreadable). In a DM the same list still closes the chat
+/// (`a_closed_private_chat_queues_no_notification`).
+#[test]
+fn a_malformed_list_in_a_shared_space_does_not_close_it() {
+    let mut s = shared();
+    let (a, b, june, robin) = (s.a.clone(), s.b.clone(), s.june.clone(), s.robin.clone());
+    let room = s.general.clone();
+    let first = s.w.say(&a, &s.space, &room, &[june.as_str()], "start");
+    let thread = s.w.channel(&a, &s.space, "thread", "t", json!({"parent_message_id": first}));
+    for channel in [&room, &thread] {
+        s.w.c
+            .execute("UPDATE channel SET member_ids = ?2 WHERE id = ?1", rusqlite::params![channel, r#"{"a": 1}"#])
+            .unwrap();
+    }
+    for (n, channel) in [&room, &thread].into_iter().enumerate() {
+        let at = s.w.at();
+        s.w.say_at(&b, &s.space, channel, &[&robin], "hi", at, json!({"entities": [World::mention(&june)]}));
+        assert_eq!(delivered(&s.w, &a, "mention").len(), n + 1, "D-155: the mention still rings in {channel}");
+    }
+}
+
+#[test]
+fn a_closed_nested_dm_thread_queues_no_notification() {
+    for damage in ["archived", "deleted", "malformed", "cycle"] {
+        let mut w = World::new();
+        let a = w.account("system", "a");
+        let b = w.account("person", "b");
+        let (space, _) = dm(&mut w, &a, &b);
+        let kai = w.member(&a, "Kai");
+        let robin = w.member(&b, "Robin");
+        let chat = w.private_channel(&a, &space, "Kai", &[&kai]);
+        let first = w.say(&a, &space, &chat, &[&kai], "start");
+        let thread = w.channel(&a, &space, "thread", "first", json!({"parent_message_id": first}));
+        let second = w.say(&a, &space, &thread, &[&kai], "continue");
+        let nested = w.channel(&a, &space, "thread", "second", json!({"parent_message_id": second}));
+        match damage {
+            "archived" | "deleted" => {
+                let kind = if damage == "archived" { "channel.archive" } else { "channel.delete" };
+                w.op(&a, kind, &format!("space:{space}"), &chat, json!({}));
+            }
+            "malformed" => {
+                w.c.execute("UPDATE channel SET member_ids = '{}' WHERE id = ?1", [&chat]).unwrap();
+            }
+            "cycle" => {
+                w.c.execute("UPDATE channel SET parent_message_id = ?2 WHERE id = ?1", [&thread, &second]).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let at = w.at();
+        chorus_server::activity::on_op(&w.c, &message_op(&b, &space, &nested, &robin, at), at).unwrap();
+        for kind in ["dm", "member_dm", "message", "mention"] {
+            assert!(delivered(&w, &a, kind).is_empty(), "{damage}: closed nested thread queued {kind}");
+        }
+    }
+}
+
+#[test]
+fn a_closed_internal_chat_queues_no_notification_for_the_author() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let kai = w.member(&a, "Kai");
+    let space = internal(&mut w, &a);
+    let chat = w.channel(&a, &space, "text", "loud", json!({}));
+    w.pref(&a, &format!("notify_channel:{chat}"), json!("all"));
+
+    w.say(&a, &space, &chat, &[&kai], "control");
+    assert_eq!(delivered(&w, &a, "message").len(), 1);
+    w.op(&a, "channel.archive", &format!("space:{space}"), &chat, json!({}));
+    let at = w.at();
+    chorus_server::activity::on_op(&w.c, &message_op(&a, &space, &chat, &kai, at), at).unwrap();
+    assert_eq!(delivered(&w, &a, "message").len(), 1, "the queue must skip a closed chat for its author too");
+}
+
+#[test]
+fn a_notification_suggests_only_an_allowed_reply_speaker() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let (space, _) = dm(&mut w, &a, &b);
+    let kai = w.member(&a, "Kai");
+    let june = w.member(&a, "June");
+    let robin = w.member(&b, "Robin");
+    let chat = w.private_channel(&a, &space, "Kept", &[&kai, &june]);
+    w.pref(&a, &format!("notify_member:{june}"), json!({"dms": "always"}));
+    w.pref(&a, "notify_chat", json!({"reply_as_mentioned": true}));
+    w.pref(&a, &format!("chat_exclude:{chat}"), json!([kai]));
+
+    let at = w.at();
+    w.say_at(&b, &space, &chat, &[&robin], "hi", at, json!({"entities": [World::mention(&kai)]}));
+    let got = delivered(&w, &a, "member_dm");
+    assert_eq!(got.len(), 1, "Kai is away, so the chat can ring");
+    assert_eq!(got[0]["reply_as"], json!(june), "the excluded first kept member cannot speak");
+}
+
+/// D3 r5 Astra 4: a poll nudge copies the poll's question into a notification, so a message-backed
+/// nudge follows the chat's notification policy like any message: a room an exclusion hides while
+/// the excluded member is here rings nothing. Before, the nudge never asked, and the question of a
+/// poll in Kai's hidden room rang on the account's devices while Kai was fronting.
+#[test]
+fn a_poll_nudge_in_a_hidden_chat_rings_nothing() {
+    let mut s = shared();
+    let (a, kai, june) = (s.a.clone(), s.kai.clone(), s.june.clone());
+    let room = s.general.clone();
+    let at = s.w.at();
+    let poll = s.w.say_at(
+        &a,
+        &s.space,
+        &room,
+        &[&june],
+        "Dinner?",
+        at,
+        json!({"poll": serde_json::from_str::<Value>(POLL).unwrap()}),
+    );
+    s.w.pref(&a, &format!("chat_exclude:{room}"), json!([kai]));
+    let front = |w: &mut World, member: &str| {
+        w.legacy_switch(&a, json!([{"subject_type": "member", "subject_id": member, "level": "front"}]));
+    };
+    let nudge = |w: &mut World| {
+        w.c.execute("UPDATE poll_nudge SET nudged_at = 0", []).unwrap();
+        w.op(&a, "poll.nudge", &format!("account:{a}"), &poll, json!({"member_ids": [june], "by_member_id": june}));
+    };
+    front(&mut s.w, &kai);
+    nudge(&mut s.w);
+    assert!(delivered(&s.w, &a, "poll_nudge").is_empty(), "Kai here: the hidden room's poll rings nothing");
+    front(&mut s.w, &june);
+    nudge(&mut s.w);
+    let got = delivered(&s.w, &a, "poll_nudge");
+    assert_eq!(got.len(), 1, "control: Kai away, the nudge rings");
+    assert_eq!(got[0]["text"], "Dinner?");
+
+    // a DM chat kept to Kai names only Kai: June is not one of the members it is kept to
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let (space, _general) = dm(&mut w, &a, &b);
+    let kai = w.member(&a, "Kai");
+    let june = w.member(&a, "June");
+    let chat = w.private_channel(&a, &space, "Kept", &[kai.as_str()]);
+    let at = w.at();
+    let poll = w.say_at(
+        &a,
+        &space,
+        &chat,
+        &[&kai],
+        "Dinner?",
+        at,
+        json!({"poll": serde_json::from_str::<Value>(POLL).unwrap()}),
+    );
+    let scope = format!("account:{a}");
+    w.op(&a, "poll.nudge", &scope, &poll, json!({"member_ids": [june], "by_member_id": kai}));
+    assert!(delivered(&w, &a, "poll_nudge").is_empty(), "June is not in Kai's chat");
+    w.op(&a, "poll.nudge", &scope, &poll, json!({"member_ids": [kai], "by_member_id": kai}));
+    let got = delivered(&w, &a, "poll_nudge");
+    assert_eq!(got.len(), 1, "control: Kai is");
+    assert_eq!(got[0]["title"], "Kai nudged Kai");
+}
+
+/// D3 r5 Astra 5: a chat notification is queued with the message's words in it, and the worker
+/// delivers it later. If the chat closes in between (here: the member an exclusion hides it from
+/// starts fronting), delivering would show the words anyway, so the worker asks the chat's policy
+/// again and cancels the row: no push leaves, and the row is never delivered.
+#[test]
+fn a_queued_chat_notification_is_cancelled_when_the_chat_closes() {
+    use chorus_server::push;
+    use p256::elliptic_curve::sec1::ToSec1Point;
+    let mut s = shared();
+    let (a, b, kai, june, robin) = (s.a.clone(), s.b.clone(), s.kai.clone(), s.june.clone(), s.robin.clone());
+    let room = s.general.clone();
+    // a's phone has a push endpoint, so a delivered row would leave as a push
+    s.w.c
+        .execute(
+            "INSERT INTO device (id, account_id, short_id, name, platform, public_key, created_at)
+             VALUES ('a-phone', ?1, 'aabbccdd', 'Phone', 'android', 'k', 0)",
+            [&a],
+        )
+        .unwrap();
+    let ua = p256::SecretKey::from_slice(&[5; 32]).unwrap();
+    let reg = push::Registration {
+        endpoint: "https://ntfy.example/upA?up=1".into(),
+        p256dh: push::b64url(ua.public_key().to_sec1_point(false).as_bytes()),
+        auth: push::b64url(&[8; 16]),
+    };
+    push::register(&s.w.c, "a-phone", &reg).unwrap();
+    s.w.pref(&a, &format!("notify_channel:{room}"), json!("all"));
+    s.w.pref(&a, &format!("chat_exclude:{room}"), json!([kai]));
+    let front = |w: &mut World, member: &str| {
+        w.legacy_switch(&a, json!([{"subject_type": "member", "subject_id": member, "level": "front"}]));
+    };
+    let pending = |w: &World| {
+        w.count(
+            "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND delivered_at IS NULL
+               AND cancelled_at IS NULL",
+            &[&a],
+        )
+    };
+    let delivered_rows = |w: &World| {
+        w.count("SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND delivered_at IS NOT NULL", &[&a])
+    };
+
+    // control: Kai stays away, the queued row is delivered as one push
+    front(&mut s.w, &june);
+    s.w.say(&b, &s.space, &room, &[&robin], "hi");
+    assert_eq!(pending(&s.w), 1);
+    assert_eq!(s.w.due().pushes.len(), 1, "control: delivered while the room is open");
+    assert_eq!(delivered_rows(&s.w), 1);
+
+    // Kai arrives between the queue and the worker
+    s.w.say(&b, &s.space, &room, &[&robin], "secret");
+    assert_eq!(pending(&s.w), 1, "queued while Kai was away");
+    front(&mut s.w, &kai);
+    assert!(s.w.due().pushes.is_empty(), "no push leaves for a chat that closed");
+    assert_eq!(delivered_rows(&s.w), 1, "the row queued before Kai arrived is never delivered");
+    assert_eq!(pending(&s.w), 0, "it is cancelled, not left to deliver later");
 }

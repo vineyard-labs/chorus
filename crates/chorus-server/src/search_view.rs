@@ -41,22 +41,130 @@ impl<'a> CurrentView<'a> {
         })
     }
     pub fn channel_visible(&mut self, id: &str) -> Result<bool, DataError> {
-        self.channel(id, &mut HashSet::new())
-    }
-    pub fn message(&mut self, id: &str) -> Result<bool, DataError> {
-        self.message_inner(id, &mut HashSet::new())
-    }
-    fn message_inner(&mut self, id: &str, seen: &mut HashSet<String>) -> Result<bool, DataError> {
-        if seen.len() > 256 || !seen.insert(format!("m:{id}")) {
+        if let Some(&ok) = self.channels.get(id) {
+            return Ok(ok);
+        }
+        let crate::ancestry::WalkOutcome::Root { space_id, hops } = crate::ancestry::walk(self.conn, id)? else {
+            self.channels.insert(id.to_string(), false);
+            return Ok(false);
+        };
+        let Some(space_kind): Option<String> = self
+            .conn
+            .prepare_cached(
+                "SELECT s.kind FROM space s
+                 WHERE s.id = ?1 AND s.deleted_at IS NULL
+                   AND EXISTS(SELECT 1 FROM scope_access sa WHERE sa.account_id = ?2 AND sa.scope = 'space:' || s.id)",
+            )?
+            .query_row(params![&space_id, self.p.account_id], |r| r.get(0))
+            .optional()?
+        else {
+            self.channels.insert(id.to_string(), false);
+            return Ok(false);
+        };
+        let root_id = &hops.last().expect("Root has at least one hop").channel.id;
+        if !crate::perms::can(self.conn, &self.p.account_id, root_id, "view")? {
+            self.channels.insert(id.to_string(), false);
             return Ok(false);
         }
-        let Some((channel, owner, visibility, at)) = self.conn.query_row(
-            "SELECT channel_id, account_id, visibility, occurred_at FROM message WHERE id=?1 AND deleted_at IS NULL", [id],
-            |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,i64>(3)?))).optional()? else { return Ok(false) };
+        let hist_sql = format!("SELECT {} FROM message m WHERE m.id = ?1", crate::visibility::history_sql("?2", "m"));
+        // Evaluate top-down (root -> leaf) iteratively so every hop memoizes into `self.channels`
+        // with zero call-stack recursion.
+        let mut ok = true;
+        for idx in (0..hops.len()).rev() {
+            let step = &hops[idx];
+            let ch_id = &step.channel.id;
+            if let Some(&cached) = self.channels.get(ch_id) {
+                if !cached {
+                    ok = false;
+                    break;
+                }
+                continue;
+            }
+            if step.channel.deleted || step.channel.archived {
+                self.channels.insert(ch_id.clone(), false);
+                ok = false;
+                break;
+            }
+            // Missing membership is compatible with ordinary channels; malformed stored membership
+            // is never an empty/unrestricted list, including on a thread and its ancestors.
+            let listed: Vec<String> = match step.channel.member_ids.as_deref() {
+                None => Vec::new(),
+                Some(raw) => match serde_json::from_str(raw) {
+                    Ok(ids) => ids,
+                    Err(_) => {
+                        self.channels.insert(ch_id.clone(), false);
+                        ok = false;
+                        break;
+                    }
+                },
+            };
+            let mut hop_ok = true;
+            if step.channel.kind == "thread" {
+                let Some(parent) = step.via_parent.as_ref() else {
+                    hop_ok = false;
+                    self.channels.insert(ch_id.clone(), hop_ok);
+                    ok = false;
+                    break;
+                };
+                // Per D-273, a soft-deleted parent message leaves its thread open in search;
+                // still enforce token ownership, parent channel cutoff, audience, and join history.
+                let parent_owner = parent.account_id.as_deref().unwrap_or_default();
+                let parent_ch = parent.channel_id.as_deref().unwrap_or_default();
+                if (!self.p.is_device() && parent_owner != self.p.account_id)
+                    || self.cutoff(parent_ch)?.is_some_and(|t| parent.occurred_at <= t)
+                    || !self.audience(parent_owner, parent.visibility.as_deref())
+                    || !self
+                        .conn
+                        .prepare_cached(&hist_sql)?
+                        .query_row(params![&parent.id, self.p.account_id], |r| r.get::<_, bool>(0))?
+                {
+                    hop_ok = false;
+                }
+            } else {
+                // Search always uses the recorded current front, regardless of the chat-list toggle
+                // (the one kept-chat predicate, shared with `kept_chat_visible`).
+                hop_ok = kept_chat_rule(
+                    self.conn,
+                    &self.p.account_id,
+                    &step.channel.kind,
+                    &space_kind,
+                    &listed,
+                    &self.front,
+                )?;
+            }
+            self.channels.insert(ch_id.clone(), hop_ok);
+            if !hop_ok {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            self.channels.insert(id.to_string(), false);
+        }
+        Ok(ok)
+    }
+    pub fn message(&mut self, id: &str) -> Result<bool, DataError> {
+        let Some((Some(channel), Some(owner), visibility, at)) = self
+            .conn
+            .prepare_cached(
+                "SELECT channel_id, account_id, visibility, occurred_at FROM message WHERE id=?1 AND deleted_at IS NULL",
+            )?
+            .query_row([id], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .optional()?
+        else {
+            return Ok(false);
+        };
         if !self.p.is_device() && owner != self.p.account_id {
             return Ok(false);
         }
-        if !self.channel(&channel, seen)? {
+        if !self.channel_visible(&channel)? {
             return Ok(false);
         }
         if self.cutoff(&channel)?.is_some_and(|t| at <= t) {
@@ -99,61 +207,11 @@ impl<'a> CurrentView<'a> {
         self.audiences.insert(raw.to_string(), (public, own));
         public || (owner == self.p.account_id && own)
     }
-    fn channel(&mut self, id: &str, seen: &mut HashSet<String>) -> Result<bool, DataError> {
-        if let Some(ok) = self.channels.get(id) {
-            return Ok(*ok);
-        }
-        if !seen.insert(format!("c:{id}")) {
-            return Ok(false);
-        }
-        let Some((kind, parent, listed, space_kind)) = self
-            .conn
-            .query_row(
-                "SELECT c.kind,c.parent_message_id,c.member_ids,s.kind FROM channel c JOIN space s ON s.id=c.space_id
-             WHERE c.id=?1 AND c.deleted_at IS NULL AND c.archived_at IS NULL AND s.deleted_at IS NULL
-             AND EXISTS(SELECT 1 FROM scope_access sa WHERE sa.account_id=?2 AND sa.scope='space:'||s.id)",
-                params![id, self.p.account_id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                },
-            )
-            .optional()?
-        else {
-            return Ok(false);
-        };
-        // Missing membership is compatible with ordinary channels; malformed stored membership
-        // is never an empty/unrestricted list, including on a thread and its ancestors.
-        let listed: Vec<String> = match listed.as_deref() {
-            None => Vec::new(),
-            Some(raw) => match serde_json::from_str(raw) {
-                Ok(ids) => ids,
-                Err(_) => {
-                    self.channels.insert(id.to_string(), false);
-                    return Ok(false);
-                }
-            },
-        };
-        let mut ok = crate::perms::can(self.conn, &self.p.account_id, id, "view")?;
-        if ok && kind == "thread" {
-            ok = match parent {
-                Some(p) => self.message_inner(&p, seen)?,
-                None => false,
-            };
-        } else if ok {
-            ok = kept_chat_rule(self.conn, &self.p.account_id, &kind, &space_kind, &listed, &self.front)?;
-        }
-        self.channels.insert(id.to_string(), ok);
-        Ok(ok)
-    }
     /// The D-098 kept-chat rule alone, for a REST read that has already applied the channel's
     /// permissions: a chat kept to some members is visible only while one of them fronts. The same
-    /// predicate [`CurrentView::channel`] applies. A verdict is asked once per channel per request:
-    /// a channel list or a page of thread replies would otherwise repeat the row and its parent's.
+    /// predicate [`CurrentView::channel_visible`] applies to the chain's root. A verdict is asked
+    /// once per channel per request: a channel list or a page of thread replies would otherwise
+    /// repeat the row and its parent's.
     pub fn kept_chat_visible(&mut self, channel: &str) -> Result<bool, DataError> {
         if let Some(ok) = self.kept.get(channel) {
             return Ok(*ok);
@@ -162,61 +220,54 @@ impl<'a> CurrentView<'a> {
         self.kept.insert(channel.to_string(), ok);
         Ok(ok)
     }
+    /// One ancestry walk (D-442, D-443; never a loop of its own): only a chain that reaches its
+    /// root counts, and the kept-chat rule reads the root's `member_ids` alone, as core's `chat_at`
+    /// does; a thread's own list counts only for being malformed. Whether a hop is archived (or a
+    /// parent message soft-deleted, D-273) is the caller's own check, and the REST callers have
+    /// already made it (`channel_space`, `readable()`, the channel list's SQL). Every hop's verdict
+    /// is memoized, so a page of replies in sibling threads walks the shared part once.
     fn kept_chat_uncached(&mut self, channel: &str) -> Result<bool, DataError> {
-        let mut channel = channel.to_string();
-        for _ in 0..8 {
-            let Some((kind, parent, listed, space_kind)) = self
-                .conn
-                .query_row(
-                    // only the kept-chat question: whether the channel is archived (or its parent
-                    // message deleted) is the caller's own check, and the REST callers have already
-                    // made it (`channel_space`, `readable()`, the channel list's SQL)
-                    "SELECT c.kind,c.parent_message_id,c.member_ids,coalesce(s.kind,'') FROM channel c
-                     JOIN space s ON s.id=c.space_id
-                     WHERE c.id=?1 AND c.deleted_at IS NULL AND s.deleted_at IS NULL",
-                    [&channel],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, Option<String>>(1)?,
-                            r.get::<_, Option<String>>(2)?,
-                            r.get::<_, String>(3)?,
-                        ))
-                    },
-                )
-                .optional()?
-            else {
-                return Ok(false);
-            };
-            let listed: Vec<String> = match listed.as_deref() {
-                None => Vec::new(),
-                Some(raw) => match serde_json::from_str(raw) {
-                    Ok(ids) => ids,
-                    // malformed stored membership is never unrestricted
-                    Err(_) => return Ok(false),
-                },
-            };
-            if !kept_chat_rule(self.conn, &self.p.account_id, &kind, &space_kind, &listed, &self.front)? {
-                return Ok(false);
+        let crate::ancestry::WalkOutcome::Root { space_id, hops } = crate::ancestry::walk(self.conn, channel)? else {
+            return Ok(false);
+        };
+        let Some(space_kind): Option<String> = self
+            .conn
+            .prepare_cached("SELECT coalesce(kind,'') FROM space WHERE id=?1 AND deleted_at IS NULL")?
+            .query_row([&space_id], |r| r.get(0))
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        // root (last hop) down to the starting channel
+        let mut ok = true;
+        for (idx, step) in hops.iter().enumerate().rev() {
+            if let Some(&cached) = self.kept.get(&step.channel.id) {
+                ok = cached;
+                continue;
             }
-            // A thread is as private as the message it hangs under: check that message's channel
-            // too, and that the parent itself is still there.
-            if kind != "thread" {
-                return Ok(true);
+            if ok {
+                // malformed stored membership is never unrestricted, on any hop
+                let listed: Option<Vec<String>> = match step.channel.member_ids.as_deref() {
+                    None => Some(Vec::new()),
+                    Some(raw) => serde_json::from_str(raw).ok(),
+                };
+                ok = match listed {
+                    None => false,
+                    Some(_) if step.channel.deleted => false,
+                    Some(listed) if idx + 1 == hops.len() => kept_chat_rule(
+                        self.conn,
+                        &self.p.account_id,
+                        &step.channel.kind,
+                        &space_kind,
+                        &listed,
+                        &self.front,
+                    )?,
+                    Some(_) => true,
+                };
             }
-            let Some(parent) = parent else { return Ok(false) };
-            let Some(next) = self
-                .conn
-                .query_row("SELECT channel_id FROM message WHERE id=?1", [&parent], |r| r.get::<_, String>(0))
-                .optional()?
-            else {
-                // the parent is gone: the caller's own rules already decided whether the thread is
-                // readable, so this check has nothing to add
-                return Ok(true);
-            };
-            channel = next;
+            self.kept.insert(step.channel.id.clone(), ok);
         }
-        Ok(false)
+        Ok(ok)
     }
 
     pub fn card(&mut self, id: &str) -> Result<Option<Value>, DataError> {
@@ -304,7 +355,7 @@ impl<'a> CurrentView<'a> {
         let ids = st.query_map([&self.p.account_id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
         let mut allowed = Vec::new();
         for id in ids {
-            if self.channel(&id, &mut HashSet::new())? {
+            if self.channel_visible(&id)? {
                 allowed.push(id);
             }
         }

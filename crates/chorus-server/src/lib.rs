@@ -1,6 +1,7 @@
 //! Chorus server: op log, projections, sync, API (docs/SYNC.md, docs/API.md).
 
 pub mod activity;
+pub mod ancestry;
 pub mod api_data;
 pub mod api_fronts;
 pub mod api_journal;
@@ -25,6 +26,7 @@ pub mod handover;
 pub mod health;
 pub mod home;
 pub mod home_install;
+pub mod identity_load;
 pub mod import;
 pub mod ingest;
 pub mod messages;
@@ -91,6 +93,7 @@ pub fn open_and_migrate(cfg: &config::Config) -> anyhow::Result<Connection> {
     }
     db::migrate(&mut conn)?;
     fronts::backfill(&conn)?;
+    digests::ensure_rule_version(&conn)?;
     if db::meta(&conn, "instance_id")?.is_none() {
         let id = chorus_core::id::new_id(now_ms() as u64, rand::random());
         db::set_meta(&conn, "instance_id", &id)?;

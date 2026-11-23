@@ -255,7 +255,7 @@ pub struct Resolution {
 | 1 Lineage | `lineage::resolve(l: &Lineage, id: &str, written_at: i64, at: i64, reading: Reading) -> Heirs` | remaps | what a recorded id reads as at `at` | server, devices |
 | 2 Presence | `presence::resolve(system: &front_system::System, follow: &LayerFollow, locks: &Locks, limit: u8) -> Settle<Fronts>`, passed `cfg.layer_follow`, `cfg.locks`, `cfg.limit` | fronts, layers, follow links, locks | each front's effective entries, purpose pools incl. `access`, issues | server, devices |
 | 3 Expansion | `expand::counted(cfg: &Config, fronts: &Fronts, at: i64) -> Settle<Counted>`; for other accounts `expand::one_shown_external(r: &Released, surface: Surface) -> BTreeSet<String>` | stage 2, relations, compositions, stage 1 for every end; a viewer's released revision | edge graph per effect, `here`, `shown`, `present`, own `one_shown` choices per front and for lists; one viewer's suppressed set per surface | server, devices |
-| 4 Access | `access::chat(cfg, c: &Counted, chats: &Chats, channel: &str, reader: Option<&str>) -> ChatAccess`; `access::may_speak(cfg, c, chats, channel, member) -> bool`; `access::side(cfg, c, speakers: &[String]) -> BTreeSet<String>`; `access::profile_posts(cfg, c, member) -> Vec<String>`; `access::audience(cfg, c, listed: Option<&[String]>) -> Readers` (D-265: lineage-read `listed`, then everyone reaching one of them through `see_messages`) | stage 3, chat lists, exclusions | visibility, kept set, speakers, side, profile authors | server, devices |
+| 4 Access | `access::chat(cfg, c: &Counted, chats: &Chats, channel: &str, reader: Option<&str>) -> ChatAccess`; `access::may_speak(cfg, c, chats, channel, member) -> bool`; `access::server_chat_policy(cfg, c, chats, channel) -> ChatPolicy`; `access::side(cfg, c, speakers: &[String]) -> BTreeSet<String>`; `access::profile_posts(cfg, c, member) -> Vec<String>`; `access::audience(cfg, c, listed: Option<&[String]>) -> Readers` (D-265: lineage-read `listed`, then everyone reaching one of them through `see_messages`) | stage 3, chat lists, exclusions | visibility, kept set, speakers, side, profile authors | server, devices |
 | 5 Views | `view::apply(rules: &[view::Rule], target: view::Target, items: &[view::Item], ctx: &view::Ctx) -> Vec<view::Outcome>` | stage 4's allowed items, rules | shown / hidden / folded, with reasons | devices only |
 
 ```rust
@@ -298,13 +298,24 @@ pub enum Surface<'a> {
 /// an empty `Only` is "restricted to nobody", never "unrestricted".
 pub enum Readers { Any, Only(Vec<String>) }
 
+/// Display data only: what a chat screen shows (who it is kept to, who is listed as speaking).
+/// Its lists cannot say "open" apart from "closed" or "nobody" (an empty list is all three), so
+/// no permission or notification decision reads them: those ask `may_speak` (devices) or
+/// `ChatPolicy` (the server), which name every state.
 pub struct ChatAccess {
     pub visible: bool,
-    pub kept: Vec<String>,        // members who would see it if here: today's `kept_to`
-    pub speakers: Vec<String>,    // members who may speak (D-098 chats); empty = not limited
+    pub kept: Vec<String>,        // display: members who would see it if here
+    pub speakers: Vec<String>,    // display: members listed as speaking in a D-098 chat; never a permission
     pub closed_for_us: bool,      // our listed members all ended with no maintainer (§4.5)
     pub why: Vec<Reason>,
 }
+
+/// The decision a consumer acts on. A restricted variant carries a non-empty member list, so an
+/// empty answer can never be read as unrestricted; every unknown, closed or malformed state is
+/// `Closed`. `Speakers::allows(None)` (an unattributed write) is true only for `Open`.
+pub struct ChatPolicy { pub kept: Kept, pub speakers: Speakers }
+pub enum Kept { Open, Members(NonEmptyMembers), Closed }          // notifications (D-098, D-264)
+pub enum Speakers { Open, Except(NonEmptyMembers), Members(NonEmptyMembers), Closed } // writes
 ```
 
 ### 1.4 Effects
@@ -556,13 +567,13 @@ for an account with no new record; the fixtures named in §11.5 prove it.
 | core `front_history::fold`, `front_projection::Index::append` | own history and current state | the held fold (§8) and v2 semantics (§7.1) | everything for v1 ops; append only for genuinely newest, unlate ops |
 | core `front::reviews`, `front_history::own_reviews` | D-037 review cards | the clash test after the account's turn-on `seq` (§8.2) | cards for pairs before it |
 | core `handles::member_handles` | default handle paths | not a consumer | D-126 paths come from groups, which Contains doesn't change |
-| server `perms::kept_to` (`listed_in`, `with_parts`) | who a D-098 chat is kept to, parts included | stage 4 `ChatAccess.kept` (lineage-read list, reached back through `see`) | D-098; D-110 recursion, never upward; D-155 DM spaces only; active members only |
-| server `perms::private_chat` | who may speak in a D-098 chat; only an account changes its own listed members | stage 4 `may_speak` (reached back through `act`, minus exclusions) | the `member_ids` editing rule; refusal text |
-| server `perms::write_denied` | calls `private_chat` in `dm` spaces | unchanged gate; also `may_speak` in any non-internal chat our `chat_exclude:` names members for (D-264, §5.7) | D-155: a shared-space chat still has no speaker list; other accounts unaffected |
+| server `perms::kept_answer` | who a D-098 chat is kept to, parts included | stage 4 `ChatPolicy.kept` (lineage-read list, reached back through `see`) | D-098; D-110 recursion, never upward; D-155 DM spaces only; active members only |
+| server `perms::private_chat` | who may speak in a D-098 chat; only an account changes its own listed members | stage 4 `ChatPolicy.speakers` (reached back through `act`, minus exclusions) | the `member_ids` editing rule; refusal text |
+| server `perms::write_denied` | calls `private_chat` outside internal spaces | D-098 restrictions and any applicable `chat_exclude:` rule (D-264, §5.7) | D-155: a shared-space chat still has no speaker list; other accounts unaffected |
 | server `search_view::CurrentView::channel` | current-front search, cards, blob reads | stage 4 `ChatAccess.visible`, using Body's resolved `present[access]`; exclusions hard in D-098 chats and D-264 space chats | never Read as (D-155); malformed membership never unrestricted (UI11b); internal chats' exclusions stay soft |
 | server `search_view::CurrentView::audience`, `selection`, `message_sql`; `search.rs` author filter | message `members` audiences and `from:` | lineage-read audience ids (Current), widened by `see_messages` edges (stage 4 `access::audience`, D-265), matched only against lineage-read recorded front/cocon; author ids use Record at message time; identical mapping before SQL LIMIT and in context/card guards | never `see` or `present` expansion; no cross-account asides; callers `search.rs`, `blobs.rs`, `webhooks.rs` keep the same guard |
-| server `activity.rs` (`kept_to`, `member_rule`, `fronting`) | `member_dm` pings | stage 4 `kept` + stage 3 `present[chat_alerts]` at the message's time, its default the fronting layers (D-260) | D-098 rule defaults; D-147 only what sync would send; D-085 configuration at message time |
-| server `activity.rs` `kept_to(…).first()` | title "· for Kai", `reply_as` | first listed member, through lineage | D-098 wording |
+| server `activity.rs` (`kept_answer`, `member_rule`, `fronting`) | `member_dm` pings | stage 4 `kept` + stage 3 `present[chat_alerts]` at the message's time, its default the fronting layers (D-260) | D-098 rule defaults; D-147 only what sync would send; D-085 configuration at message time |
+| server `activity.rs` notification queue | title "· for Kai", `reply_as` | first kept member for the title, first kept member who can speak for the reply | D-098 wording |
 | server `activity::mentioned`, `fronting_at` (`@front`) | who `@front` reaches | stage 3 `present[mentions]` at message time | mentions rule (R22.3) |
 | server `fronts::purpose_members` | D-085 pools at a time | stage 3 | legacy accounts read `front_interval` in the fronting layers (front/cocon until `identity.fronting_layers` is set, D-260) |
 | server `messages::default_author` | REST default author | stage 3 `present[authorship]` | explicit empty selects nobody |
@@ -1299,9 +1310,9 @@ through stages 1–4, natively, from `identity_cache`:
 
 | Server path | Uses |
 | --- | --- |
-| `perms::private_chat` (D-098 speaking) | `access::may_speak` (`act`, exclusions, lineage) |
-| `perms::write_denied` in a space chat with an explicit exclusion (D-264) | `access::may_speak` (exclusions only: no speaker list) |
-| `perms::kept_to` callers: `activity.rs` `member_dm` pings, title, `reply_as` | `ChatAccess.kept`, `present[chat_alerts]` at the message's time |
+| `perms::private_chat` (D-098 speaking) | `ChatPolicy.speakers` (`act`, exclusions, lineage) |
+| `perms::write_denied` in a space chat with an explicit exclusion (D-264) | `ChatPolicy.speakers` (exclusions only: no speaker list) |
+| `activity.rs` `member_dm` pings, title, `reply_as` | `ChatPolicy.kept`, `present[chat_alerts]` at the message's time |
 | `search_view::CurrentView` (search, context, cards, blob reads) | `ChatAccess.visible` with resolved present[access] for inclusion, recorded here for exclusions (D-098 chats and D-264 space chats) |
 | `activity.rs` notifications to our account for a D-264 space chat | none while an excluded member is here (recorded `here`, §5.7) |
 | `notifier` and `space_fronts` | `one_shown_external(r, Surface::Reveal)` per viewer, blend policies, `stuck` |

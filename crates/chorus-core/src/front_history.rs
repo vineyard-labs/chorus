@@ -1645,4 +1645,31 @@ mod tests {
             assert_permutations(&ops);
         }
     }
+
+    #[test]
+    fn a_purged_op_is_absent_from_the_fold() {
+        // D-262: an erased op is opaque everywhere (`op::is_purged`), so every fold treats it as if
+        // it had never been there — it neither applies nor blocks what follows.
+        let a = op(
+            1,
+            "front.change",
+            BODY,
+            json!({"action":"switch","entries":[{"subject_type":"member","subject_id":"kai"}]}),
+        );
+        let mut erased = op(
+            2,
+            "front.change",
+            BODY,
+            json!({"action":"switch","entries":[{"subject_type":"member","subject_id":"rin"}]}),
+        );
+        erased.payload = json!({"purged": true});
+        let c =
+            op(3, "front.change", BODY, json!({"action":"add","entry":{"subject_type":"member","subject_id":"ash"}}));
+        let with = fold(BODY, &[a.clone(), erased.clone(), c.clone()]);
+        let without = fold(BODY, &[a, c]);
+        assert_eq!(with.system, without.system);
+        assert_eq!(with.resolved, without.resolved);
+        assert!(Event::from_op(BODY, &erased).unwrap().is_none());
+        assert!(fold(BODY, &[erased]).histories.is_empty());
+    }
 }

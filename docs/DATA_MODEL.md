@@ -147,7 +147,9 @@ account's message can't make a renderer slice out of range),
 up to 21 600; D-132: a channel's `special` is `handover`/`notes` on a text channel, a message's
 `handover` only on `message.send` with `deliver` `now`/`next_switch` and an optional 1–30 item
 checklist, `handover.ack`/`checklist.set` a `message_id` equal to their entity, a `member_id`, and
-for a tick an `item_id` and a boolean `done`). A test compares `FIELD_RULES` with the SQL
+for a tick an `item_id` and a boolean `done`; `message.edit`/`delete`/`restore`/`pin`/`unpin` a
+`message_id`, when they carry one, equal to their entity, the message the projector changes, so no
+check can judge a different message than the op changes). A test compares `FIELD_RULES` with the SQL
 schema, so a migration that adds a constraint must add its rule. The rules apply to **new** ops
 only: projection (`model::apply_op`, the server's rebuild) and restore pushes use the structural
 `op::validate`, so an op stored before a rule existed keeps projecting exactly as before.
@@ -224,7 +226,7 @@ Merge column: **LWW-F** = field-level last-writer-wins by HLC · **SET** = LWW e
 | `front.change` | `{action, ...}`; independent presence, Resume or own-history controls, with optional `effective_at`/`history_only` on presence (FRONTS.md) | TL + write-ordered controls |
 | `space.create` / `space.set` / `space.delete` | | LWW-F |
 | `space.join` / `space.leave` / `space.set_role` | `{account_id, role}` | SET / LWW-F |
-| `channel.create` / `channel.set` / `channel.archive` / `channel.delete` / `channel.restore` | `special?: handover or notes` is create-only (D-132): only in an `internal` space, by its owner, one live channel of each per space (§4.5) | LWW-F |
+| `channel.create` / `channel.set` / `channel.archive` / `channel.delete` / `channel.restore` | `special?: handover or notes` is create-only (D-132): only in an `internal` space, by its owner, one live channel of each per space (§4.5). D-271: outside an internal space an archived or deleted channel, every thread under it, and a thread whose parent message is gone take no `message.send`/`forward`/`edit` or `reaction.*` (acked `chat_read_only`) | LWW-F |
 | `handover.ack` | `{message_id, member_id}` — entity = the handover message (`message_id` repeats it); in its `space:` scope; the system's own live member took it (D-132, §4.5) | LWW per (message, member) on `acked_at` |
 | `checklist.set` | `{message_id, item_id, done: bool, member_id}` — entity = the handover message; `item_id` is one of its checklist's (D-132, §4.5) | LWW per (message, item) |
 | `channel.set_permission` | `{target_type: role or account, target_id, allow:[…], deny:[…]}`; lists of channel permissions (§4.4; not `invite`/`history`) | LWW-F per (channel, target) |
@@ -938,7 +940,7 @@ for what they carry; `message.pin`/`unpin` need `pin`;
 other `message.*` need `view` on your own message and `manage` on someone else's, except
 `message.edit`, which only the message's author may send (D-073); `reaction.*`
 needs `react`; `read.*` needs `view`. Outside the internal space, a channel whose `member_ids`
-name some of the author account's members is a private chat (D-098, `perms::kept_to`; a thread
+name some of the author account's members is a private chat (D-098, `perms::kept_answer`; a thread
 uses its parent's channel): that account's `message.send`/`forward`, edit segments and
 `reaction.*` may only speak as those members; `member_ids` may only name members of accounts in
 the space; and a `channel.set` or repeated `channel.create` against an existing channel may change only the author account's own entries in it. Existing channels keep their create-only structural fields (`space_id`, `kind`, `parent_message_id`); ingest checks their stored scope rather than trusting the incoming scope. This

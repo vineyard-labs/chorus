@@ -41,6 +41,13 @@ pub use jobs::serve;
 pub(crate) use sync::fan_out;
 use sync::sync_ws;
 
+/// Whether `account` may send or receive live typing indicators in `channel` (exposed for the
+/// per-site ancestry matrix test).
+#[doc(hidden)]
+pub fn typing_channel_eligible(conn: &Connection, account: &str, channel: &str) -> bool {
+    typing::channel(conn, account, channel).is_some()
+}
+
 /// Keep durable frames typed until the socket writer serializes them. Typing never enters core.
 #[derive(serde::Serialize)]
 #[serde(untagged)]
