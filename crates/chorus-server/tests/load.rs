@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 use chorus_core::hlc::HlcClock;
 use chorus_core::id::new_id;
 use chorus_core::op::Op;
-use chorus_core::sync::{AckError, ClientEngine, ClientStore, ClockReading, Digest, Frame, Stamp};
+use chorus_core::sync::{AckError, ClientEngine, ClientStore, ClockReading, Digest, Frame, ParentState, Stamp};
 use chorus_core::time::TimeSource;
 use chorus_server::config::Config;
 use chorus_server::{auth, follows, ingest, metrics, spaces};
@@ -567,16 +567,24 @@ impl ClientStore for Lite {
     }
     fn trim(&mut self, _window: i64) {}
     fn trim_ids(&mut self, _window: i64, _ids: &[String]) {}
-    fn parent_rejected(&self, id: &str) -> bool {
-        let Some(entity) = self.pending.get(id).and_then(|o| o.entity()) else { return false };
-        self.rejected.keys().any(|rid| {
-            self.pending.get(rid).is_some_and(|o| {
-                o.entity() == Some(entity)
-                    && chorus_core::op::spec(&o.kind).is_some_and(|s| {
-                        matches!(s.action, chorus_core::op::Action::Create | chorus_core::op::Action::Append)
-                    })
-            })
-        })
+    fn parent_state(&self, id: &str) -> ParentState {
+        // Lite keeps only the ids of confirmed ops, so it can tell a rejected or pending parent
+        // from one it never had, not a confirmed one
+        let Some(entity) = self.pending.get(id).and_then(|o| o.entity()) else { return ParentState::Unknown };
+        let mut state = ParentState::Unknown;
+        for o in self.pending.values().filter(|o| {
+            o.id != id
+                && o.entity() == Some(entity)
+                && chorus_core::op::spec(&o.kind).is_some_and(|s| {
+                    matches!(s.action, chorus_core::op::Action::Create | chorus_core::op::Action::Append)
+                })
+        }) {
+            if self.rejected.contains_key(&o.id) {
+                return ParentState::Rejected;
+            }
+            state = ParentState::Pending;
+        }
+        state
     }
 }
 

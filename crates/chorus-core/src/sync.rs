@@ -320,15 +320,36 @@ pub trait ClientStore {
     fn trim(&mut self, window: i64);
     /// [`ClientStore::trim`] for just these ops (ones confirmed a moment ago).
     fn trim_ids(&mut self, window: i64, ids: &[String]);
-    /// Whether the local creating op for `id`'s entity has already been permanently rejected or
-    /// dismissed from *Sync issues* on this device, so retrying an `unknown_parent` ack for `id`
-    /// can never succeed (no default `false`: every store must answer).
-    fn parent_rejected(&self, id: &str) -> bool;
+    /// What this device knows about the creating op of `id`'s entity, for an `unknown_parent`
+    /// ack on `id` (no default: every store must answer).
+    fn parent_state(&self, id: &str) -> ParentState;
 }
 
-/// Maximum `unknown_parent` retry attempts before moving a held op to *Sync issues* (Opus 3 / Hydrogen 4).
+/// What a device knows about the op that creates an entity another op of its own depends on,
+/// when the server answers that op with `unknown_parent`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParentState {
+    /// The device's creating op was refused for good, or dismissed from *Sync issues*: the
+    /// dependent op can never be accepted.
+    Rejected,
+    /// The device's own creating op is still unconfirmed (held by slow mode, waiting for an
+    /// upload, queued offline): the dependent op waits for it, with no time or attempt cap (the
+    /// parent's own hold already bounds the wait).
+    Pending,
+    /// The device has the creating op confirmed, yet the server no longer knows it: the parent
+    /// was erased, so waiting cannot help.
+    Confirmed,
+    /// The device has never had the creating op (another account's, or another device's not yet
+    /// pulled): the dependent op waits, within [`UNKNOWN_PARENT_MAX_RETRIES`] and
+    /// [`UNKNOWN_PARENT_MAX_HOLD_MS`].
+    Unknown,
+}
+
+/// Maximum `unknown_parent` retry attempts before moving a held op to *Sync issues* (Opus 3 / Hydrogen 4),
+/// for a parent the device has never had ([`ParentState::Unknown`]).
 pub const UNKNOWN_PARENT_MAX_RETRIES: u32 = 5;
-/// Maximum wall time (ms) an op may stay held on `unknown_parent` before moving to *Sync issues*.
+/// Maximum wall time (ms) an op may stay held on `unknown_parent` before moving to *Sync issues*,
+/// for a parent the device has never had ([`ParentState::Unknown`]).
 pub const UNKNOWN_PARENT_MAX_HOLD_MS: i64 = 5 * 60 * 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -515,12 +536,25 @@ impl ClientEngine {
                             store.reject(&r.id, e);
                         }
                         (_, _, Some(mut e)) if e.code == "unknown_parent" => {
-                            let first = *self.unknown_parent_since.entry(r.id.clone()).or_insert(self.now);
-                            let attempts =
-                                self.unknown_parent_retries.entry(r.id.clone()).and_modify(|n| *n += 1).or_insert(1);
-                            let expired = store.parent_rejected(&r.id)
-                                || *attempts >= UNKNOWN_PARENT_MAX_RETRIES
-                                || self.now.saturating_sub(first) >= UNKNOWN_PARENT_MAX_HOLD_MS;
+                            let expired = match store.parent_state(&r.id) {
+                                ParentState::Rejected | ParentState::Confirmed => true,
+                                // the device's own parent is still on its way: wait for it, uncapped
+                                ParentState::Pending => {
+                                    self.unknown_parent_since.remove(&r.id);
+                                    self.unknown_parent_retries.remove(&r.id);
+                                    false
+                                }
+                                ParentState::Unknown => {
+                                    let first = *self.unknown_parent_since.entry(r.id.clone()).or_insert(self.now);
+                                    let attempts = self
+                                        .unknown_parent_retries
+                                        .entry(r.id.clone())
+                                        .and_modify(|n| *n += 1)
+                                        .or_insert(1);
+                                    *attempts >= UNKNOWN_PARENT_MAX_RETRIES
+                                        || self.now.saturating_sub(first) >= UNKNOWN_PARENT_MAX_HOLD_MS
+                                }
+                            };
                             if expired {
                                 self.held.remove(&r.id);
                                 self.unknown_parent_since.remove(&r.id);
@@ -821,18 +855,32 @@ impl ClientStore for MemStore {
             self.removed.insert(id);
         }
     }
-    fn parent_rejected(&self, id: &str) -> bool {
-        let Some(entity) = self.ops.get(id).and_then(|o| o.entity()) else { return false };
+    fn parent_state(&self, id: &str) -> ParentState {
+        let Some(entity) = self.ops.get(id).and_then(|o| o.entity()) else { return ParentState::Unknown };
         if self.dismissed_parents.contains(entity) {
-            return true;
+            return ParentState::Rejected;
         }
-        self.rejected.keys().any(|rid| {
-            self.ops.get(rid).is_some_and(|o| {
-                o.entity() == Some(entity)
-                    && crate::op::spec(&o.kind)
-                        .is_some_and(|s| matches!(s.action, crate::op::Action::Create | crate::op::Action::Append))
-            })
-        })
+        let creating = |o: &&Op| {
+            o.id != id
+                && o.entity() == Some(entity)
+                && crate::op::spec(&o.kind)
+                    .is_some_and(|s| matches!(s.action, crate::op::Action::Create | crate::op::Action::Append))
+        };
+        let mut state = ParentState::Unknown;
+        for o in self.ops.values().filter(creating) {
+            if self.rejected.contains_key(&o.id) {
+                return ParentState::Rejected;
+            }
+            // a copy being restored to a restored server is on its way again, like a new one
+            state = if o.seq.is_none() || self.restoring.contains(&o.id) {
+                ParentState::Pending
+            } else if state == ParentState::Pending {
+                state
+            } else {
+                ParentState::Confirmed
+            };
+        }
+        state
     }
 }
 
@@ -1367,6 +1415,118 @@ mod tests {
             !store.rejected.contains_key(&orphan_edit.id) && engine.held.contains_key(&orphan_edit.id),
             "edit whose parent may still arrive stays held for retry"
         );
+    }
+
+    fn live_engine(store: &mut MemStore) -> ClientEngine {
+        let mut engine = ClientEngine::new("d");
+        engine.on_frame(
+            store,
+            Frame::Welcome {
+                server_time: 0,
+                epoch: "1".into(),
+                account_id: "a".into(),
+                offset_ms: 0,
+                scopes: vec!["space:s".into()],
+                max_seq: BTreeMap::new(),
+                reconcile: false,
+                core_min: String::new(),
+            },
+        );
+        engine
+    }
+
+    fn batch_of(frames: &[Frame]) -> Option<(String, Vec<String>)> {
+        frames.iter().find_map(|f| match f {
+            Frame::Push { batch, ops, .. } => Some((batch.clone(), ops.iter().map(|o| o.id.clone()).collect())),
+            _ => None,
+        })
+    }
+
+    fn accepted(o: &Op, seq: i64) -> AckResult {
+        AckResult { seq: Some(seq), occurred_at: Some(o.device_at), received_at: Some(o.device_at), ..AckResult::ok(o) }
+    }
+
+    /// D3 r9 item 3: an edit of the device's own message, which slow mode (D-076) holds for ten
+    /// minutes, waits for it without a time or attempt cap, and goes out once the send is accepted.
+    #[test]
+    fn an_edit_behind_a_slow_mode_send_is_not_rejected() {
+        let mut store = MemStore::default();
+        let mut engine = live_engine(&mut store);
+        let entity = crate::id::new_id(30, [5; 10]);
+        let mut send = confirmed(30, "space:s");
+        send.seq = None;
+        send.entity_id = Some(entity.clone());
+        let mut edit = confirmed(31, "space:s");
+        edit.seq = None;
+        edit.kind = "message.edit".into();
+        edit.entity_id = Some(entity);
+        store.add_local(send.clone());
+
+        // the send goes first and is held by slow mode
+        engine.now = 0;
+        let (batch, ids) = batch_of(&engine.pump(&store)).expect("the send goes out");
+        assert_eq!(ids, vec![send.id.clone()]);
+        engine.on_frame(
+            &mut store,
+            Frame::Ack {
+                batch,
+                results: vec![AckResult::later(send.id.clone(), "slow_mode", "Slow mode".into(), 600_000)],
+            },
+        );
+        // the user edits it while it waits; every push of the edit alone meets `unknown_parent`
+        store.add_local(edit.clone());
+        for minute in 0..10 {
+            engine.now = minute * 60_000 + 1;
+            let Some((batch, ids)) = batch_of(&engine.pump(&store)) else { continue };
+            assert_eq!(ids, vec![edit.id.clone()], "the held send stays out until its time");
+            engine.on_frame(
+                &mut store,
+                Frame::Ack {
+                    batch,
+                    results: vec![AckResult::later(
+                        edit.id.clone(),
+                        "unknown_parent",
+                        "that message isn't here yet".into(),
+                        30_000,
+                    )],
+                },
+            );
+            assert!(!store.rejected.contains_key(&edit.id), "minute {minute}: a valid edit of a held send was refused");
+        }
+        // slow mode lets the send go; the edit follows and both are confirmed
+        engine.now = 600_001;
+        let (batch, ids) = batch_of(&engine.pump(&store)).expect("both go out");
+        assert!(ids.contains(&send.id) && ids.contains(&edit.id), "{ids:?}");
+        engine.on_frame(&mut store, Frame::Ack { batch, results: vec![accepted(&send, 1), accepted(&edit, 2)] });
+        assert!(store.rejected.is_empty(), "{:?}", store.rejected);
+        assert!(store.ops[&edit.id].seq.is_some(), "the edit is confirmed");
+    }
+
+    /// The device once had the parent confirmed, yet the server answers `unknown_parent`: the
+    /// parent was erased, so the op goes to *Sync issues* at once instead of retrying.
+    #[test]
+    fn unknown_parent_for_a_confirmed_parent_is_rejected_at_once() {
+        let mut store = MemStore::default();
+        let mut engine = live_engine(&mut store);
+        let entity = crate::id::new_id(40, [6; 10]);
+        let mut send = confirmed(40, "space:s");
+        send.entity_id = Some(entity.clone());
+        store.put_remote(send);
+        let mut edit = confirmed(41, "space:s");
+        edit.seq = None;
+        edit.kind = "message.edit".into();
+        edit.entity_id = Some(entity);
+        store.add_local(edit.clone());
+        let (batch, _) = batch_of(&engine.pump(&store)).expect("the edit goes out");
+        engine.on_frame(
+            &mut store,
+            Frame::Ack {
+                batch,
+                results: vec![AckResult::later(edit.id.clone(), "unknown_parent", "gone".into(), 30_000)],
+            },
+        );
+        assert!(store.rejected.contains_key(&edit.id), "an erased parent never comes back");
+        assert!(!engine.held.contains_key(&edit.id));
     }
 
     #[test]
