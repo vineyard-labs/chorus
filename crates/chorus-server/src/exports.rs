@@ -369,21 +369,19 @@ pub fn sqlite_copy(source: &Connection, account: &str, work_dir: &Path) -> anyho
     let _cleanup = TemporaryCopy(path.clone());
     let mut target = db::open(&path)?;
     db::migrate(&mut target)?;
-    copy_owned_rows(source, &target, "account", "id=?1", account)?;
-    copy_owned_rows(source, &target, "device", "account_id=?1", account)?;
+    // the account's own rows of every table data_locations says the export takes: its account
+    // and device rows, its authored ops, and retained legacy history of its posts (D-107) that no
+    // op can rebuild (only for posts the copied log creates, so the rebuild has nothing
+    // stranded). Rows of one consistent source go in whatever order the registry lists them.
+    target.execute_batch("PRAGMA foreign_keys = OFF")?;
+    for t in crate::data_locations::TABLES {
+        if let Some(filter) = t.export {
+            copy_owned_rows(source, &target, t.name, filter, account)?;
+        }
+    }
+    target.execute_batch("PRAGMA foreign_keys = ON")?;
     // push endpoints and keys are delivery credentials, not the account's data
     target.execute("UPDATE device SET push_endpoint = NULL, push_p256dh = NULL, push_auth = NULL", [])?;
-    copy_owned_rows(source, &target, "op", AUTHORED_OPS, account)?;
-    // retained legacy history of this account's posts (D-107) that no op can rebuild; only for
-    // posts the copied log creates, so the export's rebuild has nothing stranded
-    copy_owned_rows(
-        source,
-        &target,
-        "post_revision",
-        "post_id IN (SELECT id FROM post WHERE account_id=?1)
-         AND post_id IN (SELECT entity_id FROM op WHERE kind='post.create' AND status='applied' AND account_id=?1)",
-        account,
-    )?;
     project::rebuild(&mut target)?;
     for spec in CSV {
         let view = match spec.name {

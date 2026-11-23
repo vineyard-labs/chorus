@@ -11,6 +11,7 @@ pub mod auth;
 pub mod backup;
 pub mod blobs;
 pub mod config;
+pub mod data_locations;
 pub mod db;
 pub mod digests;
 pub mod drain;

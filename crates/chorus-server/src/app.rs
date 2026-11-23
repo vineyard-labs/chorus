@@ -190,6 +190,9 @@ impl Shared {
         let cooldowns = sync::Cooldowns::new(cfg.server.sync_cooldown_ms);
         // export jobs that were running when the server stopped won't finish now
         crate::export_job::fail_interrupted(&conn, &cfg, now_ms())?;
+        // and what they, or a purge cut short, left on disk (data_locations: bundles, scratch)
+        crate::export_job::sweep(&conn, &cfg)?;
+        crate::data_locations::clear_scratch(&cfg)?;
         // the applied-op count `/metrics` and `/admin/health` report is maintained, not counted;
         // fill it once here for a database written before it existed
         crate::oplog::init_applied_count(&conn)?;

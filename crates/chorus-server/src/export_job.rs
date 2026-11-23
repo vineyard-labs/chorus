@@ -173,6 +173,7 @@ pub fn expire(conn: &Connection, cfg: &Config, now: i64) -> rusqlite::Result<usi
         let _ = fs::remove_file(file(cfg, id));
         conn.execute("UPDATE export_job SET status = 'expired', download_key = NULL WHERE id = ?1", [id])?;
     }
+    sweep(conn, cfg)?;
     Ok(ids.len())
 }
 
@@ -188,6 +189,32 @@ pub fn forget_account(conn: &Connection, cfg: &Config, account: &str) -> rusqlit
     }
     conn.execute("DELETE FROM export_job WHERE account_id = ?1", [account])?;
     Ok(())
+}
+
+/// Remove every bundle file no job stands behind any more: a file whose job expired, was
+/// cancelled or purged (D-458) or is gone, a partial one whose job is not queued or running.
+/// A purge expires the jobs in its transaction and calls this after; the expiry loop calls it
+/// too, so a crash between the two leaves nothing behind for long.
+pub fn sweep(conn: &Connection, cfg: &Config) -> rusqlite::Result<usize> {
+    let Ok(entries) = fs::read_dir(dir(cfg)) else { return Ok(0) };
+    let mut status = conn.prepare_cached("SELECT status FROM export_job WHERE id = ?1")?;
+    let mut removed = 0;
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let (id, live): (&str, &[&str]) = if let Some(id) = name.strip_suffix(".zip.part") {
+            (id, &["queued", "running"])
+        } else if let Some(id) = name.strip_suffix(".zip") {
+            // a build renames its file before `finish` records it: still running then
+            (id, &["queued", "running", "done"])
+        } else {
+            continue;
+        };
+        let now: Option<String> = status.query_row([id], |r| r.get(0)).optional()?;
+        if !now.is_some_and(|s| live.contains(&s.as_str())) && fs::remove_file(e.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 /// A finished file and its name, if `key` opens it.
