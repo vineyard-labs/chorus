@@ -121,14 +121,17 @@ fn still_needed(conn: &Connection, hash: &str, going: &[String]) -> rusqlite::Re
     conn.query_row(&sql, rusqlite::params_from_iter(args), |r| r.get(0))
 }
 
-/// Delete a blob's row and file when nothing still needs it ([`still_needed`], the one rule).
+/// Delete a blob's row and file when nothing still needs it ([`still_needed`], the one rule). The
+/// check and the delete are one IMMEDIATE transaction, so an upload that settles between them is
+/// either seen by the check or waits for it (D1 round 7 finding 3); the caller holds the
+/// upload/purge lock, so the unlink cannot race a rename onto the same file either.
 fn drop_unused_blob(cfg: &Config, conn: &Connection, hash: &str, going: &[String]) -> anyhow::Result<bool> {
-    if still_needed(conn, hash, going)? {
-        return Ok(false);
-    }
     let path = crate::blobs::valid_hash(hash).then(|| crate::blobs::sharded(&cfg.blob_dir(), hash));
     {
         let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        if still_needed(&tx, hash, going)? {
+            return Ok(false);
+        }
         if let Some(p) = &path {
             crate::blobs::remember_cleanup(&tx, hash, "_purge", p)?;
         }
@@ -380,6 +383,16 @@ fn finish_recorded(
 ) -> anyhow::Result<()> {
     data_locations::erase_files(cfg, conn, &pending.authors)?;
     step(2)?;
+    // The file phase removes and re-checks stored files, so it runs under the exclusive
+    // upload/purge lock (round 5, Astra #4/#5) for every target kind: no upload can start, write
+    // a part or rename onto the destination while the one rule and the unlinks run (D1 round 7
+    // finding 3). It is taken after the commit - the projections are already rebuilt inside the
+    // transaction - and released before the scrub, so it never spans either.
+    let file_guard = if pending.uploads.is_empty() && pending.blobs.is_empty() {
+        None
+    } else {
+        Some(crate::blobs::UploadPurgeGuard::exclusive(cfg)?)
+    };
     for (hash, account, name) in &pending.uploads {
         if !crate::blobs::valid_hash(hash) || name.is_empty() {
             continue;
@@ -416,6 +429,7 @@ fn finish_recorded(
         }
     }
     step(4)?;
+    drop(file_guard);
     log_once(cfg, pending, deleted)?;
     step(5)?;
     scrub(cfg, conn)?;

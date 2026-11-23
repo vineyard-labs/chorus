@@ -3048,12 +3048,12 @@ mod tests {
         b: &str,
         b_holds: bool,
     ) -> (rusqlite::Connection, crate::config::Config, TempDir, String, std::path::PathBuf) {
-        let mut conn = crate::db::open_memory().unwrap();
-        crate::db::migrate(&mut conn).unwrap();
         let dir = TempDir(std::env::temp_dir().join(format!("chorus-r7-purge-blob-{}", rand::random::<u64>())));
         std::fs::create_dir_all(dir.0.clone()).unwrap();
         let mut cfg = crate::config::Config::default();
         cfg.server.data_dir = dir.0.clone();
+        let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+        crate::db::migrate(&mut conn).unwrap();
         let bytes = vec![0x2Du8; 512];
         let hash = format!("{:x}", Sha256::digest(&bytes));
         let dest = sharded(&cfg.blob_dir(), &hash);
@@ -3107,6 +3107,49 @@ mod tests {
             json!({"channel_id": channel, "authors": [], "text": "look", "entities": [], "attachments": [photo]}),
         );
         (conn, cfg, dir, hash, dest)
+    }
+
+    /// Round 7 (D1 review finding 3): a message purge's file phase takes the exclusive upload lock,
+    /// so a rename onto the destination cannot land between the purge's check and its unlink; and
+    /// the guard is taken AFTER the commit, so the projection rebuild has already happened while an
+    /// upload still holds the lock (round 6, Opus 3: the lock never spans the rebuild).
+    #[test]
+    fn a_message_purges_files_under_the_upload_lock_and_never_during_the_rebuild() {
+        const A: &str = "0192f8c2-0000-7000-8000-0000000000a8";
+        const B: &str = "0192f8c2-0000-7000-8000-0000000000a9";
+        let (conn, cfg, _dir, hash, dest) = attached_message(A, B, false);
+        // only A's attachment op names the bytes: no surviving account claims them
+        conn.execute("DELETE FROM blob_holder WHERE hash = ?1", [&hash]).unwrap();
+        conn.execute("DELETE FROM blob WHERE hash = ?1", [&hash]).unwrap();
+        drop(conn);
+        // an upload (or any uploader) holds the shared lock for its whole request
+        let upload = UploadPurgeGuard::shared(&cfg).unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let thread_cfg = cfg.clone();
+        let purger = std::thread::spawn(move || {
+            let mut conn = crate::db::open(&thread_cfg.db_path()).unwrap();
+            let ids =
+                crate::purge::run(&thread_cfg, &mut conn, &crate::purge::Target::Message(MESSAGE.to_string()), "test")
+                    .unwrap();
+            done.send(ids).unwrap();
+        });
+        assert!(
+            finished.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            "the purge's file phase must wait for an upload's lock"
+        );
+        // the rebuild is inside the transaction and the file phase comes after the commit: while
+        // the purge waits for the lock, the message is already gone from the projections
+        let seen = crate::db::open(&cfg.db_path()).unwrap();
+        let rows: i64 = seen.query_row("SELECT count(*) FROM message WHERE id = ?1", [MESSAGE], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "the purge had not committed and rebuilt before it waited for the lock");
+        drop(seen);
+        drop(upload);
+        let ids = finished
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the purge proceeds once the lock is free");
+        assert!(!ids.is_empty());
+        purger.join().unwrap();
+        assert!(!dest.exists(), "the attachment nothing needs any more is unlinked");
     }
 
     /// Round 6 (Hydrogen 6 / N5): a lock file another user created (an operator's root-run purge
