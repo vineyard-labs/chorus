@@ -165,10 +165,10 @@ impl Iterator for Members<'_> {
         let member = match self.step {
             0 => manifest_member(self.snapshot),
             1 => database_member(self.snapshot),
-            _ => match self.blobs.next() {
-                None => return None,
-                Some(blob) => blob_member(self.snapshot, blob),
-            },
+            _ => {
+                let blob = self.blobs.next()?;
+                blob_member(self.snapshot, blob)
+            }
         };
         self.step += 1;
         Some(member)

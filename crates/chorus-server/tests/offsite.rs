@@ -613,7 +613,7 @@ async fn an_upload_that_loses_a_blob_mid_stream_aborts_the_multipart() {
     let missing = "bb".repeat(32);
     // The database lists both blobs, so `Set::open`'s inventory check (L1) passes and the failure is
     // the second blob's file being gone when the tar reaches it, mid-stream.
-    let mut database = rusqlite::Connection::open(snapshot.join("chorus.db")).unwrap();
+    let database = rusqlite::Connection::open(snapshot.join("chorus.db")).unwrap();
     database.execute_batch("CREATE TABLE blob (hash TEXT UNIQUE, size INTEGER, is_complete INTEGER)").unwrap();
     for (hash, bytes) in [(&big, size), (&missing, 1)] {
         database.execute("INSERT INTO blob VALUES (?1, ?2, 1)", rusqlite::params![hash, bytes as i64]).unwrap();
