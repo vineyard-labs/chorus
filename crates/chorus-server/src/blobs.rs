@@ -353,13 +353,13 @@ fn finish_rename(part: &std::path::Path, dest: &std::path::Path) -> std::io::Res
 /// destination file for removal in the same transaction (D1 round 7 finding 4): a promotion with no
 /// `blob` row is the only record of the file at `<hash>`, and deleting it alone leaves bytes no
 /// sweep, backup or purge can find. The sweep's own ownership check keeps a file another account's
-/// promotion still owns.
+/// promotion still owns. True when a row was removed.
 fn forget_promotion(
     tx: &rusqlite::Connection,
     hash: &str,
     account: &str,
     dest: &std::path::Path,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     let n = tx.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])?;
     if n > 0 {
         let stored: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get(0))?;
@@ -367,7 +367,51 @@ fn forget_promotion(
             remember_cleanup(tx, hash, account, dest)?;
         }
     }
-    Ok(())
+    Ok(n > 0)
+}
+
+/// May the file at `<hash>` be removed now? The ONE answer to that question (D-443; D-456; D1
+/// round 7 finding 2), read by every site that would unlink a destination: the purge's file phase,
+/// an upload being dropped, the orphan-promotion repair and the cleanup sweep.
+///
+/// 1. **Content.** A stored file (`blob` row) that a live op still names stays: projections are not
+///    consulted, so it holds before a rebuild. A destination with no `blob` row is not a stored
+///    file - nothing can serve or name it - so an op that mentions its hash does not keep it.
+/// 2. **Accounts.** A file an account other than the `going` ones still claims stays: it uploaded
+///    the stored file, proved it holds it, has an upload in progress, or owns the destination's
+///    rename. `going` is the accounts whose records are being erased (a purge's authors, the
+///    account whose upload is being dropped or repaired).
+pub(crate) fn destination_may_go(conn: &rusqlite::Connection, hash: &str, going: &[String]) -> rusqlite::Result<bool> {
+    if conn.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get::<_, bool>(0))?
+        && conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM op WHERE payload <> ?2 AND instr(payload, ?1) > 0)",
+            params![hash, crate::data_locations::PURGED_PAYLOAD],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Ok(false);
+    }
+    if going.is_empty() {
+        return Ok(true);
+    }
+    // `?1` is the hash; every going account is one more parameter, used in each clause
+    let marks: Vec<String> = (0..going.len()).map(|i| format!("?{}", i + 2)).collect();
+    let list = marks.join(",");
+    let claimed: bool = conn.query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM blob b WHERE b.hash = ?1 AND b.uploaded_by NOT IN ({list})
+                              AND EXISTS (SELECT 1 FROM account a WHERE a.id = b.uploaded_by))
+                 OR EXISTS (SELECT 1 FROM blob_holder h WHERE h.hash = ?1 AND h.account_id NOT IN ({list})
+                              AND h.is_complete AND EXISTS (SELECT 1 FROM account a WHERE a.id = h.account_id))
+                 OR EXISTS (SELECT 1 FROM blob_upload u WHERE u.hash = ?1 AND u.account_id NOT IN ({list}))
+                 OR EXISTS (SELECT 1 FROM blob_promotion p WHERE p.hash = ?1 AND p.account_id NOT IN ({list}))"
+        ),
+        rusqlite::params_from_iter(
+            std::iter::once(&hash as &dyn rusqlite::ToSql).chain(going.iter().map(|a| a as &dyn rusqlite::ToSql)),
+        ),
+        |r| r.get(0),
+    )?;
+    Ok(!claimed)
 }
 
 /// The unlink a drop performs (a test can make it fail, as a held handle or a permission does).
@@ -600,18 +644,21 @@ pub(crate) fn upload_inventory(
 /// keeps the row (and so its quota reservation) for the next sweep, as before.
 fn drop_upload(conn: &rusqlite::Connection, probe: &UploadProbe) -> Result<bool, BlobError> {
     let key = format!("{}:{}", probe.hash, probe.account);
-    let files = probe.owned_files(&probe.dest);
+    let mut files = probe.owned_files(&probe.dest);
     {
         let tx =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
+        // The shared destination is the one "may this stored file go" question, asked with this
+        // account's records going: a file another account uploaded, holds or is promoting stays
+        // (D-443, D-456; D1 round 7 finding 2). Parts are this upload's alone.
+        let going = [probe.account.clone()];
+        if probe.attributed && !probe.stored && !destination_may_go(&tx, &probe.hash, &going).map_err(internal)? {
+            files.retain(|f| f != &probe.dest);
+        }
         for file in &files {
             remember_cleanup(&tx, &probe.hash, &probe.account, file).map_err(internal)?;
         }
-        tx.execute(
-            "DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2",
-            params![probe.hash, probe.account],
-        )
-        .map_err(internal)?;
+        forget_promotion(&tx, &probe.hash, &probe.account, &probe.dest).map_err(internal)?;
         tx.commit().map_err(internal)?;
     }
     let mut stuck = false;
@@ -824,17 +871,19 @@ fn repair_single_orphan_promotion(
         }
         // The attribution goes first and only a record actually removed schedules a cleanup: a
         // concurrent handler that already deleted it must not leave a record for a live file
-        // (round 6, Hydrogen finding 4).
-        let n = tx
-            .execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])
-            .map_err(internal)?;
-        if n > 0
-            && let Some(dest) = &dest
-        {
-            remember_cleanup(&tx, hash, account, dest).map_err(internal)?;
-        }
+        // (round 6, Hydrogen finding 4). `forget_promotion` is the one "delete a promotion, keep
+        // its file tracked" step (round 7 finding 4).
+        let removed = match &dest {
+            Some(dest) => forget_promotion(&tx, hash, account, dest).map_err(internal)?,
+            // an invalid hash names no file to track
+            None => {
+                tx.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])
+                    .map_err(internal)?
+                    > 0
+            }
+        };
         tx.commit().map_err(internal)?;
-        n > 0
+        removed
     };
     if removed && let Some(dest) = dest {
         unlink_tracked(conn, hash, account, &dest)?;
@@ -891,19 +940,19 @@ fn sweep_cleanup(
         }
         let dest = sharded(&cfg.blob_dir(), &hash);
         if is_dest {
+            // An upload writing this hash right now (in this process) keeps it; that is the claim
+            // set, not a file-ownership rule.
             if open.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(h, _)| h == &hash) {
                 continue;
             }
-            let has_blob: bool =
-                conn.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [&hash], |r| r.get(0))?;
-            if has_blob {
-                // A live stored blob now owns `dest`: drop the stale cleanup entry without touching it.
-                forget()?;
-                continue;
-            }
-            let has_promo: bool =
-                conn.query_row("SELECT EXISTS(SELECT 1 FROM blob_promotion WHERE hash = ?1)", [&hash], |r| r.get(0))?;
-            if has_promo {
+            if !destination_may_go(conn, &hash, std::slice::from_ref(&account))? {
+                // a stored file a live op names, or an account that still claims it: own it again.
+                // The record stays for the next pass if the live blob row is gone by then.
+                let has_blob: bool =
+                    conn.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [&hash], |r| r.get(0))?;
+                if has_blob {
+                    forget()?;
+                }
                 continue;
             }
         } else {
@@ -4281,15 +4330,21 @@ mod tests {
                 .unwrap();
             assert!(tracked > 0, "nothing records the destination file any more");
         }
-        // and the sweep actually cleans it up
+        // B's row still claims the bytes, so the one rule keeps them and the record waits; once
+        // that claim is gone (B's client never returns, or an operator purges B) the sweep removes
+        // the file it recorded.
         {
             let conn = s.db.write(crate::metrics::Class::Other);
+            *CLEANUP_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let open = open_set();
+            sweep_cleanup(&conn, &cfg, &open, 200).unwrap();
+            assert!(dest.exists(), "another account's row still claims the bytes");
+            conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = 'b'", [&hash]).unwrap();
             sweep_cleanup(&conn, &cfg, &open, 200).unwrap();
             sweep_cleanup(&conn, &cfg, &open, 200).unwrap();
             let left: i64 =
                 conn.query_row("SELECT count(*) FROM blob_cleanup WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
-            assert_eq!(left, 0, "the sweep could not remove the untracked destination");
+            assert_eq!(left, 0, "the sweep could not remove the tracked destination");
         }
         assert!(!dest.exists(), "the bytes no owner claims are gone");
         s.shutdown();

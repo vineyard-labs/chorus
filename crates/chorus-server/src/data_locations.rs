@@ -75,6 +75,11 @@ const ID: &str = "an identifier";
 const ACCOUNT_ID: &str = "an account id";
 const CLOCKS: &str = "hybrid clock stamps";
 
+/// What a purge rewrites an op's payload to (DATA_MODEL.md §2): an op that is no longer valid, so
+/// every projection drops it. Declared once here because both the purge and the one "may this
+/// stored file go" rule (`blobs::destination_may_go`) read it.
+pub const PURGED_PAYLOAD: &str = "{\"purged\":true}";
+
 /// The non-derived tables, in the order a purge erases them (sessions before their devices,
 /// devices before their account). Plus `post_revision`, a projection the rebuild keeps (D-107).
 pub const TABLES: &[Table] = &[
@@ -977,6 +982,78 @@ mod tests {
         assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 
+    /// D-443 asks for a source-scan guard on each rule that has one home. D1 round 7 finding 2:
+    /// "may the file at `<hash>` be removed now" is [`crate::blobs::destination_may_go`], and the
+    /// account clauses over the four blob tables are written nowhere else; a new site that derives
+    /// its own answer fails here.
+    #[test]
+    fn the_destination_rule_is_answered_in_one_place() {
+        let mut problems = Vec::new();
+        for (path, text) in sources() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            // the registry itself names the tables in its SQL; the scans are about other modules
+            if name == "data_locations.rs" {
+                continue;
+            }
+            for (needle, allowed) in [
+                ("DELETE FROM blob_promotion", &["blobs.rs"][..]),
+                ("DELETE FROM blob_holder", &["blobs.rs", "purge.rs"][..]),
+                ("DELETE FROM blob WHERE", &["blobs.rs", "purge.rs"][..]),
+            ] {
+                if text.contains(needle) && !allowed.contains(&name.as_str()) {
+                    problems.push(format!("{name}: {needle} outside {allowed:?}"));
+                }
+            }
+            // a second "is there a live op naming the hash" / "does an account still claim it"
+            if name != "blobs.rs"
+                && name != "purge.rs"
+                && (text.contains("instr(payload, ?1)")
+                    || text.contains("uploaded_by NOT IN")
+                    || text.contains("blob_holder h WHERE h.hash"))
+            {
+                problems.push(format!("{name}: re-derives the destination rule"));
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// D-443 (D1 round 7 finding 2): the upload-state question - "what state is this upload in and
+    /// how is it recovered" - is [`crate::blobs::UploadProbe::recovery`], read from
+    /// `probe_upload`. No other module may re-derive the crash-after-the-rename predicate.
+    #[test]
+    fn the_upload_state_question_is_answered_in_one_place() {
+        let mut problems = Vec::new();
+        for (path, text) in sources() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if name == "blobs.rs" || name == "data_locations.rs" {
+                continue;
+            }
+            for needle in ["PartState::Missing", "received >= ", "probe_upload("] {
+                if text.contains(needle) {
+                    problems.push(format!("{name}: re-derives the upload state ({needle})"));
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// Every `.rs` under `crates/chorus-server/src`, with its text.
+    fn sources() -> Vec<(std::path::PathBuf, String)> {
+        fn walk(dir: &Path, out: &mut Vec<(std::path::PathBuf, String)>) {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push((p.clone(), std::fs::read_to_string(&p).unwrap_or_default()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").as_path(), &mut out);
+        out
+    }
+
     /// Every erase rule is valid SQL against the current schema (an empty selection).
     #[test]
     fn every_rule_runs() {
@@ -988,8 +1065,7 @@ mod tests {
         }
     }
 
-    /// H1 (round 2): every entry is decided for EVERY purge kind. A table whose columns hold user
-    /// content is erased by a rule for that kind or says why that kind cannot reach it; a content
+    /// H1 (round 2): every entry is decided for EVERY purge kind. A table whose columns hold user    /// content is erased by a rule for that kind or says why that kind cannot reach it; a content
     /// table that names neither fails here, so a new table - or a `Rules(&[])` - cannot pass unseen.
     #[test]
     fn every_content_table_is_decided_for_every_purge_kind() {

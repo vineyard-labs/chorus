@@ -27,8 +27,7 @@ use serde_json::{Value, json};
 use crate::data_locations::{self, TargetKind};
 use crate::{config::Config, project};
 
-const PURGED: &str = "{\"purged\":true}";
-
+const PURGED: &str = crate::data_locations::PURGED_PAYLOAD;
 /// What to erase.
 pub enum Target {
     /// One op.
@@ -83,56 +82,16 @@ fn blobs_of(conn: &Connection, ids: &[String]) -> anyhow::Result<BTreeSet<String
     Ok(out)
 }
 
-/// Who still needs the bytes behind `hash`, other than the accounts whose purged ops are going
-/// away: the ONE answer to "may this stored file go" (D-443; round 6, Hydrogen 5 and the mirror
-/// finding, D-456; every target kind, D1 round 7 H1).
-///
-/// 1. **Content.** A live op (payload not a tombstone) names the hash. Attachments, avatars, emoji
-///    and banners are all caused by such an op, and this runs before the projection rebuild, so the
-///    log - not a projection describing the purged content - is the authority.
-/// 2. **Accounts.** An account other than one of `going` still claims the bytes: it uploaded the
-///    stored file, it proved it holds them, its upload is in progress, or its rename owns the
-///    destination. Purging a message or one op never deletes a surviving account's file, whether
-///    that account uploaded it and has not named it yet, or only proved it holds it.
-fn still_needed(conn: &Connection, hash: &str, going: &[String]) -> rusqlite::Result<bool> {
-    // A destination with no `blob` row is not a stored file: nothing can serve or name it, so an op
-    // that still mentions its hash must not keep an orphan on disk (D1 round 7, merge note 5).
-    let content: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM blob WHERE hash = ?1)
-            AND EXISTS (SELECT 1 FROM op WHERE payload <> ?2 AND instr(payload, ?1) > 0)",
-        params![hash, PURGED],
-        |r| r.get(0),
-    )?;
-    if content {
-        return Ok(true);
-    }
-    if going.is_empty() {
-        return Ok(false);
-    }
-    // `?1` is the hash; every going account is one more parameter, used in each clause
-    let marks: Vec<String> = (0..going.len()).map(|i| format!("?{}", i + 2)).collect();
-    let list = marks.join(",");
-    let sql = format!(
-        "SELECT EXISTS (SELECT 1 FROM blob b WHERE b.hash = ?1 AND b.uploaded_by NOT IN ({list})
-                          AND EXISTS (SELECT 1 FROM account a WHERE a.id = b.uploaded_by))
-             OR EXISTS (SELECT 1 FROM blob_holder h WHERE h.hash = ?1 AND h.account_id NOT IN ({list}) AND h.is_complete
-                          AND EXISTS (SELECT 1 FROM account a WHERE a.id = h.account_id))
-             OR EXISTS (SELECT 1 FROM blob_upload u WHERE u.hash = ?1 AND u.account_id NOT IN ({list}))
-             OR EXISTS (SELECT 1 FROM blob_promotion p WHERE p.hash = ?1 AND p.account_id NOT IN ({list}))"
-    );
-    let args = std::iter::once(&hash as &dyn rusqlite::ToSql).chain(going.iter().map(|a| a as &dyn rusqlite::ToSql));
-    conn.query_row(&sql, rusqlite::params_from_iter(args), |r| r.get(0))
-}
-
-/// Delete a blob's row and file when nothing still needs it ([`still_needed`], the one rule). The
-/// check and the delete are one IMMEDIATE transaction, so an upload that settles between them is
-/// either seen by the check or waits for it (D1 round 7 finding 3); the caller holds the
-/// upload/purge lock, so the unlink cannot race a rename onto the same file either.
+/// Delete a blob's row and file when nothing still needs it (the one rule,
+/// [`crate::blobs::destination_may_go`]). The check and the delete are one IMMEDIATE transaction, so
+/// an upload that settles between them is either seen by the check or waits for it (D1 round 7
+/// finding 3); the caller holds the upload/purge lock, so the unlink cannot race a rename onto the
+/// same file either.
 fn drop_unused_blob(cfg: &Config, conn: &Connection, hash: &str, going: &[String]) -> anyhow::Result<bool> {
     let path = crate::blobs::valid_hash(hash).then(|| crate::blobs::sharded(&cfg.blob_dir(), hash));
     {
         let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-        if still_needed(&tx, hash, going)? {
+        if !crate::blobs::destination_may_go(&tx, hash, going)? {
             return Ok(false);
         }
         if let Some(p) = &path {
