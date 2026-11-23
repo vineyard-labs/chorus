@@ -10,7 +10,7 @@
 // The `fixtures.test.ts` run holds every `ad_*`, `envelope_check_*`, `envelope_open_*`,
 // `multi_envelope_open_*` and `wrap_unwrap_*` vector to this file as well as to the main one.
 
-import { Inputs, isCryptoKey, utf8Length, wellFormedDeep } from './boundary';
+import { Inputs, isCryptoKey, utf8Length, wellFormed, wellFormedDeep } from './boundary';
 import { clearBytes } from './bytes';
 import { jsonElements } from './elements';
 import { isReadKey } from './keyring-read';
@@ -262,12 +262,23 @@ export type SwEnvelope =
  * place. On a null-prototype copy it is an ordinary own member, so it reaches the key check as the
  * unknown key it is for core — after the version, which is read first.
  *
- * Before all of that, a lone surrogate anywhere in the value is `bad_input`, as core's JSON parser
- * answers before it reads a field (laneB F6, Opus 1).
+ * A lone surrogate anywhere in the value (a member name, a field, a wrap pair) is `bad_input`, as
+ * core's JSON parser answers before it reads a field (laneB F6, Opus 1). The walk is of the copy this
+ * function made, with each member's name checked as it is copied, so a Proxy that answers
+ * differently on a second read cannot show the walk one string and the copy another (laneB F7, Opus
+ * nit 3).
  */
 function plainObject(value: unknown): Record<string, unknown> {
-  if (!wellFormedDeep(value)) throw new SwError('bad_input');
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new SwError('bad_envelope');
+  // a value that is no object is refused for its shape, after the walk a string's own characters
+  // need: core refuses a lone surrogate in the text before it sees the value is no envelope
+  if (typeof value !== 'object' || value === null) {
+    if (typeof value === 'string' && !wellFormed(value)) throw new SwError('bad_input');
+    throw new SwError('bad_envelope');
+  }
+  if (Array.isArray(value)) {
+    if (!wellFormedDeep(value)) throw new SwError('bad_input');
+    throw new SwError('bad_envelope');
+  }
   const proto = Object.getPrototypeOf(value) as object | null;
   if (proto !== Object.prototype && proto !== null) throw new SwError('bad_envelope');
   if (Object.getOwnPropertySymbols(value).length > 0) throw new SwError('bad_envelope');
@@ -275,8 +286,10 @@ function plainObject(value: unknown): Record<string, unknown> {
   for (const key of Object.getOwnPropertyNames(value)) {
     const d = Object.getOwnPropertyDescriptor(value, key);
     if (!d || !('value' in d) || !d.enumerable) throw new SwError('bad_envelope');
+    if (!wellFormed(key)) throw new SwError('bad_input');
     out[key] = d.value;
   }
+  if (!wellFormedDeep(out)) throw new SwError('bad_input');
   return out;
 }
 
@@ -352,6 +365,9 @@ function parseEnvelopeValue(value: unknown): SwEnvelope {
     const kidText: unknown = item[0];
     const wrapText: unknown = item[1];
     if (typeof kidText !== 'string' || typeof wrapText !== 'string') throw new SwError('bad_envelope');
+    // the pair's strings are judged as they are copied: the list is the one member read live, and a
+    // lying Proxy must not turn a lone surrogate into a length or alphabet code (laneB F7, nit 3)
+    if (!wellFormed(kidText) || !wellFormed(wrapText)) throw new SwError('bad_input');
     unb64urlLen(kidText, KID_LEN); // checked for its length and alphabet; the text is what is kept
     if (prev !== null && prev >= kidText) throw new SwError('bad_envelope');
     prev = kidText;

@@ -327,4 +327,51 @@ describe('a lone surrogate anywhere in an envelope is bad_input, as core refuses
     expect(refusal(() => parseEnvelope({ ...k, n: pair }))).toBe('bad_length');
     expect(refusal(() => swParseEnvelope({ ...k, n: pair }))).toBe('bad_length');
   });
+
+  it('reads each member once, so the second answer a Proxy would give is never asked for', () => {
+    // the check ran on the live value and the copy read it again: a Proxy could answer the walk with
+    // a well-formed nonce and the copy with a lone surrogate, which the field then judged as
+    // bad_base64 instead of the answer the text it showed has (laneB F7, Opus nit 3)
+    const lying = (): { value: unknown; reads: () => number } => {
+      let reads = 0;
+      const value = new Proxy({ ...k }, {
+        getOwnPropertyDescriptor: (target, key) => {
+          if (key !== 'n') return Reflect.getOwnPropertyDescriptor(target, key);
+          reads++;
+          const nonce = reads > 1 ? lone + 'A'.repeat(13) : (k.n as string);
+          return { value: nonce, enumerable: true, configurable: true, writable: true };
+        },
+      });
+      return { value, reads: () => reads };
+    };
+    const page = lying();
+    expect(parseEnvelope(page.value).form).toBe('k');
+    expect(page.reads()).toBe(1);
+    const worker = lying();
+    expect(swParseEnvelope(worker.value).form).toBe('k');
+    expect(worker.reads()).toBe(1);
+  });
+
+  it('judges a wrap pair as it copies it, so the pair read live cannot turn a surrogate into a length code', () => {
+    // the list is the one member read again after the walk (`jsonElements`), so its pairs are checked
+    // where they are read too (laneB F7, Opus nit 3)
+    const pair = (): unknown => {
+      const good = [KID, 'A'.repeat(80)];
+      let reads = 0;
+      return new Proxy(good, {
+        getOwnPropertyDescriptor: (target, key) => {
+          if (key !== '0') return Reflect.getOwnPropertyDescriptor(target, key);
+          reads++;
+          const kidText = reads > 1 ? lone + 'A'.repeat(21) : KID;
+          return { value: kidText, enumerable: true, configurable: true, writable: true };
+        },
+      });
+    };
+    const list = { ...k, w: [pair()] };
+    delete (list as { k?: unknown }).k;
+    expect(refusal(() => parseEnvelope(list))).toBe('bad_input');
+    const swList = { ...k, w: [pair()] };
+    delete (swList as { k?: unknown }).k;
+    expect(refusal(() => swParseEnvelope(swList))).toBe('bad_input');
+  });
 });

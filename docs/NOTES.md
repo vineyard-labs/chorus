@@ -2307,6 +2307,14 @@ forms, so `seal_envelope_check` now pins the web against core's codes. Vectors
 six web failures before the fix (three per implementation: accepted, `bad_envelope`,
 `newer_version`).
 
+The parsed readers also read an envelope twice: `plainObject` walked the live value and then copied
+it, so a Proxy that answers differently on a second read could show the walk a well-formed nonce and
+the copy a lone surrogate, and the field answered a length or alphabet code instead of `bad_input`.
+The walk is now of the copy itself, each member's name is checked as it is copied, and each wrap
+pair's two strings are checked where `jsonElements` reads them (the list is the one member read
+again); the regression is a Proxy whose `getOwnPropertyDescriptor` lies from its second read
+(`envelope.test.ts`).
+
 What the text forms do not close (E1d's job): every reader that takes an envelope **already parsed**
 still cannot see those three cases, because the text is gone by the time it is called —
 `parseEnvelope`/`snapshotEnvelope`/`checkEnvelope`/`open`, `layout.sealEnvelopeCheck` (the wasm

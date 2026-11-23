@@ -12,7 +12,7 @@
 // the parsed forms cannot see what a text lost before it was parsed (laneB F7, Opus 1).
 
 import { b64, clearBytes, fromUtf8, unb64, unb64Len } from './bytes';
-import { inputs, wellFormedDeep } from './boundary';
+import { inputs, wellFormed, wellFormedDeep } from './boundary';
 import type { Inputs } from './boundary';
 import type { Bytes } from './bytes';
 import { canonicalBytes } from './json';
@@ -75,12 +75,23 @@ function encodeKid(kid: Bytes): string {
  * check as the unknown key it is for core — after the version, which core reads first and which
  * decides a newer `$s` even when the object holds keys this reader does not know.
  *
- * Before all of that, a lone surrogate anywhere in the value (a member name, a field, a wrap pair) is
- * `bad_input`: core parses the envelope's JSON text first and refuses it there (laneB F6, Opus 1).
+ * A lone surrogate anywhere in the value (a member name, a field, a wrap pair) is `bad_input`:
+ * core parses the envelope's JSON text first and refuses it there (laneB F6, Opus 1). The walk is
+ * of the copy this function made, with each member's name checked as it is copied, so a Proxy that
+ * answers differently on a second read cannot show the walk a well-formed string and the copy a
+ * lone surrogate (laneB F7, Opus nit 3).
  */
 function plainObject(value: unknown): Record<string, unknown> {
-  if (!wellFormedDeep(value)) throw new SealError('bad_input');
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new SealError('bad_envelope');
+  // a value that is no object is refused for its shape, after the walk a string's own characters
+  // need: core refuses a lone surrogate in the text before it sees the value is no envelope
+  if (typeof value !== 'object' || value === null) {
+    if (typeof value === 'string' && !wellFormed(value)) throw new SealError('bad_input');
+    throw new SealError('bad_envelope');
+  }
+  if (Array.isArray(value)) {
+    if (!wellFormedDeep(value)) throw new SealError('bad_input');
+    throw new SealError('bad_envelope');
+  }
   const proto = Object.getPrototypeOf(value) as object | null;
   if (proto !== Object.prototype && proto !== null) throw new SealError('bad_envelope');
   if (Object.getOwnPropertySymbols(value).length > 0) throw new SealError('bad_envelope');
@@ -90,8 +101,10 @@ function plainObject(value: unknown): Record<string, unknown> {
   for (const key of Object.getOwnPropertyNames(value)) {
     const d = Object.getOwnPropertyDescriptor(value, key);
     if (!d || !('value' in d) || !d.enumerable) throw new SealError('bad_envelope');
+    if (!wellFormed(key)) throw new SealError('bad_input');
     out[key] = d.value;
   }
+  if (!wellFormedDeep(out)) throw new SealError('bad_input');
   return out;
 }
 
@@ -173,6 +186,9 @@ function parseEnvelopeValue(value: unknown): ParsedEnvelope {
     const kidText: unknown = item[0];
     const wrapText: unknown = item[1];
     if (typeof kidText !== 'string' || typeof wrapText !== 'string') throw new SealError('bad_envelope');
+    // the pair's strings are judged as they are copied: the list is the one member read live, and a
+    // lying Proxy must not turn a lone surrogate into a length or alphabet code (laneB F7, nit 3)
+    if (!wellFormed(kidText) || !wellFormed(wrapText)) throw new SealError('bad_input');
     const kid = unb64Len(kidText, KID_LEN);
     // sorted by the kid's text, strictly: a duplicate or an unsorted list is refused
     if (prev !== null && prev >= kidText) throw new SealError('bad_envelope');
