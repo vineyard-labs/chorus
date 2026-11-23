@@ -10,7 +10,7 @@
 // The `fixtures.test.ts` run holds every `ad_*`, `envelope_check_*`, `envelope_open_*`,
 // `multi_envelope_open_*` and `wrap_unwrap_*` vector to this file as well as to the main one.
 
-import { Inputs, utf8Length, wellFormedDeep } from './boundary';
+import { Inputs, isCryptoKey, utf8Length, wellFormedDeep } from './boundary';
 import { clearBytes } from './bytes';
 import { jsonElements } from './elements';
 import { isReadKey } from './keyring-read';
@@ -409,7 +409,7 @@ function aesKey(handle: { purpose?: unknown; key?: unknown } | null | undefined,
   if (!handle || typeof handle !== 'object') throw new SwError('bad_key');
   if (typeof handle.purpose !== 'string' || !purposes.includes(handle.purpose)) throw new SwError('bad_key');
   const key = handle.key;
-  if (!(key instanceof CryptoKey)) throw new SwError('bad_key');
+  if (!isCryptoKey(key)) throw new SwError('bad_key');
   const algorithm = key.algorithm as AesKeyAlgorithm | undefined;
   if (algorithm?.name !== 'AES-GCM' || algorithm.length !== 256) throw new SwError('bad_length');
   if (key.extractable) throw new SwError('bad_key');

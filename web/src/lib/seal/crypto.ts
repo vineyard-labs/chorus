@@ -14,6 +14,7 @@
 import { b64, bytesEqual, checkedLength, clearBytes, concat, copy, lp, lpText, sha256, u32be, utf8 } from './bytes';
 import type { Bytes } from './bytes';
 import { SealError } from './errors';
+import { isCryptoKey } from './boundary';
 import { aesHandle, isAesKey, isHandleOf, keyOf } from './handles';
 import type { ContentHandle, KeyPurpose, PurposeHandle, SealHandle, WrapHandle } from './handles';
 
@@ -330,7 +331,7 @@ export async function importHmacKey(raw: Bytes): Promise<CryptoKey> {
  * could check a tag but never make one.
  */
 function hmacKey(key: CryptoKey | unknown): CryptoKey {
-  if (!(key instanceof CryptoKey)) throw new SealError('bad_key');
+  if (!isCryptoKey(key)) throw new SealError('bad_key');
   const algorithm = key.algorithm as HmacKeyAlgorithm | undefined;
   if (algorithm?.name !== 'HMAC' || algorithm.hash?.name !== 'SHA-256' || algorithm.length !== 256) {
     throw new SealError('bad_length');

@@ -14,6 +14,7 @@
 // reader can open.
 
 import type { Bytes } from './bytes';
+import { isCryptoKey } from './boundary';
 import { SealError } from './errors';
 
 /** What a held symmetric key is for (§4.10). No handle is usable for another purpose. */
@@ -83,7 +84,7 @@ export function isHandleOf(value: unknown, purpose: KeyPurpose): boolean {
 
 /** Whether `value` is a non-extractable AES-256-GCM key usable for all of `usages`. */
 export function isAesKey(value: unknown, usages: readonly KeyUsage[] = []): value is CryptoKey {
-  if (!(value instanceof CryptoKey)) return false;
+  if (!isCryptoKey(value)) return false;
   const algorithm = value.algorithm as AesKeyAlgorithm | undefined;
   if (algorithm?.name !== 'AES-GCM' || algorithm.length !== 256) return false;
   if (value.extractable) return false;
@@ -110,7 +111,7 @@ export async function aesHandle<P extends KeyPurpose>(
  * `bad_length` for a key of another size, `bad_key` for one that is exportable or misses a usage.
  */
 export function adoptHandle<P extends KeyPurpose>(purpose: P, key: unknown, usages: readonly KeyUsage[]): PurposeHandle<P> {
-  if (!(key instanceof CryptoKey)) throw new SealError('bad_key');
+  if (!isCryptoKey(key)) throw new SealError('bad_key');
   const algorithm = key.algorithm as AesKeyAlgorithm | undefined;
   if (algorithm?.name !== 'AES-GCM' || algorithm.length !== 256) throw new SealError('bad_length');
   if (!isAesKey(key, usages)) throw new SealError('bad_key');

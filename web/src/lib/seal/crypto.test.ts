@@ -25,7 +25,7 @@ import {
   unwrapWith,
   wrapWith,
 } from './crypto';
-import { adoptHandle, aesHandle, keyOf } from './handles';
+import { adoptHandle, aesHandle, isAesKey, keyOf } from './handles';
 import type { ContentHandle, SealHandle, WrapHandle } from './handles';
 import { SealError } from './errors';
 import { open, seal } from './envelope';
@@ -85,6 +85,26 @@ describe('AES-GCM key and nonce lengths', () => {
     expect(code(() => adoptHandle('seal', exportable, ['encrypt', 'decrypt']))).toBe('bad_key');
     expect(code(() => adoptHandle('seal', encryptOnly, ['encrypt', 'decrypt']))).toBe('bad_key');
     expect(code(() => adoptHandle('seal', {}, ['encrypt']))).toBe('bad_key');
+    // a Proxy over a real key is not a key, and asking costs no trap: the brand check is the one
+    // answer (laneB F7, Opus nit 2). `instanceof` said yes and handed the Proxy to WebCrypto.
+    let traps = 0;
+    const proxied = new Proxy(ok, {
+      get: (target, key, receiver) => {
+        traps++;
+        return Reflect.get(target, key, receiver);
+      },
+      getPrototypeOf: (target) => {
+        traps++;
+        return Reflect.getPrototypeOf(target);
+      },
+      getOwnPropertyDescriptor: (target, key) => {
+        traps++;
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    });
+    expect(isAesKey(proxied, ['encrypt', 'decrypt'])).toBe(false);
+    expect(code(() => adoptHandle('seal', proxied, ['encrypt', 'decrypt']))).toBe('bad_key');
+    expect(traps).toBe(0);
   });
 
   it('refuses a key whose usages do not cover the operation', async () => {

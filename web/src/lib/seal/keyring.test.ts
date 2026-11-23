@@ -430,6 +430,34 @@ describe('a record that is not a held key is never stored or returned', () => {
     expect(stored!.key.seal).not.toBe(good);
   });
 
+  it('reads a stored half only through the one CryptoKey check, so a Proxy over a key is no half', async () => {
+    // a record is structured-cloned into the store, so nothing in the app can store a Proxy; the
+    // answer still has to be the one function's (laneB F7, Opus nit 2), and this is the read path
+    const key = await importSecret(secretA);
+    let traps = 0;
+    const proxied = new Proxy(keyOf(key.seal)!, {
+      getPrototypeOf: (target) => {
+        traps++;
+        return Reflect.getPrototypeOf(target);
+      },
+      getOwnPropertyDescriptor: (target, name) => {
+        traps++;
+        return Reflect.getOwnPropertyDescriptor(target, name);
+      },
+      get: (target, name, receiver) => {
+        traps++;
+        return Reflect.get(target, name, receiver);
+      },
+    });
+    const record = {
+      kid: key.kid,
+      key: { kid: key.kid, seal: { purpose: 'seal', key: proxied }, wrap: { purpose: 'wrap', key: keyOf(key.wrap)! } },
+      role: 'root',
+    };
+    expect(storedKey(record)).toBeUndefined();
+    expect(traps).toBe(0);
+  });
+
   it('skips a corrupt record on every read, as a cache miss (§4.10)', async () => {
     const backend = memoryBackend();
     const keyring = await openKeyring(backend);

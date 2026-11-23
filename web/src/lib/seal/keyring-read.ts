@@ -1,8 +1,8 @@
 // The read half of the key store (ENCRYPTION.md §4.10): an IndexedDB database of its own,
 // `chorus-keys`, holding the two non-extractable AES keys per key id and the device's own P-256
 // keys. The page writes it (`keyring.ts`); the service worker reads it (§6.2), and a worker cannot
-// load the app, so this file imports nothing from it — only `idb`, WebCrypto's own types and the
-// handle helpers.
+// load the app, so this file imports nothing from it - only `idb`, WebCrypto's own types,
+// `boundary.ts`'s one key check and the handle helpers.
 //
 // What a record holds is the *key* beside the purpose it was derived for, never a handle: a handle
 // is an object a constructor made, and a structured clone of one is not. `keyring.ts` rebuilds the
@@ -20,6 +20,7 @@
 // `eraseAll` (§4.10, D-152) deletes this database and nothing else.
 
 import { openDB, type IDBPDatabase } from 'idb';
+import { isCryptoKey } from './boundary';
 
 /** The database's name. One per origin: the page and the service worker share it. */
 export const KEYRING_DB = 'chorus-keys';
@@ -77,7 +78,7 @@ function asHalf<P extends 'seal' | 'wrap'>(value: unknown, purpose: P): StoredHa
   // each field once, for the same reason as `storedKey`
   const halfPurpose = half.purpose;
   const key = half.key;
-  if (halfPurpose !== purpose || !(key instanceof CryptoKey)) return undefined;
+  if (halfPurpose !== purpose || !isCryptoKey(key)) return undefined;
   const algorithm = key.algorithm as AesKeyAlgorithm | undefined;
   // a stored key is never exportable: a clone keeps extractability, so a record with one was
   // written by something other than `importSecret`

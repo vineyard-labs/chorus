@@ -123,3 +123,22 @@ describe('the handle internals stay inside the module', () => {
     expect(visited).not.toContain(sealDir);
   });
 });
+
+/** A brand test on a `CryptoKey` by prototype: it passes a Proxy over a real key, and runs traps. */
+const INSTANCEOF_CRYPTO_KEY = /instanceof\s+CryptoKey/;
+
+describe('one answer to "is this a real CryptoKey" (laneB F7, Opus nit 2)', () => {
+  // `boundary.ts`'s `isCryptoKey` asks WebIDL's `type` getter, which reads the object's own internal
+  // slot: a real key answers, a Proxy over one throws, and no trap runs. `instanceof` asks the
+  // Proxy's `getPrototypeOf` trap instead (and a global's prototype chain, so it differs across
+  // realms): a Proxy over a real key passes it, and WebCrypto refuses it later with its own
+  // TypeError. D-443 allows one answer, so every site asks `isCryptoKey`.
+  it('no production file asks it with instanceof', () => {
+    const files = readdirSync(dir).filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts'));
+    // a moved or renamed boundary must not make the scan pass over nothing
+    expect(files).toContain('boundary.ts');
+    expect(readFileSync(dir + 'boundary.ts', 'utf8')).toMatch(/export function isCryptoKey/);
+    const offenders = files.filter((f) => INSTANCEOF_CRYPTO_KEY.test(readFileSync(dir + f, 'utf8')));
+    expect(offenders).toEqual([]);
+  });
+});
