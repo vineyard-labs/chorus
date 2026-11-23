@@ -262,19 +262,13 @@ fn local_stamp() -> anyhow::Result<(String, String)> {
     )?)
 }
 
-/// A real directory: not a symlink, a junction or any other reparse point. Rotation and the
-/// listing only ever treat such a directory as a snapshot, so an alias is never followed into the
-/// directory it names.
+/// A real directory: not a symlink or a junction. Rotation and the listing only ever treat such a
+/// directory as a snapshot, so an alias is never followed into the directory it names. std's
+/// `is_dir()` on `symlink_metadata` already excludes name surrogates (symlinks, junctions); other
+/// reparse points - cloud-file placeholders, dedup tags - are real directories whose contents are
+/// reachable, and refusing every reparse point hid every snapshot in a synced backup folder (L5).
 pub(crate) fn is_plain_dir(path: &Path) -> bool {
-    let Ok(metadata) = fs::symlink_metadata(path) else { return false };
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x0400 != 0 {
-            return false; // FILE_ATTRIBUTE_REPARSE_POINT
-        }
-    }
-    metadata.file_type().is_dir()
+    fs::symlink_metadata(path).map(|metadata| metadata.file_type().is_dir()).unwrap_or(false)
 }
 
 /// Remove one snapshot directory, named `chorus-…` directly inside `root`, without resolving it:
@@ -1379,6 +1373,23 @@ mod tests {
             let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(alias).arg(target).output();
             assert!(made.unwrap().status.success(), "mklink /J failed");
         }
+    }
+
+    /// A plain directory is a directory; a file, an absent path and a name surrogate (a symlink or
+    /// junction) are not. Other reparse points are real directories and are accepted (L5).
+    #[test]
+    fn is_plain_dir_accepts_a_directory_and_rejects_a_file_or_an_alias() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::private_fs::Tree(target.join(format!("backup-plain-dir-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+        assert!(is_plain_dir(&root.0));
+        let file = root.0.join("file");
+        fs::write(&file, b"x").unwrap();
+        assert!(!is_plain_dir(&file));
+        assert!(!is_plain_dir(&root.0.join("absent")));
+        let alias = root.0.join("alias");
+        make_dir_alias(&root.0, &alias);
+        assert!(!is_plain_dir(&alias), "a name surrogate is not a plain directory");
     }
 
     #[test]
