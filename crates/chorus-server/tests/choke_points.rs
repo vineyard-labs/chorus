@@ -73,9 +73,12 @@ fn the_only_restore_path_is_backup_restore_and_backup_check_restorable() {
     let files = production_sources(&source_root());
     let staging = ["backup.rs", "private_fs.rs", "offsite/fetch.rs"];
     let mut violations = Vec::new();
-    for needle in ["Scratch::acquire", ".publish(", "check_inventory(", "copy_hashed("] {
+    for needle in ["Scratch::acquire", ".publish(", "copy_hashed("] {
         violations.extend(occurrences(&files, needle, &staging));
     }
+    // The inventory check has one implementation (the free function's call shape); the sanctioned
+    // route is `Snapshot::check_inventory`, which the packer and the restore call.
+    violations.extend(occurrences(&files, "check_inventory(&", &["backup.rs"]));
     // Only the command line and the owner's fetch may ask for a restore or the restore's checks.
     let callers = ["backup.rs", "main.rs", "offsite/fetch.rs"];
     for needle in ["backup::restore", "backup::check_restorable", "check_restorable("] {
@@ -100,6 +103,9 @@ fn the_restore_scan_catches_a_planted_second_path() {
     assert_eq!(violations, vec!["offsite/other.rs:2: Scratch::acquire".to_string()]);
     let violations = occurrences(&planted, "crate::backup::check_restorable", &callers);
     assert_eq!(violations.len(), 1, "{violations:?}");
+    // The inventory check's implementation, planted outside its module.
+    let inventory = vec![("offsite/other.rs".to_string(), "check_inventory(&database, &mut blobs)?;\n".to_string())];
+    assert_eq!(occurrences(&inventory, "check_inventory(&", &["backup.rs"]).len(), 1);
     // The same lines inside the allow-listed module are not a violation.
     let allowed = vec![("backup.rs".to_string(), planted[0].1.clone())];
     assert!(occurrences(&allowed, "Scratch::acquire", &staging).is_empty());
