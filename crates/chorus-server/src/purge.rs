@@ -73,10 +73,20 @@ fn blobs_of(conn: &Connection, ids: &[String]) -> anyhow::Result<BTreeSet<String
 }
 
 /// Delete a blob's row and file when no attachment, avatar, emoji or banner still uses it.
-fn drop_unused_blob(cfg: &Config, conn: &Connection, hash: &str) -> anyhow::Result<bool> {
+///
+/// "Uses it" is read from the OP LOG, not from the projections: every attachment, avatar, emoji and
+/// banner row is caused by a live op that names the hash, and this runs before the projection
+/// rebuild (so the projections still describe the purged content). A purged payload no longer names
+/// anything, which is what releases the file.
+fn drop_unused_blob(
+    cfg: &Config,
+    conn: &Connection,
+    hash: &str,
+    purge_account: Option<&str>,
+) -> anyhow::Result<bool> {
+    let _ = purge_account;
     let used: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM attachment WHERE blob_hash = ?1 OR thumb_blob_hash = ?1)
-             OR EXISTS (SELECT 1 FROM op WHERE payload <> ?2 AND instr(payload, ?1) > 0)",
+        "SELECT EXISTS (SELECT 1 FROM op WHERE payload <> ?2 AND instr(payload, ?1) > 0)",
         params![hash, PURGED],
         |r| r.get(0),
     )?;
@@ -152,10 +162,17 @@ fn drop_account_rows(conn: &Connection, account: &str) -> anyhow::Result<()> {
 /// Rewrite the target's ops as purged, rebuild every projection, drop files nothing uses any
 /// more, and log it. Returns the op ids.
 ///
-/// Acquires the exclusive upload/purge lock before the IMMEDIATE transaction so no in-flight
-/// upload can start, create a part file, or settle during an account purge (R5 Group C, Astra #4/#5).
+/// An ACCOUNT purge takes the exclusive upload/purge lock before the IMMEDIATE transaction, so no
+/// in-flight upload can start, create a part file, or settle while its files are inventoried and
+/// removed (round 5 C, Astra #4/#5), and releases it before the projection rebuild: the rebuild is
+/// linear in the op log and touches no blob file, so every upload and the expiry sweep waits for it
+/// only if it needs to (round 6, Opus 3). Purging one op or one message touches no upload state and
+/// takes no lock at all.
 pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) -> anyhow::Result<Vec<String>> {
-    let _purge_guard = crate::blobs::UploadPurgeGuard::exclusive(cfg)?;
+    let purge_guard = match target {
+        Target::Account(_) => Some(crate::blobs::UploadPurgeGuard::exclusive(cfg)?),
+        Target::Op(_) | Target::Message(_) => None,
+    };
     let (ids, blobs, upload_files) = {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         check(&tx, target)?;
@@ -202,7 +219,6 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
         tx.commit()?;
         (ids, blobs, upload_files)
     };
-    project::rebuild(conn)?;
     if let Target::Account(account) = target {
         for (hash, files) in &upload_files {
             for file in files {
@@ -237,10 +253,17 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
     }
     let mut files = Vec::new();
     for h in &blobs {
-        if drop_unused_blob(cfg, conn, h)? {
+        if drop_unused_blob(cfg, conn, h, match target {
+            Target::Account(account) => Some(account.as_str()),
+            Target::Op(_) | Target::Message(_) => None,
+        })? {
             files.push(h.clone());
         }
     }
+    // Every file is gone or recorded by now and nothing below touches the blob directory: uploads
+    // may run again while the projections rebuild (round 6, Opus 3).
+    drop(purge_guard);
+    project::rebuild(conn)?;
     let line = json!({"at": crate::now_ms(), "asked": asked, "ops": ids, "blobs_deleted": files});
     let mut log = std::fs::OpenOptions::new().create(true).append(true).open(cfg.server.data_dir.join("purge.log"))?;
     writeln!(log, "{line}")?;

@@ -2740,6 +2740,81 @@ mod tests {
         assert!(!dest.exists(), "the orphaned destination goes with its record");
     }
 
+    /// Round 6 (Opus 3): the exclusive upload/purge lock is for ACCOUNT purges only. Purging one op
+    /// or one message touches no upload state, so it must not park every HEAD, PUT and expiry sweep
+    /// behind it (a blocked upload cannot even be cancelled). Here a shared upload lock is held for
+    /// the whole run and the purge still completes.
+    #[test]
+    fn an_op_purge_does_not_take_the_upload_purge_lock() {
+        const SYS: &str = "0192f8c2-0000-7000-8000-0000000000a1";
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-r6-purge-lock-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let now = crate::now_ms();
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'system','sys',0)", [SYS]).unwrap();
+        let acct = format!("account:{SYS}");
+        let space = "0192f8c2-0000-7000-8000-0000000000d1";
+        let channel = "0192f8c2-0000-7000-8000-0000000000c1";
+        let message = "0192f8c2-0000-7000-8000-000000000101";
+        crate::ingest::grant(&conn, SYS, &acct).unwrap();
+        crate::ingest::grant(&conn, SYS, &format!("space:{space}")).unwrap();
+        let op = |kind: &str, scope: &str, id: &str, payload: serde_json::Value| {
+            crate::ingest::server_op(&conn, SYS, kind, scope, Some(id), payload, now).unwrap();
+        };
+        op("space.create", &format!("space:{space}"), space, json!({"kind": "internal", "name": "Home"}));
+        op("channel.create", &format!("space:{space}"), channel, json!({"space_id": space, "kind": "text", "name": "general"}));
+        op(
+            "message.send",
+            &format!("space:{space}"),
+            message,
+            json!({"channel_id": channel, "authors": [], "text": "go", "entities": []}),
+        );
+
+        // an upload in flight holds the shared lock for its whole request
+        let _upload = UploadPurgeGuard::shared(&cfg).unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let thread_cfg = cfg.clone();
+        let purger = std::thread::spawn(move || {
+            let mut conn = crate::db::open(&thread_cfg.db_path()).unwrap();
+            let ids = crate::purge::run(
+                &thread_cfg,
+                &mut conn,
+                &crate::purge::Target::Message(message.to_string()),
+                "test",
+            )
+            .unwrap();
+            done.send(ids).unwrap();
+        });
+        let ids = finished
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("an op purge must not wait for an upload's lock");
+        assert_eq!(ids.len(), 1, "the message's op was rewritten");
+        purger.join().unwrap();
+
+        // an account purge still waits for the same lock: it is the one that unlinks an account's
+        // files, and no upload may start, write or settle while it does
+        drop(_upload);
+        let held = UploadPurgeGuard::shared(&cfg).unwrap();
+        let (done2, finished2) = std::sync::mpsc::channel();
+        let thread_cfg = cfg.clone();
+        let account = SYS.to_string();
+        let purger = std::thread::spawn(move || {
+            let mut conn = crate::db::open(&thread_cfg.db_path()).unwrap();
+            crate::purge::run(&thread_cfg, &mut conn, &crate::purge::Target::Account(account), "test").unwrap();
+            done2.send(()).unwrap();
+        });
+        assert!(
+            finished2.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            "an account purge must hold the exclusive lock"
+        );
+        drop(held);
+        finished2.recv_timeout(std::time::Duration::from_secs(30)).expect("the purge proceeds once the upload ends");
+        purger.join().unwrap();
+    }
+
     /// Sol-2: an upgrade keeps every legacy upload. A pre-0030 partial keeps its reservation and its
     /// bytes (the old `<hash>.part` name is adopted), and a legacy upload whose verified rename
     /// outran the DB update is still recoverable - the old migration deleted both.
