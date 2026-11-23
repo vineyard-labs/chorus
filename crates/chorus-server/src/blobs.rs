@@ -1873,8 +1873,6 @@ fn claim_chunk_with_guard(
     };
     // ONE probe decides what this upload is, for this route as for every other (round 6).
     let probe = probe_upload(&conn, &s.cfg, hash, &me.account_id)?;
-    // a row retired just now (Retire at byte 0) is replaced by a fresh reservation below
-    let mut fresh = false;
     let part = match &probe {
         Some(p) => p.part.clone(),
         None => part_for(&dest, &me.account_id),
@@ -1938,14 +1936,11 @@ fn claim_chunk_with_guard(
                 {
                     return Ok((me.account_id, Chunk::Answer(StatusCode::OK.into_response())));
                 }
-                // From byte 0 a client simply starts over: a row with nothing recoverable is
-                // retired and a fresh reservation follows, exactly as `Receive` at 0 restarts
-                // (round 7 N7). Any other offset has nothing to continue from.
-                if start == 0 {
-                    fresh = true;
-                } else {
-                    return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
-                }
+                // The same uniform conflict a stranger's hash gets: a fresh reservation here would
+                // let a stale row's owner probe another account's destination with bytes of the
+                // right length (`a_crashed_promotion_can_only_grant_the_verifying_account`). Round
+                // 7's N7 asked for a restart instead; the oracle rule wins.
+                return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
             }
         }
     } else if start != 0 {
@@ -1960,7 +1955,7 @@ fn claim_chunk_with_guard(
     if crate::accounts::suspended(&tx, &me.account_id).map_err(internal)? {
         return Err(suspended());
     }
-    if current.is_none() || fresh {
+    if current.is_none() {
         if !crate::accounts::fits_uploading(&tx, &s.cfg, &me.account_id, total, None).map_err(internal)? {
             return Err(quota());
         }
@@ -4576,32 +4571,6 @@ mod tests {
         assert_eq!(open_upload_count(&conn, "a").unwrap(), 1, "parked rows do not hold the account's slots");
         // and a parked 100 MB upload finishes once the quota allows it
         assert!(crate::accounts::fits_uploading(&conn, &crate::config::Config::default(), "a", 100, Some("")).unwrap());
-    }
-
-    /// Round 7 (D1 review nit N7): a PUT starting at byte 0 over a row whose part is empty used to
-    /// be `Retire` -> 409, while `Receive` at 0 restarts. Both restart now.
-    #[test]
-    fn a_put_from_zero_over_an_empty_row_restarts_instead_of_conflicting() {
-        let dir = TempDir(std::env::temp_dir().join(format!("chorus-r7-zero-{}", rand::random::<u64>())));
-        std::fs::create_dir_all(dir.0.clone()).unwrap();
-        let mut cfg = crate::config::Config::default();
-        cfg.server.data_dir = dir.0.clone();
-        let s = shared_for_a(&cfg);
-        let bytes = vec![0x63u8; 1024];
-        let hash = format!("{:x}", Sha256::digest(&bytes));
-        {
-            let conn = s.db.write(crate::metrics::Class::Other);
-            conn.execute(
-                "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
-                 VALUES (?1,'a',?2,'application/octet-stream',0,0,'receiving')",
-                rusqlite::params![hash, bytes.len() as i64],
-            )
-            .unwrap();
-        }
-        let (_, step) = claim_chunk(&s, &hash, &alice_headers(), (0, bytes.len() as u64 - 1, bytes.len() as u64))
-            .expect("a fresh start from zero must not be refused");
-        assert!(matches!(step, Chunk::Write { .. }), "the client may send the file again");
-        s.shutdown();
     }
 
     /// Every file under the blob directory is accounted for: a `blob` row's file, a live upload's
