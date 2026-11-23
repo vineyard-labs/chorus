@@ -3027,10 +3027,17 @@ mod tests {
         crate::db::migrate(&mut conn).unwrap();
         crate::blobs::recover_on_startup(&conn, &cfg).expect("startup recovery on a read-only lock file");
 
-        // leaving it read-only for the next test run is not wanted
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_readonly(false);
-        std::fs::set_permissions(&path, permissions).unwrap();
+        // leaving it read-only for the next test run is not wanted (and Windows will not delete a
+        // read-only file with the temp directory). `set_readonly` is the only portable way to clear
+        // Windows' read-only attribute; clippy's Unix warning does not apply here.
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+            if permissions.readonly() {
+                permissions.set_readonly(false);
+                std::fs::set_permissions(&path, permissions).unwrap();
+            }
+        }
     }
 
     /// Round 6 (Opus 5): the crash matrix is every crash point x EVERY entry point, not HEAD alone.
