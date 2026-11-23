@@ -662,7 +662,7 @@ CREATE TABLE blob_holder (                        -- sent a stored blob's bytes 
   PRIMARY KEY (hash, account_id)
 );
 
--- In-progress uploads belong to one account (migration 0030; D1 review finding 3; R5 Group A):
+-- In-progress uploads belong to one account (migration 0035; D1 review finding 3; R5 Group A):
 -- `blob` is shared by hash once a file is complete (D-119), but every in-progress upload — whether
 -- the hash is absent or already stored privately by another account — stages in `blob_upload` with
 -- its own offset, part file (`<hash>.<account>.part`), state (`receiving` / `verified` / `renamed`)
@@ -679,7 +679,7 @@ CREATE TABLE blob_upload (
   PRIMARY KEY (hash, account_id)
 );
 
--- A verified upload's rename into the shared path is attributed before it happens (migration 0032,
+-- A verified upload's rename into the shared path is attributed before it happens (migration 0037,
 -- review round 2 Sol-1): a crash between the rename and the `blob` row leaves this record, and only
 -- its account may finish the promotion. A record whose `blob` row exists is stale. One exception
 -- (D-455): an account whose own part has just been hash-checked takes the record over when no `blob`
@@ -691,7 +691,7 @@ CREATE TABLE blob_promotion (
 );
 
 -- Part files (and orphaned/purged unpromoted destinations, `name = <hash>`) whose row is gone but
--- whose unlink failed (migration 0034, Sol-7, R5 Group B/C): a purge or orphan-promotion repair
+-- whose unlink failed (migration 0038, Sol-7, R5 Group B/C): a purge or orphan-promotion repair
 -- records them in the commit that deletes the rows, a part made redundant is recorded in the
 -- promotion commit, and the expiry sweep retries them. Only a file name beside the hash's stored
 -- path; a destination entry (`name = <hash>`) is only unlinked when no `blob` or `blob_promotion`
@@ -702,6 +702,16 @@ CREATE TABLE blob_cleanup (
   at INTEGER NOT NULL,
   PRIMARY KEY (hash, account_id, name)
 );
+
+-- One probe answers "what state is this upload in" for HEAD, PUT, settle, expiry, startup and purge
+-- (D1 round 6, D-443): the row, its part (`receiving`), a complete part (`verify`), the destination
+-- under this account's attribution (`finish the rename`), or nothing recoverable (`retire`). A
+-- filesystem error is never "nothing to recover": the row, the attribution and the files stay and
+-- the next sweep retries. A retire or a hash mismatch deletes the attribution in the commit that
+-- records every file in `blob_cleanup`, then unlinks, then deletes the row - so no crash can leave
+-- a stale destination looking like a finished rename. Suspension and a lowered quota never drop a
+-- complete or verified upload: it waits (`state = 'verified' | 'renamed'`) and finishes after the
+-- resume or the raise.
 
 CREATE TABLE attachment (
   id TEXT PRIMARY KEY, account_id TEXT NOT NULL,
@@ -900,7 +910,7 @@ CREATE TABLE server_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- schema
 Message-only extra modes: `{"mode":"members","member_ids":[…]}` (soft in-system),
 `{"mode":"system_only"}` (aside in a shared space).
 
-### 4.1a Operator powers (migration 0029, D-167)
+### 4.1a Operator powers (migration 0034, D-167)
 
 `account_operator` and `operator_log` are **server state, not ops**: neither may change anything
 an account's followers can see, and neither is derived from the log, so a rebuild leaves them

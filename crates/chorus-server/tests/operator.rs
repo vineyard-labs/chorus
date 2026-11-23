@@ -293,9 +293,11 @@ async fn a_quota_lowered_during_an_upload_refuses_its_completion() {
     // zero simply rewrites it).
     let waiting: i64 = s
         .conn()
-        .query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash(&bytes), ALICE], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT count(*) FROM blob_upload WHERE hash = ?1 AND account_id = ?2",
+            params![hash(&bytes), ALICE],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(waiting, 1, "the verified upload is kept for after the quota is raised");
     // raised again, the same bytes go through from the start

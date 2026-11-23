@@ -220,15 +220,13 @@ mod tests {
             [],
         )
         .unwrap();
-        c.execute(
-            "INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES ('x','a',10,'image/png',5)",
-            [],
-        )
-        .unwrap();
+        c.execute("INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES ('x','a',10,'image/png',5)", [])
+            .unwrap();
 
         assert_eq!(migrate(&mut c).unwrap(), 0, "a round-5 database has nothing pending");
-        let state: String =
-            c.query_row("SELECT state FROM blob_upload WHERE hash = 'x' AND account_id = 'a'", [], |r| r.get(0)).unwrap();
+        let state: String = c
+            .query_row("SELECT state FROM blob_upload WHERE hash = 'x' AND account_id = 'a'", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(state, "verified", "its durable upload state is still there");
         let objects: Vec<String> = c
             .prepare("SELECT name FROM sqlite_master WHERE type IN ('table','index') AND name IN ('blob_upload','blob_promotion','blob_cleanup','blob_upload_sweep')")

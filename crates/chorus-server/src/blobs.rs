@@ -167,13 +167,7 @@ pub fn expire_uploads(
                 after.as_ref().map(|a| a.2.clone()).unwrap_or_default(),
                 EXPIRY_MAX as i64
             ],
-            |r| {
-                Ok(ExpiredRow {
-                    hash: r.get(0)?,
-                    account: r.get(1)?,
-                    stored_at: r.get(2)?,
-                })
-            },
+            |r| Ok(ExpiredRow { hash: r.get(0)?, account: r.get(1)?, stored_at: r.get(2)? }),
         )?
         .collect::<Result<_, _>>()?;
     // The cursor moves past every row fetched, open ones included. A page of uploads in flight (or
@@ -304,6 +298,9 @@ std::thread_local! {
     /// Deterministic fault injection for legacy `<hash>.part` -> `<hash>.<account>.part` adoption
     /// rename so fallback cleanup is tested identically on Windows and POSIX/Linux (Astra #10).
     static FAIL_LEGACY_ADOPT_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many adoption renames were attempted, so a test can prove its injection was reached
+    /// (round 6, Opus nit N1).
+    static LEGACY_ADOPT_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Deterministic "this file will not unlink yet" for the drop path, so the crash window between
     /// deleting an attribution and unlinking its file is tested identically on both platforms.
     static FAIL_DROP_UNLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -320,11 +317,14 @@ fn drop_unlink(path: &std::path::Path) -> std::io::Result<()> {
 
 fn adopt_legacy_rename(old: &std::path::Path, primary: &std::path::Path) -> std::io::Result<()> {
     #[cfg(test)]
-    if FAIL_LEGACY_ADOPT_RENAME.with(std::cell::Cell::get) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "injected legacy adoption rename failure",
-        ));
+    {
+        LEGACY_ADOPT_ATTEMPTS.with(|c| c.set(c.get() + 1));
+        if FAIL_LEGACY_ADOPT_RENAME.with(std::cell::Cell::get) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected legacy adoption rename failure",
+            ));
+        }
     }
     fs::rename(old, primary)
 }
@@ -483,13 +483,7 @@ impl UploadProbe {
 /// [`UploadProbe::owned_files`] without a filesystem probe: the list of files an upload row can own,
 /// from the row and the attribution alone. Purge inventories these even when a path cannot be
 /// inspected - a file that will not answer `metadata` is still the account's file to remove.
-fn owned_files(
-    dest: &std::path::Path,
-    account: &str,
-    legacy: bool,
-    attributed: bool,
-    stored: bool,
-) -> Vec<PathBuf> {
+fn owned_files(dest: &std::path::Path, account: &str, legacy: bool, attributed: bool, stored: bool) -> Vec<PathBuf> {
     let mut files = all_part_paths(dest, account, legacy);
     if attributed && !stored {
         files.push(dest.to_path_buf());
@@ -761,7 +755,9 @@ fn repair_single_orphan_promotion(
         let n = tx
             .execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])
             .map_err(internal)?;
-        if n > 0 && let Some(dest) = &dest {
+        if n > 0
+            && let Some(dest) = &dest
+        {
             remember_cleanup(&tx, hash, account, dest).map_err(internal)?;
         }
         tx.commit().map_err(internal)?;
@@ -1409,25 +1405,27 @@ fn head_lookup_with_guard(
             // The write landed and its grant did not: finish it, deferring on suspension or a
             // lowered quota without dropping the bytes.
             Recovery::FinishRename => {
-                return Ok(match recover_renamed(
-                    &conn,
-                    &s.cfg,
-                    hash,
-                    &me.account_id,
-                    probe.size,
-                    &probe.mime,
-                    probe.legacy,
-                    None,
-                    now_ms(),
-                )? {
-                    FinishOutcome::Finished => HeadStep::Answer(
-                        (StatusCode::OK, [(header::CONTENT_LENGTH, probe.size.to_string())]).into_response(),
-                    ),
-                    FinishOutcome::Suspended | FinishOutcome::PartMissing | FinishOutcome::Gone => {
-                        HeadStep::Answer(StatusCode::NOT_FOUND.into_response())
-                    }
-                    FinishOutcome::OverQuota => return Err(quota()),
-                });
+                return Ok(
+                    match recover_renamed(
+                        &conn,
+                        &s.cfg,
+                        hash,
+                        &me.account_id,
+                        probe.size,
+                        &probe.mime,
+                        probe.legacy,
+                        None,
+                        now_ms(),
+                    )? {
+                        FinishOutcome::Finished => HeadStep::Answer(
+                            (StatusCode::OK, [(header::CONTENT_LENGTH, probe.size.to_string())]).into_response(),
+                        ),
+                        FinishOutcome::Suspended | FinishOutcome::PartMissing | FinishOutcome::Gone => {
+                            HeadStep::Answer(StatusCode::NOT_FOUND.into_response())
+                        }
+                        FinishOutcome::OverQuota => return Err(quota()),
+                    },
+                );
             }
             // Every byte is on disk (including pre-rename crashes with or without our attribution):
             // hash it off the writer and finish via `finish_verified`.
@@ -1553,7 +1551,9 @@ impl UploadPurgeGuard {
             Ok(file) => Ok(file),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::create(&path),
             // an existing file we may read but not write: a shared lock is still ours to take
-            Err(shared_err) if !exclusive => OpenOptions::new().read(true).write(true).open(&path).map_err(|_| shared_err),
+            Err(shared_err) if !exclusive => {
+                OpenOptions::new().read(true).write(true).open(&path).map_err(|_| shared_err)
+            }
             Err(e) => Err(e),
         }
     }
@@ -1688,24 +1688,26 @@ fn claim_chunk_with_guard(
             // The write landed and its grant did not: finish it rather than making the client
             // start over.
             Recovery::FinishRename => {
-                return Ok(match recover_renamed(
-                    &conn,
-                    &s.cfg,
-                    hash,
-                    &me.account_id,
-                    p.size,
-                    &p.mime,
-                    p.legacy,
-                    None,
-                    now_ms(),
-                )? {
-                    FinishOutcome::Finished => (me.account_id, Chunk::Answer(StatusCode::OK.into_response())),
-                    FinishOutcome::Suspended => return Err(suspended()),
-                    FinishOutcome::OverQuota => return Err(quota()),
-                    FinishOutcome::PartMissing | FinishOutcome::Gone => {
-                        return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
-                    }
-                });
+                return Ok(
+                    match recover_renamed(
+                        &conn,
+                        &s.cfg,
+                        hash,
+                        &me.account_id,
+                        p.size,
+                        &p.mime,
+                        p.legacy,
+                        None,
+                        now_ms(),
+                    )? {
+                        FinishOutcome::Finished => (me.account_id, Chunk::Answer(StatusCode::OK.into_response())),
+                        FinishOutcome::Suspended => return Err(suspended()),
+                        FinishOutcome::OverQuota => return Err(quota()),
+                        FinishOutcome::PartMissing | FinishOutcome::Gone => {
+                            return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
+                        }
+                    },
+                );
             }
             // A partial part: only a chunk that continues at the bytes on disk may go.
             Recovery::Receive { offset } => {
@@ -2416,10 +2418,7 @@ mod tests {
             std::fs::create_dir_all(sharded(&cfg.blob_dir(), &held_hash).parent().unwrap()).unwrap();
             std::fs::write(sharded(&cfg.blob_dir(), &live_hash), &live_bytes).unwrap();
             std::fs::write(sharded(&cfg.blob_dir(), &held_hash), &held_bytes).unwrap();
-            for (hash, who, size) in [
-                (&live_hash, "a", live_bytes.len()),
-                (&held_hash, "b", held_bytes.len()),
-            ] {
+            for (hash, who, size) in [(&live_hash, "a", live_bytes.len()), (&held_hash, "b", held_bytes.len())] {
                 conn.execute(
                     "INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,?2,?3,'image/png',0)",
                     rusqlite::params![hash, who, size as i64],
@@ -2458,7 +2457,6 @@ mod tests {
         assert_eq!(counts(&gone_hash), (0, 0, 0), "a row with no bytes is retired");
         s.shutdown();
     }
-
 
     /// Round 6 (Hydrogen 1, Opus 4): operator policy never deletes bytes the account already sent.
     /// A verified upload over a lowered quota is kept (state `verified`, its part on disk) and
@@ -2578,7 +2576,8 @@ mod tests {
 
         expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
         assert!(!legacy_part.exists(), "the duplicate legacy part goes when the rename is deferred");
-        let rows: i64 = conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        let rows: i64 =
+            conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
         assert_eq!(rows, 1, "the deferred upload itself stays");
         assert!(dest.exists(), "and so does its destination");
 
@@ -2662,8 +2661,8 @@ mod tests {
             assert_eq!(promotions, 0, "{label}: the stale attribution is gone");
             assert!(file_matches(&dest, &hash).unwrap(), "{label}: the stored bytes are the verified ones");
             // the other account keeps its own row and bytes: its next touch makes it a holder
-            let b_row: i64 =
-                conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1 AND account_id = 'b'", [&hash], |r| {
+            let b_row: i64 = conn
+                .query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1 AND account_id = 'b'", [&hash], |r| {
                     r.get(0)
                 })
                 .unwrap();
@@ -2723,7 +2722,8 @@ mod tests {
         let promotion: i64 =
             conn.query_row("SELECT count(*) FROM blob_promotion WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
         assert_eq!(promotion, 0, "the attribution is gone before the unlink was even attempted");
-        let rows: i64 = conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        let rows: i64 =
+            conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
         assert_eq!(rows, 1, "the row keeps the reservation while its file is still here");
         assert!(dest.exists() && part.exists(), "both files are still on disk");
 
@@ -2736,7 +2736,8 @@ mod tests {
         expire_uploads(&conn, &cfg, 10 * 86_400_000, UPLOAD_TTL_MS, &open_set()).unwrap();
         let blobs: i64 = conn.query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
         assert_eq!(blobs, 0, "garbage bytes were never stored as verified");
-        let rows: i64 = conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        let rows: i64 =
+            conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
         assert_eq!(rows, 0, "the mismatching part is dropped once it can go");
     }
 
@@ -2832,7 +2833,12 @@ mod tests {
             crate::ingest::server_op(&conn, SYS, kind, scope, Some(id), payload, now).unwrap();
         };
         op("space.create", &format!("space:{space}"), space, json!({"kind": "internal", "name": "Home"}));
-        op("channel.create", &format!("space:{space}"), channel, json!({"space_id": space, "kind": "text", "name": "general"}));
+        op(
+            "channel.create",
+            &format!("space:{space}"),
+            channel,
+            json!({"space_id": space, "kind": "text", "name": "general"}),
+        );
         op(
             "message.send",
             &format!("space:{space}"),
@@ -2846,13 +2852,9 @@ mod tests {
         let thread_cfg = cfg.clone();
         let purger = std::thread::spawn(move || {
             let mut conn = crate::db::open(&thread_cfg.db_path()).unwrap();
-            let ids = crate::purge::run(
-                &thread_cfg,
-                &mut conn,
-                &crate::purge::Target::Message(message.to_string()),
-                "test",
-            )
-            .unwrap();
+            let ids =
+                crate::purge::run(&thread_cfg, &mut conn, &crate::purge::Target::Message(message.to_string()), "test")
+                    .unwrap();
             done.send(ids).unwrap();
         });
         let ids = finished
@@ -2972,7 +2974,12 @@ mod tests {
             crate::ingest::server_op(&conn, A, kind, scope, Some(id), payload, now).unwrap();
         };
         op("space.create", &format!("space:{space}"), space, json!({"kind": "internal", "name": "Home"}));
-        op("channel.create", &format!("space:{space}"), channel, json!({"space_id": space, "kind": "text", "name": "general"}));
+        op(
+            "channel.create",
+            &format!("space:{space}"),
+            channel,
+            json!({"space_id": space, "kind": "text", "name": "general"}),
+        );
         op(
             "attachment.create",
             &format!("space:{space}"),
@@ -3124,19 +3131,14 @@ mod tests {
             (dest, part)
         };
 
-        for crash in [
-            Crash::AfterTx1,
-            Crash::AfterRename,
-            Crash::AfterDropUnlink,
-            Crash::Stored,
-            Crash::UnreadableDest,
-        ] {
+        for crash in [Crash::AfterTx1, Crash::AfterRename, Crash::AfterDropUnlink, Crash::Stored, Crash::UnreadableDest]
+        {
             for entry in [Entry::Head, Entry::Put, Entry::Settle, Entry::Expiry, Entry::Startup, Entry::Purge] {
                 let cell = format!("{crash:?}/{entry:?}");
-                let dir = TempDir(std::env::temp_dir().join(format!(
-                    "chorus-r6-matrix-{crash:?}-{entry:?}-{}",
-                    rand::random::<u64>()
-                )));
+                let dir = TempDir(
+                    std::env::temp_dir()
+                        .join(format!("chorus-r6-matrix-{crash:?}-{entry:?}-{}", rand::random::<u64>())),
+                );
                 std::fs::create_dir_all(dir.0.clone()).unwrap();
                 let mut cfg = crate::config::Config::default();
                 cfg.server.data_dir = dir.0.clone();
@@ -3977,11 +3979,11 @@ mod tests {
         assert_eq!((promos, uploads), (0, 0), "failed rename must not orphan blob_promotion or missing blob_upload");
     }
 
-    /// R4 Hyd-3 / R5 Group E (Astra #10): when a pre-0030 legacy upload's `<hash>.part` fails
-    /// adoption rename, fallback cleanup must (1) keep the `blob_upload` row while `<hash>.part`
-    /// cannot be unlinked, and (2) unlink `<hash>.part` and drop the row directly when it can.
-    /// Uses deterministic adoption-rename fault injection rather than Windows open-handle locks so
-    /// the test passes identically on Linux and Windows.
+    /// R4 Hyd-3 / R5 Group E (Astra #10) and round 6 (Opus nit N1): a pre-0030 legacy upload whose
+    /// `<hash>.part` cannot be adopted is cleaned up without losing its row. The injection is
+    /// deterministic (no Windows open-handle semantics), and the test proves it was REACHED: the
+    /// adoption attempt counter moves. Then a legacy part that cannot be unlinked at all keeps the
+    /// row (and so the reservation) until it can.
     #[test]
     fn legacy_unremovable_part_keeps_row_across_expiry() {
         struct FailAdoptGuard;
@@ -4013,37 +4015,51 @@ mod tests {
 
         let dest = sharded(&cfg.blob_dir(), &hash);
         let old_part = dest.with_extension("part");
-        // A directory cannot be removed by `fs::remove_file` on either Linux (EISDIR) or Windows.
-        std::fs::create_dir_all(&old_part).unwrap();
-        std::fs::write(old_part.join("held"), b"x").unwrap();
+        std::fs::create_dir_all(old_part.parent().unwrap()).unwrap();
+        std::fs::write(&old_part, vec![1u8; 1024]).unwrap();
 
         FAIL_LEGACY_ADOPT_RENAME.with(|c| c.set(true));
         let _guard = FailAdoptGuard;
 
+        // 1. A regular legacy part: adoption is attempted, fails (injected), and the fallback still
+        //    removes the old name and the row - never leaving an upload nobody can finish.
+        let attempts = LEGACY_ADOPT_ATTEMPTS.with(|c| c.get());
+        expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
+        assert!(
+            LEGACY_ADOPT_ATTEMPTS.with(|c| c.get()) > attempts,
+            "the adoption rename was reached, so the injection proves something"
+        );
+        let rows: i64 = conn
+            .query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1 AND account_id = 'a'", [&hash], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "fallback cleanup dropped the expired upload");
+        assert!(!old_part.exists(), "and its legacy <hash>.part");
+        assert!(!part_for(&dest, "a").exists(), "no adopted copy was left behind");
+
+        // 2. A legacy part that cannot be unlinked at all (a directory): the row stays with its
+        //    reservation, and the next sweep takes both once the path is a plain file again.
+        conn.execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,legacy)
+             VALUES (?1,'a',4096,'image/png',1024,?2,1)",
+            rusqlite::params![hash, old_ts],
+        )
+        .unwrap();
+        std::fs::create_dir_all(&old_part).unwrap();
+        std::fs::write(old_part.join("held"), b"x").unwrap();
         expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
         let rows: i64 = conn
             .query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1 AND account_id = 'a'", [&hash], |r| r.get(0))
             .unwrap();
-        let cleanup: i64 = conn
-            .query_row("SELECT count(*) FROM blob_cleanup WHERE hash = ?1 AND account_id = 'a'", [&hash], |r| r.get(0))
-            .unwrap();
-        assert!(
-            rows == 1 || cleanup == 1,
-            "unremovable legacy <hash>.part must keep its blob_upload row or be tracked in blob_cleanup (rows={rows}, cleanup={cleanup})"
-        );
-        assert_eq!(rows, 1, "reservation stays while <hash>.part cannot be removed");
-        assert!(old_part.exists(), "<hash>.part stays in place when adoption rename fails");
-        assert!(!part_for(&dest, "a").exists(), "adoption rename did not move <hash>.part");
+        assert_eq!(rows, 1, "an unreadable legacy part keeps its row and its reservation");
+        assert!(old_part.exists());
 
-        // Still with adoption-rename failure active: once `<hash>.part` is a removable regular
-        // file, fallback cleanup directly unlinks `<hash>.part` and drops the row on both platforms.
         std::fs::remove_dir_all(&old_part).unwrap();
         std::fs::write(&old_part, vec![1u8; 1024]).unwrap();
         expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
         let rows_after: i64 = conn
             .query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1 AND account_id = 'a'", [&hash], |r| r.get(0))
             .unwrap();
-        assert_eq!(rows_after, 0, "fallback cleanup swept removable legacy <hash>.part without adoption rename");
+        assert_eq!(rows_after, 0, "once the legacy part can go, so does the row");
         assert!(!old_part.exists());
         assert!(!part_for(&dest, "a").exists());
     }
@@ -4442,11 +4458,10 @@ mod tests {
                 .unwrap_or_else(|e| panic!("a verified sender must not be refused: {:?} {}", e.0, e.1));
             assert_eq!(r.status(), StatusCode::OK, "the same answer as an absent hash");
             assert!(file_matches(&dest, &good_hash).unwrap(), "the verified bytes are stored, not the stale ones");
-            let donor: String = s
-                .db
-                .write(crate::metrics::Class::Other)
-                .query_row("SELECT uploaded_by FROM blob WHERE hash = ?1", [&good_hash], |r| r.get(0))
-                .unwrap();
+            let donor: String =
+                s.db.write(crate::metrics::Class::Other)
+                    .query_row("SELECT uploaded_by FROM blob WHERE hash = ?1", [&good_hash], |r| r.get(0))
+                    .unwrap();
             assert_eq!(donor, "a");
             s.shutdown();
         }

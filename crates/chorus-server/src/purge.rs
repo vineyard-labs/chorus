@@ -105,12 +105,7 @@ fn still_needed(conn: &Connection, hash: &str, purge_account: Option<&str>) -> r
 }
 
 /// Delete a blob's row and file when nothing still needs it ([`still_needed`], the one rule).
-fn drop_unused_blob(
-    cfg: &Config,
-    conn: &Connection,
-    hash: &str,
-    purge_account: Option<&str>,
-) -> anyhow::Result<bool> {
+fn drop_unused_blob(cfg: &Config, conn: &Connection, hash: &str, purge_account: Option<&str>) -> anyhow::Result<bool> {
     if still_needed(conn, hash, purge_account)? {
         return Ok(false);
     }
@@ -283,10 +278,15 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
     }
     let mut files = Vec::new();
     for h in &blobs {
-        if drop_unused_blob(cfg, conn, h, match target {
-            Target::Account(account) => Some(account.as_str()),
-            Target::Op(_) | Target::Message(_) => None,
-        })? {
+        if drop_unused_blob(
+            cfg,
+            conn,
+            h,
+            match target {
+                Target::Account(account) => Some(account.as_str()),
+                Target::Op(_) | Target::Message(_) => None,
+            },
+        )? {
             files.push(h.clone());
         }
     }
