@@ -1594,7 +1594,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn sqlite_opens_the_uri_built_for_a_windows_share() {
-        let absent = Path::new(r"\\localhost\chorus-absent-share-7c1e\chorus.db");
+        // An address, not a name (L7): the old builder emitted `file://127.0.0.1/...`, which SQLite
+        // refuses as an authority, while the shipped one opens the (absent) share and fails at the
+        // file system. `\\localhost\...` was accepted either way, so it could not tell them apart.
+        let absent = Path::new(r"\\127.0.0.1\chorus-absent-share-7c1e\chorus.db");
         let error = open_immutable_readonly(absent).unwrap_err().to_string();
         assert!(!error.contains("authority"), "SQLite refused the URI itself: {error}");
 
