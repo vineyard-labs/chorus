@@ -1079,7 +1079,7 @@ async fn head_recovers_crashed_promotion_and_never_orphans_lock() {
     let h2 = hash(&h2_bytes);
     let now = chorus_server::now_ms();
     let mut conn = db::open(&cfg.db_path()).unwrap();
-    let upto = db::MIGRATIONS.iter().position(|(n, _)| *n == "0029_operator_powers").unwrap();
+    let upto = db::MIGRATIONS.iter().position(|(n, _)| *n == "0034_operator_powers").unwrap();
     for (i, (_, sql)) in db::MIGRATIONS.iter().enumerate().take(upto + 1) {
         conn.execute_batch(sql).unwrap();
         db::set_meta(&conn, "schema_version", &(i + 1).to_string()).unwrap();

@@ -3263,7 +3263,7 @@ mod tests {
     fn upgrade_preserves_legacy_blob_recovery_and_resume() {
         let _sweep = sweep_lock();
         let mut conn = crate::db::open_memory().unwrap();
-        crate::db::migrate_to(&mut conn, "0029_operator_powers").unwrap();
+        crate::db::migrate_to(&mut conn, "0034_operator_powers").unwrap();
         conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
         let dir = TempDir(std::env::temp_dir().join(format!("chorus-legacy-upgrade-{}", rand::random::<u64>())));
         std::fs::create_dir_all(dir.0.clone()).unwrap();
@@ -3993,7 +3993,7 @@ mod tests {
 
         let _sweep = sweep_lock();
         let mut conn = crate::db::open_memory().unwrap();
-        crate::db::migrate_to(&mut conn, "0029_operator_powers").unwrap();
+        crate::db::migrate_to(&mut conn, "0034_operator_powers").unwrap();
         conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
         let dir = TempDir(std::env::temp_dir().join(format!("chorus-hyd3-legacy-{}", rand::random::<u64>())));
         std::fs::create_dir_all(dir.0.clone()).unwrap();
@@ -4304,7 +4304,7 @@ mod tests {
         )
         .unwrap();
 
-        let v29 = crate::db::MIGRATIONS.iter().position(|(n, _)| *n == "0029_operator_powers").unwrap() + 1;
+        let v29 = crate::db::MIGRATIONS.iter().position(|(n, _)| *n == "0034_operator_powers").unwrap() + 1;
         crate::db::set_meta(&conn, "schema_version", &v29.to_string()).unwrap();
         crate::db::migrate(&mut conn).unwrap();
 
