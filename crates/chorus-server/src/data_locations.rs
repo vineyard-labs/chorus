@@ -62,6 +62,11 @@ pub struct Table {
     /// Every other text or blob column, with why it holds none.
     pub plain: &'static [(&'static str, &'static str)],
     pub erase: Erase,
+    /// For a target kind whose purge does not erase this table's content: why it cannot reach it.
+    /// Every content table is decided for every kind — a rule ([`Erase::Rules`]) or an entry here
+    /// — and a table that says neither fails `every_content_table_is_decided_for_every_purge_kind`
+    /// (D-461).
+    pub unreached: &'static [(TargetKind, &'static str)],
     /// The account's own rows (`?1`) for the single-account SQLite export, if it takes any.
     pub export: Option<&'static str>,
 }
@@ -90,6 +95,7 @@ pub const TABLES: &[Table] = &[
             ("status", "applied or rejected"),
         ],
         erase: Erase::OpLog,
+        unreached: &[],
         export: Some(crate::exports::AUTHORED_OPS),
     },
     Table {
@@ -101,6 +107,7 @@ pub const TABLES: &[Table] = &[
             targets: POSTS,
             sql: "DELETE FROM post_revision WHERE post_id IN (SELECT id FROM temp.purge_entity)",
         }]),
+        unreached: &[(TargetKind::Message, "a message target names no post: `ops_for` selects ops on the message, never a post op")],
         export: Some(
             "post_id IN (SELECT id FROM post WHERE account_id=?1)
              AND post_id IN (SELECT entity_id FROM op WHERE kind='post.create' AND status='applied' AND account_id=?1)",
@@ -119,11 +126,15 @@ pub const TABLES: &[Table] = &[
         // The one answer to "which notification rows copy this purge's content": rows about a
         // purged op or what it created (chat and handover text, poll questions, post text), and
         // for an account also rows sent to it or naming it (switches, post alerts). Other
-        // recipients' rows included (D-457).
+        // recipients' rows included (D-457). A purged member, state or front op also takes the
+        // author's switch rows, whose payload snapshot the names and states (D-461).
         erase: Erase::Rules(&[Rule {
             targets: EVERY,
             sql: "DELETE FROM notification WHERE recipient_account_id = ?1
                     OR source_op_id IN (SELECT id FROM temp.purge_op UNION ALL SELECT id FROM temp.purge_entity)
+                    OR (kind IN ('switch', 'own_switch') AND (
+                         recipient_account_id IN (SELECT id FROM temp.purge_front_author)
+                      OR json_extract(payload, '$.target_account_id') IN (SELECT id FROM temp.purge_front_author)))
                     OR (json_valid(payload) AND (
                          json_extract(payload, '$.message_id') IN (SELECT id FROM temp.purge_entity)
                       OR json_extract(payload, '$.post_id') IN (SELECT id FROM temp.purge_entity)
@@ -131,6 +142,7 @@ pub const TABLES: &[Table] = &[
                       OR json_extract(payload, '$.account_id') = ?1
                       OR json_extract(payload, '$.target_account_id') = ?1))",
         }]),
+        unreached: &[],
         export: None,
     },
     Table {
@@ -157,6 +169,17 @@ pub const TABLES: &[Table] = &[
             },
             Rule { targets: ACCOUNT, sql: "DELETE FROM export_job WHERE account_id = ?1" },
         ]),
+        // whose bundle it was stays the account's own record; the file it named is gone (D-458)
+        unreached: &[
+            (
+                TargetKind::Op,
+                "the row keeps the account's own file name; the bundle file it named is discarded (D-458)",
+            ),
+            (
+                TargetKind::Message,
+                "the row keeps the account's own file name; the bundle file it named is discarded (D-458)",
+            ),
+        ],
         export: None,
     },
     Table {
@@ -167,6 +190,7 @@ pub const TABLES: &[Table] = &[
             targets: ACCOUNT,
             sql: "DELETE FROM session WHERE device_id IN (SELECT id FROM device WHERE account_id = ?1)",
         }]),
+        unreached: &[],
         export: None,
     },
     Table {
@@ -177,6 +201,7 @@ pub const TABLES: &[Table] = &[
             targets: ACCOUNT,
             sql: "DELETE FROM auth_nonce WHERE device_id IN (SELECT id FROM device WHERE account_id = ?1)",
         }]),
+        unreached: &[],
         export: None,
     },
     Table {
@@ -192,6 +217,7 @@ pub const TABLES: &[Table] = &[
             targets: ACCOUNT,
             sql: "DELETE FROM invite WHERE account_id = ?1 OR created_by IN (SELECT id FROM device WHERE account_id = ?1)",
         }]),
+        unreached: &[],
         export: None,
     },
     Table {
@@ -204,6 +230,10 @@ pub const TABLES: &[Table] = &[
             ("scopes", "permission names"),
         ],
         erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM api_token WHERE account_id = ?1" }]),
+        unreached: &[
+            (TargetKind::Op, "a token belongs to its account; purging one op leaves it"),
+            (TargetKind::Message, "a token belongs to its account; purging one message leaves it"),
+        ],
         export: None,
     },
     Table {
@@ -216,6 +246,10 @@ pub const TABLES: &[Table] = &[
             ("last_error", "the server's delivery error"),
         ],
         erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM webhook WHERE account_id = ?1" }]),
+        unreached: &[
+            (TargetKind::Op, "a webhook belongs to its account; purging one op leaves it"),
+            (TargetKind::Message, "a webhook belongs to its account; purging one message leaves it"),
+        ],
         export: None,
     },
     Table {
@@ -231,26 +265,50 @@ pub const TABLES: &[Table] = &[
             targets: ACCOUNT,
             sql: "DELETE FROM post_alert WHERE subscriber_account_id = ?1 OR owner_account_id = ?1",
         }]),
+        unreached: &[],
         export: None,
     },
     Table {
         name: "follower_front_view",
         content: &["front_name", "entries"],
         plain: &[("follower_account_id", ACCOUNT_ID), ("target_account_id", ACCOUNT_ID), ("front_id", ID)],
-        erase: Erase::Rules(&[Rule {
-            targets: ACCOUNT,
-            sql: "DELETE FROM follower_front_view WHERE follower_account_id = ?1 OR target_account_id = ?1",
-        }]),
+        // What a follower is allowed to see of the account right now: the account's own rows go
+        // with it, and a purge of a member, state or front op takes the author's rows too - the
+        // entries and the front's name are snapshots nothing else can rebuild (D-461).
+        erase: Erase::Rules(&[
+            Rule {
+                targets: ACCOUNT,
+                sql: "DELETE FROM follower_front_view WHERE follower_account_id = ?1 OR target_account_id = ?1",
+            },
+            Rule {
+                targets: &[TargetKind::Op],
+                sql: "DELETE FROM follower_front_view WHERE target_account_id IN (SELECT id FROM temp.purge_front_author)",
+            },
+        ]),
+        unreached: &[(
+            TargetKind::Message,
+            "a message target names no member, state or front, so no follower's snapshot of one is in it",
+        )],
         export: None,
     },
     Table {
         name: "follower_front_log",
         content: &["displayed", "entries"],
         plain: &[("follower_account_id", ACCOUNT_ID), ("target_account_id", ACCOUNT_ID), ("front_id", ID)],
-        erase: Erase::Rules(&[Rule {
-            targets: ACCOUNT,
-            sql: "DELETE FROM follower_front_log WHERE follower_account_id = ?1 OR target_account_id = ?1",
-        }]),
+        erase: Erase::Rules(&[
+            Rule {
+                targets: ACCOUNT,
+                sql: "DELETE FROM follower_front_log WHERE follower_account_id = ?1 OR target_account_id = ?1",
+            },
+            Rule {
+                targets: &[TargetKind::Op],
+                sql: "DELETE FROM follower_front_log WHERE target_account_id IN (SELECT id FROM temp.purge_front_author)",
+            },
+        ]),
+        unreached: &[(
+            TargetKind::Message,
+            "a message target names no member, state or front, so no revealed history holds one",
+        )],
         export: None,
     },
     Table {
@@ -258,12 +316,22 @@ pub const TABLES: &[Table] = &[
         content: &["entries", "pending"],
         plain: &[("space_id", ID), ("account_id", ACCOUNT_ID)],
         // what a shared space was shown of the account's front, and every view of a space it
-        // owned (the space goes with it)
-        erase: Erase::Rules(&[Rule {
-            targets: ACCOUNT,
-            sql: "DELETE FROM space_front_view WHERE account_id = ?1
-                    OR space_id IN (SELECT id FROM space WHERE owner_account_id = ?1)",
-        }]),
+        // owned (the space goes with it); a purged front op takes the author's rows (D-461)
+        erase: Erase::Rules(&[
+            Rule {
+                targets: ACCOUNT,
+                sql: "DELETE FROM space_front_view WHERE account_id = ?1
+                        OR space_id IN (SELECT id FROM space WHERE owner_account_id = ?1)",
+            },
+            Rule {
+                targets: &[TargetKind::Op],
+                sql: "DELETE FROM space_front_view WHERE account_id IN (SELECT id FROM temp.purge_front_author)",
+            },
+        ]),
+        unreached: &[(
+            TargetKind::Message,
+            "a message target names no member, state or front, so no space's view holds one",
+        )],
         export: None,
     },
     Table {
@@ -275,6 +343,7 @@ pub const TABLES: &[Table] = &[
             sql: "DELETE FROM scope_access WHERE account_id = ?1 OR scope = 'account:' || ?1
                     OR scope IN (SELECT 'space:' || id FROM space WHERE owner_account_id = ?1)",
         }]),
+        unreached: &[],
         export: None,
     },
     Table {
@@ -282,6 +351,20 @@ pub const TABLES: &[Table] = &[
         content: &["hash"],
         plain: &[("mime", "a media type"), ("uploaded_by", ACCOUNT_ID)],
         erase: Erase::Elsewhere("purge::drop_unused_blob, after the commit (file ownership: blobs.rs)"),
+        unreached: &[
+            (
+                TargetKind::Op,
+                "the row goes with its file through purge::drop_unused_blob, the one \"may this stored file go\" rule",
+            ),
+            (
+                TargetKind::Message,
+                "the row goes with its file through purge::drop_unused_blob, the one \"may this stored file go\" rule",
+            ),
+            (
+                TargetKind::Account,
+                "the row goes with its file through purge::drop_unused_blob, the one \"may this stored file go\" rule",
+            ),
+        ],
         export: None,
     },
     Table {
@@ -289,6 +372,16 @@ pub const TABLES: &[Table] = &[
         content: &["hash"],
         plain: &[("account_id", ACCOUNT_ID)],
         erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM blob_holder WHERE account_id = ?1" }]),
+        unreached: &[
+            (
+                TargetKind::Op,
+                "a surviving holder's row keeps the hash: its proof is why the file is kept (D-456, D1 round 7 H1)",
+            ),
+            (
+                TargetKind::Message,
+                "a surviving holder's row keeps the hash: its proof is why the file is kept (D-456, D1 round 7 H1)",
+            ),
+        ],
         export: None,
     },
     Table {
@@ -299,6 +392,10 @@ pub const TABLES: &[Table] = &[
         // with it. The files are inventoried from these rows before they are erased
         // (`blobs::upload_inventory`) and removed after the commit.
         erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM blob_upload WHERE account_id = ?1" }]),
+        unreached: &[
+            (TargetKind::Op, "only an account purge touches upload state: an op purge takes no upload lock"),
+            (TargetKind::Message, "only an account purge touches upload state: a message purge takes no upload lock"),
+        ],
         export: None,
     },
     Table {
@@ -306,6 +403,10 @@ pub const TABLES: &[Table] = &[
         content: &["hash"],
         plain: &[("account_id", ACCOUNT_ID), ("mime", "a media type")],
         erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM blob_promotion WHERE account_id = ?1" }]),
+        unreached: &[
+            (TargetKind::Op, "only an account purge touches upload state: an op purge takes no upload lock"),
+            (TargetKind::Message, "only an account purge touches upload state: a message purge takes no upload lock"),
+        ],
         export: None,
     },
     Table {
@@ -316,6 +417,14 @@ pub const TABLES: &[Table] = &[
         // account's parts here in its own transaction and removes them after it (a file that will
         // not unlink yet stays for the sweep) - deleting these rows would leak the file.
         erase: Erase::Elsewhere("purge::run records and removes the target's parts; a stuck one is the sweep's"),
+        unreached: &[
+            (TargetKind::Op, "a cleanup record is a file to unlink; its rows are the sweep's, not a rule's"),
+            (TargetKind::Message, "a cleanup record is a file to unlink; its rows are the sweep's, not a rule's"),
+            (
+                TargetKind::Account,
+                "a cleanup record is a file to unlink; its rows are the sweep's, and deleting them would leak the file",
+            ),
+        ],
         export: None,
     },
     Table {
@@ -328,6 +437,10 @@ pub const TABLES: &[Table] = &[
             ("quota_set_at", "when the quota was written"),
         ],
         erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM account_operator WHERE account_id = ?1" }]),
+        unreached: &[
+            (TargetKind::Op, "operator records are about the account, not one op"),
+            (TargetKind::Message, "operator records are about the account, not one message"),
+        ],
         export: None,
     },
     Table {
@@ -337,6 +450,10 @@ pub const TABLES: &[Table] = &[
         // What the operator did to the account, with the reason: it names the account and the
         // reason may name what was purged, so it goes with the account.
         erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM operator_log WHERE account_id = ?1" }]),
+        unreached: &[
+            (TargetKind::Op, "what the operator did to the account is about the account, not one op"),
+            (TargetKind::Message, "what the operator did to the account is about the account, not one message"),
+        ],
         export: None,
     },
     Table {
@@ -350,6 +467,10 @@ pub const TABLES: &[Table] = &[
             ("public_key", "the device's public key"),
         ],
         erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM device WHERE account_id = ?1" }]),
+        unreached: &[
+            (TargetKind::Op, "a device belongs to its account; purging one op leaves it"),
+            (TargetKind::Message, "a device belongs to its account; purging one message leaves it"),
+        ],
         export: Some("account_id=?1"),
     },
     Table {
@@ -357,6 +478,13 @@ pub const TABLES: &[Table] = &[
         content: &["handle", "display_name", "avatar_blob", "settings"],
         plain: &[("id", ID), ("kind", "the account kind"), ("clocks", CLOCKS)],
         erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM account WHERE id = ?1" }]),
+        unreached: &[(
+            TargetKind::Op,
+            "the author account stays when one of its ops is purged; only the op's content goes",
+        ), (
+            TargetKind::Message,
+            "the authors stay when a message is purged; only the message's content goes",
+        )],
         export: Some("id=?1"),
     },
     Table {
@@ -367,6 +495,7 @@ pub const TABLES: &[Table] = &[
             ("value", "server settings and counters: instance id, epoch, schema version, VAPID key, last error"),
         ],
         erase: Erase::Rules(&[]),
+        unreached: &[],
         export: None,
     },
 ];
@@ -623,7 +752,9 @@ pub fn select(conn: &Connection, ids: &[String], account: Option<&str>) -> anyho
         "CREATE TEMP TABLE IF NOT EXISTS purge_op(id TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS purge_entity(id TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS purge_author(id TEXT PRIMARY KEY);
-         DELETE FROM temp.purge_op; DELETE FROM temp.purge_entity; DELETE FROM temp.purge_author;",
+         CREATE TEMP TABLE IF NOT EXISTS purge_front_author(id TEXT PRIMARY KEY);
+         DELETE FROM temp.purge_op; DELETE FROM temp.purge_entity; DELETE FROM temp.purge_author;
+         DELETE FROM temp.purge_front_author;",
     )?;
     {
         let mut st = conn.prepare("INSERT OR IGNORE INTO temp.purge_op(id) VALUES (?1)")?;
@@ -647,7 +778,34 @@ pub fn select(conn: &Connection, ids: &[String], account: Option<&str>) -> anyho
     if let Some(a) = account {
         conn.execute("INSERT OR IGNORE INTO temp.purge_author(id) VALUES (?1)", [a])?;
     }
+    // Whose snapshots of a member, a state or a front a follower's views and switch notifications
+    // hold (D-461). The kinds come from the catalogue, not a kind-name pattern (D-443).
+    let kinds = front_facing_kinds();
+    let marks = vec!["?"; kinds.len()].join(",");
+    let mut st = conn.prepare(&format!(
+        "SELECT DISTINCT account_id FROM op
+         WHERE id IN (SELECT id FROM temp.purge_op) AND account_id IS NOT NULL AND kind IN ({marks})"
+    ))?;
+    let accounts: Vec<String> =
+        st.query_map(rusqlite::params_from_iter(kinds.iter()), |r| r.get(0))?.collect::<Result<_, _>>()?;
+    {
+        let mut put = conn.prepare("INSERT OR IGNORE INTO temp.purge_front_author(id) VALUES (?1)")?;
+        for a in accounts {
+            put.execute([a])?;
+        }
+    }
     Ok(())
+}
+
+/// The op kinds whose content followers see snapshotted in their front view, their history log and
+/// their switch notifications: the catalogue's entries for the tables those copies are built from
+/// (D-461). The one list of them, so a new member/state/front kind is covered by construction.
+pub fn front_facing_kinds() -> Vec<&'static str> {
+    chorus_core::op::CATALOGUE
+        .iter()
+        .filter(|k| matches!(k.table, "member" | "custom_state" | "switch" | "named_front" | "front_layer"))
+        .map(|k| k.kind)
+        .collect()
 }
 
 /// Erase the target's rows from every [`TABLES`] entry, in order, in the purge transaction
@@ -828,5 +986,34 @@ mod tests {
         for kind in EVERY {
             erase_rows(&c, *kind, Some("nobody"), "{\"purged\":true}").unwrap();
         }
+    }
+
+    /// H1 (round 2): every entry is decided for EVERY purge kind. A table whose columns hold user
+    /// content is erased by a rule for that kind or says why that kind cannot reach it; a content
+    /// table that names neither fails here, so a new table - or a `Rules(&[])` - cannot pass unseen.
+    #[test]
+    fn every_content_table_is_decided_for_every_purge_kind() {
+        let mut problems = Vec::new();
+        for t in TABLES {
+            for (kind, reason) in t.unreached {
+                if reason.trim().is_empty() {
+                    problems.push(format!("{}: the reason for {kind:?} is empty", t.name));
+                }
+            }
+            if t.content.is_empty() {
+                continue;
+            }
+            for kind in EVERY {
+                let reached = applies(t, *kind);
+                let reason = t.unreached.iter().any(|(k, r)| k == kind && !r.trim().is_empty());
+                if !reached && !reason {
+                    problems.push(format!(
+                        "{} holds content and names neither an erase rule nor a reason for {kind:?}",
+                        t.name
+                    ));
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 }

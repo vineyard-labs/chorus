@@ -33,24 +33,39 @@ const GENERAL: &str = "0192f8c2-0000-7000-8000-0000000000c1";
 const NOTES: &str = "0192f8c2-0000-7000-8000-0000000000c2";
 const KAI: &str = "0192f8c2-0000-7000-8000-000000000a01";
 const JUNE: &str = "0192f8c2-0000-7000-8000-000000000b01";
+/// The member whose `member.create` is the second Op purge target (H1): its name is snapshotted in
+/// B's front views, B's history and a switch notification in B's inbox.
+const KAI2: &str = "0192f8c2-0000-7000-8000-000000000a02";
 const M: &str = "0192f8c2-0000-7000-8000-000000000301";
 const KEEP: &str = "0192f8c2-0000-7000-8000-000000000302";
 const PRIVATE: &str = "0192f8c2-0000-7000-8000-000000000303";
 const FILE: &str = "0192f8c2-0000-7000-8000-000000000401";
 const P: &str = "0192f8c2-0000-7000-8000-000000000501";
 
-/// The three purge kinds, each with the marker prefixes its target's content carries.
+/// The purge targets the matrix runs, each with the marker strings its target's content carries.
+/// Two of them are op targets: a post (`zqxp…`) and a member whose name followers see snapshotted
+/// (`zqxo…`, round 2 H1).
 #[derive(Clone, Copy, Debug)]
 enum Kind {
-    Op,
+    Post,
+    Member,
     Message,
     Account,
 }
 
 impl Kind {
+    fn target_kind(self) -> TargetKind {
+        match self {
+            Kind::Post | Kind::Member => TargetKind::Op,
+            Kind::Message => TargetKind::Message,
+            Kind::Account => TargetKind::Account,
+        }
+    }
+
     fn gone(self) -> &'static [&'static str] {
         match self {
-            Kind::Op => &["zqxo"],
+            Kind::Post => &["zqxopost", "zqxolegacy"],
+            Kind::Member => &["zqxomember", "zqxofront"],
             Kind::Message => &["zqxm"],
             Kind::Account => &["zqxm", "zqxo", "zqxa"],
         }
@@ -59,9 +74,32 @@ impl Kind {
     /// Content the purge must leave alone.
     fn kept(self) -> &'static [&'static str] {
         match self {
-            Kind::Op => &["zqxbkeep", "zqxmtwo", "zqxamember"],
-            Kind::Message => &["zqxbkeep", "zqxopost", "zqxamember"],
+            Kind::Post => &["zqxbkeep", "zqxmtwo", "zqxamember", "zqxomember"],
+            Kind::Member => &["zqxbkeep", "zqxopost", "zqxamember"],
+            Kind::Message => &["zqxbkeep", "zqxopost", "zqxamember", "zqxomember"],
             Kind::Account => &["zqxbkeep", "zqxbmember"],
+        }
+    }
+
+    /// Markers that identify content this target's purge erases in [`world`] (for
+    /// [`assert_seeded`]).
+    fn seeded(self) -> &'static [&'static str] {
+        match self {
+            Kind::Post => &["zqxopost", "zqxolegacy"],
+            Kind::Member => &["zqxomember", "zqxofront"],
+            Kind::Message => &["zqxm"],
+            Kind::Account => &["zqxm", "zqxo", "zqxa"],
+        }
+    }
+
+    /// A content table whose rule is for the other op target: it changes nothing here, and the
+    /// world seeds its content for that other target alone.
+    fn not_reached(self, table: &str) -> bool {
+        let fronts = ["follower_front_view", "follower_front_log", "space_front_view"];
+        match self {
+            Kind::Post => fronts.contains(&table),
+            Kind::Member => table == "post_revision",
+            _ => false,
         }
     }
 }
@@ -75,6 +113,9 @@ struct World {
     post_op: String,
     post: Op,
     send_op: Op,
+    /// the `member.create` of KAI2, whose name followers see snapshotted (H1)
+    member_op: String,
+    member: Op,
     /// A's finished bundle, copied outside the data directory before any purge
     a_bundle_copy: PathBuf,
     a_job: (String, String),
@@ -183,6 +224,8 @@ fn world() -> World {
         post_op: String::new(),
         post: op(0, "x", "x", "x", json!({})),
         send_op: op(0, "x", "x", "x", json!({})),
+        member_op: String::new(),
+        member: op(0, "x", "x", "x", json!({})),
         a_bundle_copy: PathBuf::new(),
         a_job: (String::new(), String::new()),
     };
@@ -199,6 +242,11 @@ fn world() -> World {
     w.push(A, "channel.create", &home, NOTES, json!({"space_id": HOME_A, "kind": "text", "name": "notes"}));
     w.push(A, "member.create", &sa, KAI, json!({"name": "zqxamember"}));
     w.push(B, "member.create", &sb, JUNE, json!({"name": "zqxbmember"}));
+    // H1: a member whose create op is the second Op purge target. Followers' views, history and
+    // switch notifications snapshot its name, and nothing in a plain op purge used to take it out.
+    let member = w.push(A, "member.create", &sa, KAI2, json!({"name": "zqxomember"}));
+    w.member_op = member.id.clone();
+    w.member = member;
 
     // the message target: an attachment (with its file), a mention of B's member (a notification
     // row in B's inbox carries the text), an edit (the first text then lives only in old pages),
@@ -346,18 +394,18 @@ fn world() -> World {
     exec(
         &w.c,
         "INSERT INTO follower_front_view(follower_account_id,target_account_id,front_id,front_name,entries,displayed_since,revealed_at)
-         VALUES (?1,?2,'f','zqxafront','[{\"name\":\"zqxafrontmember\"}]',0,0)",
+         VALUES (?1,?2,'f','zqxafront','[{\"name\":\"zqxafrontmember\"},{\"name\":\"zqxomember\"}]',0,0)",
         params![B, A],
     );
     exec(
         &w.c,
         "INSERT INTO follower_front_log(follower_account_id,target_account_id,revealed_at,displayed,entries,front_id)
-         VALUES (?1,?2,0,'[\"zqxaseen\"]','[]','f')",
+         VALUES (?1,?2,0,'[\"zqxaseen\",\"zqxomember\"]','[{\"name\":\"zqxomember\"}]','f')",
         params![B, A],
     );
     exec(
         &w.c,
-        "INSERT INTO space_front_view(space_id,account_id,entries,revealed_at) VALUES (?1,?2,'[{\"name\":\"zqxaspacefront\"}]',0)",
+        "INSERT INTO space_front_view(space_id,account_id,entries,revealed_at) VALUES (?1,?2,'[{\"name\":\"zqxaspacefront\"},{\"name\":\"zqxomember\"}]',0)",
         params![SHARED, A],
     );
     // notifications in B's inbox about A (the shapes notifier.rs and post_alerts.rs write)
@@ -378,6 +426,14 @@ fn world() -> World {
         "post_id": P, "account_id": A, "member_id": KAI}),
     );
     note(&w.c, 2, "switch", Some("sw"), json!({"target_account_id": A, "names": {KAI: "zqxaswitchname"}}));
+    note(
+        &w.c,
+        5,
+        "switch",
+        Some("sw2"),
+        json!({"target_account_id": A, "front_id": "f", "names": {KAI2: "zqxomember"},
+        "front_name": "zqxofront"}),
+    );
     note(
         &w.c,
         3,
@@ -404,7 +460,8 @@ fn world() -> World {
 
 fn target(kind: Kind, w: &World) -> purge::Target {
     match kind {
-        Kind::Op => purge::Target::Op(w.post_op.clone()),
+        Kind::Post => purge::Target::Op(w.post_op.clone()),
+        Kind::Member => purge::Target::Op(w.member_op.clone()),
         Kind::Message => purge::Target::Message(M.into()),
         Kind::Account => purge::Target::Account(A.into()),
     }
@@ -470,7 +527,7 @@ fn rows_with(c: &Connection, marker: &str) -> Vec<String> {
 
 #[test]
 fn purge_leaves_no_notification_about_its_target() {
-    for kind in [Kind::Message, Kind::Op, Kind::Account] {
+    for kind in [Kind::Message, Kind::Post, Kind::Account] {
         let mut w = world();
         let t = target(kind, &w);
         purge::run(&w.cfg, &mut w.c, &t, "test").unwrap();
@@ -495,7 +552,7 @@ fn purge_leaves_no_notification_about_its_target() {
 
 #[test]
 fn purge_discards_export_bundles_that_hold_its_target() {
-    for kind in [Kind::Message, Kind::Op] {
+    for kind in [Kind::Message, Kind::Post] {
         let mut w = world();
         let t = target(kind, &w);
         purge::run(&w.cfg, &mut w.c, &t, "test").unwrap();
@@ -610,6 +667,25 @@ fn a_purge_that_cannot_finish_changes_nothing() {
     assert!(seen.is_none(), "REST still serves the purged message: {seen:?}");
 }
 
+// ─── H1: an Op purge of a member/state/front op reaches what followers see ───────────────────
+
+/// A purge's only true erase (D-053) must not leave a purged member's name in what other accounts
+/// read: followers' front views, their history log, a space's view and the switch notifications
+/// snapshotted all of it when the change was queued.
+#[test]
+fn an_op_purge_takes_its_content_out_of_followers_views_log_and_switch_notifications() {
+    let mut w = world();
+    let ids = purge::run(&w.cfg, &mut w.c, &purge::Target::Op(w.member_op.clone()), "fronts").unwrap();
+    assert_eq!(ids, vec![w.member_op.clone()], "the member's create op was rewritten");
+    let rows = rows_with(&w.c, "zqxomember");
+    assert!(rows.is_empty(), "a purged member's name is still in {rows:?}");
+    // and the API reads agree: a space member's front list no longer names it
+    let seen = chorus_server::space_fronts::list(&w.c, B, SHARED).unwrap();
+    assert!(!seen.to_string().contains("zqxomember"), "the space front API still shows the name: {seen}");
+    // B's own content is untouched
+    assert!(!rows_with(&w.c, "zqxbkeep").is_empty());
+}
+
 // ─── finding 7: no snapshot of what a purge is asked to erase ────────────────────────────────
 
 #[test]
@@ -636,14 +712,6 @@ fn the_purge_cli_never_snapshots_what_it_is_asked_to_erase() {
 
 // ─── finding 10: the matrix, every registered store × every purge kind ───────────────────────
 
-fn as_kind(kind: Kind) -> TargetKind {
-    match kind {
-        Kind::Op => TargetKind::Op,
-        Kind::Message => TargetKind::Message,
-        Kind::Account => TargetKind::Account,
-    }
-}
-
 /// Before a purge: every registered store the purge erases holds something of its target in
 /// this world, so the matrix below proves each rule, not just an empty table.
 fn assert_seeded(w: &World, kind: Kind) {
@@ -653,12 +721,41 @@ fn assert_seeded(w: &World, kind: Kind) {
         _ => None,
     };
     let ids = purge::ops_for(&w.c, &t).unwrap();
+    // A content table must hold the target's content, not merely change a row: a table with no
+    // rule for this kind cannot pass by accident (round 2, H1). A hash column is a digest of bytes
+    // whose markers the file scan checks, so it is not text to look for. Checked before the probe
+    // erases anything.
+    let mut missing = Vec::new();
+    for table in data_locations::TABLES.iter().filter(|t| data_locations::applies(t, kind.target_kind())) {
+        let unreached = table.unreached.iter().any(|(k, _)| *k == kind.target_kind()) || kind.not_reached(table.name);
+        let text: Vec<&&str> = table.content.iter().filter(|c| **c != "hash").collect();
+        if !unreached && !text.is_empty() {
+            let held = text.iter().any(|col| {
+                kind.seeded().iter().any(|marker| {
+                    w.c.query_row(
+                        &format!(
+                            "SELECT EXISTS (SELECT 1 FROM \"{}\" WHERE instr(CAST(\"{col}\" AS BLOB), CAST(?1 AS BLOB)) > 0)",
+                            table.name
+                        ),
+                        [marker],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .unwrap_or(false)
+                })
+            });
+            if !held {
+                missing.push(format!("table {} (no seeded content of the target)", table.name));
+            }
+        }
+    }
     w.c.execute_batch("SAVEPOINT probe").unwrap();
     data_locations::select(&w.c, &ids, account).unwrap();
-    let mut missing = Vec::new();
-    for table in data_locations::TABLES.iter().filter(|t| data_locations::applies(t, as_kind(kind))) {
+    for table in data_locations::TABLES.iter().filter(|t| data_locations::applies(t, kind.target_kind())) {
+        if kind.not_reached(table.name) {
+            continue;
+        }
         // in the purge's order (sessions before devices…), all undone below
-        let n = data_locations::erase_table(&w.c, table, as_kind(kind), account, "{}").unwrap();
+        let n = data_locations::erase_table(&w.c, table, kind.target_kind(), account, "{}").unwrap();
         if n == 0 {
             missing.push(format!("table {}", table.name));
         }
@@ -668,8 +765,8 @@ fn assert_seeded(w: &World, kind: Kind) {
         let Some(at) = loc.path.map(|f| f(&w.cfg)) else { continue };
         let erased = match loc.erase {
             FileErase::Scrub | FileErase::Bundles | FileErase::CliExports | FileErase::Scratch => true,
-            // the op target (a post) names no file
-            FileErase::Elsewhere(_) => !matches!(kind, Kind::Op),
+            // neither op target names a file
+            FileErase::Elsewhere(_) => !matches!(kind, Kind::Post | Kind::Member),
             _ => false,
         };
         if !erased {
@@ -682,7 +779,8 @@ fn assert_seeded(w: &World, kind: Kind) {
         }
     }
     let projections: &[(&str, &str)] = match kind {
-        Kind::Op => &[("post", "zqxopost"), ("post_fts", "zqxopost")],
+        Kind::Post => &[("post", "zqxopost"), ("post_fts", "zqxopost")],
+        Kind::Member => &[("member", "zqxomember")],
         Kind::Message => &[
             ("message", "zqxmtwo"),
             ("message_fts", "zqxmtwo"),
@@ -703,7 +801,7 @@ const PURGED: &str = r#"{"purged":true}"#;
 
 #[test]
 fn every_store_is_clean_after_every_purge_kind() {
-    for kind in [Kind::Op, Kind::Message, Kind::Account] {
+    for kind in [Kind::Post, Kind::Member, Kind::Message, Kind::Account] {
         let mut w = world();
         assert_seeded(&w, kind);
         let t = target(kind, &w);
@@ -730,8 +828,12 @@ fn every_store_is_clean_after_every_purge_kind() {
         // the target can't come back: a device retrying its op gets a duplicate ack, and the
         // account's old bundle can't be imported over the tombstones
         match kind {
-            Kind::Op | Kind::Message => {
-                let o = if let Kind::Op = kind { w.post.clone() } else { w.send_op.clone() };
+            Kind::Post | Kind::Member | Kind::Message => {
+                let o = match kind {
+                    Kind::Post => w.post.clone(),
+                    Kind::Member => w.member.clone(),
+                    _ => w.send_op.clone(),
+                };
                 let at = NOW + 1_000_000;
                 let _ = ingest::accept(&w.c, &session(A, at), o.clone(), at, false).unwrap();
                 let payload: String =
