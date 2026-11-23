@@ -2275,8 +2275,9 @@ source change, and the complete Rust fixture runner passed.
 - **Core had two judges of a bound value, and the one plan used judged nothing (laneB F6).**
   `seal::ad::bound_text` refuses what §3.4 forbids a writer to bind (-0, a fraction, an exponent,
   a larger integer, an object, a boolean, a list holding anything but strings), but `classes.rs` had
-  its own private `bound_text` that only wrote `canonical(value)`, and plan, check, open and
-  `seal_bound` all went through it: an `attachment.create` with `size: -0` planned and bound the
+  its own private `bound_text` that only wrote `canonical(value)`, and plan, open and `seal_bound`
+  all went through it (`check` builds no bound value at all: it judges what is already sealed, so it
+  reached neither judge): an `attachment.create` with `size: -0` planned and bound the
   text `-0.0`, which a JavaScript reader re-serialising the op writes as `0` (an unopenable value).
   `classes.rs` now asks `ad::bound_text`. A -0 at a plain path is still never judged (Rust plans it),
   and the web's whole-op wrappers hand it to core as `-0` (`boundary.ts`'s `opText`). Vectors
