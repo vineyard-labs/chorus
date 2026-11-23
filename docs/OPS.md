@@ -261,8 +261,12 @@ completed object, so a receipt you already hold stays valid).
 public recipient, `last_success_at` (the newest receipt's time), `last_upload` (its bytes and
 SHA-256), `last_failure_at`, and `receipts_readable`. `/metrics` (admin, `[server] metrics = true`)
 has `chorus_offsite_last_success_timestamp` and `chorus_offsite_last_failure_timestamp` (seconds
-since the epoch; 0 = never since the server started). Neither carries a credential or a routing
-value (endpoint, bucket, prefix, object key). The server log has the reason for a failure.
+since the epoch; 0 = never). Both are read from the database the same way, so a restart does not
+reset them. **Alert on the age of `last_success_at`, not on `last_failure_at`:** a failed attempt is
+recorded, but a crash or a deploy restart during an upload is not (the next start sees today's
+snapshot and skips the day), and it shows only as a success time that stops advancing. Neither
+carries a credential or a routing value (endpoint, bucket, prefix, object key). The server log has
+the reason for a failure.
 
 **Receipts.** On the server, `chorus-server --config /etc/chorus/chorus.toml offsite receipts` (as the `chorus` user)
 prints the recorded receipts, newest first, one line per upload, each exactly the flags the owner's
@@ -325,8 +329,9 @@ copy while restoring: allow about twice the backup.
 `blobs/` beside `snapshot/`) applies it with every check. That path cannot compare the object with
 a receipt, so compare `sha256sum <object>.age` with one yourself.
 
-**When something fails.** A failed night shows in `last_failure_at` and the server log, and is
-retried the next night; one bad night heals itself. If uploads keep failing: check the credentials,
+**When something fails.** A failed attempt shows in `last_failure_at` and the server log, and is
+retried the next night; one bad night heals itself. (A crash or restart during the upload records
+nothing: watch the age of `last_success_at`.) If uploads keep failing: check the credentials,
 the clock (SigV4 refuses more than 15 minutes of skew) and the bucket's reachability. If the
 monthly check fails: (1) "not the one the receipt names" means the object changed in the bucket:
 treat that copy as untrusted, keep the local snapshots, and check an older receipt; (2) a missing

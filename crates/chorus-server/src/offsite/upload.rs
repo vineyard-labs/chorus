@@ -322,14 +322,10 @@ pub async fn run_nightly(cfg: &Config, snapshot: &Path) {
             .downcast_ref::<S3Error>()
             .map_or_else(|| "preparing or streaming the local snapshot failed".into(), ToString::to_string)),
     };
-    match outcome {
-        Ok(()) => crate::metrics::get().note_offsite_success(started),
-        Err(reason) => {
-            tracing::error!(error = %reason, "offsite backup failed; the local backup is kept");
-            if record(cfg, move |conn| crate::offsite::record_failure(conn, started)).await.is_err() {
-                tracing::error!("the offsite failure could not be recorded");
-            }
-            crate::metrics::get().note_offsite_failure(started);
+    if let Err(reason) = outcome {
+        tracing::error!(error = %reason, "offsite backup failed; the local backup is kept");
+        if record(cfg, move |conn| crate::offsite::record_failure(conn, started)).await.is_err() {
+            tracing::error!("the offsite failure could not be recorded");
         }
     }
 }

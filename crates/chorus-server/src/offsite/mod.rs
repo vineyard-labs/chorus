@@ -117,6 +117,15 @@ pub fn record_failure(conn: &Connection, at_ms: i64) -> anyhow::Result<()> {
     db::set_meta(conn, LAST_FAILURE, &at_ms.to_string())
 }
 
+/// The times `/admin/health` and `/metrics` report, from one place: the newest receipt's upload time
+/// and the last recorded failure. The gauges used to come from in-process atomics, so they read 0
+/// after a restart while health knew the real answer (L3).
+pub fn recorded_times(conn: &Connection) -> (Option<i64>, Option<i64>) {
+    let success = receipts(conn).ok().and_then(|list| list.first().map(|receipt| receipt.uploaded_at_ms));
+    let failure = db::meta(conn, LAST_FAILURE).ok().flatten().and_then(|at| at.parse::<i64>().ok());
+    (success, failure)
+}
+
 /// The offsite part of `GET /admin/health`: the public half of the configuration and the last
 /// upload's receipt digest, from the database the handler already holds. Never a credential, and no
 /// routing value (endpoint, bucket, prefix, object key) in case one carries a pasted secret.
@@ -124,7 +133,7 @@ pub fn health(o: &crate::config::Offsite, conn: &Connection) -> serde_json::Valu
     let recipient = crypto::recipient(&o.recipient).ok().map(|recipient| recipient.to_string());
     let receipts = receipts(conn);
     let newest = receipts.as_ref().ok().and_then(|list| list.first());
-    let last_failure_at = db::meta(conn, LAST_FAILURE).ok().flatten().and_then(|at| at.parse::<i64>().ok());
+    let (_, last_failure_at) = recorded_times(conn);
     serde_json::json!({
         "configured": o.configured(),
         "recipient": if o.configured() { recipient } else { None },

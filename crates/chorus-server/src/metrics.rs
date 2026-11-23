@@ -167,10 +167,8 @@ pub struct Metrics {
     pub hello_seconds: Hist,
     pub hello_ops: Hist,
     pub catchup_ops_sent: AtomicU64,
-    /// Offsite backups (D-165): the last success and last failure (ms since the epoch, 0 = never),
-    /// the last monthly check and its result (-1 unknown, 0 failed, 1 passed).
-    pub offsite_success: AtomicI64,
-    pub offsite_failure: AtomicI64,
+    /// Offsite backups (D-165): the last failure time is recorded in the database and read per
+    /// request (`Live`), so a restart never resets it.
     pub queue_depth: Hist,
     pub queue_depth_high: AtomicU64,
     /// The true peak of a socket's queued data, taken when a frame is admitted (queue.rs).
@@ -233,8 +231,6 @@ static METRICS: Metrics = Metrics {
     ingest_batch_seconds: Hist::time(),
     blob_bytes: AtomicU64::new(0),
     blob_seconds: Hist::time(),
-    offsite_success: AtomicI64::new(0),
-    offsite_failure: AtomicI64::new(0),
     started: OnceLock::new(),
 };
 
@@ -255,15 +251,6 @@ impl Metrics {
         self.queue_depth.observe(depth as u64);
         self.queue_depth_high.fetch_max(depth as u64, Relaxed);
     }
-
-    /// Offsite backups (D-165): a night's upload landed, or failed, at `at_ms`.
-    pub fn note_offsite_success(&self, at_ms: i64) {
-        self.offsite_success.store(at_ms, Relaxed);
-    }
-
-    pub fn note_offsite_failure(&self, at_ms: i64) {
-        self.offsite_failure.store(at_ms, Relaxed);
-    }
 }
 
 /// Values only the running server can read (set by the route handler).
@@ -279,6 +266,10 @@ pub struct Live {
     pub wal_bytes: u64,
     pub op_count: i64,
     pub disk_free: Option<u64>,
+    /// Offsite backups (D-165, D-425): the newest receipt's time and the last recorded failure, both
+    /// from the database the request already holds - the same source as `/admin/health` (L3).
+    pub offsite_last_success_ms: Option<i64>,
+    pub offsite_last_failure_ms: Option<i64>,
     /// Age of the oldest open bulk snapshot (a catch-up segment): while one is open the WAL
     /// cannot be checkpointed past it.
     pub snapshot_oldest_ms: Option<i64>,
@@ -467,19 +458,20 @@ pub fn render(live: &Live) -> String {
     );
     m.blob_seconds.write(&mut o, "chorus_blob_download_seconds", "");
 
-    // Offsite backups (D-165, D-425): when the last upload landed (its receipt recorded) or failed.
-    // The monthly check is the owner's, where the private key is, so the server has no gauge for it.
+    // Offsite backups (D-165, D-425): when the last upload's receipt was recorded, and when the last
+    // failure was recorded (the database's own times, so a restart does not reset them). The monthly
+    // check is the owner's, where the private key is, so the server has no gauge for it.
     gauge(
         &mut o,
         "chorus_offsite_last_success_timestamp",
-        "When the last offsite backup uploaded, seconds since the epoch (0 = never).",
-        m.offsite_success.load(Relaxed).max(0) / 1000,
+        "When the newest offsite receipt was recorded, seconds since the epoch (0 = never).",
+        live.offsite_last_success_ms.unwrap_or(0).max(0) / 1000,
     );
     gauge(
         &mut o,
         "chorus_offsite_last_failure_timestamp",
-        "When the last offsite backup failed, seconds since the epoch (0 = never).",
-        m.offsite_failure.load(Relaxed).max(0) / 1000,
+        "When the last offsite failure was recorded, seconds since the epoch (0 = never).",
+        live.offsite_last_failure_ms.unwrap_or(0).max(0) / 1000,
     );
 
     if let Some(rss) = resident_bytes() {

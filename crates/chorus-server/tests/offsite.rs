@@ -1348,6 +1348,18 @@ async fn the_nightly_hook_records_a_receipt_that_reaches_health_and_metrics_with
     assert!(text.contains("chorus_offsite_last_success_timestamp"), "{text}");
     assert!(text.contains("chorus_offsite_last_failure_timestamp"));
     assert!(!text.contains("chorus_offsite_check"), "the monthly check is the owner's, not a server gauge");
+    // L3: the gauges are the recorded times, not in-process atomics, so a restart does not reset
+    // them. Both the handler and health read them from the database.
+    let (success, failure) = offsite::recorded_times(&conn);
+    assert_eq!(success, Some(receipt.uploaded_at_ms));
+    assert_eq!(failure, None);
+    let live =
+        metrics::Live { offsite_last_success_ms: success, offsite_last_failure_ms: failure, ..Default::default() };
+    assert!(
+        metrics::render(&live)
+            .contains(&format!("chorus_offsite_last_success_timestamp {}", receipt.uploaded_at_ms / 1000)),
+        "the gauge is the receipt's time"
+    );
 
     // A failure (a wrong secret) is recorded, no receipt is added, and nothing carries the secret.
     let secret_file = o.dir.0.join("wrong-credentials");

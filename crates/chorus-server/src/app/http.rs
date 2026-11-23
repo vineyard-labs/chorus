@@ -806,6 +806,7 @@ async fn metrics_text(State(s): State<AppState>, headers: axum::http::HeaderMap)
             require_admin(&s, &mut conn, &headers)?;
             let size = |p: std::path::PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
             let db_path = s.cfg.db_path();
+            let (offsite_last_success_ms, offsite_last_failure_ms) = crate::offsite::recorded_times(&conn);
             Ok(crate::metrics::Live {
                 peers,
                 queue_max: sockets.iter().map(|q| q.queued_ops()).max().unwrap_or(0),
@@ -818,6 +819,8 @@ async fn metrics_text(State(s): State<AppState>, headers: axum::http::HeaderMap)
                     .query_row("SELECT count(*) FROM op WHERE status='applied'", [], |r| r.get(0))
                     .map_err(anyhow::Error::from)?,
                 disk_free: crate::export_job::free_space(&s.cfg.server.data_dir),
+                offsite_last_success_ms,
+                offsite_last_failure_ms,
             })
         })
         .await??;
