@@ -80,6 +80,13 @@ const CLOCKS: &str = "hybrid clock stamps";
 /// stored file go" rule (`blobs::destination_may_go`) read it.
 pub const PURGED_PAYLOAD: &str = "{\"purged\":true}";
 
+/// SQL: is this op's payload a purge tombstone? The tombstone also keeps the structural fields
+/// (TOMBSTONE_KEYS), so an exact comparison with [`PURGED_PAYLOAD`] would stop recognising a
+/// purged op after the first round. `alias` is the op table's alias.
+pub fn is_purged_sql(alias: &str) -> String {
+    format!("(json_valid({alias}.payload) AND coalesce(json_extract({alias}.payload, '$.purged'), 0) = 1)")
+}
+
 /// The structural payload fields a purged op's tombstone KEEPS (addendum 2/3; D-457): where the
 /// content was and who could see it, never what it said. A projection rebuild keeps the channel and
 /// thread structure that depends on them, and the aside check can still evaluate an erased ancestor

@@ -61,9 +61,11 @@ pub fn ops_for(conn: &Connection, target: &Target) -> anyhow::Result<Vec<String>
             id,
         ),
     };
-    let mut st = conn
-        .prepare(&format!("SELECT id FROM ({sql}) WHERE id IN (SELECT id FROM op WHERE payload <> ?2) ORDER BY id"))?;
-    Ok(st.query_map(params![id, PURGED], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    let mut st = conn.prepare(&format!(
+        "SELECT id FROM ({sql}) WHERE id IN (SELECT id FROM op o WHERE NOT {}) ORDER BY id",
+        data_locations::is_purged_sql("o")
+    ))?;
+    Ok(st.query_map(params![id], |r| r.get(0))?.collect::<Result<_, _>>()?)
 }
 
 /// Blob hashes named by these ops (attachments' files and thumbnails), read before the rewrite.

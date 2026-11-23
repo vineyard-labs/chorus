@@ -1114,6 +1114,9 @@ fn every_store_is_clean_after_every_purge_kind() {
             let files = files_with(snapshot.parent().unwrap(), marker);
             assert!(files.is_empty(), "{kind:?}: the next backup holds {marker}: {files:?}");
         }
+        // a purged op is recognised as purged, whatever else its tombstone keeps (round 2: the
+        // tombstone gained structural fields, and an exact payload comparison stopped seeing it)
+        assert!(purge::ops_for(&w.c, &t).unwrap().is_empty(), "{kind:?}: a purged op is still selected");
         // and only the target went
         for marker in kind.kept() {
             assert!(!rows_with(&w.c, marker).is_empty(), "{kind:?}: {marker} should have stayed");

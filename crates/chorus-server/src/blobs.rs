@@ -390,8 +390,11 @@ pub(crate) fn destination_may_go(
     let live = match named {
         Some(set) => set.contains(hash),
         None => conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM op WHERE payload <> ?2 AND instr(payload, ?1) > 0)",
-            params![hash, crate::data_locations::PURGED_PAYLOAD],
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM op o WHERE NOT {} AND instr(o.payload, ?1) > 0)",
+                crate::data_locations::is_purged_sql("o")
+            ),
+            params![hash],
             |r| r.get::<_, bool>(0),
         )?,
     };
@@ -425,13 +428,14 @@ pub(crate) fn destination_may_go(
 /// asks this once and hands the set to [`destination_may_go`] for its whole file phase, instead of
 /// the rule scanning every op payload once per candidate hash under the exclusive lock.
 pub(crate) fn named_hashes(conn: &rusqlite::Connection) -> rusqlite::Result<std::collections::HashSet<String>> {
-    let mut st = conn.prepare_cached(
+    let mut st = conn.prepare_cached(&format!(
         "SELECT DISTINCT je.value FROM op o, json_each(o.payload) je
-         WHERE o.payload <> ?1 AND json_valid(o.payload)
+         WHERE NOT {} AND json_valid(o.payload)
            AND je.key IN ('blob_hash', 'thumb_blob_hash', 'avatar_blob', 'banner_blob')
            AND typeof(je.value) = 'text' AND length(je.value) BETWEEN 1 AND 128",
-    )?;
-    let rows = st.query_map([crate::data_locations::PURGED_PAYLOAD], |r| r.get::<_, String>(0))?;
+        crate::data_locations::is_purged_sql("o")
+    ))?;
+    let rows = st.query_map([], |r| r.get::<_, String>(0))?;
     rows.collect()
 }
 

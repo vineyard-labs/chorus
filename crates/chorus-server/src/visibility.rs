@@ -28,6 +28,19 @@ fn public_visibility_sql(id: &str) -> String {
     format!("({vis} IS NULL OR json_extract({vis}, '$.mode') = 'all')")
 }
 
+/// Whether a purged parent's tombstone says it was public. False when there is no tombstone (a
+/// thread whose parent never arrived stays hidden), so this is only ever an "erased, and public"
+/// answer - never a way around the history rule for a row that still exists.
+fn tombstone_is_public_sql(id: &str) -> String {
+    let vis = format!(
+        "(SELECT json_extract(t.payload, '$.visibility') FROM op t
+           WHERE t.entity_id = {id} AND t.kind = 'message.send' AND json_valid(t.payload)
+             AND json_extract(t.payload, '$.purged') = 1
+           ORDER BY t.hlc LIMIT 1)"
+    );
+    format!("({vis} IS NOT NULL AND json_extract({vis}, '$.mode') = 'all')")
+}
+
 /// A message that every member of its space may see: its own visibility is public (NULL is the
 /// legacy/default public value), and it isn't in a thread under a message that isn't — a thread is
 /// as private as its parent. The parent is read from its row, or from a purged parent's tombstone,
@@ -89,17 +102,19 @@ pub fn history_sql(account: &str, m: &str) -> String {
 /// A channel the account may view that isn't a thread under a message it can't see (a thread
 /// whose parent hasn't arrived yet stays hidden until it does, and one under a message from before
 /// the account joined stays hidden without `history`). `c` is the channel. A thread whose parent a
-/// purge erased is judged by the tombstone's mode: a public parent keeps the thread readable (its
-/// structure survives the purge), an erased aside keeps it hidden (addendum 2/3).
+/// purge erased is judged by the tombstone's mode - and only then: a parent row that exists is
+/// judged by its own visibility and the history rule, never by the tombstone branch (a public
+/// parent the reader may not read the history of keeps its thread hidden).
 pub(crate) fn visible_channel_sql(account: &str) -> String {
     format!(
         "({} AND NOT (c.kind = 'thread' AND c.parent_message_id IS NOT NULL AND NOT (
                EXISTS (SELECT 1 FROM message m WHERE m.id = c.parent_message_id AND {} AND {})
-               OR {})))",
+               OR (NOT EXISTS (SELECT 1 FROM message m2 WHERE m2.id = c.parent_message_id)
+                   AND {}))))",
         crate::perms::can_sql(account, "c.id", "view"),
         public_message_sql(),
         history_sql(account, "m"),
-        public_visibility_sql("c.parent_message_id"),
+        tombstone_is_public_sql("c.parent_message_id"),
     )
 }
 
