@@ -252,3 +252,55 @@ fn purge_removes_a_test_account_and_refuses_an_admin() {
     drop(c);
     let _ = fs::remove_dir_all(&root);
 }
+
+/// A purge never migrates: the pre-migration snapshot would keep, unrotated, what it erases
+/// (D-458). It asks for the server to be started once instead and changes nothing.
+#[test]
+fn purge_refuses_a_database_that_needs_migrating() {
+    let target = env!("CARGO_TARGET_TMPDIR");
+    let root = PathBuf::from(target).join(format!("purge-migrate-test-{:016x}", rand::random::<u64>()));
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    {
+        let mut c = db::open(&data.join("chorus.db")).unwrap();
+        db::migrate(&mut c).unwrap();
+        c.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'system','sys',0)", [SYS]).unwrap();
+        let acct = format!("account:{SYS}");
+        ingest::grant(&c, SYS, &acct).unwrap();
+        ingest::server_op(
+            &c,
+            SYS,
+            "member.create",
+            &acct,
+            Some(KAI),
+            json!({"name": "zqxsecret"}),
+            chorus_server::now_ms(),
+        )
+        .unwrap();
+        db::set_meta(&c, "schema_version", &(db::MIGRATIONS.len() - 1).to_string()).unwrap();
+    }
+    fs::write(
+        root.join("chorus.toml"),
+        format!("[server]\ndata_dir = '{}'\n", data.to_string_lossy().replace('\\', "/")),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_chorus-server"))
+        .arg("--config")
+        .arg(root.join("chorus.toml"))
+        .args(["purge", "--op", KAI, "--yes"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("migrating first"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!data.join("backups").exists(), "no snapshot was taken");
+    let c = Connection::open(data.join("chorus.db")).unwrap();
+    let kept: i64 =
+        c.query_row("SELECT count(*) FROM op WHERE instr(payload, 'zqxsecret') > 0", [], |r| r.get(0)).unwrap();
+    assert_eq!(kept, 1, "nothing was purged");
+    drop(c);
+    let _ = fs::remove_dir_all(&root);
+}

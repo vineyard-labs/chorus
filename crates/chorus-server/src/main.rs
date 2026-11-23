@@ -371,7 +371,13 @@ fn main() -> anyhow::Result<()> {
                 (None, None, Some(a)) => (Target::Account(a.clone()), format!("account {a}")),
                 _ => anyhow::bail!("say what to purge: --message <id>, --op <id> or --account <id>"),
             };
-            let mut conn = chorus_server::open_and_migrate(&cfg)?;
+            // never migrate here: the pre-migration snapshot would keep what this erases (D-458)
+            anyhow::ensure!(cfg.db_path().is_file(), "database does not exist: {}", cfg.db_path().display());
+            let mut conn = db::open(&cfg.db_path())?;
+            anyhow::ensure!(
+                db::pending_migrations(&conn)? == 0,
+                "the database needs migrating first: start the server once (it backs up and migrates), then purge"
+            );
             purge::check(&conn, &target)?;
             let ids = purge::ops_for(&conn, &target)?;
             let whole_account = matches!(target, Target::Account(_));
