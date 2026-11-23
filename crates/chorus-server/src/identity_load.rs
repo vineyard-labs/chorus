@@ -64,18 +64,39 @@ pub struct Loaded {
     pub chats: access::Chats,
 }
 
-/// Resolve one account's chat policy at `at`. Server consumers receive the stage 4 decision
-/// without having to interpret missing chats or empty member lists.
+/// Resolve one account's chat policy at `at`: THE answer to "what is this account's chat policy
+/// here" (D-443) for the write path, notification fan-out and the delivery worker alike.
+/// Server consumers receive the stage 4 decision without having to interpret missing chats or
+/// empty member lists.
 ///
-/// Each call is a cold resolve (about 2 ms on §13's world) until `identity_cache` (§3.3) exists:
-/// `activity::on_op` and `queue` pay one per recipient of a message, the delivery worker one per
-/// chat notification it delivers, and a write one when it needs the speaker rule.
+/// Most chats are answered without a resolve ([`chat_policy_after`]): a shared space for an
+/// account without a `chat_exclude:` pref. The rest (a DM, or an account with an exclusion) pay a
+/// cold resolve (about 2 ms on §13's world) until `identity_cache` (§3.3) exists, once per
+/// recipient of a message, once per chat notification the delivery worker delivers, and once per
+/// write that needs the speaker rule.
 pub fn chat_policy(conn: &Connection, account: &str, at: i64, channel: &str) -> anyhow::Result<access::ChatPolicy> {
     chat_policy_after(conn, account, at, channel, &crate::ancestry::walk(conn, channel)?)
 }
 
 /// [`chat_policy`] with `channel`'s ancestry already walked: a fan-out walks it once per op and
 /// judges every recipient's policy against the same outcome (D3 r9).
+///
+/// A chain that does not reach its root is closed. In a shared (or any non-DM, non-internal)
+/// space, an account without a `chat_exclude:` pref is answered from the walk and one primary-key
+/// read of the space, without loading or resolving anything (D3 r10; it was the write path's own
+/// shortcut, now the one copy). That answer is exactly the full resolve's
+/// (`fanout_agreement::the_chat_policy_shortcut_equals_the_full_resolve` checks it on generated
+/// worlds), because there stage 4 reads nothing the resolve computes:
+///
+/// - D-098's speaker limit and kept set exist only in a DM space (`limits` needs a DM or internal
+///   space, `speaker_limited` a DM), so `Kept::Members` and `Speakers::Members` cannot arise.
+/// - With no `chat_exclude:` row the loader's exclusion map is empty, so no exclusion hides the
+///   chat or narrows its speakers (`Speakers::Except`, the malformed nested thread rule).
+/// - A malformed `member_ids` is ignored in a shared space on the server (`Membership::Server`),
+///   and a walked chain stays in one space, so no hop is indeterminate for it.
+/// - What is left is whether the chat could be read at all: a hop archived or deleted, the space
+///   deleted or missing, or not in the account's `scope_access` (the loader would not load the
+///   chat): closed. Anything else: open.
 pub fn chat_policy_after(
     conn: &Connection,
     account: &str,
@@ -83,21 +104,65 @@ pub fn chat_policy_after(
     channel: &str,
     walk: &crate::ancestry::WalkOutcome,
 ) -> anyhow::Result<access::ChatPolicy> {
-    if !matches!(walk, crate::ancestry::WalkOutcome::Root { .. }) {
-        return Ok(access::ChatPolicy { kept: access::Kept::Closed, speakers: access::Speakers::Closed });
+    policy(conn, account, at, channel, walk, true)
+}
+
+/// [`chat_policy`] without its shortcut: always a cold load and resolve once the chain reaches its
+/// root. Public only so the tests can compare the shortcut with it; nothing else calls it.
+#[doc(hidden)]
+pub fn resolved(conn: &Connection, account: &str, at: i64, channel: &str) -> anyhow::Result<access::ChatPolicy> {
+    policy(conn, account, at, channel, &crate::ancestry::walk(conn, channel)?, false)
+}
+
+fn policy(
+    conn: &Connection,
+    account: &str,
+    at: i64,
+    channel: &str,
+    walk: &crate::ancestry::WalkOutcome,
+    shortcut: bool,
+) -> anyhow::Result<access::ChatPolicy> {
+    let crate::ancestry::WalkOutcome::Root { space_id, hops } = walk else {
+        return Ok(CLOSED);
+    };
+    if !shortcut {
+        return resolve_policy(conn, account, at, channel);
     }
+    let space: Option<(Option<String>, bool)> = conn
+        .prepare_cached(SPACE_FOR_POLICY)?
+        .query_row(params![account, space_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    // a space that is not projected has no chats to load: the full resolve finds none either
+    let Some((kind, readable)) = space else { return Ok(CLOSED) };
+    let shared = !matches!(kind.as_deref(), None | Some("internal" | "dm"));
+    if shared && !has_exclusions(conn, account)? {
+        let open = readable && !hops.iter().any(|h| h.channel.archived || h.channel.deleted);
+        return Ok(if open {
+            access::ChatPolicy { kept: access::Kept::Open, speakers: access::Speakers::Open }
+        } else {
+            CLOSED
+        });
+    }
+    resolve_policy(conn, account, at, channel)
+}
+
+/// Stage 4 through a cold load and resolve.
+fn resolve_policy(conn: &Connection, account: &str, at: i64, channel: &str) -> anyhow::Result<access::ChatPolicy> {
     let loaded = load(conn, account, at)?;
     let moment = chorus_core::identity::Moment { at, presence: &loaded.presence, reader: None };
     let resolution = chorus_core::identity::resolve(&loaded.config, &moment);
     Ok(access::server_chat_policy(&loaded.config, resolution.counted.value(), &loaded.chats, channel))
 }
 
+const CLOSED: access::ChatPolicy =
+    access::ChatPolicy { kept: access::Kept::Closed, speakers: access::Speakers::Closed };
+
 thread_local! {
     static LOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// How many times [`load`] ran on this thread. The write-path tests pin which writes pay a cold
-/// resolve (D3 r3 finding 2); nothing else reads it.
+/// How many times [`load`] ran on this thread. The write-path and fan-out tests pin which paths
+/// pay a cold resolve (D3 r3 finding 2, D3 r10); nothing else reads it.
 #[doc(hidden)]
 pub fn loads_on_this_thread() -> u64 {
     LOADS.with(std::cell::Cell::get)
@@ -106,27 +171,8 @@ pub fn loads_on_this_thread() -> u64 {
 /// Whether `account` has any `chat_exclude:` pref (cleared ones included: a row with a null value
 /// still counts, which only makes a caller resolve when it need not). One range read of `pref`'s
 /// primary key; the exact keys the loader turns into `Config.prefs.chat_exclude`.
-pub fn has_exclusions(conn: &Connection, account: &str) -> anyhow::Result<bool> {
+fn has_exclusions(conn: &Connection, account: &str) -> anyhow::Result<bool> {
     Ok(conn.prepare_cached(HAS_EXCLUSIONS)?.query_row(params![account], |r| r.get(0))?)
-}
-
-/// The shared write shortcut still needs a live channel chain (walked through the single
-/// [`crate::ancestry::walk`] choke point, D-442 / D-273 / D-443). An unprojected target is an
-/// early reference; a projected one must lead to a live non-thread channel in the same space.
-pub fn shared_write_target_available(
-    conn: &Connection,
-    account: &str,
-    space: &str,
-    channel: &str,
-) -> rusqlite::Result<bool> {
-    let walk = crate::ancestry::walk(conn, channel)?;
-    let crate::ancestry::WalkOutcome::Root { space_id, hops } = walk else {
-        return Ok(matches!(walk, crate::ancestry::WalkOutcome::MissingChannel));
-    };
-    if space_id != space || hops.iter().any(|h| h.channel.deleted || h.channel.archived) {
-        return Ok(false);
-    }
-    conn.prepare_cached(SHARED_WRITE_SPACE_OK)?.query_row(params![account, space], |r| r.get(0))
 }
 
 /// Build the resolver's inputs for `account` at `at` from today's tables. Read-only.
@@ -372,12 +418,12 @@ const PREFS: &str = "SELECT key, value, hlc FROM pref WHERE account_id = ?1 AND 
 const HAS_EXCLUSIONS: &str = "SELECT EXISTS (SELECT 1 FROM pref WHERE account_id = ?1 AND device_id = ''
         AND key >= 'chat_exclude:' AND key < 'chat_exclude;')";
 
-/// Primary-key lookup on `space` + `scope_access` paired with [`crate::ancestry::walk`].
-const SHARED_WRITE_SPACE_OK: &str = "SELECT EXISTS (
-    SELECT 1 FROM space s
-    WHERE s.id = ?2 AND s.deleted_at IS NULL
-      AND EXISTS (SELECT 1 FROM scope_access WHERE account_id = ?1 AND scope = 'space:' || ?2)
-)";
+/// A walked chain's space for [`chat_policy_after`]: its kind, and whether the loader would load
+/// its chats for `?1` (live, and in the account's `scope_access`, as [`CHANNELS`] reads them).
+/// Primary-key lookups on `space` and `scope_access`.
+const SPACE_FOR_POLICY: &str = "SELECT s.kind, s.deleted_at IS NULL
+        AND EXISTS (SELECT 1 FROM scope_access WHERE account_id = ?1 AND scope = 'space:' || s.id)
+        FROM space s WHERE s.id = ?2";
 
 /// The account's own spaces come from `scope_access` (primary key `(account_id, scope)`); each
 /// thread's parent channel is one primary-key hop, resolved in the ancestry module (D-443).
@@ -402,7 +448,7 @@ pub const STATEMENTS: &[(&str, &str)] = &[
     ("states", STATES),
     ("prefs", PREFS),
     ("has exclusions", HAS_EXCLUSIONS),
-    ("shared write space ok", SHARED_WRITE_SPACE_OK),
+    ("space for policy", SPACE_FOR_POLICY),
     ("channels", CHANNELS),
     ("legacy front", LEGACY_FRONT),
     ("front later", FRONT_LATER),

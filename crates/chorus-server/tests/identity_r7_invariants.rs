@@ -1786,9 +1786,10 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
                 );
             }
             if !is_dm {
-                assert!(
-                    identity_load::shared_write_target_available(&w.c, &b, &space, ch).unwrap(),
-                    "shortcut must treat soft-deleted parent as available"
+                assert_eq!(
+                    identity_load::chat_policy(&w.c, &b, at, ch).unwrap(),
+                    identity_load::resolved(&w.c, &b, at, ch).unwrap(),
+                    "the shortcut must treat a soft-deleted parent as the full resolve does (open)"
                 );
             }
         }
@@ -1897,9 +1898,10 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
                 );
             }
             if !is_dm {
-                assert!(
-                    !identity_load::shared_write_target_available(&w.c, &b, &space, ch).unwrap(),
-                    "shortcut must treat erased parent as unavailable"
+                assert_eq!(
+                    identity_load::chat_policy(&w.c, &b, at2, ch).unwrap(),
+                    identity_load::resolved(&w.c, &b, at2, ch).unwrap(),
+                    "the shortcut must treat an erased parent as the full resolve does (closed)"
                 );
             }
         }

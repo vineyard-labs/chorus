@@ -835,14 +835,14 @@ fn per_site_ancestry_matrix() {
             "{case}: polls::vote_denied"
         );
 
-        // 8. identity_load: chat_policy + shared_write_target_available
+        // 8. identity_load: chat_policy (its no-resolve shortcut here) equals the full resolve
         let at = w.at();
         let pol = identity_load::chat_policy(&w.c, &bob, at, &leaf_ch).unwrap();
         assert_eq!(pol.kept != perms::Kept::Closed, expect_open_policy, "{case}: identity_load::chat_policy");
         assert_eq!(
-            identity_load::shared_write_target_available(&w.c, &bob, &space, &leaf_ch).unwrap(),
-            expect_open_policy,
-            "{case}: identity_load::shared_write_target_available"
+            pol,
+            identity_load::resolved(&w.c, &bob, at, &leaf_ch).unwrap(),
+            "{case}: identity_load::chat_policy's shortcut against the full resolve"
         );
 
         // 9. perms::read_only + ingest write for Bob

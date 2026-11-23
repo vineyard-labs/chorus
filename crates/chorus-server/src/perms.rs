@@ -626,17 +626,6 @@ pub fn kept_answer(conn: &Connection, account: &str, channel: &str) -> anyhow::R
     Ok(crate::identity_load::chat_policy(conn, account, crate::now_ms(), channel)?.kept)
 }
 
-/// [`kept_answer`] with the channel's ancestry already walked (`activity::on_op` walks it once per
-/// op for every recipient, D3 r9).
-pub(crate) fn kept_answer_after(
-    conn: &Connection,
-    account: &str,
-    channel: &str,
-    walk: &crate::ancestry::WalkOutcome,
-) -> anyhow::Result<Kept> {
-    Ok(crate::identity_load::chat_policy_after(conn, account, crate::now_ms(), channel, walk)?.kept)
-}
-
 /// A chat with a member who is a subsystem (D-092) includes everyone inside them, recursively
 /// (owner, 2026-11-02): the `member_subsystem:<id>` account pref names their subsystem group, and
 /// its present, active members are inside. One with someone inside never reaches the subsystem.
@@ -739,17 +728,15 @@ fn private_chat(
     }
     let Some(channel) = chat_target(conn, o)? else { return Ok(None) };
     let dm = kind == Some("dm");
-    if !dm && !crate::identity_load::has_exclusions(conn, author)? {
-        // D-155/D-264: an available shared chat without exclusions has no speaker rule. A chat
-        // that is not available was answered by `read_only` first (D-271); what is left is a chain
-        // `read_only` could not read, which is closed too.
-        let available = crate::identity_load::shared_write_target_available(conn, author, space, &channel)?;
-        return Ok((!available).then(|| GONE.to_string()));
-    }
+    // D-155/D-264: a shared chat has no speaker rule but an exclusion's. `chat_policy` answers a
+    // shared chat for an author without exclusions from the walk alone (D3 r10: this was the
+    // write path's own shortcut; it is now the one copy, shared with fan-out and delivery).
     let policy = crate::identity_load::chat_policy(conn, author, crate::now_ms(), &channel)?;
     if matches!(policy.speakers, Speakers::Closed) {
         // A truly unprojected channel is an early reference. An existing channel whose policy
         // is closed (including a broken thread or a deleted space) refuses every write here.
+        // Outside a DM, `read_only` answered every chat that is not available first (D-271);
+        // what is left is a chain `read_only` could not read, which is closed too.
         let exists: bool = conn
             .prepare_cached("SELECT EXISTS (SELECT 1 FROM channel WHERE id = ?1)")?
             .query_row([&channel], |r| r.get(0))?;

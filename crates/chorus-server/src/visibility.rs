@@ -101,16 +101,21 @@ pub(crate) fn history_cutoff(conn: &Connection, account: &str, space: &str) -> r
         .query_row(params![account, space], |r| r.get(0))
 }
 
-/// Thread-ancestry walks shared by every account one op is judged for (D-443, D3 r9): each channel
+/// Thread-ancestry walks shared by every account ONE op is judged for (D-443, D3 r9): each channel
 /// is walked once through [`crate::ancestry::walk`] and the outcome reused for every recipient of
-/// a fan-out, by the sync rule and the chat policy alike.
+/// a fan-out, by the sync rule and the chat policy alike. Never keep one across ops: the walks
+/// would go stale as the chain changes.
 #[derive(Default)]
-pub struct Chains {
+pub(crate) struct Chains {
     walks: HashMap<String, Rc<crate::ancestry::WalkOutcome>>,
 }
 
 impl Chains {
-    pub fn walk(&mut self, conn: &Connection, channel: &str) -> rusqlite::Result<Rc<crate::ancestry::WalkOutcome>> {
+    pub(crate) fn walk(
+        &mut self,
+        conn: &Connection,
+        channel: &str,
+    ) -> rusqlite::Result<Rc<crate::ancestry::WalkOutcome>> {
         if let Some(walk) = self.walks.get(channel) {
             return Ok(walk.clone());
         }
@@ -363,7 +368,7 @@ impl Lookups for Direct<'_> {
 /// account ([`op_visible_to`]); notification fan-out (`activity::on_op`) asks it for every other
 /// account in the scope at once, so a follower can never be notified of an op sync would not send
 /// them. `chains` walks each channel's ancestry once for the whole set.
-pub fn op_recipients(
+pub(crate) fn op_recipients(
     conn: &Connection,
     o: &Op,
     candidates: Vec<String>,

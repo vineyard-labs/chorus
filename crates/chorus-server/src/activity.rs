@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use chorus_core::identity::access::Kept;
+use chorus_core::identity::access::{ChatPolicy, Kept};
 use chorus_core::op::Op;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -377,12 +377,13 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
         }
         // and below, the guests of a channel shared out of it (perms.rs): other accounts only
     }
-    // one walk of the chain for the whole fan-out: the sync rule and every chat policy reuse it
+    // one walk of the chain for the whole fan-out: the sync rule, every chat policy and the
+    // queue reuse it, and each recipient's policy is worked out once (D3 r9, r10)
     let mut chains = crate::visibility::Chains::default();
     let others = recipients_with(conn, o, &mut chains)?;
-    let walk = chains.walk(conn, channel_id)?;
+    let mut policies = Policies::default();
     if others.is_empty() {
-        return queue(conn, o, why, &meta, now);
+        return queue(conn, o, why, &meta, &mut chains, policies, now);
     }
     if let Some(reply_to) = p.get("reply_to").and_then(Value::as_str) {
         let owner: Option<String> = conn
@@ -425,7 +426,7 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
         // or indeterminate chat, or one an exclusion hides while the excluded member is here (§5.7,
         // D-264), has no notification at all: not even the ordinary DM reason may survive, because
         // the queue copies the message text into it (Astra 2).
-        match crate::perms::kept_answer_after(conn, a, channel_id, &walk)? {
+        match &policies.of(conn, &mut chains, a, channel_id)?.kept {
             Kept::Closed => {
                 why.remove(a);
             }
@@ -447,7 +448,29 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
             }
         }
     }
-    queue(conn, o, why, &meta, now)
+    queue(conn, o, why, &meta, &mut chains, policies, now)
+}
+
+/// The chat policy of each account one fan-out judges, worked out once
+/// (`identity_load::chat_policy_after` over the op's one walk) and reused by [`queue`] (D3 r10).
+#[derive(Default)]
+struct Policies(BTreeMap<String, ChatPolicy>);
+
+impl Policies {
+    fn of(
+        &mut self,
+        conn: &Connection,
+        chains: &mut crate::visibility::Chains,
+        account: &str,
+        channel: &str,
+    ) -> anyhow::Result<&ChatPolicy> {
+        if !self.0.contains_key(account) {
+            let walk = chains.walk(conn, channel)?;
+            let policy = crate::identity_load::chat_policy_after(conn, account, crate::now_ms(), channel, &walk)?;
+            self.0.insert(account.to_string(), policy);
+        }
+        Ok(&self.0[account])
+    }
 }
 
 /// Our own members nudged to vote (D-136): one notification for the account's other devices, naming
@@ -938,6 +961,8 @@ fn queue(
     o: &Op,
     why: BTreeMap<String, &'static str>,
     meta: &ChannelMeta,
+    chains: &mut crate::visibility::Chains,
+    mut policies: Policies,
     now: i64,
 ) -> anyhow::Result<()> {
     if why.is_empty() {
@@ -982,7 +1007,7 @@ fn queue(
     let own_text = if o.kind == "message.forward" && own_text.trim().is_empty() { FORWARDED } else { own_text };
     let text: String = own_text.chars().take(280).collect();
     for (recipient, kind) in why {
-        let policy = crate::identity_load::chat_policy(conn, &recipient, crate::now_ms(), channel_id)?;
+        let policy = policies.of(conn, chains, &recipient, channel_id)?;
         let kept = match &policy.kept {
             Kept::Closed => continue,
             Kept::Open => None,
