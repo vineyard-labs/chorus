@@ -1829,13 +1829,33 @@ fn settle_chunk(s: &AppState, hash: &str, total: u64, matches: bool, account: &s
     let dest = sharded(&s.cfg.blob_dir(), hash);
     // ONE probe: the part path, the declared size and the attribution all come from it, so this
     // route cannot disagree with HEAD or the sweep about where the bytes are (round 6).
+    let mut unreadable = false;
     let probe = match probe_upload(&conn, &s.cfg, hash, account) {
         Ok(probe) => probe,
-        // The bytes were written and hashed a moment ago; a part path that cannot be inspected
-        // must not stop a grant that never touches it (a proof of a stored file).
-        Err(ProbeError::Unreadable(_)) => None,
+        // The bytes were written and hashed a moment ago, but a part or destination path cannot be
+        // inspected. Policy can still be answered (a proof of a stored file needs nothing else), and
+        // anything that would have to move or delete bytes must refuse without touching them.
+        Err(ProbeError::Unreadable(_)) => {
+            unreadable = true;
+            None
+        }
         Err(ProbeError::Db(e)) => return Err(internal(e)),
     };
+    if unreadable {
+        let stored: bool = conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get(0))
+            .map_err(internal)?;
+        if !stored {
+            // the same answer a suspended or over-quota account gets: refuse, keep everything
+            if crate::accounts::suspended(&conn, account).map_err(internal)? {
+                return Err(suspended());
+            }
+            if !crate::accounts::fits_uploading(&conn, &s.cfg, account, total, Some(hash)).map_err(internal)? {
+                return Err(quota());
+            }
+            return Err(internal("a blob path cannot be inspected; the upload is kept for the next sweep"));
+        }
+    }
     let (part, mime, legacy) = match &probe {
         Some(p) => (p.part.clone(), p.mime.clone(), p.legacy),
         None => match upload_row(&conn, hash, account)? {
@@ -1853,6 +1873,23 @@ fn settle_chunk(s: &AppState, hash: &str, total: u64, matches: bool, account: &s
             drop_upload(&conn, p)?;
         }
         return Err(bad("hash_mismatch"));
+    }
+    // The bytes are verified and the row's bytes are already at the destination (a crash after the
+    // rename, or a settle that arrives after one): finish the grant through the post-rename engine
+    // instead of renaming a part that no longer exists (round 6, the crash matrix's AfterRename
+    // cell - before, `finish_verified` treated the missing part as `PartMissing` and deleted the
+    // last record of the stored file).
+    if let Some(p) = &probe
+        && p.recovery() == Recovery::FinishRename
+    {
+        return match recover_renamed(&conn, &s.cfg, hash, account, p.size, &p.mime, p.legacy, None, now_ms())? {
+            FinishOutcome::Finished => Ok(StatusCode::CREATED.into_response()),
+            FinishOutcome::Suspended => Err(suspended()),
+            FinishOutcome::OverQuota => Err(quota()),
+            FinishOutcome::PartMissing | FinishOutcome::Gone => {
+                Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"))
+            }
+        };
     }
     match finish_verified(&conn, &s.cfg, &s.open_uploads, hash, account, total, &mime, &part, legacy, now_ms())? {
         FinishOutcome::Finished => Ok(StatusCode::CREATED.into_response()),
@@ -2987,6 +3024,236 @@ mod tests {
         let mut permissions = std::fs::metadata(&path).unwrap().permissions();
         permissions.set_readonly(false);
         std::fs::set_permissions(&path, permissions).unwrap();
+    }
+
+    /// Round 6 (Opus 5): the crash matrix is every crash point x EVERY entry point, not HEAD alone.
+    /// Crash points: after Tx1 committed the rename record (part on disk), after the rename itself
+    /// (destination on disk), after a drop unlinked its part (row left, nothing to recover), the file
+    /// stored (nothing to do), and a destination that cannot be inspected (the I/O-error variant).
+    /// Entry points: HEAD, PUT, settle, expiry, startup and purge. After each: no blob row may point
+    /// at bytes that are not the hash, no attribution may outlive its upload row, and a verified
+    /// upload is finished or still recoverable - never dropped.
+    #[test]
+    fn group_b_crash_points_by_every_entry_point() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Crash {
+            AfterTx1,
+            AfterRename,
+            AfterDropUnlink,
+            Stored,
+            UnreadableDest,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Entry {
+            Head,
+            Put,
+            Settle,
+            Expiry,
+            Startup,
+            Purge,
+        }
+        let bytes = vec![0x6Du8; 1536];
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let size = bytes.len() as u64;
+
+        // a server over a file database (the in-memory helper's twin), so every cell's result can be
+        // read back from one place
+        let server_on_file = |cfg: &crate::config::Config| -> AppState {
+            let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+            crate::db::migrate(&mut conn).unwrap();
+            conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+            conn.execute(
+                "INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at)
+                 VALUES ('a-device','a','a','a','cli','k',0)",
+                [],
+            )
+            .unwrap();
+            let now = crate::now_ms();
+            conn.execute(
+                "INSERT INTO session(token_hash,device_id,created_at,expires_at) VALUES (?1,'a-device',?2,?3)",
+                rusqlite::params![crate::auth::hash("t"), now, now + 3_600_000],
+            )
+            .unwrap();
+            crate::app::Shared::new(conn, cfg.clone()).unwrap()
+        };
+
+        let seed = |conn: &rusqlite::Connection, cfg: &crate::config::Config, crash: Crash| -> (PathBuf, PathBuf) {
+            let dest = sharded(&cfg.blob_dir(), &hash);
+            let part = part_for(&dest, "a");
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            match crash {
+                Crash::AfterTx1 => {
+                    std::fs::write(&part, &bytes).unwrap();
+                }
+                Crash::AfterRename => {
+                    std::fs::write(&dest, &bytes).unwrap();
+                }
+                Crash::AfterDropUnlink => {}
+                Crash::Stored => {
+                    std::fs::write(&dest, &bytes).unwrap();
+                }
+                Crash::UnreadableDest => {
+                    // a directory where the stored file should be: `metadata` answers with an error
+                    std::fs::create_dir_all(dest.join("held")).unwrap();
+                }
+            }
+            if crash == Crash::Stored {
+                conn.execute(
+                    "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+                     VALUES (?1,?2,'application/octet-stream',0,'a',?2,1)",
+                    rusqlite::params![hash, size as i64],
+                )
+                .unwrap();
+            } else {
+                let state = if crash == Crash::UnreadableDest { "renamed" } else { "verified" };
+                conn.execute(
+                    "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+                     VALUES (?1,'a',?2,'application/octet-stream',?2,0,?3)",
+                    rusqlite::params![hash, size as i64, state],
+                )
+                .unwrap();
+                if crash != Crash::AfterDropUnlink {
+                    conn.execute(
+                        "INSERT INTO blob_promotion(hash,account_id,size,mime,at)
+                         VALUES (?1,'a',?2,'application/octet-stream',0)",
+                        rusqlite::params![hash, size as i64],
+                    )
+                    .unwrap();
+                }
+            }
+            (dest, part)
+        };
+
+        for crash in [
+            Crash::AfterTx1,
+            Crash::AfterRename,
+            Crash::AfterDropUnlink,
+            Crash::Stored,
+            Crash::UnreadableDest,
+        ] {
+            for entry in [Entry::Head, Entry::Put, Entry::Settle, Entry::Expiry, Entry::Startup, Entry::Purge] {
+                let cell = format!("{crash:?}/{entry:?}");
+                let dir = TempDir(std::env::temp_dir().join(format!(
+                    "chorus-r6-matrix-{crash:?}-{entry:?}-{}",
+                    rand::random::<u64>()
+                )));
+                std::fs::create_dir_all(dir.0.clone()).unwrap();
+                let mut cfg = crate::config::Config::default();
+                cfg.server.data_dir = dir.0.clone();
+                // every cell uses a file database, so the result can be read back afterwards
+                let files = match entry {
+                    // HEAD, PUT and settle need a running server: start it on the empty database,
+                    // THEN leave the crash state, so its own startup does not resolve it first
+                    Entry::Head | Entry::Put | Entry::Settle => {
+                        let s = server_on_file(&cfg);
+                        let files = {
+                            let conn = s.db.write(crate::metrics::Class::Other);
+                            seed(&conn, &cfg, crash)
+                        };
+                        let headers = alice_headers();
+                        match entry {
+                            Entry::Head => {
+                                if let Ok(HeadStep::Verify { account, size, mime, claim, part }) =
+                                    head_lookup(&s, &hash, &headers)
+                                {
+                                    let _ = head_settle(&s, &hash, &account, size, &mime, &part, true, claim);
+                                }
+                            }
+                            Entry::Put => {
+                                if let Ok((_, Chunk::Write { claim, part })) =
+                                    claim_chunk(&s, &hash, &headers, (0, size - 1, size))
+                                {
+                                    let _ = write_chunk(&part, 0, &bytes, true, &hash);
+                                    let _ = settle_chunk(&s, &hash, size, true, "a");
+                                    drop(claim);
+                                }
+                            }
+                            _ => {
+                                let _ = settle_chunk(&s, &hash, size, true, "a");
+                            }
+                        }
+                        s.shutdown();
+                        files
+                    }
+                    Entry::Expiry => {
+                        let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+                        crate::db::migrate(&mut conn).unwrap();
+                        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", [])
+                            .unwrap();
+                        let files = seed(&conn, &cfg, crash);
+                        let _sweep = sweep_lock();
+                        expire_uploads(&conn, &cfg, 30 * 86_400_000, UPLOAD_TTL_MS, &open_set()).unwrap();
+                        files
+                    }
+                    Entry::Startup => {
+                        let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+                        crate::db::migrate(&mut conn).unwrap();
+                        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", [])
+                            .unwrap();
+                        let files = seed(&conn, &cfg, crash);
+                        let s = crate::app::Shared::new(conn, cfg.clone()).unwrap();
+                        s.shutdown();
+                        files
+                    }
+                    Entry::Purge => {
+                        let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+                        crate::db::migrate(&mut conn).unwrap();
+                        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", [])
+                            .unwrap();
+                        let files = seed(&conn, &cfg, crash);
+                        crate::purge::run(&cfg, &mut conn, &crate::purge::Target::Account("a".to_string()), "test")
+                            .unwrap();
+                        files
+                    }
+                };
+                let (dest, part) = files;
+
+                let conn = crate::db::open(&cfg.db_path()).unwrap();
+                let read = |sql: &str| -> i64 { conn.query_row(sql, [&hash], |r| r.get(0)).unwrap() };
+                let blobs = read("SELECT count(*) FROM blob WHERE hash = ?1");
+                let uploads = read("SELECT count(*) FROM blob_upload WHERE hash = ?1");
+                let promotions = read("SELECT count(*) FROM blob_promotion WHERE hash = ?1");
+                drop(conn);
+
+                if entry == Entry::Purge {
+                    assert_eq!((blobs, uploads, promotions), (0, 0, 0), "{cell}: an account purge leaves no rows");
+                    assert!(!part.exists(), "{cell}: no part file outlives the purge");
+                    if dest.exists() {
+                        // a path that is not a file (this cell's unreadable destination) cannot be
+                        // unlinked here: the purge records it and the sweep retries
+                        let queued: i64 = crate::db::open(&cfg.db_path())
+                            .unwrap()
+                            .query_row("SELECT count(*) FROM blob_cleanup WHERE hash = ?1", [&hash], |r| r.get(0))
+                            .unwrap();
+                        assert!(queued > 0, "{cell}: a file the purge cannot remove is recorded for the sweep");
+                    }
+                    continue;
+                }
+                if promotions > 0 {
+                    assert_eq!(uploads, 1, "{cell}: an attribution must not outlive its upload row");
+                }
+                if blobs > 0 {
+                    assert!(
+                        file_matches(&sharded(&cfg.blob_dir(), &hash), &hash).unwrap(),
+                        "{cell}: a stored blob's bytes must be the hash"
+                    );
+                }
+                match crash {
+                    // nothing of this account's was left: retiring the row is the right answer
+                    Crash::AfterDropUnlink => {}
+                    // the destination cannot be read: every entry point keeps what it cannot judge
+                    Crash::UnreadableDest => {
+                        assert_eq!(uploads, 1, "{cell}: an unreadable destination is kept, not dropped");
+                    }
+                    Crash::AfterTx1 | Crash::AfterRename | Crash::Stored => {
+                        assert!(
+                            uploads == 1 || blobs == 1,
+                            "{cell}: a verified upload is finished or still recoverable, never lost"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Sol-2: an upgrade keeps every legacy upload. A pre-0030 partial keeps its reservation and its
