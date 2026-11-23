@@ -2090,3 +2090,39 @@ bench run.
 accounts (about 2 ms per cold resolve). It closes with `identity_cache` (IDENTITY.md §3.3) or the
 ACCESS.md tables. Any deploy containing D3 waits on it until the measured worst case meets SPEC §9
 or the owner accepts the numbers (PROGRESS.md board).
+
+## What D3 leaves for ACCESS.md (2026-11-23, D3 r10)
+
+`docs/ACCESS.md` does not exist yet. The identity resolver branch (D3, `t3/identity-core-resolver`)
+deliberately left these for it; each has a PROGRESS.md row under track I (I-D3a to I-D3e).
+
+- **Refusal parity (I-D3a).** A write naming a message hidden from its author and one naming an
+  unknown id are refused differently: `forbidden` "you don't have the view permission in this
+  channel" against an `unknown_parent` hold, and a repeat `message.send` on a hidden id against a
+  fresh id. The prober must already hold the id (80 random bits; its sources are quotes and
+  forwards, which already showed the content) and learns one bit: the message exists and is hidden
+  from it. Equal answers need ACCESS.md's one "may see" function on the stored channel.
+- **The "erased" existence hint (I-D3b).** `perms::target_erased` (the creating op is in the log:
+  `message.send`, `message.forward`, `post.create`; purge keeps the kind) has no scope filter, so a
+  guest of any space naming a purged id from another space learns "erased" rather than "no such
+  message". Before the purge, `foreign_space` already answered "that message is in another space"
+  for the same id, so the purge leaks nothing new. A scope filter is not a one-liner: a vote's
+  scope is `account:` while the poll's send is in `space:`.
+- **Held dependents (I-D3c, not ACCESS.md's but before it).** Only ops the server answers with
+  `unknown_parent` wait for a parent across batches (SYNC.md "A dependent across batches"). A
+  reaction (`perms.rs`, "no such message"), a new thread ("the thread's message isn't here yet",
+  but a permanent `forbidden`) or a pin (`need(None, "pin")`, "no such channel") on the device's
+  own slow-mode-held message is refused for good. The owner skips the presence check, so a thread
+  on its own held parent is accepted, and a reply in it is then told "The message this thread
+  belongs to was deleted" (`read_only` on `MissingParentMessage`) although the parent arrives
+  later — a second answer to "was this erased" next to `target_erased` (D-443). Smallest fix: one
+  `perms::missing_target`, and `read_only` answering `unknown_parent` for a missing parent that is
+  not `target_erased`; the device side already handles it through `ParentState`.
+- **The fan-out cost (I-D3d).** See "Notification fan-out: the identity_cache gap" above. The
+  ACCESS.md tables are one of the two ways to close it (the other is `identity_cache`).
+- **Copies of chain visibility (I-D3e).** (a) SQL `ancestry::visible_channel_sql` — batched digest
+  pages, REST reads and the notification delivery recheck; (b) Rust `ancestry::chain_admits` — sync
+  per op and fan-out, which share `visibility::op_recipients`; (c) `visibility::channel_accessible`
+  / `message_accessible` — related-write checks; (d) `search_view::CurrentView::channel_visible`.
+  `tests/fanout_agreement.rs` pins (a) against (b), whole and windowed. ACCESS.md slice 1 merges
+  them into one.

@@ -482,6 +482,9 @@ already bounds the wait; a creating op it rejected or dismissed from *Sync issue
 goes to *Sync issues* at once; a creating op it has confirmed that the server no longer knows (it
 was erased) — the same; a parent it has never had — the dependent waits at most 5 answers or
 5 minutes (`UNKNOWN_PARENT_MAX_RETRIES`, `UNKNOWN_PARENT_MAX_HOLD_MS`), then goes to *Sync issues*.
+This holds only for ops the server answers with `unknown_parent`: today `message.edit` and poll
+vote, close and nudge. A reaction, a pin or a new thread on a message the server has not accepted
+yet is refused for good (`forbidden`) — a known gap, PROGRESS.md I-D3c.
 
 Local tables mirror the server's (`op` with `seq` nullable for pending ops, plus projections).
 
