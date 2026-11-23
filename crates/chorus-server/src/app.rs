@@ -172,6 +172,10 @@ pub struct Shared {
     pub(crate) spools: Arc<paged::SpoolStats>,
     /// Per-device wait after a slow-consumer close (A5, sync.rs).
     pub(crate) cooldowns: sync::Cooldowns,
+    /// Blob uploads in progress, by `(hash, account)` (blobs.rs): one request per account's upload of
+    /// a hash between its first writer phase and its last, so two requests cannot write the same part
+    /// file (D-167 finding 3; per account since D1's second review, finding 3).
+    pub(crate) open_uploads: Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 pub type AppState = Arc<Shared>;
@@ -193,6 +197,9 @@ impl Shared {
         // and what they, or a purge cut short, left on disk (data_locations: bundles, scratch)
         crate::export_job::sweep(&conn, &cfg)?;
         crate::data_locations::clear_scratch(&cfg)?;
+        // repair any orphaned blob promotion locks (and unattributed destinations) left by a crash,
+        // and finish the durable uploads it left (blobs.rs, round 6)
+        crate::blobs::recover_on_startup(&conn, &cfg)?;
         // the applied-op count `/metrics` and `/admin/health` report is maintained, not counted;
         // fill it once here for a database written before it existed
         crate::oplog::init_applied_count(&conn)?;
@@ -218,6 +225,7 @@ impl Shared {
             export_slots: Arc::new(tokio::sync::Semaphore::new(crate::export_job::SLOTS)),
             spools,
             cooldowns,
+            open_uploads: Mutex::new(std::collections::HashSet::new()),
         }))
     }
 

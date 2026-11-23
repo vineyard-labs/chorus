@@ -139,6 +139,30 @@ enum Cmd {
         #[arg(long, default_value_t = 1)]
         uses: u32,
     },
+    /// Operator powers (D-167): suspend, resume, set a file quota, or show an account.
+    Account {
+        #[command(subcommand)]
+        action: AccountCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum AccountCmd {
+    /// Read and export only; nothing is deleted, and every write is refused until `resume`.
+    Suspend {
+        /// The account id (or its handle, with or without @).
+        account: String,
+        /// Why: kept with the suspension and shown in `account show`.
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Let the account write again (idempotent).
+    Resume { account: String },
+    /// Set the account's stored-file quota in MiB, or `none` to go back to the config default;
+    /// `0` means no limit for this account. Files already stored are untouched.
+    Quota { account: String, value: String },
+    /// What is recorded about the account: suspension, quota, file use and the operator log.
+    Show { account: String },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -229,6 +253,28 @@ fn main() -> anyhow::Result<()> {
             println!("integrity: {ok}\nschema version: {}\nops: {ops}", db::schema_version(&conn)?);
             if chorus_server::reconcile::open(&conn, chorus_server::now_ms())? {
                 println!("restore window: open (see chorus-server reconcile-status)");
+            }
+            // D-167: the same disk alarm /metrics and /admin/health carry; an alarm fails `check`,
+            // so a nightly check on the server notices a filling disk.
+            let report = chorus_server::disk::report(&cfg);
+            let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+            println!("disk alarm: below {:.1} GiB", gib(report.threshold_bytes));
+            let mut alarmed = false;
+            for (name, volume) in report.volumes() {
+                match volume.free_bytes {
+                    Some(free) => {
+                        let on = volume.alarm == Some(true);
+                        alarmed |= on;
+                        println!("  {name}: {:.1} GiB free{}", gib(free), if on { " (ALARM)" } else { "" });
+                    }
+                    None => println!("  {name}: free space not reported on this platform"),
+                }
+            }
+            if alarmed {
+                anyhow::bail!(
+                    "disk alarm: a volume is below {:.1} GiB free (D-167; `[server] disk_alarm_gb`)",
+                    gib(report.threshold_bytes)
+                );
             }
         }
         Cmd::ReconcileStatus => {
@@ -415,10 +461,26 @@ fn main() -> anyhow::Result<()> {
             if kind == InviteKind::Device && account.is_none() {
                 anyhow::bail!("--account is required for device invites");
             }
+            // D-167 (G5): a suspended account enrolls no new device (its existing devices still
+            // sign in and read). The operator is told plainly; the API's answer stays an
+            // indistinguishable invalid code.
+            let mut invite_account = account.clone();
+            if kind == InviteKind::Device {
+                let given = account.as_deref().unwrap_or_default();
+                let (id, _) = chorus_server::accounts::resolve(&conn, given)?;
+                anyhow::ensure!(
+                    !chorus_server::accounts::suspended(&conn, &id)?,
+                    "{id} is suspended: its devices can sign in and read, but no new device may be enrolled \
+                     until it is resumed"
+                );
+                // Store the id, not what the operator typed: they may know the handle, but the
+                // invite's account (and the link's, D-153) has to name the account itself.
+                invite_account = Some(id);
+            }
             let code = auth::create_invite(
                 &conn,
                 kind,
-                account.as_deref(),
+                invite_account.as_deref(),
                 "cli",
                 days * 24 * 3_600_000,
                 uses,
@@ -428,6 +490,91 @@ fn main() -> anyhow::Result<()> {
             if let Some(lan) = chorus_server::tls::home_invite(&cfg, &code) {
                 println!("on the home wifi (phones): {lan}");
             }
+        }
+        Cmd::Account { action } => account_command(&cfg, action)?,
+    }
+    Ok(())
+}
+
+/// `chorus-server account …` (D-167). Resolves a handle or an id, refuses an admin account (the
+/// operator would shut themselves out of the server's own administration), and prints what changed.
+fn account_command(cfg: &Config, action: AccountCmd) -> anyhow::Result<()> {
+    use chorus_server::accounts;
+    let conn = chorus_server::open_and_migrate(cfg)?;
+    let now = chorus_server::now_ms();
+    let resolve = |given: &str| accounts::resolve(&conn, given);
+    match action {
+        AccountCmd::Suspend { account, reason } => {
+            let (id, admin) = resolve(&account)?;
+            anyhow::ensure!(
+                !admin,
+                "{id} is an admin account: suspending it would shut the operator out of the server"
+            );
+            let changed = accounts::suspend(&conn, &id, &reason, now)?;
+            if changed {
+                tracing::info!(account = %id, %reason, "account suspended (D-167: read and export only)");
+                println!("{id}: suspended{}", if reason.is_empty() { String::new() } else { format!(" ({reason})") });
+            } else {
+                println!("{id}: already suspended");
+            }
+        }
+        AccountCmd::Resume { account } => {
+            let (id, _) = resolve(&account)?;
+            if accounts::resume(&conn, &id, now)? {
+                tracing::info!(account = %id, "account resumed");
+                println!("{id}: resumed");
+            } else {
+                println!("{id}: not suspended");
+            }
+        }
+        AccountCmd::Quota { account, value } => {
+            let (id, _) = resolve(&account)?;
+            let quota = match value.to_lowercase().as_str() {
+                "none" | "default" => None,
+                other => {
+                    let mb: u64 = other
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("quota is MiB (whole number, 0 = no limit) or `none`"))?;
+                    Some(mb.saturating_mul(1024 * 1024))
+                }
+            };
+            accounts::set_quota(&conn, &id, quota, now)?;
+            let effective = accounts::quota_bytes(&conn, cfg, &id)?;
+            println!("{id}: quota {}", if effective == 0 { "none".to_string() } else { format!("{effective} bytes") });
+        }
+        AccountCmd::Show { account } => {
+            let (id, admin) = resolve(&account)?;
+            let status = accounts::status(&conn, &id)?.unwrap_or(accounts::Status {
+                suspended_at: None,
+                reason: String::new(),
+                quota_bytes: None,
+            });
+            let (used, files) = accounts::usage(&conn, &id)?;
+            let effective = accounts::quota_bytes(&conn, cfg, &id)?;
+            let source = match status.quota_bytes {
+                Some(0) => "override:none",
+                Some(_) => "override",
+                None => "config",
+            };
+            let recent: Vec<serde_json::Value> = accounts::records(&conn, &id, 10)?
+                .into_iter()
+                .map(|r| serde_json::json!({"at": r.at, "action": r.action, "detail": r.detail}))
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "account": id,
+                    "admin": admin,
+                    "suspended": status.suspended_at.is_some(),
+                    "suspended_at": status.suspended_at,
+                    "suspend_reason": status.reason,
+                    "quota_bytes": effective,
+                    "quota_source": source,
+                    "used_bytes": used,
+                    "files": files,
+                    "operator_log": recent,
+                }))?
+            );
         }
     }
     Ok(())

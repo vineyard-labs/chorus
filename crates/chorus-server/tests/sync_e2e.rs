@@ -12,7 +12,7 @@ use chorus_core::model;
 use chorus_core::op::Op;
 use chorus_core::sync::{ClientEngine, ClientStore, ClockReading, Frame, MemStore};
 use chorus_core::time::TimeSource;
-use chorus_server::{app, auth, config::Config, db};
+use chorus_server::{accounts, app, auth, config::Config, db};
 use futures_util::{SinkExt, StreamExt};
 use p256::pkcs8::EncodePublicKey;
 use serde_json::{Value, json};
@@ -1703,6 +1703,49 @@ async fn next_frame(ws: &mut Ws) -> Option<Frame> {
     }
 }
 
+/// A raw sync socket signed in with `token`, and the Welcome it answered.
+async fn signed_socket_welcome(s: &Server, token: &str, device: &str) -> (Ws, Frame) {
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/api/v1/sync", s.base)).await.unwrap();
+    let clock = ClockReading { wall: chorus_server::now_ms(), mono: None, boot_id: None };
+    let hello = ClientEngine::new(device).on_connect(&mut MemStore::default(), clock, token);
+    ws.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await.unwrap();
+    loop {
+        match next_frame(&mut ws).await {
+            Some(frame @ Frame::Welcome { .. }) => return (ws, frame),
+            Some(Frame::Error { message, .. }) => panic!("hello refused: {message}"),
+            Some(_) => {}
+            None => panic!("closed before welcome"),
+        }
+    }
+}
+
+/// D-167: a suspended account's socket is told it may not write (`welcome.read_only`), after it has
+/// authenticated; a normal account's welcome carries nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_welcome_says_when_the_account_may_not_write() {
+    let s = start_with(Config::default()).await;
+    let a = enrol(&s, auth::InviteKind::System, None, 1, "stars").await;
+    let token = a["session"].as_str().unwrap().to_string();
+    let device = a["device_id"].as_str().unwrap().to_string();
+    let account = a["account_id"].as_str().unwrap().to_string();
+    let (first, welcome) = signed_socket_welcome(&s, &token, &device).await;
+    match welcome {
+        Frame::Welcome { read_only, .. } => assert!(read_only.is_none(), "a normal account writes: {read_only:?}"),
+        other => panic!("not a welcome: {other:?}"),
+    }
+    drop(first);
+    {
+        let conn = s.state.db.write(chorus_server::metrics::Class::Notifier);
+        accounts::suspend(&conn, &account, "test", chorus_server::now_ms()).unwrap();
+    }
+    let (_second, welcome) = signed_socket_welcome(&s, &token, &device).await;
+    match welcome {
+        Frame::Welcome { read_only, .. } => assert_eq!(read_only.as_deref(), Some("suspended")),
+        other => panic!("not a welcome: {other:?}"),
+    }
+    s.state.shutdown();
+}
+
 /// Is the socket still served? (A ping gets its pong.)
 async fn answers(ws: &mut Ws) -> bool {
     let ping =
@@ -2851,9 +2894,11 @@ async fn a_dependent_of_a_held_op_is_held_in_the_same_batch() {
         &new_id(5, [213; 10]),
         json!({"name": "Unrelated"}),
     );
-    let batch = device.engine.pump(&device.store);
-    assert_eq!(batch.len(), 1, "the three ops travel in one batch");
-    device.send(batch).await;
+    // An installed client sends a dependent in the same batch as the op that creates what it names;
+    // this build's engine deliberately never does (6b4e1be3, P-3), so the batch is built by hand.
+    // The server's in-batch hold is what is under test here, not the client's ordering.
+    let ops: Vec<Op> = [&held_file, &held_message, &unrelated].iter().map(|id| device.store.ops[*id].clone()).collect();
+    device.send(vec![Frame::Push { batch: "installed-client".into(), ops, restore: false }]).await;
     let ack = next_ack(&mut device).await;
     let results = match &ack {
         Frame::Ack { results, .. } => results.clone(),
@@ -2884,17 +2929,22 @@ async fn a_dependent_of_a_held_op_is_held_in_the_same_batch() {
     assert!(upload(device.token.clone(), hash.clone()).await.is_success(), "the device proves it holds the file");
     device.engine.now = chorus_server::now_ms() + 31_000;
     let again = device.engine.pump(&device.store);
-    if !again.is_empty() {
-        device.send(again).await;
+    device.send(again).await;
+    // This build's engine sends the attachment first and the message after its ack (it never batches
+    // a dependent with its creator), so wait for a result for each rather than for one batch.
+    let mut answered: Vec<(String, Option<i64>)> = Vec::new();
+    while answered.len() < 2 {
+        if let Frame::Ack { results, .. } = next_ack(&mut device).await {
+            for r in results {
+                if r.id == held_file || r.id == held_message {
+                    answered.push((r.id, r.seq));
+                }
+            }
+        }
     }
-    let ack = next_ack(&mut device).await;
-    let results = match &ack {
-        Frame::Ack { results, .. } => results.clone(),
-        _ => unreachable!(),
-    };
     for id in [&held_file, &held_message] {
-        let result = results.iter().find(|r| &r.id == id).expect("sent again");
-        assert!(result.seq.is_some(), "{id} is stored after the hold: {result:?}");
+        let seq = answered.iter().find(|(i, _)| i == id).map(|(_, s)| *s).expect("sent again");
+        assert!(seq.is_some(), "{id} is stored after the hold");
     }
     {
         let conn = s.state.db.read(chorus_server::metrics::Class::Other);
@@ -2951,6 +3001,369 @@ async fn typing_uses_only_the_socket_and_disconnect_cleans_it_up() {
         before
     );
     desk.disconnect();
+    s.state.shutdown();
+}
+
+// ─── D-167: a suspended account keeps every offline write ──────────────────────────────────────
+
+fn suspend(s: &Server, account: &str) {
+    let conn = s.state.db.write(chorus_server::metrics::Class::Notifier);
+    chorus_server::accounts::suspend(&conn, account, "test", chorus_server::now_ms()).unwrap();
+}
+
+fn resume(s: &Server, account: &str) {
+    let conn = s.state.db.write(chorus_server::metrics::Class::Notifier);
+    chorus_server::accounts::resume(&conn, account, chorus_server::now_ms()).unwrap();
+}
+
+/// The refusal a client sees is the D-076 "held" ack: the op is not rejected, so an unmodified
+/// client keeps it and sends it again later. A pull still works: the device reads as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suspended_device_is_told_its_push_is_held_but_can_still_pull() {
+    let s = start().await;
+    let a = enrol(&s, auth::InviteKind::System, None, 1, "stars").await;
+    let account = a["account_id"].as_str().unwrap().to_string();
+    let account_scope = format!("account:{account}");
+    let token = a["session"].as_str().unwrap().to_string();
+    let device = a["device_id"].as_str().unwrap().to_string();
+    suspend(&s, &account);
+
+    let mut ws = signed_socket(&s, &token, &device).await;
+    let now = chorus_server::now_ms();
+    let op = Op {
+        id: new_id(now as u64, rand::random()),
+        kind: "pref.set".into(),
+        v: 1,
+        scope: account_scope.clone(),
+        entity_id: Some(account.clone()),
+        hlc: HlcClock::new(9).tick(now as u64),
+        device_at: now,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload: json!({"device": "", "key": "suspended.test", "value": true}),
+        seq: None,
+        account_id: None,
+        device_id: None,
+        occurred_at: None,
+        received_at: None,
+    };
+    let id = op.id.clone();
+    let push = Frame::Push { batch: "b1".into(), ops: vec![op], restore: false };
+    ws.send(Message::Text(serde_json::to_string(&push).unwrap().into())).await.unwrap();
+    let ack = loop {
+        match next_frame(&mut ws).await {
+            Some(Frame::Ack { results, .. }) => break results,
+            Some(Frame::Error { message, .. }) => panic!("socket error: {message}"),
+            Some(_) => {}
+            None => panic!("closed before the ack"),
+        }
+    };
+    assert_eq!(ack.len(), 1);
+    assert_eq!(ack[0].id, id);
+    assert!(ack[0].seq.is_none(), "a held op is not stored");
+    let error = ack[0].error.as_ref().expect("the push is refused");
+    assert_eq!(error.code, "suspended");
+    assert!(error.retry, "the client keeps the op");
+    assert_eq!(error.retry_after_ms, Some(chorus_server::accounts::SUSPENDED_RETRY_MS), "held, not a spin");
+
+    // reading is untouched: a pull answers for the account's own scope
+    ws.send(Message::Text(serde_json::to_string(&Frame::Pull { scope: account_scope, after: 0 }).unwrap().into()))
+        .await
+        .unwrap();
+    loop {
+        match next_frame(&mut ws).await {
+            Some(Frame::Caught { .. }) => break,
+            Some(Frame::Error { message, .. }) => panic!("pull refused: {message}"),
+            Some(_) => {}
+            None => panic!("closed during the pull"),
+        }
+    }
+    let stored: i64 = s
+        .state
+        .db
+        .read(chorus_server::metrics::Class::Other)
+        .query_row("SELECT count(*) FROM op WHERE id = ?1", [&id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, 0, "nothing was written for a suspended account");
+}
+
+/// The whole point of D-167: a device that wrote while offline keeps those ops across a
+/// suspension, does not lose them to a `retry: false` rejection, and syncs them after a resume.
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_writes_survive_a_suspension_and_sync_after_resume() {
+    let s = start().await;
+    let a = enrol(&s, auth::InviteKind::System, None, 1, "stars").await;
+    let account = a["account_id"].as_str().unwrap().to_string();
+    let device_id = a["device_id"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&a, 1);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let scope = phone.scope("account:");
+    phone.disconnect();
+
+    // offline, the device writes
+    let member = new_id(chorus_server::now_ms() as u64, [77; 10]);
+    let written = phone.create("member.create", &scope, &member, json!({"name": "Kai"})).await;
+
+    // the account is suspended while the device is away, then the device comes back
+    suspend(&s, &account);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "a refused write must not be rejected: {:?}", phone.store.rejected);
+    assert!(
+        phone.store.ops.contains_key(&written) && phone.store.ops[&written].seq.is_none(),
+        "the op is still pending on the device"
+    );
+    phone.disconnect();
+
+    // resumed, and the app restarted (a new engine over the same store: the hold is in memory)
+    resume(&s, &account);
+    phone.engine = ClientEngine::new(&device_id);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty());
+    assert!(phone.store.ops[&written].seq.is_some(), "the offline write synced after the resume");
+    let stored: i64 = s
+        .state
+        .db
+        .read(chorus_server::metrics::Class::Other)
+        .query_row("SELECT count(*) FROM op WHERE id = ?1", [&written], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, 1, "the op is in the server's log");
+}
+
+/// D-167 finding 6, with the real client engine and no restart: the order in which a held op and a
+/// dependent one are answered around a resume must not lose either. A non-owner member writes a
+/// message offline; the account is suspended, the device comes back and the send is held; the
+/// operator resumes; the person reacts to that message, which is still held on the device. The
+/// reaction reaches the server before its parent and is held there too (`unknown_parent`) instead
+/// of being rejected for good — the old answer made the client drop it from its outbox, and the
+/// change was gone even though the message arrived thirty seconds later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_between_a_held_op_and_a_new_one_loses_neither() {
+    let s = start().await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 161, "stars").await;
+    let friend = enrol(&s, auth::InviteKind::Person, None, 162, "alex").await;
+    let friend_id = friend["account_id"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&friend, 162);
+    let mut owner = Device::new(&sys, 161);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    owner.connect(&s).await;
+    owner.drain(Q).await;
+    let http = reqwest::Client::new();
+    let url = |p: &str| format!("http://{}/api/v1{p}", s.base);
+    let tok = |e: &Value| e["session"].as_str().unwrap().to_string();
+    let acct = phone.scope("account:");
+    let owner_acct = owner.scope("account:");
+    // a shared space needs the two accounts connected first (spaces.rs check_invitees)
+    let f: Value = http
+        .post(url("/follows"))
+        .bearer_auth(tok(&friend))
+        .json(&json!({"target": "stars"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    owner.drain(Q).await;
+    owner.create("follow.accept", &owner_acct, f["id"].as_str().unwrap(), json!({})).await;
+    owner.drain(Q).await;
+    phone.drain(Q).await;
+    let club_res = http
+        .post(url("/spaces"))
+        .bearer_auth(tok(&sys))
+        .json(&json!({"kind": "shared", "name": "Club", "accounts": [friend_id]}))
+        .send()
+        .await
+        .unwrap();
+    let status = club_res.status();
+    let club: Value = club_res.json().await.unwrap();
+    assert!(club["id"].is_string(), "space creation: {status} {club}");
+    let scope = format!("space:{}", club["id"].as_str().unwrap());
+    let channel: String = {
+        let c = s.state.db.lock().unwrap();
+        c.query_row(
+            "SELECT id FROM channel WHERE space_id = ?1 AND kind = 'text'",
+            [&club["id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    phone.drain(Q).await;
+    owner.drain(Q).await;
+    let kai = new_id(5, [161; 10]);
+    phone.create("member.create", &acct, &kai, json!({"name": "Kai"})).await;
+    phone.drain(Q).await;
+    owner.drain(Q).await;
+
+    // a day offline: the message is written, and the account is suspended meanwhile
+    phone.disconnect();
+    let msg = new_id(6, [162; 10]);
+    let written = phone.queue(
+        "message.send",
+        &scope,
+        &msg,
+        json!({"channel_id": channel, "authors": [kai], "text": "hello", "entities": []}),
+    );
+    suspend(&s, &friend_id);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "a held write is not rejected: {:?}", phone.store.rejected);
+    assert!(phone.store.ops[&written].seq.is_none(), "the send is held, not stored");
+
+    // resumed: the user reacts to the message that is still held on the device
+    resume(&s, &friend_id);
+    let reaction = phone.queue(
+        "reaction.add",
+        &scope,
+        &msg,
+        json!({"target_type": "message", "target_id": msg, "emoji": "💜", "member_id": kai}),
+    );
+    phone.flush().await;
+    phone.drain(Q).await;
+    assert!(
+        phone.store.rejected.is_empty(),
+        "the reaction waits for its message instead of being rejected: {:?}",
+        phone.store.rejected
+    );
+    assert!(phone.store.ops[&reaction].seq.is_none(), "held by the server, still pending");
+
+    // the hold is thirty seconds; when it is over both go out again, the message first
+    phone.engine.now += 31_000;
+    phone.flush().await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "nothing was lost: {:?}", phone.store.rejected);
+    assert!(phone.store.ops[&written].seq.is_some(), "the offline send synced");
+    assert!(phone.store.ops[&reaction].seq.is_some(), "the reaction synced after its message");
+    let stored: i64 = s
+        .state
+        .db
+        .read(chorus_server::metrics::Class::Other)
+        .query_row("SELECT count(*) FROM op WHERE id IN (?1, ?2)", [&written, &reaction], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, 2, "both are in the server's log");
+    owner.disconnect();
+    phone.disconnect();
+    s.state.shutdown();
+}
+
+/// P-3 of the review of `c02ea715` (D-167 finding 6), against the real server: a message and a
+/// reaction to it, written together offline, sent into a slow-mode channel by someone who is not
+/// the channel's manager. The server answers the send `slow_mode` (`later`) without storing it; if
+/// the reaction rode in the same batch it would be judged against a log without its message and
+/// refused for good, which is what happened on `c02ea715`. The client sends the send alone, holds
+/// the reaction, and both land once the wait is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_and_its_reaction_do_not_ride_in_one_batch() {
+    let s = start().await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 171, "batches").await;
+    let friend = enrol(&s, auth::InviteKind::Person, None, 172, "robin").await;
+    let friend_id = friend["account_id"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&friend, 172);
+    let mut owner = Device::new(&sys, 171);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    owner.connect(&s).await;
+    owner.drain(Q).await;
+    let http = reqwest::Client::new();
+    let url = |p: &str| format!("http://{}/api/v1{p}", s.base);
+    let tok = |e: &Value| e["session"].as_str().unwrap().to_string();
+    let acct = phone.scope("account:");
+    let owner_acct = owner.scope("account:");
+    // a shared space: the two accounts must be connected first (spaces.rs check_invitees)
+    let f: Value = http
+        .post(url("/follows"))
+        .bearer_auth(tok(&friend))
+        .json(&json!({"target": "batches"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    owner.drain(Q).await;
+    owner.create("follow.accept", &owner_acct, f["id"].as_str().unwrap(), json!({})).await;
+    owner.drain(Q).await;
+    phone.drain(Q).await;
+    let club: Value = http
+        .post(url("/spaces"))
+        .bearer_auth(tok(&sys))
+        .json(&json!({"kind": "shared", "name": "Club", "accounts": [friend_id]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let scope = format!("space:{}", club["id"].as_str().unwrap());
+    let channel: String = {
+        let c = s.state.db.lock().unwrap();
+        c.query_row(
+            "SELECT id FROM channel WHERE space_id = ?1 AND kind = 'text'",
+            [&club["id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    phone.drain(Q).await;
+    owner.drain(Q).await;
+    let kai = new_id(5, [172; 10]);
+    phone.create("member.create", &acct, &kai, json!({"name": "Robin"})).await;
+    phone.drain(Q).await;
+    owner.drain(Q).await;
+    // one message a minute here (the owner may manage it, so only the friend waits)
+    owner.create("channel.set", &scope, &channel, json!({"settings": {"slow_mode_s": 1}})).await;
+    owner.drain(Q).await;
+    phone.drain(Q).await;
+    let first = new_id(6, [175; 10]);
+    phone
+        .create(
+            "message.send",
+            &scope,
+            &first,
+            json!({"channel_id": channel, "authors": [kai], "text": "one", "entities": []}),
+        )
+        .await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "{:?}", phone.store.rejected);
+
+    // offline, the second message and a reaction to it
+    phone.disconnect();
+    let msg = new_id(7, [176; 10]);
+    let sent = phone.queue(
+        "message.send",
+        &scope,
+        &msg,
+        json!({"channel_id": channel, "authors": [kai], "text": "two", "entities": []}),
+    );
+    let react = phone.queue(
+        "reaction.add",
+        &scope,
+        &msg,
+        json!({"target_type": "message", "target_id": msg, "emoji": "💜", "member_id": kai}),
+    );
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "the reaction waits for its message: {:?}", phone.store.rejected);
+    assert!(phone.store.ops[&sent].seq.is_none(), "the send is held by slow mode, not stored");
+
+    // the wait is a second here: past it (on the server's clock and the device's), the send
+    // goes, then the reaction
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    phone.engine.now += 2_000;
+    phone.flush().await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "nothing was lost: {:?}", phone.store.rejected);
+    assert!(phone.store.ops[&sent].seq.is_some(), "the send synced");
+    assert!(phone.store.ops[&react].seq.is_some(), "the reaction synced after its message");
+    phone.disconnect();
+    owner.disconnect();
     s.state.shutdown();
 }
 

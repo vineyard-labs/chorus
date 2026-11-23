@@ -292,6 +292,54 @@ pub const TABLES: &[Table] = &[
         export: None,
     },
     Table {
+        name: "blob_upload",
+        content: &["hash"],
+        plain: &[("account_id", ACCOUNT_ID), ("mime", "a media type"), ("state", "the upload's step")],
+        // An unfinished upload is the account's: its rows, its reservation and its part files go
+        // with it. The files are inventoried from these rows before they are erased
+        // (`blobs::upload_inventory`) and removed after the commit.
+        erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM blob_upload WHERE account_id = ?1" }]),
+        export: None,
+    },
+    Table {
+        name: "blob_promotion",
+        content: &["hash"],
+        plain: &[("account_id", ACCOUNT_ID), ("mime", "a media type")],
+        erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM blob_promotion WHERE account_id = ?1" }]),
+        export: None,
+    },
+    Table {
+        name: "blob_cleanup",
+        content: &["hash", "name"],
+        plain: &[("account_id", ACCOUNT_ID)],
+        // A part file whose unlink failed, kept for the expiry sweep. A purge records the purged
+        // account's parts here in its own transaction and removes them after it (a file that will
+        // not unlink yet stays for the sweep) - deleting these rows would leak the file.
+        erase: Erase::Elsewhere("purge::run records and removes the target's parts; a stuck one is the sweep's"),
+        export: None,
+    },
+    Table {
+        name: "account_operator",
+        content: &["suspend_reason"],
+        plain: &[
+            ("account_id", ACCOUNT_ID),
+            ("suspended_at", "when the account was suspended"),
+            ("quota_bytes", "a file quota"),
+            ("quota_set_at", "when the quota was written"),
+        ],
+        erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM account_operator WHERE account_id = ?1" }]),
+        export: None,
+    },
+    Table {
+        name: "operator_log",
+        content: &["detail"],
+        plain: &[("account_id", ACCOUNT_ID), ("action", "the operator action's name")],
+        // What the operator did to the account, with the reason: it names the account and the
+        // reason may name what was purged, so it goes with the account.
+        erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM operator_log WHERE account_id = ?1" }]),
+        export: None,
+    },
+    Table {
         name: "device",
         content: &["name", "push_endpoint", "push_p256dh", "push_auth"],
         plain: &[
@@ -411,6 +459,9 @@ fn export_work(cfg: &Config) -> PathBuf {
 fn purge_log(cfg: &Config) -> PathBuf {
     cfg.server.data_dir.join("purge.log")
 }
+fn upload_lock(cfg: &Config) -> PathBuf {
+    cfg.server.data_dir.join(crate::blobs::UploadPurgeGuard::FILE)
+}
 fn tls(cfg: &Config) -> PathBuf {
     cfg.server.data_dir.join("tls")
 }
@@ -464,6 +515,13 @@ pub const FILES: &[Location] = &[
         shape: Shape::Tree,
         erase: FileErase::Scratch,
         backup: InBackup::No("working copies of an export being made"),
+    },
+    Location {
+        name: "upload/purge lock",
+        path: Some(upload_lock),
+        shape: Shape::File(&[]),
+        erase: FileErase::NoContent("an empty cross-process lock; uploads share it, an account purge holds it"),
+        backup: InBackup::No("made again on start"),
     },
     Location {
         name: "purge log",

@@ -77,23 +77,71 @@ fn blobs_of(conn: &Connection, ids: &[String]) -> anyhow::Result<BTreeSet<String
     Ok(out)
 }
 
-/// Delete a blob's row and file when no attachment, avatar, emoji or banner still uses it.
-fn drop_unused_blob(cfg: &Config, conn: &Connection, hash: &str) -> anyhow::Result<bool> {
-    let used: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM attachment WHERE blob_hash = ?1 OR thumb_blob_hash = ?1)
-             OR EXISTS (SELECT 1 FROM op WHERE payload <> ?2 AND instr(payload, ?1) > 0)",
+/// Who still needs the bytes behind `hash`, other than the account whose purge is running: the ONE
+/// answer to "may this stored file go" (D-443; round 6, Hydrogen 5 and the mirror finding, D-456).
+///
+/// 1. **Content.** A live op (payload not a tombstone) names the hash. Attachments, avatars, emoji
+///    and banners are all caused by such an op, and this runs before the projection rebuild, so the
+///    log - not a projection describing the purged content - is the authority.
+/// 2. **Accounts.** An account other than the purge target still claims the bytes: it uploaded the
+///    stored file, it proved it holds them, its upload is in progress, or its rename owns the
+///    destination. Purging one account never deletes another live account's file, whether the
+///    surviving account uploaded it and has not named it yet, or only proved it holds it.
+fn still_needed(conn: &Connection, hash: &str, purge_account: Option<&str>) -> rusqlite::Result<bool> {
+    let content: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM op WHERE payload <> ?2 AND instr(payload, ?1) > 0)",
         params![hash, PURGED],
         |r| r.get(0),
     )?;
-    if used {
+    if content {
+        return Ok(true);
+    }
+    let Some(except) = purge_account else { return Ok(false) };
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM blob b WHERE b.hash = ?1 AND b.uploaded_by <> ?2
+                          AND EXISTS (SELECT 1 FROM account a WHERE a.id = b.uploaded_by))
+             OR EXISTS (SELECT 1 FROM blob_holder h WHERE h.hash = ?1 AND h.account_id <> ?2 AND h.is_complete
+                          AND EXISTS (SELECT 1 FROM account a WHERE a.id = h.account_id))
+             OR EXISTS (SELECT 1 FROM blob_upload u WHERE u.hash = ?1 AND u.account_id <> ?2)
+             OR EXISTS (SELECT 1 FROM blob_promotion p WHERE p.hash = ?1 AND p.account_id <> ?2)",
+        params![hash, except],
+        |r| r.get(0),
+    )
+}
+
+/// Delete a blob's row and file when nothing still needs it ([`still_needed`], the one rule).
+fn drop_unused_blob(cfg: &Config, conn: &Connection, hash: &str, purge_account: Option<&str>) -> anyhow::Result<bool> {
+    if still_needed(conn, hash, purge_account)? {
         return Ok(false);
     }
-    conn.execute("DELETE FROM blob WHERE hash = ?1", [hash])?;
-    conn.execute("DELETE FROM blob_holder WHERE hash = ?1", [hash])?;
-    if crate::blobs::valid_hash(hash) {
-        let path = crate::blobs::sharded(&cfg.blob_dir(), hash);
-        if path.exists() {
-            std::fs::remove_file(path)?;
+    let path = crate::blobs::valid_hash(hash).then(|| crate::blobs::sharded(&cfg.blob_dir(), hash));
+    {
+        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(p) = &path {
+            crate::blobs::remember_cleanup(&tx, hash, "_purge", p)?;
+        }
+        tx.execute("DELETE FROM blob WHERE hash = ?1", [hash])?;
+        match purge_account {
+            // Only the purged account's own proof goes with it; a surviving account's claim is a
+            // reason the file was kept above.
+            Some(account) => {
+                tx.execute("DELETE FROM blob_holder WHERE hash = ?1 AND account_id = ?2", params![hash, account])?;
+            }
+            None => {
+                tx.execute("DELETE FROM blob_holder WHERE hash = ?1", [hash])?;
+            }
+        }
+        tx.commit()?;
+    }
+    if let Some(p) = &path {
+        match std::fs::remove_file(p) {
+            Ok(()) => crate::blobs::cleanup_done(conn, hash, "_purge", p)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::blobs::cleanup_done(conn, hash, "_purge", p)?,
+            Err(e) => tracing::warn!(
+                blob = %hash,
+                error = %e,
+                "purge: an unused blob file cannot be removed yet; the expiry sweep retries it"
+            ),
         }
     }
     Ok(true)
@@ -130,9 +178,17 @@ impl Target {
 /// Rewrite the target's ops as purged, erase it from every store [`crate::data_locations`]
 /// declares and rebuild every projection, all in one transaction (D-457): until it commits
 /// every reader sees the target as it was, after it nobody does, and a failure changes nothing.
-/// Then: export bundles and scratch copies of the accounts that wrote it (D-458), files nothing
-/// uses any more, and the database file rewritten so no free page or WAL frame keeps a byte of
-/// it. Logged to `purge.log`. Returns the op ids.
+/// Then: export bundles and scratch copies of the accounts that wrote it (D-458), the files its
+/// uploads owned, files nothing uses any more, and the database file rewritten so no free page or
+/// WAL frame keeps a byte of it. Logged to `purge.log`. Returns the op ids.
+///
+/// An ACCOUNT purge holds the exclusive upload/purge lock from before the IMMEDIATE transaction
+/// until every file its unfinished uploads could own has been inventoried and recorded, so no
+/// in-flight upload can start, create a part file, or settle into the rows being erased (round 5 C,
+/// Astra #4/#5). The lock is released before the projection rebuild: that touches no blob file and
+/// is now inside the purge transaction (D-457), so what an upload waits on there is the database's
+/// write lock, not this one (round 6, Opus 3). Purging one op or one message touches no upload
+/// state and takes no lock at all.
 pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) -> anyhow::Result<Vec<String>> {
     check(conn, target)?;
     // a migration would first copy the whole database into a snapshot nothing rotates away:
@@ -141,11 +197,15 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
         crate::db::pending_migrations(conn)? == 0,
         "the database needs migrating first: start the server once, then purge"
     );
+    let purge_guard = match target {
+        Target::Account(_) => Some(crate::blobs::UploadPurgeGuard::exclusive(cfg)?),
+        Target::Op(_) | Target::Message(_) => None,
+    };
     let account = match target {
         Target::Account(a) => Some(a.as_str()),
         _ => None,
     };
-    let (ids, blobs, authors) = {
+    let (ids, blobs, authors, upload_files) = {
         // chosen under the write lock, so nothing arriving meanwhile is missed
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let ids = ops_for(&tx, target)?;
@@ -153,24 +213,73 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
             return Ok(ids);
         }
         let mut blobs = blobs_of(&tx, &ids)?;
+        let mut upload_files: Vec<(String, Vec<std::path::PathBuf>)> = Vec::new();
         if let Some(account) = account {
-            let mut st = tx.prepare("SELECT hash FROM blob WHERE uploaded_by = ?1")?;
-            blobs.extend(st.query_map([account], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?);
+            {
+                let mut st = tx.prepare("SELECT hash FROM blob WHERE uploaded_by = ?1")?;
+                blobs.extend(st.query_map([account], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?);
+            }
+            // Every file each unfinished upload can own, from the ONE probe every other entry
+            // point reads: its part names, and the shared destination when this account's
+            // attribution owns it and no `blob` row exists (round 6). Recorded for cleanup in the
+            // same IMMEDIATE commit that forgets the account's rows (Sol-7, R5 Group C).
+            upload_files = crate::blobs::upload_inventory(&tx, cfg, account)?;
+            for (hash, files) in &upload_files {
+                for file in files {
+                    crate::blobs::remember_cleanup(&tx, hash, account, file)?;
+                }
+            }
         }
         data_locations::select(&tx, &ids, account)?;
         crate::digests::clear(&tx)?;
         data_locations::erase_rows(&tx, target.kind(), account, PURGED)?;
         crate::db::set_meta(&tx, SCRUB, "1")?;
+        // Everything the uploads could own is recorded: uploads may go on again while the
+        // projections rebuild (round 6, Opus 3). They still wait on the transaction's write lock.
+        drop(purge_guard);
         let set: std::collections::HashSet<String> = ids.iter().cloned().collect();
         project::rebuild_within(&tx, &set, PURGED)?;
         let authors = data_locations::authors(&tx)?;
         tx.commit()?;
-        (ids, blobs, authors)
+        (ids, blobs, authors, upload_files)
     };
+    if let Some(account) = account {
+        for (hash, files) in &upload_files {
+            for file in files {
+                let is_dest = file.file_name().is_some_and(|n| n == hash.as_str());
+                if is_dest {
+                    // The shared destination is a stored file: the one "who still needs these
+                    // bytes" rule decides, never this loop (D-456).
+                    drop_unused_blob(cfg, conn, hash, Some(account))?;
+                    crate::blobs::cleanup_done(conn, hash, account, file)?;
+                    continue;
+                }
+                match std::fs::remove_file(file) {
+                    Ok(()) => crate::blobs::cleanup_done(conn, hash, account, file)?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        crate::blobs::cleanup_done(conn, hash, account, file)?
+                    }
+                    Err(e) => tracing::warn!(
+                        blob = %hash,
+                        error = %e,
+                        "purge: an upload's file cannot be removed yet; the expiry sweep retries it"
+                    ),
+                }
+            }
+        }
+    }
     data_locations::erase_files(cfg, conn, &authors)?;
     let mut files = Vec::new();
     for h in &blobs {
-        if drop_unused_blob(cfg, conn, h)? {
+        if drop_unused_blob(
+            cfg,
+            conn,
+            h,
+            match target {
+                Target::Account(account) => Some(account.as_str()),
+                Target::Op(_) | Target::Message(_) => None,
+            },
+        )? {
             files.push(h.clone());
         }
     }

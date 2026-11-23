@@ -112,10 +112,16 @@ impl Replica {
         store.ops = crate::sort::map(ops.into_iter().map(|o| (o.id.clone(), o)));
         store.dirty.clear();
         store.meta_dirty = false;
-        let clock = match hlc_last {
+        let mut clock = match hlc_last {
             Some(h) => HlcClock::resume(node, h),
             None => HlcClock::new(node),
         };
+        // A new op's HLC must be above everything this device already holds, or a merge can put a
+        // dependent before its parent (SYNC §6.1): a missing or stale `hlc_last` does not excuse the
+        // pending ops still in the store. The newest op's own clock is the best "now" to merge with.
+        if let Some(max) = store.ops.values().map(|o| o.hlc).max() {
+            clock.observe(max, max.pt);
+        }
         let mut r =
             Replica { engine: ClientEngine::new(device_id), store, clock, projector: Projector::new(), indexing: None };
         r.relist_unsent();
@@ -140,6 +146,22 @@ impl Replica {
         }
         crate::sort::ord(&mut unsent);
         self.store.local_order.extend(unsent.into_iter().map(|(_, id)| id));
+        // Show the outbox in the order the ops were made (by clock), not "whatever was listed, then
+        // the rest" - `reload_meta` appends this tab's ops after another tab's list. **Safety does
+        // not depend on this**: the engine holds a dependent behind the op that creates what it
+        // names wherever it sits (`ClientEngine::fill_batch`); the order is for the person reading
+        // the queue.
+        let mut order = std::mem::take(&mut self.store.local_order);
+        {
+            let ops = &self.store.ops;
+            order.sort_by(|a, b| match (ops.get(a), ops.get(b)) {
+                (Some(x), Some(y)) => (x.hlc, x.id.as_str()).cmp(&(y.hlc, y.id.as_str())),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            });
+        }
+        self.store.local_order = order;
         self.store.meta_dirty = true;
     }
 
@@ -166,6 +188,9 @@ impl Replica {
             {
                 continue; // the same copy, or a confirmed one going back to pending
             }
+            // the clock must be above anything this tab can see, or an op it makes next can sort
+            // before the one it just absorbed (SYNC §6.1)
+            self.clock.observe(o.hlc, o.hlc.pt);
             self.store.touched.insert(o.id.clone());
             self.store.ops.insert(o.id.clone(), o);
         }
@@ -558,6 +583,221 @@ mod tests {
         assert_eq!(r2.store.local_order, vec![o.id.clone()]);
     }
 
+    /// P-5 of the second review (D-167 finding 6): a restart merges the unsent ops the metadata did
+    /// not list into the outbox **by their clock**, so a parent is never sent after the op that
+    /// names it — the server would refuse that dependent for good. A stale tab can save metadata
+    /// that lists a newer op but not the older one another tab made (SYNC §6.1).
+    #[test]
+    fn a_restart_keeps_an_unsent_parent_before_its_dependent() {
+        use crate::sync::ClientStore as _;
+        let scope = format!("space:{}", crate::id::new_id(1, [8; 10]));
+        let (channel, msg) = (crate::id::new_id(1, [2; 10]), crate::id::new_id(1, [3; 10]));
+        let mut r = Replica::new("dev", 7);
+        let (parent, _) = r
+            .create(
+                NewOp {
+                    kind: "message.send".into(),
+                    scope: scope.clone(),
+                    entity_id: Some(msg.clone()),
+                    payload: json!({"channel_id": channel, "text": "hi", "authors": []}),
+                    member_id: None,
+                    user_time: None,
+                },
+                &now(1000),
+                [4; 10],
+            )
+            .unwrap();
+        let (dependent, _) = r
+            .create(
+                NewOp {
+                    kind: "message.edit".into(),
+                    scope: scope.clone(),
+                    entity_id: Some(msg.clone()),
+                    payload: json!({"message_id": msg, "text": "edited", "entities": []}),
+                    member_id: None,
+                    user_time: None,
+                },
+                &now(2000),
+                [5; 10],
+            )
+            .unwrap();
+        let mut meta = r.take_changes().meta.expect("metadata");
+        // what a stale tab saved: the newer op is listed, the older one is not
+        meta.local_order = vec![dependent.id.clone()];
+        meta.meta_dirty = false;
+        let r2 = Replica::restore("dev", 7, Some(meta), vec![parent.clone(), dependent.clone()], None);
+        let order: Vec<String> =
+            r2.store.pending(&std::collections::BTreeSet::new(), 10, false).iter().map(|o| o.id.clone()).collect();
+        assert_eq!(order, vec![parent.id.clone(), dependent.id.clone()], "by clock, the parent first");
+    }
+
+    /// The second review of the ordering rule (A): safety cannot depend on the outbox order. Another
+    /// tab taking over syncing (`reload_meta` appends this tab's ops after the other's list) and a
+    /// tab adopting another's ops (`adopt_local` appends) can both leave `[dependent, parent]`. The
+    /// engine holds the dependent wherever it sits, so the parent goes first and the dependent after
+    /// its ack - otherwise the server would refuse the dependent for good.
+    #[test]
+    fn a_dependent_before_its_parent_in_the_outbox_still_goes_second() {
+        let scope = format!("space:{}", crate::id::new_id(1, [8; 10]));
+        let (channel, msg) = (crate::id::new_id(1, [2; 10]), crate::id::new_id(1, [3; 10]));
+        let send = |_n: u8| NewOp {
+            kind: "message.send".into(),
+            scope: scope.clone(),
+            entity_id: Some(msg.clone()),
+            payload: json!({"channel_id": channel, "text": "hi", "authors": []}),
+            member_id: None,
+            user_time: None,
+        };
+        let pin = |_n: u8| NewOp {
+            kind: "message.pin".into(),
+            scope: scope.clone(),
+            entity_id: Some(msg.clone()),
+            payload: json!({"message_id": msg}),
+            member_id: None,
+            user_time: None,
+        };
+        let pushed = |frames: &[Frame]| -> Vec<String> {
+            frames
+                .iter()
+                .flat_map(|f| match f {
+                    Frame::Push { ops, .. } => ops.iter().map(|o| o.id.clone()).collect::<Vec<_>>(),
+                    _ => vec![],
+                })
+                .collect()
+        };
+        let batch_of = |frame: &Frame| -> (String, Vec<String>) {
+            match frame {
+                Frame::Push { batch, ops, .. } => (batch.clone(), ops.iter().map(|o| o.id.clone()).collect()),
+                other => panic!("not a push: {other:?}"),
+            }
+        };
+
+        // (A1) this tab made the parent, another tab's metadata lists only the dependent
+        let mut tab = Replica::new("dev", 9);
+        let (parent, _) = tab.create(send(1), &now(1000), [4; 10]).unwrap();
+        let (dependent, _) = tab.create(pin(2), &now(2000), [5; 10]).unwrap();
+        let mut changes = tab.take_changes();
+        let mut meta = changes.meta.take().expect("metadata");
+        meta.local_order = vec![dependent.id.clone()];
+        meta.meta_dirty = false;
+        tab.reload_meta(Some(meta), Some(changes.hlc_last), 3000);
+        assert_eq!(tab.store.local_order, vec![dependent.id.clone(), parent.id.clone()], "the order under test");
+        tab.engine.state = ClientState::Live;
+        let frames = tab.engine.pump(&tab.store);
+        assert_eq!(pushed(&frames), vec![parent.id.clone()], "the parent goes, the dependent waits");
+        let (batch, ids) = batch_of(&frames[0]);
+        let acked = tab.engine.on_frame(&mut tab.store, ack(&batch, &ids, 400));
+        let after: Vec<String> = pushed(&acked).into_iter().chain(pushed(&tab.engine.pump(&tab.store))).collect();
+        assert_eq!(after, vec![dependent.id.clone()], "and the dependent once its parent is accepted");
+
+        // (A2) a fresh tab holds the dependent, another tab's older parent is adopted after it
+        let mut fresh = Replica::new("dev", 9);
+        let (dependent, _) = fresh.create(pin(3), &now(2000), [6; 10]).unwrap();
+        fresh.engine.state = ClientState::Live;
+        let frames = fresh.adopt_local(vec![parent.clone()], 3000);
+        assert_eq!(fresh.store.local_order, vec![dependent.id.clone(), parent.id.clone()], "appended, not sorted");
+        assert_eq!(pushed(&frames), vec![parent.id.clone()], "the adopted parent goes before the dependent");
+    }
+
+    /// (B) HLC order is a clock question: a tab that absorbs an op mints its next one above it, even
+    /// in the same millisecond and with a smaller node id, so the outbox order it shows around a
+    /// merge is the order the ops were made in.
+    #[test]
+    fn a_tab_that_absorbed_an_op_mints_its_next_one_above_it() {
+        let scope = format!("space:{}", crate::id::new_id(1, [8; 10]));
+        let (channel, msg) = (crate::id::new_id(1, [2; 10]), crate::id::new_id(1, [3; 10]));
+        let mut leader = Replica::new("dev", 9);
+        let (parent, _) = leader
+            .create(
+                NewOp {
+                    kind: "message.send".into(),
+                    scope: scope.clone(),
+                    entity_id: Some(msg.clone()),
+                    payload: json!({"channel_id": channel, "text": "hi", "authors": []}),
+                    member_id: None,
+                    user_time: None,
+                },
+                &now(1000),
+                [4; 10],
+            )
+            .unwrap();
+        let mut follower = Replica::new("dev", 1);
+        follower.absorb(vec![parent.clone()], vec![]);
+        let (dependent, _) = follower
+            .create(
+                NewOp {
+                    kind: "message.pin".into(),
+                    scope: scope.clone(),
+                    entity_id: Some(msg.clone()),
+                    payload: json!({"message_id": msg}),
+                    member_id: None,
+                    user_time: None,
+                },
+                &now(1000),
+                [5; 10],
+            )
+            .unwrap();
+        assert!(dependent.hlc > parent.hlc, "absorbing must move this tab's clock above what it absorbed");
+    }
+
+    /// (B) a restore with no saved `hlc_last` still knows the clock of the ops it restored: a new op
+    /// must not sort at or below a pending one, or a merge can put a dependent first again.
+    #[test]
+    fn a_restore_without_a_saved_clock_still_mints_above_its_pending_ops() {
+        let scope = format!("space:{}", crate::id::new_id(1, [8; 10]));
+        let (channel, msg) = (crate::id::new_id(1, [2; 10]), crate::id::new_id(1, [3; 10]));
+        let mut leader = Replica::new("dev", 9);
+        let (parent, _) = leader
+            .create(
+                NewOp {
+                    kind: "message.send".into(),
+                    scope: scope.clone(),
+                    entity_id: Some(msg.clone()),
+                    payload: json!({"channel_id": channel, "text": "hi", "authors": []}),
+                    member_id: None,
+                    user_time: None,
+                },
+                &now(1000),
+                [4; 10],
+            )
+            .unwrap();
+        let mut fresh = Replica::restore("dev", 1, None, vec![parent.clone()], None);
+        let (dependent, _) = fresh
+            .create(
+                NewOp {
+                    kind: "message.pin".into(),
+                    scope: scope.clone(),
+                    entity_id: Some(msg.clone()),
+                    payload: json!({"message_id": msg}),
+                    member_id: None,
+                    user_time: None,
+                },
+                &now(1000),
+                [6; 10],
+            )
+            .unwrap();
+        assert!(dependent.hlc > parent.hlc, "the restored pending op is a clock floor");
+    }
+
+    fn ack(batch: &str, ids: &[String], from: i64) -> Frame {
+        Frame::Ack {
+            batch: batch.into(),
+            results: ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| crate::sync::AckResult {
+                    id: id.clone(),
+                    seq: Some(from + i as i64),
+                    occurred_at: Some(from + i as i64),
+                    received_at: Some(from + i as i64),
+                    account_id: None,
+                    device_id: None,
+                    error: None,
+                })
+                .collect(),
+        }
+    }
+
     /// Slow mode (D-076): an op the server wants later is held, not rejected or re-sent at once;
     /// it goes out when its time comes, and a held op can be cancelled instead.
     #[test]
@@ -837,8 +1077,9 @@ mod tests {
         // the store: both ops, and tab two's metadata (saved last), which knows only its own
         let ops: Vec<Op> = c1.ops.into_iter().chain(c2.ops).collect();
         let mut r = Replica::restore("dev", 1, c2.meta, ops, Some(c2.hlc_last));
-        // what the metadata lists keeps its place; the forgotten one comes after it
-        assert_eq!(r.store.local_order, vec![b.id.clone(), a.id.clone()], "listed again");
+        // merged by clock, not "listed first": the forgotten older op goes before the newer
+        // listed one (P-5 of the review - a parent must never be sent after its dependent)
+        assert_eq!(r.store.local_order, vec![a.id.clone(), b.id.clone()], "by clock");
         let mut server = MemServer::new("t");
         server.grant(&acct, &scope);
         server.devices.insert("dev".into(), acct.clone());

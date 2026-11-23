@@ -75,6 +75,8 @@ pub enum Outcome {
     /// The token no longer reaches an app (uninstalled, data cleared, re-registered).
     Gone,
     Failed,
+    /// No answer before the push timeout: recorded as a failure, counted as a timeout.
+    Timeout,
 }
 
 impl Fcm {
@@ -139,13 +141,17 @@ impl Fcm {
     }
 
     /// Send one encrypted record (`aes128gcm` bytes) to a registration token.
-    pub async fn send(&self, token: &str, record: &[u8]) -> Outcome {
-        let http = reqwest::Client::new();
+    pub async fn send(&self, token: &str, record: &[u8], timeout: std::time::Duration) -> Outcome {
+        // the caller's push timeout governs this request too (F2); it covers the token fetch as well
+        let http = reqwest::Client::builder().timeout(timeout).build().unwrap_or_default();
         let access = match self.access_token(&http).await {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!(error = %e, "fcm: no access token");
-                return Outcome::Failed;
+                // a token fetch that timed out is the push timing out, not a refused endpoint: it is
+                // counted as a timeout (D1 review, finding 7)
+                let timed_out = e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_timeout()));
+                return if timed_out { Outcome::Timeout } else { Outcome::Failed };
             }
         };
         let message = serde_json::json!({"message": {
@@ -171,6 +177,10 @@ impl Fcm {
                     tracing::warn!(status, body = %text.chars().take(300).collect::<String>(), "fcm: refused");
                     Outcome::Failed
                 }
+            }
+            Err(e) if e.is_timeout() => {
+                tracing::warn!(error = %e, "fcm: no answer in time");
+                Outcome::Timeout
             }
             Err(e) => {
                 tracing::warn!(error = %e, "fcm: send failed");
@@ -202,6 +212,30 @@ mod tests {
             token_uri: "https://oauth2.googleapis.com/token".into(),
         };
         (sa, public)
+    }
+
+    /// D1's second review (finding 7): the OAuth token fetch runs under the push timeout, and a
+    /// request that does not answer in time is the push timing out - counted as one - not a failure
+    /// of an endpoint that refused.
+    #[tokio::test]
+    async fn a_token_request_that_times_out_is_a_timeout() {
+        // a listener that accepts the connection and never answers it
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let held = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            loop {
+                let (s, _) = listener.accept().await.unwrap();
+                conns.push(s);
+            }
+        });
+        let (mut sa, _) = account();
+        sa.token_uri = format!("http://{addr}/token");
+        let fcm = Fcm::from_account(sa).unwrap();
+
+        let outcome = fcm.send("a-registration-token", b"record", std::time::Duration::from_millis(300)).await;
+        assert!(matches!(outcome, Outcome::Timeout), "the token fetch timed out, so the push did");
+        held.abort();
     }
 
     #[test]

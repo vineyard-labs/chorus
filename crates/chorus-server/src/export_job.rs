@@ -315,19 +315,9 @@ fn own_blobs(conn: &Connection, account: &str) -> rusqlite::Result<BTreeMap<Stri
     Ok(out)
 }
 
-/// Free bytes where `path` lives, if the platform says (Unix, through `rustix`; no safe call
-/// on Windows without a new dependency, so there a full disk just fails the job).
+/// Free bytes where `path` lives, if the platform says ([`crate::disk::free_space`]).
 pub fn free_space(path: &Path) -> Option<u64> {
-    #[cfg(unix)]
-    {
-        let s = rustix::fs::statvfs(path).ok()?;
-        Some(s.f_bavail.saturating_mul(s.f_frsize))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
+    crate::disk::free_space(path)
 }
 
 /// Hash while writing (for `ops.jsonl`'s manifest entry).

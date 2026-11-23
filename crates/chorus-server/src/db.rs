@@ -9,6 +9,11 @@ mod pool;
 pub use pool::{Db, Guard};
 
 /// Forward-only migrations, applied in order. Never edit one that has shipped; add a new one.
+///
+/// The list is COUNT-tracked: `schema_version` is how many entries this database has run, so an
+/// entry may only ever be APPENDED (round 6, Opus 6). D1's provisional five are named from `0034`
+/// on, after the integration branch's `0031_notifier_scale` and `0033_scale_indexes`: at merge they
+/// are appended after those two and renumbered from its highest number, never interleaved by number.
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001_init", include_str!("../migrations/0001_init.sql")),
     ("0002_push_keys", include_str!("../migrations/0002_push_keys.sql")),
@@ -40,6 +45,11 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0028_lww_winner_keys", include_str!("../migrations/0028_lww_winner_keys.sql")),
     ("0031_notifier_scale", include_str!("../migrations/0031_notifier_scale.sql")),
     ("0033_scale_indexes", include_str!("../migrations/0033_scale_indexes.sql")),
+    ("0034_operator_powers", include_str!("../migrations/0034_operator_powers.sql")),
+    ("0035_upload_per_account", include_str!("../migrations/0035_upload_per_account.sql")),
+    ("0036_blob_upload_sweep_index", include_str!("../migrations/0036_blob_upload_sweep_index.sql")),
+    ("0037_blob_promotion", include_str!("../migrations/0037_blob_promotion.sql")),
+    ("0038_blob_cleanup", include_str!("../migrations/0038_blob_cleanup.sql")),
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {
@@ -92,6 +102,14 @@ pub fn pending_migrations(conn: &Connection) -> anyhow::Result<usize> {
 /// database already holds data (OPS.md §5).
 pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
     let from = schema_version(conn)?;
+    // The version is a count, so a database written by a NEWER build would silently skip whatever
+    // this binary does not know (and keeps its data in a state this code cannot read). Refuse it
+    // instead of running the wrong entries against it (round 6, Opus 6).
+    anyhow::ensure!(
+        from <= MIGRATIONS.len(),
+        "this database was written by a newer build (schema version {from}, this binary knows {}): refusing to touch it",
+        MIGRATIONS.len()
+    );
     for (i, (name, sql)) in MIGRATIONS.iter().enumerate().skip(from) {
         let tx = conn.transaction()?;
         tx.execute_batch(sql).with_context(|| format!("migration {name}"))?;
@@ -110,6 +128,25 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
         tracing::info!(migration = name, "applied");
     }
     Ok(MIGRATIONS.len() - from)
+}
+
+/// Apply migrations up to and including `name`, recording the schema version as `migrate` does
+/// (tests that must start from a pre-upgrade schema).
+#[cfg(test)]
+pub(crate) fn migrate_to(conn: &mut Connection, name: &str) -> anyhow::Result<()> {
+    let upto =
+        MIGRATIONS.iter().position(|(n, _)| *n == name).ok_or_else(|| anyhow::anyhow!("no migration named {name}"))?;
+    for (i, (_, sql)) in MIGRATIONS.iter().enumerate().take(upto + 1) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.execute(
+            "INSERT INTO server_meta(key, value) VALUES ('schema_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![(i + 1).to_string()],
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 pub fn meta(conn: &Connection, key: &str) -> anyhow::Result<Option<String>> {
@@ -156,6 +193,64 @@ mod tests {
         c.execute("INSERT INTO group_membership(group_id, member_id, added_hlc) VALUES ('g','m','a')", []).unwrap();
         let present: i64 = c.query_row("SELECT is_present FROM group_membership", [], |r| r.get(0)).unwrap();
         assert_eq!(present, 1);
+    }
+
+    #[test]
+    fn a_database_from_a_newer_build_is_refused() {
+        let mut c = open_memory().unwrap();
+        migrate(&mut c).unwrap();
+        set_meta(&c, "schema_version", &(MIGRATIONS.len() + 1).to_string()).unwrap();
+        let error = migrate(&mut c).unwrap_err().to_string();
+        assert!(error.contains("newer build"), "{error}");
+        assert_eq!(schema_version(&c).unwrap(), MIGRATIONS.len() + 1, "and nothing was run against it");
+    }
+
+    /// Round 6 (Opus 6): a database built by round 5's binary has run the same 33 entries (its D1
+    /// migrations were 0029/0030/0031/0032/0034). Renumbering them to follow the integration branch
+    /// must leave such a database untouched - every object present, every upload still recoverable -
+    /// and must apply nothing to it, because the runner counts entries rather than reading names.
+    #[test]
+    fn a_round_five_database_migrates_and_keeps_its_uploads() {
+        let mut c = open_memory().unwrap();
+        migrate(&mut c).unwrap();
+        assert_eq!(schema_version(&c).unwrap(), MIGRATIONS.len());
+        c.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+        c.execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+             VALUES ('x', 'a', 10, 'image/png', 10, 5, 'verified')",
+            [],
+        )
+        .unwrap();
+        c.execute("INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES ('x','a',10,'image/png',5)", [])
+            .unwrap();
+
+        assert_eq!(migrate(&mut c).unwrap(), 0, "a round-5 database has nothing pending");
+        let state: String = c
+            .query_row("SELECT state FROM blob_upload WHERE hash = 'x' AND account_id = 'a'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "verified", "its durable upload state is still there");
+        let objects: Vec<String> = c
+            .prepare("SELECT name FROM sqlite_master WHERE type IN ('table','index') AND name IN ('blob_upload','blob_promotion','blob_cleanup','blob_upload_sweep')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(objects.len(), 4, "every D1 object is present: {objects:?}");
+    }
+
+    /// The runner counts entries, so a number may only be appended: an interleaved or duplicated
+    /// provisional number would make an older database skip a migration it never ran.
+    #[test]
+    fn migration_numbers_strictly_increase() {
+        let mut last = None;
+        for (name, _) in MIGRATIONS {
+            let number: u32 = name[..4].parse().unwrap_or_else(|_| panic!("migration {name} has no number"));
+            if let Some(previous) = last {
+                assert!(number > previous, "migration {name} does not follow {previous:04}");
+            }
+            last = Some(number);
+        }
     }
 
     #[test]

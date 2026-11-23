@@ -284,6 +284,30 @@ fn world() -> World {
         params![shared_hash, A, shared_body.len() as i64],
     );
 
+    // D1's upload state of account A: an unfinished upload with its part on disk, the promotion
+    // that attributes the rename of the shared destination, and the operator's record of the
+    // account. An account purge takes all of them, files included; an op or message purge touches
+    // none of them (D-456, the upload lock).
+    let stage_body = b"zqxapart staged bytes";
+    let stage_hash = format!("{:x}", Sha256::digest(stage_body));
+    let staged = w.cfg.blob_dir().join(&stage_hash[..2]).join(&stage_hash[2..4]);
+    fs::create_dir_all(&staged).unwrap();
+    fs::write(staged.join(format!("{stage_hash}.{A}.part")), stage_body).unwrap();
+    fs::write(staged.join(&stage_hash), b"zqxadest renamed bytes").unwrap();
+    exec(
+        &w.c,
+        "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+         VALUES (?1,?2,?3,'image/png',?3,0,'verified')",
+        params![stage_hash, A, stage_body.len() as i64],
+    );
+    exec(
+        &w.c,
+        "INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,?2,?3,'image/png',0)",
+        params![stage_hash, A, stage_body.len() as i64],
+    );
+    exec(&w.c, "INSERT INTO account_operator(account_id,suspend_reason,quota_bytes) VALUES (?1,'zqxareason',128)", [A]);
+    exec(&w.c, "INSERT INTO operator_log(at,account_id,action,detail) VALUES (0,?1,'suspend','zqxadetail')", [A]);
+
     // server rows of account A (not ops)
     exec(
         &w.c,
@@ -555,7 +579,10 @@ fn backups_and_pre_migration_snapshots_carry_no_free_pages() {
     assert!(files_with(&w.scratch().join("pre"), "zqxjunk").is_empty(), "the pre-migration snapshot copied free pages");
     let old = Connection::open(&pre[0]).unwrap();
     assert_eq!(db::schema_version(&old).unwrap(), len - 1, "it is the database from before the migration");
-    assert!(!index(&old), "with the older schema");
+    // the last migration is D1's 0038_blob_cleanup; a database without it has no such table
+    let last_table: i64 =
+        old.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'blob_cleanup'", [], |r| r.get(0)).unwrap();
+    assert_eq!(last_table, 0, "with the older schema");
 }
 
 // ─── finding 5: no reader serves purged text once purge has reported ─────────────────────────

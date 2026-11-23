@@ -1,5 +1,6 @@
 //! Chorus server: op log, projections, sync, API (docs/SYNC.md, docs/API.md).
 
+pub mod accounts;
 pub mod activity;
 pub mod api_data;
 pub mod api_fronts;
@@ -14,6 +15,7 @@ pub mod config;
 pub mod data_locations;
 pub mod db;
 pub mod digests;
+pub mod disk;
 pub mod drain;
 pub mod export_job;
 pub mod exports;
