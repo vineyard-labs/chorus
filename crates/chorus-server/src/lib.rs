@@ -11,6 +11,7 @@ pub mod auth;
 pub mod backup;
 pub mod blobs;
 pub mod config;
+pub mod data_locations;
 pub mod db;
 pub mod digests;
 pub mod drain;
@@ -90,6 +91,8 @@ pub fn open_and_migrate(cfg: &config::Config) -> anyhow::Result<Connection> {
         tracing::info!(backup = %dest.display(), "backed up before migrating");
     }
     db::migrate(&mut conn)?;
+    // a purge whose scrub didn't finish: before anything reads or copies the file (D-457)
+    purge::scrub_if_pending(&conn)?;
     fronts::backfill(&conn)?;
     if db::meta(&conn, "instance_id")?.is_none() {
         let id = chorus_core::id::new_id(now_ms() as u64, rand::random());

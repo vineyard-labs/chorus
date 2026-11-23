@@ -78,7 +78,12 @@ Rules:
   the payloads of purged ops to `{"purged":true}` and keeps their ids, so plain digests retain
   those ids. Filtered per-account digests can change when projections disappear; their cache is
   cleared with the purge. Core treats such an op as opaque (`op::is_purged`): stored, never projected, on the
-  server and on every device that receives it. Apps cannot purge (D-053).
+  server and on every device that receives it. Apps cannot purge (D-053). Everything else that
+  can hold the target's content is declared in `data_locations.rs` (D-443, D-457) and erased in
+  the same transaction; the file is then rewritten so its free pages keep nothing.
+- A new table, or a new text/blob column on a table that is not a projection, must be declared in
+  `crates/chorus-server/src/data_locations.rs` (content, or plain with a reason, and its purge
+  rule); `the_schema_holds_no_unregistered_user_content` fails until it is.
 - Unknown `kind` or newer `v` from a newer client: stored and forwarded, projection skips it
   (forward compatibility). Older `v` is upcast in `chorus-core` before projection.
 - `rejected` ops (permission/validation failure) stay in the log for debugging, are sent back to

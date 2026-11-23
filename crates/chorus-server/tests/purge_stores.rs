@@ -1,0 +1,753 @@
+//! Purge reaches every store that can hold the target's content (D-053, D-443, D-457, D-458).
+//!
+//! One world, on disk, holds content of the purge target in every kind of place the server
+//! keeps user data: the op log, projections and the search index, other accounts' notification
+//! rows, retained legacy history, server rows of the account, export bundles (finished, made by
+//! the CLI, and scratch copies), attachment files. Every piece of it carries a marker string, so
+//! "gone" can be checked by scanning the raw bytes of every file, not only by querying:
+//!
+//! - `zqxm…` belongs to the message target (M, its edit, its attachment, a reaction to it);
+//! - `zqxo…` belongs to the op target (the post.create of P, and P's legacy revision);
+//! - `zqxa…` is the rest of account A (members, devices, fronts, notifications about it);
+//! - `zqxb…` is account B's and must survive every purge of A's content.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chorus_core::hlc::Hlc;
+use chorus_core::id::new_id;
+use chorus_core::op::Op;
+use chorus_core::time::{ClockSample, TimeSource};
+use chorus_server::data_locations::{self, FileErase, TargetKind};
+use chorus_server::{api_data, backup, config::Config, db, export_job, exports, import, ingest, messages, purge};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const NOW: i64 = 1_790_000_000_000;
+const A: &str = "0192f8c2-0000-7000-8000-0000000000a1";
+const B: &str = "0192f8c2-0000-7000-8000-0000000000b2";
+const SHARED: &str = "0192f8c2-0000-7000-8000-0000000000d1";
+const HOME_A: &str = "0192f8c2-0000-7000-8000-0000000000d2";
+const GENERAL: &str = "0192f8c2-0000-7000-8000-0000000000c1";
+const NOTES: &str = "0192f8c2-0000-7000-8000-0000000000c2";
+const KAI: &str = "0192f8c2-0000-7000-8000-000000000a01";
+const JUNE: &str = "0192f8c2-0000-7000-8000-000000000b01";
+const M: &str = "0192f8c2-0000-7000-8000-000000000301";
+const KEEP: &str = "0192f8c2-0000-7000-8000-000000000302";
+const PRIVATE: &str = "0192f8c2-0000-7000-8000-000000000303";
+const FILE: &str = "0192f8c2-0000-7000-8000-000000000401";
+const P: &str = "0192f8c2-0000-7000-8000-000000000501";
+
+/// The three purge kinds, each with the marker prefixes its target's content carries.
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Op,
+    Message,
+    Account,
+}
+
+impl Kind {
+    fn gone(self) -> &'static [&'static str] {
+        match self {
+            Kind::Op => &["zqxo"],
+            Kind::Message => &["zqxm"],
+            Kind::Account => &["zqxm", "zqxo", "zqxa"],
+        }
+    }
+
+    /// Content the purge must leave alone.
+    fn kept(self) -> &'static [&'static str] {
+        match self {
+            Kind::Op => &["zqxbkeep", "zqxmtwo", "zqxamember"],
+            Kind::Message => &["zqxbkeep", "zqxopost", "zqxamember"],
+            Kind::Account => &["zqxbkeep", "zqxbmember"],
+        }
+    }
+}
+
+struct World {
+    root: PathBuf,
+    cfg: Config,
+    c: Connection,
+    n: u8,
+    /// op ids by name, for the target and for retries
+    post_op: String,
+    post: Op,
+    send_op: Op,
+    /// A's finished bundle, copied outside the data directory before any purge
+    a_bundle_copy: PathBuf,
+    a_job: (String, String),
+}
+
+fn op(n: u8, kind: &str, scope: &str, entity: &str, payload: Value) -> Op {
+    let at = NOW + i64::from(n) * 1000;
+    Op {
+        id: new_id(at as u64, [n; 10]),
+        kind: kind.into(),
+        v: 1,
+        scope: scope.into(),
+        entity_id: Some(entity.into()),
+        hlc: Hlc::new(at as u64, 0, u32::from(n)),
+        device_at: at,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload,
+        seq: None,
+        account_id: None,
+        device_id: None,
+        occurred_at: None,
+        received_at: None,
+    }
+}
+
+fn session(who: &str, at: i64) -> ingest::Session {
+    ingest::Session {
+        account_id: who.into(),
+        device_id: "d".into(),
+        sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
+    }
+}
+
+impl World {
+    fn push(&mut self, who: &str, kind: &str, scope: &str, entity: &str, payload: Value) -> Op {
+        self.n += 1;
+        let o = op(self.n, kind, scope, entity, payload);
+        let at = NOW + i64::from(self.n) * 1000;
+        let (r, _) = ingest::accept(&self.c, &session(who, at), o.clone(), at, false).unwrap();
+        assert!(r.error.is_none(), "{kind}: {:?}", r.error);
+        o
+    }
+
+    fn data(&self) -> PathBuf {
+        self.cfg.server.data_dir.clone()
+    }
+
+    fn scratch(&self) -> PathBuf {
+        self.root.join("scratch")
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn exec(c: &Connection, sql: &str, p: impl rusqlite::Params) {
+    c.execute(sql, p).unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+/// Build and finish a full export bundle for `account`, as the HTTP job does.
+fn bundle(cfg: &Config, c: &Connection, account: &str) -> (String, String) {
+    let id = match export_job::create(c, account, NOW).unwrap() {
+        export_job::Created::New(id) => id,
+        export_job::Created::Busy(id) => panic!("busy {id}"),
+    };
+    let reader = exports::read_snapshot(&cfg.db_path()).unwrap();
+    let built = export_job::build(cfg, &reader, &id, account, NOW, &mut |p| export_job::report(c, &id, p).unwrap());
+    drop(reader);
+    export_job::finish(c, &id, built.map_err(|e| e.to_string()), NOW).unwrap();
+    let key: String = c.query_row("SELECT download_key FROM export_job WHERE id = ?1", [&id], |r| r.get(0)).unwrap();
+    (id, key)
+}
+
+fn world() -> World {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("purge-stores-{:016x}", rand::random::<u64>()));
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(root.join("scratch")).unwrap();
+    let mut cfg = Config::default();
+    cfg.server.data_dir = data.clone();
+    let mut c = db::open(&cfg.db_path()).unwrap();
+    db::migrate(&mut c).unwrap();
+    for (id, handle, name, admin) in [(A, "zqxahandle", "zqxaname", false), (B, "zqxbhandle", "zqxbname", true)] {
+        exec(
+            &c,
+            "INSERT INTO account(id, kind, handle, display_name, is_admin, created_at) VALUES (?1,'system',?2,?3,?4,0)",
+            params![id, handle, name, admin],
+        );
+        ingest::grant(&c, id, &format!("account:{id}")).unwrap();
+        ingest::grant(&c, id, &format!("space:{SHARED}")).unwrap();
+    }
+    ingest::grant(&c, A, &format!("space:{HOME_A}")).unwrap();
+    let mut w = World {
+        root,
+        cfg,
+        c,
+        n: 0,
+        post_op: String::new(),
+        post: op(0, "x", "x", "x", json!({})),
+        send_op: op(0, "x", "x", "x", json!({})),
+        a_bundle_copy: PathBuf::new(),
+        a_job: (String::new(), String::new()),
+    };
+    let (sa, sb) = (format!("account:{A}"), format!("account:{B}"));
+    let (shared, home) = (format!("space:{SHARED}"), format!("space:{HOME_A}"));
+
+    // B's shared space with A in it; A's own internal space
+    w.push(B, "space.create", &shared, SHARED, json!({"kind": "shared", "name": "Club"}));
+    for who in [A, B] {
+        w.push(B, "space.join", &shared, SHARED, json!({"account_id": who}));
+    }
+    w.push(B, "channel.create", &shared, GENERAL, json!({"space_id": SHARED, "kind": "text", "name": "general"}));
+    w.push(A, "space.create", &home, HOME_A, json!({"kind": "internal", "name": "Home"}));
+    w.push(A, "channel.create", &home, NOTES, json!({"space_id": HOME_A, "kind": "text", "name": "notes"}));
+    w.push(A, "member.create", &sa, KAI, json!({"name": "zqxamember"}));
+    w.push(B, "member.create", &sb, JUNE, json!({"name": "zqxbmember"}));
+
+    // the message target: an attachment (with its file), a mention of B's member (a notification
+    // row in B's inbox carries the text), an edit (the first text then lives only in old pages),
+    // and B's reaction to it
+    let body = b"zqxmblob the attached bytes";
+    let hash = format!("{:x}", Sha256::digest(body));
+    let file = w.cfg.blob_dir().join(&hash[..2]).join(&hash[2..4]).join(&hash);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, body).unwrap();
+    exec(
+        &w.c,
+        "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete) VALUES (?1,?2,'image/png',0,?3,?2,1)",
+        params![hash, body.len() as i64, A],
+    );
+    w.push(
+        A,
+        "attachment.create",
+        &shared,
+        FILE,
+        json!({"blob_hash": hash, "filename": "zqxmfile.png", "mime": "image/png", "size": body.len()}),
+    );
+    let mention = json!([{"type": "mention", "offset": 9, "length": 5, "target_type": "member", "target_id": JUNE}]);
+    w.send_op = w.push(
+        A,
+        "message.send",
+        &shared,
+        M,
+        json!({"channel_id": GENERAL, "authors": [KAI], "text": "zqxmone, @June", "entities": mention,
+               "attachments": [FILE]}),
+    );
+    w.push(A, "message.edit", &shared, M, json!({"message_id": M, "text": "zqxmtwo", "entities": []}));
+    w.push(
+        B,
+        "reaction.add",
+        &shared,
+        M,
+        json!({"target_type": "message", "target_id": M, "emoji": "💜", "member_id": JUNE}),
+    );
+    w.push(
+        B,
+        "message.send",
+        &shared,
+        KEEP,
+        json!({"channel_id": GENERAL, "authors": [JUNE], "text": "zqxbkeep", "entities": []}),
+    );
+    w.push(
+        A,
+        "message.send",
+        &home,
+        PRIVATE,
+        json!({"channel_id": NOTES, "authors": [KAI], "text": "zqxaprivate", "entities": []}),
+    );
+
+    // the op target: a post, with legacy history no op can rebuild (D-107)
+    w.post = w.push(
+        A,
+        "post.create",
+        &sa,
+        P,
+        json!({"kind": "note", "authors": [KAI], "text": "zqxopost", "entities": [], "visibility": {"mode": "followers"}}),
+    );
+    w.post_op = w.post.id.clone();
+    exec(
+        &w.c,
+        "INSERT INTO post_revision(post_id, rev, title, text, entities, edited_at, hlc) VALUES (?1, 0, NULL, 'zqxolegacy', '[]', 1, 'h')",
+        [P],
+    );
+
+    // a file B uploaded that A proved it holds too (blob_holder); B's, so it stays
+    let shared_body = b"zqxbshared bytes";
+    let shared_hash = format!("{:x}", Sha256::digest(shared_body));
+    let shared_file = w.cfg.blob_dir().join(&shared_hash[..2]).join(&shared_hash[2..4]).join(&shared_hash);
+    fs::create_dir_all(shared_file.parent().unwrap()).unwrap();
+    fs::write(&shared_file, shared_body).unwrap();
+    exec(
+        &w.c,
+        "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete) VALUES (?1,?2,'image/png',0,?3,?2,1)",
+        params![shared_hash, shared_body.len() as i64, B],
+    );
+    exec(
+        &w.c,
+        "INSERT INTO blob_holder(hash,account_id,received,matches,is_complete) VALUES (?1,?2,?3,?3,1)",
+        params![shared_hash, A, shared_body.len() as i64],
+    );
+
+    // server rows of account A (not ops)
+    exec(
+        &w.c,
+        "INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at,push_endpoint)
+         VALUES ('dev-a',?1,'da','zqxadevice','android','k',0,'https://push.example/zqxapush')",
+        [A],
+    );
+    exec(
+        &w.c,
+        "INSERT INTO session(token_hash,device_id,created_at,expires_at) VALUES ('h','dev-a',0,9999999999999)",
+        [],
+    );
+    exec(&w.c, "INSERT INTO auth_nonce(nonce,device_id,expires_at) VALUES ('n','dev-a',9999999999999)", []);
+    exec(
+        &w.c,
+        "INSERT INTO api_token(id,account_id,name,token_hash,scopes,created_at) VALUES ('tok',?1,'zqxatoken','th','[]',0)",
+        [A],
+    );
+    exec(
+        &w.c,
+        "INSERT INTO webhook(id,account_id,url,secret,events,is_enabled,created_at)
+         VALUES ('wh',?1,'https://zqxahook.example/','s','[]',1,0)",
+        [A],
+    );
+    exec(
+        &w.c,
+        "INSERT INTO invite(code_hash,kind,account_id,created_by,created_at,expires_at,max_uses,uses)
+         VALUES ('ic','device',?1,'dev-a',0,9999999999999,1,0)",
+        [A],
+    );
+    exec(
+        &w.c,
+        "INSERT INTO post_alert(subscriber_account_id,member_id,owner_account_id,status,created_at) VALUES (?1,?2,?3,'active',0)",
+        params![B, KAI, A],
+    );
+    exec(
+        &w.c,
+        "INSERT INTO follower_front_view(follower_account_id,target_account_id,front_id,front_name,entries,displayed_since,revealed_at)
+         VALUES (?1,?2,'f','zqxafront','[{\"name\":\"zqxafrontmember\"}]',0,0)",
+        params![B, A],
+    );
+    exec(
+        &w.c,
+        "INSERT INTO follower_front_log(follower_account_id,target_account_id,revealed_at,displayed,entries,front_id)
+         VALUES (?1,?2,0,'[\"zqxaseen\"]','[]','f')",
+        params![B, A],
+    );
+    exec(
+        &w.c,
+        "INSERT INTO space_front_view(space_id,account_id,entries,revealed_at) VALUES (?1,?2,'[{\"name\":\"zqxaspacefront\"}]',0)",
+        params![SHARED, A],
+    );
+    // notifications in B's inbox about A (the shapes notifier.rs and post_alerts.rs write)
+    let note = |c: &Connection, n: u8, kind: &str, source: Option<&str>, payload: Value| {
+        exec(
+            c,
+            "INSERT INTO notification(id,recipient_account_id,kind,source_op_id,payload,created_at,due_at,delivered_at)
+             VALUES (?1,?2,?3,?4,?5,0,0,0)",
+            params![new_id(NOW as u64, [200 + n; 10]), B, kind, source, payload.to_string()],
+        );
+    };
+    note(
+        &w.c,
+        1,
+        "post",
+        None,
+        json!({"t": "post", "kind": "post", "title": "zqxamember posted", "text": "zqxopost",
+        "post_id": P, "account_id": A, "member_id": KAI}),
+    );
+    note(&w.c, 2, "switch", Some("sw"), json!({"target_account_id": A, "names": {KAI: "zqxaswitchname"}}));
+    note(
+        &w.c,
+        3,
+        "alert_accepted",
+        None,
+        json!({"t": "alert", "kind": "alert_accepted",
+        "title": "Post alerts for zqxamember", "member_id": KAI, "account_id": A}),
+    );
+    note(&w.c, 4, "export_ready", None, json!({"t": "export_ready", "title": "zqxbnote"}));
+
+    // export bundles: A's and B's finished ones, a CLI export of A, a scratch copy left behind
+    w.a_job = bundle(&w.cfg, &w.c, A);
+    bundle(&w.cfg, &w.c, B);
+    w.a_bundle_copy = w.scratch().join("a-bundle.zip");
+    fs::copy(export_job::dir(&w.cfg).join(format!("{}.zip", w.a_job.0)), &w.a_bundle_copy).unwrap();
+    let cli = export_job::dir(&w.cfg).join(format!("{A}-{NOW}-0000abcd"));
+    fs::create_dir_all(&cli).unwrap();
+    fs::write(cli.join("ops.jsonl"), exports::ops_jsonl(&w.c, A).unwrap()).unwrap();
+    let work = data.join("export-work");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(work.join("export-00000000000000aa.sqlite"), exports::ops_jsonl(&w.c, A).unwrap()).unwrap();
+    w
+}
+
+fn target(kind: Kind, w: &World) -> purge::Target {
+    match kind {
+        Kind::Op => purge::Target::Op(w.post_op.clone()),
+        Kind::Message => purge::Target::Message(M.into()),
+        Kind::Account => purge::Target::Account(A.into()),
+    }
+}
+
+fn contains(bytes: &[u8], marker: &str) -> bool {
+    bytes.windows(marker.len()).any(|w| w == marker.as_bytes())
+}
+
+/// Every file under `dir` (recursively) whose bytes contain `marker`.
+fn files_with(dir: &Path, marker: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else { return out };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(files_with(&p, marker));
+        } else if fs::read(&p).is_ok_and(|b| contains(&b, marker)) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// `table.column` of every row value that contains `marker`, over the whole schema.
+fn rows_with(c: &Connection, marker: &str) -> Vec<String> {
+    let tables: Vec<String> = c
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut out = Vec::new();
+    for t in tables {
+        let cols: Vec<String> = c
+            .prepare(&format!("SELECT name FROM pragma_table_xinfo('{t}')"))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for col in cols {
+            if col == t || col == "rank" {
+                continue; // an FTS table's hidden columns
+            }
+            let n: i64 = c
+                .query_row(
+                    &format!("SELECT count(*) FROM \"{t}\" WHERE instr(CAST(\"{col}\" AS BLOB), CAST(?1 AS BLOB)) > 0"),
+                    [marker],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if n > 0 {
+                out.push(format!("{t}.{col}"));
+            }
+        }
+    }
+    out
+}
+
+// ─── finding 2: other recipients' notification rows ──────────────────────────────────────────
+
+#[test]
+fn purge_leaves_no_notification_about_its_target() {
+    for kind in [Kind::Message, Kind::Op, Kind::Account] {
+        let mut w = world();
+        let t = target(kind, &w);
+        purge::run(&w.cfg, &mut w.c, &t, "test").unwrap();
+        for marker in kind.gone() {
+            let rows: Vec<(String, String)> =
+                w.c.prepare("SELECT kind, payload FROM notification WHERE instr(payload, ?1) > 0")
+                    .unwrap()
+                    .query_map([marker], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+            assert!(rows.is_empty(), "{kind:?}: notification rows still carry {marker}: {rows:?}");
+        }
+        let kept: i64 =
+            w.c.query_row("SELECT count(*) FROM notification WHERE instr(payload, 'zqxbnote') > 0", [], |r| r.get(0))
+                .unwrap();
+        assert_eq!(kept, 1, "{kind:?}: B's own notification stays");
+    }
+}
+
+// ─── finding 6: export bundles finished before the purge ─────────────────────────────────────
+
+#[test]
+fn purge_discards_export_bundles_that_hold_its_target() {
+    for kind in [Kind::Message, Kind::Op] {
+        let mut w = world();
+        let t = target(kind, &w);
+        purge::run(&w.cfg, &mut w.c, &t, "test").unwrap();
+        let (job, key) = w.a_job.clone();
+        assert!(
+            export_job::download(&w.c, &w.cfg, &job, &key).unwrap().is_none(),
+            "{kind:?}: A's bundle from before the purge is still downloadable"
+        );
+        for marker in kind.gone() {
+            let left = files_with(&export_job::dir(&w.cfg), marker);
+            assert!(left.is_empty(), "{kind:?}: export files still hold {marker}: {left:?}");
+            let left = files_with(&w.data().join("export-work"), marker);
+            assert!(left.is_empty(), "{kind:?}: export scratch still holds {marker}: {left:?}");
+        }
+    }
+}
+
+// ─── finding 4: free pages, the WAL and every later backup ───────────────────────────────────
+
+#[test]
+fn purge_leaves_nothing_in_free_pages_the_wal_or_the_next_backup() {
+    let mut w = world();
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Message(M.into()), "test").unwrap();
+    let db = w.cfg.db_path();
+    for path in [db.clone(), PathBuf::from(format!("{}-wal", db.display()))] {
+        if let Ok(bytes) = fs::read(&path) {
+            for marker in ["zqxmone", "zqxmtwo", "zqxmfile"] {
+                assert!(!contains(&bytes, marker), "{} still holds {marker}", path.display());
+            }
+        }
+    }
+    let snapshot = backup::create(&w.cfg, Some(&w.scratch().join("backups"))).unwrap();
+    for marker in ["zqxmone", "zqxmtwo", "zqxmfile"] {
+        let left = files_with(&snapshot, marker);
+        assert!(left.is_empty(), "the next backup holds {marker}: {left:?}");
+    }
+}
+
+/// Rows deleted outside a purge (here: a server_meta row) leave their bytes in SQLite's free
+/// space; a backup or a pre-migration snapshot must not copy them.
+#[test]
+fn backups_and_pre_migration_snapshots_carry_no_free_pages() {
+    let w = world();
+    let junk = "zqxjunk ".repeat(600);
+    db::set_meta(&w.c, "zqxjunk", &junk).unwrap();
+    w.c.execute("DELETE FROM server_meta WHERE key = 'zqxjunk'", []).unwrap();
+    w.c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+    assert!(contains(&fs::read(w.cfg.db_path()).unwrap(), "zqxjunk"), "the test needs free-page residue");
+    let snapshot = backup::create(&w.cfg, Some(&w.scratch().join("backups"))).unwrap();
+    assert!(files_with(&snapshot, "zqxjunk").is_empty(), "a backup copied free pages");
+
+    // a database genuinely one migration behind (built by applying all but the last, so it
+    // lacks that migration's indexes), with deleted bytes in its free space
+    let len = db::MIGRATIONS.len();
+    let mut cfg = w.cfg.clone();
+    cfg.server.data_dir = w.scratch().join("old");
+    cfg.backup.dir = Some(w.scratch().join("pre"));
+    {
+        let old = db::open(&cfg.db_path()).unwrap();
+        for (_, sql) in &db::MIGRATIONS[..len - 1] {
+            old.execute_batch(sql).unwrap();
+        }
+        db::set_meta(&old, "schema_version", &(len - 1).to_string()).unwrap();
+        db::set_meta(&old, "zqxjunk", &junk).unwrap();
+        old.execute("DELETE FROM server_meta WHERE key = 'zqxjunk'", []).unwrap();
+        old.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+    }
+    assert!(contains(&fs::read(cfg.db_path()).unwrap(), "zqxjunk"), "the test needs free-page residue");
+    let index = |c: &Connection| -> bool {
+        c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'message_time'", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+            == 1
+    };
+    let conn = chorus_server::open_and_migrate(&cfg).unwrap();
+    assert!(index(&conn), "migrated");
+    drop(conn);
+    let pre: Vec<PathBuf> = fs::read_dir(w.scratch().join("pre")).unwrap().flatten().map(|e| e.path()).collect();
+    assert_eq!(pre.len(), 1, "{pre:?}");
+    assert!(files_with(&w.scratch().join("pre"), "zqxjunk").is_empty(), "the pre-migration snapshot copied free pages");
+    let old = Connection::open(&pre[0]).unwrap();
+    assert_eq!(db::schema_version(&old).unwrap(), len - 1, "it is the database from before the migration");
+    assert!(!index(&old), "with the older schema");
+}
+
+// ─── finding 5: no reader serves purged text once purge has reported ─────────────────────────
+
+#[test]
+fn a_purge_that_cannot_finish_changes_nothing() {
+    let mut w = world();
+    // legacy history of a post with no post.create: the rebuild refuses (D-107) after the purge
+    // has chosen its ops
+    exec(
+        &w.c,
+        "INSERT INTO post_revision(post_id, rev, text, entities, edited_at, hlc) VALUES ('ghost', 0, 'x', '[]', 1, 'h')",
+        [],
+    );
+    let err = purge::run(&w.cfg, &mut w.c, &purge::Target::Message(M.into()), "test");
+    assert!(err.is_err(), "the rebuild should refuse");
+    let payload: String = w.c.query_row("SELECT payload FROM op WHERE id = ?1", [&w.send_op.id], |r| r.get(0)).unwrap();
+    assert!(payload.contains("zqxmone"), "a failed purge left the log rewritten but the projections not: {payload}");
+
+    // fixed, the same purge finishes, and the REST read stops serving the text at once
+    exec(&w.c, "DELETE FROM post_revision WHERE post_id = 'ghost'", []);
+    let done = purge::run(&w.cfg, &mut w.c, &purge::Target::Message(M.into()), "test").unwrap();
+    assert!(done.contains(&w.send_op.id), "{done:?}");
+    let seen = messages::one(&w.c, &api_data::Principal::owner(B), M).unwrap();
+    assert!(seen.is_none(), "REST still serves the purged message: {seen:?}");
+}
+
+// ─── finding 7: no snapshot of what a purge is asked to erase ────────────────────────────────
+
+#[test]
+fn the_purge_cli_never_snapshots_what_it_is_asked_to_erase() {
+    let w = world();
+    let len = db::MIGRATIONS.len();
+    db::set_meta(&w.c, "schema_version", &(len - 1).to_string()).unwrap();
+    let toml = w.root.join("chorus.toml");
+    fs::write(&toml, format!("[server]\ndata_dir = '{}'\n", w.data().to_string_lossy().replace('\\', "/"))).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_chorus-server"))
+        .arg("--config")
+        .arg(&toml)
+        .args(["purge", "--message", M, "--yes"])
+        .output()
+        .unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let left = files_with(&w.cfg.backup_dir(), "zqxm");
+    assert!(left.is_empty(), "the purge made a snapshot holding its own target: {left:?}\n{said}");
+    assert!(!out.status.success() && said.contains("migrating first"), "{said}");
+    let c = Connection::open(w.cfg.db_path()).unwrap();
+    let payload: String = c.query_row("SELECT payload FROM op WHERE id = ?1", [&w.send_op.id], |r| r.get(0)).unwrap();
+    assert!(payload.contains("zqxmone"), "refused, so nothing was purged");
+}
+
+// ─── finding 10: the matrix, every registered store × every purge kind ───────────────────────
+
+fn as_kind(kind: Kind) -> TargetKind {
+    match kind {
+        Kind::Op => TargetKind::Op,
+        Kind::Message => TargetKind::Message,
+        Kind::Account => TargetKind::Account,
+    }
+}
+
+/// Before a purge: every registered store the purge erases holds something of its target in
+/// this world, so the matrix below proves each rule, not just an empty table.
+fn assert_seeded(w: &World, kind: Kind) {
+    let t = target(kind, w);
+    let account = match kind {
+        Kind::Account => Some(A),
+        _ => None,
+    };
+    let ids = purge::ops_for(&w.c, &t).unwrap();
+    w.c.execute_batch("SAVEPOINT probe").unwrap();
+    data_locations::select(&w.c, &ids, account).unwrap();
+    let mut missing = Vec::new();
+    for table in data_locations::TABLES.iter().filter(|t| data_locations::applies(t, as_kind(kind))) {
+        // in the purge's order (sessions before devices…), all undone below
+        let n = data_locations::erase_table(&w.c, table, as_kind(kind), account, "{}").unwrap();
+        if n == 0 {
+            missing.push(format!("table {}", table.name));
+        }
+    }
+    w.c.execute_batch("ROLLBACK TO probe; RELEASE probe").unwrap();
+    for loc in data_locations::FILES {
+        let Some(at) = loc.path.map(|f| f(&w.cfg)) else { continue };
+        let erased = match loc.erase {
+            FileErase::Scrub | FileErase::Bundles | FileErase::CliExports | FileErase::Scratch => true,
+            // the op target (a post) names no file
+            FileErase::Elsewhere(_) => !matches!(kind, Kind::Op),
+            _ => false,
+        };
+        if !erased {
+            continue;
+        }
+        let dir = if at.is_dir() { at.clone() } else { at.parent().unwrap().to_path_buf() };
+        let held = kind.gone().iter().any(|m| files_with(&dir, m).iter().any(|p| loc.covers(&w.cfg, p)));
+        if !held {
+            missing.push(format!("files: {}", loc.name));
+        }
+    }
+    let projections: &[(&str, &str)] = match kind {
+        Kind::Op => &[("post", "zqxopost"), ("post_fts", "zqxopost")],
+        Kind::Message => &[
+            ("message", "zqxmtwo"),
+            ("message_fts", "zqxmtwo"),
+            ("message_revision", "zqxmone"),
+            ("attachment", "zqxmfile"),
+        ],
+        Kind::Account => &[("member", "zqxamember"), ("message", "zqxaprivate"), ("post", "zqxopost")],
+    };
+    for (name, marker) in projections {
+        if !rows_with(&w.c, marker).iter().any(|r| r.starts_with(&format!("{name}."))) {
+            missing.push(format!("projection {name}"));
+        }
+    }
+    assert!(missing.is_empty(), "{kind:?}: the world seeds nothing of the target in: {missing:?}");
+}
+
+const PURGED: &str = r#"{"purged":true}"#;
+
+#[test]
+fn every_store_is_clean_after_every_purge_kind() {
+    for kind in [Kind::Op, Kind::Message, Kind::Account] {
+        let mut w = world();
+        assert_seeded(&w, kind);
+        let t = target(kind, &w);
+        let done = purge::run(&w.cfg, &mut w.c, &t, "matrix").unwrap();
+        assert!(!done.is_empty());
+
+        // live database, its free pages and WAL, every file the server keeps, the next backup
+        for marker in kind.gone() {
+            let rows = rows_with(&w.c, marker);
+            assert!(rows.is_empty(), "{kind:?}: {marker} still in {rows:?}");
+            let files = files_with(&w.data(), marker);
+            assert!(files.is_empty(), "{kind:?}: {marker} still in {files:?}");
+        }
+        let snapshot = backup::create(&w.cfg, Some(&w.scratch().join(format!("b-{kind:?}")))).unwrap();
+        for marker in kind.gone() {
+            let files = files_with(snapshot.parent().unwrap(), marker);
+            assert!(files.is_empty(), "{kind:?}: the next backup holds {marker}: {files:?}");
+        }
+        // and only the target went
+        for marker in kind.kept() {
+            assert!(!rows_with(&w.c, marker).is_empty(), "{kind:?}: {marker} should have stayed");
+        }
+
+        // the target can't come back: a device retrying its op gets a duplicate ack, and the
+        // account's old bundle can't be imported over the tombstones
+        match kind {
+            Kind::Op | Kind::Message => {
+                let o = if let Kind::Op = kind { w.post.clone() } else { w.send_op.clone() };
+                let at = NOW + 1_000_000;
+                let _ = ingest::accept(&w.c, &session(A, at), o.clone(), at, false).unwrap();
+                let payload: String =
+                    w.c.query_row("SELECT payload FROM op WHERE id = ?1", [&o.id], |r| r.get(0)).unwrap();
+                assert_eq!(payload, PURGED, "{kind:?}: a retried op brought its payload back");
+                for marker in kind.gone() {
+                    assert!(rows_with(&w.c, marker).is_empty(), "{kind:?}: the retry restored {marker}");
+                }
+            }
+            Kind::Account => {
+                let opts = import::Options { handle: Some("zqxbagain".into()), check_only: false };
+                let refused = import::import_account(&w.cfg, &mut w.c, &w.a_bundle_copy, &opts, NOW).unwrap_err();
+                assert!(refused.to_string().contains("already on this server"), "{refused}");
+                assert!(rows_with(&w.c, "zqxaprivate").is_empty());
+            }
+        }
+    }
+}
+
+/// Every file the server writes (database, files, bundles, CLI exports, scratch, purge log,
+/// backups, a pre-migration snapshot) is under a registered location.
+#[test]
+fn every_file_the_server_writes_is_registered() {
+    let mut w = world();
+    backup::create(&w.cfg, None).unwrap();
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Op(w.post_op.clone()), "walk").unwrap();
+    // something for the scratch location to hold again after the purge cleared it
+    fs::write(w.data().join("export-work").join("export-00000000000000bb.sqlite"), b"x").unwrap();
+    let len = db::MIGRATIONS.len();
+    db::set_meta(&w.c, "schema_version", &(len - 1).to_string()).unwrap();
+    drop(chorus_server::open_and_migrate(&w.cfg).unwrap());
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() { walk(&p, out) } else { out.push(p) }
+        }
+    }
+    let mut all = Vec::new();
+    walk(&w.data(), &mut all);
+    for want in ["pre-migrate-", "purge.log", ".zip", "export-work", "blobs", "chorus-"] {
+        assert!(all.iter().any(|p| p.to_string_lossy().contains(want)), "the walk saw no {want}: {all:?}");
+    }
+    let unregistered: Vec<_> =
+        all.iter().filter(|p| !data_locations::FILES.iter().any(|l| l.covers(&w.cfg, p))).collect();
+    assert!(unregistered.is_empty(), "files in no data_locations::FILES entry: {unregistered:?}");
+}

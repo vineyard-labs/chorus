@@ -1,0 +1,774 @@
+//! Where user data lives (D-443, D-457): every table, column, file and directory that can hold
+//! user content, declared once, with how a purge erases it and whether a backup or an export
+//! takes it.
+//!
+//! Purge ([`crate::purge`]), backup and restore ([`crate::backup`]), the backup verifier and the
+//! single-account SQLite export ([`crate::exports::sqlite_copy`]) iterate these lists instead of
+//! keeping their own. A test walks the schema after every migration and fails on a table or a
+//! text/blob column that is not declared here (each column that holds no user content says why);
+//! another walks the files a running server writes and fails on a path no [`Location`] covers.
+//! `tests/purge_stores.rs` is the matrix: every entry × every purge target kind, checked in the
+//! live database, its free pages and WAL, the next backup and every export bundle.
+//!
+//! Every table `project::DERIVED` lists is a projection of the op log: a purge rewrites the
+//! target's ops and rebuilds them all, so every column of those tables is covered by the op log's
+//! entry and needs no rule of its own. The search index (`message_fts`, `post_fts` and their
+//! shadow tables) is made again by the same rebuild.
+
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OptionalExtension};
+
+use crate::config::Config;
+
+/// What a purge is about, as the erase rules see it (see [`crate::purge::Target`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TargetKind {
+    Op,
+    Message,
+    Account,
+}
+
+const EVERY: &[TargetKind] = &[TargetKind::Op, TargetKind::Message, TargetKind::Account];
+const ACCOUNT: &[TargetKind] = &[TargetKind::Account];
+/// A message target never names a post, so post history only goes with an op or an account.
+const POSTS: &[TargetKind] = &[TargetKind::Op, TargetKind::Account];
+
+/// One statement a purge runs in its transaction, for the target kinds named. `?1` is the
+/// account of an account target (NULL otherwise). The purge's selection is in three temp tables:
+/// `temp.purge_op` (the op ids rewritten), `temp.purge_entity` (what those ops created: a
+/// message, post, member…) and `temp.purge_author` (the accounts that wrote them).
+pub struct Rule {
+    pub targets: &'static [TargetKind],
+    pub sql: &'static str,
+}
+
+pub enum Erase {
+    /// The op log itself: the target's payloads become `{"purged":true}`.
+    OpLog,
+    /// Rows deleted or changed by these rules.
+    Rules(&'static [Rule]),
+    /// Erased by the code that owns it (named), not by these rules.
+    Elsewhere(&'static str),
+}
+
+/// A table that is not a projection: who writes it, what in it is user content, how a purge
+/// erases it, and which rows of an account the SQLite export copies.
+pub struct Table {
+    pub name: &'static str,
+    /// Columns that can hold user content (what people wrote, names, files and their names) or
+    /// an account's own secrets.
+    pub content: &'static [&'static str],
+    /// Every other text or blob column, with why it holds none.
+    pub plain: &'static [(&'static str, &'static str)],
+    pub erase: Erase,
+    /// The account's own rows (`?1`) for the single-account SQLite export, if it takes any.
+    pub export: Option<&'static str>,
+}
+
+const ID: &str = "an identifier";
+const ACCOUNT_ID: &str = "an account id";
+const CLOCKS: &str = "hybrid clock stamps";
+
+/// The non-derived tables, in the order a purge erases them (sessions before their devices,
+/// devices before their account). Plus `post_revision`, a projection the rebuild keeps (D-107).
+pub const TABLES: &[Table] = &[
+    Table {
+        name: "op",
+        content: &["payload"],
+        plain: &[
+            ("id", ID),
+            ("scope", "the scope's name: an account or space id"),
+            ("kind", "the op kind"),
+            ("entity_id", ID),
+            ("hlc", CLOCKS),
+            ("account_id", ACCOUNT_ID),
+            ("device_id", ID),
+            ("member_id", ID),
+            ("boot_id", "a device boot identifier"),
+            ("time_source", "how the time was taken"),
+            ("status", "applied or rejected"),
+        ],
+        erase: Erase::OpLog,
+        export: Some(crate::exports::AUTHORED_OPS),
+    },
+    Table {
+        name: "post_revision",
+        content: &["title", "text", "entities"],
+        plain: &[("post_id", ID), ("hlc", CLOCKS)],
+        // legacy history no op can rebuild: a rebuild keeps it, so a purge drops the target's
+        erase: Erase::Rules(&[Rule {
+            targets: POSTS,
+            sql: "DELETE FROM post_revision WHERE post_id IN (SELECT id FROM temp.purge_entity)",
+        }]),
+        export: Some(
+            "post_id IN (SELECT id FROM post WHERE account_id=?1)
+             AND post_id IN (SELECT entity_id FROM op WHERE kind='post.create' AND status='applied' AND account_id=?1)",
+        ),
+    },
+    Table {
+        name: "notification",
+        content: &["payload"],
+        plain: &[
+            ("id", ID),
+            ("recipient_account_id", ACCOUNT_ID),
+            ("kind", "the notification kind"),
+            ("source_op_id", ID),
+            ("collapsed_into", ID),
+        ],
+        // The one answer to "which notification rows copy this purge's content": rows about a
+        // purged op or what it created (chat and handover text, poll questions, post text), and
+        // for an account also rows sent to it or naming it (switches, post alerts). Other
+        // recipients' rows included (D-457).
+        erase: Erase::Rules(&[Rule {
+            targets: EVERY,
+            sql: "DELETE FROM notification WHERE recipient_account_id = ?1
+                    OR source_op_id IN (SELECT id FROM temp.purge_op UNION ALL SELECT id FROM temp.purge_entity)
+                    OR (json_valid(payload) AND (
+                         json_extract(payload, '$.message_id') IN (SELECT id FROM temp.purge_entity)
+                      OR json_extract(payload, '$.post_id') IN (SELECT id FROM temp.purge_entity)
+                      OR json_extract(payload, '$.switch_id') IN (SELECT id FROM temp.purge_op)
+                      OR json_extract(payload, '$.account_id') = ?1
+                      OR json_extract(payload, '$.target_account_id') = ?1))",
+        }]),
+        export: None,
+    },
+    Table {
+        name: "export_job",
+        content: &["file_name"],
+        plain: &[
+            ("id", ID),
+            ("account_id", ACCOUNT_ID),
+            ("kind", "the export kind"),
+            ("status", "the job's state"),
+            ("phase", "the job's step"),
+            ("error", "the server's reason a job failed"),
+            ("download_key", "a random download credential"),
+        ],
+        // A bundle holds its account's ops, tables and files as they were when it was built:
+        // every bundle of an account that wrote a purged op goes, finished or not (D-458). The
+        // files go after the commit (`export_job::sweep`).
+        erase: Erase::Rules(&[
+            Rule {
+                targets: EVERY,
+                sql: "UPDATE export_job SET status = CASE status WHEN 'done' THEN 'expired' ELSE 'cancelled' END,
+                        download_key = NULL, finished_at = coalesce(finished_at, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER))
+                      WHERE status IN ('queued', 'running', 'done') AND account_id IN (SELECT id FROM temp.purge_author)",
+            },
+            Rule { targets: ACCOUNT, sql: "DELETE FROM export_job WHERE account_id = ?1" },
+        ]),
+        export: None,
+    },
+    Table {
+        name: "session",
+        content: &[],
+        plain: &[("token_hash", "a hash of a credential"), ("device_id", ID)],
+        erase: Erase::Rules(&[Rule {
+            targets: ACCOUNT,
+            sql: "DELETE FROM session WHERE device_id IN (SELECT id FROM device WHERE account_id = ?1)",
+        }]),
+        export: None,
+    },
+    Table {
+        name: "auth_nonce",
+        content: &[],
+        plain: &[("nonce", "a random challenge"), ("device_id", ID)],
+        erase: Erase::Rules(&[Rule {
+            targets: ACCOUNT,
+            sql: "DELETE FROM auth_nonce WHERE device_id IN (SELECT id FROM device WHERE account_id = ?1)",
+        }]),
+        export: None,
+    },
+    Table {
+        name: "invite",
+        content: &[],
+        plain: &[
+            ("code_hash", "a hash of a credential"),
+            ("kind", "the invite kind"),
+            ("account_id", ACCOUNT_ID),
+            ("created_by", ID),
+        ],
+        erase: Erase::Rules(&[Rule {
+            targets: ACCOUNT,
+            sql: "DELETE FROM invite WHERE account_id = ?1 OR created_by IN (SELECT id FROM device WHERE account_id = ?1)",
+        }]),
+        export: None,
+    },
+    Table {
+        name: "api_token",
+        content: &["name"],
+        plain: &[
+            ("id", ID),
+            ("account_id", ACCOUNT_ID),
+            ("token_hash", "a hash of a credential"),
+            ("scopes", "permission names"),
+        ],
+        erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM api_token WHERE account_id = ?1" }]),
+        export: None,
+    },
+    Table {
+        name: "webhook",
+        content: &["url", "secret"],
+        plain: &[
+            ("id", ID),
+            ("account_id", ACCOUNT_ID),
+            ("events", "event names"),
+            ("last_error", "the server's delivery error"),
+        ],
+        erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM webhook WHERE account_id = ?1" }]),
+        export: None,
+    },
+    Table {
+        name: "post_alert",
+        content: &[],
+        plain: &[
+            ("subscriber_account_id", ACCOUNT_ID),
+            ("member_id", ID),
+            ("owner_account_id", ACCOUNT_ID),
+            ("status", "the request's state"),
+        ],
+        erase: Erase::Rules(&[Rule {
+            targets: ACCOUNT,
+            sql: "DELETE FROM post_alert WHERE subscriber_account_id = ?1 OR owner_account_id = ?1",
+        }]),
+        export: None,
+    },
+    Table {
+        name: "follower_front_view",
+        content: &["front_name", "entries"],
+        plain: &[("follower_account_id", ACCOUNT_ID), ("target_account_id", ACCOUNT_ID), ("front_id", ID)],
+        erase: Erase::Rules(&[Rule {
+            targets: ACCOUNT,
+            sql: "DELETE FROM follower_front_view WHERE follower_account_id = ?1 OR target_account_id = ?1",
+        }]),
+        export: None,
+    },
+    Table {
+        name: "follower_front_log",
+        content: &["displayed", "entries"],
+        plain: &[("follower_account_id", ACCOUNT_ID), ("target_account_id", ACCOUNT_ID), ("front_id", ID)],
+        erase: Erase::Rules(&[Rule {
+            targets: ACCOUNT,
+            sql: "DELETE FROM follower_front_log WHERE follower_account_id = ?1 OR target_account_id = ?1",
+        }]),
+        export: None,
+    },
+    Table {
+        name: "space_front_view",
+        content: &["entries", "pending"],
+        plain: &[("space_id", ID), ("account_id", ACCOUNT_ID)],
+        // what a shared space was shown of the account's front, and every view of a space it
+        // owned (the space goes with it)
+        erase: Erase::Rules(&[Rule {
+            targets: ACCOUNT,
+            sql: "DELETE FROM space_front_view WHERE account_id = ?1
+                    OR space_id IN (SELECT id FROM space WHERE owner_account_id = ?1)",
+        }]),
+        export: None,
+    },
+    Table {
+        name: "scope_access",
+        content: &[],
+        plain: &[("account_id", ACCOUNT_ID), ("scope", "a scope name")],
+        erase: Erase::Rules(&[Rule {
+            targets: ACCOUNT,
+            sql: "DELETE FROM scope_access WHERE account_id = ?1 OR scope = 'account:' || ?1
+                    OR scope IN (SELECT 'space:' || id FROM space WHERE owner_account_id = ?1)",
+        }]),
+        export: None,
+    },
+    Table {
+        name: "blob",
+        content: &["hash"],
+        plain: &[("mime", "a media type"), ("uploaded_by", ACCOUNT_ID)],
+        erase: Erase::Elsewhere("purge::drop_unused_blob, after the commit (file ownership: blobs.rs)"),
+        export: None,
+    },
+    Table {
+        name: "blob_holder",
+        content: &["hash"],
+        plain: &[("account_id", ACCOUNT_ID)],
+        erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM blob_holder WHERE account_id = ?1" }]),
+        export: None,
+    },
+    Table {
+        name: "device",
+        content: &["name", "push_endpoint", "push_p256dh", "push_auth"],
+        plain: &[
+            ("id", ID),
+            ("account_id", ACCOUNT_ID),
+            ("short_id", ID),
+            ("platform", "the platform's name"),
+            ("public_key", "the device's public key"),
+        ],
+        erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM device WHERE account_id = ?1" }]),
+        export: Some("account_id=?1"),
+    },
+    Table {
+        name: "account",
+        content: &["handle", "display_name", "avatar_blob", "settings"],
+        plain: &[("id", ID), ("kind", "the account kind"), ("clocks", CLOCKS)],
+        erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM account WHERE id = ?1" }]),
+        export: Some("id=?1"),
+    },
+    Table {
+        name: "server_meta",
+        content: &[],
+        plain: &[
+            ("key", "a setting's name"),
+            ("value", "server settings and counters: instance id, epoch, schema version, VAPID key, last error"),
+        ],
+        erase: Erase::Rules(&[]),
+        export: None,
+    },
+];
+
+/// The full-text search indexes: virtual tables (with their shadow tables) the rebuild drops
+/// and makes again.
+pub const SEARCH: &[&str] = &["message_fts", "post_fts"];
+
+/// Every projection of the op log (cleared and replayed by `project::rebuild`).
+pub fn projections() -> &'static [&'static str] {
+    crate::project::DERIVED
+}
+
+/// Is `table` declared here (a [`Table`], a projection, a search index or one of its shadows)?
+pub fn declared(table: &str) -> bool {
+    TABLES.iter().any(|t| t.name == table)
+        || projections().contains(&table)
+        || SEARCH.iter().any(|s| table == *s || table.strip_prefix(s).is_some_and(|r| r.starts_with('_')))
+}
+
+// ─── files and directories ───────────────────────────────────────────────────────────────────
+
+/// Which paths a [`Location`] covers.
+pub enum Shape {
+    /// The file itself and the named siblings (`<file><suffix>`).
+    File(&'static [&'static str]),
+    /// Everything under the directory.
+    Tree,
+    /// Files directly in the directory whose names end with one of these.
+    Files(&'static [&'static str]),
+    /// Subdirectories directly in the directory (and all under them).
+    Dirs,
+    /// Entries directly in the directory whose names start with this.
+    Named(&'static str),
+}
+
+/// How a purge erases what a location holds.
+pub enum FileErase {
+    /// The database: after the purge commits it is rewritten whole (`VACUUM`) and its WAL
+    /// emptied, so no free page or old frame keeps an erased row (D-457).
+    Scrub,
+    /// Export bundles of every account that wrote a purged op (D-458): the job rows are expired
+    /// in the transaction, their files removed after (`export_job::sweep`).
+    Bundles,
+    /// Exports the operator wrote with `chorus-server export` into the default place
+    /// (`exports/<account>-<ms>-<hex>/`): those of every account that wrote a purged op.
+    CliExports,
+    /// Short-lived working copies: all removed (an export reading one fails and can be asked
+    /// for again).
+    Scratch,
+    /// Erased by the code that owns it (named).
+    Elsewhere(&'static str),
+    /// A purge does not reach it, and why.
+    OutOfReach(&'static str),
+    /// It holds no user content, and why.
+    NoContent(&'static str),
+}
+
+/// What a backup does with a location.
+pub enum InBackup {
+    /// Copied as a consistent, compacted copy (`db::backup_to`).
+    Database,
+    /// The complete files the database copy names, by hash.
+    Blobs,
+    No(&'static str),
+}
+
+pub struct Location {
+    pub name: &'static str,
+    /// Where it is for this configuration; `None` for places outside the data and backup
+    /// directories (described, not walked).
+    pub path: Option<fn(&Config) -> PathBuf>,
+    pub shape: Shape,
+    pub erase: FileErase,
+    pub backup: InBackup,
+}
+
+fn database(cfg: &Config) -> PathBuf {
+    cfg.db_path()
+}
+fn blobs(cfg: &Config) -> PathBuf {
+    cfg.blob_dir()
+}
+fn exports_dir(cfg: &Config) -> PathBuf {
+    crate::export_job::dir(cfg)
+}
+fn export_work(cfg: &Config) -> PathBuf {
+    cfg.server.data_dir.join("export-work")
+}
+fn purge_log(cfg: &Config) -> PathBuf {
+    cfg.server.data_dir.join("purge.log")
+}
+fn tls(cfg: &Config) -> PathBuf {
+    cfg.server.data_dir.join("tls")
+}
+fn backups(cfg: &Config) -> PathBuf {
+    cfg.backup_dir()
+}
+fn rebuild_files(cfg: &Config) -> PathBuf {
+    cfg.db_path().with_extension("db.rebuild")
+}
+fn set_aside(cfg: &Config) -> PathBuf {
+    crate::project::set_aside_path(&cfg.db_path())
+}
+
+const NOT_KEPT: &str = "a copy made for its account on request; asked for again after a restore";
+const BEFORE: &str =
+    "copies made before a purge keep its content until rotation removes them (D-053); a purge never writes them";
+
+/// Every place on disk the server keeps something, in the order a backup takes them.
+pub const FILES: &[Location] = &[
+    Location {
+        name: "database",
+        path: Some(database),
+        shape: Shape::File(&["-wal", "-shm"]),
+        erase: FileErase::Scrub,
+        backup: InBackup::Database,
+    },
+    Location {
+        name: "files (attachments, avatars, emoji; uploads in progress)",
+        path: Some(blobs),
+        shape: Shape::Tree,
+        erase: FileErase::Elsewhere("purge::drop_unused_blob; partial uploads: blobs.rs"),
+        backup: InBackup::Blobs,
+    },
+    Location {
+        name: "export bundles",
+        path: Some(exports_dir),
+        shape: Shape::Files(&[".zip", ".zip.part"]),
+        erase: FileErase::Bundles,
+        backup: InBackup::No(NOT_KEPT),
+    },
+    Location {
+        name: "CLI exports",
+        path: Some(exports_dir),
+        shape: Shape::Dirs,
+        erase: FileErase::CliExports,
+        backup: InBackup::No(NOT_KEPT),
+    },
+    Location {
+        name: "export scratch",
+        path: Some(export_work),
+        shape: Shape::Tree,
+        erase: FileErase::Scratch,
+        backup: InBackup::No("working copies of an export being made"),
+    },
+    Location {
+        name: "purge log",
+        path: Some(purge_log),
+        shape: Shape::File(&[]),
+        erase: FileErase::NoContent("what was asked, op ids and file hashes: the audit D-053 keeps"),
+        backup: InBackup::No("an audit beside the data"),
+    },
+    Location {
+        name: "TLS certificate",
+        path: Some(tls),
+        shape: Shape::Tree,
+        erase: FileErase::NoContent("the server's own certificate and key (Chorus Home)"),
+        backup: InBackup::No("made again on start"),
+    },
+    Location {
+        name: "rebuild in progress",
+        path: Some(rebuild_files),
+        shape: Shape::File(&["-journal"]),
+        erase: FileErase::OutOfReach(
+            "exists only while `chorus-server rebuild` holds the database locked; no purge runs then",
+        ),
+        backup: InBackup::No("temporary"),
+    },
+    Location {
+        name: "database set aside by a rebuild",
+        path: Some(set_aside),
+        shape: Shape::File(&[]),
+        erase: FileErase::OutOfReach("put back (or removed) before the server or a purge opens the database"),
+        backup: InBackup::No("temporary"),
+    },
+    Location {
+        name: "backup snapshots",
+        path: Some(backups),
+        shape: Shape::Named("chorus-"),
+        erase: FileErase::OutOfReach(BEFORE),
+        backup: InBackup::No("it is the backup"),
+    },
+    Location {
+        name: "backup file pool",
+        path: Some(backups),
+        shape: Shape::Named("blobs"),
+        erase: FileErase::OutOfReach(BEFORE),
+        backup: InBackup::No("it is the backup"),
+    },
+    Location {
+        name: "pre-migration snapshots",
+        path: Some(backups),
+        shape: Shape::Named("pre-migrate-"),
+        erase: FileErase::OutOfReach(
+            "taken before a migration, never rotated; a purge refuses an unmigrated database so it never makes one of its own target (D-458)",
+        ),
+        backup: InBackup::No("it is a backup"),
+    },
+    Location {
+        name: "catch-up spools",
+        path: None,
+        shape: Shape::Tree,
+        erase: FileErase::OutOfReach(
+            "unlinked temporary files holding a page of ops for one socket; gone when it closes, like ops a device already synced",
+        ),
+        backup: InBackup::No("temporary"),
+    },
+];
+
+impl Location {
+    /// Does this location cover `path` (for this configuration)?
+    pub fn covers(&self, cfg: &Config, path: &Path) -> bool {
+        let Some(at) = self.path.map(|f| f(cfg)) else { return false };
+        match self.shape {
+            Shape::File(siblings) => {
+                path == at || siblings.iter().any(|s| path == PathBuf::from(format!("{}{s}", at.display())).as_path())
+            }
+            Shape::Tree => path.starts_with(&at) && path != at,
+            Shape::Files(suffixes) => {
+                path.parent() == Some(at.as_path())
+                    && path.is_file()
+                    && path.file_name().is_some_and(|n| suffixes.iter().any(|s| n.to_string_lossy().ends_with(s)))
+            }
+            Shape::Dirs => path.strip_prefix(&at).ok().and_then(|r| r.components().next()).is_some_and(|first| {
+                let top = at.join(first);
+                top.is_dir()
+            }),
+            Shape::Named(prefix) => path
+                .strip_prefix(&at)
+                .ok()
+                .and_then(|r| r.components().next())
+                .is_some_and(|first| first.as_os_str().to_string_lossy().starts_with(prefix)),
+        }
+    }
+}
+
+// ─── what a purge runs ───────────────────────────────────────────────────────────────────────
+
+/// Fill the purge's temp tables (see [`Rule`]) from the op ids it rewrites. Run before the
+/// rewrite, in the purge transaction.
+pub fn select(conn: &Connection, ids: &[String], account: Option<&str>) -> anyhow::Result<()> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS purge_op(id TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS purge_entity(id TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS purge_author(id TEXT PRIMARY KEY);
+         DELETE FROM temp.purge_op; DELETE FROM temp.purge_entity; DELETE FROM temp.purge_author;",
+    )?;
+    {
+        let mut st = conn.prepare("INSERT OR IGNORE INTO temp.purge_op(id) VALUES (?1)")?;
+        for id in ids {
+            st.execute([id])?;
+        }
+    }
+    // what the ops created (their own content), not what they pointed at: a purged reaction
+    // takes its own notification, not the message's
+    conn.execute(
+        "INSERT OR IGNORE INTO temp.purge_entity(id) SELECT entity_id FROM op
+         WHERE id IN (SELECT id FROM temp.purge_op) AND entity_id IS NOT NULL
+           AND (kind = 'message.send' OR kind LIKE '%.create')",
+        [],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO temp.purge_author(id) SELECT account_id FROM op
+         WHERE id IN (SELECT id FROM temp.purge_op) AND account_id IS NOT NULL",
+        [],
+    )?;
+    if let Some(a) = account {
+        conn.execute("INSERT OR IGNORE INTO temp.purge_author(id) VALUES (?1)", [a])?;
+    }
+    Ok(())
+}
+
+/// Erase the target's rows from every [`TABLES`] entry, in order, in the purge transaction
+/// (after [`select`]). Projections are left to the rebuild that follows.
+pub fn erase_rows(conn: &Connection, kind: TargetKind, account: Option<&str>, purged: &str) -> anyhow::Result<()> {
+    for t in TABLES {
+        erase_table(conn, t, kind, account, purged)?;
+    }
+    Ok(())
+}
+
+/// One entry's part of [`erase_rows`]; returns the rows it changed.
+pub fn erase_table(
+    conn: &Connection,
+    t: &Table,
+    kind: TargetKind,
+    account: Option<&str>,
+    purged: &str,
+) -> anyhow::Result<usize> {
+    let mut n = 0;
+    match &t.erase {
+        Erase::OpLog => {
+            n += conn.execute(
+                &format!("UPDATE {} SET payload = ?1 WHERE id IN (SELECT id FROM temp.purge_op)", t.name),
+                [purged],
+            )?;
+        }
+        Erase::Rules(rules) => {
+            for r in rules.iter().filter(|r| r.targets.contains(&kind)) {
+                let mut st = conn.prepare(r.sql)?;
+                n += if st.parameter_count() == 0 { st.execute([])? } else { st.execute([account])? };
+            }
+        }
+        Erase::Elsewhere(_) => {}
+    }
+    Ok(n)
+}
+
+/// Does a purge of `kind` erase anything of `t` through [`erase_rows`]?
+pub fn applies(t: &Table, kind: TargetKind) -> bool {
+    match &t.erase {
+        Erase::OpLog => true,
+        Erase::Rules(rules) => rules.iter().any(|r| r.targets.contains(&kind)),
+        Erase::Elsewhere(_) => false,
+    }
+}
+
+/// The accounts that wrote a purged op (after [`select`]).
+pub fn authors(conn: &Connection) -> anyhow::Result<Vec<String>> {
+    let exists: bool = conn
+        .query_row("SELECT 1 FROM temp.sqlite_master WHERE name = 'purge_author'", [], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false);
+    if !exists {
+        return Ok(Vec::new());
+    }
+    let mut st = conn.prepare("SELECT id FROM temp.purge_author ORDER BY id")?;
+    Ok(st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+}
+
+/// After the purge commits: erase what [`FILES`] holds for it outside the database (export
+/// bundles, CLI exports and scratch copies of the accounts in `authors`). The database's own
+/// scrub and the attachment files are the purge's last steps.
+pub fn erase_files(cfg: &Config, conn: &Connection, authors: &[String]) -> anyhow::Result<()> {
+    for loc in FILES {
+        let Some(at) = loc.path.map(|f| f(cfg)) else { continue };
+        match loc.erase {
+            FileErase::Bundles => {
+                crate::export_job::sweep(conn, cfg)?;
+            }
+            FileErase::CliExports => {
+                let Ok(entries) = std::fs::read_dir(&at) else { continue };
+                for e in entries.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if e.path().is_dir() && authors.iter().any(|a| name.starts_with(&format!("{a}-"))) {
+                        std::fs::remove_dir_all(e.path())?;
+                    }
+                }
+            }
+            FileErase::Scratch => clear(&at)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Remove every scratch location's files (a purge; and at start, what a crash left).
+pub fn clear_scratch(cfg: &Config) -> anyhow::Result<()> {
+    for loc in FILES.iter().filter(|l| matches!(l.erase, FileErase::Scratch)) {
+        if let Some(at) = loc.path.map(|f| f(cfg)) {
+            clear(&at)?;
+        }
+    }
+    Ok(())
+}
+
+fn clear(dir: &Path) -> anyhow::Result<()> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Ok(()) };
+    for e in entries.flatten() {
+        let p = e.path();
+        let gone = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        if let Err(e) = gone
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e.into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every table after every migration is declared, and every text or blob column of a
+    /// non-projection table is either content or says why it is not.
+    #[test]
+    fn the_schema_holds_no_unregistered_user_content() {
+        let mut c = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut c).unwrap();
+        let tables: Vec<String> = c
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut problems = Vec::new();
+        for t in &tables {
+            if !declared(t) {
+                problems.push(format!("table {t} is not in data_locations (a projection, a search index or a Table)"));
+                continue;
+            }
+            let Some(entry) = TABLES.iter().find(|e| e.name == t) else { continue };
+            let cols: Vec<(String, String)> = c
+                .prepare(&format!("SELECT name, upper(type) FROM pragma_table_xinfo('{t}')"))
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            for (col, ty) in &cols {
+                let texty = ty.is_empty()
+                    || ty.contains("TEXT")
+                    || ty.contains("CHAR")
+                    || ty.contains("CLOB")
+                    || ty.contains("BLOB");
+                let known = entry.content.contains(&col.as_str()) || entry.plain.iter().any(|(p, _)| p == col);
+                if texty && !known {
+                    problems.push(format!("{t}.{col} ({ty}) is neither content nor a plain column with a reason"));
+                }
+            }
+            for col in entry.content.iter().chain(entry.plain.iter().map(|(p, _)| p)) {
+                if !cols.iter().any(|(c, _)| c == col) {
+                    problems.push(format!("{t}.{col} is declared but not in the schema"));
+                }
+            }
+        }
+        for e in TABLES {
+            if !tables.contains(&e.name.to_string()) {
+                problems.push(format!("{} is declared but not in the schema", e.name));
+            }
+        }
+        for p in projections() {
+            if !tables.contains(&p.to_string()) {
+                problems.push(format!("projection {p} is not in the schema"));
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// Every erase rule is valid SQL against the current schema (an empty selection).
+    #[test]
+    fn every_rule_runs() {
+        let mut c = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut c).unwrap();
+        select(&c, &[], None).unwrap();
+        for kind in EVERY {
+            erase_rows(&c, *kind, Some("nobody"), "{\"purged\":true}").unwrap();
+        }
+    }
+}

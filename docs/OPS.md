@@ -108,7 +108,7 @@ Every option also has a default in code; the file may be empty.
 ```
 chorus-server serve                     # what the service runs
 chorus-server invite --kind system|person [--expires 7d]   # prints URL + QR in terminal
-chorus-server backup [--to path]        # online backup (SQLite backup API) + blob manifest
+chorus-server backup [--to path]        # online backup (VACUUM INTO: no free pages, D-457) + blob manifest
 chorus-server restore --from <snapshot> --into <new dir>   # verifies, bumps epoch (SYNC.md §7.3)
 chorus-server rebuild [--in-place]      # rebuild all projections from the op log, server stopped: built in a
                                         # fresh file (no journal), checked, swapped in (R19); --in-place: the old way
@@ -121,8 +121,12 @@ chorus-server import-account --from <bundle.zip> [--handle NEW] [--check]   # on
                                         # prints a one-time device invite. --check: report only
 chorus-server check                     # integrity_check, digests, orphan blobs, config
 chorus-server purge --message <id> | --op <id> | --account <id> [--yes]   # the only true erase (D-053): asks to
-                                        # confirm, rebuilds projections, deletes files nothing uses,
-                                        # logs to data/purge.log; devices and old backups keep copies
+                                        # confirm; erases every store data_locations.rs declares and
+                                        # rebuilds projections in one transaction (D-457), drops the
+                                        # authors' export bundles (D-458), deletes files nothing uses,
+                                        # rewrites the database file (VACUUM: ~20 s per GB), logs to
+                                        # data/purge.log; devices and old backups keep copies. Refuses
+                                        # a database that needs migrating: start the server once first
                                         # --account removes a non-admin account (e.g. a test
                                         # account) with everything it wrote; admins are refused
 chorus-server seed --to <new dir>       # test data for the SPEC §9 budgets

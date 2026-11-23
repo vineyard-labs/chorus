@@ -11,7 +11,8 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{config::Config, db, now_ms, project};
+use crate::data_locations::{self, InBackup};
+use crate::{config::Config, db, now_ms};
 
 #[derive(Debug, Serialize, Deserialize)]
 struct BlobEntry {
@@ -69,6 +70,38 @@ fn safe_remove_snapshot(root: &Path, snapshot: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The complete files the copied database names, into the shared pool under `root`.
+fn copy_blobs(cfg: &Config, root: &Path, database: &Path) -> anyhow::Result<Vec<BlobEntry>> {
+    let copied = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut stmt = copied.prepare("SELECT hash, size FROM blob WHERE is_complete = 1 ORDER BY hash")?;
+    let rows = stmt.query_map([], |r| Ok(BlobEntry { hash: r.get(0)?, size: r.get::<_, i64>(1)? as u64 }))?;
+    let mut blobs = Vec::new();
+    for row in rows {
+        let entry = row?;
+        let source = blob_path(&cfg.blob_dir(), &entry.hash)?;
+        let target = blob_path(&root.join("blobs"), &entry.hash)?;
+        let (actual_hash, actual_size) = digest(&source)?;
+        ensure!(actual_hash == entry.hash && actual_size == entry.size, "source blob mismatch: {}", entry.hash);
+        if target.exists() {
+            let (existing_hash, existing_size) = digest(&target)?;
+            ensure!(existing_hash == entry.hash && existing_size == entry.size, "backup blob mismatch: {}", entry.hash);
+        } else {
+            fs::create_dir_all(target.parent().unwrap())?;
+            let part = target.with_extension(format!("part-{:08x}", rand::random::<u32>()));
+            fs::copy(&source, &part)?;
+            let (copied_hash, copied_size) = digest(&part)?;
+            ensure!(
+                copied_hash == entry.hash && copied_size == entry.size,
+                "blob changed during backup: {}",
+                entry.hash
+            );
+            fs::rename(part, target)?;
+        }
+        blobs.push(entry);
+    }
+    Ok(blobs)
+}
+
 /// Create one self-describing snapshot directory inside `to` (or configured `backup.dir`).
 /// The DB copy is made through SQLite's online backup API; blobs are copied by content hash.
 pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
@@ -79,40 +112,21 @@ pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
     let snapshot = root.join(format!("chorus-{stamp}-{:08x}", rand::random::<u32>()));
     fs::create_dir(&snapshot)?;
     let result = (|| -> anyhow::Result<()> {
-        let source = db::open(&cfg.db_path())?;
+        // what a backup takes is what data_locations says it takes, in its order (the database
+        // first: the files to copy are the ones its copy names)
         let database = snapshot.join("chorus.db");
-        db::backup_to(&source, &database)?;
-        let (database_sha256, _) = digest(&database)?;
-        let copied = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let mut stmt = copied.prepare("SELECT hash, size FROM blob WHERE is_complete = 1 ORDER BY hash")?;
-        let rows = stmt.query_map([], |r| Ok(BlobEntry { hash: r.get(0)?, size: r.get::<_, i64>(1)? as u64 }))?;
+        let mut database_sha256 = String::new();
         let mut blobs = Vec::new();
-        for row in rows {
-            let entry = row?;
-            let source = blob_path(&cfg.blob_dir(), &entry.hash)?;
-            let target = blob_path(&root.join("blobs"), &entry.hash)?;
-            let (actual_hash, actual_size) = digest(&source)?;
-            ensure!(actual_hash == entry.hash && actual_size == entry.size, "source blob mismatch: {}", entry.hash);
-            if target.exists() {
-                let (existing_hash, existing_size) = digest(&target)?;
-                ensure!(
-                    existing_hash == entry.hash && existing_size == entry.size,
-                    "backup blob mismatch: {}",
-                    entry.hash
-                );
-            } else {
-                fs::create_dir_all(target.parent().unwrap())?;
-                let part = target.with_extension(format!("part-{:08x}", rand::random::<u32>()));
-                fs::copy(&source, &part)?;
-                let (copied_hash, copied_size) = digest(&part)?;
-                ensure!(
-                    copied_hash == entry.hash && copied_size == entry.size,
-                    "blob changed during backup: {}",
-                    entry.hash
-                );
-                fs::rename(part, target)?;
+        for loc in data_locations::FILES {
+            match loc.backup {
+                InBackup::Database => {
+                    let source = db::open(&cfg.db_path())?;
+                    db::backup_to(&source, &database)?;
+                    database_sha256 = digest(&database)?.0;
+                }
+                InBackup::Blobs => blobs = copy_blobs(cfg, &root, &database)?,
+                InBackup::No(_) => {}
             }
-            blobs.push(entry);
         }
         let manifest = Manifest { format: 1, created_at_ms: now_ms(), database_sha256, blobs };
         let mut file = File::create(snapshot.join("manifest.json"))?;
@@ -133,9 +147,9 @@ fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
         let source = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db::backup_to(&source, &verify)?;
         let mut rebuilt = db::open(&verify)?;
-        project::rebuild(&mut rebuilt)?;
+        crate::project::rebuild(&mut rebuilt)?;
         rebuilt.execute("ATTACH DATABASE ?1 AS source", [database.to_string_lossy().as_ref()])?;
-        for table in project::DERIVED {
+        for table in data_locations::projections() {
             // What a rebuild must reproduce exactly. Daily totals cut open intervals at "now" and
             // review cards stamp when they were made, so those depend on when they ran; the read
             // state's running parts are bookkeeping (migration 0004), not the position itself.
@@ -178,17 +192,27 @@ pub fn restore(from: &Path, into: &Path) -> anyhow::Result<()> {
     let result = (|| -> anyhow::Result<()> {
         let manifest: Manifest = serde_json::from_slice(&fs::read(from.join("manifest.json"))?)?;
         ensure!(manifest.format == 1, "unsupported backup manifest format");
-        let source_db = from.join("chorus.db");
-        ensure!(digest(&source_db)?.0 == manifest.database_sha256, "database checksum mismatch");
         let database = staging.join("chorus.db");
-        fs::copy(&source_db, &database)?;
-        for entry in &manifest.blobs {
-            let source = blob_path(&from.parent().unwrap_or(from).join("blobs"), &entry.hash)?;
-            let target = blob_path(&staging.join("blobs"), &entry.hash)?;
-            let (hash, size) = digest(&source)?;
-            ensure!(hash == entry.hash && size == entry.size, "backup blob mismatch: {}", entry.hash);
-            fs::create_dir_all(target.parent().unwrap())?;
-            fs::copy(source, target)?;
+        // back what the backup took (data_locations), each to its place in the new data directory
+        for loc in data_locations::FILES {
+            match loc.backup {
+                InBackup::Database => {
+                    let source_db = from.join("chorus.db");
+                    ensure!(digest(&source_db)?.0 == manifest.database_sha256, "database checksum mismatch");
+                    fs::copy(&source_db, &database)?;
+                }
+                InBackup::Blobs => {
+                    for entry in &manifest.blobs {
+                        let source = blob_path(&from.parent().unwrap_or(from).join("blobs"), &entry.hash)?;
+                        let target = blob_path(&staging.join("blobs"), &entry.hash)?;
+                        let (hash, size) = digest(&source)?;
+                        ensure!(hash == entry.hash && size == entry.size, "backup blob mismatch: {}", entry.hash);
+                        fs::create_dir_all(target.parent().unwrap())?;
+                        fs::copy(source, target)?;
+                    }
+                }
+                InBackup::No(_) => {}
+            }
         }
         let mut conn = db::open(&database)?;
         let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
