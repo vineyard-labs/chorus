@@ -245,29 +245,40 @@ fn recover_upload(
             if crate::accounts::suspended(conn, &probe.account).map_err(internal)? {
                 return Ok(());
             }
-            match file_matches(&part, &probe.hash) {
-                Ok(true) => {
-                    let settled = finish_verified(
-                        conn,
-                        cfg,
-                        open,
-                        &probe.hash,
-                        &probe.account,
-                        probe.size,
-                        &probe.mime,
-                        &part,
-                        probe.legacy,
-                        now,
-                    );
-                    if let Err(e) = settled {
-                        tracing::warn!(blob = %probe.hash, error = %e.1, "recovery: the rename is refused for now; kept for the next sweep");
-                    }
-                }
-                Ok(false) => {
-                    drop_upload(conn, probe)?;
-                }
+            // The cheap "would its grant fit at all" before reading the file: a parked upload under
+            // a quota that still refuses it is skipped without hashing up to 100 MB every minute
+            // and at every start (D1 round 7 finding 6). Its state is NOT trusted instead of the
+            // hash: a crash can leave a `verified` row with a stale destination and a part that no
+            // longer matches (`a_drop_removes_the_attribution_before_it_unlinks`), and only the
+            // hash can tell.
+            if !crate::accounts::fits_uploading(conn, cfg, &probe.account, probe.size, Some(&probe.hash))
+                .map_err(internal)?
+            {
+                return Ok(());
+            }
+            let matches = match file_matches(&part, &probe.hash) {
+                Ok(m) => m,
                 // The part vanished or cannot be read: keep the row and retry next sweep.
-                Err(_) => {}
+                Err(_) => return Ok(()),
+            };
+            if !matches {
+                drop_upload(conn, probe)?;
+                return Ok(());
+            }
+            let settled = finish_verified(
+                conn,
+                cfg,
+                open,
+                &probe.hash,
+                &probe.account,
+                probe.size,
+                &probe.mime,
+                &part,
+                probe.legacy,
+                now,
+            );
+            if let Err(e) = settled {
+                tracing::warn!(blob = %probe.hash, error = %e.1, "recovery: the rename is refused for now; kept for the next sweep");
             }
         }
         // Partly received, or nothing on disk: an abandoned upload. Its part goes, the row stops
@@ -324,6 +335,8 @@ std::thread_local! {
     static FAIL_DROP_UNLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Deterministic failure of the finish rename (D1 round 7 finding 4's takeover case).
     static FAIL_FINISH_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many whole-file hashes a test's code path took (D1 round 7 finding 6).
+    static HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The single filesystem step that turns a verified part into the stored file (a test can make it
@@ -1692,7 +1705,14 @@ enum Chunk {
 /// Total open uploads for `account` (all in-progress uploads and proofs stage in `blob_upload`,
 /// D-119, R5 Group A).
 fn open_upload_count(conn: &rusqlite::Connection, account: &str) -> Result<i64, BlobError> {
-    conn.query_row("SELECT count(*) FROM blob_upload WHERE account_id = ?1", [account], |r| r.get(0)).map_err(internal)
+    // Parked rows (`verified`, `renamed`) wait for a grant, not for a request: they must not hold
+    // the account's open-upload slots (D1 round 7 finding 6).
+    conn.query_row(
+        "SELECT count(*) FROM blob_upload WHERE account_id = ?1 AND state NOT IN ('verified', 'renamed')",
+        [account],
+        |r| r.get(0),
+    )
+    .map_err(internal)
 }
 
 /// Phase 1, on the writer (test helper that acquires the shared upload/purge guard before `db.write`).
@@ -1870,6 +1890,8 @@ fn write_chunk(part: &std::path::Path, start: u64, bytes: &[u8], complete: bool,
 /// Whether the file at `path` hashes to `hash`, read in bounded pieces: on a blocking thread, with
 /// no writer and no lane permit (an upload's final write, and a HEAD that finishes a crashed one).
 fn file_matches(path: &std::path::Path, hash: &str) -> std::io::Result<bool> {
+    #[cfg(test)]
+    HASHES.with(|c| c.set(c.get() + 1));
     let mut f = fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];
@@ -4350,6 +4372,69 @@ mod tests {
         }
         assert!(part.is_file(), "its bytes are not thrown away");
         s.shutdown();
+    }
+
+    /// Round 7 (D1 review finding 6): a parked (over-quota) upload was re-hashed in full by every
+    /// expiry sweep and every start, under the writer, for ever - up to 200 x 100 MB a minute while
+    /// every write waited. The cheap quota check now comes before the hash.
+    #[test]
+    fn a_parked_over_quota_upload_is_not_rehashed_by_every_sweep() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-r7-parked-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let bytes = vec![0x62u8; 4096];
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        let part = part_for(&dest, "a");
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::fs::write(&part, &bytes).unwrap();
+        let now = 1_790_000_000_000i64;
+        conn.execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+             VALUES (?1,'a',?2,'application/octet-stream',?2,?3,'verified')",
+            rusqlite::params![hash, bytes.len() as i64, now],
+        )
+        .unwrap();
+        // a quota one byte short of the file: the grant is refused for now, and every sweep used to
+        // read all 4 KB to learn that
+        crate::accounts::set_quota(&conn, "a", Some(1), now).unwrap();
+        let open = open_set();
+        HASHES.with(|c| c.set(0));
+        for _ in 0..2 {
+            crate::blobs::expire_uploads(&conn, &cfg, now + 60_000, 0, &open).unwrap();
+        }
+        let hashes = HASHES.with(std::cell::Cell::get);
+        assert_eq!(hashes, 0, "a parked upload was read {hashes} times by two sweeps");
+        let rows: i64 =
+            conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1, "the parked upload and its bytes are kept");
+        assert!(part.is_file());
+    }
+
+    /// Round 7 (D1 review finding 6): two parked uploads must not block each other under a quota
+    /// either one fits, and parked rows must not hold the account's open-upload slots.
+    #[test]
+    fn parked_uploads_do_not_block_each_other_or_hold_slots() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+        for (n, state) in [(1u8, "verified"), (2, "renamed"), (3, "receiving")] {
+            let hash = format!("{:064x}", u32::from(n));
+            conn.execute(
+                "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+                 VALUES (?1,'a',100,'application/octet-stream',100,0,?2)",
+                rusqlite::params![hash, state],
+            )
+            .unwrap();
+        }
+        assert_eq!(crate::accounts::reserved(&conn, "a", None).unwrap(), 100, "only the row still receiving reserves");
+        assert_eq!(open_upload_count(&conn, "a").unwrap(), 1, "parked rows do not hold the account's slots");
+        // and a parked 100 MB upload finishes once the quota allows it
+        assert!(crate::accounts::fits_uploading(&conn, &crate::config::Config::default(), "a", 100, Some("")).unwrap());
     }
 
     /// R4 Hyd-3 / R5 Group E (Astra #10) and round 6 (Opus nit N1): a pre-0030 legacy upload whose

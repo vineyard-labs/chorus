@@ -167,9 +167,14 @@ pub fn fits(conn: &Connection, cfg: &crate::config::Config, account: &str, add: 
 /// The declared bytes of the account's uploads in progress (all staged in `blob_upload`, whether
 /// the hash is new or already stored privately by another account), minus `except` when the caller
 /// is about to complete that one (D-119, D-167 finding 4, R5 Group A).
+///
+/// A `verified` or `renamed` row is parked: every byte is on disk and only its grant is missing, so
+/// it reserves nothing more and must not count against another parked upload (D1 round 7 finding 6
+/// - two parked uploads used to block each other for ever under a quota either one fits).
 pub fn reserved(conn: &Connection, account: &str, except: Option<&str>) -> anyhow::Result<u64> {
     let bytes: i64 = conn.query_row(
-        "SELECT coalesce(sum(size), 0) FROM blob_upload WHERE account_id = ?1 AND hash <> coalesce(?2, '')",
+        "SELECT coalesce(sum(size), 0) FROM blob_upload
+         WHERE account_id = ?1 AND hash <> coalesce(?2, '') AND state NOT IN ('verified', 'renamed')",
         params![account, except],
         |r| r.get(0),
     )?;
