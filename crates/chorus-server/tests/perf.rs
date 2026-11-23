@@ -577,6 +577,9 @@ fn deep_thread_chain_32_budgets() {
 /// more than this bench's small one. It closes with `identity_cache` (IDENTITY.md §3.3) or the
 /// ACCESS.md tables. A deploy containing D3 waits on it until it passes or the owner accepts it.
 ///
+/// Measured at D3 r10 (release, 3 runs): exclusions 1.41–1.74 ms/op at depth 32, 0.38–0.43 flat;
+/// the DM passes here (0.15–0.17 / 0.05–0.07) only because this account is tiny.
+///
 /// `cargo test --release -p chorus-server --test perf fanout_identity_cache_gap -- --ignored --nocapture`
 #[test]
 #[ignore]

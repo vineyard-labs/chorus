@@ -2046,24 +2046,47 @@ passes alone at 117–132 ms; four gate attempts tonight failed only on it (154�
 other stage green. The common brief's rule applies: run it alone twice, gate once more, then report
 without looping.
 
-## Notification fan-out at depth 32: a known gap against the ingest budget (2026-11-23, D3 r9)
+## Notification fan-out: the identity_cache gap against the ingest budget (2026-11-23, D3 r9, r10)
 
 SPEC §9 asks for 2 000 ops/s of ingestion, 0.5 ms per op, and `activity::on_op` runs inside the
-ingest call. `tests/perf.rs::deep_thread_chain_32_budgets` (release, `--ignored`) asserts that for
-a message in a 32-deep thread with 9 other members, against a flat-channel control. It fails today
-and is kept strict on purpose.
+ingest call. Two release benches in `tests/perf.rs` (`--ignored`) measure it with every recipient
+notified (`notify_channel: all`), so the queue runs and inserts for each:
 
-- Round 9 cut the cost from 1.98 to about 1.45–1.77 ms/op. The chain is walked once per op
-  (`visibility::Chains`) and the walk is shared by the sync rule (`visibility::op_recipients`) and
-  every recipient's chat policy (`identity_load::chat_policy_after`). Core `access::exclusions`
-  skips the chain walk when the account has no `chat_exclude` prefs, and a thread level builds the
-  `here` pool only when there are exclusions to apply. Both shortcuts give exactly the same answers.
-- The flat control is 0.43–0.54 ms/op on the owner's PC under normal desktop load, so it is
-  already at the edge.
-- What is left is per recipient: one cold identity resolve. At depth 32 that is about 0.06 ms of
-  `identity_load::load`, because every chat on the chain is loaded with its parent, and about
-  0.07 ms of resolve and stage 4 over the 33 chats. Per op, the sync rule costs about 0.1 ms more
-  than flat.
-- Nine recipients times that cost is the gap. It closes with `identity_cache` (IDENTITY.md §3.3)
-  or the ACCESS.md tables, which answer "kept / closed" without a resolve per recipient. Do not
-  loosen the assertion to make it pass.
+- `deep_thread_chain_32_budgets`: a shared space, 9 recipients, none with a `chat_exclude:` pref, a
+  message in a 32-deep thread and a flat control. **Meets the budget** since D3 r10.
+- `fanout_identity_cache_gap`: a DM (1 recipient) and a shared space whose 9 recipients each have a
+  `chat_exclude:` pref, at depth 32 and flat. **Fails today and is kept strict on purpose**; do not
+  loosen it.
+
+What the cost is made of:
+
+- The sync rule (`visibility::op_recipients`) walks the chain once per op (`visibility::Chains`).
+- Each recipient's chat policy is worked out once per op (`identity_load::chat_policy_after`, D3
+  r10; before, `queue` resolved every notified recipient a second time and walked the chain again).
+  In a shared space, an account without a `chat_exclude:` pref is answered from the walk and one
+  space read, with no load and no resolve. That answer is exactly the full resolve's
+  (`fanout_agreement::the_chat_policy_shortcut_equals_the_full_resolve`).
+- A DM recipient, or one with any `chat_exclude:` pref (cleared ones too), still pays one cold
+  resolve. Its cost is **per recipient × that account's identity data**: `identity_load::load`
+  reads all of its prefs, members, groups and states and every chat of every space it is in. On
+  the benches' tiny accounts that is about 0.05–0.15 ms; on §13's world (500 members, 400 chats)
+  about 2 ms. So the bench's DM case passing says nothing about a real DM.
+- The fan-out's per-recipient statements (`pref`, names, the notification insert) are cached
+  (D3 r10); uncached, they cost more than the policies.
+
+Numbers (release, owner's PC under normal desktop load, ms per op, 3 runs each):
+
+| Code | shared d32 | shared flat | DM d32 | DM flat | exclusions d32 | exclusions flat |
+| --- | --- | --- | --- | --- | --- | --- |
+| r9 (`4f8e2b95`), realistic bench | 3.446 / 3.099 / 3.240 | 1.001 / 1.125 / 1.014 | 0.537 / 0.602 / 0.498 | 0.206 / 0.183 / 0.166 | 4.596 / 4.686 / 4.481 | 1.240 / 1.155 / 1.301 |
+| policy once, shortcut (`584094b1`) | 0.542 / 0.534 / 0.513 | 0.403 / 0.460 / 0.406 | 0.207 / 0.219 / 0.223 | 0.116 / 0.113 / 0.106 | 1.572 / 1.670 / 1.544 | 0.604 / 0.578 / 0.610 |
+| + cached statements (D3 r10 final) | 0.398 / 0.382 / 0.480 | 0.253 / 0.250 / 0.266 | 0.153 / 0.166 / 0.171 | 0.060 / 0.066 / 0.050 | 1.409 / 1.736 / 1.423 | 0.425 / 0.421 / 0.380 |
+
+(Round 9's own bench notified nobody, so its 1.43–1.77 ms/op skipped the queue entirely.) The
+shared case's margin is thin (0.48 in one run): anything added per recipient on that path needs a
+bench run.
+
+**The gap:** recipients with exclusions (1.4–1.7 ms/op at depth 32 here) and DMs with realistic
+accounts (about 2 ms per cold resolve). It closes with `identity_cache` (IDENTITY.md §3.3) or the
+ACCESS.md tables. Any deploy containing D3 waits on it until the measured worst case meets SPEC §9
+or the owner accepts the numbers (PROGRESS.md board).

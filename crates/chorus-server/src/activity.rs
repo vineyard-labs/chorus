@@ -23,26 +23,24 @@ use crate::push;
 
 fn name_of(conn: &Connection, member: &str) -> anyhow::Result<Option<String>> {
     Ok(conn
-        .query_row(
-            concat!("SELECT ", crate::profiles::shown_name_sql!(""), " FROM member WHERE id = ?1"),
-            [member],
-            |r| r.get(0),
-        )
+        .prepare_cached(concat!("SELECT ", crate::profiles::shown_name_sql!(""), " FROM member WHERE id = ?1"))?
+        .query_row([member], |r| r.get(0))
         .optional()?
         .flatten())
 }
 
 fn account_of_member(conn: &Connection, member: &str) -> anyhow::Result<Option<String>> {
-    Ok(conn.query_row("SELECT account_id FROM member WHERE id = ?1", [member], |r| r.get(0)).optional()?)
+    Ok(conn
+        .prepare_cached("SELECT account_id FROM member WHERE id = ?1")?
+        .query_row([member], |r| r.get(0))
+        .optional()?)
 }
 
 fn pref(conn: &Connection, account: &str, key: &str) -> anyhow::Result<Option<Value>> {
+    // asked several times per recipient of every message (D3 r10): a cached statement
     let v: Option<String> = conn
-        .query_row(
-            "SELECT value FROM pref WHERE account_id = ?1 AND device_id = '' AND key = ?2",
-            params![account, key],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT value FROM pref WHERE account_id = ?1 AND device_id = '' AND key = ?2")?
+        .query_row(params![account, key], |r| r.get(0))
         .optional()?;
     Ok(v.and_then(|s| serde_json::from_str(&s).ok()))
 }
@@ -601,28 +599,27 @@ struct ChannelMeta {
 
 fn load_channel_meta(conn: &Connection, channel_id: &str) -> anyhow::Result<ChannelMeta> {
     let mut m = conn
-        .query_row(
+        .prepare_cached(
             "SELECT c.space_id, s.kind, s.owner_account_id, s.name, s.icon, s.color,
                     c.kind, c.name, c.icon, c.color, c.avatar_blob, c.member_ids
              FROM channel c LEFT JOIN space s ON s.id = c.space_id WHERE c.id = ?1",
-            [channel_id],
-            |r| {
-                Ok(ChannelMeta {
-                    space_id: r.get(0)?,
-                    space_kind: r.get(1)?,
-                    space_owner: r.get(2)?,
-                    space_name: r.get(3)?,
-                    space_icon: r.get(4)?,
-                    space_color: r.get(5)?,
-                    kind: r.get(6)?,
-                    name: r.get(7)?,
-                    icon: r.get(8)?,
-                    color: r.get(9)?,
-                    avatar_blob: r.get(10)?,
-                    member_ids: r.get(11)?,
-                })
-            },
-        )
+        )?
+        .query_row([channel_id], |r| {
+            Ok(ChannelMeta {
+                space_id: r.get(0)?,
+                space_kind: r.get(1)?,
+                space_owner: r.get(2)?,
+                space_name: r.get(3)?,
+                space_icon: r.get(4)?,
+                space_color: r.get(5)?,
+                kind: r.get(6)?,
+                name: r.get(7)?,
+                icon: r.get(8)?,
+                color: r.get(9)?,
+                avatar_blob: r.get(10)?,
+                member_ids: r.get(11)?,
+            })
+        })
         .optional()?
         .unwrap_or_default();
     if m.kind.as_deref() == Some("thread")
@@ -654,12 +651,11 @@ struct AuthorCard {
 fn author_card(conn: &Connection, member_id: &str) -> anyhow::Result<AuthorCard> {
     type Row = (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
     let row: Option<Row> = conn
-        .query_row(
+        .prepare_cached(
             "SELECT name, display_name, color, json_extract(sigils, '$[0]'), avatar_blob
              FROM member WHERE id = ?1 AND deleted_at IS NULL",
-            [member_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
+        )?
+        .query_row([member_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
         .optional()?;
     let Some((name, display, color, sigil, avatar_blob)) = row else {
         return Ok(AuthorCard::default());
@@ -694,13 +690,12 @@ fn chat_visual(
         Some("dm") => {
             type PeerRow = (Option<String>, Option<String>, Option<String>, String);
             let peer: Option<PeerRow> = if let Some(sid) = meta.space_id.as_deref() {
-                conn.query_row(
+                conn.prepare_cached(
                     "SELECT a.handle, a.display_name, a.avatar_blob, a.kind
                      FROM space_member sm JOIN account a ON a.id = sm.account_id
                      WHERE sm.space_id = ?1 AND sm.is_present AND a.id <> ?2 LIMIT 1",
-                    params![sid, recipient],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
+                )?
+                .query_row(params![sid, recipient], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
                 .optional()?
             } else {
                 None
@@ -746,11 +741,10 @@ fn chat_visual(
         }
         Some("shared") => {
             let chan_count: i64 = if let Some(sid) = meta.space_id.as_deref() {
-                conn.query_row(
+                conn.prepare_cached(
                     "SELECT COUNT(*) FROM channel WHERE space_id = ?1 AND kind <> 'thread' AND deleted_at IS NULL",
-                    [sid],
-                    |r| r.get(0),
                 )
+                .and_then(|mut st| st.query_row([sid], |r| r.get(0)))
                 .unwrap_or(1)
             } else {
                 1
@@ -1062,11 +1056,11 @@ fn queue(
             payload["from_device"] = json!(d);
         }
         let id = chorus_core::id::new_id(now as u64, rand::random());
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO notification (id, recipient_account_id, kind, source_op_id, payload, created_at, due_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-            params![id, recipient, kind, o.id, serde_json::to_string(&payload)?, now],
-        )?;
+        )?
+        .execute(params![id, recipient, kind, o.id, serde_json::to_string(&payload)?, now])?;
     }
     Ok(())
 }
