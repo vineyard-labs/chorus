@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":2,\"x\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"
+  ],
+  "description": "The control for the nesting limit: an unknown member inside the 127 containers a JSON text may hold is read, so a newer version is answered before the unknown key is refused (laneB F7, Opus 1)",
+  "expect": {
+    "error": true,
+    "message": "newer_version"
+  },
+  "fn": "seal_envelope_check"
+}

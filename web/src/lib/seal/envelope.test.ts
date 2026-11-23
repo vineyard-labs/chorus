@@ -221,7 +221,16 @@ describe('the exported lower-level sealers own their inputs too (lbf4 H4)', () =
     // opened; they are internal now, and raw.ts seals and opens through the checked entry points
     const envelopeModule = (await import('./envelope')) as Record<string, unknown>;
     const functions = Object.keys(envelopeModule).filter((k) => typeof envelopeModule[k] === 'function').sort();
-    expect(functions).toEqual(['checkEnvelope', 'open', 'parseEnvelope', 'seal', 'sealMulti', 'snapshotEnvelope']);
+    expect(functions).toEqual([
+      'checkEnvelope',
+      'checkEnvelopeText',
+      'open',
+      'parseEnvelope',
+      'parseEnvelopeText',
+      'seal',
+      'sealMulti',
+      'snapshotEnvelope',
+    ]);
     const key = await importSecret(new Uint8Array(32).fill(0x11));
     const other = await importSecret(new Uint8Array(32).fill(0x22));
     const mixed = { kid: key.kid, seal: other.seal, wrap: key.wrap } as SealKey;

@@ -180,7 +180,13 @@ export async function sealAd(input: SealAdInput): Promise<string> {
   return call(() => wasm.sealAd(ad), json<string>);
 }
 
-/** Parse an envelope (§3.1): its form, key ids and, for `k`, its nonce and ciphertext length. */
+/**
+ * Parse an envelope (§3.1): its form, key ids and, for `k`, its nonce and ciphertext length.
+ *
+ * It takes the envelope already parsed, so it cannot see what core's reader refuses in the text
+ * before parsing (a duplicate member, a number past a double, nesting past serde's limit). For the
+ * text, which answers exactly as `seal_envelope_check` does, use `checkEnvelopeText` (laneB F7).
+ */
 export async function sealEnvelopeCheck(envelope: unknown): Promise<EnvelopeCheck> {
   const checked = JSON.stringify(snapshotEnvelope(envelope));
   return call(() => wasm.sealEnvelopeCheck(checked), json<EnvelopeCheck>);

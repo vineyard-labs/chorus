@@ -48,6 +48,10 @@ export type { HkdfLabel } from './crypto';
 
 // The handle operations: seal, open, wrap, unwrap, ECIES and signatures.
 export { open, seal, sealMulti } from './envelope';
+// An envelope's JSON text, checked as core's own reader checks it (`seal_envelope_check`); the
+// parsed-value forms (`sealEnvelopeCheck`, `open`) cannot see a duplicate member, a number past a
+// double or nesting past serde's limit (laneB F7, Opus 1; docs/NOTES.md).
+export { checkEnvelopeText } from './envelope';
 export { eciesUnwrap, eciesUnwrapKey, eciesWrap, importPublicKey, sign, verify } from './device';
 
 // The layouts: associated data, padding, envelope parsing, statements, ids, codes, Shamir, the

@@ -53,7 +53,7 @@ const table: Record<string, Entry> = {
   seal_pad: { impl: 'wasm', run: (f) => seal.sealPad(f.args[0] as string) },
   seal_unpad: { impl: 'wasm', run: (f) => seal.sealUnpad(f.args[0] as string) },
   seal_ad: { impl: 'wasm', run: (f) => seal.sealAd(obj(f) as unknown as seal.SealAdInput) },
-  seal_envelope_check: { impl: 'wasm', run: (f) => seal.sealEnvelopeCheck(JSON.parse(String(f.args[0]))) },
+  seal_envelope_check: { impl: 'webcrypto', run: (f) => seal.checkEnvelopeText(f.args[0] as string) },
   seal_wrap_ad: {
     impl: 'wasm',
     run: (f) => seal.sealWrapAd(f.args[0] as string, f.args[1] as string, f.args[2] as string),
@@ -207,7 +207,7 @@ const PENDING_ON_THE_WEB = new Set([
 
 const swTable: Record<string, (fixture: Fixture) => Promise<unknown> | unknown> = {
   seal_ad: (f) => swFixtureApi.ad(obj(f) as unknown as Parameters<typeof swFixtureApi.ad>[0]),
-  seal_envelope_check: (f) => swFixtureApi.checkEnvelope(JSON.parse(String(f.args[0]))),
+  seal_envelope_check: (f) => swFixtureApi.checkEnvelopeText(f.args[0] as string),
   seal_open: (f) => {
     const o = obj(f) as { envelope: unknown; keys: string[]; ad: string };
     return swFixtureApi.open(o.envelope, o.keys, o.ad);

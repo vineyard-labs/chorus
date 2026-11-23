@@ -7,7 +7,9 @@
 //
 // Parsing is strict and checks in core's order — version first (so a newer `$s` is
 // `newer_version` whatever else the object holds), then the keys, then the nonce and ciphertext,
-// then the sealer — so this module answers with the same codes as `seal_envelope_check`.
+// then the sealer — so this module answers with the same codes as `seal_envelope_check`. The text
+// forms (`parseEnvelopeText`, `checkEnvelopeText`) also read the JSON text as core's parser does;
+// the parsed forms cannot see what a text lost before it was parsed (laneB F7, Opus 1).
 
 import { b64, clearBytes, fromUtf8, unb64, unb64Len } from './bytes';
 import { inputs, wellFormedDeep } from './boundary';
@@ -15,7 +17,7 @@ import type { Inputs } from './boundary';
 import type { Bytes } from './bytes';
 import { canonicalBytes } from './json';
 import { jsonElements } from './elements';
-import { parseOpenedJson } from './opened-json';
+import { parseOpenedJson, serdeJson, SERDE_DEPTH } from './opened-json';
 import { aesOpen, aesSeal, key32, nonce12, unwrapWith, wrapWith } from './crypto';
 import type { SealKey } from './keys';
 import { contentKey, sealKeyOf } from './keys';
@@ -97,6 +99,10 @@ function plainObject(value: unknown): Record<string, unknown> {
  * Parse a JSON value as an envelope (§3.1); throws the documented code on a refusal. Every reflective
  * read of the value (its prototype, keys, members, the wrap list) is inside: a Proxy trap that throws,
  * or a revoked Proxy, is `bad_envelope`, never its own error (laneB F6, Opus 4, Hydrogen 1).
+ *
+ * A value already parsed cannot show what core's reader refuses in the text before parsing: a
+ * duplicate member, a number past a double, or nesting past serde's limit. `parseEnvelopeText` takes
+ * the text and does see them (laneB F7, Opus 1).
  */
 export function parseEnvelope(value: unknown): ParsedEnvelope {
   try {
@@ -105,6 +111,23 @@ export function parseEnvelope(value: unknown): ParsedEnvelope {
     if (e instanceof SealError) throw e;
     throw new SealError('bad_envelope');
   }
+}
+
+/**
+ * Parse an envelope from its JSON text, as core's `seal_envelope_check` reads it: `serde_json`
+ * first, so a lone surrogate anywhere in the text (a duplicate member's overwritten value included),
+ * a number outside a double's range and nesting past serde's limit are `bad_input` before the
+ * version, a length or an alphabet is judged (laneB F7, Opus 1).
+ */
+export function parseEnvelopeText(source: string): ParsedEnvelope {
+  const text = inputs().text(source);
+  let value: unknown;
+  try {
+    value = serdeJson(text, SERDE_DEPTH);
+  } catch {
+    throw new SealError('bad_input');
+  }
+  return parseEnvelope(value);
 }
 
 function parseEnvelopeValue(value: unknown): ParsedEnvelope {
@@ -174,7 +197,15 @@ export type EnvelopeCheck =
   | { form: 'w'; kids: string[] };
 
 export function checkEnvelope(value: unknown): EnvelopeCheck {
-  const e = parseEnvelope(value);
+  return checkParsed(parseEnvelope(value));
+}
+
+/** `seal_envelope_check` for an envelope's JSON text: the form core's own reader takes. */
+export function checkEnvelopeText(source: string): EnvelopeCheck {
+  return checkParsed(parseEnvelopeText(source));
+}
+
+function checkParsed(e: ParsedEnvelope): EnvelopeCheck {
   if (e.form === 'k') {
     return { form: 'k', kids: [encodeKid(e.kid)], nonce: b64(e.nonce), ct_len: e.ct.length };
   }

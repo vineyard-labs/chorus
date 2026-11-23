@@ -1,10 +1,35 @@
-// JSON plaintext is shared by the page and worker. Keep this file independent of the app and wasm.
+// JSON text reading is shared by the page and worker. Keep this file independent of the app and wasm.
 // §3.4 (D-305): a sealed value nests at most 128 containers, counted on the plaintext's source as
 // core's `parse_bounded` counts them, so a member a later duplicate overwrites counts too.
 export const MAX_DEPTH = 128;
+/**
+ * `serde_json`'s own recursion budget, for the JSON text core reads with `from_str` itself rather
+ * than through `parse_bounded`: an envelope (§3.1). It is one less than `MAX_DEPTH` because serde
+ * counts the outermost value as a level too, so a text of 128 containers is refused where a sealed
+ * plaintext's 128 are allowed (vectors `f7_envelope_unknown_member_depth_limit` at 127 containers
+ * and `f7_envelope_unknown_member_too_deep` at 128; laneB F7, Opus 1).
+ */
+export const SERDE_DEPTH = 127;
 export const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
+/** The JSON value of a sealed plaintext, after the checks core's bounded parser applies (§3.4). */
 export function parseOpenedJson(source: string): unknown {
+  return serdeJson(source, MAX_DEPTH);
+}
+
+/**
+ * The value `JSON.parse` gives for JSON text that core's `serde_json::from_str` reads, after
+ * refusing every text serde refuses, so a reader of the source answers exactly as core does:
+ *
+ * - a lone surrogate in any string the source holds, including one a duplicate member overwrote and
+ *   one `JSON.parse` would keep as an unpaired code unit (serde refuses the text, not the field);
+ * - a number outside the range a double has, which serde refuses (`number out of range`);
+ * - more than `containers` containers, counted on the source as serde counts them.
+ *
+ * What it cannot see is what the text itself lost before it was read: nothing here applies to a
+ * value someone already parsed (laneB F7, Opus 1; see `docs/NOTES.md`).
+ */
+export function serdeJson(source: string, containers: number): unknown {
   let value: unknown = JSON.parse(source);
 
   // JSON.parse establishes the grammar and keeps the last value for a duplicate member, as Rust
@@ -32,7 +57,7 @@ export function parseOpenedJson(source: string): unknown {
       case '[':
       case '{':
         // core counts the source's brackets before serde reads it (`parse_bounded`)
-        if (++depth > MAX_DEPTH) throw new SyntaxError('JSON nests too deep');
+        if (++depth > containers) throw new SyntaxError('JSON nests too deep');
         break;
       case ']':
       case '}':
@@ -56,7 +81,7 @@ export function parseOpenedJson(source: string): unknown {
     rewritten.push(source.slice(copiedThrough));
     value = JSON.parse(rewritten.join(''));
   }
-  checkDepth(value, 0);
+  checkDepth(value, 0, containers);
   return value;
 }
 
@@ -146,8 +171,8 @@ export function serdeNumber(token: string): number | undefined {
 }
 
 // Core applies its plaintext limit after deserialization, only to members that survived.
-function checkDepth(value: unknown, depth: number): void {
+function checkDepth(value: unknown, depth: number, containers: number): void {
   if (value === null || typeof value !== 'object') return;
-  if (depth >= MAX_DEPTH) throw new SyntaxError('sealed value nesting limit');
-  for (const member of Object.values(value)) checkDepth(member, depth + 1);
+  if (depth >= containers) throw new SyntaxError('sealed value nesting limit');
+  for (const member of Object.values(value)) checkDepth(member, depth + 1, containers);
 }

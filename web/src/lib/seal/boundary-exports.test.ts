@@ -503,6 +503,10 @@ spec(envelope.open, openSpec(() => structuredClone(wEnvelope)));
 for (const fn of [envelope.parseEnvelope, envelope.snapshotEnvelope, envelope.checkEnvelope]) {
   spec(fn, { args: () => [structuredClone(wEnvelope)], slots: [{ path: [0], kind: 'envelope' }] });
 }
+// the text forms (laneB F7): an envelope's JSON text, checked as core's parser reads it
+for (const fn of [envelope.parseEnvelopeText, envelope.checkEnvelopeText, page.checkEnvelopeText]) {
+  spec(fn, { args: () => [String(fx('envelope_check_k')[0])], slots: [{ path: [0], kind: 'text' }] });
+}
 
 // device
 const eciesUnwrapSpec = (wrapped: () => Bytes, what: string, to: string): Spec => ({
@@ -634,6 +638,9 @@ const swAd = (): Bytes => ad();
 spec(sw.buildAd, objSpec('ad_attachment_file_key', ['bound']));
 spec(sw.parseEnvelope, { args: () => [structuredClone(wEnvelope)], slots: [{ path: [0], kind: 'envelope' }] });
 spec(sw.checkEnvelope, { args: () => [structuredClone(kEnvelope)], slots: [{ path: [0], kind: 'envelope' }] });
+for (const fn of [sw.parseEnvelopeText, sw.checkEnvelopeText, sw.swFixtureApi.checkEnvelopeText]) {
+  spec(fn, { args: () => [String(fx('envelope_check_k')[0])], slots: [{ path: [0], kind: 'text' }] });
+}
 spec(sw.unwrap, {
   args: () => [swKey, swWrapped.slice(), 'share', 'acc', new Uint8Array(0)],
   slots: [

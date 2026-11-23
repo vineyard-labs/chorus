@@ -14,7 +14,7 @@ import { Inputs, utf8Length, wellFormedDeep } from './boundary';
 import { clearBytes } from './bytes';
 import { jsonElements } from './elements';
 import { isReadKey } from './keyring-read';
-import { LONE_SURROGATE, parseOpenedJson } from './opened-json';
+import { LONE_SURROGATE, parseOpenedJson, serdeJson, SERDE_DEPTH } from './opened-json';
 
 export const SW_CODES = [
   'bad_base64',
@@ -283,6 +283,10 @@ function plainObject(value: unknown): Record<string, unknown> {
 /**
  * Parse an envelope (§3.1), in core's order: version, keys, nonce, ciphertext, sealer. A Proxy trap
  * that throws while the value is read, or a revoked Proxy, is `bad_envelope` (laneB F6, Opus 4).
+ *
+ * A value already parsed cannot show what core's reader refuses in the text before parsing: a
+ * duplicate member, a number past a double, or nesting past serde's limit. `parseEnvelopeText` takes
+ * the text and does see them (laneB F7, Opus 1).
  */
 export function parseEnvelope(value: unknown): SwEnvelope {
   try {
@@ -291,6 +295,23 @@ export function parseEnvelope(value: unknown): SwEnvelope {
     if (e instanceof SwError) throw e;
     throw new SwError('bad_envelope');
   }
+}
+
+/**
+ * Parse an envelope from its JSON text, as core's `seal_envelope_check` reads it: `serde_json`
+ * first, so a lone surrogate anywhere in the text (a duplicate member's overwritten value included),
+ * a number outside a double's range and nesting past serde's limit are `bad_input` before the
+ * version, a length or an alphabet is judged (laneB F7, Opus 1).
+ */
+export function parseEnvelopeText(source: string): SwEnvelope {
+  const text = swInputs().text(source);
+  let value: unknown;
+  try {
+    value = serdeJson(text, SERDE_DEPTH);
+  } catch {
+    throw new SwError('bad_input');
+  }
+  return parseEnvelope(value);
 }
 
 function parseEnvelopeValue(value: unknown): SwEnvelope {
@@ -344,7 +365,19 @@ function parseEnvelopeValue(value: unknown): SwEnvelope {
 export function checkEnvelope(value: unknown):
   | { form: 'k'; kids: string[]; nonce: string; ct_len: number }
   | { form: 'w'; kids: string[] } {
-  const e = parseEnvelope(value);
+  return checkParsed(parseEnvelope(value));
+}
+
+/** [`checkEnvelope`] for an envelope's JSON text: the form core's own reader takes (laneB F7). */
+export function checkEnvelopeText(source: string):
+  | { form: 'k'; kids: string[]; nonce: string; ct_len: number }
+  | { form: 'w'; kids: string[] } {
+  return checkParsed(parseEnvelopeText(source));
+}
+
+function checkParsed(e: SwEnvelope):
+  | { form: 'k'; kids: string[]; nonce: string; ct_len: number }
+  | { form: 'w'; kids: string[] } {
   if (e.form === 'k') return { form: 'k', kids: [e.kid], nonce: b64url(e.nonce), ct_len: e.ct.length };
   return { form: 'w', kids: e.wraps.map((w) => w.kidText) };
 }
@@ -593,6 +626,7 @@ async function handleFromSecret(secret: Bytes): Promise<SwHeldKey> {
 export const swFixtureApi = {
   ad: (input: SwAdInput): string => b64url(buildAd(input)),
   checkEnvelope: (envelope: unknown) => checkEnvelope(envelope),
+  checkEnvelopeText: (source: string) => checkEnvelopeText(source),
   open: async (envelope: unknown, keysB64: string[], adB64: string): Promise<unknown> => {
     const i = swInputs();
     try {

@@ -123,6 +123,15 @@ member and refuses it, never as the copy's prototype. `$s` is an integer of any 
 `bad_envelope` (`envelope_check_version_fraction`). An integer-valued float is that integer, since
 a JS reader keeps no trace of it once parsed and core's writers never write one.
 
+An envelope's own text is read by core's `serde_json` parser before any field, and three things it
+refuses exist only in the text: a duplicated member (core reads the first and `JSON.parse` keeps the
+last, so the overwritten one can carry a lone surrogate: `f7_envelope_duplicate_lone_surrogate`), a
+number outside a double's range (`f7_envelope_version_overflow`, `$s` = `1e400`) and nesting past
+serde's limit (`f7_envelope_unknown_member_too_deep`: 128 containers, with
+`f7_envelope_unknown_member_depth_limit` at 127 as the control — serde counts the outermost value as
+a level, one container fewer than the sealed-value rule below). All four are `bad_input`, and a
+reader handed the parsed value instead of the text cannot see any of them.
+
 The number rule is about every leaf, not the root: a fraction, an integer above 2⁵³ − 1 or negative
 zero inside a list or an object is `bad_input` too (`envelope_seal_nested_float_refused`,
 `_nested_big_int_refused`, `_nested_negative_zero_refused`). A nested `1000.0` or `1e3` is refused

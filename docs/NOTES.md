@@ -2266,11 +2266,12 @@ source change, and the complete Rust fixture runner passed.
   and wasm-bindgen's string passing both write U+FFFD for an unpaired surrogate, so a wrap `what`
   of `'\uD800'` collided with `'�'` on the page while the worker refused it. The page's `lpText`
   and every string argument of the layout wrappers now refuse a non-string or a lone surrogate with
-  `bad_input` before anything awaits. An envelope is the one argument the web takes as a parsed
-  value where core takes JSON text: serde refuses a lone surrogate anywhere in that text before any
-  field is read, so both envelope parsers walk the whole value first (`boundary.ts`'s
-  `wellFormedDeep`) and answer `bad_input` before the version, a length or an alphabet (laneB F6;
-  vectors `f6_envelope_*_lone_surrogate`).
+  `bad_input` before anything awaits. An envelope read as a parsed value is where the web and core
+  can still part: serde refuses a lone surrogate anywhere in that text before any field is read, so
+  both envelope parsers walk the whole value first (`boundary.ts`'s `wellFormedDeep`) and answer
+  `bad_input` before the version, a length or an alphabet — as far as the parsed value still shows
+  the text, which is not every place core looks (laneB F6; vectors `f6_envelope_*_lone_surrogate`;
+  what a duplicate member hides is the F7 entry below).
 - **Core had two judges of a bound value, and the one plan used judged nothing (laneB F6).**
   `seal::ad::bound_text` refuses what §3.4 forbids a writer to bind (-0, a fraction, an exponent,
   a larger integer, an object, a boolean, a list holding anything but strings), but `classes.rs` had
@@ -2280,6 +2281,40 @@ source change, and the complete Rust fixture runner passed.
   `classes.rs` now asks `ad::bound_text`. A -0 at a plain path is still never judged (Rust plans it),
   and the web's whole-op wrappers hand it to core as `-0` (`boundary.ts`'s `opText`). Vectors
   `f6_op_plan_bound_negative_zero` (refused) and `f6_op_plan_plain_negative_zero` (planned).
+
+### 2026-11-23: F7 — the envelope's own text, and what a parsed value cannot show
+
+An envelope read as a **parsed value** cannot see what core's `serde_json::from_str` refuses in the
+envelope's *text*, and F6's `wellFormedDeep` (which walks the value) is not a substitute for it:
+
+- a duplicated member: core reads the first, `JSON.parse` keeps the last, so the overwritten one can
+  hold a lone surrogate the walk never sees — a value the web **accepted** where core refuses;
+- a number outside a double's range: `1e400` arrives as `Infinity`, so `$s` is not an integer
+  (`bad_envelope`) where core refuses the token (`bad_input`);
+- nesting past serde's own limit: 128 containers, because serde counts the outermost value as a
+  level; `{"$s":2,"x":[[…]]}` was `newer_version` where core answers `bad_input`. That limit is one
+  container below a sealed plaintext's 128 (§3.4), which core counts on the source itself
+  (`envelope::parse_bounded`) rather than through serde.
+
+`opened-json.ts`'s source scan is now `serdeJson(source, containers)`; `parseOpenedJson` is the
+plaintext form (`MAX_DEPTH` 128, §3.4) and the envelope text form passes the new `SERDE_DEPTH`
+(127). The page's `parseEnvelopeText`/`checkEnvelopeText` and the worker's copies read the text
+through that scan and then run the **same judge** as the parsed forms (`parseEnvelope`): one judge,
+two doorways. The fixture adapters hand the vector's text — never its parsed value — to the text
+forms, so `seal_envelope_check` now pins the web against core's codes. Vectors
+`f7_envelope_duplicate_lone_surrogate`, `f7_envelope_version_overflow`,
+`f7_envelope_unknown_member_too_deep`, and `f7_envelope_unknown_member_depth_limit` as the control;
+six web failures before the fix (three per implementation: accepted, `bad_envelope`,
+`newer_version`).
+
+What the text forms do not close (E1d's job): every reader that takes an envelope **already parsed**
+still cannot see those three cases, because the text is gone by the time it is called —
+`parseEnvelope`/`snapshotEnvelope`/`checkEnvelope`/`open`, `layout.sealEnvelopeCheck` (the wasm
+binding re-parses a snapshot), `raw.open`, and the worker's `parseEnvelope`/`openK`/`openW`/`open`/
+`swFixtureApi.open`. `checkEnvelopeText` (exported by `index.ts`) is the only web check that answers
+as core does today; at E1d the op opener reads the op's text and hands each envelope's source to it.
+F6's claim is narrowed accordingly: a lone surrogate is refused anywhere **the text keeps** — every
+member and value a duplicate did not overwrite.
 
 ### 2026-11-22: b2 and b3 integrated into lane E; one nesting limit again
 
