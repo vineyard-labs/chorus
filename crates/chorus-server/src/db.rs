@@ -124,17 +124,16 @@ pub fn set_meta(conn: &Connection, key: &str, value: &str) -> anyhow::Result<()>
     Ok(())
 }
 
-/// Consistent online copy (used for backups and pre-migration safety).
+/// Consistent online copy (backups, pre-migration safety, the restore verifier): the one way a
+/// copy of the database is made. `VACUUM INTO` writes the rows of one read snapshot into a fresh,
+/// compact file, so no free page, freed cell or WAL frame of the source reaches it (D-457): a
+/// row deleted or purged before the copy is not in it, whatever its pages still hold.
 pub fn backup_to(conn: &Connection, dest: &Path) -> anyhow::Result<()> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
     }
     anyhow::ensure!(!dest.exists(), "backup destination already exists: {}", dest.display());
-    let mut target = Connection::open(dest)?;
-    let backup = rusqlite::backup::Backup::new(conn, &mut target)?;
-    let result = backup.run_to_completion(100, std::time::Duration::from_millis(25), None);
-    drop(backup);
-    drop(target);
+    let result = conn.execute("VACUUM main INTO ?1", [dest.to_string_lossy().as_ref()]);
     if let Err(error) = result {
         let _ = std::fs::remove_file(dest);
         return Err(error.into());
@@ -169,6 +168,24 @@ mod tests {
         let b = open(&dir.join("b.db")).unwrap();
         assert_eq!(meta(&b, "instance_id").unwrap().as_deref(), Some("x"));
         drop((c, b));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A deleted row's bytes stay in the source's free space; the copy is made of rows, so it
+    /// has none of them (D-457).
+    #[test]
+    fn a_copy_carries_no_free_pages() {
+        let dir = std::env::temp_dir().join(format!("chorus-db-free-{:016x}", rand::random::<u64>()));
+        let mut c = open(&dir.join("a.db")).unwrap();
+        migrate(&mut c).unwrap();
+        set_meta(&c, "junk", &"zqxfree ".repeat(600)).unwrap();
+        c.execute("DELETE FROM server_meta WHERE key = 'junk'", []).unwrap();
+        c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+        let has = |p: &Path| std::fs::read(p).unwrap().windows(7).any(|w| w == b"zqxfree");
+        assert!(has(&dir.join("a.db")), "the source keeps the deleted bytes");
+        backup_to(&c, &dir.join("b.db")).unwrap();
+        assert!(!has(&dir.join("b.db")), "the copy has them too");
+        drop(c);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
