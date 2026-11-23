@@ -180,6 +180,9 @@ if [ "$IMPORT" = 1 ]; then
   # newer than the snapshot (SYNC.md §7.3)
   work="$OPT/import-work"
   rm -rf "$work" && cp -a "$HERE/import" "$work" && chown -R chorus:chorus "$work"
+  # `restore` refuses a group- or other-writable parent, and a bundle packed on Windows carries
+  # 0777 directories: tighten the work tree before the restore reads it (M3).
+  chmod 700 "$work"
   if ! runuser -u chorus -- "$EXE" --config "$TOML" restore --from "$work/$(basename "$snap")" --into "$work/restored"; then
     rm -rf "$work"
     fail "the snapshot didn't verify; nothing was imported"
