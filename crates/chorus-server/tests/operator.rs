@@ -287,7 +287,17 @@ async fn a_quota_lowered_during_an_upload_refuses_its_completion() {
     assert_eq!(second.json::<Value>().await.unwrap()["error"]["code"], "quota");
     assert_eq!(s.usage(ALICE), (0, 0), "nothing is stored");
     let rows: i64 = s.conn().query_row("SELECT count(*) FROM blob", [], |r| r.get(0)).unwrap();
-    assert_eq!(rows, 0, "the partial and its reservation are gone");
+    assert_eq!(rows, 0, "nothing was stored over the limit");
+    // Round 6: the complete, verified upload is not thrown away for the operator's quota. It waits,
+    // with its bytes and its reservation, until the quota allows it (a client that restarts from
+    // zero simply rewrites it).
+    let waiting: i64 = s
+        .conn()
+        .query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1 AND account_id = ?2", params![hash(&bytes), ALICE], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(waiting, 1, "the verified upload is kept for after the quota is raised");
     // raised again, the same bytes go through from the start
     accounts::set_quota(&s.conn(), ALICE, Some(2 * 1024 * 1024), chorus_server::now_ms()).unwrap();
     assert_eq!(upload(&client, &s.base, ALICE_TOKEN, &bytes).await.status(), 201);
@@ -1271,7 +1281,8 @@ async fn a_stale_upload_row_with_no_part_is_cleared_on_head() {
 
 /// HEAD promotes a complete part, so it owes the same final quota check as the last PUT: a quota
 /// lowered while the upload ran must refuse it, not store it over the limit (review of the D1
-/// range, finding 2).
+/// range, finding 2). Round 6: the refusal keeps the verified bytes and the row - operator policy
+/// never deletes what the account already sent - and the same HEAD finishes it once the quota allows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn head_does_not_promote_a_full_part_over_quota() {
     let s = Server::new(quota_config(0)).await;
@@ -1296,8 +1307,14 @@ async fn head_does_not_promote_a_full_part_over_quota() {
     assert_eq!(stored, 0, "nothing was promoted");
     let rows: i64 =
         s.conn().query_row("SELECT count(*) FROM blob_upload WHERE account_id = 'alice'", [], |r| r.get(0)).unwrap();
-    assert_eq!(rows, 0, "and the refused upload is dropped, as the last PUT does");
-    assert!(!part.exists(), "its bytes with it");
+    assert_eq!(rows, 1, "the refused upload is kept, not dropped (round 6)");
+    assert!(part.exists(), "and so are its bytes");
+
+    // the operator raises the quota: the same HEAD finishes the file
+    accounts::set_quota(&s.conn(), ALICE, Some(64 * 1024), chorus_server::now_ms()).unwrap();
+    let head = client.head(format!("{}/blobs/{name}", s.base)).bearer_auth(ALICE_TOKEN).send().await.unwrap();
+    assert_eq!(head.status(), 200, "finished once the quota allows it");
+    assert!(!part.exists(), "the part became the stored file");
     s.state.shutdown();
 }
 

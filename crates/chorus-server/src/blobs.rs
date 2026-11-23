@@ -979,6 +979,7 @@ fn recover_renamed(
     let dest = sharded(&cfg.blob_dir(), hash);
     let extra_parts: Vec<PathBuf> =
         all_part_paths(&dest, account, legacy).into_iter().filter(|p| renamed_from != Some(p.as_path())).collect();
+    let mut deferred = None;
     let gone = {
         let tx =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
@@ -993,33 +994,36 @@ fn recover_renamed(
             }
             tx.commit().map_err(internal)?;
             true
-        } else if crate::accounts::suspended(&tx, account).map_err(internal)? {
-            tx.execute(
-                "UPDATE blob_upload SET state = 'renamed', received = size WHERE hash = ?1 AND account_id = ?2",
-                params![hash, account],
-            )
-            .map_err(internal)?;
-            tx.commit().map_err(internal)?;
-            return Ok(FinishOutcome::Suspended);
-        } else if !crate::accounts::fits_uploading(&tx, cfg, account, size, Some(hash)).map_err(internal)? {
-            tx.execute(
-                "UPDATE blob_upload SET state = 'renamed', received = size WHERE hash = ?1 AND account_id = ?2",
-                params![hash, account],
-            )
-            .map_err(internal)?;
-            tx.commit().map_err(internal)?;
-            return Ok(FinishOutcome::OverQuota);
         } else {
+            // A duplicate part name (a legacy `<hash>.part` beside the renamed primary) is retired
+            // even when the grant is deferred: the upload's bytes are at `dest` now, and the leftover
+            // must not become the next sweep's idea of the upload (round 6, Hydrogen 2).
             for extra in &extra_parts {
                 remember_cleanup(&tx, hash, account, extra).map_err(internal)?;
             }
-            promote(&tx, hash, account, size, mime, now)?;
+            if crate::accounts::suspended(&tx, account).map_err(internal)? {
+                deferred = Some(FinishOutcome::Suspended);
+            } else if !crate::accounts::fits_uploading(&tx, cfg, account, size, Some(hash)).map_err(internal)? {
+                deferred = Some(FinishOutcome::OverQuota);
+            }
+            if deferred.is_some() {
+                tx.execute(
+                    "UPDATE blob_upload SET state = 'renamed', received = size WHERE hash = ?1 AND account_id = ?2",
+                    params![hash, account],
+                )
+                .map_err(internal)?;
+            } else {
+                promote(&tx, hash, account, size, mime, now)?;
+            }
             tx.commit().map_err(internal)?;
             false
         }
     };
     for extra in &extra_parts {
         unlink_tracked(conn, hash, account, extra)?;
+    }
+    if let Some(outcome) = deferred {
+        return Ok(outcome);
     }
     if gone {
         return Ok(FinishOutcome::Gone);
@@ -1081,6 +1085,15 @@ fn finish_verified(
             tx.commit().map_err(internal)?;
             Tx1::Suspended
         } else if !crate::accounts::fits_uploading(&tx, cfg, account, size, Some(hash)).map_err(internal)? {
+            // Round 6 (Hydrogen 1B, Opus 4): the one rule for both sides of the rename. A complete,
+            // verified upload a lowered quota refuses is kept - durable `verified` state and its
+            // bytes - so it finishes once the quota allows it. Never deleted for operator policy.
+            tx.execute(
+                "UPDATE blob_upload SET state = 'verified', received = size WHERE hash = ?1 AND account_id = ?2",
+                params![hash, account],
+            )
+            .map_err(internal)?;
+            tx.commit().map_err(internal)?;
             Tx1::OverQuota
         } else {
             let stored: bool = tx
@@ -1133,12 +1146,7 @@ fn finish_verified(
             return Ok(FinishOutcome::Finished);
         }
         Tx1::Suspended => return Ok(FinishOutcome::Suspended),
-        Tx1::OverQuota => {
-            if let Ok(Some(probe)) = probe_upload(conn, cfg, hash, account) {
-                drop_upload(conn, &probe)?;
-            }
-            return Ok(FinishOutcome::OverQuota);
-        }
+        Tx1::OverQuota => return Ok(FinishOutcome::OverQuota),
         Tx1::ForeignOwner => return Ok(FinishOutcome::ForeignOwner),
         Tx1::RenameNow => {}
     }
@@ -2379,6 +2387,137 @@ mod tests {
         s.shutdown();
     }
 
+
+    /// Round 6 (Hydrogen 1, Opus 4): operator policy never deletes bytes the account already sent.
+    /// A verified upload over a lowered quota is kept (state `verified`, its part on disk) and
+    /// answered 507; once the quota allows it, the same upload finishes. The same rule on both sides
+    /// of the rename: `recover_renamed` already deferred the post-rename case.
+    #[test]
+    fn a_verified_upload_is_kept_while_the_quota_refuses_it() {
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-r6-quota-keep-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let s = shared_for_a(&cfg);
+        let bytes = vec![0x31u8; 4096];
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        let part = part_for(&dest, "a");
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::fs::write(&part, &bytes).unwrap();
+        let now = 1_790_000_000_000i64;
+        {
+            let conn = s.db.write(crate::metrics::Class::Other);
+            conn.execute(
+                "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+                 VALUES (?1,'a',?2,'application/octet-stream',?2,?3,'verified')",
+                rusqlite::params![hash, bytes.len() as i64, now],
+            )
+            .unwrap();
+            crate::accounts::set_quota(&conn, "a", Some(1024), now).unwrap();
+        }
+
+        // the last PUT's settle: refused, and nothing is thrown away
+        let claim = s.claim_upload(&hash, "a").unwrap();
+        match settle_chunk(&s, &hash, bytes.len() as u64, true, "a") {
+            Err(e) => assert_eq!((e.0.as_u16(), e.1), (507, "quota")),
+            Ok(_) => panic!("over the limit"),
+        }
+        drop(claim);
+        let kept = |s: &AppState| -> (i64, String, bool) {
+            let conn = s.db.write(crate::metrics::Class::Other);
+            let row: (i64, String) = conn
+                .query_row("SELECT count(*), coalesce(max(state), '') FROM blob_upload WHERE hash = ?1", [&hash], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            let blob: i64 = conn.query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+            (row.0, row.1, blob == 0)
+        };
+        assert_eq!(kept(&s), (1, "verified".to_string(), true), "the verified part and its durable state stay");
+        assert!(part.exists(), "its bytes stay");
+
+        // HEAD while over the limit: 507, still kept
+        let claim = s.claim_upload(&hash, "a").unwrap();
+        match head_settle(&s, &hash, "a", bytes.len() as u64, "application/octet-stream", &part, true, claim) {
+            Err(e) => assert_eq!((e.0.as_u16(), e.1), (507, "quota")),
+            Ok(_) => panic!("over the limit"),
+        }
+        assert_eq!(kept(&s), (1, "verified".to_string(), true));
+
+        // the expiry sweep must not delete it either
+        {
+            let _sweep = sweep_lock();
+            let conn = s.db.write(crate::metrics::Class::Other);
+            expire_uploads(&conn, &cfg, now + UPLOAD_TTL_MS + 1, UPLOAD_TTL_MS, &open_set()).unwrap();
+        }
+        assert_eq!(kept(&s), (1, "verified".to_string(), true), "a late upload over the limit is kept, not swept");
+        assert!(part.exists());
+
+        // quota restored: the same bytes finish
+        crate::accounts::set_quota(&s.db.write(crate::metrics::Class::Other), "a", Some(16 * 1024), now).unwrap();
+        let claim = s.claim_upload(&hash, "a").unwrap();
+        assert_eq!(
+            head_settle(&s, &hash, "a", bytes.len() as u64, "application/octet-stream", &part, true, claim)
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(kept(&s), (0, String::new(), false), "stored once the quota allows it");
+        assert!(file_matches(&dest, &hash).unwrap(), "with the verified bytes");
+        s.shutdown();
+    }
+
+    /// Round 6 (Hydrogen 2): a deferred post-rename upload's duplicate legacy part is retired when
+    /// the deferral happens, so the next sweep sees the row as it left it (destination, no part) and
+    /// finishes it after resume instead of hashing a stale copy.
+    #[test]
+    fn recover_renamed_suspended_retires_the_legacy_part_it_no_longer_needs() {
+        let _sweep = sweep_lock();
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-r6-extra-part-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let now = 10 * 86_400_000;
+        let old = now - UPLOAD_TTL_MS - 1;
+        let bytes = vec![0x42u8; 2048];
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let size = bytes.len() as i64;
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, &bytes).unwrap();
+        let legacy_part = dest.with_extension("part");
+        std::fs::write(&legacy_part, &bytes).unwrap();
+        conn.execute(
+            "INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,'a',?2,'image/png',0)",
+            rusqlite::params![hash, size],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,legacy,state)
+             VALUES (?1,'a',?2,'image/png',?2,?3,1,'renamed')",
+            rusqlite::params![hash, size, old],
+        )
+        .unwrap();
+        crate::accounts::suspend(&conn, "a", "r6-extra", now).unwrap();
+
+        expire_uploads(&conn, &cfg, now, UPLOAD_TTL_MS, &open_set()).unwrap();
+        assert!(!legacy_part.exists(), "the duplicate legacy part goes when the rename is deferred");
+        let rows: i64 = conn.query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1, "the deferred upload itself stays");
+        assert!(dest.exists(), "and so does its destination");
+
+        crate::accounts::resume(&conn, "a", now + 1).unwrap();
+        expire_uploads(&conn, &cfg, now + 2, UPLOAD_TTL_MS, &open_set()).unwrap();
+        let complete: i64 = conn
+            .query_row("SELECT count(*) FROM blob WHERE hash = ?1 AND is_complete = 1", [&hash], |r| r.get(0))
+            .unwrap();
+        assert_eq!(complete, 1, "after resume the deferred rename is finished");
+        assert!(file_matches(&dest, &hash).unwrap());
+    }
 
     /// Sol-2: an upgrade keeps every legacy upload. A pre-0030 partial keeps its reservation and its
     /// bytes (the old `<hash>.part` name is adopted), and a legacy upload whose verified rename
