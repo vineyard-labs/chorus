@@ -371,33 +371,6 @@ pub(crate) fn open_immutable_readonly(path: &Path) -> rusqlite::Result<Connectio
     Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
 }
 
-/// Verify a finished snapshot directory read-only: its own manifest is present and parseable, the
-/// database matches the digest the manifest records, and every blob the manifest lists is present
-/// with the recorded size and SHA-256. Returns the number of blobs checked. The offsite restore uses
-/// this before it publishes anything, so a restore that "verifies" cannot contain a snapshot the
-/// ordinary restore would then reject.
-pub fn verify_snapshot(snapshot: &Path) -> anyhow::Result<usize> {
-    let manifest = read_bounded_manifest(snapshot)?.manifest;
-    let mut blobs = manifest.blobs;
-    let (database_digest, _) = digest(&snapshot.join("chorus.db"))
-        .map_err(|_| anyhow::anyhow!("the snapshot's database could not be read"))?;
-    ensure!(
-        database_digest == manifest.database_sha256,
-        "the snapshot's database does not match its manifest's digest"
-    );
-    // The blob pool sits beside the snapshot directory, for a local snapshot and for a restored tree
-    // alike (`<parent>/blobs`).
-    let pool = snapshot.parent().unwrap_or_else(|| Path::new(".")).join("blobs");
-    for blob in &blobs {
-        let path = blob_path(&pool, &blob.hash)?;
-        let (hash, size) =
-            digest(&path).map_err(|_| anyhow::anyhow!("a blob listed in the snapshot manifest could not be read"))?;
-        ensure!(hash == blob.hash && size == blob.size, "a blob does not match the snapshot manifest");
-    }
-    check_inventory(&snapshot.join("chorus.db"), &mut blobs)?;
-    Ok(blobs.len())
-}
-
 /// Compare a manifest's blob list with the blobs the database marks complete. Otherwise a manifest
 /// with a removed entry could verify, or apply, an incomplete restore. Both walks are sorted and
 /// stream one database row at a time; `blobs` is left sorted by hash.
@@ -759,33 +732,6 @@ pub fn start_nightly(cfg: Config) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_verified_snapshot_cannot_omit_a_complete_database_blob() {
-        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = crate::private_fs::Tree(target.join(format!("backup-inventory-{:016x}", rand::random::<u64>())));
-        fs::create_dir(&root.0).unwrap();
-        let snapshot = root.0.join("snapshot");
-        fs::create_dir(&snapshot).unwrap();
-        let database = snapshot.join("chorus.db");
-        let contents = b"attachment";
-        let hash = format!("{:x}", Sha256::digest(contents));
-        let conn = Connection::open(&database).unwrap();
-        conn.execute_batch("CREATE TABLE blob (hash TEXT UNIQUE, size INTEGER, is_complete INTEGER)").unwrap();
-        conn.execute("INSERT INTO blob VALUES (?1, ?2, 1)", (&hash, contents.len() as i64)).unwrap();
-        drop(conn);
-        let mut manifest =
-            Manifest { format: 1, created_at_ms: 0, database_sha256: digest(&database).unwrap().0, blobs: vec![] };
-        fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
-        assert!(verify_snapshot(&snapshot).is_err(), "the complete attachment is absent from the backup set");
-
-        let path = blob_path(&root.0.join("blobs"), &hash).unwrap();
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, contents).unwrap();
-        manifest.blobs.push(BlobEntry { hash, size: contents.len() as u64 });
-        fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
-        assert_eq!(verify_snapshot(&snapshot).unwrap(), 1);
-    }
-
     /// A snapshot whose database marks one attachment complete, made by the ordinary `create`.
     fn snapshot_with_one_attachment(root: &Path) -> (Config, PathBuf) {
         let (cfg, _) = data_with_one_attachment(root);
@@ -892,7 +838,7 @@ mod tests {
 
         fs::write(snapshot.join("manifest.json"), original).unwrap();
         restore(&snapshot, &into).unwrap();
-        assert_eq!(verify_snapshot_in(&into).unwrap(), 1);
+        assert_eq!(restored_blob_count(&into).unwrap(), 1);
     }
 
     /// The check runs the restore's verification and leaves nothing behind, pass or fail.
@@ -967,7 +913,7 @@ mod tests {
     }
 
     /// The restored tree is a data directory: `chorus.db` and `blobs/` side by side.
-    fn verify_snapshot_in(data_dir: &Path) -> anyhow::Result<usize> {
+    fn restored_blob_count(data_dir: &Path) -> anyhow::Result<usize> {
         let mut blobs = Vec::new();
         let conn = Connection::open_with_flags(data_dir.join("chorus.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let mut stmt = conn.prepare("SELECT hash, size FROM blob WHERE is_complete = 1")?;
@@ -980,72 +926,68 @@ mod tests {
         Ok(blobs.len())
     }
 
+    /// The restore's own errors are fixed categories: no path, no hash, no SQLite text.
     #[test]
-    fn verify_snapshot_errors_omit_paths_hashes_and_sqlite_details() {
+    fn check_restorable_errors_omit_paths_hashes_and_sqlite_details() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let path_marker = "synthetic-snapshot-path-marker";
         let root =
             crate::private_fs::Tree(target.join(format!("backup-err-{path_marker}-{:016x}", rand::random::<u64>())));
         fs::create_dir(&root.0).unwrap();
-        let snapshot = root.0.join("snapshot");
-        fs::create_dir(&snapshot).unwrap();
-        let missing_db_manifest =
-            Manifest { format: 1, created_at_ms: 0, database_sha256: "0".repeat(64), blobs: Vec::<BlobEntry>::new() };
-        fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&missing_db_manifest).unwrap()).unwrap();
-        let error = format!("{:#}", verify_snapshot(&snapshot).unwrap_err());
-        assert!(!error.contains(path_marker), "{error}");
+        let (_cfg, snapshot) = snapshot_with_one_attachment(&root.0);
+        let work = root.0.join("work");
+        fs::create_dir(&work).unwrap();
+        let original_database = fs::read(snapshot.join("chorus.db")).unwrap();
+        let original_manifest = fs::read(snapshot.join("manifest.json")).unwrap();
 
-        let database = snapshot.join("chorus.db");
-        let conn = Connection::open(&database).unwrap();
-        conn.execute_batch("CREATE TABLE other (id INTEGER)").unwrap();
-        drop(conn);
-        let db_digest = digest(&database).unwrap().0;
-        let hash_marker = format!("{}{}", "deadbeef", "0".repeat(56));
-        let missing_blob_manifest = Manifest {
-            format: 1,
-            created_at_ms: 0,
-            database_sha256: db_digest.clone(),
-            blobs: vec![BlobEntry { hash: hash_marker.clone(), size: 4 }],
-        };
-        fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&missing_blob_manifest).unwrap()).unwrap();
-        let error = format!("{:#}", verify_snapshot(&snapshot).unwrap_err());
-        assert!(!error.contains(&hash_marker), "{error}");
-
-        let no_blob_table =
-            Manifest { format: 1, created_at_ms: 0, database_sha256: db_digest, blobs: Vec::<BlobEntry>::new() };
-        fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&no_blob_table).unwrap()).unwrap();
-        let error = format!("{:#}", verify_snapshot(&snapshot).unwrap_err());
+        // A database with no blob inventory: one fixed category, never SQLite's own words.
+        let other = root.0.join("other.db");
+        Connection::open(&other).unwrap().execute_batch("CREATE TABLE other (id INTEGER)").unwrap();
+        fs::copy(&other, snapshot.join("chorus.db")).unwrap();
+        let mut manifest: Manifest = serde_json::from_slice(&original_manifest).unwrap();
+        manifest.database_sha256 = digest(&snapshot.join("chorus.db")).unwrap().0;
+        fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let error = format!("{:#}", check_restorable(&snapshot, &work).unwrap_err());
         assert!(!error.contains("no such table"), "{error}");
         assert_eq!(error, "could not read the restored database's blob inventory");
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 0, "a failing check leaves nothing behind");
+
+        // Changed bytes: the digest category names neither a path nor a hash.
+        fs::write(snapshot.join("chorus.db"), b"not the database the manifest was made from").unwrap();
+        fs::write(snapshot.join("manifest.json"), &original_manifest).unwrap();
+        let error = format!("{:#}", check_restorable(&snapshot, &work).unwrap_err());
+        assert!(!error.contains(path_marker), "{error}");
+        assert_eq!(error, "database checksum mismatch");
+
+        // A missing database is not an error about the path either.
+        fs::remove_file(snapshot.join("chorus.db")).unwrap();
+        let error = format!("{:#}", check_restorable(&snapshot, &work).unwrap_err());
+        assert!(!error.contains(path_marker), "{error}");
+        fs::write(snapshot.join("chorus.db"), original_database).unwrap();
+        check_restorable(&snapshot, &work).unwrap();
     }
 
     #[test]
-    fn verifying_a_wal_mode_snapshot_creates_no_sidecar_files() {
+    fn checking_a_wal_mode_snapshot_writes_nothing_into_it() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let root = crate::private_fs::Tree(target.join(format!("backup-wal-ro-{:016x}", rand::random::<u64>())));
         fs::create_dir(&root.0).unwrap();
-        let source_path = root.0.join("live.db");
-        let source = db::open(&source_path).unwrap();
-        source.execute_batch("CREATE TABLE blob (hash TEXT UNIQUE, size INTEGER, is_complete INTEGER)").unwrap();
-        let snapshot = root.0.join("snapshot");
-        fs::create_dir(&snapshot).unwrap();
-        let database = snapshot.join("chorus.db");
-        db::backup_to(&source, &database).unwrap();
-        drop(source);
-        let manifest = Manifest {
-            format: 1,
-            created_at_ms: 0,
-            database_sha256: digest(&database).unwrap().0,
-            blobs: Vec::<BlobEntry>::new(),
+        let (_cfg, snapshot) = snapshot_with_one_attachment(&root.0);
+        let names = || {
+            let mut names: Vec<_> = fs::read_dir(&snapshot)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
         };
-        fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
-        assert_eq!(verify_snapshot(&snapshot).unwrap(), 0);
-        let mut names: Vec<_> = fs::read_dir(&snapshot)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        assert_eq!(names, vec!["chorus.db", "manifest.json"]);
+        let before = names();
+        assert!(before.contains(&"chorus.db".to_string()) && before.contains(&"manifest.json".to_string()));
+        let work = root.0.join("work");
+        fs::create_dir(&work).unwrap();
+        check_restorable(&snapshot, &work).unwrap();
+        assert_eq!(names(), before, "the check reads the snapshot and writes nothing into it");
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 0, "and leaves nothing in the work directory");
     }
 
     #[test]
@@ -1054,9 +996,11 @@ mod tests {
         let root =
             crate::private_fs::Tree(target.join(format!("backup-large-manifest-{:016x}", rand::random::<u64>())));
         fs::create_dir(&root.0).unwrap();
+        let work = root.0.join("work");
+        fs::create_dir(&work).unwrap();
         let file = File::create(root.0.join("manifest.json")).unwrap();
         file.set_len(64 * 1024 * 1024 + 1).unwrap();
-        let error = verify_snapshot(&root.0).unwrap_err();
+        let error = check_restorable(&root.0, &work).unwrap_err();
         assert!(format!("{error:#}").contains("manifest exceeds the byte limit"), "{error:#}");
     }
 
@@ -1290,7 +1234,8 @@ mod tests {
             blobs: Vec::<BlobEntry>::new(),
         };
         fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
-        assert_eq!(verify_snapshot(&snapshot).unwrap(), 0);
+        // The inventory check the restore runs opens this path by the same URI.
+        check_inventory(&database, &mut Vec::new()).unwrap();
     }
 
     /// SQLite must accept the share form the URI builder emits for a UNC path: a URI authority is
@@ -1298,6 +1243,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn sqlite_opens_the_uri_built_for_a_windows_share() {
+        // An address, not a name: the old builder emitted `file://127.0.0.1/…`, which SQLite refuses
+        // as an authority, while the shipped one opens the (absent) share and fails at the file
+        // system.
         let absent = Path::new(r"\\localhost\chorus-absent-share-7c1e\chorus.db");
         let error = open_immutable_readonly(absent).unwrap_err().to_string();
         assert!(!error.contains("authority"), "SQLite refused the URI itself: {error}");
@@ -1331,12 +1279,14 @@ mod tests {
         fs::create_dir(&parent).unwrap();
         let into = parent.join("restored");
         restore(&snapshot, &into).unwrap();
-        assert_eq!(verify_snapshot_in(&into).unwrap(), 1);
+        assert_eq!(restored_blob_count(&into).unwrap(), 1);
     }
 
+    /// The restore's inventory check opens the snapshot database by a lossless path: a lossy one
+    /// would point SQLite at a different file under a non-UTF-8 parent (R8-10).
     #[cfg(unix)]
     #[test]
-    fn unix_verify_snapshot_distinguishes_backslash_path_and_accepts_non_utf8_parent() {
+    fn unix_check_inventory_distinguishes_backslash_path_and_accepts_non_utf8_parent() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
@@ -1370,7 +1320,12 @@ mod tests {
         fs::write(backslash_snap.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         // If `\` were rewritten to `/`, SQLite would open `a/b/snapshot/chorus.db` (1 blob) and
         // reject the 0-blob manifest.
-        assert_eq!(verify_snapshot(&backslash_snap).unwrap(), 0);
+        let mut none: Vec<BlobEntry> = Vec::new();
+        check_inventory(&backslash_db, &mut none).unwrap();
+        assert!(
+            check_inventory(&slash_db, &mut none).is_err(),
+            "the distinguishing case: a database complete blob the manifest omits"
+        );
 
         // Non-UTF-8 parent directory must also verify cleanly.
         let raw_parent = root.0.join(OsStr::from_bytes(b"non-utf8-\xff-parent"));
@@ -1387,6 +1342,7 @@ mod tests {
             blobs: Vec::<BlobEntry>::new(),
         };
         fs::write(raw_snap.join("manifest.json"), serde_json::to_vec(&raw_manifest).unwrap()).unwrap();
-        assert_eq!(verify_snapshot(&raw_snap).unwrap(), 0);
+        let mut none: Vec<BlobEntry> = Vec::new();
+        check_inventory(&raw_db, &mut none).unwrap();
     }
 }
