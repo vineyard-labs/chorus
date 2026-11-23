@@ -2673,6 +2673,73 @@ mod tests {
         assert_eq!(rows, 0, "the mismatching part is dropped once it can go");
     }
 
+    /// Round 6 (Hydrogen 4a): startup recovery takes the shared upload/purge lock every upload
+    /// holds, so it waits for a purge running in another process instead of racing the projection
+    /// rebuild and failing on "database is locked".
+    #[test]
+    fn startup_recovery_waits_for_a_purge_holding_the_lock() {
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-r6-startup-lock-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        {
+            let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+            crate::db::migrate(&mut conn).unwrap();
+        }
+        // a purge is running: the exclusive lock is held
+        let guard = UploadPurgeGuard::exclusive(&cfg).unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let thread_cfg = cfg.clone();
+        let startup = std::thread::spawn(move || {
+            let conn = crate::db::open(&thread_cfg.db_path()).unwrap();
+            let shared = crate::app::Shared::new(conn, thread_cfg).unwrap();
+            done.send(()).unwrap();
+            shared.shutdown();
+        });
+        assert!(
+            finished.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            "startup must wait while a purge holds the upload lock"
+        );
+        drop(guard);
+        finished.recv_timeout(std::time::Duration::from_secs(30)).expect("startup proceeds once the purge ends");
+        startup.join().unwrap();
+    }
+
+    /// Round 6 (Hydrogen 4b): a repair whose attribution is already gone (another handler removed it
+    /// first) must not queue the destination for deletion - that file may be a live blob's bytes.
+    #[test]
+    fn repairing_an_already_gone_attribution_records_no_cleanup() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-r6-repair-noop-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let hash = format!("{:064x}", 808u32);
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, vec![3u8; 512]).unwrap();
+        // the promotion row is already gone: nothing to repair, and nothing scheduled
+        repair_single_orphan_promotion(&conn, &cfg, &hash, "a").unwrap();
+        let cleanup: i64 =
+            conn.query_row("SELECT count(*) FROM blob_cleanup WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!(cleanup, 0, "no cleanup record for a file the repair did not own");
+        assert!(dest.exists(), "the destination is untouched");
+
+        // with a promotion to remove, the same call does record it (ownership-checked) and unlinks it
+        conn.execute(
+            "INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,'a',512,'image/png',0)",
+            [&hash],
+        )
+        .unwrap();
+        repair_single_orphan_promotion(&conn, &cfg, &hash, "a").unwrap();
+        let promotions: i64 =
+            conn.query_row("SELECT count(*) FROM blob_promotion WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!(promotions, 0);
+        assert!(!dest.exists(), "the orphaned destination goes with its record");
+    }
+
     /// Sol-2: an upgrade keeps every legacy upload. A pre-0030 partial keeps its reservation and its
     /// bytes (the old `<hash>.part` name is adopted), and a legacy upload whose verified rename
     /// outran the DB update is still recoverable - the old migration deleted both.
