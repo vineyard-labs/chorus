@@ -435,6 +435,53 @@ pub(crate) fn named_hashes(conn: &rusqlite::Connection) -> rusqlite::Result<std:
     rows.collect()
 }
 
+/// Hand a stored file whose uploader is one of the `going` accounts to an account that still claims
+/// it (D1 round 7 N6): a surviving complete holder first, then a surviving upload in progress, then
+/// a surviving rename attribution. Without this a kept file names a deleted account for ever and
+/// nothing may name it (`may_name` reads the uploader). Nothing happens when no survivor claims it
+/// (then the file was not kept) or when the uploader is not going.
+pub(crate) fn reattribute_uploader(conn: &rusqlite::Connection, hash: &str, going: &[String]) -> rusqlite::Result<()> {
+    if going.is_empty() {
+        return Ok(());
+    }
+    let marks: Vec<String> = (0..going.len()).map(|i| format!("?{}", i + 2)).collect();
+    let list = marks.join(",");
+    let next: Option<String> = conn
+        .query_row(
+            &format!(
+                "SELECT account_id FROM (
+                   SELECT h.account_id AS account_id, 0 AS kind FROM blob_holder h
+                     WHERE h.hash = ?1 AND h.is_complete AND h.account_id NOT IN ({list})
+                   UNION ALL
+                   SELECT u.account_id, 1 FROM blob_upload u
+                     WHERE u.hash = ?1 AND u.account_id NOT IN ({list})
+                   UNION ALL
+                   SELECT p.account_id, 2 FROM blob_promotion p
+                     WHERE p.hash = ?1 AND p.account_id NOT IN ({list})
+                 ) WHERE EXISTS (SELECT 1 FROM account a WHERE a.id = account_id)
+                 ORDER BY kind, account_id LIMIT 1"
+            ),
+            rusqlite::params_from_iter(
+                std::iter::once(&hash as &dyn rusqlite::ToSql).chain(going.iter().map(|a| a as &dyn rusqlite::ToSql)),
+            ),
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(next) = next {
+        // `?1` the hash, `?2` the new uploader, then the going accounts (`?3`…)
+        let update_list: Vec<String> = (0..going.len()).map(|i| format!("?{}", i + 3)).collect();
+        conn.execute(
+            &format!("UPDATE blob SET uploaded_by = ?2 WHERE hash = ?1 AND uploaded_by IN ({})", update_list.join(",")),
+            rusqlite::params_from_iter(
+                std::iter::once(&hash as &dyn rusqlite::ToSql)
+                    .chain(std::iter::once(&next as &dyn rusqlite::ToSql))
+                    .chain(going.iter().map(|a| a as &dyn rusqlite::ToSql)),
+            ),
+        )?;
+    }
+    Ok(())
+}
+
 /// The unlink a drop performs (a test can make it fail, as a held handle or a permission does).
 fn drop_unlink(path: &std::path::Path) -> std::io::Result<()> {
     #[cfg(test)]
@@ -1663,8 +1710,9 @@ pub(crate) struct UploadPurgeGuard {
 impl UploadPurgeGuard {
     pub(crate) const FILE: &str = ".upload-purge.lock";
 
-    /// Create the lock file the service owns: group-writable on Unix so an operator in the service's
-    /// group can still open it for an exclusive purge.
+    /// Create the lock file the service owns. `0o664` asks for group-writable, but the umask can
+    /// reduce it; the mode is set again below, after the file exists, so an operator in the
+    /// service's group can open it for an exclusive purge whatever the umask was (D1 round 7 N1).
     fn create(path: &std::path::Path) -> std::io::Result<fs::File> {
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
@@ -1673,31 +1721,30 @@ impl UploadPurgeGuard {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o664);
         }
-        options.open(path)
+        let file = options.open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o664));
+        }
+        Ok(file)
     }
 
-    /// Open the lock file. A SHARED lock needs only read access when the file exists, so a file an
-    /// operator's root-run purge created first (0644, root:root) cannot lock the service out of
-    /// every upload (round 6, Hydrogen 6 / N5). The server creates the file at startup, so the
-    /// usual case is a file it owns, opened the same way.
-    fn open(cfg: &crate::config::Config, exclusive: bool) -> std::io::Result<fs::File> {
+    /// Open the lock file. Both lock kinds need only read access: `flock`/`LockFileEx` do not write
+    /// to the file, so a file an operator's root-run purge created first (root:root, 0600) cannot
+    /// lock the service out of every upload or its own start (round 6, Hydrogen 6 / N5; round 7
+    /// N1). The server creates the file at its first start, so the usual case is a file it owns.
+    fn open(cfg: &crate::config::Config, _exclusive: bool) -> std::io::Result<fs::File> {
         let path = cfg.server.data_dir.join(Self::FILE);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let attempt = if exclusive {
-            OpenOptions::new().read(true).write(true).open(&path)
-        } else {
-            OpenOptions::new().read(true).open(&path)
-        };
-        match attempt {
+        match OpenOptions::new().read(true).open(&path) {
             Ok(file) => Ok(file),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::create(&path),
-            // an existing file we may read but not write: a shared lock is still ours to take
-            Err(shared_err) if !exclusive => {
-                OpenOptions::new().read(true).write(true).open(&path).map_err(|_| shared_err)
-            }
-            Err(e) => Err(e),
+            // an existing file we may not read: try writing to it (a lock needs neither, but a
+            // handle we can open at all is what the OS asks for), else report the original reason
+            Err(read_err) => OpenOptions::new().read(true).write(true).open(&path).map_err(|_| read_err),
         }
     }
 
@@ -1826,6 +1873,8 @@ fn claim_chunk_with_guard(
     };
     // ONE probe decides what this upload is, for this route as for every other (round 6).
     let probe = probe_upload(&conn, &s.cfg, hash, &me.account_id)?;
+    // a row retired just now (Retire at byte 0) is replaced by a fresh reservation below
+    let mut fresh = false;
     let part = match &probe {
         Some(p) => p.part.clone(),
         None => part_for(&dest, &me.account_id),
@@ -1889,7 +1938,14 @@ fn claim_chunk_with_guard(
                 {
                     return Ok((me.account_id, Chunk::Answer(StatusCode::OK.into_response())));
                 }
-                return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
+                // From byte 0 a client simply starts over: a row with nothing recoverable is
+                // retired and a fresh reservation follows, exactly as `Receive` at 0 restarts
+                // (round 7 N7). Any other offset has nothing to continue from.
+                if start == 0 {
+                    fresh = true;
+                } else {
+                    return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
+                }
             }
         }
     } else if start != 0 {
@@ -1904,7 +1960,7 @@ fn claim_chunk_with_guard(
     if crate::accounts::suspended(&tx, &me.account_id).map_err(internal)? {
         return Err(suspended());
     }
-    if current.is_none() {
+    if current.is_none() || fresh {
         if !crate::accounts::fits_uploading(&tx, &s.cfg, &me.account_id, total, None).map_err(internal)? {
             return Err(quota());
         }
@@ -2812,7 +2868,8 @@ mod tests {
             assert_eq!(donor.as_deref(), Some("a"), "{label}: the verified sender's file is stored");
             assert_eq!(promotions, 0, "{label}: the stale attribution is gone");
             assert!(file_matches(&dest, &hash).unwrap(), "{label}: the stored bytes are the verified ones");
-            // the other account keeps its own row and bytes: its next touch makes it a holder
+            // the other account keeps its own row and bytes: its next touch finds the attribution
+            // gone and retires its row (or, with the bytes in a part, finishes as a holder)
             let b_row: i64 = conn
                 .query_row("SELECT count(*) FROM blob_upload WHERE hash = ?1 AND account_id = 'b'", [&hash], |r| {
                     r.get(0)
@@ -3153,6 +3210,10 @@ mod tests {
         let holders: i64 =
             conn.query_row("SELECT count(*) FROM blob_holder WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
         assert_eq!(holders, 0, "the purged account's proof is gone");
+        // and the kept row no longer names the deleted account (round 7 N6)
+        let uploader: String =
+            conn.query_row("SELECT uploaded_by FROM blob WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!(uploader, B, "the file is the surviving holder's now");
     }
 
     /// Round 7 (D1 review finding 1a): the same uploader case on a MESSAGE purge. B uploaded the
@@ -4511,6 +4572,32 @@ mod tests {
         assert_eq!(open_upload_count(&conn, "a").unwrap(), 1, "parked rows do not hold the account's slots");
         // and a parked 100 MB upload finishes once the quota allows it
         assert!(crate::accounts::fits_uploading(&conn, &crate::config::Config::default(), "a", 100, Some("")).unwrap());
+    }
+
+    /// Round 7 (D1 review nit N7): a PUT starting at byte 0 over a row whose part is empty used to
+    /// be `Retire` -> 409, while `Receive` at 0 restarts. Both restart now.
+    #[test]
+    fn a_put_from_zero_over_an_empty_row_restarts_instead_of_conflicting() {
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-r7-zero-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let s = shared_for_a(&cfg);
+        let bytes = vec![0x63u8; 1024];
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        {
+            let conn = s.db.write(crate::metrics::Class::Other);
+            conn.execute(
+                "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+                 VALUES (?1,'a',?2,'application/octet-stream',0,0,'receiving')",
+                rusqlite::params![hash, bytes.len() as i64],
+            )
+            .unwrap();
+        }
+        let (_, step) = claim_chunk(&s, &hash, &alice_headers(), (0, bytes.len() as u64 - 1, bytes.len() as u64))
+            .expect("a fresh start from zero must not be refused");
+        assert!(matches!(step, Chunk::Write { .. }), "the client may send the file again");
+        s.shutdown();
     }
 
     /// R4 Hyd-3 / R5 Group E (Astra #10) and round 6 (Opus nit N1): a pre-0030 legacy upload whose

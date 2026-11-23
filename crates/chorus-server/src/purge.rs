@@ -101,6 +101,8 @@ fn drop_unused_blob(
             *named = Some(crate::blobs::named_hashes(&tx)?);
         }
         if !crate::blobs::destination_may_go(&tx, hash, going, named.as_ref())? {
+            // the file stays: if the row named a going account, hand it to one that still claims it
+            crate::blobs::reattribute_uploader(&tx, hash, going)?;
             return Ok(false);
         }
         if let Some(p) = &path {
