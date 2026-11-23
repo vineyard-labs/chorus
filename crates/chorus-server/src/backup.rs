@@ -48,6 +48,205 @@ fn blob_path(root: &Path, hash: &str) -> anyhow::Result<PathBuf> {
     Ok(crate::blobs::sharded(root, hash))
 }
 
+// ─── what a snapshot contains, in one place ─────────────────────────────────
+//
+// D-443 (a): the local writer and restore, the offsite packer and reader, the download's blob count
+// and the health size total must not each hard-code the layout. Everything below is that one answer;
+// a later data-location registry plugs in here (H4).
+
+/// The archive directory a snapshot's own two files live under.
+pub(crate) const ARCHIVE_ROOT: &str = "snapshot";
+/// The blob pool: a sibling of the snapshot directory, and the archive directory blobs go under.
+pub(crate) const BLOB_POOL: &str = "blobs";
+const MANIFEST_NAME: &str = "manifest.json";
+const DATABASE_NAME: &str = "chorus.db";
+/// The members that are not blobs: the manifest and the database.
+pub(crate) const FIXED_MEMBERS: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MemberKind {
+    Manifest,
+    Database,
+    Blob,
+}
+
+/// One file of a snapshot: where it is on disk, the name it takes in an archive, and what it must
+/// contain.
+pub(crate) struct Member {
+    pub(crate) kind: MemberKind,
+    /// The name inside a packed archive: `snapshot/manifest.json`, `snapshot/chorus.db` or
+    /// `blobs/<aa>/<bb>/<hash>`.
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) size: u64,
+    pub(crate) sha256: String,
+}
+
+/// A finished snapshot directory, opened with the restore's manifest bounds, and the pool beside it.
+pub(crate) struct Snapshot {
+    directory: PathBuf,
+    pool: PathBuf,
+    manifest: Manifest,
+    /// The exact byte length and SHA-256 of the `manifest.json` this snapshot was opened from.
+    manifest_bytes: u64,
+    manifest_sha256: String,
+}
+
+impl Snapshot {
+    pub(crate) fn open(directory: &Path) -> anyhow::Result<Snapshot> {
+        ensure!(directory.is_dir(), "the snapshot is not a directory");
+        let bounded = read_bounded_manifest(directory)?;
+        ensure!(directory.join(DATABASE_NAME).is_file(), "the snapshot has no chorus.db");
+        Ok(Snapshot {
+            directory: directory.to_path_buf(),
+            pool: directory.parent().unwrap_or_else(|| Path::new(".")).join(BLOB_POOL),
+            manifest: bounded.manifest,
+            manifest_bytes: bounded.bytes,
+            manifest_sha256: bounded.sha256,
+        })
+    }
+
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub(crate) fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    pub(crate) fn manifest_bytes(&self) -> u64 {
+        self.manifest_bytes
+    }
+
+    pub(crate) fn database_path(&self) -> PathBuf {
+        self.directory.join(DATABASE_NAME)
+    }
+
+    /// How many blobs the snapshot lists (what a restore publishes).
+    pub(crate) fn blob_count(&self) -> usize {
+        self.manifest.blobs.len()
+    }
+
+    /// The bytes a restore writes: the database plus every blob the manifest lists. `None` cannot be
+    /// reported as a size (it overflows a `u64`).
+    pub(crate) fn content_bytes(&self) -> anyhow::Result<u64> {
+        let database = fs::symlink_metadata(self.database_path())?.len();
+        self.manifest
+            .blobs
+            .iter()
+            .try_fold(database, |total, blob| total.checked_add(blob.size))
+            .context("the snapshot's size total is too large")
+    }
+
+    /// Every member, one at a time and in a fixed order (manifest, database, then each blob the
+    /// manifest lists), each stat'd and shape-checked at its own step: a 100,000-blob set costs one
+    /// member here, not a `Vec` of names and paths.
+    pub(crate) fn members(&self) -> Members<'_> {
+        Members { snapshot: self, step: 0, blobs: self.manifest.blobs.iter() }
+    }
+}
+
+pub(crate) struct Members<'a> {
+    snapshot: &'a Snapshot,
+    step: usize,
+    blobs: std::slice::Iter<'a, BlobEntry>,
+}
+
+impl Iterator for Members<'_> {
+    type Item = anyhow::Result<Member>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let member = match self.step {
+            0 => manifest_member(self.snapshot),
+            1 => database_member(self.snapshot),
+            _ => match self.blobs.next() {
+                None => return None,
+                Some(blob) => blob_member(self.snapshot, blob),
+            },
+        };
+        self.step += 1;
+        Some(member)
+    }
+}
+
+fn stat_member(path: &Path) -> anyhow::Result<u64> {
+    Ok(std::fs::metadata(path).map_err(|_| anyhow::anyhow!("reading a snapshot file failed"))?.len())
+}
+
+fn manifest_member(snapshot: &Snapshot) -> anyhow::Result<Member> {
+    let path = snapshot.directory.join(MANIFEST_NAME);
+    let size = stat_member(&path)?;
+    ensure!(size == snapshot.manifest_bytes, "the snapshot manifest changed after it was opened");
+    Ok(Member {
+        kind: MemberKind::Manifest,
+        name: format!("{ARCHIVE_ROOT}/{MANIFEST_NAME}"),
+        path,
+        size,
+        sha256: snapshot.manifest_sha256.clone(),
+    })
+}
+
+fn database_member(snapshot: &Snapshot) -> anyhow::Result<Member> {
+    let path = snapshot.database_path();
+    let size = stat_member(&path)?;
+    Ok(Member {
+        kind: MemberKind::Database,
+        name: format!("{ARCHIVE_ROOT}/{DATABASE_NAME}"),
+        path,
+        size,
+        sha256: snapshot.manifest.database_sha256.clone(),
+    })
+}
+
+fn blob_member(snapshot: &Snapshot, blob: &BlobEntry) -> anyhow::Result<Member> {
+    let path = blob_path(&snapshot.pool, &blob.hash)?;
+    let size =
+        std::fs::metadata(&path).map_err(|_| anyhow::anyhow!("the snapshot's manifest lists a missing blob"))?.len();
+    ensure!(size == blob.size, "a blob's size does not match the snapshot manifest");
+    Ok(Member { kind: MemberKind::Blob, name: blob_member_name(&blob.hash)?, path, size, sha256: blob.hash.clone() })
+}
+
+/// The archive name of one blob: the sharded pool path, always with `/` separators.
+fn blob_member_name(hash: &str) -> anyhow::Result<String> {
+    ensure!(crate::blobs::valid_hash(hash), "invalid blob hash in the snapshot manifest");
+    Ok(crate::blobs::sharded(Path::new(BLOB_POOL), hash).to_string_lossy().replace('\\', "/"))
+}
+
+/// Is `name` one of the two files the snapshot's own directory holds?
+fn own_member(name: &str, file: &str) -> bool {
+    name.strip_prefix(ARCHIVE_ROOT).and_then(|rest| rest.strip_prefix('/')) == Some(file)
+}
+
+pub(crate) fn is_manifest_member(name: &str) -> bool {
+    own_member(name, MANIFEST_NAME)
+}
+
+/// Is `name` a blob member's name: `blobs/<aa>/<bb>/<hash>`, the sharding of its own hash? The only
+/// member kind a reader cannot know before it reads the archive.
+pub(crate) fn is_blob_member(name: &str) -> bool {
+    if !name.is_ascii() || name.contains('\\') || name.contains(':') {
+        return false;
+    }
+    let parts: Vec<&str> = name.split('/').collect();
+    if parts.len() != 4 || parts[0] != BLOB_POOL {
+        return false;
+    }
+    let hash = parts[3];
+    parts[1].len() == 2
+        && parts[2].len() == 2
+        && hash.len() == 64
+        && hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && &hash[..2] == parts[1]
+        && &hash[2..4] == parts[2]
+}
+
+/// Is `name` a name a snapshot archive contains? Checked as a whole string before any path is built,
+/// so a member can never name a path outside the destination (Windows `..\x`, `C:\x`,
+/// `\\server\share`, or a slash path with `..`).
+pub(crate) fn is_member_name(name: &str) -> bool {
+    own_member(name, MANIFEST_NAME) || own_member(name, DATABASE_NAME) || is_blob_member(name)
+}
+
 fn local_stamp() -> anyhow::Result<(String, String)> {
     let conn = Connection::open_in_memory()?;
     Ok(conn.query_row(
@@ -910,6 +1109,35 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(failing_before.symlink_metadata().is_err(), "a tree that is not durable is never published");
+    }
+
+    #[test]
+    fn the_snapshot_members_are_the_one_layout_and_accept_only_themselves() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::private_fs::Tree(target.join(format!("backup-members-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+        let (_cfg, snapshot) = snapshot_with_one_attachment(&root.0);
+        let snapshot = Snapshot::open(&snapshot).unwrap();
+        let names: Vec<String> = snapshot.members().map(|member| member.unwrap().name).collect();
+        assert_eq!(names.len(), FIXED_MEMBERS + 1, "{names:?}");
+        assert_eq!(names[0], format!("{ARCHIVE_ROOT}/{MANIFEST_NAME}"));
+        assert_eq!(names[1], format!("{ARCHIVE_ROOT}/{DATABASE_NAME}"));
+        let blob = names.last().unwrap();
+        assert!(is_blob_member(blob), "{blob}");
+        assert!(is_manifest_member(&names[0]) && !is_manifest_member(&names[1]));
+        for name in &names {
+            assert!(is_member_name(name), "the writer's own name is accepted: {name}");
+        }
+        for name in ["snapshot/other.json", "blobs/ab/cd/deadbeef", "notes.txt"] {
+            assert!(!is_member_name(name), "{name}");
+        }
+        assert!(!is_blob_member(&format!("blobs/ab/ab/{}", "A".repeat(64))), "a hash is lowercase");
+        // The size a restore would write, and the blob count, come from the same manifest.
+        assert_eq!(snapshot.blob_count(), 1);
+        assert_eq!(
+            snapshot.content_bytes().unwrap(),
+            fs::metadata(snapshot.database_path()).unwrap().len() + b"attachment".len() as u64
+        );
     }
 
     /// The restored tree is a data directory: `chorus.db` and `blobs/` side by side.

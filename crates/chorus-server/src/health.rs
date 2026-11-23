@@ -10,17 +10,14 @@ use crate::{config::Config, db};
 
 /// The newest local snapshot whose manifest reads within the restore's bounds (the same reader,
 /// so an oversized manifest is refused by its length and never read whole) and whose size total
-/// does not overflow. A snapshot that fails either is skipped, so it cannot hide the others.
+/// does not overflow. A snapshot that fails either is skipped, so it cannot hide the others. What
+/// the size total counts is `backup`'s answer (D-443 (a), H4), not this module's idea of it.
 fn latest_backup(cfg: &Config) -> anyhow::Result<Option<Value>> {
     // Snapshot names start with their local stamp, so the listing is newest first.
     for path in crate::backup::snapshots(&cfg.backup_dir())? {
-        let Ok(bounded) = crate::backup::read_bounded_manifest(&path) else { continue };
-        let Ok(database) = fs::symlink_metadata(path.join("chorus.db")) else { continue };
-        let blobs = &bounded.manifest.blobs;
-        let Some(size) = blobs.iter().try_fold(database.len(), |total, blob| total.checked_add(blob.size)) else {
-            continue;
-        };
-        return Ok(Some(json!({"at": bounded.manifest.created_at_ms, "size_bytes": size})));
+        let Ok(snapshot) = crate::backup::Snapshot::open(&path) else { continue };
+        let Ok(size) = snapshot.content_bytes() else { continue };
+        return Ok(Some(json!({"at": snapshot.manifest().created_at_ms, "size_bytes": size})));
     }
     Ok(None)
 }

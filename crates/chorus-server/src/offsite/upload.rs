@@ -107,7 +107,7 @@ pub async fn upload(cfg: &Config, snapshot: &Path) -> anyhow::Result<Uploaded> {
     let snapshot = snapshot.to_path_buf();
     let (backup_set, server) = tokio::task::spawn_blocking(move || {
         let set = set::Set::open(&snapshot)?;
-        let server = server_id(&set.directory.join("chorus.db"));
+        let server = server_id(&set.snapshot().database_path());
         Ok::<_, anyhow::Error>((set, server))
     })
     .await
@@ -116,7 +116,8 @@ pub async fn upload(cfg: &Config, snapshot: &Path) -> anyhow::Result<Uploaded> {
     // Every attempt has a key of its own: a retry of the same snapshot never replaces an object an
     // earlier attempt completed (whose receipt the owner may already hold).
     let attempt = format!("{:08x}", rand::random::<u32>());
-    let object = object_key(offsite, &server, backup_set.manifest.created_at_ms, &backup_set.backup_id(), &attempt);
+    let created_at_ms = backup_set.snapshot().manifest().created_at_ms;
+    let object = object_key(offsite, &server, created_at_ms, &backup_set.backup_id(), &attempt);
 
     // Producer: tar → age → a bounded channel, all on a blocking thread.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);

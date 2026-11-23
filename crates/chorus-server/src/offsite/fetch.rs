@@ -172,15 +172,15 @@ async fn fetch_and_finish(
             let names = set::read_tar_recording(&mut reader, &tree, |path, file| scratch.record_entry(path, file))?;
             // The unpacked blobs are exactly the ones the snapshot lists: names are unique, and the
             // ordinary restore then checks each listed one, so an equal count means an equal set.
-            let blobs = names.iter().filter(|name| name.starts_with("blobs/")).count();
-            let listed = crate::backup::read_bounded_manifest(&tree.join("snapshot"))?.manifest.blobs.len();
-            ensure!(blobs == listed, "the archive's blobs differ from its snapshot manifest");
+            let blobs = names.iter().filter(|name| crate::backup::is_blob_member(name)).count();
+            let snapshot = crate::backup::Snapshot::open(&tree.join(crate::backup::ARCHIVE_ROOT))?;
+            ensure!(blobs == snapshot.blob_count(), "the archive's blobs differ from its snapshot manifest");
             Ok(names.len())
         })();
         // The ciphertext is not needed once it is unpacked: free its space before the restore copies.
         let _ = std::fs::remove_file(&ciphertext_path);
         let message = match &unpacked {
-            Ok(_) => Some(finish(&tree.join("snapshot"), &scratch.path)),
+            Ok(_) => Some(finish(&tree.join(crate::backup::ARCHIVE_ROOT), &scratch.path)),
             Err(_) => None,
         };
         (scratch, unpacked, message)

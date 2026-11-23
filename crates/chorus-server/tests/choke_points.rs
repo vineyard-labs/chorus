@@ -105,3 +105,34 @@ fn the_restore_scan_catches_a_planted_second_path() {
     assert!(occurrences(&allowed, "Scratch::acquire", &staging).is_empty());
     assert!(occurrences(&allowed, "crate::backup::check_restorable", &callers).is_empty());
 }
+
+/// H4 (D-443 (a)): one function in `backup` says what a snapshot contains. The packer, the archive
+/// reader, the download's blob count and the health size total must not carry the layout themselves.
+#[test]
+fn the_snapshot_layout_is_written_down_in_one_module() {
+    let files = production_sources(&source_root());
+    let mut violations = Vec::new();
+    // The snapshot's own member names.
+    for needle in ["snapshot/manifest.json", "snapshot/chorus.db"] {
+        violations.extend(occurrences(&files, needle, &["backup.rs"]));
+    }
+    // The pool directory, and the file names. The export bundle has its own `manifest.json` and
+    // `blobs/` directory (a different container), and `config` names the live database; neither is
+    // a snapshot.
+    violations.extend(occurrences(&files, "\"blobs\"", &["backup.rs", "config.rs", "export_job.rs", "import.rs"]));
+    violations.extend(occurrences(&files, "\"manifest.json\"", &["backup.rs", "export_job.rs", "import.rs"]));
+    violations.extend(occurrences(&files, "\"chorus.db\"", &["backup.rs", "db.rs", "config.rs"]));
+    assert!(violations.is_empty(), "the snapshot layout is answered outside backup.rs:\n{}", violations.join("\n"));
+}
+
+/// The layout scan is not vacuous: a planted hard-coded layout is caught.
+#[test]
+fn the_layout_scan_catches_a_planted_copy_of_the_layout() {
+    let planted = vec![(
+        "offsite/other.rs".to_string(),
+        "let db = snapshot.join(\"chorus.db\");\nlet name = \"snapshot/chorus.db\";\n".to_string(),
+    )];
+    assert_eq!(occurrences(&planted, "\"chorus.db\"", &["backup.rs", "db.rs", "config.rs"]).len(), 1);
+    assert_eq!(occurrences(&planted, "snapshot/chorus.db", &["backup.rs"]).len(), 1);
+    assert!(occurrences(&planted, "\"chorus.db\"", &["offsite/other.rs"]).is_empty());
+}
