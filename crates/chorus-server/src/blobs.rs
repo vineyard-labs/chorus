@@ -4885,7 +4885,7 @@ mod tests {
         for path in files {
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let hash = name.split('.').next().unwrap_or_default().to_string();
-            let stored = named.iter().any(|(h, a)| *h == hash && (name == hash || a.is_empty() || a == &hash));
+            let stored = name == hash && named.iter().any(|(h, _)| *h == hash);
             let part = uploads.iter().any(|(h, account, legacy)| {
                 h == &hash && (name == format!("{hash}.{account}.part") || (*legacy && name == format!("{hash}.part")))
             });
@@ -5240,6 +5240,9 @@ mod tests {
 
         let v29 = crate::db::MIGRATIONS.iter().position(|(n, _)| *n == "0034_operator_powers").unwrap() + 1;
         crate::db::set_meta(&conn, "schema_version", &v29.to_string()).unwrap();
+        // its record must be the entry at that version (round 3 finding 8): a version with a later
+        // name is another build's database, not one a replay may touch
+        crate::db::set_meta(&conn, "last_migration", crate::db::MIGRATIONS[v29 - 1].0).unwrap();
         crate::db::migrate(&mut conn).unwrap();
 
         let held: i64 = conn
