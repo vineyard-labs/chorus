@@ -384,7 +384,8 @@ fn create_with(
                     let _ = fs::remove_file(&part);
                     anyhow::bail!("blob changed during backup");
                 }
-                fs::rename(&part, &target)?;
+                // A failed move must not leave the part file behind (M1).
+                publish_pool_blob(&part, &target)?;
             }
             blobs.push(entry);
         }
