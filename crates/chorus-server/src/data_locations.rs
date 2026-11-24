@@ -158,8 +158,10 @@ pub const TABLES: &[Table] = &[
         // for an account also rows sent to it or naming it (switches, post alerts). Other
         // recipients' rows included (D-457). A purged member, state or front op also takes the
         // author's switch rows, whose payload snapshot the names and states (D-461); a purged
-        // member's id and name go from every row that names them, including a chat notification's
-        // `sender` (round 3 finding 6).
+        // member's ids go from every row that names them, including a co-authored message or post
+        // (round 4 finding 5). A name-only snapshot (`sender.name`, a title such as a kept chat's
+        // "for <name>" or a poll nudge) is matched only inside the purge author's own account,
+        // spaces and notifications, so an unrelated account's member with the same name survives.
         erase: Erase::Rules(&[Rule {
             targets: EVERY,
             sql: "DELETE FROM notification WHERE recipient_account_id = ?1
@@ -169,13 +171,35 @@ pub const TABLES: &[Table] = &[
                       OR json_extract(payload, '$.target_account_id') IN (SELECT id FROM temp.purge_front_author)))
                     OR (json_valid(payload) AND (
                          json_extract(payload, '$.message_id') IN (SELECT id FROM temp.purge_entity)
+                      OR json_extract(payload, '$.message_id') IN (SELECT id FROM temp.purge_member_message)
                       OR json_extract(payload, '$.post_id') IN (SELECT id FROM temp.purge_entity)
+                      OR json_extract(payload, '$.post_id') IN (SELECT id FROM temp.purge_member_post)
                       OR json_extract(payload, '$.switch_id') IN (SELECT id FROM temp.purge_op)
                       OR json_extract(payload, '$.member_id') IN (SELECT id FROM temp.purge_member)
+                      OR json_extract(payload, '$.reply_as') IN (SELECT id FROM temp.purge_member)
                       OR json_extract(payload, '$.sender.id') IN (SELECT id FROM temp.purge_member)
-                      OR json_extract(payload, '$.sender.name') IN (SELECT name FROM temp.purge_member_name)
                       OR json_extract(payload, '$.account_id') = ?1
-                      OR json_extract(payload, '$.target_account_id') = ?1))",
+                      OR json_extract(payload, '$.target_account_id') = ?1
+                      OR ((
+                           recipient_account_id IN (SELECT id FROM temp.purge_author)
+                        OR json_extract(payload, '$.account_id') IN (SELECT id FROM temp.purge_author)
+                        OR json_extract(payload, '$.target_account_id') IN (SELECT id FROM temp.purge_author)
+                        OR json_extract(payload, '$.scope') IN (SELECT 'space:' || id FROM temp.purge_author_space))
+                       AND (
+                           json_extract(payload, '$.sender.name') IN (SELECT name FROM temp.purge_member_name)
+                        OR EXISTS (
+                             SELECT 1 FROM temp.purge_member_name n
+                              WHERE json_type(payload, '$.title') = 'text'
+                                AND instr(json_extract(payload, '$.title'), n.name) > 0
+                                AND (instr(json_extract(payload, '$.title'), n.name) = 1
+                                     OR substr(json_extract(payload, '$.title'),
+                                               instr(json_extract(payload, '$.title'), n.name) - 1, 1)
+                                        NOT GLOB '[A-Za-z0-9_]')
+                                AND (instr(json_extract(payload, '$.title'), n.name) + length(n.name)
+                                       > length(json_extract(payload, '$.title'))
+                                     OR substr(json_extract(payload, '$.title'),
+                                               instr(json_extract(payload, '$.title'), n.name) + length(n.name), 1)
+                                        NOT GLOB '[A-Za-z0-9_]'))))))",
         }]),
         unreached: &[],
         export: None,
@@ -864,8 +888,13 @@ pub fn select(conn: &Connection, ids: &[String], account: Option<&str>) -> anyho
          CREATE TEMP TABLE IF NOT EXISTS purge_front_author(id TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS purge_member(id TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS purge_member_name(name TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS purge_member_message(id TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS purge_member_post(id TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS purge_author_space(id TEXT PRIMARY KEY);
          DELETE FROM temp.purge_op; DELETE FROM temp.purge_entity; DELETE FROM temp.purge_author;
-         DELETE FROM temp.purge_front_author; DELETE FROM temp.purge_member; DELETE FROM temp.purge_member_name;",
+         DELETE FROM temp.purge_front_author; DELETE FROM temp.purge_member; DELETE FROM temp.purge_member_name;
+         DELETE FROM temp.purge_member_message; DELETE FROM temp.purge_member_post;
+         DELETE FROM temp.purge_author_space;",
     )?;
     {
         let mut st = conn.prepare("INSERT OR IGNORE INTO temp.purge_op(id) VALUES (?1)")?;
@@ -943,6 +972,29 @@ pub fn select(conn: &Connection, ids: &[String], account: Option<&str>) -> anyho
                 AND n.key IN ('name', 'display_name') AND typeof(n.value) = 'text' AND n.value <> ''"
         ),
         rusqlite::params_from_iter(member_kinds.iter()),
+    )?;
+    // Round 4 finding 5: a chat, handover or post notification names a co-authored message or post
+    // only by the message/post id, while its `sender`/`title` snapshot every author's name. Collect
+    // those ids before the projections rebuild, so the notification rule can match by member id.
+    conn.execute(
+        "INSERT OR IGNORE INTO temp.purge_member_message(id)
+         SELECT message_id FROM message_author WHERE member_id IN (SELECT id FROM temp.purge_member)
+         UNION SELECT message_id FROM message_segment_author WHERE member_id IN (SELECT id FROM temp.purge_member)",
+        [],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO temp.purge_member_post(id)
+         SELECT post_id FROM post_author WHERE member_id IN (SELECT id FROM temp.purge_member)",
+        [],
+    )?;
+    // The spaces whose name-only snapshots belong to the author (D-443, round 4 finding 5): an
+    // account's own spaces and the spaces it is a present member of.
+    conn.execute(
+        "INSERT OR IGNORE INTO temp.purge_author_space(id)
+         SELECT id FROM space WHERE owner_account_id IN (SELECT id FROM temp.purge_author)
+         UNION SELECT space_id FROM space_member
+                WHERE account_id IN (SELECT id FROM temp.purge_author) AND is_present",
+        [],
     )?;
     Ok(())
 }

@@ -1126,7 +1126,8 @@ fn an_op_purge_of_a_member_clears_alert_and_chat_notifications_naming_it() {
         2,
         "message",
         json!({"t": "message", "kind": "mention", "title": "zqxchatnote", "text": "hi",
-               "channel_id": GENERAL, "message_id": M, "sender": {"name": "zqxomember"}}),
+               "channel_id": GENERAL, "message_id": M, "scope": format!("space:{SHARED}"),
+               "sender": {"name": "zqxomember"}}),
     );
     note(
         &w.c,
@@ -1145,6 +1146,142 @@ fn an_op_purge_of_a_member_clears_alert_and_chat_notifications_naming_it() {
         w.c.query_row("SELECT count(*) FROM notification WHERE instr(payload, 'zqxomember') > 0", [], |r| r.get(0))
             .unwrap();
     assert_eq!(named, 0, "a purged member's name survives in a notification");
+}
+
+/// Round 4 finding 5: a chat, handover or post notification names a co-authored message or post
+/// only by its id, while its `sender`/`title` snapshots every author. Purging one co-author must
+/// take those rows even though none of their payloads names the member by id.
+#[test]
+fn an_op_purge_of_a_co_authored_member_clears_chat_and_post_notifications() {
+    let mut w = world();
+    let shared = format!("space:{SHARED}");
+    let co = "0192f8c2-0000-7000-8000-000000000c01";
+    w.push(
+        A,
+        "message.send",
+        &shared,
+        co,
+        json!({"channel_id": GENERAL, "authors": [KAI, KAI2], "text": "zqxcoauthored", "entities": []}),
+    );
+    // P already has KAI as its first author; the second author is the purged member
+    exec(&w.c, "INSERT INTO post_author(post_id,member_id,position) VALUES (?1,?2,1)", params![P, KAI2]);
+    let note = |c: &Connection, n: u8, kind: &str, payload: Value| {
+        exec(
+            c,
+            "INSERT INTO notification(id,recipient_account_id,kind,source_op_id,payload,created_at,due_at,delivered_at)
+             VALUES (?1,?2,?3,NULL,?4,0,0,0)",
+            params![new_id(NOW as u64, [250 + n; 10]), B, kind, payload.to_string()],
+        );
+    };
+    note(
+        &w.c,
+        1,
+        "message",
+        json!({"t": "message", "kind": "mention", "title": "Kai & zqxomember", "text": "zqxcotext",
+               "message_id": co, "scope": shared, "sender": {"name": "Kai & zqxomember"}}),
+    );
+    note(
+        &w.c,
+        2,
+        "handover",
+        json!({"t": "handover", "kind": "handover", "title": "Kai & zqxomember", "text": "zqxhandovertext",
+               "message_id": co, "scope": shared, "sender": {"name": "Kai & zqxomember"}}),
+    );
+    note(
+        &w.c,
+        3,
+        "post",
+        json!({"t": "post", "kind": "post", "title": "Kai & zqxomember posted", "text": "zqxposttext",
+               "post_id": P, "account_id": A, "member_id": KAI, "sender": {"name": "Kai & zqxomember"}}),
+    );
+    assert!(!rows_with(&w.c, "zqxomember").is_empty());
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Op(w.member_op.clone()), "test").unwrap();
+    let left = rows_with(&w.c, "zqxomember");
+    assert!(left.is_empty(), "a co-authored chat, handover or post notification survived: {left:?}");
+}
+
+/// Round 4 finding 5: a kept chat's "for <name>" title and `reply_as`, and a poll nudge's
+/// "<who> nudged <name>" title, are name-only snapshots. They belong to the purge author's account
+/// and spaces, and are cleared there.
+#[test]
+fn an_op_purge_of_a_member_clears_kept_titles_and_poll_nudges_in_the_authors_scope() {
+    let mut w = world();
+    let shared = format!("space:{SHARED}");
+    let note = |c: &Connection, n: u8, kind: &str, recipient: &str, payload: Value| {
+        exec(
+            c,
+            "INSERT INTO notification(id,recipient_account_id,kind,source_op_id,payload,created_at,due_at,delivered_at)
+             VALUES (?1,?2,?3,NULL,?4,0,0,0)",
+            params![new_id(NOW as u64, [n; 10]), recipient, kind, payload.to_string()],
+        );
+    };
+    // kept chat: title and reply_as both name the member, message id names a live message
+    note(
+        &w.c,
+        4,
+        "message",
+        B,
+        json!({"t": "message", "kind": "mention", "title": "Club for zqxomember", "text": "zqxkepttext",
+               "message_id": M, "scope": shared, "sender": {"name": "Kai"}, "reply_as": KAI2}),
+    );
+    // kept title alone (a delivery-time refresh may drop reply_as but keep the title)
+    note(
+        &w.c,
+        5,
+        "message",
+        B,
+        json!({"t": "message", "kind": "mention", "title": "Club for zqxomember", "text": "zqxkepttitle",
+               "message_id": M, "scope": shared, "sender": {"name": "Kai"}}),
+    );
+    // poll nudge: only the title names the nudged member, and it is sent to the author's account
+    note(
+        &w.c,
+        6,
+        "poll_nudge",
+        A,
+        json!({"t": "poll", "kind": "poll_nudge", "title": "Kai nudged zqxomember", "text": "zqxpolltext",
+               "message_id": M, "scope": shared, "sender": {"name": "Kai"}}),
+    );
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Op(w.member_op.clone()), "test").unwrap();
+    for marker in ["zqxkepttext", "zqxkepttitle", "zqxpolltext"] {
+        assert!(
+            rows_with(&w.c, marker).is_empty(),
+            "{marker} survived the member purge: {:?}",
+            rows_with(&w.c, marker)
+        );
+    }
+}
+
+/// Round 4 finding 5: a name-only snapshot is scoped to the purge author. Another account's
+/// notification from its own member with the same name must survive.
+#[test]
+fn an_op_purge_of_a_member_leaves_another_accounts_same_named_member_alone() {
+    let mut w = world();
+    const C: &str = "0192f8c2-0000-7000-8000-0000000000c4";
+    const OTHER: &str = "0192f8c2-0000-7000-8000-0000000000d4";
+    exec(
+        &w.c,
+        "INSERT INTO account(id, kind, handle, display_name, is_admin, created_at)
+         VALUES (?1,'system','zqxchandle3','zqxchandle3',0,0)",
+        [C],
+    );
+    let note = new_id(NOW as u64, [252; 10]);
+    exec(
+        &w.c,
+        "INSERT INTO notification(id,recipient_account_id,kind,source_op_id,payload,created_at,due_at,delivered_at)
+         VALUES (?1,?2,'message',NULL,?3,0,0,0)",
+        params![
+            note,
+            C,
+            json!({"t": "message", "kind": "mention", "title": "zqxotherchat from zqxomember", "text": "zqxothertext",
+                   "message_id": "0192f8c2-0000-7000-8000-000000000c99",
+                   "scope": format!("space:{OTHER}"), "sender": {"name": "zqxomember"}})
+            .to_string()
+        ],
+    );
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Op(w.member_op.clone()), "test").unwrap();
+    let left: String = w.c.query_row("SELECT payload FROM notification WHERE id = ?1", [&note], |r| r.get(0)).unwrap();
+    assert!(left.contains("zqxotherchat"), "another account's same-named member notification was deleted: {left}");
 }
 
 /// Finding 6: `blobs_of` looked at `blob_hash`/`thumb_blob_hash` only, so purging an op that set an
