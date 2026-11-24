@@ -9,36 +9,108 @@ use serde_json::Value;
 
 use crate::oplog;
 
-/// A message's own visibility JSON as TEXT: its projected row, or - when a purge erased the row -
-/// the tombstone, which keeps the mode (data_locations::TOMBSTONE_KEYS; addendum 2/3). NULL is the
-/// legacy public value; any mode other than `all` is private (an aside).
-fn visibility_of_sql(id: &str) -> String {
+/// The one answer to "what are this message's structural details" (D-443, round 3 finding 2): the
+/// value of `column` for the message `id` (an SQL expression) - its projected row, or, when a purge
+/// erased the row, its `message.send`/`message.forward` tombstone, which keeps exactly these fields
+/// (`data_locations::TOMBSTONE_KEYS`). `column` is one of `channel_id`, `visibility`, `received_at`,
+/// `account_id`; a tombstone's `visibility` is rebuilt as `{"mode": ...}` alone (the purge keeps no
+/// member ids or other keys), so `NULL` here means "no row and no tombstone" or a legacy bare
+/// tombstone - and every reader below treats those as hidden, never public (fail closed).
+pub fn message_meta_sql(id: &str, column: &str) -> String {
+    let from_tombstone = match column {
+        "channel_id" => "json_extract(t.payload, '$.channel_id')".to_string(),
+        "visibility" => "CASE WHEN json_type(t.payload, '$.visibility.mode') = 'text'
+                           THEN json_object('mode', json_extract(t.payload, '$.visibility.mode')) END"
+            .to_string(),
+        "received_at" => "t.received_at".to_string(),
+        "account_id" => "t.account_id".to_string(),
+        _ => panic!("not a message structural column: {column}"),
+    };
     format!(
-        "coalesce((SELECT vis.visibility FROM message vis WHERE vis.id = {id}),
-                  (SELECT json_extract(t.payload, '$.visibility') FROM op t
-                    WHERE t.entity_id = {id} AND t.kind = 'message.send' AND json_valid(t.payload)
-                      AND json_extract(t.payload, '$.purged') = 1
-                    ORDER BY t.hlc LIMIT 1))"
+        "coalesce((SELECT m.{column} FROM message m WHERE m.id = {id}),
+                  (SELECT {from_tombstone} FROM op t
+                    WHERE t.entity_id = {id} AND t.kind IN ('message.send', 'message.forward')
+                      AND NOT EXISTS (SELECT 1 FROM message m2 WHERE m2.id = {id})
+                      AND {}
+                    ORDER BY t.hlc LIMIT 1))",
+        crate::data_locations::is_purged_sql("t")
     )
 }
 
-/// [`visibility_of_sql`]'s answer is public (NULL, or mode `all`).
-fn public_visibility_sql(id: &str) -> String {
-    let vis = visibility_of_sql(id);
-    format!("({vis} IS NULL OR json_extract({vis}, '$.mode') = 'all')")
+/// SQL boolean: does `id` name a message at all - a projected row, or a send/forward tombstone?
+/// An unknown id is an early reference (left alone); a tombstone is a message that is known and
+/// erased, which fails closed rather than passing.
+pub fn message_known_sql(id: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM message m WHERE m.id = {id})
+          OR EXISTS (SELECT 1 FROM op t WHERE t.entity_id = {id}
+                       AND t.kind IN ('message.send', 'message.forward') AND {}))",
+        crate::data_locations::is_purged_sql("t")
+    )
 }
 
-/// Whether a purged parent's tombstone says it was public. False when there is no tombstone (a
-/// thread whose parent never arrived stays hidden), so this is only ever an "erased, and public"
-/// answer - never a way around the history rule for a row that still exists.
-fn tombstone_is_public_sql(id: &str) -> String {
-    let vis = format!(
-        "(SELECT json_extract(t.payload, '$.visibility') FROM op t
-           WHERE t.entity_id = {id} AND t.kind = 'message.send' AND json_valid(t.payload)
-             AND json_extract(t.payload, '$.purged') = 1
-           ORDER BY t.hlc LIMIT 1)"
-    );
-    format!("({vis} IS NOT NULL AND json_extract({vis}, '$.mode') = 'all')")
+/// The channel a message (an SQL expression) is in, from its row or its tombstone.
+pub fn message_channel_sql(id: &str) -> String {
+    message_meta_sql(id, "channel_id")
+}
+
+/// The account a message was sent by, from its row or its tombstone.
+pub fn message_account_sql(id: &str) -> String {
+    message_meta_sql(id, "account_id")
+}
+
+/// Whether a message (an SQL expression) is public: a row's own visibility (NULL is the legacy
+/// default public value, any mode other than `all` is private), or a tombstone's mode `all`. A
+/// legacy bare `{"purged":true}` tombstone says nothing about who could see it, so it is private.
+pub fn message_public_sql(id: &str) -> String {
+    let vis = message_meta_sql(id, "visibility");
+    format!(
+        "coalesce(((EXISTS (SELECT 1 FROM message mp WHERE mp.id = {id}) AND {vis} IS NULL)
+          OR json_extract({vis}, '$.mode') = 'all'), 0)"
+    )
+}
+
+/// SQL boolean: may `account` (an SQL expression, e.g. `?2`) read the message `id` by the history
+/// rule (D-133) - its own, one received after the account's current join, or the `history`
+/// permission? The channel and the receive time come from the row or the tombstone, so a purged
+/// public parent from before the account joined still hides its thread.
+pub fn message_history_sql(account: &str, id: &str) -> String {
+    history_of_sql(
+        account,
+        &message_channel_sql(id),
+        &message_meta_sql(id, "received_at"),
+        &message_account_sql(id),
+    )
+}
+
+/// SQL boolean: the message `id` is the account's own or public (the write-side test of
+/// [`message_accessible`]); a legacy tombstone has no visibility and is not public.
+pub fn message_own_or_public_sql(account: &str, id: &str) -> String {
+    format!("coalesce(({} = {account} OR {}), 0)", message_account_sql(id), message_public_sql(id))
+}
+
+/// SQL boolean: the thread channel `channel` is not under a parent the account cannot read: no
+/// thread, no parent, or a parent (row or tombstone) that is public AND past the history rule. A
+/// parent that never arrived, or a legacy tombstone with no visibility, hides the thread.
+fn thread_parent_visible_sql(account: &str, channel: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM channel tc
+           WHERE tc.id = {channel} AND tc.kind = 'thread' AND tc.parent_message_id IS NOT NULL
+             AND NOT ({} AND {}))",
+        message_public_sql("tc.parent_message_id"),
+        message_history_sql(account, "tc.parent_message_id"),
+    )
+}
+
+/// SQL boolean: a message row `m` (an alias) is not in a thread under a parent that is not public.
+/// The parent is read from its row or its tombstone, so erasing an aside cannot make its thread
+/// public (addendum 3).
+fn public_thread_sql() -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM channel tc
+           WHERE tc.id = m.channel_id AND tc.kind = 'thread' AND NOT {})",
+        message_public_sql("tc.parent_message_id")
+    )
 }
 
 /// A message that every member of its space may see: its own visibility is public (NULL is the
@@ -47,11 +119,8 @@ fn tombstone_is_public_sql(id: &str) -> String {
 /// so erasing an aside cannot make its thread public (addendum 3).
 pub fn public_message_sql() -> String {
     format!(
-        "((m.visibility IS NULL OR json_extract(m.visibility, '$.mode') = 'all')
-           AND NOT EXISTS (SELECT 1 FROM channel tc
-             WHERE tc.id = m.channel_id AND tc.kind = 'thread'
-               AND NOT {}))",
-        public_visibility_sql("tc.parent_message_id")
+        "((m.visibility IS NULL OR json_extract(m.visibility, '$.mode') = 'all') AND {})",
+        public_thread_sql()
     )
 }
 
@@ -65,16 +134,15 @@ pub fn is_public(value: Option<&Value>) -> bool {
 /// add "or it's their own".
 pub fn visible_message_sql(account: &str) -> String {
     format!(
-        "({} AND {} AND {} AND NOT EXISTS (SELECT 1 FROM channel htc JOIN message hpm
-             ON hpm.id = htc.parent_message_id WHERE htc.id = m.channel_id AND htc.kind = 'thread' AND NOT {}))",
+        "({} AND {} AND {} AND {})",
         public_message_sql(),
         crate::perms::can_sql(account, "m.channel_id", "view"),
         history_sql(account, "m"),
-        history_sql(account, "hpm"),
+        thread_parent_visible_sql(account, "m.channel_id"),
     )
 }
 
-/// SQL: the space a channel (an SQL expression) is in; a thread with no `space_id` of its own is
+/// The space a channel (an SQL expression) is in; a thread with no `space_id` of its own is
 /// in its parent message's channel's space.
 fn space_of_channel_sql(channel: &str) -> String {
     format!(
@@ -84,39 +152,53 @@ fn space_of_channel_sql(channel: &str) -> String {
     )
 }
 
-/// History before joining (D-133): may `account` (SQL) read the message row `m` (an alias) by the
-/// `history` rule? Its own, any message for an account that isn't a present member (a guest's
-/// channel override already decides), one the server received at or after the account's current
-/// join (`space_member.joined_at`; unknown = never, failing closed), or the `history` permission.
-pub fn history_sql(account: &str, m: &str) -> String {
-    let space = space_of_channel_sql(&format!("{m}.channel_id"));
+/// History before joining (D-133): may `account` (SQL) read a message by the `history` rule,
+/// given its channel, receive time and account (SQL expressions)? Its own, any message for an
+/// account that isn't a present member (a guest's channel override already decides), one the
+/// server received at or after the account's current join (`space_member.joined_at`; unknown =
+/// never, failing closed), or the `history` permission.
+fn history_of_sql(account: &str, channel: &str, received_at: &str, owner: &str) -> String {
+    let space = space_of_channel_sql(channel);
     format!(
-        "({m}.account_id = {account}
-          OR coalesce({m}.received_at, 0) >= coalesce((SELECT coalesce(hsm.joined_at, 9223372036854775807)
+        "coalesce(({owner} = {account}
+          OR coalesce({received_at}, 0) >= coalesce((SELECT coalesce(hsm.joined_at, 9223372036854775807)
                FROM space_member hsm WHERE hsm.space_id = {space} AND hsm.account_id = {account} AND hsm.is_present), -1)
-          OR {})",
+          OR {}), 0)",
         crate::perms::can_space_sql(account, &space, "history")
     )
+}
+
+/// [`history_of_sql`] for the message row `m` (an alias).
+pub fn history_sql(account: &str, m: &str) -> String {
+    history_of_sql(account, &format!("{m}.channel_id"), &format!("coalesce({m}.received_at, 0)"), &format!("{m}.account_id"))
 }
 
 /// A channel the account may view that isn't a thread under a message it can't see (a thread
 /// whose parent hasn't arrived yet stays hidden until it does, and one under a message from before
 /// the account joined stays hidden without `history`). `c` is the channel. A thread whose parent a
-/// purge erased is judged by the tombstone's mode - and only then: a parent row that exists is
-/// judged by its own visibility and the history rule, never by the tombstone branch (a public
-/// parent the reader may not read the history of keeps its thread hidden).
+/// purge erased is judged by the tombstone - its mode AND its receive time - so erasing a public
+/// parent the reader could not read the history of keeps its thread hidden too.
 pub(crate) fn visible_channel_sql(account: &str) -> String {
     format!(
-        "({} AND NOT (c.kind = 'thread' AND c.parent_message_id IS NOT NULL AND NOT (
-               EXISTS (SELECT 1 FROM message m WHERE m.id = c.parent_message_id AND {} AND {})
-               OR (NOT EXISTS (SELECT 1 FROM message m2 WHERE m2.id = c.parent_message_id)
-                   AND {}))))",
+        "({} AND NOT (c.kind = 'thread' AND c.parent_message_id IS NOT NULL AND NOT ({} AND {})))",
         crate::perms::can_sql(account, "c.id", "view"),
-        public_message_sql(),
-        history_sql(account, "m"),
-        tombstone_is_public_sql("c.parent_message_id"),
+        message_public_sql("c.parent_message_id"),
+        message_history_sql(account, "c.parent_message_id"),
     )
 }
+
+/// SQL boolean: may `account` read the message `id` (an SQL expression) by the read rule above?
+/// Used where the message is named rather than aliased (REST listings of threads).
+pub fn message_visible_sql(account: &str, id: &str) -> String {
+    format!(
+        "({} AND {} AND {} AND {})",
+        message_public_sql(id),
+        crate::perms::can_sql(account, &message_channel_sql(id), "view"),
+        message_history_sql(account, id),
+        thread_parent_visible_sql(account, &message_channel_sql(id)),
+    )
+}
+
 
 /// The ids among `ids` of messages `account` may not read by the history rule alone.
 fn history_hidden_sql() -> String {
@@ -139,44 +221,47 @@ fn post_readable(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<
     Ok(conn.query_row(&sql, params![id, author], |r| r.get(0)).optional()?.unwrap_or(true))
 }
 
-/// A message row's owner and stored visibility: the author's own, or not an aside.
-fn own_or_public(owner: Option<&str>, visibility: Option<&str>, author: &str) -> bool {
-    owner == Some(author)
-        || visibility.is_none_or(|s| serde_json::from_str::<Value>(s).is_ok_and(|v| is_public(Some(&v))))
-}
-
 /// A message (and, in a thread, its parent) the author may act on; an unknown id passes.
 fn message_accessible(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<bool> {
-    let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
-        .query_row(
-            "SELECT m.account_id, m.visibility,
-                    (SELECT tc.parent_message_id FROM channel tc WHERE tc.id = m.channel_id AND tc.kind = 'thread')
-             FROM message m WHERE m.id = ?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    let Some((owner, visibility, thread_parent)) = row else { return Ok(true) };
-    if !own_or_public(owner.as_deref(), visibility.as_deref(), author) {
+    // What this message is, from its row or its tombstone (the one helper above): an id nothing
+    // names is an early reference and passes; a purged one is known, and fails when its tombstone
+    // says it was private or before the author's join.
+    let sql = format!(
+        "SELECT ({own_or_public}) AND ({history}) FROM (SELECT 1) WHERE {known}",
+        known = message_known_sql("?1"),
+        own_or_public = message_own_or_public_sql("?2", "?1"),
+        history = message_history_sql("?2", "?1"),
+    );
+    let readable: Option<bool> = conn.prepare_cached(&sql)?.query_row(params![id, author], |r| r.get(0)).optional()?;
+    let Some(readable) = readable else { return Ok(true) };
+    if !readable {
         return Ok(false);
     }
     // nor one from before the author joined, without `history` (D-133): no reacting to, replying
     // to, forwarding or threading under what the account can't read
-    let sql = format!("SELECT {} FROM message m WHERE m.id = ?1", history_sql("?2", "m"));
-    if !conn.prepare_cached(&sql)?.query_row(params![id, author], |r| r.get::<_, bool>(0))? {
-        return Ok(false);
-    }
-    if let Some(parent) = thread_parent {
-        let parent_row: Option<(Option<String>, Option<String>)> = conn
-            .query_row("SELECT account_id, visibility FROM message WHERE id = ?1", [&parent], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+    let parent: Option<String> = conn
+        .prepare_cached(&format!(
+            "SELECT tc.parent_message_id FROM channel tc WHERE tc.kind = 'thread' AND tc.id = {}",
+            message_channel_sql("?1")
+        ))?
+        .query_row([id], |r| r.get(0))
+        .optional()?;
+    if let Some(parent) = parent {
+        // a parent we know (a row, or an erased message's tombstone) must be readable too; one
+        // that never arrived is still an early reference
+        let known: Option<bool> = conn
+            .prepare_cached(&format!("SELECT 1 FROM (SELECT 1) WHERE {}", message_known_sql("?1")))?
+            .query_row([&parent], |r| r.get(0))
             .optional()?;
-        if let Some((p_owner, p_vis)) = parent_row
-            && (!own_or_public(p_owner.as_deref(), p_vis.as_deref(), author)
-                || !conn.prepare_cached(&sql)?.query_row(params![parent, author], |r| r.get::<_, bool>(0))?)
-        {
-            return Ok(false);
+        if known.is_some() {
+            let sql = format!(
+                "SELECT ({}) AND ({})",
+                message_own_or_public_sql("?2", "?1"),
+                message_history_sql("?2", "?1")
+            );
+            if !conn.prepare_cached(&sql)?.query_row(params![parent, author], |r| r.get::<_, bool>(0))? {
+                return Ok(false);
+            }
         }
     }
     Ok(true)

@@ -929,15 +929,27 @@ pub fn erase_table(
     let mut n = 0;
     match &t.erase {
         Erase::OpLog => {
-            // The tombstone keeps the structural fields and nothing else (TOMBSTONE_KEYS).
+            // The tombstone keeps the structural fields and nothing else (TOMBSTONE_KEYS). A
+            // `visibility` is rebuilt as its mode alone: never `member_ids`, `bucket_ids` or a key
+            // no rule validated (round 3 finding 2). A message whose payload omitted `visibility`
+            // (the public default) writes `{"mode":"all"}` so its thread keeps the audience it had,
+            // while a legacy bare `{"purged":true}` tombstone stays "unknown, so hidden".
             let keys = TOMBSTONE_KEYS.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(", ");
+            let object = "CASE WHEN json_valid(op.payload) AND json_type(op.payload) = 'object'
+                               THEN op.payload ELSE '{}' END";
+            let mode = "CASE WHEN json_valid(op.payload) AND json_type(op.payload, '$.visibility.mode') = 'text'
+                           THEN json_extract(op.payload, '$.visibility.mode')
+                         WHEN json_valid(op.payload) AND op.kind IN ('message.send', 'message.forward')
+                           THEN 'all' END";
             n += conn.execute(
                 &format!(
-                    "UPDATE {} SET payload = json_patch(?1, coalesce(
-                        (SELECT json_group_object(key, value) FROM json_each({}.payload) WHERE key IN ({keys})),
-                        '{{}}'))
+                    "UPDATE {} SET payload = json_patch(?1, json_patch(
+                        coalesce((SELECT json_group_object(je.key, je.value) FROM json_each({object}) je
+                                  WHERE je.key IN ({keys}) AND je.key <> 'visibility'), '{{}}'),
+                        CASE WHEN {mode} IS NULL THEN '{{}}'
+                             ELSE json_object('visibility', json_object('mode', {mode})) END))
                      WHERE id IN (SELECT id FROM temp.purge_op)",
-                    t.name, t.name
+                    t.name
                 ),
                 [purged],
             )?;

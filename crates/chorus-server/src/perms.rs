@@ -74,6 +74,10 @@ fn one_sql(account: &str, channel: &str, perm: &str) -> String {
     };
     let sp =
         |list: &str, t: &str, id: &str| override_sql("space_permission", "space_id", "perm_s.id", list, t, id, perm);
+    // a thread has its parent message's channel's permissions; the parent's channel comes from its
+    // row or its tombstone, so erasing a parent cannot move its thread to another channel's rules
+    // (round 3 finding 2)
+    let parent_channel = crate::visibility::message_channel_sql("perm_t.parent_message_id");
     format!(
         "coalesce((SELECT CASE
             WHEN perm_s.owner_account_id = {account} THEN 1
@@ -98,8 +102,7 @@ fn one_sql(account: &str, channel: &str, perm: &str) -> String {
           FROM channel perm_c JOIN space perm_s ON perm_s.id = perm_c.space_id
           LEFT JOIN space_member perm_sm
             ON perm_sm.space_id = perm_s.id AND perm_sm.account_id = {account} AND perm_sm.is_present
-          WHERE perm_c.id = coalesce((SELECT perm_pm.channel_id FROM channel perm_t
-                                      JOIN message perm_pm ON perm_pm.id = perm_t.parent_message_id
+          WHERE perm_c.id = coalesce((SELECT {parent_channel} FROM channel perm_t
                                       WHERE perm_t.id = {channel} AND perm_t.kind = 'thread'), {channel})), 0)",
         acct_deny = ch("deny", "account", account),
         acct_allow = ch("allow", "account", account),
@@ -488,14 +491,17 @@ pub fn kept_to(conn: &Connection, account: &str, channel: &str) -> rusqlite::Res
 }
 
 fn listed_in(conn: &Connection, account: &str, channel: &str) -> rusqlite::Result<Vec<String>> {
-    conn.prepare_cached(
+    // a thread is kept to its parent message's channel's members; the parent's channel comes from
+    // the row or its tombstone (round 3 finding 2)
+    let parent_channel = crate::visibility::message_channel_sql("t.parent_message_id");
+    conn.prepare_cached(&format!(
         "SELECT x.value FROM channel c JOIN space s ON s.id = c.space_id AND s.kind = 'dm'
          CROSS JOIN json_each(CASE WHEN json_valid(c.member_ids) THEN c.member_ids ELSE '[]' END) x
          JOIN member mb ON mb.id = x.value AND mb.account_id = ?1
-         WHERE c.id = coalesce((SELECT pm.channel_id FROM channel t JOIN message pm ON pm.id = t.parent_message_id
+         WHERE c.id = coalesce((SELECT {parent_channel} FROM channel t
                                 WHERE t.id = ?2 AND t.kind = 'thread'), ?2)
          ORDER BY x.key",
-    )?
+    ))?
     .query_map(params![account, channel], |r| r.get(0))?
     .collect()
 }
@@ -618,10 +624,11 @@ fn foreign_space(conn: &Connection, o: &Op, space: &str) -> anyhow::Result<Optio
     let p = &o.payload;
     let k = o.kind.as_str();
     let channel_space = |id: &str| -> rusqlite::Result<Option<String>> {
-        conn.prepare_cached(
-            "SELECT c.space_id FROM channel c WHERE c.id = coalesce((SELECT pm.channel_id FROM channel t
-               JOIN message pm ON pm.id = t.parent_message_id WHERE t.id = ?1 AND t.kind = 'thread'), ?1)",
-        )?
+        let parent_channel = crate::visibility::message_channel_sql("t.parent_message_id");
+        conn.prepare_cached(&format!(
+            "SELECT c.space_id FROM channel c WHERE c.id = coalesce((SELECT {parent_channel} FROM channel t
+               WHERE t.id = ?1 AND t.kind = 'thread'), ?1)",
+        ))?
         .query_row([id], |r| r.get(0))
         .optional()
         .map(Option::flatten)

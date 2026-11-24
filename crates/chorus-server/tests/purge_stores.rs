@@ -1206,6 +1206,308 @@ fn every_store_is_clean_after_every_purge_kind() {
     }
 }
 
+// ─── finding 2 (round 3): a purged parent never opens its thread ─────────────────────────────
+
+/// A third account, so a test can hold a rule the space's owner and the author never meet.
+const C: &str = "0192f8c2-0000-7000-8000-0000000000c3";
+
+fn account_row(w: &World, id: &str, handle: &str) {
+    exec(
+        &w.c,
+        "INSERT INTO account(id, kind, handle, display_name, is_admin, created_at) VALUES (?1,'system',?2,?2,0,0)",
+        params![id, handle],
+    );
+    ingest::grant(&w.c, id, &format!("account:{id}")).unwrap();
+    ingest::grant(&w.c, id, &format!("space:{SHARED}")).unwrap();
+}
+
+/// Finding 2: a thread's permissions are its parent message's channel's. Erasing the parent used to
+/// fall back to the thread's own id, which has no deny rule, so B gained view on `#secret`'s thread.
+#[test]
+fn a_thread_in_a_restricted_channel_stays_denied_after_its_parent_is_purged() {
+    let mut w = world();
+    account_row(&w, C, "zqxchandle");
+    let shared = format!("space:{SHARED}");
+    let secret = "0192f8c2-0000-7000-8000-000000000801";
+    let thread = "0192f8c2-0000-7000-8000-000000000802";
+    let in_thread = "0192f8c2-0000-7000-8000-000000000803";
+    let parent = "0192f8c2-0000-7000-8000-000000000804";
+    w.push(B, "channel.create", &shared, secret, json!({"space_id": SHARED, "kind": "text", "name": "zqxcsecret"}));
+    // every rule comes from an op, so the purge's rebuild restores it (a directly inserted row would
+    // simply vanish in the rebuild and the test would prove nothing)
+    w.push(
+        B,
+        "channel.set_permission",
+        &shared,
+        secret,
+        json!({"target_type": "account", "target_id": C, "deny": ["view"]}),
+    );
+    w.push(B, "space.join", &shared, SHARED, json!({"account_id": C}));
+    w.push(
+        A,
+        "message.send",
+        &shared,
+        parent,
+        json!({"channel_id": secret, "authors": [KAI], "text": "zqxcparent", "entities": []}),
+    );
+    w.push(
+        A,
+        "channel.create",
+        &shared,
+        thread,
+        json!({"space_id": SHARED, "kind": "thread", "name": "zqxcsecretthread", "parent_message_id": parent}),
+    );
+    w.push(
+        A,
+        "message.send",
+        &shared,
+        in_thread,
+        json!({"channel_id": thread, "authors": [KAI], "text": "zqxcinthead", "entities": []}),
+    );
+    assert!(!chorus_server::perms::can(&w.c, C, thread, "view").unwrap(), "the deny hides the thread before");
+    assert!(messages::one(&w.c, &api_data::Principal::owner(C), in_thread).unwrap().is_none());
+
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Message(parent.into()), "test").unwrap();
+
+    assert!(
+        !chorus_server::perms::can(&w.c, C, thread, "view").unwrap(),
+        "erasing the parent fell back to the thread's own id and opened the restricted channel"
+    );
+    let seen = messages::one(&w.c, &api_data::Principal::owner(C), in_thread).unwrap();
+    assert!(seen.is_none(), "erasing the parent served the thread to a denied account: {seen:?}");
+    // and the other side is unchanged: the author still reads its thread
+    assert!(messages::one(&w.c, &api_data::Principal::owner(A), in_thread).unwrap().is_some());
+}
+
+/// Finding 2: a public message sent before an account joined hides its thread without `history`.
+/// Judging a purged parent by its tombstone's mode alone (and not its receive time) opened it.
+#[test]
+fn a_history_gated_thread_stays_hidden_after_its_parent_is_purged() {
+    let mut w = world();
+    account_row(&w, C, "zqxchandle2");
+    let shared = format!("space:{SHARED}");
+    // `history` is implied for every role (D-133); this account's is denied, so the join floor is
+    // what decides - exactly the account the rule is for
+    w.push(
+        B,
+        "space.set_permission",
+        &shared,
+        SHARED,
+        json!({"target_type": "account", "target_id": C, "deny": ["history"]}),
+    );
+    let thread = "0192f8c2-0000-7000-8000-000000000811";
+    let in_thread = "0192f8c2-0000-7000-8000-000000000812";
+    let parent = "0192f8c2-0000-7000-8000-000000000813";
+    w.push(
+        A,
+        "message.send",
+        &shared,
+        parent,
+        json!({"channel_id": GENERAL, "authors": [KAI], "text": "zqxchistparent", "entities": [],
+               "visibility": {"mode": "all"}}),
+    );
+    // C joins after the parent was received (the op's receive time is the floor); the thread and its
+    // reply come after, so only the parent's age can hide them
+    w.push(B, "space.join", &shared, SHARED, json!({"account_id": C}));
+    w.push(
+        A,
+        "channel.create",
+        &shared,
+        thread,
+        json!({"space_id": SHARED, "kind": "thread", "name": "zqxchistthread", "parent_message_id": parent}),
+    );
+    let inside = w.push(
+        A,
+        "message.send",
+        &shared,
+        in_thread,
+        json!({"channel_id": thread, "authors": [KAI], "text": "zqxchistreply", "entities": []}),
+    );
+    let hidden = |w: &World| {
+        assert!(messages::one(&w.c, &api_data::Principal::owner(C), in_thread).unwrap().is_none(), "REST");
+        assert!(!chorus_server::visibility::op_visible_to(&w.c, C, &inside).unwrap(), "sync");
+        let listed = messages::channels(&w.c, &api_data::Principal::owner(C), SHARED).unwrap().unwrap();
+        assert!(
+            !listed["items"].as_array().unwrap().iter().any(|c| c["id"] == json!(thread)),
+            "the channel list names the thread: {listed}"
+        );
+    };
+    hidden(&w);
+
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Message(parent.into()), "test").unwrap();
+
+    hidden(&w);
+    // the author, who wrote it, still reads it
+    assert!(messages::one(&w.c, &api_data::Principal::owner(A), in_thread).unwrap().is_some());
+}
+
+/// Finding 2: a forwarded aside (`message.forward`, `visibility.mode = aside`) is an aside too.
+/// The aside check used to name `message.send` alone, so erasing a forward made its thread public.
+#[test]
+fn a_thread_under_a_purged_forwarded_aside_stays_hidden() {
+    let mut w = world();
+    let shared = format!("space:{SHARED}");
+    let aside = "0192f8c2-0000-7000-8000-000000000821";
+    let thread = "0192f8c2-0000-7000-8000-000000000822";
+    let in_thread = "0192f8c2-0000-7000-8000-000000000823";
+    let forward = w.push(
+        A,
+        "message.forward",
+        &shared,
+        aside,
+        json!({"channel_id": GENERAL, "authors": [KAI], "text": "zqxcfwd", "entities": [],
+               "forward_of_id": M, "visibility": {"mode": "aside"}}),
+    );
+    w.push(
+        A,
+        "channel.create",
+        &shared,
+        thread,
+        json!({"space_id": SHARED, "kind": "thread", "name": "zqxcfwdthread", "parent_message_id": aside}),
+    );
+    let inside = w.push(
+        A,
+        "message.send",
+        &shared,
+        in_thread,
+        json!({"channel_id": thread, "authors": [KAI], "text": "zqxcinthead", "entities": []}),
+    );
+    assert!(messages::one(&w.c, &api_data::Principal::owner(B), in_thread).unwrap().is_none(), "hidden before");
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Op(forward.id.clone()), "test").unwrap();
+    let seen = messages::one(&w.c, &api_data::Principal::owner(B), in_thread).unwrap();
+    assert!(seen.is_none(), "erasing a forwarded aside made its thread public: {seen:?}");
+    assert!(!chorus_server::visibility::op_visible_to(&w.c, B, &inside).unwrap(), "sync served it");
+    // the forward's tombstone keeps the mode the check reads
+    let payload: String = w.c.query_row("SELECT payload FROM op WHERE id = ?1", [&forward.id], |r| r.get(0)).unwrap();
+    assert!(payload.contains("\"mode\":\"aside\""), "{payload}");
+}
+
+/// Finding 2: a legacy bare `{"purged":true}` tombstone says nothing about who saw the parent, so it
+/// fails closed; a message purged now whose payload omitted `visibility` writes the public default,
+/// so its thread stays visible in REST and in sync (which used to disagree).
+#[test]
+fn a_legacy_bare_tombstone_fails_closed_while_a_purged_public_parent_keeps_its_thread_visible() {
+    let mut w = world();
+    let shared = format!("space:{SHARED}");
+    let thread = "0192f8c2-0000-7000-8000-000000000831";
+    let in_thread = "0192f8c2-0000-7000-8000-000000000832";
+    w.push(
+        A,
+        "channel.create",
+        &shared,
+        thread,
+        json!({"space_id": SHARED, "kind": "thread", "name": "zqxclegacythread", "parent_message_id": M}),
+    );
+    let inside = w.push(
+        A,
+        "message.send",
+        &shared,
+        in_thread,
+        json!({"channel_id": thread, "authors": [KAI], "text": "zqxclegacyreply", "entities": []}),
+    );
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Message(M.into()), "test").unwrap();
+
+    let payload: Value =
+        serde_json::from_str(&w.c.query_row("SELECT payload FROM op WHERE id = ?1", [&w.send_op.id], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap())
+        .unwrap();
+    assert_eq!(payload["visibility"], json!({"mode": "all"}), "a public message keeps its audience: {payload}");
+    assert!(
+        messages::one(&w.c, &api_data::Principal::owner(B), in_thread).unwrap().is_some(),
+        "REST hid a thread under a purged public message"
+    );
+    let listed = messages::channels(&w.c, &api_data::Principal::owner(B), SHARED).unwrap().unwrap();
+    assert!(listed["items"].as_array().unwrap().iter().any(|c| c["id"] == json!(thread)), "{listed}");
+    assert!(chorus_server::visibility::op_visible_to(&w.c, B, &inside).unwrap(), "sync hid it");
+
+    // the pre-D-463 tombstone, bare: no visibility, so nothing may be assumed about it
+    exec(&w.c, "UPDATE op SET payload = '{\"purged\":true}' WHERE id = ?1", [&w.send_op.id]);
+    let seen = messages::one(&w.c, &api_data::Principal::owner(B), in_thread).unwrap();
+    assert!(seen.is_none(), "a legacy bare tombstone opened its thread: {seen:?}");
+    let listed = messages::channels(&w.c, &api_data::Principal::owner(B), SHARED).unwrap().unwrap();
+    assert!(!listed["items"].as_array().unwrap().iter().any(|c| c["id"] == json!(thread)), "{listed}");
+    assert!(!chorus_server::visibility::op_visible_to(&w.c, B, &inside).unwrap());
+}
+
+/// Finding 2: `message_accessible` returned `true` when the parent had no row, so another account
+/// could send into a thread under an erased aside (or post into a legacy-purged parent's thread).
+#[test]
+fn writes_into_a_thread_under_an_erased_aside_are_refused() {
+    let mut w = world();
+    let shared = format!("space:{SHARED}");
+    let aside = "0192f8c2-0000-7000-8000-000000000841";
+    let thread = "0192f8c2-0000-7000-8000-000000000842";
+    let aside_op = w.push(
+        A,
+        "message.send",
+        &shared,
+        aside,
+        json!({"channel_id": GENERAL, "authors": [KAI], "text": "zqxcaside", "entities": [],
+               "visibility": {"mode": "aside"}}),
+    );
+    w.push(
+        A,
+        "channel.create",
+        &shared,
+        thread,
+        json!({"space_id": SHARED, "kind": "thread", "name": "zqxcasidethread", "parent_message_id": aside}),
+    );
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Op(aside_op.id.clone()), "test").unwrap();
+    let attempt = op(99, "message.send", &shared, "0192f8c2-0000-7000-8000-000000000843", json!({
+        "channel_id": thread, "authors": [JUNE], "text": "zqxcintrude", "entities": []
+    }));
+    let at = NOW + 9_000_000;
+    let (ack, _) = ingest::accept(&w.c, &session(B, at), attempt, at, false).unwrap();
+    assert!(ack.error.is_some(), "another account wrote into a thread under an erased aside: {:?}", ack.error);
+    // the author may still write where their own erased aside was (their own thread)
+    w.push(
+        A,
+        "message.send",
+        &shared,
+        "0192f8c2-0000-7000-8000-000000000844",
+        json!({"channel_id": thread, "authors": [KAI], "text": "zqxcmine", "entities": []}),
+    );
+    // and a legacy bare tombstone refuses a write too
+    exec(&w.c, "UPDATE op SET payload = '{\"purged\":true}' WHERE id = ?1", [&aside_op.id]);
+    let attempt = op(100, "message.send", &shared, "0192f8c2-0000-7000-8000-000000000845", json!({
+        "channel_id": thread, "authors": [JUNE], "text": "zqxcintrude2", "entities": []
+    }));
+    let (ack, _) = ingest::accept(&w.c, &session(B, at + 1), attempt, at + 1, false).unwrap();
+    assert!(ack.error.is_some(), "a legacy bare tombstone let another account write: {:?}", ack.error);
+}
+
+/// Finding 2: the tombstone keeps a visibility's mode, never the member/bucket ids (or any other
+/// key) the client sent: those name people who were allowed to see the content.
+#[test]
+fn a_purged_message_visibility_keeps_only_mode_not_member_ids() {
+    let mut w = world();
+    let shared = format!("space:{SHARED}");
+    let target = w.push(
+        A,
+        "message.send",
+        &shared,
+        "0192f8c2-0000-7000-8000-000000000851",
+        json!({"channel_id": GENERAL, "authors": [KAI], "text": "zqxcvis", "entities": [],
+               "visibility": {"mode": "members", "member_ids": ["zqxmemid"], "bucket_ids": ["zqxbucketid"],
+                              "note": "zqxvisnote"}}),
+    );
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Op(target.id.clone()), "test").unwrap();
+    let payload: Value =
+        serde_json::from_str(&w.c.query_row("SELECT payload FROM op WHERE id = ?1", [&target.id], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap())
+        .unwrap();
+    assert_eq!(payload["visibility"], json!({"mode": "members"}), "only the mode is structural: {payload}");
+    let text = payload.to_string();
+    for leaked in ["zqxmemid", "zqxbucketid", "zqxvisnote", "zqxcvis"] {
+        assert!(!text.contains(leaked), "{leaked} survived the tombstone: {text}");
+    }
+    assert_eq!(payload["channel_id"], json!(GENERAL), "where it was is structure: {payload}");
+}
+
 /// Every file the server writes (database, files, bundles, CLI exports, scratch, purge log,
 /// backups, a pre-migration snapshot) is under a registered location.
 #[test]
@@ -1233,3 +1535,4 @@ fn every_file_the_server_writes_is_registered() {
         all.iter().filter(|p| !data_locations::FILES.iter().any(|l| l.covers(&w.cfg, p))).collect();
     assert!(unregistered.is_empty(), "files in no data_locations::FILES entry: {unregistered:?}");
 }
+
