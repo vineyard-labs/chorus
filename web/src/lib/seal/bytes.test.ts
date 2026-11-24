@@ -83,4 +83,43 @@ describe('a view a shrunk resizable buffer left out of bounds is no bytes (laneB
     expect(bytesLength(new Uint8Array(0))).toBe(0);
     expect(bytesLength(new Uint8Array(new ArrayBuffer(8), 8, 0))).toBe(0);
   });
+
+  it('attachedLength / bytesLength runs no constructor or species getter on an empty Uint8Array', () => {
+    const empty = new Uint8Array(0);
+    let reads = 0;
+    Object.defineProperty(empty, 'constructor', {
+      get() {
+        reads++;
+        return null;
+      },
+      configurable: true,
+    });
+    expect(bytesLength(empty)).toBe(0);
+    expect(new Inputs(() => new SealError('bad_input')).measure(empty)).toBe(0);
+    expect(reads).toBe(0);
+
+    const nullCtor = new Uint8Array(0);
+    Object.defineProperty(nullCtor, 'constructor', { value: null, configurable: true });
+    expect(bytesLength(nullCtor)).toBe(0);
+    expect(new Inputs(() => new SealError('bad_input')).measure(nullCtor)).toBe(0);
+
+    let speciesReads = 0;
+    let ctorCalls = 0;
+    const withSpecies = new Uint8Array(0);
+    Object.defineProperty(withSpecies, 'constructor', {
+      value: {
+        get [Symbol.species]() {
+          speciesReads++;
+          return function Evil() {
+            ctorCalls++;
+            return new Uint8Array(0);
+          };
+        },
+      },
+      configurable: true,
+    });
+    expect(bytesLength(withSpecies)).toBe(0);
+    expect(speciesReads).toBe(0);
+    expect(ctorCalls).toBe(0);
+  });
 });
