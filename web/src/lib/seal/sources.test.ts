@@ -19,9 +19,117 @@ const PRODUCTION = readdirSync(dir)
   .sort();
 
 /** A private key being exported: its JWK (where `x`, `y` and `d` all sit) or its PKCS#8. */
-const EXPORTS_PRIVATE = /exportKey\(\s*'(?:jwk|pkcs8)'/;
-/** A PKCS#8 import with the extractable flag set to `true`. */
-const IMPORTS_EXTRACTABLE = /importKey\(\s*'pkcs8'[^)]*,\s*true\b/;
+const EXPORTS_PRIVATE = /exportKey\(\s*['"`](?:jwk|pkcs8)['"`]/;
+
+/**
+ * The end of a string literal starting at `start`, or -1 when it never closes. A backslash escapes
+ * the next character; a template's `${` is not followed (the seal module's calls hold none).
+ */
+function endOfString(source: string, start: number): number {
+  const quote = source[start];
+  for (let i = start + 1; i < source.length; i++) {
+    if (source[i] === '\\') i++;
+    else if (source[i] === quote) return i;
+  }
+  return -1;
+}
+
+/** The index of the `)` that closes the `(` at `open`; -1 when it never closes. */
+function closingParen(source: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '"' || ch === "'" || ch === '`') {
+      i = endOfString(source, i);
+      if (i === -1) return -1;
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')' && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/** A call's argument texts, split at the commas that are not inside a nested call, string or array. */
+function splitArguments(text: string): string[] {
+  const args: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"' || ch === "'" || ch === '`') {
+      i = endOfString(text, i);
+      if (i === -1) return [text.trim()];
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth--;
+    else if (ch === ',' && depth === 0) {
+      args.push(text.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  args.push(text.slice(start).trim());
+  return args;
+}
+
+/**
+ * Every call of `name(...)` in `source`, as argument lists. The parentheses are balanced, so an
+ * argument that holds a call (`unb64(k)`, `{ name: 'ECDSA', namedCurve: 'P-256' }`) does not end
+ * the call early — the gap `[^)]*` in the old pattern had, which let an extractable import pass.
+ */
+function callArguments(source: string, name: string): string[][] {
+  const calls: string[][] = [];
+  const at = new RegExp(`\\b${name}\\s*\\(`, 'g');
+  for (let m = at.exec(source); m; m = at.exec(source)) {
+    const open = m.index + m[0].length - 1;
+    const close = closingParen(source, open);
+    if (close === -1) continue;
+    calls.push(splitArguments(source.slice(open + 1, close)));
+    at.lastIndex = close;
+  }
+  return calls;
+}
+
+/** A literal's text without its quotes; anything else (a variable) as it is. */
+const unquoted = (text: string | undefined): string =>
+  (text ?? '').length >= 2 && /^['"`].*['"`]$/.test(text!) ? text!.slice(1, -1) : (text ?? '');
+
+/**
+ * The calls that could make a private key extractable: an `importKey` of PKCS#8 or a JWK (both carry
+ * the private numbers), or a `generateKey` (which makes a private half), whose extractable argument
+ * is anything but the literal `false`. A public import (`spki`, `raw` of a point) may be extractable.
+ */
+function extractablePrivateCalls(source: string): string[] {
+  const offenders: string[] = [];
+  for (const args of callArguments(source, 'importKey')) {
+    const format = unquoted(args[0]);
+    if ((format === 'pkcs8' || format === 'jwk') && args[3] !== 'false') {
+      offenders.push(`importKey(${args.join(', ')})`);
+    }
+  }
+  for (const args of callArguments(source, 'generateKey')) {
+    if (args[1] !== 'false') offenders.push(`generateKey(${args.join(', ')})`);
+  }
+  return offenders;
+}
+
+/** Every production source under `web/src/` (`.ts` and `.svelte`, tests excluded), with its text. */
+function productionSources(): { path: string; source: string }[] {
+  const src = fileURLToPath(new URL('../../', import.meta.url)); // web/src/
+  const files: { path: string; source: string }[] = [];
+  const walk = (at: string): void => {
+    for (const entry of readdirSync(at, { withFileTypes: true })) {
+      const path = join(at, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (/\.(ts|svelte)$/.test(entry.name) && !entry.name.endsWith('.test.ts')) {
+        files.push({ path, source: readFileSync(path, 'utf8') });
+      }
+    }
+  };
+  walk(src);
+  return files;
+}
 
 describe('no production file exports a private key (§4.10)', () => {
   it('names exactly one exception, the vector adapter', () => {
@@ -32,8 +140,28 @@ describe('no production file exports a private key (§4.10)', () => {
   });
 
   it('imports no private key extractable outside the adapter', () => {
-    const offenders = PRODUCTION.filter((f) => IMPORTS_EXTRACTABLE.test(readFileSync(dir + f, 'utf8')));
+    const offenders = PRODUCTION.flatMap((f) => extractablePrivateCalls(readFileSync(dir + f, 'utf8')));
     expect(offenders).toEqual([]);
+  });
+
+  it('catches extractable private imports with nested expressions, double quotes, and extractable generateKey', () => {
+    // the old `[^)]*` pattern stopped at the `)` in `unb64(...)` and never saw the `true`
+    for (const source of [
+      `crypto.subtle.importKey('pkcs8', unb64(k), { name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign'])`,
+      `crypto.subtle.importKey("pkcs8", k, alg, true, ['deriveBits'])`,
+      'crypto.subtle.importKey(`jwk`, k, alg, true, [])',
+      `crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits'])`,
+    ]) {
+      expect(extractablePrivateCalls(source).length, source).toBeGreaterThan(0);
+    }
+    // the same quote styles for a private export, which the old single-quote pattern missed
+    for (const source of ['exportKey("jwk", key)', "exportKey('pkcs8', key)", 'exportKey(`jwk`, key)']) {
+      expect(EXPORTS_PRIVATE.test(source), source).toBe(true);
+    }
+    // and neither guard flags a public import or a non-extractable private one
+    expect(extractablePrivateCalls(`crypto.subtle.importKey('pkcs8', k, alg, false, ['sign'])`)).toEqual([]);
+    expect(extractablePrivateCalls(`crypto.subtle.importKey("spki", k, alg, true, ['verify'])`)).toEqual([]);
+    expect(extractablePrivateCalls(`crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, [])`)).toEqual([]);
   });
 
   it('covers the whole module, not an empty file list', () => {
@@ -125,7 +253,8 @@ describe('the handle internals stay inside the module', () => {
 });
 
 /** A brand test on a `CryptoKey` by prototype: it passes a Proxy over a real key, and runs traps. */
-const INSTANCEOF_CRYPTO_KEY = /instanceof\s+CryptoKey/;
+const INSTANCEOF_CRYPTO_KEY =
+  /\binstanceof\s+(?:(?:globalThis|self|window)\.)?CryptoKey\b|CryptoKey\.prototype\.isPrototypeOf\b/;
 
 describe('one answer to "is this a real CryptoKey" (laneB F7, Opus nit 2)', () => {
   // `boundary.ts`'s `isCryptoKey` asks WebIDL's `type` getter, which reads the object's own internal
@@ -133,12 +262,32 @@ describe('one answer to "is this a real CryptoKey" (laneB F7, Opus nit 2)', () =
   // Proxy's `getPrototypeOf` trap instead (and a global's prototype chain, so it differs across
   // realms): a Proxy over a real key passes it, and WebCrypto refuses it later with its own
   // TypeError. D-443 allows one answer, so every site asks `isCryptoKey`.
-  it('no production file asks it with instanceof', () => {
-    const files = readdirSync(dir).filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts'));
+  it('catches globalThis/self/window and isPrototypeOf', () => {
+    for (const source of [
+      'k instanceof CryptoKey',
+      'k instanceof globalThis.CryptoKey',
+      'k instanceof self.CryptoKey',
+      'k instanceof window.CryptoKey',
+      'CryptoKey.prototype.isPrototypeOf(k)',
+    ]) {
+      expect(INSTANCEOF_CRYPTO_KEY.test(source), source).toBe(true);
+    }
+    for (const source of ['k instanceof Uint8Array', 'aKey instanceof CryptoKeyPair', 'window.CryptoKey']) {
+      expect(INSTANCEOF_CRYPTO_KEY.test(source), source).toBe(false);
+    }
+  });
+
+  it('no production file under web/src asks it with instanceof', () => {
+    const files = productionSources();
     // a moved or renamed boundary must not make the scan pass over nothing
-    expect(files).toContain('boundary.ts');
-    expect(readFileSync(dir + 'boundary.ts', 'utf8')).toMatch(/export function isCryptoKey/);
-    const offenders = files.filter((f) => INSTANCEOF_CRYPTO_KEY.test(readFileSync(dir + f, 'utf8')));
+    const boundary = files.find((f) => f.path.endsWith(join('seal', 'boundary.ts')));
+    expect(boundary?.source).toMatch(/export function isCryptoKey/);
+    expect(files.length).toBeGreaterThan(10);
+    // the one file allowed to name the class is the boundary that defines the answer
+    const allowed = new Set([resolve(dir, 'boundary.ts')]);
+    const offenders = files
+      .filter((f) => !allowed.has(resolve(f.path)) && INSTANCEOF_CRYPTO_KEY.test(f.source))
+      .map((f) => f.path);
     expect(offenders).toEqual([]);
   });
 });
