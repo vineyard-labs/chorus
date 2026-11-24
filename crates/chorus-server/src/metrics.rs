@@ -167,8 +167,6 @@ pub struct Metrics {
     pub hello_seconds: Hist,
     pub hello_ops: Hist,
     pub catchup_ops_sent: AtomicU64,
-    /// Offsite backups (D-165): the last failure time is recorded in the database and read per
-    /// request (`Live`), so a restart never resets it.
     pub queue_depth: Hist,
     pub queue_depth_high: AtomicU64,
     /// The true peak of a socket's queued data, taken when a frame is admitted (queue.rs).
