@@ -789,6 +789,59 @@ fn a_failed_scrub_does_not_replay_blob_deletion_onto_a_new_upload() {
     assert!(!purge::pending(&w.c).unwrap(), "the work really finished");
 }
 
+/// Round 4 finding 9a: the remaining stored-file hashes are persisted one at a time. An error on
+/// the second must not replay the first onto a survivor's post-purge re-upload of the same bytes.
+#[test]
+fn a_later_blob_error_does_not_leave_an_earlier_hash_to_replay() {
+    let w = world();
+    let h1 = format!("{:064x}", 11u32);
+    let h2 = format!("{:064x}", 12u32);
+    for h in [&h1, &h2] {
+        let path = w.cfg.blob_dir().join(&h[..2]).join(&h[2..4]).join(h);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"bytes").unwrap();
+        exec(
+            &w.c,
+            "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+             VALUES (?1,5,'text/plain',0,?2,5,1)",
+            params![h, B],
+        );
+    }
+    let pending = purge::Pending {
+        run: "r9a".into(),
+        at: NOW,
+        asked: "message".into(),
+        ids: vec![],
+        authors: vec![B.to_string()],
+        account: None,
+        blobs: vec![h1.clone(), h2.clone()],
+        uploads: vec![],
+        deleted: vec![],
+        exports_done: true,
+    };
+    exec(
+        &w.c,
+        "INSERT INTO server_meta(key,value) VALUES ('purge_pending',?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [serde_json::to_string(&pending).unwrap()],
+    );
+    exec(
+        &w.c,
+        &format!(
+            "CREATE TEMP TRIGGER abort_h2 BEFORE DELETE ON blob WHEN old.hash = '{h2}' \
+             BEGIN SELECT RAISE(ABORT, 'injected'); END"
+        ),
+        [],
+    );
+    assert!(purge::finish_pending(&w.cfg, &w.c).is_err(), "the injected error must stop the loop");
+    let left: String =
+        w.c.query_row("SELECT value FROM server_meta WHERE key = 'purge_pending'", [], |r| r.get(0)).unwrap();
+    let left: purge::Pending = serde_json::from_str(&left).unwrap();
+    assert_eq!(left.blobs, vec![h2.clone()], "a finished hash stayed queued for a replay");
+    let h1_path = w.cfg.blob_dir().join(&h1[..2]).join(&h1[2..4]).join(&h1);
+    assert!(!h1_path.exists(), "the first file was deleted");
+}
+
 /// The CLI finds a purge an earlier run could not finish, even when the target is gone by now: it
 /// finishes it instead of saying there is nothing to purge.
 #[test]

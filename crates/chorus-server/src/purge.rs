@@ -440,13 +440,13 @@ fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyho
         save_pending(conn, &pending)?;
     }
     step(3)?;
-    for h in &pending.blobs {
-        if drop_unused_blob(cfg, conn, h, &pending.authors, &mut named)? {
+    // Each hash is dropped and forgotten from `pending.blobs` before the next: an error on a later
+    // hash must not replay an earlier one onto a survivor's post-purge re-upload (round 4 finding 9a).
+    while let Some(h) = pending.blobs.first().cloned() {
+        if drop_unused_blob(cfg, conn, &h, &pending.authors, &mut named)? {
             pending.deleted.push(h.clone());
         }
-    }
-    if !pending.blobs.is_empty() {
-        pending.blobs.clear();
+        pending.blobs.retain(|x| x != &h);
         save_pending(conn, &pending)?;
     }
     step(4)?;

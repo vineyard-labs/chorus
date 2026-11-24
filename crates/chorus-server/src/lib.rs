@@ -65,6 +65,10 @@ use rusqlite::Connection;
 pub fn serve_until_stopped(config: &std::path::Path) -> anyhow::Result<()> {
     loop {
         let cfg = config::Config::load(Some(config))?;
+        // Chorus Home runs this as a Windows service (round 4 finding 7): the idle service must
+        // hold `.server.lock` too, or an online purge cannot see it. Dropped at the end of each
+        // run, before a Home-triggered restart takes it again.
+        let _server_lock = server_lock::ServerLock::hold(&cfg)?;
         let conn = open_and_migrate(&cfg)?;
         auth::backfill_self_members(&conn, now_ms())?;
         handover::backfill(&conn, now_ms())?;

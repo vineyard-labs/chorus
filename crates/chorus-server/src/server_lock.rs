@@ -60,3 +60,20 @@ pub fn held(cfg: &Config) -> std::io::Result<bool> {
         Err(fs::TryLockError::Error(e)) => Err(e),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// Round 4 finding 7: every long-running entry point holds the lock. `serve` does (main.rs);
+    /// the Chorus Home Windows service runs `lib::serve_until_stopped`, which used to take none, so
+    /// an idle service was invisible to an online purge. Source-scan the one function rather than
+    /// starting a service in a test.
+    #[test]
+    fn the_home_service_path_holds_the_lock() {
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs")).unwrap();
+        let start = src.find("pub fn serve_until_stopped").expect("serve_until_stopped exists");
+        let body = &src[start..];
+        let end = body.find("\n}\n").map_or(body.len(), |i| i + 1);
+        let holds = body[..end].lines().any(|l| !l.trim_start().starts_with("//") && l.contains("ServerLock::hold("));
+        assert!(holds, "serve_until_stopped must hold .server.lock: {}", &body[..end]);
+    }
+}

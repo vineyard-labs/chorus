@@ -1261,6 +1261,27 @@ mod tests {
         assert_eq!(problems.len(), 5, "one problem per planted site, and the owner is allowed: {problems:?}");
     }
 
+    /// Round 4 finding 6: the scan catches a two-line or rustfmt-wrapped `sharded(...)` +
+    /// `remove_file(...)`, not only both calls on one source line.
+    #[test]
+    fn the_destination_rule_scan_catches_a_two_line_unlink() {
+        let planted = vec![
+            (
+                "elsewhere.rs".to_string(),
+                "let p = crate::blobs::sharded(&cfg.blob_dir(), hash);\nfs::remove_file(&p)?;\n".to_string(),
+            ),
+            (
+                "other.rs".to_string(),
+                "fs::remove_file(\n    crate::blobs::sharded(&cfg.blob_dir(), hash),\n)?;\n".to_string(),
+            ),
+            ("blobs.rs".to_string(), "let p = sharded(&root, hash);\nremove_file(&p)?;\n".to_string()),
+        ];
+        let problems = destination_rule_violations(&planted);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("elsewhere.rs")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("other.rs")), "{problems:?}");
+    }
+
     /// D-443 (D1 round 7 finding 2): the upload-state question - "what state is this upload in and
     /// how is it recovered" - is [`crate::blobs::UploadProbe::recovery`], read from
     /// `probe_upload`. No other module may re-derive the crash-after-the-rename predicate.
@@ -1326,12 +1347,17 @@ mod tests {
             {
                 problems.push(format!("{name}: re-derives the destination rule"));
             }
-            // a second place that unlinks a sharded blob path
-            if name != "blobs.rs"
-                && name != "purge.rs"
-                && text.lines().any(|l| l.contains("remove_file(") && l.contains("sharded("))
-            {
-                problems.push(format!("{name}: remove_file on a sharded path outside blobs.rs"));
+            // a second place that unlinks a sharded blob path, including the two-line and
+            // rustfmt-wrapped forms (`let p = sharded(..)` then `remove_file(&p)`)
+            if name != "blobs.rs" && name != "purge.rs" {
+                let lines: Vec<&str> = text.lines().collect();
+                let near_sharded = |i: usize| {
+                    let end = (i + 3).min(lines.len());
+                    lines[i.saturating_sub(2)..end].iter().any(|l| l.contains("sharded("))
+                };
+                if lines.iter().enumerate().any(|(i, l)| l.contains("remove_file(") && near_sharded(i)) {
+                    problems.push(format!("{name}: remove_file on a sharded path outside blobs.rs"));
+                }
             }
         }
         problems

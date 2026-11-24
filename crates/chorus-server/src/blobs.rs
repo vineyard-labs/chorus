@@ -470,6 +470,40 @@ pub(crate) fn reattribute_uploader(conn: &rusqlite::Connection, hash: &str, goin
             |r| r.get(0),
         )
         .optional()?;
+    // Round 4 finding 9b: no holder/upload/promotion survives, but a living account may still name
+    // `hash` in a live op, attachment or member/channel avatar (`may_name` reads `can_read`, which
+    // does not need a blob row). Hand the file to it so `blob.uploaded_by` never stays deleted.
+    let next = match next {
+        Some(next) => Some(next),
+        None => conn
+            .query_row(
+                &format!(
+                    "SELECT account_id FROM (
+                       SELECT o.account_id AS account_id, 0 AS kind FROM op o
+                         WHERE o.account_id NOT IN ({list}) AND NOT {}
+                           AND instr(o.payload, ?1) > 0
+                       UNION ALL
+                       SELECT a.account_id, 1 FROM attachment a
+                         WHERE (a.blob_hash = ?1 OR a.thumb_blob_hash = ?1) AND a.account_id NOT IN ({list})
+                       UNION ALL
+                       SELECT m.account_id, 2 FROM member m
+                         WHERE (m.avatar_blob = ?1 OR m.banner_blob = ?1) AND m.deleted_at IS NULL
+                           AND m.account_id NOT IN ({list})
+                       UNION ALL
+                       SELECT s.owner_account_id, 3 FROM channel c JOIN space s ON s.id = c.space_id
+                         WHERE c.avatar_blob = ?1 AND s.owner_account_id NOT IN ({list})
+                     ) WHERE EXISTS (SELECT 1 FROM account a WHERE a.id = account_id)
+                     ORDER BY kind, account_id LIMIT 1",
+                    crate::data_locations::is_purged_sql("o")
+                ),
+                rusqlite::params_from_iter(
+                    std::iter::once(&hash as &dyn rusqlite::ToSql)
+                        .chain(going.iter().map(|a| a as &dyn rusqlite::ToSql)),
+                ),
+                |r| r.get(0),
+            )
+            .optional()?,
+    };
     if let Some(next) = next {
         // `?1` the hash, `?2` the new uploader, then the going accounts (`?3`…)
         let update_list: Vec<String> = (0..going.len()).map(|i| format!("?{}", i + 3)).collect();
@@ -964,8 +998,8 @@ fn repair_single_orphan_promotion(
 }
 
 /// Retry the recorded cleanup files (at most `max`), part of the expiry sweep. Part records whose
-/// file is tracked again by a live upload of the same account belong to that upload; destination
-/// records (`name == hash`) are only unlinked when neither `blob` nor `blob_promotion` owns `hash`.
+/// file is tracked again by a live upload of the same account belong to that upload; a destination
+/// record (`name == hash`) defers to [`destination_may_go`], the one "may this stored file go" rule.
 fn sweep_cleanup(
     conn: &rusqlite::Connection,
     cfg: &crate::config::Config,
@@ -1075,6 +1109,7 @@ struct UploadRow {
     received: u64,
     mime: String,
     legacy: bool,
+    state: String,
 }
 
 fn upload_row(conn: &rusqlite::Connection, hash: &str, account: &str) -> Result<Option<UploadRow>, BlobError> {
@@ -1083,7 +1118,7 @@ fn upload_row(conn: &rusqlite::Connection, hash: &str, account: &str) -> Result<
 
 fn upload_row_raw(conn: &rusqlite::Connection, hash: &str, account: &str) -> rusqlite::Result<Option<UploadRow>> {
     conn.query_row(
-        "SELECT size, received, mime, legacy FROM blob_upload WHERE hash = ?1 AND account_id = ?2",
+        "SELECT size, received, mime, legacy, state FROM blob_upload WHERE hash = ?1 AND account_id = ?2",
         params![hash, account],
         |r| {
             Ok(UploadRow {
@@ -1091,6 +1126,7 @@ fn upload_row_raw(conn: &rusqlite::Connection, hash: &str, account: &str) -> rus
                 received: r.get::<_, i64>(1)? as u64,
                 mime: r.get(2)?,
                 legacy: r.get::<_, i64>(3)? != 0,
+                state: r.get(4)?,
             })
         },
     )
@@ -1985,10 +2021,10 @@ fn claim_chunk_with_guard(
         )
         .map_err(internal)?;
     } else {
-        // A parked `verified` row does not hold a slot or a reservation (D1 round 7 finding 6);
-        // rewriting it at byte 0 makes it a live upload again, so the slot and quota it will use
-        // must fit (round 3 finding 13).
-        let parked = matches!(probe.as_ref().map(UploadProbe::recovery), Some(Recovery::Verify { .. }));
+        // A parked row (verified/renamed) does not hold a slot or a reservation (D1 round 7
+        // finding 6); a `receiving` row still holds its own, including a crash whose final chunk
+        // landed but whose grant did not (round 4 finding 8: it must not count itself at 16).
+        let parked = current.as_ref().is_some_and(|r| r.state != "receiving");
         if start == 0 && parked {
             if !crate::accounts::fits_uploading(&tx, &s.cfg, &me.account_id, total, Some(hash)).map_err(internal)? {
                 return Err(quota());
@@ -2429,6 +2465,33 @@ mod tests {
             can_read(&conn, b, &hash, a).unwrap(),
             "an attachment on a reply in a thread under a purged public parent must stay readable"
         );
+    }
+
+    /// Round 4 finding 9b: no holder/upload/promotion survives, but a living account names the
+    /// hash in a live op. `blob.uploaded_by` must not stay naming the deleted account.
+    #[test]
+    fn reattributing_a_deleted_uploader_falls_back_to_a_live_op() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let hash = format!("{:064x}", 55u32);
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('b','person','b',0)", []).unwrap();
+        conn.execute(
+            "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+             VALUES (?1,4,'text/plain',0,'gone',4,1)",
+            [&hash],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO op(seq,id,scope,kind,entity_id,payload,v,hlc,account_id,device_id,occurred_at,device_at,tz_offset_min,received_at,status)
+             VALUES (1,'0192f8c2-0000-7000-8000-000000000901','space:s','message.send','m',
+                     ?1,1,'0000000000000001','b','d',0,0,0,0,'applied')",
+            [format!("{{\"blob_hash\":\"{hash}\"}}")],
+        )
+        .unwrap();
+        reattribute_uploader(&conn, &hash, &["gone".to_string()]).unwrap();
+        let now: String =
+            conn.query_row("SELECT uploaded_by FROM blob WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!(now, "b", "the file still names the deleted uploader");
     }
 
     /// D-443 (round 3 finding 7): one table over the same seeded states for every caller that asks
@@ -4476,11 +4539,56 @@ mod tests {
             Err(e) => e,
         };
         assert_eq!(err.0, StatusCode::TOO_MANY_REQUESTS, "the slot check was skipped");
-        // and with a slot free it restarts as before
+        // and the quota is re-checked too (lowered under the parked upload)
         s.db.write(crate::metrics::Class::Other)
             .execute("DELETE FROM blob_upload WHERE state = 'receiving'", [])
             .unwrap();
+        crate::accounts::set_quota(&s.db.write(crate::metrics::Class::Other), "a", Some(16), 0).unwrap();
+        let err = match claim_chunk(&s, &hash, &alice_headers(), (0, size - 1, size)) {
+            Ok(_) => panic!("a parked upload took quota it does not fit"),
+            Err(e) => e,
+        };
+        assert_eq!(err.0, StatusCode::INSUFFICIENT_STORAGE, "the quota check was skipped");
+        // and with room it restarts as before
+        crate::accounts::set_quota(&s.db.write(crate::metrics::Class::Other), "a", None, 1).unwrap();
         assert!(claim_chunk(&s, &hash, &alice_headers(), (0, size - 1, size)).is_ok());
+    }
+
+    /// Round 4 finding 8: a crashed `receiving` row whose final chunk landed (so its part looks
+    /// complete) must not count itself as the 16th open slot and refuse its own restart.
+    #[test]
+    fn a_crashed_final_chunk_receiving_row_does_not_count_itself_at_the_slot_limit() {
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-self-slot-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let s = shared_for_a(&cfg);
+        let hash = format!("{:064x}", 88u32);
+        let size: u64 = 1024;
+        {
+            let conn = s.db.write(crate::metrics::Class::Other);
+            for i in 0..MAX_OPEN_UPLOADS - 1 {
+                conn.execute(
+                    "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+                     VALUES (?1,'a',1,'image/png',0,0,'receiving')",
+                    [format!("{:064x}", 200 + i as u32)],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+                 VALUES (?1,'a',?2,'image/png',?2,0,'receiving')",
+                rusqlite::params![hash, size as i64],
+            )
+            .unwrap();
+        }
+        let part = part_for(&sharded(&cfg.blob_dir(), &hash), "a");
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::fs::write(&part, vec![4u8; size as usize]).unwrap();
+        assert!(
+            claim_chunk(&s, &hash, &alice_headers(), (0, size - 1, size)).is_ok(),
+            "a crashed receiving row counted itself and refused its own restart"
+        );
     }
 
     /// A HEAD that arrives while a request is writing a first chunk must not heal, delete or rewind

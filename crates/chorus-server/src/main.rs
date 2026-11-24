@@ -505,7 +505,8 @@ fn main() -> anyhow::Result<()> {
             }
             println!(
                 "Writes stop for the whole purge: about a minute per GB of database. Devices retry; web \
-                 actions fail. It needs free RAM and disk about the size of the database."
+                 actions fail. The scrub rebuilds the database on disk, so free about twice its size \
+                 there; it does not need that much RAM."
             );
             println!("Quotes and forwards of a purged message are other people's own copies and stay (D-460).");
             if !yes {

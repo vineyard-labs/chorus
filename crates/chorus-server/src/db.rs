@@ -113,16 +113,17 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
     // The version is a count, so a database built by ANOTHER line (D1's provisional migrations, a
     // lane's renumbered ones) has the right number and the wrong entries: this binary would silently
     // skip exactly the migrations the other line has not got (D1 round 7 finding 7). The last name
-    // it applied says which line it came from; one this binary does not know is refused loudly.
+    // it applied says which line it came from; a different one (this build may know it at another
+    // index) is refused loudly.
     if from > 0
         && let Some(recorded) = meta(conn, "last_migration")?
         && !recorded.is_empty()
         && MIGRATIONS[from - 1].0 != recorded
     {
         anyhow::bail!(
-            "this database was migrated by a different build (its last migration is {recorded}, which this \
-             binary does not know): refusing to touch it - start it on the build that wrote it, or restore \
-             a backup taken by this one"
+            "this database was migrated by a different build (its last migration is {recorded}, not the \
+             one this binary would have applied at that version): refusing to touch it - start it on the \
+             build that wrote it, or restore a backup taken by this one"
         );
     }
     for (i, (name, sql)) in MIGRATIONS.iter().enumerate().skip(from) {
