@@ -54,7 +54,7 @@ pub(crate) fn eval_can(w: &World, s: &Subject, a: Action, o: &Object, now: i64) 
     if !g2_reach(w, s, &resolved, &mut trace) {
         return Answer::deny(Gate::G2Reach, "forbidden", no_such_text(&resolved), true, trace);
     }
-    let chain = match g3_chain(w, s, a, &resolved, &mut trace) {
+    let chain = match g3_chain(w, s, a, &resolved, now, &mut trace) {
         Ok(c) => c,
         Err(unknown) => return Answer::deny(Gate::G3Chain, "forbidden", no_such_text(&resolved), unknown, trace),
     };
@@ -158,10 +158,9 @@ enum ChainError<'a> {
     Unknown,
     Damaged,
     ErasedAncestor {
-        root: &'a ChannelRecord,
-        space: &'a SpaceRecord,
-        erased: &'a ErasedRecord,
-        msg_channel_id: Option<String>,
+        resolved_root: Option<(&'a ChannelRecord, &'a SpaceRecord)>,
+        ancestors: Vec<&'a crate::access::reference::MessageRecord>,
+        erased: Vec<(&'a ErasedRecord, Option<String>)>,
     },
 }
 
@@ -493,17 +492,19 @@ fn g2_reach(w: &World, s: &Subject, target: &ResolvedTarget<'_>, trace: &mut Vec
         ResolvedTarget::Channel(ch)
         | ResolvedTarget::Message(_, ch)
         | ResolvedTarget::Poll(_, ch)
-        | ResolvedTarget::ReadMark(_, ch) => {
-            if let Ok(walk) = walk_chain_raw(w, ch) {
-                can_channel_perm(w, &s.account, walk.space, walk.root, "view")
-            } else {
+        | ResolvedTarget::ReadMark(_, ch) => match walk_chain_raw(w, ch) {
+            Ok(walk) => can_channel_perm(w, &s.account, walk.space, walk.root, "view"),
+            Err(ChainError::ErasedAncestor { resolved_root: Some((root, space)), .. }) => {
+                can_channel_perm(w, &s.account, space, root, "view")
+            }
+            Err(_) => {
                 // Broken chains fail closed in G3, let G2 pass when space reachable or check G3 next
                 ch.space_id
                     .as_deref()
                     .and_then(|sid| w.spaces.get(sid))
                     .is_some_and(|sp| account_reaches_space(w, &s.account, sp))
             }
-        }
+        },
         ResolvedTarget::Unknown | ResolvedTarget::Erased | ResolvedTarget::Damaged => false,
     };
     trace.push(TraceStep {
@@ -546,6 +547,7 @@ fn g3_chain<'a>(
     s: &Subject,
     a: Action,
     target: &ResolvedTarget<'a>,
+    now: i64,
     trace: &mut Vec<TraceStep>,
 ) -> Result<Option<ChainWalk<'a>>, bool> {
     let ch = match target {
@@ -577,7 +579,9 @@ fn g3_chain<'a>(
         }
     };
     for anc in &walk.ancestors {
-        if !item_ok(w, s, a, walk.space, walk.root, anc, ItemRole::Ancestor) {
+        let ok = item_ok(w, s, a, walk.space, walk.root, anc, ItemRole::Ancestor)
+            && (a != Action::Find || find_audience_ok(w, &s.account, anc, now));
+        if !ok {
             trace.push(TraceStep {
                 gate: Gate::G3Chain,
                 passed: false,
@@ -602,6 +606,7 @@ fn walk_chain_raw<'a>(w: &'a World, start: &'a ChannelRecord) -> Result<ChainWal
     let mut seen_channels = BTreeSet::new();
     let mut hops = Vec::new();
     let mut ancestors = Vec::new();
+    let mut erased_ancestors: Vec<(&'a ErasedRecord, Option<String>)> = Vec::new();
     let mut cur = start;
 
     loop {
@@ -610,7 +615,14 @@ fn walk_chain_raw<'a>(w: &'a World, start: &'a ChannelRecord) -> Result<ChainWal
         }
         if cur.kind.as_deref() != Some("thread") {
             hops.push(cur);
-            return Ok(ChainWalk { space, root: cur, hops, ancestors });
+            if erased_ancestors.is_empty() {
+                return Ok(ChainWalk { space, root: cur, hops, ancestors });
+            }
+            return Err(ChainError::ErasedAncestor {
+                resolved_root: Some((cur, space)),
+                ancestors,
+                erased: erased_ancestors,
+            });
         }
         if !seen_channels.insert(cur.id.clone()) {
             return Err(ChainError::Damaged);
@@ -619,33 +631,25 @@ fn walk_chain_raw<'a>(w: &'a World, start: &'a ChannelRecord) -> Result<ChainWal
             return Err(ChainError::Damaged);
         }
         let pm_id = cur.parent_message_id.as_deref().filter(|s| !s.is_empty()).ok_or(ChainError::Damaged)?;
-        let Some(parent_msg) = w.messages.get(pm_id) else {
-            if let Some(erased) = w.erased.get(pm_id) {
-                if let Some(ref er_ch) = erased.channel_id
-                    && let Some(ch_obj) = w.channels.get(er_ch)
-                    && let Ok(rest) = walk_chain_raw(w, ch_obj)
-                {
-                    return Err(ChainError::ErasedAncestor {
-                        root: rest.root,
-                        space: rest.space,
-                        erased,
-                        msg_channel_id: Some(er_ch.clone()),
-                    });
-                }
-                return Err(ChainError::ErasedAncestor {
-                    root: start,
-                    space,
-                    erased,
-                    msg_channel_id: erased.channel_id.clone(),
-                });
+        if let Some(parent_msg) = w.messages.get(pm_id) {
+            let next_ch_id = parent_msg.channel_id.as_deref().filter(|s| !s.is_empty()).ok_or(ChainError::Damaged)?;
+            let next_ch = w.channels.get(next_ch_id).ok_or(ChainError::Unknown)?;
+            hops.push(cur);
+            ancestors.push(parent_msg);
+            cur = next_ch;
+        } else if let Some(erased) = w.erased.get(pm_id) {
+            hops.push(cur);
+            erased_ancestors.push((erased, erased.channel_id.clone()));
+            if let Some(er_ch) = erased.channel_id.as_deref().filter(|s| !s.is_empty())
+                && let Some(ch_obj) = w.channels.get(er_ch)
+            {
+                cur = ch_obj;
+                continue;
             }
+            return Err(ChainError::ErasedAncestor { resolved_root: None, ancestors, erased: erased_ancestors });
+        } else {
             return Err(ChainError::Unknown);
-        };
-        let next_ch_id = parent_msg.channel_id.as_deref().filter(|s| !s.is_empty()).ok_or(ChainError::Damaged)?;
-        let next_ch = w.channels.get(next_ch_id).ok_or(ChainError::Unknown)?;
-        hops.push(cur);
-        ancestors.push(parent_msg);
-        cur = next_ch;
+        }
     }
 }
 
@@ -709,19 +713,10 @@ fn find_audience_ok(w: &World, account: &str, msg: &crate::access::reference::Me
     if vis.get("mode").and_then(Value::as_str) != Some("members") {
         return true;
     }
-    if msg.account_id.as_deref() == Some(account) {
-        return true;
-    }
-    // If another account sent a `members`-audience message (within same account or reader), check listed members
-    // against recorded Body `here` / `access::audience` (D-265).
-    let listed: Vec<String> = vis
-        .get("member_ids")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect();
+    let Some(arr) = vis.get("member_ids").and_then(Value::as_array) else {
+        return false;
+    };
+    let listed: Vec<String> = arr.iter().filter_map(Value::as_str).map(str::to_string).collect();
     if listed.is_empty() {
         return false;
     }
@@ -1140,16 +1135,31 @@ fn g2_to_g4_write_targets(
                 Action::Exist
             };
         let resolved = resolve_object_target(w, &wt.obj);
-        // §2.8: Check erased ancestor case in G3 BEFORE applying hold rule!
-        if let ResolvedTarget::Channel(ch) | ResolvedTarget::Message(_, ch) = &resolved
-            && let Err(ChainError::ErasedAncestor { root, space, erased, msg_channel_id }) = walk_chain_raw(w, ch)
+        // §2.8: Check erased ancestor case in G3 BEFORE applying hold rule, only on direct target
+        // channels/subjects/thread-parents (never Reference or PollTarget, which take the hold rule).
+        if !matches!(wt.kind, TargetKind::Reference | TargetKind::PollTarget)
+            && let Some((leaf_msg, ch)) = match &resolved {
+                ResolvedTarget::Channel(ch) => Some((None, *ch)),
+                ResolvedTarget::Message(msg, ch) => Some((Some(*msg), *ch)),
+                _ => None,
+            }
+            && let Err(ChainError::ErasedAncestor { resolved_root: Some((root, space)), ancestors, erased }) =
+                walk_chain_raw(w, ch)
         {
-            if let Some(er_ch) = msg_channel_id
-                && w.channels.contains_key(&er_ch)
+            if !erased.is_empty()
                 && can_channel_perm(w, &s.account, space, root, "view")
-                && erased_passes_kept_item(w, s, erased, space, root)
+                && ancestors.iter().all(|anc| item_ok(w, s, check_action, space, root, anc, ItemRole::Ancestor))
+                && leaf_msg.is_none_or(|msg| item_ok(w, s, check_action, space, root, msg, ItemRole::Leaf))
+                && erased.iter().all(|(er, er_ch)| {
+                    er_ch.as_deref().is_some_and(|cid| w.channels.contains_key(cid))
+                        && erased_passes_kept_item(w, s, er, space, root)
+                })
             {
-                erased_ancestors.push((erased.clone(), er_ch));
+                for (er, er_ch) in erased {
+                    if let Some(cid) = er_ch {
+                        erased_ancestors.push((er.clone(), cid));
+                    }
+                }
                 continue;
             }
             return Some(apply_hold_rule(w, s, op, &wt.obj, wt.kind, trace));
@@ -1819,10 +1829,12 @@ fn g8_right_write(
         return Ok(());
     }
 
-    let root = write_channel_id(w, op)
-        .and_then(|cid| w.channels.get(&cid))
-        .and_then(|ch| walk_chain_raw(w, ch).ok())
-        .map(|walk| walk.root);
+    let root =
+        write_channel_id(w, op).and_then(|cid| w.channels.get(&cid)).and_then(|ch| match walk_chain_raw(w, ch) {
+            Ok(walk) => Some(walk.root),
+            Err(ChainError::ErasedAncestor { resolved_root: Some((root, _)), .. }) => Some(root),
+            Err(_) => None,
+        });
     let check_perm = |perm: &str| -> Result<(), (&'static str, String)> {
         let Some(root_ch) = root else {
             return Err(("forbidden", "no such channel".into()));
@@ -1981,10 +1993,11 @@ fn check_foreign_space(w: &World, op: &Op, space: &str) -> Option<&'static str> 
     let k = op.kind.as_str();
     let ch_space = |cid: &str| -> Option<Option<&str>> {
         let ch = w.channels.get(cid)?;
-        if let Ok(walk) = walk_chain_raw(w, ch) {
-            return Some(Some(walk.space.id.as_str()));
+        match walk_chain_raw(w, ch) {
+            Ok(walk) => Some(Some(walk.space.id.as_str())),
+            Err(ChainError::ErasedAncestor { resolved_root: Some((_, space)), .. }) => Some(Some(space.id.as_str())),
+            Err(_) => Some(ch.space_id.as_deref()),
         }
-        Some(ch.space_id.as_deref())
     };
     let check_ch = |cid: Option<&str>| -> bool { cid.and_then(ch_space).flatten().is_some_and(|s| s != space) };
     let check_msg = |mid: Option<&str>| -> bool {
@@ -2085,15 +2098,23 @@ fn check_account_entity_refs(w: &World, author: &str, op: &Op) -> Option<String>
 }
 
 fn check_foreign_item_owner(w: &World, author: &str, op: &Op) -> Option<String> {
-    let table = op::spec(&op.kind)?.table;
+    let spec = op::spec(&op.kind)?;
     let id = op.entity()?;
-    let owner = match table {
-        "message" => w.messages.get(id).and_then(|m| m.account_id.as_deref()),
-        "post" => w.posts.get(id).map(|p| p.account_id.as_str()),
-        "channel" => w.channels.get(id).and_then(|c| c.created_by.as_deref()),
-        _ => None,
+    let owner = match (spec.table, spec.action) {
+        ("relationship", op::Action::Set | op::Action::Delete) => {
+            w.relationships.get(id).map(|r| r.account_id.as_str())
+        }
+        (
+            "post",
+            op::Action::Append | op::Action::Revise | op::Action::Set | op::Action::Delete | op::Action::Restore,
+        ) => w.posts.get(id).map(|p| p.account_id.as_str()),
+        ("message", op::Action::Append) => w.messages.get(id).and_then(|m| m.account_id.as_deref()),
+        ("attachment", op::Action::Append | op::Action::Set) => {
+            w.attachments.get(id).and_then(|a| a.account_id.as_deref())
+        }
+        _ => return None,
     };
-    owner.filter(|o| *o != author).map(|_| format!("that {table} belongs to another account"))
+    owner.filter(|o| *o != author).map(|_| format!("that {} belongs to another account", spec.table))
 }
 
 fn collect_author_strs<'a>(v: Option<&'a Value>, out: &mut Vec<&'a str>) {

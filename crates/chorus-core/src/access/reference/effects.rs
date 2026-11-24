@@ -82,7 +82,7 @@ pub fn effects(w: &World, op: &Op) -> Effects {
     if k == "channel.create"
         && let Some(parent) = op.payload.get("parent_message_id").and_then(Value::as_str)
     {
-        if let Some(depth) = chain_channel_count(w, parent) {
+        if let Some(depth) = chain_thread_depth(w, parent) {
             out.thread_depth = Some(depth + 1);
         }
         out.added_perms.insert("thread".into());
@@ -98,17 +98,17 @@ fn is_message_row_op(o: &Op) -> bool {
         .is_some_and(|s| s.table == "message" && s.action != op::Action::SetAdd && s.action != op::Action::SetRemove)
 }
 
-fn chain_channel_count(w: &World, parent_msg: &str) -> Option<usize> {
+fn chain_thread_depth(w: &World, parent_msg: &str) -> Option<usize> {
     let mut cur_ch = w.messages.get(parent_msg)?.channel_id.clone()?;
     let mut seen = BTreeSet::new();
     let mut count = 0usize;
     loop {
         let ch = w.channels.get(&cur_ch)?;
         if ch.kind.as_deref() != Some("thread") {
-            return Some(count + 1);
+            return Some(count);
         }
         if !seen.insert(cur_ch.clone()) || count >= super::MAX_THREAD_DEPTH {
-            return Some(count + 1);
+            return Some(count);
         }
         count += 1;
         let pm = ch.parent_message_id.as_deref()?;

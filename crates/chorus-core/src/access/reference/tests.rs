@@ -775,3 +775,300 @@ fn replay_mode_and_blobs_and_notify_payload() {
     );
     let _ = BTreeMap::<String, i64>::new();
 }
+
+#[test]
+fn gate_g3_g4_members_audience_enforced_for_author_and_ancestors_under_find() {
+    let mut b = WorldBuilder::new();
+    let alice = b.add_account(1, "system", false);
+    let sp = id(10, 10);
+    let sc = format!("space:{sp}");
+    let ac = format!("account:{alice}");
+    let ch = id(11, 11);
+    let m_kai = id(20, 20);
+    let m_moss = id(21, 21);
+    let secret_msg = id(30, 30);
+    let thread_id = id(31, 31);
+    let reply_in_thread = id(32, 32);
+
+    b.push(1, &alice, &sc, "space.create", Some(&sp), json!({"kind": "internal", "name": "Home"}));
+    b.push(2, &alice, &sc, "space.join", Some(&sp), json!({"account_id": alice}));
+    b.push(3, &alice, &sc, "channel.create", Some(&ch), json!({"space_id": sp, "kind": "text", "name": "journal"}));
+    b.push(4, &alice, &ac, "member.create", Some(&m_kai), json!({"name": "Kai"}));
+    b.push(5, &alice, &ac, "member.create", Some(&m_moss), json!({"name": "Moss"}));
+    b.push(
+        6,
+        &alice,
+        &ac,
+        "front.switch",
+        Some(&id(25, 25)),
+        json!({"entries": [{"subject_type": "member", "subject_id": m_kai, "level": "front", "is_primary": true}]}),
+    );
+    b.push(
+        7,
+        &alice,
+        &sc,
+        "message.send",
+        Some(&secret_msg),
+        json!({
+            "channel_id": ch,
+            "text": "for Kai only",
+            "authors": [m_kai],
+            "visibility": {"mode": "members", "member_ids": [m_kai]},
+            "entities": []
+        }),
+    );
+    b.push(
+        8,
+        &alice,
+        &sc,
+        "channel.create",
+        Some(&thread_id),
+        json!({"space_id": sp, "kind": "thread", "name": "sub", "parent_message_id": secret_msg}),
+    );
+    b.push(
+        9,
+        &alice,
+        &sc,
+        "message.send",
+        Some(&reply_in_thread),
+        json!({"channel_id": thread_id, "text": "public child", "entities": []}),
+    );
+
+    let sub = Subject::owner(&alice, false);
+    // While Kai is fronting (at t=9), both the leaf and child thread pass Find and Fetch
+    let w_kai = b.world();
+    assert!(can(&w_kai, &sub, Action::Find, &Object::Message(secret_msg.clone()), 10).is_allowed());
+    assert!(can(&w_kai, &sub, Action::Find, &Object::Message(reply_in_thread.clone()), 10).is_allowed());
+
+    // Switch front to Moss: Find is denied for author's own `members`-audience leaf AND child thread (G3 ancestor);
+    // Fetch still allows syncing own messages.
+    b.push(
+        20,
+        &alice,
+        &ac,
+        "front.switch",
+        Some(&id(26, 26)),
+        json!({"entries": [{"subject_type": "member", "subject_id": m_moss, "level": "front", "is_primary": true}]}),
+    );
+    let w_moss = b.world();
+    assert!(!can(&w_moss, &sub, Action::Find, &Object::Message(secret_msg.clone()), 25).is_allowed());
+    assert!(!can(&w_moss, &sub, Action::Find, &Object::Message(reply_in_thread.clone()), 25).is_allowed());
+    assert!(can(&w_moss, &sub, Action::Fetch, &Object::Message(secret_msg), 25).is_allowed());
+    assert!(can(&w_moss, &sub, Action::Fetch, &Object::Message(reply_in_thread), 25).is_allowed());
+}
+
+#[test]
+fn gate_g3_iterative_erased_ancestor_hold_vs_read_only_and_depth_32() {
+    let mut b = WorldBuilder::new();
+    let owner = b.add_account(1, "system", false);
+    let member = b.add_account(2, "system", false);
+    let sp = id(10, 10);
+    let sc = format!("space:{sp}");
+    let root = id(11, 11);
+
+    b.push(1, &owner, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Town"}));
+    b.push(2, &owner, &sc, "space.join", Some(&sp), json!({"account_id": owner}));
+    b.push(3, &owner, &sc, "space.join", Some(&sp), json!({"account_id": member}));
+    b.push(4, &owner, &sc, "channel.create", Some(&root), json!({"space_id": sp, "kind": "text", "name": "general"}));
+
+    // 1. Aside ancestor (m_aside) above erased ancestor (m_erased) -> thread below MUST hold, never leak chat_read_only!
+    let m_aside = id(20, 20);
+    let th1 = id(21, 21);
+    let m_erased = id(22, 22);
+    let th2 = id(23, 23);
+    let m_pub = id(24, 24);
+    b.push(
+        10,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&m_aside),
+        json!({"channel_id": root, "text": "owner aside", "visibility": {"mode": "system_only"}, "entities": []}),
+    );
+    b.push(
+        11,
+        &owner,
+        &sc,
+        "channel.create",
+        Some(&th1),
+        json!({"space_id": sp, "kind": "thread", "name": "t1", "parent_message_id": m_aside}),
+    );
+    b.push(
+        12,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&m_erased),
+        json!({"purged": true, "channel_id": th1, "visibility": {"mode": "all"}}),
+    );
+    b.push(
+        13,
+        &owner,
+        &sc,
+        "channel.create",
+        Some(&th2),
+        json!({"space_id": sp, "kind": "thread", "name": "t2", "parent_message_id": m_erased}),
+    );
+    b.push(14, &owner, &sc, "message.send", Some(&m_pub), json!({"channel_id": th2, "text": "leaf", "entities": []}));
+
+    // Also test reply_to into a direct public erased-ancestor thread from `#general`, plus aside/pub leaf below erased
+    let m_root_pub = id(30, 30);
+    let th_er = id(31, 31);
+    let m_aside_leaf = id(32, 32);
+    let m_pub_in_er = id(33, 33);
+    b.push(
+        15,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&m_root_pub),
+        json!({"purged": true, "channel_id": root, "visibility": {"mode": "all"}}),
+    );
+    b.push(
+        16,
+        &owner,
+        &sc,
+        "channel.create",
+        Some(&th_er),
+        json!({"space_id": sp, "kind": "thread", "name": "ter", "parent_message_id": m_root_pub}),
+    );
+    b.push(
+        17,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&m_aside_leaf),
+        json!({"channel_id": th_er, "text": "aside leaf", "visibility": {"mode": "system_only"}, "entities": []}),
+    );
+    b.push(
+        18,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&m_pub_in_er),
+        json!({"channel_id": th_er, "text": "public leaf under erased", "entities": []}),
+    );
+
+    let w = b.world();
+    let mem_sub = Subject::owner(&member, false);
+    // Sending into a channel hidden by an aside above an erased ancestor takes §2.3 permission text, never chat_read_only
+    let send_under_hidden_above_erased = make_op(
+        50,
+        50,
+        50,
+        &member,
+        &sc,
+        "message.send",
+        Some(&id(40, 40)),
+        json!({"channel_id": th2, "text": "hi", "entities": []}),
+    );
+    let a1 = judge_write(&w, &mem_sub, &send_under_hidden_above_erased, Mode::Live, 50);
+    assert_eq!(a1.code(), Some("forbidden"), "send under hidden above erased must not return chat_read_only: {a1}");
+    assert_eq!(a1.text(), Some("you don't have the send permission in this channel"));
+
+    // Hold-eligible reaction under aside above erased holds (`unknown_parent`), never leaks `chat_read_only`
+    let react_under_hidden_above_erased = make_op(
+        50,
+        50,
+        50,
+        &member,
+        &sc,
+        "reaction.add",
+        Some(&m_pub),
+        json!({"target_type": "message", "target_id": m_pub, "emoji": "👍"}),
+    );
+    let a1b = judge_write(&w, &mem_sub, &react_under_hidden_above_erased, Mode::Live, 50);
+    assert_eq!(a1b.code(), Some("unknown_parent"), "react under aside above erased must hold: {a1b}");
+
+    let react_to_aside_below_erased = make_op(
+        51,
+        50,
+        50,
+        &member,
+        &sc,
+        "reaction.add",
+        Some(&m_aside_leaf),
+        json!({"target_type": "message", "target_id": m_aside_leaf, "emoji": "👍"}),
+    );
+    let a2 = judge_write(&w, &mem_sub, &react_to_aside_below_erased, Mode::Live, 50);
+    assert_eq!(a2.code(), Some("unknown_parent"), "aside leaf below erased must hold, got {a2}");
+
+    // `reply_to` in #general pointing into an erased-ancestor thread holds (`unknown_parent`), NOT G6 `chat_read_only`
+    let reply_into_erased_thread = make_op(
+        52,
+        50,
+        50,
+        &member,
+        &sc,
+        "message.send",
+        Some(&id(41, 41)),
+        json!({"channel_id": root, "reply_to": m_pub_in_er, "text": "ref", "entities": []}),
+    );
+    let a3 = judge_write(&w, &mem_sub, &reply_into_erased_thread, Mode::Live, 50);
+    assert_eq!(a3.code(), Some("unknown_parent"), "reply_to into erased thread must hold, got {a3}");
+
+    // Owner moderating thread whose parent was erased succeeds (`manage` resolves root); non-manager gets manage perm text
+    let archive_erased_thread = make_op(53, 50, 50, &owner, &sc, "channel.archive", Some(&th_er), json!({}));
+    let a4 = judge_write(&w, &Subject::owner(&owner, false), &archive_erased_thread, Mode::Live, 50);
+    assert!(a4.is_allowed(), "owner channel.archive on erased-parent thread should pass: {a4}");
+    let member_archive_erased = make_op(54, 50, 50, &member, &sc, "channel.archive", Some(&th_er), json!({}));
+    let a4_mem = judge_write(&w, &mem_sub, &member_archive_erased, Mode::Live, 50);
+    assert_eq!(a4_mem.text(), Some("you don't have the manage permission in this channel"));
+
+    // 2. Step-by-step depth 32 creation MUST be allowed; 33 MUST be refused (`thread_too_deep`)
+    let mut cur_ch = root.clone();
+    for lvl in 1..=32u64 {
+        let pm = id(150 + lvl, lvl as u8);
+        b.push(
+            100 + lvl as i64,
+            &owner,
+            &sc,
+            "message.send",
+            Some(&pm),
+            json!({"channel_id": cur_ch, "text": "hop", "entities": []}),
+        );
+        let th = id(250 + lvl, lvl as u8);
+        let create_op = make_op(
+            200 + lvl as i64,
+            200 + lvl as i64,
+            200 + lvl,
+            &owner,
+            &sc,
+            "channel.create",
+            Some(&th),
+            json!({"space_id": sp, "kind": "thread", "name": format!("d{lvl}"), "parent_message_id": pm}),
+        );
+        let ans = judge_write(&b.world(), &Subject::owner(&owner, false), &create_op, Mode::Live, 300);
+        assert!(ans.is_allowed(), "creating thread level {lvl} must succeed: {ans}");
+        b.push(
+            200 + lvl as i64,
+            &owner,
+            &sc,
+            "channel.create",
+            Some(&th),
+            json!({"space_id": sp, "kind": "thread", "name": format!("d{lvl}"), "parent_message_id": pm}),
+        );
+        cur_ch = th;
+    }
+    let pm32 = id(199, 99);
+    b.push(
+        400,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&pm32),
+        json!({"channel_id": cur_ch, "text": "at32", "entities": []}),
+    );
+    let create33 = make_op(
+        401,
+        401,
+        401,
+        &owner,
+        &sc,
+        "channel.create",
+        Some(&id(299, 99)),
+        json!({"space_id": sp, "kind": "thread", "name": "d33", "parent_message_id": pm32}),
+    );
+    let ans33 = judge_write(&b.world(), &Subject::owner(&owner, false), &create33, Mode::Live, 405);
+    assert_eq!(ans33.code(), Some("thread_too_deep"), "depth 33 must refuse: {ans33}");
+}
