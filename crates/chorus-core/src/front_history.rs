@@ -1158,6 +1158,18 @@ mod tests {
         op(i, "front.change", front, json!({"action":"switch","entries":[entry(member, layer)]}))
     }
 
+    /// Finding 1 (D-443): the tombstone the purge writes keeps the structural fields, so a front op
+    /// carrying them must be treated as purged by `from_op` (and so by every fold that reads it).
+    #[test]
+    fn a_structured_tombstone_is_not_projected_as_a_front_op() {
+        let purged = op(1, "front.define", CHORUS, json!({"purged": true, "space_id": "s"}));
+        assert!(Event::from_op(BODY, &purged).unwrap().is_none(), "a structured tombstone is purged");
+        let bare = op(2, "front.define", CHORUS, json!({"purged": true}));
+        assert!(Event::from_op(BODY, &bare).unwrap().is_none());
+        // a real definition in the same scope is still one
+        assert!(Event::from_op(BODY, &op(3, "front.define", CHORUS, json!({"name": "Chorus"}))).unwrap().is_some());
+    }
+
     fn assert_permutations(ops: &[Op]) -> FoldResult {
         let result = fold(BODY, ops);
         let mut reversed = ops.to_vec();

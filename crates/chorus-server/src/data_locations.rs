@@ -91,9 +91,10 @@ pub fn is_purged_sql(alias: &str) -> String {
 /// content was and who could see it, never what it said. A projection rebuild keeps the channel and
 /// thread structure that depends on them, and the aside check can still evaluate an erased ancestor
 /// (a thread under a purged aside stays hidden from accounts that could not see the aside).
-/// Everything else in the payload - text, names, notes, entities, attachments' ids - goes.
-pub const TOMBSTONE_KEYS: &[&str] =
-    &["channel_id", "reply_to", "visibility", "thread_id", "parent_message_id", "space_id"];
+/// Everything else in the payload - text, names, notes, entities, attachments' ids - goes. The one
+/// list lives in core, so the tombstone core recognises and the one this registry writes agree
+/// (D-443).
+pub use chorus_core::op::TOMBSTONE_KEYS;
 
 /// The non-derived tables, in the order a purge erases them (sessions before their devices,
 /// devices before their account). Plus `post_revision`, a projection the rebuild keeps (D-107).

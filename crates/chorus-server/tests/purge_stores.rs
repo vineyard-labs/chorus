@@ -982,8 +982,47 @@ fn a_thread_under_an_erased_aside_stays_hidden() {
     assert!(messages::one(&w.c, &api_data::Principal::owner(A), in_thread).unwrap().is_some());
 }
 
-// ─── finding 7: no snapshot of what a purge is asked to erase ────────────────────────────────
+// ─── finding 1 (round 3): a structured tombstone is purged everywhere the log is replayed ─────
 
+/// Finding 1: the tombstone keeps the structural fields, so `op::is_purged` must not require the
+/// marker alone. A second purge, `chorus-server rebuild` and `backup::restore`'s verify-rebuild all
+/// replay the log: each used to project ghost `message`/`post` rows the purge had erased.
+#[test]
+fn backup_restore_and_rebuild_keep_structured_tombstones_unprojected() {
+    let mut w = world();
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Message(M.into()), "first").unwrap();
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Op(w.post_op.clone()), "second").unwrap();
+    // both tombstones carry structural fields (channel_id, visibility)
+    for (id, kind) in [(&w.send_op.id, "message.send"), (&w.post_op, "post.create")] {
+        let payload: String = w.c.query_row("SELECT payload FROM op WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+        let v: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v["purged"], json!(true), "{kind}: {payload}");
+        assert!(v.get("channel_id").is_some() || v.get("visibility").is_some(), "{kind} keeps no structure: {payload}");
+    }
+    let ghosts = |c: &Connection| -> i64 {
+        c.query_row(
+            "SELECT (SELECT count(*) FROM message WHERE id = ?1) + (SELECT count(*) FROM post WHERE id = ?2)",
+            params![M, P],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(ghosts(&w.c), 0, "the second purge's rebuild projected a purged row");
+
+    let snapshot = backup::create(&w.cfg, Some(&w.scratch().join("b"))).unwrap();
+    let into = w.scratch().join("restored");
+    backup::restore(&snapshot, &into).unwrap();
+    let mut restored = Connection::open(into.join("chorus.db")).unwrap();
+    chorus_server::project::rebuild(&mut restored).unwrap();
+    assert_eq!(ghosts(&restored), 0, "a rebuild of the restored backup projected a purged row");
+    // and the tombstones are still the tombstones (a rebuild does not rewrite the log)
+    let still: i64 = restored
+        .query_row("SELECT count(*) FROM op WHERE id IN (?1, ?2)", params![w.send_op.id, w.post_op], |r| r.get(0))
+        .unwrap();
+    assert_eq!(still, 2);
+}
+
+// ─── finding 7: no snapshot of what a purge is asked to erase ────────────────────────────────
 #[test]
 fn the_purge_cli_never_snapshots_what_it_is_asked_to_erase() {
     let w = world();
