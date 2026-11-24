@@ -180,7 +180,7 @@ pub struct Pending {
     pub ids: Vec<String>,
     /// the accounts that wrote a purged op: their bundles and CLI exports go (D-458)
     pub authors: Vec<String>,
-    /// the account of an account target (what `still_needed` leaves out), if any
+    /// the account of an account target (what `blobs::destination_may_go` leaves out), if any
     pub account: Option<String>,
     /// every stored file whose bytes the purge must re-check before it may keep them
     pub blobs: Vec<String>,
@@ -254,13 +254,14 @@ impl Target {
 /// uploads owned, files nothing uses any more, and the database file rewritten so no free page or
 /// WAL frame keeps a byte of it. Logged to `purge.log`. Returns the op ids.
 ///
-/// An ACCOUNT purge holds the exclusive upload/purge lock from before the IMMEDIATE transaction
-/// until every file its unfinished uploads could own has been inventoried and recorded, so no
-/// in-flight upload can start, create a part file, or settle into the rows being erased (round 5 C,
-/// Astra #4/#5). The lock is released before the projection rebuild: that touches no blob file and
-/// is now inside the purge transaction (D-457), so what an upload waits on there is the database's
-/// write lock, not this one (round 6, Opus 3). Purging one op or one message touches no upload
-/// state and takes no lock at all.
+/// Every purge's after-commit file phase holds the exclusive upload/purge lock: no upload can
+/// start, write a part or rename onto a destination while the one "who still needs these bytes"
+/// rule and the unlinks run (D1 round 7 finding 3). An ACCOUNT purge holds the lock from before the
+/// IMMEDIATE transaction too, until every file its unfinished uploads could own is inventoried and
+/// recorded, so no in-flight upload settles into the rows being erased (round 5 C, Astra #4/#5). The
+/// lock is released before the projection rebuild: that touches no blob file and is inside the purge
+/// transaction (D-457), so what an upload waits on there is the database's write lock, not this one
+/// (round 6, Opus 3).
 pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) -> anyhow::Result<Vec<String>> {
     check(conn, target)?;
     // The scrub after the commit needs room for a whole second copy of the database: refusing

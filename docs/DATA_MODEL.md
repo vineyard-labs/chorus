@@ -78,10 +78,12 @@ Rules:
   the payloads of purged ops to `{"purged":true}` plus the structural fields it must keep
   (`data_locations::TOMBSTONE_KEYS`: `channel_id`, `reply_to`, `visibility`, `thread_id`,
   `parent_message_id`, `space_id` - where the content was and who could see it, never text, names,
-  notes or attachment ids) and keeps their ids, so plain digests retain
+  notes or attachment ids; `visibility` keeps its mode alone, and a message that omitted it keeps
+  the public default) and keeps their ids, so plain digests retain
   those ids. Filtered per-account digests can change when projections disappear; their cache is
   cleared with the purge. Core treats such an op as opaque (`op::is_purged`): stored, never projected, on the
-  server and on every device that receives it. Apps cannot purge (D-053). Everything else that
+  server and on every device that receives it, and a device may not send one (`op::validate_new`).
+  Apps cannot purge (D-053). Everything else that
   can hold the target's content is declared in `data_locations.rs` (D-443, D-457) and erased in
   the same transaction; the file is then rewritten so its free pages keep nothing.
 - A new table, or a new text/blob column on a table that is not a projection, must be declared in

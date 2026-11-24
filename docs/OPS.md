@@ -149,8 +149,10 @@ chorus-server purge --message <id> | --op <id> | --account <id> [--yes] [--onlin
                                         # start the server once first.
                                         # --account removes a non-admin account (e.g. a test
                                         # account) with everything it wrote; admins are refused.
-                                        # An account purge takes data/.upload-purge.lock, which the
-                                        # server creates (0664, owned by the service). Run every
+                                        # Every purge's file phase takes data/.upload-purge.lock,
+                                        # which the server creates (0664, owned by the service), and
+                                        # the CLI refuses while a server holds data/.server.lock
+                                        # unless --online. Run every
                                         # CLI subcommand on a service host as `sudo -u chorus
                                         # chorus-server ...` so files it creates stay the service's.
                                         # What stays: devices that synced keep their copy; backup and
@@ -269,6 +271,11 @@ chorus-server migrate                   # run pending schema migrations (also au
   the clock - and the sweep drops uploads untouched for a week (`UPLOAD_TTL_MS`), removing the row
   and its `.part`. If a `.part` cannot be removed (another process holds it), the row stays, with
   its reservation, so the next sweep retries; the failure is logged once per file, not every sweep.
+  A quota cut does not delete what is already uploaded or parked: an upload whose bytes are whole
+  waits in `verified`/`renamed` (and is not counted against `reserved` or the 16 slots) until the
+  quota allows its grant, or until it expires a week after the last chunk. Lowering `blob_quota_mb`
+  therefore stops new uploads and defers finished ones, and raising it lets them finish on the next
+  sweep or start.
   The indexes those queries seek with are in `0029_operator_powers.sql`
   (`blob(uploaded_by, is_complete)`, `blob(is_complete, stored_at)`) and `0031_blob_upload_sweep_index.sql`
   (`blob_upload(stored_at, hash, account_id)`, the expiry sweep's keyset order). A chunk takes the writer twice

@@ -428,8 +428,8 @@ pub const TABLES: &[Table] = &[
         // (`blobs::upload_inventory`) and removed after the commit.
         erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM blob_upload WHERE account_id = ?1" }]),
         unreached: &[
-            (TargetKind::Op, "only an account purge touches upload state: an op purge takes no upload lock"),
-            (TargetKind::Message, "only an account purge touches upload state: a message purge takes no upload lock"),
+            (TargetKind::Op, "an op purge erases no upload state; every purge's file phase takes the upload lock after its commit"),
+            (TargetKind::Message, "a message purge erases no upload state; every purge's file phase takes the upload lock after its commit"),
         ],
         export: None,
     },
@@ -439,8 +439,8 @@ pub const TABLES: &[Table] = &[
         plain: &[("account_id", ACCOUNT_ID), ("mime", "a media type")],
         erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM blob_promotion WHERE account_id = ?1" }]),
         unreached: &[
-            (TargetKind::Op, "only an account purge touches upload state: an op purge takes no upload lock"),
-            (TargetKind::Message, "only an account purge touches upload state: a message purge takes no upload lock"),
+            (TargetKind::Op, "an op purge erases no upload state; every purge's file phase takes the upload lock after its commit"),
+            (TargetKind::Message, "a message purge erases no upload state; every purge's file phase takes the upload lock after its commit"),
         ],
         export: None,
     },
@@ -722,7 +722,9 @@ pub const FILES: &[Location] = &[
         name: "upload/purge lock",
         path: Some(upload_lock),
         shape: Shape::File(&[]),
-        erase: FileErase::NoContent("an empty cross-process lock; uploads share it, an account purge holds it"),
+        erase: FileErase::NoContent(
+            "an empty cross-process lock; every upload shares it, and every purge's file phase holds it exclusively",
+        ),
         backup: InBackup::No("made again on start"),
     },
     Location {
@@ -781,7 +783,7 @@ pub const FILES: &[Location] = &[
         path: Some(backups),
         shape: Shape::Named("pre-migrate-"),
         erase: FileErase::OutOfReach(
-            "taken before a migration, never rotated; a purge refuses an unmigrated database so it never makes one of its own target (D-458)",
+            "taken before a migration and rotated to the newest two once a nightly snapshot on the current schema exists (D-457); a purge refuses an unmigrated database, so it never makes one of its own target (D-458)",
         ),
         backup: InBackup::No("it is a backup"),
     },
