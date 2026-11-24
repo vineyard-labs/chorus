@@ -2090,6 +2090,10 @@ which otherwise waits out a hung test from another lane.
 
 `deploy-linux.ps1 -Android` crashed the Gradle daemon ("insufficient memory", `hs_err_pid*.log` and `replay_pid*.log` left in `android/`; delete them) with about 4.5 GB of Windows commit free, though RAM was not full. It fails before anything is uploaded, and a retry passed. Lots of browser tabs and other apps are what eat the commit.
 
+## 2026-11-25: a fresh worktree needs its core bindings before the gate's `--android`
+
+`scripts/build-android-core.ps1 -Debug` writes the UniFFI Kotlin bindings (`android/core-bridge/src/main/kotlin/uniffi/`) and the native libs (`android/core-bridge/src/main/jniLibs/`); both are gitignored, so a fresh worktree has neither and the gate's Android stage fails every `core-bridge` test with `Unresolved reference 'uniffi'`. Worse, that run leaves the app module's incremental state poisoned: after generating the bindings, `:app:compileDebugKotlin` then dies with `BackendException: Backend Internal error: Exception during IR lowering ... OutOfMemoryError` though the same sources compile cleanly afterwards. Delete `$env:CHORUS_GRADLE_BUILD_DIR\app` and rerun. Generate the bindings once per worktree, before the first gate.
+
 ## G3b step 1: blocking database work (2026-11-16)
 
 Socket dispatch (hello/pull/push and read-only frame checks), typing/disconnect, synchronous
