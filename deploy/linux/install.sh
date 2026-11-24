@@ -176,14 +176,14 @@ if [ "$IMPORT" = 1 ]; then
     install -d -o chorus -g chorus -m 750 "$OPT/data"
     warn "the previous data is in $aside"
   fi
-  # restore verifies checksums and the op log, and bumps the epoch so devices re-send anything
-  # newer than the snapshot (SYNC.md §7.3)
+  # The work tree holds plaintext, one directory below a 0755 /opt: create it owner-only BEFORE
+  # anything is copied into it, and copy the bundle into a subdirectory so `cp -a` (whose Windows
+  # directories are 0777) cannot change the work tree's own mode (M3).
   work="$OPT/import-work"
-  rm -rf "$work" && cp -a "$HERE/import" "$work" && chown -R chorus:chorus "$work"
-  # `restore` refuses a group- or other-writable parent, and a bundle packed on Windows carries
-  # 0777 directories: tighten the work tree before the restore reads it (M3).
-  chmod 700 "$work"
-  if ! runuser -u chorus -- "$EXE" --config "$TOML" restore --from "$work/$(basename "$snap")" --into "$work/restored"; then
+  rm -rf "$work"
+  install -d -o chorus -g chorus -m 700 "$work"
+  cp -a "$HERE/import" "$work/in" && chown -R chorus:chorus "$work/in"
+  if ! runuser -u chorus -- "$EXE" --config "$TOML" restore --from "$work/in/$(basename "$snap")" --into "$work/restored"; then
     rm -rf "$work"
     fail "the snapshot didn't verify; nothing was imported"
   fi
