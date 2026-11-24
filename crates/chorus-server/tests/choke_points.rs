@@ -2,10 +2,22 @@
 //! snapshot contains. These tests read the source they guard; a change that answers either question
 //! somewhere else fails here, not at the owner's monthly check.
 //!
-//! They scan production code only: each file is cut at its first `#[cfg(test)]`, and comment lines
-//! are skipped (a doc comment may name what the code must not).
+//! They scan production code only: comments and `#[cfg(test)]` items/blocks are blanked out while
+//! keeping line numbers intact, so a literal named in a comment or unit test does not trigger, while
+//! production code anywhere after an inline `#[cfg(test)]` item is still scanned.
 
 use std::path::{Path, PathBuf};
+
+const ACQUIRE_ALLOWED: &[&str] = &["backup.rs", "private_fs.rs", "offsite/fetch.rs"];
+const PUBLISH_ALLOWED: &[&str] = &["backup.rs", "private_fs.rs"];
+const COPY_HASHED_ALLOWED: &[&str] = &["backup.rs"];
+const INVENTORY_ALLOWED: &[&str] = &["backup.rs", "offsite/set.rs"];
+const RESTORE_CALLERS: &[&str] = &["backup.rs", "main.rs", "offsite/fetch.rs"];
+
+const BLOBS_EXACT_ALLOWED: &[&str] = &["backup.rs", "config.rs", "export_job.rs", "import.rs"];
+const BLOBS_PREFIX_ALLOWED: &[&str] = &["backup.rs", "export_job.rs", "import.rs"];
+const MANIFEST_ALLOWED: &[&str] = &["backup.rs", "export_job.rs", "import.rs"];
+const DATABASE_ALLOWED: &[&str] = &["backup.rs", "config.rs"];
 
 fn source_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
@@ -23,7 +35,7 @@ fn production_sources(root: &Path) -> Vec<(String, String)> {
             } else if path.extension().is_some_and(|extension| extension == "rs") {
                 let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
-                found.push((relative, production_part(&text).to_string()));
+                found.push((relative, production_part(&text)));
             }
         }
     }
@@ -33,11 +45,279 @@ fn production_sources(root: &Path) -> Vec<(String, String)> {
     found
 }
 
-/// The code before the file's own tests, without comment lines: a literal named in a comment is not
-/// a second implementation.
-fn production_part(text: &str) -> &str {
-    let end = text.find("#[cfg(test)]").unwrap_or(text.len());
-    &text[..end]
+fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn blank_keeping_newlines(chars: &mut [char], from: usize, to: usize) {
+    let to = to.min(chars.len());
+    for c in chars.iter_mut().take(to).skip(from) {
+        if *c != '\n' {
+            *c = ' ';
+        }
+    }
+}
+
+fn skip_ws(code: &[char], mut i: usize) -> usize {
+    while i < code.len() && code[i].is_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn starts_with_at(code: &[char], i: usize, word: &str) -> bool {
+    let w: Vec<char> = word.chars().collect();
+    code.len() >= i + w.len() && code[i..i + w.len()] == w[..]
+}
+
+fn starts_keyword_at(code: &[char], i: usize, word: &str) -> bool {
+    let len = word.chars().count();
+    starts_with_at(code, i, word)
+        && (i == 0 || !is_ident(code[i - 1]))
+        && code.get(i + len).is_none_or(|c| !is_ident(*c))
+}
+
+fn block_end(code: &[char], open: usize) -> usize {
+    let mut depth = 0usize;
+    for (k, c) in code.iter().enumerate().skip(open) {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return k + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    code.len()
+}
+
+fn bracket_end(code: &[char], open: usize) -> usize {
+    let mut depth = 0usize;
+    for (k, c) in code.iter().enumerate().skip(open) {
+        match c {
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return k + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    code.len()
+}
+
+/// Lex `text` into `(code_only, without_comments)`:
+/// - `code_only` blanks comments, string contents, and char literal contents (keeping newlines) so
+///   the attribute/block stripper is never fooled by braces, quotes, or `#[cfg(test)]` inside them.
+/// - `without_comments` blanks only comments, keeping string literals intact for `occurrences`.
+fn lex_comments_and_literals(text: &str) -> (Vec<char>, Vec<char>) {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut code = chars.clone();
+    let mut no_comments = chars.clone();
+    let mut i = 0;
+    while i < n {
+        let c = chars[i];
+        if c == '/' && chars.get(i + 1) == Some(&'/') {
+            let start = i;
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            blank_keeping_newlines(&mut code, start, i);
+            blank_keeping_newlines(&mut no_comments, start, i);
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            let start = i;
+            let mut depth = 0usize;
+            while i < n {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            blank_keeping_newlines(&mut code, start, i);
+            blank_keeping_newlines(&mut no_comments, start, i);
+            continue;
+        }
+        // Raw strings: r"…", r#"…"#, br"…", cr"…" (`r` must start the prefix token).
+        let starts_token = i == 0
+            || !is_ident(chars[i - 1])
+            || (matches!(chars[i - 1], 'b' | 'c') && (i < 2 || !is_ident(chars[i - 2])));
+        if c == 'r' && starts_token {
+            let mut j = i + 1;
+            let mut hashes = 0;
+            while j < n && chars[j] == '#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < n && chars[j] == '"' {
+                let start = j + 1;
+                let mut k = start;
+                while k < n && !(chars[k] == '"' && (0..hashes).all(|h| chars.get(k + 1 + h) == Some(&'#'))) {
+                    k += 1;
+                }
+                blank_keeping_newlines(&mut code, start, k);
+                i = (k + 1 + hashes).min(n);
+                continue;
+            }
+        }
+        if c == '"' {
+            let start = i + 1;
+            let mut k = start;
+            while k < n && chars[k] != '"' {
+                if chars[k] == '\\' {
+                    k += 1;
+                }
+                k += 1;
+            }
+            let end = k.min(n);
+            blank_keeping_newlines(&mut code, start, end);
+            i = (end + 1).min(n);
+            continue;
+        }
+        if c == '\'' {
+            // Char literal ('x', '\'', '\n', '{'); anything else is a lifetime.
+            if chars.get(i + 1) == Some(&'\\') {
+                let mut k = (i + 3).min(n);
+                while k < n && chars[k] != '\'' {
+                    k += 1;
+                }
+                blank_keeping_newlines(&mut code, i + 1, k);
+                i = (k + 1).min(n);
+                continue;
+            }
+            if chars.get(i + 2) == Some(&'\'') {
+                blank_keeping_newlines(&mut code, i + 1, i + 2);
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    (code, no_comments)
+}
+
+fn match_cfg_test_attr(code: &[char], start: usize) -> Option<usize> {
+    if code.get(start) != Some(&'#') {
+        return None;
+    }
+    let mut i = skip_ws(code, start + 1);
+    if code.get(i) != Some(&'[') {
+        return None;
+    }
+    i = skip_ws(code, i + 1);
+    if !starts_keyword_at(code, i, "cfg") {
+        return None;
+    }
+    i = skip_ws(code, i + 3);
+    if code.get(i) != Some(&'(') {
+        return None;
+    }
+    i = skip_ws(code, i + 1);
+    if !starts_keyword_at(code, i, "test") {
+        return None;
+    }
+    i = skip_ws(code, i + 4);
+    if code.get(i) != Some(&')') {
+        return None;
+    }
+    i = skip_ws(code, i + 1);
+    (code.get(i) == Some(&']')).then_some(i + 1)
+}
+
+fn cfg_test_item_end(code: &[char], after_attr: usize) -> usize {
+    let mut j = skip_ws(code, after_attr);
+    // Skip any further attributes attached to the same item (`#[allow(...)]`, etc.).
+    while j < code.len() && code[j] == '#' {
+        let next = skip_ws(code, j + 1);
+        if code.get(next) == Some(&'[') {
+            j = skip_ws(code, bracket_end(code, next));
+        } else {
+            break;
+        }
+    }
+    // Skip optional visibility (`pub` / `pub(...)`) to tell `use a::{b, c};` apart from blocks.
+    let mut head = j;
+    if starts_keyword_at(code, head, "pub") {
+        head += 3;
+        if code.get(head) == Some(&'(') {
+            let mut paren = 1usize;
+            head += 1;
+            while head < code.len() && paren > 0 {
+                match code[head] {
+                    '(' => paren += 1,
+                    ')' => paren -= 1,
+                    _ => {}
+                }
+                head += 1;
+            }
+        }
+        head = skip_ws(code, head);
+    }
+    let is_use_item = starts_keyword_at(code, head, "use");
+
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut k = j;
+    while k < code.len() {
+        match code[k] {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            ';' if paren_depth == 0 && bracket_depth == 0 => return k + 1,
+            '{' if paren_depth == 0 && bracket_depth == 0 => {
+                let end = block_end(code, k);
+                if is_use_item {
+                    k = end;
+                    continue;
+                }
+                let next = skip_ws(code, end);
+                if code.get(next) == Some(&';') {
+                    return next + 1;
+                }
+                if starts_keyword_at(code, next, "else") {
+                    k = next + 4;
+                    continue;
+                }
+                return end;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    code.len()
+}
+
+/// Remove comments and every single item/block annotated with `#[cfg(test)]`, keeping line numbers
+/// intact with blank lines so production code after an inline `#[cfg(test)]` is still scanned.
+fn production_part(text: &str) -> String {
+    let (code, mut out) = lex_comments_and_literals(text);
+    let mut i = 0;
+    while i < code.len() {
+        if let Some(after_attr) = match_cfg_test_attr(&code, i) {
+            let end = cfg_test_item_end(&code, after_attr);
+            blank_keeping_newlines(&mut out, i, end);
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    out.into_iter().collect()
 }
 
 fn code_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
@@ -71,18 +351,14 @@ fn occurrences(files: &[(String, String)], needle: &str, allowed: &[&str]) -> Ve
 #[test]
 fn the_only_restore_path_is_backup_restore_and_backup_check_restorable() {
     let files = production_sources(&source_root());
-    let staging = ["backup.rs", "private_fs.rs", "offsite/fetch.rs"];
     let mut violations = Vec::new();
-    for needle in ["Scratch::acquire", ".publish(", "copy_hashed("] {
-        violations.extend(occurrences(&files, needle, &staging));
-    }
-    // The inventory check has one implementation (the free function's call shape); the sanctioned
-    // route is `Snapshot::check_inventory`, which the packer and the restore call.
-    violations.extend(occurrences(&files, "check_inventory(&", &["backup.rs"]));
+    violations.extend(occurrences(&files, "Scratch::acquire", ACQUIRE_ALLOWED));
+    violations.extend(occurrences(&files, ".publish(", PUBLISH_ALLOWED));
+    violations.extend(occurrences(&files, "copy_hashed(", COPY_HASHED_ALLOWED));
+    violations.extend(occurrences(&files, "check_inventory(", INVENTORY_ALLOWED));
     // Only the command line and the owner's fetch may ask for a restore or the restore's checks.
-    let callers = ["backup.rs", "main.rs", "offsite/fetch.rs"];
     for needle in ["backup::restore", "backup::check_restorable", "check_restorable("] {
-        violations.extend(occurrences(&files, needle, &callers));
+        violations.extend(occurrences(&files, needle, RESTORE_CALLERS));
     }
     assert!(violations.is_empty(), "a second restore/verify path exists:\n{}", violations.join("\n"));
 }
@@ -90,8 +366,6 @@ fn the_only_restore_path_is_backup_restore_and_backup_check_restorable() {
 /// A planted second path is caught: the scan above is not vacuous.
 #[test]
 fn the_restore_scan_catches_a_planted_second_path() {
-    let staging = ["backup.rs", "private_fs.rs", "offsite/fetch.rs"];
-    let callers = ["backup.rs", "main.rs", "offsite/fetch.rs"];
     let planted = vec![(
         "offsite/other.rs".to_string(),
         "async fn verify(snapshot: &Path) -> anyhow::Result<()> {\n    \
@@ -99,17 +373,59 @@ fn the_restore_scan_catches_a_planted_second_path() {
          crate::backup::check_restorable(snapshot, &work)?;\n    Ok(())\n}\n"
             .to_string(),
     )];
-    let violations = occurrences(&planted, "Scratch::acquire", &staging);
+    let violations = occurrences(&planted, "Scratch::acquire", ACQUIRE_ALLOWED);
     assert_eq!(violations, vec!["offsite/other.rs:2: Scratch::acquire".to_string()]);
-    let violations = occurrences(&planted, "crate::backup::check_restorable", &callers);
+    let violations = occurrences(&planted, "crate::backup::check_restorable", RESTORE_CALLERS);
     assert_eq!(violations.len(), 1, "{violations:?}");
-    // The inventory check's implementation, planted outside its module.
-    let inventory = vec![("offsite/other.rs".to_string(), "check_inventory(&database, &mut blobs)?;\n".to_string())];
-    assert_eq!(occurrences(&inventory, "check_inventory(&", &["backup.rs"]).len(), 1);
+    // A planted direct publication inside offsite/fetch.rs must be caught: only backup.rs and
+    // private_fs.rs may call `.publish(`.
+    let fetch_publish = vec![("offsite/fetch.rs".to_string(), "scratch.publish(&target)?;\n".to_string())];
+    assert_eq!(
+        occurrences(&fetch_publish, ".publish(", PUBLISH_ALLOWED),
+        vec!["offsite/fetch.rs:1: .publish(".to_string()]
+    );
+    // Both the implementation form (`check_inventory(&...`) and the method form
+    // (`snapshot.check_inventory()`) planted outside their allow-list are caught.
+    let inventory = vec![(
+        "offsite/other.rs".to_string(),
+        "check_inventory(&database, &mut blobs)?;\nsnapshot.check_inventory()?;\n".to_string(),
+    )];
+    assert_eq!(occurrences(&inventory, "check_inventory(", INVENTORY_ALLOWED).len(), 2);
     // The same lines inside the allow-listed module are not a violation.
     let allowed = vec![("backup.rs".to_string(), planted[0].1.clone())];
-    assert!(occurrences(&allowed, "Scratch::acquire", &staging).is_empty());
-    assert!(occurrences(&allowed, "crate::backup::check_restorable", &callers).is_empty());
+    assert!(occurrences(&allowed, "Scratch::acquire", ACQUIRE_ALLOWED).is_empty());
+    assert!(occurrences(&allowed, "crate::backup::check_restorable", RESTORE_CALLERS).is_empty());
+}
+
+#[test]
+fn the_choke_point_scan_reads_production_code_after_inline_cfg_test() {
+    let source = concat!(
+        "#[cfg(test)]\n",
+        "use std::io::Read;\n",
+        "fn sneaky() { crate::backup::restore(a, b); let _ = \"blobs/\"; }\n",
+        "#[cfg(test)]\n",
+        "use std::io::{Seek, Write};\n",
+        "#[cfg(test)]\n",
+        "pub(crate) mod test_hooks {\n",
+        "    fn ignored() {\n",
+        "        let _ = '\\'';\n",
+        "        let _ = \"}\";\n",
+        "        crate::backup::restore(a, b);\n",
+        "    }\n",
+        "}\n",
+        "#[cfg(test)]\n",
+        "fn helper(x: [u8; 4]) {\n",
+        "    if x[0] == 0 { let _ = \"blobs/\"; } else { crate::backup::restore(a, b); }\n",
+        "}\n",
+        "// #[cfg(test)] comment must not disable scanning\n",
+        "fn also_sneaky() { crate::backup::restore(c, d); }\n",
+    );
+    let files = vec![("offsite/other.rs".to_string(), production_part(source))];
+    assert_eq!(
+        occurrences(&files, "backup::restore", RESTORE_CALLERS),
+        vec!["offsite/other.rs:3: backup::restore".to_string(), "offsite/other.rs:19: backup::restore".to_string(),]
+    );
+    assert_eq!(occurrences(&files, "\"blobs/", BLOBS_PREFIX_ALLOWED), vec!["offsite/other.rs:3: \"blobs/".to_string()]);
 }
 
 /// H4 (D-443 (a)): one function in `backup` says what a snapshot contains. The packer, the archive
@@ -125,9 +441,10 @@ fn the_snapshot_layout_is_written_down_in_one_module() {
     // The pool directory, and the file names. The export bundle has its own `manifest.json` and
     // `blobs/` directory (a different container), and `config` names the live database; neither is
     // a snapshot.
-    violations.extend(occurrences(&files, "\"blobs\"", &["backup.rs", "config.rs", "export_job.rs", "import.rs"]));
-    violations.extend(occurrences(&files, "\"manifest.json\"", &["backup.rs", "export_job.rs", "import.rs"]));
-    violations.extend(occurrences(&files, "\"chorus.db\"", &["backup.rs", "db.rs", "config.rs"]));
+    violations.extend(occurrences(&files, "\"blobs\"", BLOBS_EXACT_ALLOWED));
+    violations.extend(occurrences(&files, "\"blobs/", BLOBS_PREFIX_ALLOWED));
+    violations.extend(occurrences(&files, "\"manifest.json\"", MANIFEST_ALLOWED));
+    violations.extend(occurrences(&files, "\"chorus.db\"", DATABASE_ALLOWED));
     assert!(violations.is_empty(), "the snapshot layout is answered outside backup.rs:\n{}", violations.join("\n"));
 }
 
@@ -136,9 +453,11 @@ fn the_snapshot_layout_is_written_down_in_one_module() {
 fn the_layout_scan_catches_a_planted_copy_of_the_layout() {
     let planted = vec![(
         "offsite/other.rs".to_string(),
-        "let db = snapshot.join(\"chorus.db\");\nlet name = \"snapshot/chorus.db\";\n".to_string(),
+        "let db = snapshot.join(\"chorus.db\");\nlet name = \"snapshot/chorus.db\";\nlet blob = \"blobs/ab/cd/ef\";\n"
+            .to_string(),
     )];
-    assert_eq!(occurrences(&planted, "\"chorus.db\"", &["backup.rs", "db.rs", "config.rs"]).len(), 1);
+    assert_eq!(occurrences(&planted, "\"chorus.db\"", DATABASE_ALLOWED).len(), 1);
     assert_eq!(occurrences(&planted, "snapshot/chorus.db", &["backup.rs"]).len(), 1);
+    assert_eq!(occurrences(&planted, "\"blobs/", BLOBS_PREFIX_ALLOWED).len(), 1);
     assert!(occurrences(&planted, "\"chorus.db\"", &["offsite/other.rs"]).is_empty());
 }
