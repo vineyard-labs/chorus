@@ -90,7 +90,8 @@ fn server_id(database: &Path) -> String {
     let usable = !id.is_empty()
         && id.len() <= 64
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        && !id.starts_with('.');
+        && !id.starts_with('.')
+        && !id.starts_with('-');
     if usable { id } else { "server".into() }
 }
 
@@ -543,6 +544,7 @@ mod tests {
         std::fs::create_dir(&root.0).unwrap();
         for (index, (stored, expected)) in [
             (Some("a1b2-c3_d4.e5"), "a1b2-c3_d4.e5"),
+            (Some("-prod"), "server"),
             (Some("../../escape"), "server"),
             (Some("line\nbreak"), "server"),
             (Some(""), "server"),
