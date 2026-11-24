@@ -16,7 +16,7 @@ import { inputs, wellFormed, wellFormedDeep } from './boundary';
 import type { Inputs } from './boundary';
 import type { Bytes } from './bytes';
 import { canonicalBytes } from './json';
-import { jsonElements } from './elements';
+import { jsonArrayCopy, jsonElements } from './elements';
 import { parseOpenedJson, serdeJson, SERDE_DEPTH } from './opened-json';
 import { aesOpen, aesSeal, key32, nonce12, unwrapWith, wrapWith } from './crypto';
 import type { SealKey } from './keys';
@@ -79,7 +79,9 @@ function encodeKid(kid: Bytes): string {
  * core parses the envelope's JSON text first and refuses it there (laneB F6, Opus 1). The walk is
  * of the copy this function made, with each member's name checked as it is copied, so a Proxy that
  * answers differently on a second read cannot show the walk a well-formed string and the copy a
- * lone surrogate (laneB F7, Opus nit 3).
+ * lone surrogate (laneB F7, Opus nit 3). The wrap list and each pair in it are copied here too
+ * (`jsonArrayCopy`), so the walk below and the parser read one copy, never the caller's arrays twice
+ * (laneB F8, Neon 4).
  */
 function plainObject(value: unknown): Record<string, unknown> {
   // a value that is no object is refused for its shape, after the walk a string's own characters
@@ -104,6 +106,10 @@ function plainObject(value: unknown): Record<string, unknown> {
     if (!wellFormed(key)) throw new SealError('bad_input');
     out[key] = d.value;
   }
+  // the wrap list is the one member the walk and the parser both read: copy it and its pairs once,
+  // here, judging each string as it is copied, so `parseEnvelopeValue` never reads `o.w` or a pair
+  // again (laneB F8, Neon 4)
+  if (Array.isArray(out['w'])) out['w'] = jsonArrayCopy(out['w'], () => new SealError('bad_input'));
   if (!wellFormedDeep(out)) throw new SealError('bad_input');
   return out;
 }
@@ -186,9 +192,8 @@ function parseEnvelopeValue(value: unknown): ParsedEnvelope {
     const kidText: unknown = item[0];
     const wrapText: unknown = item[1];
     if (typeof kidText !== 'string' || typeof wrapText !== 'string') throw new SealError('bad_envelope');
-    // the pair's strings are judged as they are copied: the list is the one member read live, and a
-    // lying Proxy must not turn a lone surrogate into a length or alphabet code (laneB F7, nit 3)
-    if (!wellFormed(kidText) || !wellFormed(wrapText)) throw new SealError('bad_input');
+    // the pair's strings were judged as `plainObject` copied them: nothing here reads the caller's
+    // pair, whose second answer could turn a lone surrogate into a length or alphabet code
     const kid = unb64Len(kidText, KID_LEN);
     // sorted by the kid's text, strictly: a duplicate or an unsorted list is refused
     if (prev !== null && prev >= kidText) throw new SealError('bad_envelope');

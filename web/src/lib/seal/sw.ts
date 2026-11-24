@@ -12,7 +12,7 @@
 
 import { Inputs, isCryptoKey, utf8Length, wellFormed, wellFormedDeep } from './boundary';
 import { clearBytes } from './bytes';
-import { jsonElements } from './elements';
+import { jsonArrayCopy, jsonElements } from './elements';
 import { isReadKey } from './keyring-read';
 import { LONE_SURROGATE, parseOpenedJson, serdeJson, SERDE_DEPTH } from './opened-json';
 
@@ -266,7 +266,8 @@ export type SwEnvelope =
  * core's JSON parser answers before it reads a field (laneB F6, Opus 1). The walk is of the copy this
  * function made, with each member's name checked as it is copied, so a Proxy that answers
  * differently on a second read cannot show the walk one string and the copy another (laneB F7, Opus
- * nit 3).
+ * nit 3). The wrap list and each pair in it are copied here too (`jsonArrayCopy`), so the walk below
+ * and the parser read one copy, never the caller's arrays twice (laneB F8, Neon 4).
  */
 function plainObject(value: unknown): Record<string, unknown> {
   // a value that is no object is refused for its shape, after the walk a string's own characters
@@ -289,6 +290,10 @@ function plainObject(value: unknown): Record<string, unknown> {
     if (!wellFormed(key)) throw new SwError('bad_input');
     out[key] = d.value;
   }
+  // the wrap list is the one member the walk and the parser both read: copy it and its pairs once,
+  // here, judging each string as it is copied, so `parseEnvelopeValue` never reads `o.w` or a pair
+  // again (laneB F8, Neon 4)
+  if (Array.isArray(out['w'])) out['w'] = jsonArrayCopy(out['w'], () => new SwError('bad_input'));
   if (!wellFormedDeep(out)) throw new SwError('bad_input');
   return out;
 }
@@ -365,9 +370,8 @@ function parseEnvelopeValue(value: unknown): SwEnvelope {
     const kidText: unknown = item[0];
     const wrapText: unknown = item[1];
     if (typeof kidText !== 'string' || typeof wrapText !== 'string') throw new SwError('bad_envelope');
-    // the pair's strings are judged as they are copied: the list is the one member read live, and a
-    // lying Proxy must not turn a lone surrogate into a length or alphabet code (laneB F7, nit 3)
-    if (!wellFormed(kidText) || !wellFormed(wrapText)) throw new SwError('bad_input');
+    // the pair's strings were judged as `plainObject` copied them: nothing here reads the caller's
+    // pair, whose second answer could turn a lone surrogate into a length or alphabet code
     unb64urlLen(kidText, KID_LEN); // checked for its length and alphabet; the text is what is kept
     if (prev !== null && prev >= kidText) throw new SwError('bad_envelope');
     prev = kidText;

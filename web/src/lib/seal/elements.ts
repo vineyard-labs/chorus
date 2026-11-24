@@ -1,6 +1,8 @@
 // A JSON array as `JSON.stringify` and core see it: shared by the page's and the worker's envelope
 // parsers, so keep it free of the app and of wasm.
 
+import { wellFormed } from './boundary';
+
 /**
  * The elements of an array, each own indexed data element read once, or `undefined` for anything
  * else: a value that is not an array, a hole, or an element behind an accessor. Iteration is not
@@ -17,4 +19,41 @@ export function jsonElements(value: unknown): unknown[] | undefined {
     out.push(d.value);
   }
   return out;
+}
+
+/**
+ * A JSON array and the arrays it holds (the envelope's wrap list and each wrap pair), copied once:
+ * the reader walks the copy twice — `wellFormedDeep` first, then `jsonElements` — and never reads
+ * the caller's array or pair a second time, so a Proxy cannot answer the walk with a valid pair and
+ * the parser with a lone surrogate (laneB F8, Neon 4).
+ *
+ * One level of nesting is copied: a pair is the last array the envelope reader asks `jsonElements`
+ * for, and anything deeper is no string, so the reader refuses it without reading it. A hole or an
+ * accessor becomes `undefined`, which the reader refuses exactly as it refused the hole. Every
+ * string is judged with `wellFormed` as it is copied; a lone surrogate throws `badInput()`.
+ */
+export function jsonArrayCopy(value: unknown, badInput: () => Error): unknown[] {
+  return copyLevel(value as unknown[], 1, badInput);
+}
+
+function copyLevel(value: unknown[], depth: number, badInput: () => Error): unknown[] {
+  const n = value.length;
+  const out: unknown[] = [];
+  for (let i = 0; i < n; i++) {
+    const d = Object.getOwnPropertyDescriptor(value, i);
+    if (!d || !('value' in d)) {
+      out.push(undefined);
+      continue;
+    }
+    out.push(copied(d.value, depth, badInput));
+  }
+  return out;
+}
+
+function copied(value: unknown, depth: number, badInput: () => Error): unknown {
+  if (typeof value === 'string') {
+    if (!wellFormed(value)) throw badInput();
+    return value;
+  }
+  return depth > 0 && Array.isArray(value) ? copyLevel(value, depth - 1, badInput) : value;
 }

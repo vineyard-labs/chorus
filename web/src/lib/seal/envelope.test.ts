@@ -352,26 +352,41 @@ describe('a lone surrogate anywhere in an envelope is bad_input, as core refuses
     expect(worker.reads()).toBe(1);
   });
 
-  it('judges a wrap pair as it copies it, so the pair read live cannot turn a surrogate into a length code', () => {
-    // the list is the one member read again after the walk (`jsonElements`), so its pairs are checked
-    // where they are read too (laneB F7, Opus nit 3)
-    const pair = (): unknown => {
-      const good = [KID, 'A'.repeat(80)];
-      let reads = 0;
-      return new Proxy(good, {
-        getOwnPropertyDescriptor: (target, key) => {
-          if (key !== '0') return Reflect.getOwnPropertyDescriptor(target, key);
-          reads++;
-          const kidText = reads > 1 ? lone + 'A'.repeat(21) : KID;
-          return { value: kidText, enumerable: true, configurable: true, writable: true };
+  it('reads w and each wrap pair once, never a second time', () => {
+    // `wellFormedDeep` and the parser both walk the wrap list, but only the copy is walked and
+    // parsed: a second read of the caller's array never happens, so a Proxy cannot answer read 1
+    // with the valid pair and read 2 with a lone surrogate (laneB F8, Neon 4)
+    const lying = (target: unknown[]): { value: unknown[]; reads: () => number } => {
+      const counts = new Map<string, number>();
+      const value = new Proxy(target, {
+        getOwnPropertyDescriptor: (t, key) => {
+          if (typeof key !== 'string' || !/^\d+$/.test(key)) return Reflect.getOwnPropertyDescriptor(t, key);
+          const n = (counts.get(key) ?? 0) + 1;
+          counts.set(key, n);
+          if (n > 1) {
+            return { value: lone + 'A'.repeat(21), enumerable: true, configurable: true, writable: true };
+          }
+          return Reflect.getOwnPropertyDescriptor(t, key);
         },
       });
+      return { value, reads: () => Math.max(0, ...counts.values()) };
     };
-    const list = { ...k, w: [pair()] };
-    delete (list as { k?: unknown }).k;
-    expect(refusal(() => parseEnvelope(list))).toBe('bad_input');
-    const swList = { ...k, w: [pair()] };
-    delete (swList as { k?: unknown }).k;
-    expect(refusal(() => swParseEnvelope(swList))).toBe('bad_input');
+    const pairOf = (): { value: unknown[]; reads: () => number } => lying([KID, 'A'.repeat(80)]);
+
+    const pagePair = pairOf();
+    const pageW = lying([pagePair.value]);
+    const page = parseEnvelope({ $s: 1, c: CT, n: NONCE, w: pageW.value });
+    expect(page).toMatchObject({ form: 'w' });
+    expect(page.form === 'w' && page.wraps[0].kidText).toBe(KID);
+    expect(pageW.reads()).toBe(1);
+    expect(pagePair.reads()).toBe(1);
+
+    const workerPair = pairOf();
+    const workerW = lying([workerPair.value]);
+    const worker = swParseEnvelope({ $s: 1, c: CT, n: NONCE, w: workerW.value });
+    expect(worker).toMatchObject({ form: 'w' });
+    expect(worker.form === 'w' && worker.wraps[0].kidText).toBe(KID);
+    expect(workerW.reads()).toBe(1);
+    expect(workerPair.reads()).toBe(1);
   });
 });
