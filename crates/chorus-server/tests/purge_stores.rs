@@ -1255,6 +1255,30 @@ fn a_scrub_restores_temp_store_even_when_the_previous_directory_is_gone() {
     assert_eq!(after, before, "the scrub left temp_store = FILE on the connection");
 }
 
+/// Finding 11 (round 3): `create` used to copy every blob of a stale copy into the shared pool
+/// before noticing the purge, and nothing ever cleaned an unreferenced pool file up. The overlap is
+/// checked right after `VACUUM INTO` now, so no blob of a purged copy is copied at all.
+#[test]
+fn a_backup_that_straddles_a_purge_copies_no_blob_of_it() {
+    let w = world();
+    let body: &[u8] = b"zqxmblob the attached bytes";
+    let hash = format!("{:x}", Sha256::digest(body));
+    let pool = w.scratch().join("straddle-pool");
+    let hook_hash = hash.clone();
+    // the purge, as it looks to a backup: the blob row goes and the generation moves, at exactly the
+    // moment the database copy has been taken and no blob has been copied yet
+    backup::after_db_copy(Some(Box::new(move |live: &Path| {
+        let c = Connection::open(live).unwrap();
+        c.execute("DELETE FROM blob WHERE hash = ?1", [&hook_hash]).unwrap();
+        db::set_meta(&c, "purge_generation", "1").unwrap();
+    })));
+    let snapshot = backup::create(&w.cfg, Some(&pool)).unwrap();
+    backup::after_db_copy(None);
+    assert!(snapshot.is_dir(), "a fresh copy is published");
+    let leaked = pool.join("blobs").join(&hash[..2]).join(&hash[2..4]).join(&hash);
+    assert!(!leaked.exists(), "the stale copy's blob was left in the shared pool: {}", leaked.display());
+}
+
 // ─── finding 7: no snapshot of what a purge is asked to erase ────────────────────────────────
 #[test]
 fn the_purge_cli_never_snapshots_what_it_is_asked_to_erase() {

@@ -104,32 +104,57 @@ fn copy_blobs(cfg: &Config, root: &Path, database: &Path) -> anyhow::Result<Vec<
 
 /// The purge counter (`server_meta.purge_generation`): a purge increments it inside its transaction,
 /// so a copy holding a lower value was taken before that purge committed (D-461's sibling rule for
-/// backups: M1, round 2).
-fn generation(conn: &Connection) -> i64 {
-    db::meta(conn, "purge_generation").ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(0)
+/// backups: M1, round 2). A database error propagates rather than reading as `0`, which would make a
+/// stale copy look current (round 3 finding 11).
+fn generation(conn: &Connection) -> anyhow::Result<i64> {
+    Ok(db::meta(conn, "purge_generation")?.and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
 /// Is `copy` (a database copy) as new as `live`? False when a purge committed while the copy was
 /// being made, so the copy may hold rows the purge erased: it must not be published (M1).
 pub fn copy_is_current(copy: &Path, live: &Connection) -> anyhow::Result<bool> {
     let copied = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    Ok(generation(&copied) == generation(live))
+    Ok(generation(&copied)? == generation(live)?)
+}
+
+thread_local! {
+    /// Tests only (`tests/purge_stores.rs` is an integration test, so this is in every build): what
+    /// to do after `VACUUM INTO` and before any blob is copied, to stand in for a purge committing
+    /// exactly there. Unarmed it does nothing.
+    static AFTER_DB_COPY: std::cell::RefCell<Option<Box<dyn Fn(&Path)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Arm (or disarm with `None`) what [`take`] runs after the database copy and before it copies any
+/// blob (round 3 finding 11's test).
+#[doc(hidden)]
+pub fn after_db_copy(f: Option<Box<dyn Fn(&Path)>>) {
+    AFTER_DB_COPY.with(|c| *c.borrow_mut() = f);
 }
 
 /// Create one self-describing snapshot directory inside `to` (or configured `backup.dir`).
-/// The DB copy is made through SQLite's online backup API; blobs are copied by content hash. A
-/// snapshot a purge overlapped is discarded and taken once more (M1).
+/// The DB copy is a `VACUUM INTO`; blobs are copied by content hash. A snapshot a purge overlapped
+/// is discarded and taken once more (M1). The overlap is checked right after the database copy -
+/// before a single blob is copied into the shared pool - and again after the blobs (round 3
+/// finding 11).
 pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
     ensure!(cfg.db_path().is_file(), "database does not exist: {}", cfg.db_path().display());
     let root = to.map(Path::to_path_buf).unwrap_or_else(|| cfg.backup_dir());
     fs::create_dir_all(&root)?;
     for attempt in 0..2 {
-        let snapshot = take(cfg, &root)?;
+        let Some(snapshot) = take(cfg, &root)? else {
+            // a purge committed while the copy was made: nothing of it was copied to the pool and
+            // nothing was published; take it again once.
+            if attempt == 0 {
+                tracing::warn!("a purge committed while the backup was taken; taking the snapshot again");
+            }
+            continue;
+        };
         let live = db::open(&cfg.db_path())?;
         if copy_is_current(&snapshot.join("chorus.db"), &live)? {
             return Ok(snapshot);
         }
-        // a purge committed while the copy was taken: the snapshot predates it and kept what it
+        // a purge committed while the blobs were copied: the snapshot predates it and kept what it
         // erased. Nothing of it is published; take it again once.
         safe_remove_snapshot(&root, &snapshot)?;
         if attempt == 0 {
@@ -139,11 +164,11 @@ pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
     anyhow::bail!("a purge kept committing while the backup was taken; no snapshot was kept")
 }
 
-fn take(cfg: &Config, root: &Path) -> anyhow::Result<PathBuf> {
+fn take(cfg: &Config, root: &Path) -> anyhow::Result<Option<PathBuf>> {
     let (stamp, _) = local_stamp()?;
     let snapshot = root.join(format!("chorus-{stamp}-{:08x}", rand::random::<u32>()));
     fs::create_dir(&snapshot)?;
-    let result = (|| -> anyhow::Result<()> {
+    let result = (|| -> anyhow::Result<bool> {
         // what a backup takes is what data_locations says it takes, in its order (the database
         // first: the files to copy are the ones its copy names)
         let database = snapshot.join("chorus.db");
@@ -154,6 +179,17 @@ fn take(cfg: &Config, root: &Path) -> anyhow::Result<PathBuf> {
                 InBackup::Database => {
                     let source = db::open(&cfg.db_path())?;
                     db::backup_to(&source, &database)?;
+                    AFTER_DB_COPY.with(|c| {
+                        if let Some(f) = c.borrow().as_ref() {
+                            f(&cfg.db_path());
+                        }
+                    });
+                    // A purge that committed while VACUUM INTO took its snapshot makes this copy
+                    // stale: discard it before copying a single blob into the shared pool, which
+                    // nothing would ever clean up (round 3 finding 11).
+                    if !copy_is_current(&database, &source)? {
+                        return Ok(false);
+                    }
                     database_sha256 = digest(&database)?.0;
                 }
                 InBackup::Blobs => blobs = copy_blobs(cfg, root, &database)?,
@@ -164,13 +200,19 @@ fn take(cfg: &Config, root: &Path) -> anyhow::Result<PathBuf> {
         let mut file = File::create(snapshot.join("manifest.json"))?;
         file.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
         file.sync_all()?;
-        Ok(())
+        Ok(true)
     })();
-    if let Err(error) = result {
-        safe_remove_snapshot(root, &snapshot)?;
-        return Err(error);
+    match result {
+        Ok(true) => Ok(Some(snapshot)),
+        Ok(false) => {
+            safe_remove_snapshot(root, &snapshot)?;
+            Ok(None)
+        }
+        Err(error) => {
+            safe_remove_snapshot(root, &snapshot)?;
+            Err(error)
+        }
     }
-    Ok(snapshot)
 }
 
 fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
