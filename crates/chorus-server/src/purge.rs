@@ -179,9 +179,17 @@ pub struct Pending {
     pub account: Option<String>,
     /// every stored file whose bytes the purge must re-check before it may keep them
     pub blobs: Vec<String>,
-    /// the part and destination files of the target's unfinished uploads, as
+    /// The part and destination files of the target's unfinished uploads, as
     /// `blob_cleanup` records them: (hash, account, file name)
     pub uploads: Vec<(String, String, String)>,
+    /// The stored files the file phase has deleted so far, for the audit line: persisted with the
+    /// phase's progress, so a retry does not delete them again or forget them (round 3 finding 4).
+    #[serde(default)]
+    pub deleted: Vec<String>,
+    /// The export bundles and CLI exports are already gone (D-458): `authors` stays, because the
+    /// file phases still ask it who is going (round 3 finding 4).
+    #[serde(default)]
+    pub exports_done: bool,
 }
 
 thread_local! {
@@ -198,8 +206,10 @@ pub fn crashes_after(n: usize) {
     CRASH_AFTER_STEP.with(|c| c.set(n));
 }
 
-/// Every step a test can stop after (1: the commit, then one per stage of [`finish_pending`]).
-pub const CRASH_STEPS: &[usize] = &[1, 2, 3, 4, 5, 6];
+/// Every step a test can stop after (1: the commit, then one per stage of [`finish_pending`]). There
+/// is no step 6: the last durable thing is the scrub, whose own key is retried, so the pending key
+/// is gone by then (round 3 finding 4).
+pub const CRASH_STEPS: &[usize] = &[1, 2, 3, 4, 5];
 
 fn step(n: usize) -> anyhow::Result<()> {
     let armed = CRASH_AFTER_STEP.with(std::cell::Cell::get);
@@ -319,6 +329,8 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
                     })
                 })
                 .collect(),
+            deleted: Vec::new(),
+            exports_done: false,
         };
         crate::db::set_meta(&tx, PENDING, &serde_json::to_string(&pending)?)?;
         crate::db::set_meta(&tx, SCRUB, "1")?;
@@ -332,7 +344,7 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
     };
     step(1)?;
     // and now what the commit could not hold: files, the audit line and the scrub (D-462)
-    finish_recorded(cfg, conn, &pending, &mut Vec::new())?;
+    finish_recorded(cfg, conn, &pending)?;
     Ok(ids)
 }
 
@@ -346,21 +358,30 @@ pub fn finish_pending(cfg: &Config, conn: &Connection) -> anyhow::Result<Option<
         ops = pending.ids.len(),
         "finishing a purge that an earlier run could not complete"
     );
-    finish_recorded(cfg, conn, &pending, &mut Vec::new())?;
+    finish_recorded(cfg, conn, &pending)?;
     Ok(Some(pending))
+}
+
+/// Write the pending record after a phase, so a retry starts from what is left (round 3 finding 4).
+fn save_pending(conn: &Connection, pending: &Pending) -> anyhow::Result<()> {
+    crate::db::set_meta(conn, PENDING, &serde_json::to_string(pending)?)
 }
 
 /// [`finish_pending`]'s steps for one recorded purge, in the order a crash shrinks:
 /// (1) the export bundles and CLI exports of the authors (D-458), (2) the target's upload part
-/// files, (3) the stored files nothing needs any more, (4) the audit line, (5) the scrub, (6) the
-/// key.
-fn finish_recorded(
-    cfg: &Config,
-    conn: &Connection,
-    pending: &Pending,
-    deleted: &mut Vec<String>,
-) -> anyhow::Result<()> {
-    data_locations::erase_files(cfg, conn, &pending.authors)?;
+/// files, (3) the stored files nothing needs any more, (4) the audit line, (5) the scrub.
+///
+/// Each finished phase is cleared from [`PENDING`] before the next one starts, and the key is
+/// deleted before the scrub: a retried step must never run again against files that arrived after
+/// the purge (a survivor's new upload of the same bytes, a new CLI export), and `purge_scrub` is
+/// its own durable key that [`finish_if_pending`] retries (round 3 finding 4).
+fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyhow::Result<()> {
+    let mut pending = recorded.clone();
+    if !pending.exports_done {
+        data_locations::erase_files(cfg, conn, &pending.authors)?;
+        pending.exports_done = true;
+        save_pending(conn, &pending)?;
+    }
     step(2)?;
     // The file phase removes and re-checks stored files, so it runs under the exclusive
     // upload/purge lock (round 5, Astra #4/#5) for every target kind: no upload can start, write
@@ -387,7 +408,7 @@ fn finish_recorded(
             // the shared destination is a stored file: the one "who still needs these bytes" rule
             // decides, never this loop (D-456)
             if drop_unused_blob(cfg, conn, hash, &pending.authors, &mut named)? {
-                deleted.push(hash.clone());
+                pending.deleted.push(hash.clone());
             }
             crate::blobs::cleanup_done(conn, hash, account, &file)?;
             continue;
@@ -404,25 +425,36 @@ fn finish_recorded(
             ),
         }
     }
+    if !pending.uploads.is_empty() {
+        pending.uploads.clear();
+        save_pending(conn, &pending)?;
+    }
     step(3)?;
     for h in &pending.blobs {
         if drop_unused_blob(cfg, conn, h, &pending.authors, &mut named)? {
-            deleted.push(h.clone());
+            pending.deleted.push(h.clone());
         }
+    }
+    if !pending.blobs.is_empty() {
+        pending.blobs.clear();
+        save_pending(conn, &pending)?;
     }
     step(4)?;
     drop(file_guard);
-    log_once(cfg, pending, deleted)?;
+    log_once(cfg, &pending)?;
     step(5)?;
-    scrub(cfg, conn)?;
-    step(6)?;
+    // The key goes before the scrub: `purge_scrub` is its own durable key, so a scrub that fails
+    // (or a crash in it) is retried by `finish_if_pending` - and the file phases, already cleared
+    // from what is left to do, can never replay over a survivor's new upload or export (round 3
+    // finding 4).
     conn.execute("DELETE FROM server_meta WHERE key = ?1", [PENDING])?;
+    scrub(cfg, conn)?;
     Ok(())
 }
 
 /// Append this purge's audit line unless it is already there. The line's run id is what makes the
 /// write idempotent: a crash between the append and the key's removal must not write it twice.
-fn log_once(cfg: &Config, pending: &Pending, deleted: &[String]) -> anyhow::Result<()> {
+fn log_once(cfg: &Config, pending: &Pending) -> anyhow::Result<()> {
     let path = cfg.server.data_dir.join("purge.log");
     if let Ok(text) = std::fs::read_to_string(&path)
         && text.lines().any(|l| l.contains(&format!("\"run\":\"{}\"", pending.run)))
@@ -431,7 +463,7 @@ fn log_once(cfg: &Config, pending: &Pending, deleted: &[String]) -> anyhow::Resu
     }
     let line = json!({
         "run": pending.run, "at": pending.at, "asked": pending.asked, "ops": pending.ids,
-        "blobs_deleted": deleted,
+        "blobs_deleted": pending.deleted,
     });
     let mut log = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
     writeln!(log, "{line}")?;

@@ -749,6 +749,44 @@ fn a_purge_cut_short_after_its_commit_is_finished_later() {
     }
 }
 
+/// Finding 4 (round 3): a purge whose after-commit work stopped (a crash on the same boundary a
+/// failed scrub leaves) must not replay its file phases over what arrived after the purge: a
+/// survivor's new upload of the same bytes and a new CLI export both stay (D-462, round 3 finding 4).
+#[test]
+fn a_failed_scrub_does_not_replay_blob_deletion_onto_a_new_upload() {
+    let mut w = world();
+    let body: &[u8] = b"zqxmblob the attached bytes";
+    let hash = format!("{:x}", Sha256::digest(body));
+    // the file phase is done and the transaction committed; the step after the blobs is where a
+    // failed scrub leaves the work - the durable key still says there is work to finish
+    purge::crashes_after(4);
+    let err = purge::run(&w.cfg, &mut w.c, &purge::Target::Message(M.into()), "cut short").unwrap_err();
+    assert!(err.to_string().contains("stopped after step"), "{err}");
+    assert!(purge::pending(&w.c).unwrap(), "the committed purge left no record of its work");
+    let old_file = w.cfg.blob_dir().join(&hash[..2]).join(&hash[2..4]).join(&hash);
+    assert!(!old_file.exists(), "the purge's own file phase deleted the attachment");
+
+    // A is a survivor of a message purge and re-uploads the same bytes (an acknowledged 201) before
+    // its op arrives; a CLI export of A is made too
+    fs::create_dir_all(old_file.parent().unwrap()).unwrap();
+    fs::write(&old_file, body).unwrap();
+    exec(
+        &w.c,
+        "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete) VALUES (?1,?2,'image/png',0,?3,?2,1)",
+        params![hash, body.len() as i64, A],
+    );
+    let fresh = export_job::dir(&w.cfg).join(format!("{A}-{}-0000beef", NOW + 1));
+    fs::create_dir_all(&fresh).unwrap();
+    fs::write(fresh.join("ops.jsonl"), b"zqxafresh").unwrap();
+
+    purge::finish_pending(&w.cfg, &w.c).unwrap();
+    let rows: i64 = w.c.query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+    assert_eq!(rows, 1, "the retried purge deleted the survivor's new upload row");
+    assert!(old_file.exists(), "the retried purge deleted the survivor's new file");
+    assert!(fresh.exists(), "the retried purge deleted the new CLI export");
+    assert!(!purge::pending(&w.c).unwrap(), "the work really finished");
+}
+
 /// The CLI finds a purge an earlier run could not finish, even when the target is gone by now: it
 /// finishes it instead of saying there is nothing to purge.
 #[test]
