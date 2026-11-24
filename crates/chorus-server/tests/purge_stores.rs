@@ -1060,6 +1060,108 @@ fn backup_restore_and_rebuild_keep_structured_tombstones_unprojected() {
     assert_eq!(still, 2);
 }
 
+// ─── finding 6 (round 3): an Op purge reaches member state, notifications and avatars ─────────
+
+/// Finding 6: a member's state note (`pref.set` `member_status:`) is snapshotted into followers'
+/// front views; no front-facing kind names `pref`, so an Op purge left it there.
+#[test]
+fn an_op_purge_of_a_member_status_note_clears_followers_views_and_switches() {
+    let mut w = world();
+    let key = format!("member_status:{KAI2}");
+    let status = w.push(
+        A,
+        "pref.set",
+        &format!("account:{A}"),
+        KAI2,
+        json!({"key": key, "value": {"tags": ["zqxstatustag"], "note": "zqxstatusnote", "at": NOW,
+                                      "audience": {"mode": "followers"}}}),
+    );
+    // what the notifier had already snapshotted for B (follower_front_view.entries and a switch)
+    exec(
+        &w.c,
+        "INSERT INTO follower_front_view(follower_account_id,target_account_id,front_id,front_name,entries,displayed_since,revealed_at)
+         VALUES (?1,?2,'f2','zqxafront','[{\"name\":\"zqxomember\",\"state\":{\"note\":\"zqxstatusnote\"}}]',0,0)",
+        params![B, A],
+    );
+    exec(
+        &w.c,
+        "INSERT INTO notification(id,recipient_account_id,kind,source_op_id,payload,created_at,due_at,delivered_at)
+         VALUES (?1,?2,'switch',NULL,?3,0,0,0)",
+        params![new_id(NOW as u64, [230; 10]), B, json!({"target_account_id": A, "states": {KAI2: "zqxstatusnote"}}).to_string()],
+    );
+    assert!(!rows_with(&w.c, "zqxstatusnote").is_empty(), "the world seeds the snapshot");
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Op(status.id.clone()), "test").unwrap();
+    let left = rows_with(&w.c, "zqxstatusnote");
+    assert!(left.is_empty(), "a purged member state note is still in {left:?}");
+}
+
+/// Finding 6: purging a member's `member.create` left its name in `post`/`alert_request` rows and
+/// in a chat notification's `sender` snapshot (only switches were matched).
+#[test]
+fn an_op_purge_of_a_member_clears_alert_and_chat_notifications_naming_it() {
+    let mut w = world();
+    let note = |c: &Connection, n: u8, kind: &str, payload: Value| {
+        exec(
+            c,
+            "INSERT INTO notification(id,recipient_account_id,kind,source_op_id,payload,created_at,due_at,delivered_at)
+             VALUES (?1,?2,?3,NULL,?4,0,0,0)",
+            params![new_id(NOW as u64, [240 + n; 10]), B, kind, payload.to_string()],
+        );
+    };
+    note(
+        &w.c,
+        1,
+        "alert_request",
+        json!({"t": "alert", "kind": "alert_request", "title": "B asked", "text": "zqxalertnote",
+               "member_id": KAI2, "account_id": B}),
+    );
+    note(
+        &w.c,
+        2,
+        "message",
+        json!({"t": "message", "kind": "mention", "title": "zqxchatnote", "text": "hi",
+               "channel_id": GENERAL, "message_id": M, "sender": {"name": "zqxomember"}}),
+    );
+    note(
+        &w.c,
+        3,
+        "post",
+        json!({"t": "post", "kind": "post", "title": "zqxpostnote", "text": "hi",
+               "post_id": P, "account_id": A, "member_id": KAI2}),
+    );
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Op(w.member_op.clone()), "test").unwrap();
+    for marker in ["zqxalertnote", "zqxchatnote", "zqxpostnote"] {
+        let left = rows_with(&w.c, marker);
+        assert!(left.is_empty(), "a notification naming the purged member is still in {left:?}");
+    }
+    // and not just the marker: the member's name is gone from every notification row
+    let named: i64 =
+        w.c.query_row("SELECT count(*) FROM notification WHERE instr(payload, 'zqxomember') > 0", [], |r| r.get(0)).unwrap();
+    assert_eq!(named, 0, "a purged member's name survives in a notification");
+}
+
+/// Finding 6: `blobs_of` looked at `blob_hash`/`thumb_blob_hash` only, so purging an op that set an
+/// avatar left the file and its row (and every later backup held them).
+#[test]
+fn an_op_purge_of_a_member_avatar_queues_and_deletes_the_unused_blob() {
+    let mut w = world();
+    let body = b"zqxavatarbytes";
+    let hash = format!("{:x}", Sha256::digest(body));
+    let file = w.cfg.blob_dir().join(&hash[..2]).join(&hash[2..4]).join(&hash);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, body).unwrap();
+    exec(
+        &w.c,
+        "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete) VALUES (?1,?2,'image/png',0,?3,?2,1)",
+        params![hash, body.len() as i64, A],
+    );
+    let avatar = w.push(A, "member.set", &format!("account:{A}"), KAI, json!({"avatar_blob": hash}));
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Op(avatar.id.clone()), "test").unwrap();
+    let rows: i64 = w.c.query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+    assert_eq!(rows, 0, "the purged avatar's blob row stays");
+    assert!(!file.exists(), "the purged avatar's file stays");
+}
+
 // ─── finding 7: no snapshot of what a purge is asked to erase ────────────────────────────────
 #[test]
 fn the_purge_cli_never_snapshots_what_it_is_asked_to_erase() {

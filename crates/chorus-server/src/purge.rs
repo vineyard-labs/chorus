@@ -68,15 +68,17 @@ pub fn ops_for(conn: &Connection, target: &Target) -> anyhow::Result<Vec<String>
     Ok(st.query_map(params![id], |r| r.get(0))?.collect::<Result<_, _>>()?)
 }
 
-/// Blob hashes named by these ops (attachments' files and thumbnails), read before the rewrite.
+/// Blob hashes named by these ops (attachments' files and thumbnails, avatars and banners: every
+/// `ingest::BLOB_KEYS` field a payload may name), read before the rewrite. The one list, so a new
+/// blob-carrying field cannot be forgotten (round 3 finding 6).
 fn blobs_of(conn: &Connection, ids: &[String]) -> anyhow::Result<BTreeSet<String>> {
     let mut out = BTreeSet::new();
     let mut st = conn.prepare("SELECT payload FROM op WHERE id = ?1")?;
     for id in ids {
         let payload: String = st.query_row([id], |r| r.get(0))?;
         let v: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
-        for key in ["blob_hash", "thumb_blob_hash"] {
-            if let Some(h) = v.get(key).and_then(Value::as_str) {
+        for key in crate::ingest::BLOB_KEYS {
+            if let Some(h) = v.get(*key).and_then(Value::as_str) {
                 out.insert(h.to_string());
             }
         }

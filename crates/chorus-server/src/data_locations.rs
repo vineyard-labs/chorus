@@ -157,7 +157,9 @@ pub const TABLES: &[Table] = &[
         // purged op or what it created (chat and handover text, poll questions, post text), and
         // for an account also rows sent to it or naming it (switches, post alerts). Other
         // recipients' rows included (D-457). A purged member, state or front op also takes the
-        // author's switch rows, whose payload snapshot the names and states (D-461).
+        // author's switch rows, whose payload snapshot the names and states (D-461); a purged
+        // member's id and name go from every row that names them, including a chat notification's
+        // `sender` (round 3 finding 6).
         erase: Erase::Rules(&[Rule {
             targets: EVERY,
             sql: "DELETE FROM notification WHERE recipient_account_id = ?1
@@ -169,6 +171,9 @@ pub const TABLES: &[Table] = &[
                          json_extract(payload, '$.message_id') IN (SELECT id FROM temp.purge_entity)
                       OR json_extract(payload, '$.post_id') IN (SELECT id FROM temp.purge_entity)
                       OR json_extract(payload, '$.switch_id') IN (SELECT id FROM temp.purge_op)
+                      OR json_extract(payload, '$.member_id') IN (SELECT id FROM temp.purge_member)
+                      OR json_extract(payload, '$.sender.id') IN (SELECT id FROM temp.purge_member)
+                      OR json_extract(payload, '$.sender.name') IN (SELECT name FROM temp.purge_member_name)
                       OR json_extract(payload, '$.account_id') = ?1
                       OR json_extract(payload, '$.target_account_id') = ?1))",
         }]),
@@ -845,8 +850,10 @@ pub fn select(conn: &Connection, ids: &[String], account: Option<&str>) -> anyho
          CREATE TEMP TABLE IF NOT EXISTS purge_entity(id TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS purge_author(id TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS purge_front_author(id TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS purge_member(id TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS purge_member_name(name TEXT PRIMARY KEY);
          DELETE FROM temp.purge_op; DELETE FROM temp.purge_entity; DELETE FROM temp.purge_author;
-         DELETE FROM temp.purge_front_author;",
+         DELETE FROM temp.purge_front_author; DELETE FROM temp.purge_member; DELETE FROM temp.purge_member_name;",
     )?;
     {
         let mut st = conn.prepare("INSERT OR IGNORE INTO temp.purge_op(id) VALUES (?1)")?;
@@ -895,6 +902,36 @@ pub fn select(conn: &Connection, ids: &[String], account: Option<&str>) -> anyho
             put.execute([a])?;
         }
     }
+    // A member's state note (D-138) is snapshotted into followers' front views and switch
+    // notifications, and no front-facing kind names `pref`: the note's author counts as a front
+    // author too (round 3 finding 6).
+    conn.execute(
+        "INSERT OR IGNORE INTO temp.purge_front_author(id) SELECT account_id FROM op
+          WHERE id IN (SELECT id FROM temp.purge_op) AND account_id IS NOT NULL AND kind = 'pref.set'
+            AND json_valid(payload) AND json_extract(payload, '$.key') LIKE 'member_status:%'",
+        [],
+    )?;
+    // The members a purge erases: notification rows name them by id (`member_id`) and a chat
+    // notification's `sender` snapshots their name, which nothing else would take away (round 3
+    // finding 6). The kinds come from the catalogue, not a kind-name pattern (D-443).
+    let member_kinds: Vec<&str> =
+        chorus_core::op::CATALOGUE.iter().filter(|k| k.table == "member").map(|k| k.kind).collect();
+    let marks = vec!["?"; member_kinds.len()].join(",");
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO temp.purge_member(id) SELECT entity_id FROM op
+              WHERE id IN (SELECT id FROM temp.purge_op) AND entity_id IS NOT NULL AND kind IN ({marks})"
+        ),
+        rusqlite::params_from_iter(member_kinds.iter()),
+    )?;
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO temp.purge_member_name(name) SELECT n.value FROM op, json_each(op.payload) n
+              WHERE op.id IN (SELECT id FROM temp.purge_op) AND op.kind IN ({marks}) AND json_valid(op.payload)
+                AND n.key IN ('name', 'display_name') AND typeof(n.value) = 'text' AND n.value <> ''"
+        ),
+        rusqlite::params_from_iter(member_kinds.iter()),
+    )?;
     Ok(())
 }
 
