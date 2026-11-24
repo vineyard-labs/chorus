@@ -211,10 +211,11 @@ fn denied_loads(w: &World, viewer: &str, space: &str, channel: &str, member: &st
     (why, chorus_server::identity_load::loads_on_this_thread() - before)
 }
 
-/// D3 r3 finding 2: outside a DM the speaker rule is only D-264's, which needs a `chat_exclude:`
-/// pref. With none, the write path answers from one indexed `pref` lookup and never runs the
-/// loader; the answer is the one the full path gives (no exclusion and not a DM: `None`), so the
-/// shortcut changes no decision. A DM, or an account with any exclusion, still pays the resolve.
+/// D3 r3 finding 2, r10 finding 4b: outside a DM the speaker rule is only D-264's, which needs a
+/// `chat_exclude:` pref on the op's own chain. With none there, the write path answers from one
+/// indexed `pref` lookup and never runs the loader; the answer is the one the full path gives (no
+/// exclusion and not a DM: `None`), so the shortcut changes no decision. A DM, or an account with an
+/// exclusion on this channel (or on the root channel of its thread), still pays the resolve.
 #[test]
 fn a_shared_write_without_an_exclusion_skips_the_resolve() {
     let mut w = World::new();
@@ -237,11 +238,21 @@ fn a_shared_write_without_an_exclusion_skips_the_resolve() {
     let chat = w.private_channel(&a, &dm_space, "Kept", &[kai.as_str()]);
     assert_eq!(denied_loads(&w, &a, &dm_space, &chat, &kai), (None, 1), "a DM resolves");
     assert_eq!(denied_loads(&w, &a, &dm_space, &chat, &june).1, 1, "a DM resolves");
-    // an exclusion anywhere turns the resolve on for every non-internal write of this account
+    // an exclusion on a channel that is not on this chain leaves the shortcut in place (r10 4b):
+    // writing in `room` still costs no resolve ...
     w.pref(&a, &format!("chat_exclude:{other}"), json!([kai]));
-    assert_eq!(denied_loads(&w, &a, &shared, &room, &kai), (None, 1), "an exclusion elsewhere: resolved, allowed");
+    assert_eq!(denied_loads(&w, &a, &shared, &room, &kai), (None, 0), "an exclusion elsewhere: no resolve");
+    // ... while an exclusion on THIS channel resolves once and refuses the excluded author
     let (why, loads) = denied_loads(&w, &a, &shared, &other, &kai);
     assert!(why.is_some() && loads == 1, "the excluded author is refused after one resolve: {why:?} {loads}");
+    // and a thread whose root channel carries the exclusion is on the chain too
+    let first = w.say(&a, &shared, &other, &[june.as_str()], "start");
+    let thread = w.channel(&a, &shared, "thread", "under the exclusion", json!({"parent_message_id": first}));
+    let (why, loads) = denied_loads(&w, &a, &shared, &thread, &kai);
+    assert!(
+        why.is_some() && loads == 1,
+        "an exclusion on the thread's root channel resolves and refuses: {why:?} {loads}"
+    );
     // a cleared exclusion is still a row: the conservative reading keeps resolving
     w.pref(&a, &format!("chat_exclude:{other}"), json!(null));
     assert_eq!(denied_loads(&w, &a, &shared, &other, &kai), (None, 1), "a cleared exclusion: resolved, allowed");

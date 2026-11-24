@@ -613,6 +613,24 @@ fn the_chat_policy_shortcut_equals_the_full_resolve() {
     assert!(counts.2 > 500, "only {} shortcut answers for accounts with exclusions elsewhere", counts.2);
 }
 
+/// `activity::judge_every_recipient_on_this_thread` is a thread-local test switch with no production
+/// caller. Held as a value, so a panic inside the judged `on_op` cannot leave every recipient being
+/// judged for the rest of the run (a custom harness may reuse the thread).
+struct JudgeEveryRecipient;
+
+impl JudgeEveryRecipient {
+    fn new(every: bool) -> Self {
+        activity::judge_every_recipient_on_this_thread(every);
+        Self
+    }
+}
+
+impl Drop for JudgeEveryRecipient {
+    fn drop(&mut self) {
+        activity::judge_every_recipient_on_this_thread(false);
+    }
+}
+
 /// D3 merge (review finding 4a): outside a DM, `activity::on_op` works out the chat policy only
 /// for the accounts it would notify, because there the policy can only take an account out
 /// (`Kept::Members` needs a DM space). Over the generated worlds, with about half the accounts
@@ -654,10 +672,9 @@ fn judging_only_notified_recipients_queues_the_same() {
         for o in &b.ops {
             let run = |every: bool| {
                 b.w.c.execute("DELETE FROM notification WHERE source_op_id = ?1", [&o.id]).unwrap();
-                activity::judge_every_recipient_on_this_thread(every);
+                let _judge = JudgeEveryRecipient::new(every);
                 let before = loads_on_this_thread();
                 activity::on_op(&b.w.c, o, o.time()).unwrap();
-                activity::judge_every_recipient_on_this_thread(false);
                 (rows(&b.w, o), loads_on_this_thread() - before)
             };
             let (every, every_loads) = run(true);
