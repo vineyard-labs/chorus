@@ -8,6 +8,7 @@
 // re-export it, and the wasm core no longer exports the code either. `recovery-code.test.ts` holds
 // the list's bytes to the SHA-256 the document pins, so the lazy copy cannot rot.
 
+import { inputs } from './boundary';
 import { sha256 } from './bytes';
 import type { Bytes } from './bytes';
 import { SealError } from './errors';
@@ -27,24 +28,29 @@ const INDEX = new Map<string, number>(WORDS.map((word, index) => [word, index]))
  * and the first four bits of `SHA-256(s)`, read most significant first, as twelve 11-bit indices.
  */
 export async function recoveryCode(secret: Bytes): Promise<string> {
-  if (secret.length !== 16) throw new SealError('bad_input');
-  // the caller's array belongs to the caller: take one copy and describe those 16 bytes with both
-  // the digest and the words, even if the caller clears or reuses its buffer while hashing
-  const snapshot = new Uint8Array(secret);
+  // the caller's array belongs to the caller: one copy is taken through the boundary and cleared on
+  // every path, even a refusal, and only that copy is read after the first await
+  const i = inputs();
   try {
+    if (i.measure(secret) !== 16) throw i.fail();
+    const snapshot = i.bytes(secret);
     const digest = await sha256(snapshot);
-    const bits: number[] = [];
-    for (const byte of snapshot) for (let i = 7; i >= 0; i--) bits.push((byte >> i) & 1);
-    for (let i = 7; i >= 4; i--) bits.push((digest[0] >> i) & 1);
-    const words: string[] = [];
-    for (let w = 0; w < RECOVERY_WORDS; w++) {
-      let index = 0;
-      for (let b = 0; b < 11; b++) index = (index << 1) | bits[w * 11 + b];
-      words.push(WORDS[index]);
+    try {
+      const bits: number[] = [];
+      for (const byte of snapshot) for (let i = 7; i >= 0; i--) bits.push((byte >> i) & 1);
+      for (let i = 7; i >= 4; i--) bits.push((digest[0] >> i) & 1);
+      const words: string[] = [];
+      for (let w = 0; w < RECOVERY_WORDS; w++) {
+        let index = 0;
+        for (let b = 0; b < 11; b++) index = (index << 1) | bits[w * 11 + b];
+        words.push(WORDS[index]);
+      }
+      return words.join(' ');
+    } finally {
+      digest.fill(0);
     }
-    return words.join(' ');
   } finally {
-    snapshot.fill(0); // the copy is a secret too: nothing here keeps it after the answer
+    i.clear(); // the copy is a secret too: nothing here keeps it after the answer
   }
 }
 
@@ -56,8 +62,9 @@ export async function recoveryCode(secret: Bytes): Promise<string> {
  * sign — is part of a token, so that token is not a word of the list. Anything wrong is `typo`.
  */
 export async function decodeRecoveryCode(typed: string): Promise<Bytes> {
+  const text = inputs().text(typed);
   const indices: number[] = [];
-  const trimmed = typed.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
+  const trimmed = text.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
   if (trimmed !== '') {
     for (const token of trimmed.split(ASCII_SPACE)) {
       if (indices.length === RECOVERY_WORDS) throw new SealError('typo');

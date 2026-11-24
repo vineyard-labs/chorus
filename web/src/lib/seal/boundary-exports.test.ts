@@ -24,6 +24,7 @@ import { openKeyring } from './keyring';
 import { readKey } from './keyring-read';
 import * as layout from './layout';
 import * as raw from './raw';
+import * as recoveryCodeModule from './recovery-code';
 import * as sw from './sw';
 
 type Bytes = Uint8Array<ArrayBuffer>;
@@ -587,6 +588,17 @@ spec(device.verify, {
 });
 spec(device.importPublicKey, { args: () => [signing.spki.slice()], slots: [{ path: [0], kind: 'bytes' }] });
 
+// recovery (lazy-loaded module omitted from index.ts by design)
+const recoveryPhrase = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+spec(recoveryCodeModule.recoveryCode, {
+  args: () => [new Uint8Array(16).fill(0x11)],
+  slots: [{ path: [0], kind: 'bytes' }],
+});
+spec(recoveryCodeModule.decodeRecoveryCode, {
+  args: () => [recoveryPhrase],
+  slots: [{ path: [0], kind: 'text' }],
+});
+
 // the vector adapter
 spec(raw.hkdfLabel, positional('hkdf_account_mac'));
 spec(raw.kid, positional('kid_secret'));
@@ -686,6 +698,7 @@ const MODULES: [string, Record<string, unknown>, typeof SealError | typeof sw.Sw
   ['envelope', envelope as Record<string, unknown>, SealError],
   ['device', device as Record<string, unknown>, SealError],
   ['raw', raw as Record<string, unknown>, SealError],
+  ['recovery', recoveryCodeModule as Record<string, unknown>, SealError],
   ['sw', sw as Record<string, unknown>, sw.SwError],
 ];
 

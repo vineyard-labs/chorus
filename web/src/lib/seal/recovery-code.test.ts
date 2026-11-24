@@ -73,6 +73,16 @@ describe('a recovery code', () => {
     expect(await codeOf(() => recoveryCode(new Uint8Array(15)))).toBe('bad_input');
   });
 
+  it('refuses non-Uint8Array byte-like objects and non-strings with bad_input', async () => {
+    const detached16 = new Uint8Array(16);
+    structuredClone(detached16.buffer, { transfer: [detached16.buffer] });
+    expect(await codeOf(() => recoveryCode({ length: 16 } as never))).toBe('bad_input');
+    expect(await codeOf(() => recoveryCode(new Uint16Array(16) as never))).toBe('bad_input');
+    expect(await codeOf(() => recoveryCode(detached16))).toBe('bad_input');
+    expect(await codeOf(() => decodeRecoveryCode(undefined as never))).toBe('bad_input');
+    expect(await codeOf(() => decodeRecoveryCode({ replace: () => '' } as never))).toBe('bad_input');
+  });
+
   it('folds nothing but ASCII case (§4.9 names the code points)', async () => {
     // a secret whose code carries a k-word, so the Kelvin sign has somewhere to go wrong
     const s = new Uint8Array(16).fill(0x4f);
