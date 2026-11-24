@@ -321,13 +321,7 @@ fn production_part(text: &str) -> String {
 }
 
 fn code_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    text.lines()
-        .enumerate()
-        .filter(|(_, line)| {
-            let trimmed = line.trim_start();
-            !(trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*'))
-        })
-        .map(|(index, line)| (index + 1, line))
+    text.lines().enumerate().map(|(index, line)| (index + 1, line))
 }
 
 /// `file:line: needle` for every occurrence of `needle` in a file that is not allow-listed.
@@ -426,6 +420,25 @@ fn the_choke_point_scan_reads_production_code_after_inline_cfg_test() {
         vec!["offsite/other.rs:3: backup::restore".to_string(), "offsite/other.rs:19: backup::restore".to_string(),]
     );
     assert_eq!(occurrences(&files, "\"blobs/", BLOBS_PREFIX_ALLOWED), vec!["offsite/other.rs:3: \"blobs/".to_string()]);
+}
+
+#[test]
+fn the_choke_point_scan_reads_star_prefixed_lines_while_ignoring_block_comments() {
+    let source = concat!(
+        "/*\n",
+        " * crate::backup::restore(commented, out);\n",
+        " * \"blobs/commented\";\n",
+        " */\n",
+        "fn deref_restore(slot: &mut fn()) {\n",
+        "    *slot = || { crate::backup::restore(a, b); };\n",
+        "}\n",
+    );
+    let files = vec![("offsite/other.rs".to_string(), production_part(source))];
+    assert_eq!(
+        occurrences(&files, "backup::restore", RESTORE_CALLERS),
+        vec!["offsite/other.rs:6: backup::restore".to_string()],
+    );
+    assert!(occurrences(&files, "\"blobs/", BLOBS_PREFIX_ALLOWED).is_empty());
 }
 
 /// H4 (D-443 (a)): one function in `backup` says what a snapshot contains. The packer, the archive
