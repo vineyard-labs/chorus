@@ -429,9 +429,10 @@ async fn probe_old_copy(cfg: &Config, now: i64) -> ProbeOutcome {
         }
     };
     let Some(receipt) = candidate else { return ProbeOutcome::NoneOldEnough };
-    let client = match credentials(&cfg.offsite).await.and_then(|credentials| {
-        S3::new(&cfg.offsite, credentials).map_err(anyhow::Error::from)
-    }) {
+    let client = match credentials(&cfg.offsite)
+        .await
+        .and_then(|credentials| S3::new(&cfg.offsite, credentials).map_err(anyhow::Error::from))
+    {
         Ok(client) => client,
         Err(error) => return ProbeOutcome::Unreachable(probe_error(&error)),
     };

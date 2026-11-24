@@ -353,12 +353,10 @@ fn create_with(
             // Only a regular file with the right digest is reused. `exists()` follows symlinks, so a
             // link to a matching file would be copied by reference (and a dangling link skipped the
             // quarantine); `symlink_metadata` refuses both (M1).
-            let reusable = target
-                .symlink_metadata()
-                .is_ok_and(|meta| {
-                    meta.file_type().is_file()
-                        && matches!(digest(&target), Ok((hash, size)) if hash == entry.hash && size == entry.size)
-                });
+            let reusable = target.symlink_metadata().is_ok_and(|meta| {
+                meta.file_type().is_file()
+                    && matches!(digest(&target), Ok((hash, size)) if hash == entry.hash && size == entry.size)
+            });
             if !reusable && target.symlink_metadata().is_ok() {
                 let aside = target.with_extension(format!("bad-{:08x}", rand::random::<u32>()));
                 fs::rename(&target, &aside)?;
@@ -1232,54 +1230,54 @@ mod tests {
     }
 
     /// M1: a symlink in the pool that points at a matching file must not be reused. Reusing it would
-/// make the pool entry a second name for the live blob, so removing or rotating the live file would
-/// destroy the backup's only copy. It is moved aside and replaced with an independent file.
-#[test]
-fn a_pool_symlink_to_a_matching_file_is_replaced_with_an_independent_copy() {
-    let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let root = crate::private_fs::Tree(target.join(format!("backup-pool-link-{:016x}", rand::random::<u64>())));
-    fs::create_dir(&root.0).unwrap();
-    let (cfg, hash) = data_with_one_attachment(&root.0);
-    let pool = cfg.backup_dir().join("blobs");
-    let blob = blob_path(&pool, &hash).unwrap();
-    fs::create_dir_all(blob.parent().unwrap()).unwrap();
-    let live = blob_path(&cfg.blob_dir(), &hash).unwrap();
-    if !make_file_alias(&live, &blob) {
-        // Windows needs SeCreateSymbolicLinkPrivilege for this fixture; the WSL Unix run covers it.
-        eprintln!("skipping the pool-symlink regression: no file symlink privilege here");
-        return;
+    /// make the pool entry a second name for the live blob, so removing or rotating the live file would
+    /// destroy the backup's only copy. It is moved aside and replaced with an independent file.
+    #[test]
+    fn a_pool_symlink_to_a_matching_file_is_replaced_with_an_independent_copy() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::private_fs::Tree(target.join(format!("backup-pool-link-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+        let (cfg, hash) = data_with_one_attachment(&root.0);
+        let pool = cfg.backup_dir().join("blobs");
+        let blob = blob_path(&pool, &hash).unwrap();
+        fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        let live = blob_path(&cfg.blob_dir(), &hash).unwrap();
+        if !make_file_alias(&live, &blob) {
+            // Windows needs SeCreateSymbolicLinkPrivilege for this fixture; the WSL Unix run covers it.
+            eprintln!("skipping the pool-symlink regression: no file symlink privilege here");
+            return;
+        }
+
+        let snapshot = create(&cfg, None).unwrap();
+        assert!(
+            fs::symlink_metadata(&blob).unwrap().file_type().is_file(),
+            "the pool entry is a regular file, not a link to the live blob"
+        );
+        assert_eq!(fs::read(&blob).unwrap(), b"attachment");
+        fs::remove_file(&live).unwrap();
+        assert_eq!(fs::read(&blob).unwrap(), b"attachment", "the pool copy does not depend on the live file");
+        restore(&snapshot, &root.0.join("restored")).unwrap();
     }
 
-    let snapshot = create(&cfg, None).unwrap();
-    assert!(
-        fs::symlink_metadata(&blob).unwrap().file_type().is_file(),
-        "the pool entry is a regular file, not a link to the live blob"
-    );
-    assert_eq!(fs::read(&blob).unwrap(), b"attachment");
-    fs::remove_file(&live).unwrap();
-    assert_eq!(fs::read(&blob).unwrap(), b"attachment", "the pool copy does not depend on the live file");
-    restore(&snapshot, &root.0.join("restored")).unwrap();
-}
+    /// M1: a failed move from `part-` to the pool name removes the part, so a locked or colliding
+    /// destination cannot leave an orphan file beside the pool.
+    #[test]
+    fn a_pool_move_that_fails_removes_the_part_file() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::private_fs::Tree(target.join(format!("backup-part-cleanup-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+        let part = root.0.join("blob.part-00000001");
+        fs::write(&part, b"bytes").unwrap();
+        // A non-empty directory at the destination: rename(file, directory) fails on every platform.
+        let occupied = root.0.join("blob");
+        fs::create_dir(&occupied).unwrap();
+        fs::write(occupied.join("keep"), b"keep").unwrap();
+        assert!(publish_pool_blob(&part, &occupied).is_err());
+        assert!(!part.exists(), "the part file is removed when the move fails");
+        assert_eq!(fs::read(occupied.join("keep")).unwrap(), b"keep", "and the destination is untouched");
+    }
 
-/// M1: a failed move from `part-` to the pool name removes the part, so a locked or colliding
-/// destination cannot leave an orphan file beside the pool.
-#[test]
-fn a_pool_move_that_fails_removes_the_part_file() {
-    let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let root = crate::private_fs::Tree(target.join(format!("backup-part-cleanup-{:016x}", rand::random::<u64>())));
-    fs::create_dir(&root.0).unwrap();
-    let part = root.0.join("blob.part-00000001");
-    fs::write(&part, b"bytes").unwrap();
-    // A non-empty directory at the destination: rename(file, directory) fails on every platform.
-    let occupied = root.0.join("blob");
-    fs::create_dir(&occupied).unwrap();
-    fs::write(occupied.join("keep"), b"keep").unwrap();
-    assert!(publish_pool_blob(&part, &occupied).is_err());
-    assert!(!part.exists(), "the part file is removed when the move fails");
-    assert_eq!(fs::read(occupied.join("keep")).unwrap(), b"keep", "and the destination is untouched");
-}
-
-/// M1 (R8-9): a new pool blob's data is synced before its name is published. A sync failure
+    /// M1 (R8-9): a new pool blob's data is synced before its name is published. A sync failure
     /// therefore leaves nothing at the final name (a crash at that moment leaves a `part-` file, which
     /// no snapshot lists), and no snapshot is published either.
     #[test]
