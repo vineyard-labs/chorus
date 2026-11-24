@@ -41,5 +41,7 @@ pub mod text;
 pub mod ticks;
 pub mod time;
 
+/// D-445 pure access reference evaluator (slice 1a).
+pub mod access;
 /// D-091 portable member-position reference; client fallbacks share its fixtures.
 pub mod member_order;

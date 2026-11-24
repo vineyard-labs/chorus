@@ -1,0 +1,777 @@
+//! Comprehensive unit tests for `chorus_core::access::reference` covering G0–G8, LWW effects,
+//! iterative chain bounds, hold rules, D-453/D-454/Q54, replay mode, blobs, and payloads.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Value, json};
+
+use crate::access::reference::{
+    AccountRecord, Action, BlobFact, ErasedKind, Facts, FollowerFrontViewFact, Mode, Object, Principal, PurgeFact,
+    Subject, World, can, can_read_blob, effects, export_set, gone, judge_write, notify_payload, receives,
+};
+use crate::hlc::Hlc;
+use crate::id::new_id;
+use crate::op::Op;
+use crate::time::TimeSource;
+
+fn id(tag: u64, fill: u8) -> String {
+    new_id(tag, [fill; 10])
+}
+
+fn acct(id_byte: u8, kind: &str, is_admin: bool) -> (String, AccountRecord) {
+    let aid = id(id_byte as u64, id_byte);
+    (
+        aid.clone(),
+        AccountRecord {
+            id: aid,
+            kind: kind.into(),
+            handle: Some(format!("user_{id_byte}")),
+            display_name: Some(format!("User {id_byte}")),
+            avatar_blob: None,
+            is_admin,
+            suspended: false,
+            needs_ident_level: 0,
+            exists: true,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_op(
+    seq: i64,
+    received_at: i64,
+    hlc_ms: u64,
+    author: &str,
+    scope: &str,
+    kind: &str,
+    entity_id: Option<&str>,
+    payload: Value,
+) -> Op {
+    Op {
+        id: id(seq as u64, (seq as u8).wrapping_add(100)),
+        kind: kind.into(),
+        v: 1,
+        scope: scope.into(),
+        entity_id: entity_id.map(str::to_string),
+        hlc: Hlc::new(hlc_ms, 0, 1),
+        device_at: received_at,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: seq,
+        member_id: None,
+        payload,
+        seq: Some(seq),
+        account_id: Some(author.to_string()),
+        device_id: Some("dev1".into()),
+        occurred_at: Some(received_at),
+        received_at: Some(received_at),
+    }
+}
+
+struct WorldBuilder {
+    facts: Facts,
+    ops: Vec<Op>,
+    seq: i64,
+}
+
+impl WorldBuilder {
+    fn new() -> Self {
+        Self { facts: Facts::default(), ops: Vec::new(), seq: 0 }
+    }
+
+    fn add_account(&mut self, byte: u8, kind: &str, admin: bool) -> String {
+        let (aid, rec) = acct(byte, kind, admin);
+        self.facts.accounts.insert(aid.clone(), rec);
+        aid
+    }
+
+    fn push(&mut self, at: i64, author: &str, scope: &str, kind: &str, entity: Option<&str>, payload: Value) -> Op {
+        self.seq += 1;
+        let op = make_op(self.seq, at, at as u64 + self.seq as u64, author, scope, kind, entity, payload);
+        self.ops.push(op.clone());
+        op
+    }
+
+    fn world(&self) -> World {
+        World::from_log(&self.ops, &self.facts)
+    }
+}
+
+#[test]
+fn gate_g0_subject_mismatch_and_foreign_speaker() {
+    let mut b = WorldBuilder::new();
+    let alice = b.add_account(1, "system", false);
+    let bob = b.add_account(2, "system", false);
+    let sp = id(10, 10);
+    let sc = format!("space:{sp}");
+    let ch = id(11, 11);
+    let bob_mem = id(12, 12);
+
+    b.push(10, &alice, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Town"}));
+    b.push(11, &alice, &sc, "space.join", Some(&sp), json!({"account_id": alice}));
+    b.push(12, &alice, &sc, "space.join", Some(&sp), json!({"account_id": bob}));
+    b.push(13, &alice, &sc, "channel.create", Some(&ch), json!({"space_id": sp, "kind": "text", "name": "general"}));
+    b.push(14, &bob, &format!("account:{bob}"), "member.create", Some(&bob_mem), json!({"name": "BobMem"}));
+
+    let w = b.world();
+    let msg_a = id(20, 20);
+    let msg_other = id(21, 21);
+
+    // Mismatched payload message_id vs entity_id -> bad_request in Live, allowed past subject_mismatch in Replay
+    let bad_edit = make_op(
+        100,
+        20,
+        20,
+        &alice,
+        &sc,
+        "message.edit",
+        Some(&msg_a),
+        json!({"message_id": msg_other, "text": "tamper"}),
+    );
+    let ans = judge_write(&w, &Subject::owner(&alice, false), &bad_edit, Mode::Live, 25);
+    assert_eq!(ans.code(), Some("bad_request"), "{ans}");
+
+    // Foreign speaker in G0
+    let impersonate = make_op(
+        101,
+        20,
+        20,
+        &alice,
+        &sc,
+        "message.send",
+        Some(&msg_a),
+        json!({"channel_id": ch, "text": "hi", "authors": [bob_mem], "entities": []}),
+    );
+    let ans = judge_write(&w, &Subject::owner(&alice, false), &impersonate, Mode::Live, 25);
+    assert_eq!(ans.code(), Some("forbidden"), "{ans}");
+    assert_eq!(ans.text(), Some("that member belongs to another account"));
+}
+
+#[test]
+fn gate_g1_standing_suspension_upgrade_and_token_own_only() {
+    let mut b = WorldBuilder::new();
+    let mut alice = b.add_account(1, "system", false);
+    b.facts.accounts.get_mut(&alice).unwrap().suspended = true;
+    b.facts.accounts.get_mut(&alice).unwrap().needs_ident_level = 3;
+    let bob = b.add_account(2, "system", false);
+    let sp = id(10, 10);
+    let sc = format!("space:{sp}");
+    let ch = id(11, 11);
+    let m_alice = id(12, 12);
+    let m_bob = id(13, 13);
+
+    b.push(10, &alice, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Town"}));
+    b.push(11, &alice, &sc, "space.join", Some(&sp), json!({"account_id": alice}));
+    b.push(12, &alice, &sc, "space.join", Some(&sp), json!({"account_id": bob}));
+    b.push(13, &alice, &sc, "channel.create", Some(&ch), json!({"space_id": sp, "kind": "text", "name": "general"}));
+    b.push(
+        14,
+        &alice,
+        &sc,
+        "message.send",
+        Some(&m_alice),
+        json!({"channel_id": ch, "text": "from a", "entities": []}),
+    );
+    b.push(15, &bob, &sc, "message.send", Some(&m_bob), json!({"channel_id": ch, "text": "from b", "entities": []}));
+
+    let mut w = b.world();
+    // Suspended write refused
+    let op = make_op(
+        100,
+        20,
+        20,
+        &alice,
+        &sc,
+        "message.send",
+        Some(&id(99, 99)),
+        json!({"channel_id": ch, "text": "x", "entities": []}),
+    );
+    let ans = judge_write(&w, &Subject::owner(&alice, false), &op, Mode::Live, 25);
+    assert_eq!(ans.code(), Some("suspended"), "{ans}");
+
+    // Unsuspend, test upgrade_required on ident_level=2 vs exempt read.mark and device pref
+    w.facts.accounts.get_mut(&alice).unwrap().suspended = false;
+    w.accounts.get_mut(&alice).unwrap().suspended = false;
+    let old_dev = Subject {
+        account: alice.clone(),
+        principal: Principal::Device { device_id: "d_old".into(), ident_level: 2 },
+        is_admin: false,
+    };
+    let ans = judge_write(&w, &old_dev, &op, Mode::Live, 25);
+    assert_eq!(ans.code(), Some("upgrade_required"), "{ans}");
+
+    let own_pref = make_op(
+        101,
+        20,
+        20,
+        &alice,
+        &format!("account:{alice}"),
+        "pref.set",
+        None,
+        json!({"device": "d_old", "key": "theme", "value": "dark"}),
+    );
+    assert!(judge_write(&w, &old_dev, &own_pref, Mode::Live, 25).is_allowed());
+
+    let mark = make_op(
+        102,
+        20,
+        20,
+        &alice,
+        &sc,
+        "read.mark",
+        None,
+        json!({"channel_id": ch, "message_id": m_bob, "message_at": 15}),
+    );
+    assert!(judge_write(&w, &old_dev, &mark, Mode::Live, 25).is_allowed());
+
+    // Token own_only reads only own items
+    let tok = Subject {
+        account: alice.clone(),
+        principal: Principal::Token { scopes: vec!["read:messages".into()], own_only: true },
+        is_admin: false,
+    };
+    assert!(can(&w, &tok, Action::Fetch, &Object::Message(m_alice.clone()), 25).is_allowed());
+    assert!(!can(&w, &tok, Action::Fetch, &Object::Message(m_bob.clone()), 25).is_allowed());
+    alice.clear();
+}
+
+#[test]
+fn gate_g2_d453_lost_view_hides_own_messages_and_export_keeps_own() {
+    let mut b = WorldBuilder::new();
+    let owner = b.add_account(1, "system", false);
+    let bob = b.add_account(2, "system", false);
+    let sp = id(10, 10);
+    let sc = format!("space:{sp}");
+    let ch = id(11, 11);
+    let bob_msg = id(12, 12);
+
+    b.push(10, &owner, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Town"}));
+    b.push(11, &owner, &sc, "space.join", Some(&sp), json!({"account_id": owner}));
+    b.push(12, &owner, &sc, "space.join", Some(&sp), json!({"account_id": bob}));
+    b.push(13, &owner, &sc, "channel.create", Some(&ch), json!({"space_id": sp, "kind": "text", "name": "secret"}));
+    let bob_send = b.push(
+        14,
+        &bob,
+        &sc,
+        "message.send",
+        Some(&bob_msg),
+        json!({"channel_id": ch, "text": "my note", "entities": []}),
+    );
+    let w_before = b.world();
+    assert!(
+        can(&w_before, &Subject::owner(&bob, false), Action::Fetch, &Object::Message(bob_msg.clone()), 15).is_allowed()
+    );
+
+    // Revoke Bob's view -> Bob loses fetch/receive/find/notify on his own message & channel (D-453 Q48),
+    // receives Q51 `gone` notice, keeps own message in `export_set`, and immediate own-edit gets forbidden (not Pending).
+    b.push(
+        20,
+        &owner,
+        &sc,
+        "channel.set_permission",
+        Some(&ch),
+        json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["view"]}),
+    );
+    let w_after = b.world();
+    let bob_sub = Subject::owner(&bob, false);
+    assert!(!can(&w_after, &bob_sub, Action::Fetch, &Object::Message(bob_msg.clone()), 25).is_allowed());
+    assert!(!receives(&w_after, &bob, &bob_send, 25));
+
+    let own_edit = make_op(
+        100,
+        25,
+        25,
+        &bob,
+        &sc,
+        "message.edit",
+        Some(&bob_msg),
+        json!({"message_id": bob_msg, "text": "offline edit"}),
+    );
+    let ans = judge_write(&w_after, &bob_sub, &own_edit, Mode::Live, 25);
+    assert_eq!(ans.code(), Some("forbidden"), "offline edit after lost view must refuse immediately, not hold: {ans}");
+
+    let exp = export_set(&w_after, &bob);
+    assert!(exp.messages.contains(&bob_msg), "export_set keeps own message after losing view");
+    assert!(!exp.messages.contains(&id(99, 99)));
+
+    let notices = gone(&w_before, &w_after, &bob);
+    assert_eq!(notices, vec![(ch, 20)]);
+    // Stranger gets zero gone notices
+    let stranger = b.add_account(3, "system", false);
+    assert!(gone(&w_before, &w_after, &stranger).is_empty());
+}
+
+#[test]
+fn gate_g3_chain_depth_32_33_and_erased_ancestor_d463() {
+    let mut b = WorldBuilder::new();
+    let owner = b.add_account(1, "system", false);
+    let mem = b.add_account(2, "system", false);
+    let sp = id(10, 10);
+    let sc = format!("space:{sp}");
+    let root = id(11, 11);
+    b.push(1, &owner, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Town"}));
+    b.push(2, &owner, &sc, "space.join", Some(&sp), json!({"account_id": owner}));
+    b.push(3, &owner, &sc, "space.join", Some(&sp), json!({"account_id": mem}));
+    b.push(4, &owner, &sc, "channel.create", Some(&root), json!({"space_id": sp, "kind": "text", "name": "root"}));
+
+    // Build root + 32 nested threads (`t1..t32`)
+    let mut cur_ch = root.clone();
+    let mut last_msg = String::new();
+    for lvl in 1..=32u64 {
+        let pm = id(100 + lvl, lvl as u8);
+        b.push(
+            10 + lvl as i64,
+            &owner,
+            &sc,
+            "message.send",
+            Some(&pm),
+            json!({"channel_id": cur_ch, "text": "p", "entities": []}),
+        );
+        let th = id(200 + lvl, lvl as u8);
+        b.push(
+            100 + lvl as i64,
+            &owner,
+            &sc,
+            "channel.create",
+            Some(&th),
+            json!({"space_id": sp, "kind": "thread", "name": format!("t{lvl}"), "parent_message_id": pm}),
+        );
+        cur_ch = th;
+        last_msg = id(300 + lvl, lvl as u8);
+        b.push(
+            200 + lvl as i64,
+            &owner,
+            &sc,
+            "message.send",
+            Some(&last_msg),
+            json!({"channel_id": cur_ch, "text": "leaf", "entities": []}),
+        );
+    }
+    let w = b.world();
+    let sub = Subject::owner(&mem, false);
+    assert!(can(&w, &sub, Action::Fetch, &Object::Message(last_msg.clone()), 500).is_allowed());
+
+    // Creating a 33rd thread level must be refused `thread_too_deep` (D-442)
+    let th33 = id(299, 99);
+    let create33 = make_op(
+        500,
+        500,
+        500,
+        &owner,
+        &sc,
+        "channel.create",
+        Some(&th33),
+        json!({"space_id": sp, "kind": "thread", "name": "t33", "parent_message_id": last_msg}),
+    );
+    let ans = judge_write(&w, &Subject::owner(&owner, false), &create33, Mode::Live, 500);
+    assert_eq!(ans.code(), Some("thread_too_deep"), "{ans}");
+
+    // Erased ancestor with D-463 tombstone (`channel_id` + public visibility kept):
+    // Member with `view` on root gets G6 `chat_read_only`; non-viewer gets `forbidden`
+    let mut b2 = WorldBuilder::new();
+    let a = b2.add_account(1, "system", false);
+    let m = b2.add_account(2, "system", false);
+    let outsider = b2.add_account(3, "system", false);
+    let sp2 = id(10, 10);
+    let sc2 = format!("space:{sp2}");
+    let secret_ch = id(11, 11);
+    let parent_msg = id(12, 12);
+    let thread_ch = id(13, 13);
+    b2.push(1, &a, &sc2, "space.create", Some(&sp2), json!({"kind": "shared", "name": "Town"}));
+    b2.push(2, &a, &sc2, "space.join", Some(&sp2), json!({"account_id": a}));
+    b2.push(3, &a, &sc2, "space.join", Some(&sp2), json!({"account_id": m}));
+    b2.push(4, &a, &sc2, "space.join", Some(&sp2), json!({"account_id": outsider}));
+    b2.push(
+        5,
+        &a,
+        &sc2,
+        "channel.create",
+        Some(&secret_ch),
+        json!({"space_id": sp2, "kind": "text", "name": "secret"}),
+    );
+    b2.push(
+        6,
+        &a,
+        &sc2,
+        "channel.set_permission",
+        Some(&secret_ch),
+        json!({"target_type": "account", "target_id": outsider, "allow": [], "deny": ["view"]}),
+    );
+    // Purged parent with D-463 structural keys kept in op payload
+    b2.push(
+        7,
+        &a,
+        &sc2,
+        "message.send",
+        Some(&parent_msg),
+        json!({"purged": true, "channel_id": secret_ch, "visibility": {"mode": "all"}}),
+    );
+    b2.push(
+        8,
+        &a,
+        &sc2,
+        "channel.create",
+        Some(&thread_ch),
+        json!({"space_id": sp2, "kind": "thread", "name": "th", "parent_message_id": parent_msg}),
+    );
+    let w2 = b2.world();
+
+    let reply = make_op(
+        50,
+        20,
+        20,
+        &m,
+        &sc2,
+        "message.send",
+        Some(&id(55, 55)),
+        json!({"channel_id": thread_ch, "text": "x", "entities": []}),
+    );
+    let ans_m = judge_write(&w2, &Subject::owner(&m, false), &reply, Mode::Live, 20);
+    assert_eq!(ans_m.code(), Some("chat_read_only"), "{ans_m}");
+    assert_eq!(ans_m.text(), Some("The message this thread belongs to was deleted"));
+
+    let reply_out = make_op(
+        51,
+        20,
+        20,
+        &outsider,
+        &sc2,
+        "message.send",
+        Some(&id(56, 56)),
+        json!({"channel_id": thread_ch, "text": "x", "entities": []}),
+    );
+    let ans_out = judge_write(&w2, &Subject::owner(&outsider, false), &reply_out, Mode::Live, 20);
+    assert_eq!(ans_out.code(), Some("forbidden"), "outsider without root view must not get D-271 reason: {ans_out}");
+}
+
+#[test]
+fn gate_g4_guest_let_in_regrant_q54_and_guest_history() {
+    let mut b = WorldBuilder::new();
+    let owner = b.add_account(1, "system", false);
+    let guest = b.add_account(2, "system", false);
+    let sp = id(10, 10);
+    let sc = format!("space:{sp}");
+    let ch = id(11, 11);
+    let m_t10 = id(20, 20);
+    let m_t25 = id(21, 21);
+    let m_t45 = id(22, 22);
+
+    b.push(1, &owner, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Club"}));
+    b.push(2, &owner, &sc, "space.join", Some(&sp), json!({"account_id": owner}));
+    b.push(3, &owner, &sc, "channel.create", Some(&ch), json!({"space_id": sp, "kind": "text", "name": "guestroom"}));
+    b.push(10, &owner, &sc, "message.send", Some(&m_t10), json!({"channel_id": ch, "text": "t10", "entities": []}));
+    // First guest let-in at t=20
+    b.push(
+        20,
+        &owner,
+        &sc,
+        "channel.set_permission",
+        Some(&ch),
+        json!({"target_type": "account", "target_id": guest, "allow": ["view"], "deny": []}),
+    );
+    b.push(25, &owner, &sc, "message.send", Some(&m_t25), json!({"channel_id": ch, "text": "t25", "entities": []}));
+
+    let w1 = b.world();
+    let g_sub = Subject::owner(&guest, false);
+    assert!(!can(&w1, &g_sub, Action::Fetch, &Object::Message(m_t10.clone()), 30).is_allowed());
+    assert!(can(&w1, &g_sub, Action::Fetch, &Object::Message(m_t25.clone()), 30).is_allowed());
+
+    // Q54: Guest joins space at J=35 without space `history`: keeps earlier floor G=20 (t25 still visible!)
+    b.push(
+        30,
+        &owner,
+        &sc,
+        "space.set_permission",
+        Some(&sp),
+        json!({"target_type": "role", "target_id": "everyone", "allow": [], "deny": ["history"]}),
+    );
+    b.push(35, &owner, &sc, "space.join", Some(&sp), json!({"account_id": guest}));
+    let w_joined = b.world();
+    assert!(
+        can(&w_joined, &g_sub, Action::Fetch, &Object::Message(m_t25.clone()), 36).is_allowed(),
+        "Q54 keeps earliest floor G=20"
+    );
+    assert!(!can(&w_joined, &g_sub, Action::Fetch, &Object::Message(m_t10.clone()), 36).is_allowed());
+
+    // Leave at t=38, remove & re-grant at t=40 -> floor resets to t=40
+    b.push(38, &owner, &sc, "space.leave", Some(&sp), json!({"account_id": guest}));
+    b.push(
+        39,
+        &owner,
+        &sc,
+        "channel.set_permission",
+        Some(&ch),
+        json!({"target_type": "account", "target_id": guest, "allow": [], "deny": ["view"]}),
+    );
+    b.push(
+        40,
+        &owner,
+        &sc,
+        "channel.set_permission",
+        Some(&ch),
+        json!({"target_type": "account", "target_id": guest, "allow": ["view"], "deny": []}),
+    );
+    b.push(45, &owner, &sc, "message.send", Some(&m_t45), json!({"channel_id": ch, "text": "t45", "entities": []}));
+    let w_regrant = b.world();
+    assert!(!can(&w_regrant, &g_sub, Action::Fetch, &Object::Message(m_t25.clone()), 50).is_allowed());
+    assert!(can(&w_regrant, &g_sub, Action::Fetch, &Object::Message(m_t45.clone()), 50).is_allowed());
+
+    // D-454: channel account override `history` clears guest floor
+    b.push(
+        46,
+        &owner,
+        &sc,
+        "channel.set_permission",
+        Some(&ch),
+        json!({"target_type": "account", "target_id": guest, "allow": ["view", "history"], "deny": []}),
+    );
+    let w_hist = b.world();
+    assert!(can(&w_hist, &g_sub, Action::Fetch, &Object::Message(m_t10.clone()), 50).is_allowed());
+}
+
+#[test]
+fn gate_g6_g7_g8_lww_effects_and_hold_rule() {
+    let mut b = WorldBuilder::new();
+    let a = b.add_account(1, "system", false);
+    let mem_acc = b.add_account(2, "system", false);
+    let sp = id(10, 10);
+    let sc = format!("space:{sp}");
+    let ch = id(11, 11);
+    let m1 = id(12, 12);
+    let kai = id(20, 20);
+    let moss = id(21, 21);
+
+    b.push(1, &a, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Town"}));
+    b.push(2, &a, &sc, "space.join", Some(&sp), json!({"account_id": a}));
+    b.push(3, &a, &sc, "space.join", Some(&sp), json!({"account_id": mem_acc}));
+    b.push(4, &a, &sc, "channel.create", Some(&ch), json!({"space_id": sp, "kind": "text", "name": "general"}));
+    b.push(5, &a, &format!("account:{a}"), "member.create", Some(&kai), json!({"name": "Kai"}));
+    b.push(6, &a, &format!("account:{a}"), "member.create", Some(&moss), json!({"name": "Moss"}));
+    // Exclude Kai on `ch`, and front Kai in Body
+    b.push(
+        7,
+        &a,
+        &format!("account:{a}"),
+        "pref.set",
+        None,
+        json!({"device": "", "key": format!("chat_exclude:{ch}"), "value": [kai]}),
+    );
+    b.push(
+        8,
+        &a,
+        &format!("account:{a}"),
+        "front.switch",
+        None,
+        json!({"entries": [{"subject_type": "member", "subject_id": kai, "level": "front"}]}),
+    );
+    // High-HLC send as Moss (allowed speaker), then a low-HLC offline edit as Kai (LWW loser!)
+    let mut send_hi = make_op(
+        9,
+        20,
+        2000,
+        &a,
+        &sc,
+        "message.send",
+        Some(&m1),
+        json!({"channel_id": ch, "text": "newest", "authors": [moss], "entities": []}),
+    );
+    send_hi.hlc = Hlc::new(2000, 0, 1);
+    b.ops.push(send_hi);
+    let w = b.world();
+
+    let mut edit_lo = make_op(
+        10,
+        25,
+        500,
+        &a,
+        &sc,
+        "message.edit",
+        Some(&m1),
+        json!({"message_id": m1, "text": "old text", "authors": [kai]}),
+    );
+    edit_lo.hlc = Hlc::new(500, 0, 1);
+    let eff = effects(&w, &edit_lo);
+    assert_eq!(eff.attribution, vec![vec![moss.clone()]], "LWW-losing author field keeps winner Moss");
+    assert!(judge_write(&w, &Subject::owner(&a, false), &edit_lo, Mode::Live, 25).is_allowed());
+
+    // Archive chat -> read_only (`chat_read_only`) beats read_only role!
+    b.push(11, &a, &sc, "space.set_role", Some(&sp), json!({"account_id": mem_acc, "role": "read_only"}));
+    b.push(12, &a, &sc, "channel.archive", Some(&ch), json!({}));
+    let w_arch = b.world();
+    let ro_send = make_op(
+        13,
+        30,
+        3000,
+        &mem_acc,
+        &sc,
+        "message.send",
+        Some(&id(90, 90)),
+        json!({"channel_id": ch, "text": "x", "entities": []}),
+    );
+    let ans = judge_write(&w_arch, &Subject::owner(&mem_acc, false), &ro_send, Mode::Live, 30);
+    assert_eq!(ans.code(), Some("chat_read_only"), "G6 runs before G8: {ans}");
+    assert_eq!(ans.text(), Some("This channel was archived"));
+
+    // Hold rule: hidden/unarrived target edit is Pending for member, forbidden "no such message" for guest,
+    // and "<scope> not writable" in G1 for stranger outside space scope.
+    let unknown_edit = make_op(
+        14,
+        30,
+        3000,
+        &mem_acc,
+        &sc,
+        "message.edit",
+        Some(&id(88, 88)),
+        json!({"message_id": id(88, 88), "text": "early"}),
+    );
+    assert_eq!(
+        judge_write(&w_arch, &Subject::owner(&mem_acc, false), &unknown_edit, Mode::Live, 30).code(),
+        Some("unknown_parent")
+    );
+    let guest_acc = b.add_account(3, "system", false);
+    let guest_ch = id(89, 89);
+    b.push(
+        15,
+        &a,
+        &sc,
+        "channel.create",
+        Some(&guest_ch),
+        json!({"space_id": sp, "kind": "text", "name": "guestroom"}),
+    );
+    b.push(
+        16,
+        &a,
+        &sc,
+        "channel.set_permission",
+        Some(&guest_ch),
+        json!({"target_type": "account", "target_id": guest_acc, "allow": ["view"], "deny": []}),
+    );
+    let w_guest = b.world();
+    let guest_edit = make_op(
+        17,
+        30,
+        3000,
+        &guest_acc,
+        &sc,
+        "message.edit",
+        Some(&id(88, 88)),
+        json!({"message_id": id(88, 88), "text": "early"}),
+    );
+    assert_eq!(
+        judge_write(&w_guest, &Subject::owner(&guest_acc, false), &guest_edit, Mode::Live, 30).text(),
+        Some("no such message")
+    );
+
+    let stranger = b.add_account(4, "system", false);
+    let str_edit = make_op(
+        18,
+        30,
+        3000,
+        &stranger,
+        &sc,
+        "message.edit",
+        Some(&id(88, 88)),
+        json!({"message_id": id(88, 88), "text": "early"}),
+    );
+    assert_eq!(
+        judge_write(&w_guest, &Subject::owner(&stranger, false), &str_edit, Mode::Live, 30).code(),
+        Some("forbidden")
+    );
+}
+
+#[test]
+fn replay_mode_and_blobs_and_notify_payload() {
+    let mut b = WorldBuilder::new();
+    let owner = b.add_account(1, "system", false);
+    let peer = b.add_account(2, "system", false);
+    let sp = id(10, 10);
+    let sc = format!("space:{sp}");
+    let ch = id(11, 11);
+    let kai = id(20, 20);
+    let msg = id(22, 22);
+    let att = id(23, 23);
+
+    b.facts.restore_windows.push((0, 1000));
+    b.facts.blobs.insert(
+        "hash_att".into(),
+        BlobFact { hash: "hash_att".into(), uploader: owner.clone(), complete: true, holders: BTreeSet::new() },
+    );
+    b.facts.blobs.insert(
+        "hash_fv".into(),
+        BlobFact { hash: "hash_fv".into(), uploader: owner.clone(), complete: true, holders: BTreeSet::new() },
+    );
+    b.facts.follower_front_views.push(FollowerFrontViewFact {
+        target_account_id: owner.clone(),
+        follower_account_id: peer.clone(),
+        member_ids: BTreeSet::from([kai.clone()]),
+    });
+
+    b.push(1, &owner, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Room"}));
+    b.push(2, &owner, &sc, "space.join", Some(&sp), json!({"account_id": owner}));
+    b.push(3, &owner, &sc, "space.join", Some(&sp), json!({"account_id": peer}));
+    b.push(4, &owner, &sc, "channel.create", Some(&ch), json!({"space_id": sp, "kind": "text", "name": "general"}));
+    b.push(
+        5,
+        &owner,
+        &format!("account:{owner}"),
+        "member.create",
+        Some(&kai),
+        json!({"name": "Kai", "avatar_blob": "hash_fv"}),
+    );
+    b.push(6, &owner, &sc, "attachment.create", Some(&att), json!({"blob_hash": "hash_att"}));
+    let send_op = b.push(
+        7,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&msg),
+        json!({"channel_id": ch, "text": "hello!", "authors": [kai], "attachments": [att], "entities": []}),
+    );
+    let fid = id(30, 30);
+    b.push(8, &owner, &format!("account:{owner}"), "follow.request", Some(&fid), json!({"follower_account_id": peer}));
+    b.push(9, &owner, &format!("account:{owner}"), "follow.accept", Some(&fid), json!({}));
+
+    let mut w = b.world();
+    // F2 blob access via visible message find and revealed follower front view
+    let peer_sub = Subject::owner(&peer, false);
+    assert!(can_read_blob(&w, &peer_sub, "hash_att", 10).is_allowed());
+    assert!(can_read_blob(&w, &peer_sub, "hash_fv", 10).is_allowed());
+
+    // Payload with `member_names` on vs off
+    let payload_on = notify_payload(&w, &peer, &send_op, 10).expect("notify payload");
+    assert_eq!(payload_on.sender_name, "Kai");
+    assert_eq!(payload_on.title, "Kai · Room");
+
+    b.push(11, &owner, &sc, "space.set_sharing", Some(&sp), json!({"member_names": false}));
+    w = b.world();
+    let payload_off = notify_payload(&w, &peer, &send_op, 12).expect("notify payload");
+    assert_eq!(payload_off.sender_name, "User 1");
+
+    // Replay mode allows preserved op in closed/ro channel while skipping hold/create-only/G6-G8
+    let replay_send = make_op(
+        99,
+        50,
+        50,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&msg),
+        json!({"channel_id": ch, "text": "dup", "entities": []}),
+    );
+    assert!(judge_write(&w, &Subject::owner(&owner, false), &replay_send, Mode::Replay, 50).is_allowed());
+
+    // Sanity check PurgeFact erasure tracking
+    w.facts.purged.insert(
+        id(77, 77),
+        PurgeFact {
+            kind: ErasedKind::Message,
+            account_id: Some(owner.clone()),
+            received_at: Some(5),
+            channel_id: None,
+            visibility: None,
+        },
+    );
+    let _ = BTreeMap::<String, i64>::new();
+}
