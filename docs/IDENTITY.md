@@ -209,11 +209,12 @@ pub struct Moment<'a> {
 
 **Which account state.** The account's own ops, folded. A device builds `Config` from its replica
 projection (`identity::Config::from_projection(&model::Projection, account)`); the server builds
-it from SQL rows (`chorus-server/src/identity.rs`, new) and caches it in `identity_cache`
-(§3.3), keyed by a seq watermark of the kinds in §3.2, as `fronts.rs` caches `front_system_cache`.
+it from SQL rows (`chorus-server/src/identity_load.rs`) and caches it with `identity_cache`
+(§3.3; `ACCESS.md` §4.3), keyed by config and presence `(seq, op_id)` watermarks plus the DB-wide
+random 128-bit `server_meta.generation`, as `fronts.rs` caches `front_system_cache`.
 Only structure is read: ids, kinds, flags, layers, times, audiences, shares. No name, note or
-label, so stages 1–4 work on sealed accounts. `Config` holds only `account:` scope records, so its
-cache watermark is the account scope's seq alone; `Chats` come from the space-scope caches.
+label, so stages 1–4 work on sealed accounts. `Config` and `identity_cache` track `account:` scope
+config and presence revisions; `Chats` is cached per space via `space.(chats_seq, chats_op_id)`.
 `layer_follow` is the current link per (front, layer), with its `follow:<layer>` clock; overrides
 are front state and come with presence. `locks` is the register in force for `Moment.presence`:
 for a current question the latest control per (front, subject, layer) by canonical (HLC, id);
@@ -707,7 +708,7 @@ not the numbers.
 
 | Slice | Migration | Adds |
 | --- | --- | --- |
-| I1 | `identity_relations` | `relationship_type`: `arity`, `is_directional`, `is_reciprocal`, `is_transitive`, `is_exclusive`, `priority`, `ends`, `template`, and one column per effect (`see`, `act`, `inseparable`, `one_shown`, `side`, `shown`, `present`, `listed`, `posts`, `see_messages`); `relationship`: `ends`, `since_at`, `until_at`, `is_certain` (default 1), `priority`, `condition`, the effect columns, `supersedes_id`, migration-source provenance; `relation_end (relationship_id, idx, role, kind, end_id)` WITHOUT ROWID, derived from `ends` for SQL readers; `identity_cache (account_id PK, version, last_seq, config)`; minimal `account.needs` if E2 has not added it |
+| I1 | `identity_relations` | `relationship_type`: `arity`, `is_directional`, `is_reciprocal`, `is_transitive`, `is_exclusive`, `priority`, `ends`, `template`, and one column per effect (`see`, `act`, `inseparable`, `one_shown`, `side`, `shown`, `present`, `listed`, `posts`, `see_messages`); `relationship`: `ends`, `since_at`, `until_at`, `is_certain` (default 1), `priority`, `condition`, the effect columns, `supersedes_id`, migration-source provenance; `relation_end (relationship_id, idx, role, kind, end_id)` WITHOUT ROWID, derived from `ends` for SQL readers; `identity_cache (account_id PK, version, config_seq, config_op_id, presence_seq, presence_op_id, config)` + `server_meta.generation` (128-bit random token) + `space.(chats_seq, chats_op_id)` (introduced earlier if `ACCESS-0` / Slice 0 lands first; `ACCESS.md` §4.3); minimal `account.needs` if E2 has not added it |
 | I2 | `identity_held` | `front_held (account_id, item_id, op_id, front_id, reason CHECK IN ('late','locked','unsettled','lineage'), detail, resolution, resolved_hlc, PK (account_id, item_id))`; ledger checkpoints, extending I1's minimal gate and E2's account.needs |
 | I3 | `identity_remap` | `remap (id, account_id, effective_at, until_at, scope, root_id, maintainer_id, visibility, companion_ids, reversed_at, created_at, hlc, clocks)`; `remap_entry (remap_id, entry_id, mode, past, counts, handles)`; `remap_member (remap_id, entry_id, side CHECK IN ('from','to'), member_id, position)`; private ingest-ledger checkpoints; `identity_release` journal per (source account, viewer), staged/released snapshots, due floors and selector manifest; card variant keys and view-specific open-poll tally cache (§4.8–§4.9) |
 | I4 | `identity_time_rules` | system offset schedule (plain JSON, field clocks); release-journal support for relation and condition changes |
