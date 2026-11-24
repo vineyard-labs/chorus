@@ -117,18 +117,22 @@ pub fn copy_is_current(copy: &Path, live: &Connection) -> anyhow::Result<bool> {
     Ok(generation(&copied)? == generation(live)?)
 }
 
+/// What [`take`] runs after the database copy and before any blob (tests only): a stand-in for a
+/// purge committing exactly there.
+type AfterDbCopy = Box<dyn Fn(&Path)>;
+
 thread_local! {
     /// Tests only (`tests/purge_stores.rs` is an integration test, so this is in every build): what
     /// to do after `VACUUM INTO` and before any blob is copied, to stand in for a purge committing
     /// exactly there. Unarmed it does nothing.
-    static AFTER_DB_COPY: std::cell::RefCell<Option<Box<dyn Fn(&Path)>>> =
+    static AFTER_DB_COPY: std::cell::RefCell<Option<AfterDbCopy>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// Arm (or disarm with `None`) what [`take`] runs after the database copy and before it copies any
 /// blob (round 3 finding 11's test).
 #[doc(hidden)]
-pub fn after_db_copy(f: Option<Box<dyn Fn(&Path)>>) {
+pub fn after_db_copy(f: Option<AfterDbCopy>) {
     AFTER_DB_COPY.with(|c| *c.borrow_mut() = f);
 }
 

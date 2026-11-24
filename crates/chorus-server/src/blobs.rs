@@ -2339,22 +2339,50 @@ mod tests {
     /// D-443 (round 3 finding 7): one table over the same seeded states for every caller that asks
     /// "may this destination go" - the rule itself, a purge's file phase, an upload being dropped,
     /// the orphan-promotion repair and the cleanup sweep. Every cell must agree about the file.
+    /// One row of [`every_caller_answers_the_destination_question_the_same_way`]: the seeded state
+    /// and what every caller must answer about its destination file.
+    struct MatrixCell {
+        state: ClaimState,
+        may_go_a: bool,
+        may_go_empty: bool,
+        purge_deletes: bool,
+        upload_deletes: Option<bool>,
+        sweep_deletes: bool,
+    }
+
+    impl MatrixCell {
+        fn new(
+            state: ClaimState,
+            may_go_a: bool,
+            may_go_empty: bool,
+            purge_deletes: bool,
+            upload_deletes: Option<bool>,
+            sweep_deletes: bool,
+        ) -> Self {
+            Self { state, may_go_a, may_go_empty, purge_deletes, upload_deletes, sweep_deletes }
+        }
+    }
+
     #[test]
     fn every_caller_answers_the_destination_question_the_same_way() {
         use ClaimState::*;
         let _sweep = sweep_lock();
         // (state, may go with A going, may go with nothing going, purge deletes, upload drop
         //  deletes (None = no upload of A to drop), sweep deletes)
-        let table: &[(ClaimState, bool, bool, bool, Option<bool>, bool)] = &[
-            (Unreferenced, true, true, true, None, true),
-            (GoingUploader, true, false, true, None, false),
-            (SurvivingUploader, false, false, false, None, false),
-            (SurvivingHolder, false, false, false, None, false),
-            (LiveUpload, false, false, false, None, false),
-            (LivePromotion, false, false, false, None, false),
-            (SameAccountRePromotion, true, false, true, Some(true), false),
+        let table = &[
+            MatrixCell::new(Unreferenced, true, true, true, None, true),
+            MatrixCell::new(GoingUploader, true, false, true, None, false),
+            MatrixCell::new(SurvivingUploader, false, false, false, None, false),
+            MatrixCell::new(SurvivingHolder, false, false, false, None, false),
+            MatrixCell::new(LiveUpload, false, false, false, None, false),
+            MatrixCell::new(LivePromotion, false, false, false, None, false),
+            MatrixCell::new(SameAccountRePromotion, true, false, true, Some(true), false),
         ];
-        for &(state, may_go_a, may_go_empty, purge_deletes, upload_deletes, sweep_deletes) in table {
+        for cell in table {
+            let state = cell.state;
+            let (may_go_a, may_go_empty) = (cell.may_go_a, cell.may_go_empty);
+            let (purge_deletes, upload_deletes, sweep_deletes) =
+                (cell.purge_deletes, cell.upload_deletes, cell.sweep_deletes);
             let going_a = [A.to_string()];
 
             let s = seeded(state);
