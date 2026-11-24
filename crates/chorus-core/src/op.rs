@@ -74,6 +74,13 @@ impl Op {
     }
 }
 
+/// Whether `op` creates the entity it names (`Create` | `Append`, DATA_MODEL §3): the op a
+/// dependent op waits for, and the one whose own id must never read as a dependency of itself
+/// (ACCESS §3.1, D-443 one answer to "does this op make an entity").
+pub fn creates(op: &Op) -> bool {
+    spec(&op.kind).is_some_and(|s| matches!(s.action, Action::Create | Action::Append))
+}
+
 fn nonempty_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }

@@ -345,6 +345,34 @@ pub enum ParentState {
     Unknown,
 }
 
+/// Every entity `op` depends on: what must already exist in the log for the server to judge it.
+///
+/// The one answer to "what does this op name" (ACCESS §3.1, D-443): the union of `op.entity()` and
+/// [`op::message_subject`] — except that a creating op ([`op::creates`]) omits the entity it makes,
+/// so a creating op's own new id never reads [`ParentState::Unknown`] — plus the payload ids it
+/// refers to (`parent_message_id`, `reply_to`, `forward_of_id`, `channel_id`). Never names `op`
+/// itself.
+pub fn deps(op: &Op) -> BTreeSet<String> {
+    let creating = op::creates(op);
+    let own = op.entity().filter(|id| !id.is_empty());
+    // A dependent of a creating op names the *entity*, never the op: skip our own id.
+    let names_self = |id: &str| id == op.id;
+    let mut out = BTreeSet::new();
+    let mut add = |id: Option<&str>| {
+        if let Some(id) = id.filter(|id| !id.is_empty() && !names_self(id)) {
+            out.insert(id.to_string());
+        }
+    };
+    if !creating {
+        add(own);
+    }
+    add(op::message_subject(op).filter(|id| !creating || Some(*id) != own));
+    for key in ["parent_message_id", "reply_to", "forward_of_id", "channel_id"] {
+        add(op.payload.get(key).and_then(|v| v.as_str()));
+    }
+    out
+}
+
 /// Maximum `unknown_parent` retry attempts before moving a held op to *Sync issues* (Opus 3 / Hydrogen 4),
 /// for a parent the device has never had ([`ParentState::Unknown`]).
 pub const UNKNOWN_PARENT_MAX_RETRIES: u32 = 5;
@@ -856,29 +884,51 @@ impl ClientStore for MemStore {
         }
     }
     fn parent_state(&self, id: &str) -> ParentState {
-        let Some(entity) = self.ops.get(id).and_then(|o| o.entity()) else { return ParentState::Unknown };
-        if self.dismissed_parents.contains(entity) {
+        let Some(op) = self.ops.get(id) else { return ParentState::Unknown };
+        // `Rejected > Pending > Unknown > Confirmed` over every dependency (ACCESS §3.1).
+        let dependencies = deps(op);
+        if dependencies.is_empty() {
+            return ParentState::Unknown;
+        }
+        let mut state = ParentState::Confirmed;
+        for dep in &dependencies {
+            state = strictest(state, self.dep_state(dep, id));
+            if state == ParentState::Rejected {
+                break;
+            }
+        }
+        state
+    }
+}
+
+/// The worse of two [`ParentState`]s: `Rejected > Pending > Unknown > Confirmed`.
+fn strictest(a: ParentState, b: ParentState) -> ParentState {
+    match (a, b) {
+        (ParentState::Rejected, _) | (_, ParentState::Rejected) => ParentState::Rejected,
+        (ParentState::Pending, _) | (_, ParentState::Pending) => ParentState::Pending,
+        (ParentState::Unknown, _) | (_, ParentState::Unknown) => ParentState::Unknown,
+        (ParentState::Confirmed, ParentState::Confirmed) => ParentState::Confirmed,
+    }
+}
+
+impl MemStore {
+    /// What this device knows about one dependency `dep` of op `id`: the strictest state among the
+    /// creating ops it holds for that entity, and [`ParentState::Unknown`] when it holds none.
+    fn dep_state(&self, dep: &str, id: &str) -> ParentState {
+        if self.dismissed_parents.contains(dep) {
             return ParentState::Rejected;
         }
-        let creating = |o: &&Op| {
-            o.id != id
-                && o.entity() == Some(entity)
-                && crate::op::spec(&o.kind)
-                    .is_some_and(|s| matches!(s.action, crate::op::Action::Create | crate::op::Action::Append))
-        };
         let mut state = ParentState::Unknown;
-        for o in self.ops.values().filter(creating) {
+        for o in self.ops.values().filter(|o| o.id != id && o.entity() == Some(dep) && op::creates(o)) {
             if self.rejected.contains_key(&o.id) {
                 return ParentState::Rejected;
             }
             // a copy being restored to a restored server is on its way again, like a new one
-            state = if o.seq.is_none() || self.restoring.contains(&o.id) {
-                ParentState::Pending
-            } else if state == ParentState::Pending {
-                state
-            } else {
-                ParentState::Confirmed
-            };
+            if o.seq.is_none() || self.restoring.contains(&o.id) {
+                state = ParentState::Pending;
+            } else if state == ParentState::Unknown {
+                state = ParentState::Confirmed;
+            }
         }
         state
     }
@@ -1645,5 +1695,268 @@ mod tests {
             replica.store.rejected.contains_key(&edit.id),
             "edit whose rejected parent was dismissed from Sync issues must move to rejected"
         );
+    }
+
+    fn local_op(n: u64, kind: &str, scope: &str, entity: Option<&str>, payload: serde_json::Value) -> Op {
+        Op {
+            id: crate::id::new_id(n, [n as u8; 10]),
+            kind: kind.into(),
+            v: 1,
+            scope: scope.into(),
+            entity_id: entity.map(str::to_string),
+            hlc: crate::hlc::Hlc::new(n, 0, 1),
+            device_at: n as i64,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: time::TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload,
+            seq: None,
+            account_id: None,
+            device_id: None,
+            occurred_at: None,
+            received_at: None,
+        }
+    }
+
+    #[test]
+    fn parent_state_evaluates_lattice_across_multiple_dependencies() {
+        let mut store = MemStore::default();
+        let space_scope = "space:0192f8c2-0000-7000-8000-000000000001";
+        let t_conf = crate::id::new_id(100, [1; 10]);
+        let t_pend = crate::id::new_id(101, [2; 10]);
+        let m_conf = crate::id::new_id(102, [3; 10]);
+        let m_pend = crate::id::new_id(103, [4; 10]);
+        let m_rest = crate::id::new_id(104, [5; 10]);
+        let m_rej = crate::id::new_id(105, [6; 10]);
+        let m_dis = crate::id::new_id(106, [7; 10]);
+        let m_unk = crate::id::new_id(107, [8; 10]);
+
+        let mut op_t_conf =
+            local_op(1, "channel.create", space_scope, Some(&t_conf), serde_json::json!({"kind": "text"}));
+        op_t_conf.seq = Some(1);
+        store.put_remote(op_t_conf);
+
+        let op_t_pend = local_op(2, "channel.create", space_scope, Some(&t_pend), serde_json::json!({"kind": "text"}));
+        store.add_local(op_t_pend);
+
+        let mut op_m_conf =
+            local_op(3, "message.send", space_scope, Some(&m_conf), serde_json::json!({"channel_id": t_conf}));
+        op_m_conf.seq = Some(2);
+        store.put_remote(op_m_conf);
+
+        let op_m_pend =
+            local_op(4, "message.send", space_scope, Some(&m_pend), serde_json::json!({"channel_id": t_conf}));
+        store.add_local(op_m_pend);
+
+        let mut op_m_rest =
+            local_op(5, "message.send", space_scope, Some(&m_rest), serde_json::json!({"channel_id": t_conf}));
+        op_m_rest.seq = Some(3);
+        store.put_remote(op_m_rest);
+        store.demote_for_restore(space_scope);
+        // re-confirm op_t_conf and op_m_conf so only op_m_rest remains restoring
+        for mut o in [
+            local_op(1, "channel.create", space_scope, Some(&t_conf), serde_json::json!({"kind": "text"})),
+            local_op(3, "message.send", space_scope, Some(&m_conf), serde_json::json!({"channel_id": t_conf})),
+        ] {
+            o.seq = Some(10);
+            store.put_remote(o);
+        }
+
+        let op_m_rej =
+            local_op(6, "message.send", space_scope, Some(&m_rej), serde_json::json!({"channel_id": t_conf}));
+        store.add_local(op_m_rej.clone());
+        store.reject(
+            &op_m_rej.id,
+            AckError { code: "forbidden".into(), message: "denied".into(), retry: false, retry_after_ms: None },
+        );
+
+        store.dismissed_parents.insert(m_dis.clone());
+
+        let send_pending = local_op(
+            10,
+            "message.send",
+            space_scope,
+            Some(&crate::id::new_id(200, [10; 10])),
+            serde_json::json!({"channel_id": t_conf, "reply_to": m_pend}),
+        );
+        let send_restoring = local_op(
+            11,
+            "message.send",
+            space_scope,
+            Some(&crate::id::new_id(201, [11; 10])),
+            serde_json::json!({"channel_id": t_conf, "forward_of_id": m_rest}),
+        );
+        let send_unknown = local_op(
+            12,
+            "message.send",
+            space_scope,
+            Some(&crate::id::new_id(202, [12; 10])),
+            serde_json::json!({"channel_id": t_conf, "reply_to": m_unk}),
+        );
+        let send_pending_plus_unknown = local_op(
+            13,
+            "message.send",
+            space_scope,
+            Some(&crate::id::new_id(203, [13; 10])),
+            serde_json::json!({"channel_id": t_pend, "reply_to": m_unk}),
+        );
+        let send_rejected = local_op(
+            14,
+            "message.send",
+            space_scope,
+            Some(&crate::id::new_id(204, [14; 10])),
+            serde_json::json!({"channel_id": t_conf, "reply_to": m_rej}),
+        );
+        let send_pending_plus_rejected = local_op(
+            15,
+            "message.send",
+            space_scope,
+            Some(&crate::id::new_id(205, [15; 10])),
+            serde_json::json!({"channel_id": t_pend, "reply_to": m_rej}),
+        );
+        let send_dismissed = local_op(
+            16,
+            "message.send",
+            space_scope,
+            Some(&crate::id::new_id(206, [16; 10])),
+            serde_json::json!({"channel_id": t_conf, "reply_to": m_dis}),
+        );
+        let send_all_confirmed = local_op(
+            17,
+            "message.send",
+            space_scope,
+            Some(&crate::id::new_id(207, [17; 10])),
+            serde_json::json!({"channel_id": t_conf, "reply_to": m_conf}),
+        );
+        let poll_close_unknown_chan =
+            local_op(18, "message.poll_close", space_scope, Some(&m_conf), serde_json::json!({"channel_id": m_unk}));
+
+        for o in [
+            &send_pending,
+            &send_restoring,
+            &send_unknown,
+            &send_pending_plus_unknown,
+            &send_rejected,
+            &send_pending_plus_rejected,
+            &send_dismissed,
+            &send_all_confirmed,
+            &poll_close_unknown_chan,
+        ] {
+            store.add_local(o.clone());
+        }
+
+        assert_eq!(store.parent_state(&send_pending.id), ParentState::Pending);
+        assert_eq!(store.parent_state(&send_restoring.id), ParentState::Pending);
+        assert_eq!(store.parent_state(&send_unknown.id), ParentState::Unknown);
+        assert_eq!(store.parent_state(&send_pending_plus_unknown.id), ParentState::Pending);
+        assert_eq!(store.parent_state(&send_rejected.id), ParentState::Rejected);
+        assert_eq!(store.parent_state(&send_pending_plus_rejected.id), ParentState::Rejected);
+        assert_eq!(store.parent_state(&send_dismissed.id), ParentState::Rejected);
+        assert_eq!(store.parent_state(&send_all_confirmed.id), ParentState::Confirmed);
+        assert_eq!(store.parent_state(&poll_close_unknown_chan.id), ParentState::Unknown);
+    }
+
+    #[test]
+    fn non_creating_ops_track_entity_and_creating_ops_exclude_own_entity() {
+        let mut store = MemStore::default();
+        let acct = "account:0192f8c2-0000-7000-8000-000000000002";
+        let space = "space:0192f8c2-0000-7000-8000-000000000001";
+
+        let ch = crate::id::new_id(300, [20; 10]);
+        let post = crate::id::new_id(301, [21; 10]);
+        let member = crate::id::new_id(302, [22; 10]);
+        let group = crate::id::new_id(303, [23; 10]);
+        let att = crate::id::new_id(304, [24; 10]);
+
+        let op_ch = local_op(20, "channel.create", space, Some(&ch), serde_json::json!({"kind": "text"}));
+        let op_post = local_op(21, "post.create", acct, Some(&post), serde_json::json!({"text": "hi"}));
+        let op_member = local_op(22, "member.create", acct, Some(&member), serde_json::json!({"name": "Kai"}));
+        let op_group = local_op(23, "group.create", acct, Some(&group), serde_json::json!({"name": "Sys"}));
+        let op_att =
+            local_op(24, "attachment.create", space, Some(&att), serde_json::json!({"blob_hash": "a".repeat(64)}));
+        for o in [&op_ch, &op_post, &op_member, &op_group, &op_att] {
+            store.add_local(o.clone());
+        }
+
+        // Creating ops do not include their own entity in deps; with no other deps, they read Unknown (never self-match Pending).
+        assert_eq!(store.parent_state(&op_ch.id), ParentState::Unknown);
+        assert_eq!(store.parent_state(&op_post.id), ParentState::Unknown);
+        assert_eq!(store.parent_state(&op_member.id), ParentState::Unknown);
+        assert_eq!(store.parent_state(&op_group.id), ParentState::Unknown);
+        assert_eq!(store.parent_state(&op_att.id), ParentState::Unknown);
+
+        // Non-creating ops track op.entity().
+        let ch_set = local_op(30, "channel.set", space, Some(&ch), serde_json::json!({"name": "renamed"}));
+        let ch_arch = local_op(31, "channel.archive", space, Some(&ch), serde_json::json!({}));
+        let ch_del = local_op(32, "channel.delete", space, Some(&ch), serde_json::json!({}));
+        let ch_perm = local_op(
+            33,
+            "channel.set_permission",
+            space,
+            Some(&ch),
+            serde_json::json!({"target_type": "role", "target_id": "everyone", "allow": ["view"], "deny": []}),
+        );
+        let post_edit = local_op(34, "post.edit", acct, Some(&post), serde_json::json!({"text": "edited"}));
+        let post_del = local_op(35, "post.delete", acct, Some(&post), serde_json::json!({}));
+        let member_set = local_op(36, "member.set", acct, Some(&member), serde_json::json!({"name": "Kai2"}));
+        let group_add = local_op(37, "group.add_member", acct, Some(&group), serde_json::json!({"member_id": member}));
+        let att_set = local_op(38, "attachment.set", space, Some(&att), serde_json::json!({"alt_text": "alt"}));
+        // Creating thread op tracks parent_message_id (excluding its own entity id).
+        let thread = local_op(
+            39,
+            "channel.create",
+            space,
+            Some(&crate::id::new_id(305, [25; 10])),
+            serde_json::json!({"kind": "thread", "parent_message_id": post}),
+        );
+        // Creating message in channel `ch` omits its own entity and tracks `ch`.
+        let msg_in_ch = local_op(
+            40,
+            "message.send",
+            space,
+            Some(&crate::id::new_id(306, [26; 10])),
+            serde_json::json!({"channel_id": ch, "text": "hello"}),
+        );
+
+        for o in [
+            &ch_set,
+            &ch_arch,
+            &ch_del,
+            &ch_perm,
+            &post_edit,
+            &post_del,
+            &member_set,
+            &group_add,
+            &att_set,
+            &thread,
+            &msg_in_ch,
+        ] {
+            store.add_local(o.clone());
+            assert_eq!(store.parent_state(&o.id), ParentState::Pending, "while creating op pending: {}", o.kind);
+        }
+
+        // Confirm all creating ops -> non-creating ops and creating ops with confirmed channel/parent read Confirmed.
+        for (idx, mut o) in [op_ch, op_post, op_member, op_group, op_att].into_iter().enumerate() {
+            o.seq = Some(idx as i64 + 1);
+            store.put_remote(o);
+        }
+        for o in [
+            &ch_set,
+            &ch_arch,
+            &ch_del,
+            &ch_perm,
+            &post_edit,
+            &post_del,
+            &member_set,
+            &group_add,
+            &att_set,
+            &thread,
+            &msg_in_ch,
+        ] {
+            assert_eq!(store.parent_state(&o.id), ParentState::Confirmed, "once creating op confirmed: {}", o.kind);
+        }
     }
 }
