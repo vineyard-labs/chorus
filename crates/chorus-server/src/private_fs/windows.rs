@@ -386,12 +386,13 @@ pub(crate) mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             set_dacl(&dir, &sddl);
             ensure_private_dir(&dir).unwrap();
-            let sddl_after = GetNamedSecurityInfo(dir.as_os_str(), SeObjectType::SE_FILE_OBJECT, SecurityInformation::Dacl)
-                .unwrap()
-                .as_sddl()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned();
+            let sddl_after =
+                GetNamedSecurityInfo(dir.as_os_str(), SeObjectType::SE_FILE_OBJECT, SecurityInformation::Dacl)
+                    .unwrap()
+                    .as_sddl()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
             assert!(!sddl_after.contains("AU"), "AU ACE survived tightening for {sddl}: {sddl_after}");
             assert!(
                 sddl_after.strip_prefix("D:").and_then(|r| r.split('(').next()).is_some_and(|f| f.contains('P')),
@@ -404,7 +405,12 @@ pub(crate) mod tests {
         let target_dir = parent.0.join("target-dir");
         std::fs::create_dir(&target_dir).unwrap();
         let junction = parent.0.join("junction");
-        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&junction).arg(&target_dir).output().unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target_dir)
+            .output()
+            .unwrap();
         assert!(made.status.success(), "mklink /J failed");
         assert!(ensure_private_dir(&junction).is_err());
         assert!(readable_by_authenticated_users(&target_dir), "junction target was not touched");

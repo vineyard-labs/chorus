@@ -479,8 +479,7 @@ async fn handle(
             // list request after the named number with a retryable 503.
             let list_number = inner.list_requests.fetch_add(1, Ordering::Relaxed) + 1;
             if inner.fail_list_after.lock().unwrap().is_some_and(|after| list_number > after) {
-                return (StatusCode::SERVICE_UNAVAILABLE, xml_error("ServiceUnavailable", "try again"))
-                    .into_response();
+                return (StatusCode::SERVICE_UNAVAILABLE, xml_error("ServiceUnavailable", "try again")).into_response();
             }
             // A 200 that is not a listing: an error body or arbitrary bytes (a broken proxy).
             match *inner.listing.lock().unwrap() {
