@@ -481,6 +481,56 @@ fn a_dm_space_cannot_withhold_its_member_names() {
     assert_eq!(w.count("SELECT count(*) FROM space_sharing WHERE space_id = ?1", &[&dm_space]), 0);
 }
 
+/// D3 merge regression (Neon r10 finding 1, privacy leak, D-443): the DM `member_ids` branch of the
+/// author cards and of the avatar gate lists a chat's kept members without reading that chat's
+/// ancestry. A thread hanging under a private aside is exactly such a chat: `perms::can_sql` asks
+/// only the *root* channel for `view`, and in a DM both participants view it, so the aside's thread
+/// leaked its member card and avatar to the other side. Both production queries must route through
+/// `visibility::visible_channel_sql`, as `public_author_source` (the reference) always did.
+#[test]
+fn dm_thread_under_aside_hides_member_card_and_avatar() {
+    let mut w = World::new();
+    let a = w.account("system", "lanterns");
+    let b = w.account("person", "robin");
+    let kai = w.member(&a, "Kai");
+    let secret = w.member_with(&a, json!({"name": "Secret", "avatar_blob": "secret-av"}));
+    let (dm_space, general) = dm(&mut w, &a, &b);
+    let at = w.at();
+    let aside = w.say_at(
+        &a,
+        &dm_space,
+        &general,
+        &[&kai],
+        "a private aside",
+        at,
+        json!({"visibility": {"mode": "system_only"}}),
+    );
+    // a thread under the aside, kept to a member of alice's who never wrote anything public
+    w.channel(&a, &dm_space, "thread", "t_aside", json!({"parent_message_id": aside, "member_ids": [&secret]}));
+
+    let listed = |v: &Value| -> Vec<String> {
+        v["members"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str().map(str::to_string)).collect()
+    };
+    // the reference already walks the ancestry: nothing under the aside is reachable for robin
+    let reference = spaces::authors_reference(&w.c, &b, &dm_space).unwrap();
+    assert!(!listed(&reference).contains(&secret), "the reference must hide the aside's member");
+    assert!(!spaces::author_avatar_visible_reference(&w.c, &b, "secret-av").unwrap());
+    // ... and the production queries must answer exactly the same
+    let prod = spaces::authors(&w.c, &b, &dm_space).unwrap();
+    assert!(!listed(&prod).contains(&secret), "a DM thread under a private aside leaked its member card");
+    assert!(!listed(&prod).contains(&kai), "a DM thread under a private aside leaked its author's card");
+    assert_eq!(prod, reference, "the production author cards must equal the reference");
+    assert!(
+        !spaces::author_avatar_visible(&w.c, &b, "secret-av").unwrap(),
+        "the avatar gate served the blob of a member only a hidden-aside chat names"
+    );
+    assert_eq!(
+        spaces::author_avatar_visible(&w.c, &b, "secret-av").unwrap(),
+        spaces::author_avatar_visible_reference(&w.c, &b, "secret-av").unwrap(),
+        "the avatar gate must equal the reference"
+    );
+}
+
 /// The avatar gate (D9 item 3): `spaces::author_avatar_visible` answers exactly what the old
 /// whole-history source answered, for every member with an avatar and every viewer.
 #[test]
