@@ -39,7 +39,15 @@ internal object SealKeyStore {
     fun spki(context: Context): ByteArray = provider(context).material().second
 
     /** [pkcs8] as base64url without padding, the form core's `seal_ecies_unwrap` takes. */
-    fun pkcs8Base64(context: Context): String = b64url(pkcs8(context))
+    fun pkcs8Base64(context: Context): String {
+        // the private half is a secret even on its way into text: the array is zeroed afterwards
+        val privateHalf = pkcs8(context)
+        try {
+            return b64url(privateHalf)
+        } finally {
+            privateHalf.fill(0)
+        }
+    }
 
     /**
      * `seal_sig` for this device (§4.1): the device key's ECDSA over the seal key's SPKI, as the
@@ -77,7 +85,7 @@ internal const val SPKI_LEN = 91
 /**
  * The fixed DER prefix of a P-256 SPKI: `SEQUENCE { AlgorithmIdentifier { id-ecPublicKey,
  * prime256v1 }, BIT STRING 0x00 0x04 … }` followed by X and Y. Core's `keys::crypto::spki`
- * produces exactly these 26 bytes (§4.9), so a key whose shape differs is refused rather than
+ * produces exactly these 27 bytes (§4.9), so a key whose shape differs is refused rather than
  * sent to the server.
  */
 internal val CANONICAL_SPKI_PREFIX: ByteArray = byteArrayOf(

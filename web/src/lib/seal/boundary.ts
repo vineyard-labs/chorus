@@ -42,6 +42,9 @@ const bufferOf = getter(typedArrayPrototype, 'buffer');
 const detachedOf = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached')?.get as
   | ((this: unknown) => boolean)
   | undefined;
+// ES2024; its own methods throw on a view a resized buffer left out of bounds, which is a cheap way
+// to tell one from a real zero length
+const sliceOf = (typedArrayPrototype as unknown as { slice(start: number, end: number): unknown }).slice;
 
 /**
  * How deep a JSON argument may nest here. Far past every limit core applies (128 for a sealed
@@ -187,7 +190,20 @@ export function attachedLength(value: unknown): number | undefined {
       // a view of a SharedArrayBuffer, which cannot be detached
     }
   }
-  return lengthOf.call(value) as number;
+  const length = lengthOf.call(value) as number;
+  if (length === 0) {
+    // ES2024: a resizable buffer shrunk below its view leaves the view out of bounds and *not*
+    // detached, and its `length` reads 0 — the same 0 a real empty view reads. One of its own
+    // methods throws for the first and answers an empty array for the second, so the two are told
+    // apart here: the copy `Inputs.bytes` would refuse is refused by its measure too, instead of
+    // reading as a zero-length field (laneB F8, Neon nit)
+    try {
+      sliceOf.call(value, 0, 0);
+    } catch {
+      return undefined;
+    }
+  }
+  return length;
 }
 
 /** One call's reading of its arguments, and the buffers it owns until `clear`. */

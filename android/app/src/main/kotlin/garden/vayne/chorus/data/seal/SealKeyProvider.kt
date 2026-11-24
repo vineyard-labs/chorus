@@ -141,19 +141,30 @@ internal class SealKeyProvider(
         }
         // the wrapper throws SealKeyLostException when its key is missing or invalidated
         val plain = wrapper().open(wrapped.copyOfRange(1, wrapped.size))
-        if (plain.size <= SPKI_LEN) throw SealKeyLostException("the seal key file is damaged")
-        val spki = plain.copyOfRange(plain.size - SPKI_LEN, plain.size)
         try {
-            requireCanonicalSpki(spki)
-        } catch (e: IllegalArgumentException) {
-            throw SealKeyLostException("the seal key is not a P-256 key this app can use", e)
+            if (plain.size <= SPKI_LEN) throw SealKeyLostException("the seal key file is damaged")
+            val spki = plain.copyOfRange(plain.size - SPKI_LEN, plain.size)
+            try {
+                requireCanonicalSpki(spki)
+            } catch (e: IllegalArgumentException) {
+                throw SealKeyLostException("the seal key is not a P-256 key this app can use", e)
+            }
+            return plain.copyOfRange(0, plain.size - SPKI_LEN) to spki
+        } finally {
+            // the joined PKCS#8 ‖ SPKI is the private key: only the two copies leave this scope
+            plain.fill(0)
         }
-        return plain.copyOfRange(0, plain.size - SPKI_LEN) to spki
     }
 
     private fun make(wrappingKey: WrappingKey): Pair<ByteArray, ByteArray> {
         val (pkcs8, spki) = generate()
-        val wrapped = byteArrayOf(VERSION) + wrappingKey.seal(pkcs8 + spki)
+        val material = pkcs8 + spki
+        val wrapped = try {
+            byteArrayOf(VERSION) + wrappingKey.seal(material)
+        } finally {
+            // the joined PKCS#8 ‖ SPKI is a secret too: the caller keeps only the two halves
+            material.fill(0)
+        }
         val directory = file.parentFile ?: throw IllegalStateException("the seal key has no directory")
         // a name of its own per write: two writers must never share one temporary file
         val temporary = File.createTempFile(TEMP_PREFIX, ".tmp", directory)

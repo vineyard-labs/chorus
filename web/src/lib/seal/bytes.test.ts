@@ -1,7 +1,8 @@
 // The byte helpers' own edges, which no vector can show: what a failed decode leaves in memory.
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { unb64 } from './bytes';
+import { Inputs } from './boundary';
+import { bytesLength, unb64 } from './bytes';
 import { SealError } from './errors';
 import { parseEnvelope, SwError } from './sw';
 
@@ -57,5 +58,29 @@ describe('a refused base64url text leaves no decoded bytes behind (F3-A5)', () =
   it('still decodes canonical text', () => {
     expect(unb64('_-8')).toEqual(new Uint8Array([0xff, 0xef]));
     expect(unb64('')).toEqual(new Uint8Array(0));
+  });
+});
+
+describe('a view a shrunk resizable buffer left out of bounds is no bytes (laneB F8, Neon nit)', () => {
+  it('bytesLength, Inputs.measure and Inputs.bytes answer bad_input alike', () => {
+    // the project's lib types predate ES2024's resizable buffers; the runtime has them
+    const Resizable = ArrayBuffer as unknown as new (
+      length: number,
+      options: { maxByteLength: number },
+    ) => ArrayBuffer & { resize(byteLength: number): void; readonly detached: boolean };
+    const buffer = new Resizable(64, { maxByteLength: 64 });
+    const view = new Uint8Array(buffer, 32, 32);
+    buffer.resize(40);
+    // the engine reports the out-of-bounds view as empty and not detached: its length alone is no
+    // answer, and a reader that trusted it would measure a field as 0 bytes (or accept an empty one)
+    expect(view.length).toBe(0);
+    expect(buffer.detached).toBe(false);
+    expect(bytesLength(view)).toBeUndefined();
+    const i = new Inputs(() => new SealError('bad_input'));
+    expect(() => i.measure(view)).toThrow(SealError);
+    expect(() => i.bytes(view)).toThrow(SealError);
+    // a genuinely empty view, and an empty view at the end of its buffer, are still 0 bytes
+    expect(bytesLength(new Uint8Array(0))).toBe(0);
+    expect(bytesLength(new Uint8Array(new ArrayBuffer(8), 8, 0))).toBe(0);
   });
 });

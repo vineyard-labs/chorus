@@ -2,7 +2,7 @@
   "args": [
     "{\"$s\":2,\"x\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"
   ],
-  "description": "An unknown member nested one past the 128 containers JSON text may hold is refused before the version is read: bad_input, where a reader of the parsed value answers newer_version (laneB F7, Opus 1)",
+  "description": "An unknown member nested 128 containers deep (one past serde_json's 127-container limit) is refused before the version is read: bad_input, where a reader of the parsed value answers newer_version (laneB F7, Opus 1)",
   "expect": {
     "error": true,
     "message": "bad_input"
