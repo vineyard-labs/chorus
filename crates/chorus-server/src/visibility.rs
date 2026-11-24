@@ -55,6 +55,23 @@ pub fn message_channel_sql(id: &str) -> String {
     message_meta_sql(id, "channel_id")
 }
 
+/// SQL boolean: `id` names a message that was physically erased by a purge (no projected row, but
+/// a purged `message.send`/`message.forward` tombstone). The structure survives (D-463); the
+/// message itself is gone.
+pub fn message_erased_sql(id: &str) -> String {
+    format!(
+        "(NOT EXISTS (SELECT 1 FROM message m WHERE m.id = {id})
+          AND EXISTS (SELECT 1 FROM op t WHERE t.entity_id = {id}
+                        AND t.kind IN ('message.send', 'message.forward') AND {}))",
+        crate::data_locations::is_purged_sql("t")
+    )
+}
+
+/// [`message_erased_sql`] from the database.
+pub fn message_erased(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached(&format!("SELECT {}", message_erased_sql("?1")))?.query_row([id], |r| r.get(0))
+}
+
 /// The account a message was sent by, from its row or its tombstone.
 pub fn message_account_sql(id: &str) -> String {
     message_meta_sql(id, "account_id")
@@ -223,9 +240,16 @@ impl Chains {
     }
 }
 
-/// The ids among `ids` of messages `account` may not read by the history rule alone.
+/// The ids among `ids` of messages `account` may not read by the history rule alone. Both known
+/// kinds count: a projected row and a purged tombstone (which still knows its channel and receive
+/// time, D-463); an unknown id is an early reference and passes.
 fn history_hidden_sql() -> String {
-    format!("SELECT m.id FROM message m WHERE m.id IN ({{ids}}) AND NOT {}", history_sql("?1", "m"))
+    format!(
+        "SELECT x.id FROM (SELECT value AS id FROM json_each(json_array({{ids}}))) x
+          WHERE {} AND NOT {}",
+        message_known_sql("x.id"),
+        message_history_sql("?1", "x.id")
+    )
 }
 
 fn visible_attachment_sql(account: &str) -> String {
@@ -256,9 +280,17 @@ fn own_or_public(owner: Option<&str>, visibility: Option<&str>, author: &str) ->
 /// `perms::write_decision` applies the right refusal (`forbidden` / D-271 `chat_read_only`).
 fn channel_accessible(conn: &Connection, author: &str, channel_id: &str) -> rusqlite::Result<bool> {
     let outcome = crate::ancestry::walk(conn, channel_id)?;
-    let hist_sql = format!("SELECT {} FROM message m WHERE m.id = ?1", history_sql("?2", "m"));
+    let hist_sql = format!("SELECT {}", crate::visibility::message_history_sql("?2", "?1"));
     for step in outcome.hops() {
         let Some(parent) = step.via_parent.as_ref() else { continue };
+        // D-271/D-463: a thread under someone else's purged parent is read-only. The author's own
+        // erased parent stays writable (their own aside's thread), as it always has.
+        if parent.purged && parent.account_id.as_deref() != Some(author) {
+            return Ok(false);
+        }
+        if parent.purged {
+            continue;
+        }
         if !own_or_public(parent.account_id.as_deref(), parent.visibility.as_deref(), author) {
             return Ok(false);
         }
@@ -279,7 +311,7 @@ fn message_accessible(conn: &Connection, author: &str, id: &str) -> rusqlite::Re
     if !own_or_public(owner.as_deref(), visibility.as_deref(), author) {
         return Ok(false);
     }
-    let hist_sql = format!("SELECT {} FROM message m WHERE m.id = ?1", history_sql("?2", "m"));
+    let hist_sql = format!("SELECT {}", crate::visibility::message_history_sql("?2", "?1"));
     if !conn.prepare_cached(&hist_sql)?.query_row(params![id, author], |r| r.get::<_, bool>(0))? {
         return Ok(false);
     }
@@ -444,7 +476,9 @@ impl Lookups for Direct<'_> {
         Ok(crate::perms::is_member(self.conn, self.account, self.space)?)
     }
     fn message(&mut self, id: &str) -> anyhow::Result<bool> {
-        let sql = format!("SELECT EXISTS(SELECT 1 FROM message m WHERE m.id = ?2 AND {})", visible_message_sql("?1"));
+        // The row or a purged tombstone (D-463): a thread create under a purged public parent
+        // stays in sync, while a bare/aside tombstone fails closed.
+        let sql = format!("SELECT {}", message_visible_sql("?1", "?2"));
         Ok(self.conn.prepare_cached(&sql)?.query_row(params![self.account, id], |r| r.get(0))?)
     }
     fn channel(&mut self, id: &str) -> anyhow::Result<bool> {
@@ -584,7 +618,10 @@ fn visible_page(
             conn,
             account,
             &asked.messages,
-            &format!("SELECT m.id FROM message m WHERE m.id IN ({{ids}}) AND {}", visible_message_sql("?1")),
+            &format!(
+                "SELECT x.id FROM (SELECT value AS id FROM json_each(json_array({{ids}}))) x WHERE {}",
+                message_visible_sql("?1", "x.id")
+            ),
         )?,
         channels: matching_ids(
             conn,

@@ -230,10 +230,17 @@ fn role(conn: &Connection, account: &str, space: &str) -> rusqlite::Result<Optio
         .optional()
 }
 
+/// The one answer to "which channel is this message in, and who sent it" for permission checks
+/// (D-443, round 4 finding 4): the projected row or the purged tombstone that keeps both fields
+/// (D-463). An unknown id is `None` (an early reference).
 fn message_channel(conn: &Connection, message: &str) -> rusqlite::Result<Option<(String, Option<String>)>> {
-    conn.prepare_cached("SELECT channel_id, account_id FROM message WHERE id = ?1")?
-        .query_row([message], |r| Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get(1)?)))
-        .optional()
+    let sql = format!(
+        "SELECT coalesce({}, ''), {} WHERE {}",
+        crate::visibility::message_channel_sql("?1"),
+        crate::visibility::message_account_sql("?1"),
+        crate::visibility::message_known_sql("?1"),
+    );
+    conn.prepare_cached(&sql)?.query_row([message], |r| Ok((r.get::<_, String>(0)?, r.get(1)?))).optional()
 }
 
 /// Whether the op log has ever recorded an op for `entity_id` (including purged tombstones
@@ -360,6 +367,11 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     if o.kind == "message.edit"
         && let Some(id) = message_target(o)
     {
+        // A purged message has a structural tombstone but nothing editable (D-453, D-463): refuse
+        // for everyone, before the author check can let the purger's own account through.
+        if crate::visibility::message_erased(conn, id)? {
+            return Ok(Some(WriteDenial::forbidden("that message was erased")));
+        }
         match message_channel(conn, id)? {
             Some((_, Some(sender))) if sender != author => {
                 return Ok(Some(WriteDenial::forbidden("only its author can edit a message")));
@@ -381,7 +393,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     // D-271 / D-273: an archived or deleted chat, a deleted space or an erased (purged) thread
     // parent is read-only for everyone who can see the chat, with its own code (`chat_read_only`)
     // and reason. A soft-deleted (restorable) parent leaves the thread open.
-    if let Some(why) = read_only(conn, o)? {
+    if let Some(why) = read_only_with_author(conn, o, author)? {
         return Ok(Some(WriteDenial::read_only(why)));
     }
     // private chats (D-098) are a DM's only (D-155), but an exclusion is hard in any chat outside
@@ -418,8 +430,19 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         {
             return Ok(Some(WriteDenial::forbidden("you don't have the thread permission in this channel")));
         }
-        if let Err(msg) = crate::ancestry::check_new_thread_depth(conn, parent)? {
-            return Ok(Some(WriteDenial::with_code(crate::ancestry::TOO_DEEP_CODE, msg)));
+        // D-271/D-463: a purged parent (or a chain through one) is erased: no new child thread,
+        // for anyone. After the view check, so a hidden channel never discloses the parent's state.
+        match crate::ancestry::check_new_thread_depth(conn, parent)? {
+            Err(crate::ancestry::NewThreadRefusal::ParentErased) => {
+                return Ok(Some(WriteDenial::read_only(PARENT_ERASED)));
+            }
+            Err(crate::ancestry::NewThreadRefusal::TooDeep) => {
+                return Ok(Some(WriteDenial::with_code(
+                    crate::ancestry::TOO_DEEP_CODE,
+                    crate::ancestry::TOO_DEEP_MESSAGE,
+                )));
+            }
+            Ok(()) => {}
         }
     }
     if owner == author {
@@ -491,6 +514,9 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         }
         _ if k.starts_with("message.") => {
             let id = message_target(o).unwrap_or_default();
+            if !id.is_empty() && crate::visibility::message_erased(conn, id)? {
+                return Ok(Some(WriteDenial::forbidden("that message was erased")));
+            }
             match message_channel(conn, id)? {
                 Some((channel, owner)) if owner.as_deref() == Some(author) => need(Some(&channel), "view")?,
                 Some((channel, _)) => need(Some(&channel), "manage")?,
@@ -498,7 +524,13 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             }
         }
         _ if k.starts_with("reaction.") => {
-            match message_target(o).map(|m| message_channel(conn, m)).transpose()?.flatten() {
+            let Some(id) = message_target(o) else {
+                return Ok(Some(WriteDenial::forbidden("no such message")));
+            };
+            if crate::visibility::message_erased(conn, id)? {
+                return Ok(Some(WriteDenial::forbidden("that message was erased")));
+            }
+            match message_channel(conn, id)? {
                 Some((channel, _)) => need(Some(&channel), "react")?,
                 None => Some("no such message".into()),
             }
@@ -819,6 +851,12 @@ const GONE: &str = "This thread's chat can't be found";
 /// An unprojected target is an early reference and is left alone, as is a target in another
 /// space (`foreign_space` refuses that). Each hop is a primary-key lookup.
 pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<String>> {
+    read_only_with_author(conn, o, &o.account_id.clone().unwrap_or_default())
+}
+
+/// [`read_only`] with the author named explicitly (`ingest` checks the session's account; the
+/// op's own `account_id` is empty on a fresh client push).
+fn read_only_with_author(conn: &Connection, o: &Op, author: &str) -> anyhow::Result<Option<String>> {
     let Some(space) = o.scope.strip_prefix("space:") else { return Ok(None) };
     let row: Option<(Option<String>, bool)> = conn
         .prepare_cached("SELECT kind, deleted_at IS NOT NULL FROM space WHERE id = ?1")?
@@ -849,6 +887,16 @@ pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<String>> {
         if step.channel.archived {
             return Ok(Some(ARCHIVED.into()));
         }
+    }
+    // D-271/D-463: a purged parent keeps its thread's structure for reading, never for writing.
+    // The author's own erased parent is the exception its own aside's thread always had.
+    if outcome
+        .hops()
+        .iter()
+        .filter_map(|h| h.via_parent.as_ref())
+        .any(|p| p.purged && p.account_id.as_deref() != Some(author))
+    {
+        return Ok(Some(PARENT_ERASED.into()));
     }
     match outcome {
         crate::ancestry::WalkOutcome::Root { space_id, .. } if space_id == space => Ok(None),

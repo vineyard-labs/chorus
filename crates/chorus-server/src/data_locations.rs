@@ -1354,4 +1354,75 @@ mod tests {
         }
         assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
+
+    /// D-443 (round 4 findings 2/3/4): the purged-tombstone predicate and the "which channel is
+    /// this message in" lookup each have one home. A raw `$.purged` lives only in this registry
+    /// (which owns `is_purged_sql`); a parent-channel lookup by message id lives only in
+    /// `ancestry.rs` (walks) and `visibility.rs` (the SQL generators).
+    fn purged_sql_violations(sources: &[(String, String)]) -> Vec<String> {
+        sources
+            .iter()
+            .filter(|(name, text)| name != "data_locations.rs" && text.contains("$.purged"))
+            .map(|(name, _)| format!("{name}: raw $.purged outside data_locations.rs"))
+            .collect()
+    }
+
+    fn parent_channel_rule_violations(sources: &[(String, String)]) -> Vec<String> {
+        // the guard's own file holds the needle strings as fixtures
+        let allowed = ["ancestry.rs", "visibility.rs", "data_locations.rs"];
+        let mut problems = Vec::new();
+        for (name, text) in sources {
+            if allowed.contains(&name.as_str()) {
+                continue;
+            }
+            for needle in ["SELECT channel_id FROM message", "pm.channel_id FROM message", "message pm JOIN channel"] {
+                if text.contains(needle) {
+                    problems.push(format!("{name}: parent-channel lookup ({needle}) outside {allowed:?}"));
+                }
+            }
+        }
+        problems
+    }
+
+    fn named_sources() -> Vec<(String, String)> {
+        sources()
+            .into_iter()
+            .map(|(path, text)| (path.file_name().unwrap_or_default().to_string_lossy().into_owned(), text))
+            .collect()
+    }
+
+    #[test]
+    fn the_purged_predicate_is_answered_in_one_place() {
+        let problems = purged_sql_violations(&named_sources());
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[test]
+    fn the_purged_predicate_scan_catches_a_planted_violation() {
+        let planted = vec![
+            ("elsewhere.rs".to_string(), "json_extract(payload, '$.purged') = 1".to_string()),
+            ("data_locations.rs".to_string(), "json_extract(payload, '$.purged')".to_string()),
+        ];
+        let problems = purged_sql_violations(&planted);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("elsewhere.rs"), "{problems:?}");
+    }
+
+    #[test]
+    fn the_parent_channel_lookup_is_answered_in_one_place() {
+        let problems = parent_channel_rule_violations(&named_sources());
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[test]
+    fn the_parent_channel_lookup_scan_catches_a_planted_violation() {
+        let planted = vec![
+            ("perms.rs".to_string(), "SELECT channel_id FROM message WHERE id = ?1".to_string()),
+            ("visibility.rs".to_string(), "SELECT channel_id FROM message WHERE id = ?1".to_string()),
+            ("ancestry.rs".to_string(), "SELECT channel_id FROM message WHERE id = ?1".to_string()),
+        ];
+        let problems = parent_channel_rule_violations(&planted);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("perms.rs"), "{problems:?}");
+    }
 }

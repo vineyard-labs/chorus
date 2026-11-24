@@ -19,7 +19,9 @@ use chorus_core::id::new_id;
 use chorus_core::op::Op;
 use chorus_core::time::{ClockSample, TimeSource};
 use chorus_server::data_locations::{self, FileErase, TargetKind};
-use chorus_server::{api_data, backup, config::Config, db, export_job, exports, import, ingest, messages, purge};
+use chorus_server::{
+    api_data, backup, config::Config, db, export_job, exports, import, ingest, messages, purge, search_view,
+};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -1539,6 +1541,14 @@ fn a_thread_in_a_restricted_channel_stays_denied_after_its_parent_is_purged() {
     assert!(seen.is_none(), "erasing the parent served the thread to a denied account: {seen:?}");
     // and the other side is unchanged: the author still reads its thread
     assert!(messages::one(&w.c, &api_data::Principal::owner(A), in_thread).unwrap().is_some());
+
+    // Finding 4 (round 4): the purged parent keeps its channel in the tombstone, so another member
+    // cannot push `message.edit` on it in a channel it is denied `view`/`manage` in.
+    let spoof =
+        op(210, "message.edit", &shared, parent, json!({"message_id": parent, "text": "zqxspoof", "entities": []}));
+    let at = NOW + 9_000_000;
+    let (ack, _) = ingest::accept(&w.c, &session(C, at), spoof, at, false).unwrap();
+    assert!(ack.error.is_some(), "another member edited a purged message in a restricted channel: {:?}", ack.error);
 }
 
 /// Finding 2: a public message sent before an account joined hides its thread without `history`.
@@ -1560,7 +1570,7 @@ fn a_history_gated_thread_stays_hidden_after_its_parent_is_purged() {
     let thread = "0192f8c2-0000-7000-8000-000000000811";
     let in_thread = "0192f8c2-0000-7000-8000-000000000812";
     let parent = "0192f8c2-0000-7000-8000-000000000813";
-    w.push(
+    let parent_op = w.push(
         A,
         "message.send",
         &shared,
@@ -1599,6 +1609,13 @@ fn a_history_gated_thread_stays_hidden_after_its_parent_is_purged() {
     purge::run(&w.cfg, &mut w.c, &purge::Target::Message(parent.into()), "test").unwrap();
 
     hidden(&w);
+    // Finding 3 (round 4): the purged parent's own tombstone must not leak through catch-up just
+    // because its `message` row is gone: the history rule reads the tombstone's receive time.
+    let purged_parent = chorus_server::oplog::by_id(&w.c, &parent_op.id).unwrap().unwrap();
+    assert!(
+        !chorus_server::visibility::op_visible_to(&w.c, C, &purged_parent).unwrap(),
+        "a pre-join tombstone leaked in sync: {purged_parent:?}"
+    );
     // the author, who wrote it, still reads it
     assert!(messages::one(&w.c, &api_data::Principal::owner(A), in_thread).unwrap().is_some());
 }
@@ -1653,7 +1670,7 @@ fn a_legacy_bare_tombstone_fails_closed_while_a_purged_public_parent_keeps_its_t
     let shared = format!("space:{SHARED}");
     let thread = "0192f8c2-0000-7000-8000-000000000831";
     let in_thread = "0192f8c2-0000-7000-8000-000000000832";
-    w.push(
+    let thread_create = w.push(
         A,
         "channel.create",
         &shared,
@@ -1681,6 +1698,14 @@ fn a_legacy_bare_tombstone_fails_closed_while_a_purged_public_parent_keeps_its_t
     let listed = messages::channels(&w.c, &api_data::Principal::owner(B), SHARED).unwrap().unwrap();
     assert!(listed["items"].as_array().unwrap().iter().any(|c| c["id"] == json!(thread)), "{listed}");
     assert!(chorus_server::visibility::op_visible_to(&w.c, B, &inside).unwrap(), "sync hid it");
+    assert!(
+        chorus_server::visibility::op_visible_to(&w.c, B, &thread_create).unwrap(),
+        "sync withheld the thread's channel.create although it served the replies"
+    );
+    let b_principal = api_data::Principal::owner(B);
+    let mut view = search_view::CurrentView::new(&w.c, &b_principal).unwrap();
+    assert!(view.channel_visible(thread).unwrap(), "search hid a thread under a purged public parent");
+    assert!(view.message(in_thread).unwrap(), "search hid a reply under a purged public parent");
 
     // the pre-D-463 tombstone, bare: no visibility, so nothing may be assumed about it
     exec(&w.c, "UPDATE op SET payload = '{\"purged\":true}' WHERE id = ?1", [&w.send_op.id]);
@@ -1689,6 +1714,7 @@ fn a_legacy_bare_tombstone_fails_closed_while_a_purged_public_parent_keeps_its_t
     let listed = messages::channels(&w.c, &api_data::Principal::owner(B), SHARED).unwrap().unwrap();
     assert!(!listed["items"].as_array().unwrap().iter().any(|c| c["id"] == json!(thread)), "{listed}");
     assert!(!chorus_server::visibility::op_visible_to(&w.c, B, &inside).unwrap());
+    assert!(!chorus_server::visibility::op_visible_to(&w.c, B, &thread_create).unwrap());
 }
 
 /// Finding 2: `message_accessible` returned `true` when the parent had no row, so another account

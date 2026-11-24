@@ -2346,6 +2346,91 @@ mod tests {
         guard
     }
 
+    /// Round 4 finding 2 (D-098, D-443): an attachment on a reply in a thread under a purged public
+    /// parent is still readable. `can_read` delegates to `CurrentView::message`, which must follow
+    /// the parent's tombstone rather than treating the missing row as invisible.
+    #[test]
+    fn an_attachment_on_a_reply_under_a_purged_public_parent_stays_readable() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let now = 1_790_000_000_000i64;
+        let a = "0192f8c2-0000-7000-8000-0000000000a1";
+        let b = "0192f8c2-0000-7000-8000-0000000000b2";
+        let space = "0192f8c2-0000-7000-8000-0000000000d1";
+        let general = "0192f8c2-0000-7000-8000-0000000000c1";
+        let thread = "0192f8c2-0000-7000-8000-0000000000c2";
+        let parent = "0192f8c2-0000-7000-8000-000000000301";
+        let reply = "0192f8c2-0000-7000-8000-000000000302";
+        let attachment = "0192f8c2-0000-7000-8000-000000000401";
+        let hash = format!("{:x}", Sha256::digest(b"purged-parent-attachment"));
+        for who in [a, b] {
+            conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person',?1,0)", [who]).unwrap();
+            conn.execute(
+                "INSERT INTO scope_access(account_id,scope) VALUES (?1,?2)",
+                params![who, format!("space:{space}")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO space_member(space_id,account_id,role,joined_hlc) VALUES (?1,?2,'admin','0000000000000001')",
+                params![space, who],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO space(id,kind,owner_account_id,name,created_at) VALUES (?1,'shared',?2,'S',0)",
+            params![space, a],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel(id,space_id,kind,name,created_at) VALUES (?1,?2,'text','general',0)",
+            params![general, space],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel(id,space_id,kind,name,parent_message_id,created_at) VALUES (?1,?2,'thread','t',?3,0)",
+            params![thread, space, parent],
+        )
+        .unwrap();
+        // the purged parent: no message row, a structured tombstone with where and who could see it
+        conn.execute(
+            "INSERT INTO op(seq,id,scope,kind,entity_id,payload,v,hlc,account_id,device_id,occurred_at,device_at,tz_offset_min,received_at,status)
+             VALUES (1,'0192f8c2-0000-7000-8000-000000000501',?1,'message.send',?2,?3,1,'0000000000000001',?4,'d',?5,?5,0,?5,'applied')",
+            params![
+                format!("space:{space}"),
+                parent,
+                format!("{{\"purged\":true,\"channel_id\":\"{general}\",\"visibility\":{{\"mode\":\"all\"}}}}"),
+                a,
+                now
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message(id,channel_id,account_id,occurred_at,received_at,text) VALUES (?1,?2,?3,?4,?4,'reply')",
+            params![reply, thread, a, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete) VALUES (?1,5,'text/plain',0,?2,5,1)",
+            params![hash, a],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO attachment(id,account_id,blob_hash,filename,mime,size,created_at) VALUES (?1,?2,?3,'f.txt','text/plain',5,0)",
+            params![attachment, a, hash],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO item_attachment(owner_type,owner_id,attachment_id,position) VALUES ('message',?1,?2,0)",
+            params![reply, attachment],
+        )
+        .unwrap();
+
+        assert!(
+            can_read(&conn, b, &hash, a).unwrap(),
+            "an attachment on a reply in a thread under a purged public parent must stay readable"
+        );
+    }
+
     /// D-443 (round 3 finding 7): one table over the same seeded states for every caller that asks
     /// "may this destination go" - the rule itself, a purge's file phase, an upload being dropped,
     /// the orphan-promotion repair and the cleanup sweep. Every cell must agree about the file.
