@@ -51,7 +51,8 @@ impl<'a> CurrentView<'a> {
         let Some(space_kind): Option<String> = self
             .conn
             .prepare_cached(
-                "SELECT s.kind FROM space s
+                // a NULL kind is an internal space, as core and `identity_load` read it (D-097)
+                "SELECT coalesce(s.kind, 'internal') FROM space s
                  WHERE s.id = ?1 AND s.deleted_at IS NULL
                    AND EXISTS(SELECT 1 FROM scope_access sa WHERE sa.account_id = ?2 AND sa.scope = 'space:' || s.id)",
             )?
@@ -232,7 +233,11 @@ impl<'a> CurrentView<'a> {
         };
         let Some(space_kind): Option<String> = self
             .conn
-            .prepare_cached("SELECT coalesce(kind,'') FROM space WHERE id=?1 AND deleted_at IS NULL")?
+            .prepare_cached(
+                // a NULL kind is an internal space: `''` fell through `kept_chat_rule`'s internal
+                // and DM branches and read as open (D-097, D3 merge review 4)
+                "SELECT coalesce(kind, 'internal') FROM space WHERE id=?1 AND deleted_at IS NULL",
+            )?
             .query_row([&space_id], |r| r.get(0))
             .optional()?
         else {

@@ -882,6 +882,47 @@ fn rest_reads_reach_every_thread_depth_up_to_the_cap() {
     assert!(wrong.is_empty(), "REST reads disagree with D-442's cap:\n{}", wrong.join("\n"));
 }
 
+/// D3 merge review 4: `0001_init.sql` lets `space.kind` be NULL, and core (`SpaceKind::default()`)
+/// and `identity_load` read NULL as `internal` (fail-closed, D-097). The search view read NULL as
+/// `''` in `kept_chat_uncached` — so a kept chat in such a space was open — and errored in
+/// `channel_visible` (a `NULL` into a `String`). Both must apply the internal rule, exactly as an
+/// explicit `kind = 'internal'` does.
+#[test]
+fn a_null_space_kind_keeps_the_internal_kept_chat_rule_in_search() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let kai = w.member(&alice, "Kai");
+    let (space, general) = common::identity::dm(&mut w, &alice, &bob);
+    // a chat kept to alice's member: in an internal space bob sees it only while one of his own
+    // members fronts, and his own members are named nowhere here
+    let kept = w.private_channel(&alice, &space, "Kept", &[&kai]);
+    let answers = |w: &World, channel: &str| -> (bool, bool) {
+        let p = Principal::owner(&bob);
+        let mut view = search_view::CurrentView::new(&w.c, &p).unwrap();
+        let visible = view.channel_visible(channel).unwrap();
+        let mut view = search_view::CurrentView::new(&w.c, &p).unwrap();
+        (visible, view.kept_chat_visible(channel).unwrap())
+    };
+    // bob reads the chat's non-kept channel first: the denials below are the kept-chat rule, not a
+    // blanket loss of access
+    w.c.execute("UPDATE space SET kind = NULL WHERE id = ?1", [&space]).unwrap();
+    let kind: Option<String> = w.c.query_row("SELECT kind FROM space WHERE id = ?1", [&space], |r| r.get(0)).unwrap();
+    assert!(kind.is_none(), "the space must have a NULL kind for this test");
+    let bob_p = Principal::owner(&bob);
+    let mut view = search_view::CurrentView::new(&w.c, &bob_p).unwrap();
+    assert!(view.channel_visible(&general).unwrap(), "bob must still reach the space's ordinary channel");
+    let null = answers(&w, &kept);
+    w.c.execute("UPDATE space SET kind = 'internal' WHERE id = ?1", [&space]).unwrap();
+    let explicit = answers(&w, &kept);
+    assert_eq!(null, explicit, "a NULL space.kind must answer as an internal one (channel_visible, kept_chat_visible)");
+    assert_eq!(
+        explicit,
+        (false, false),
+        "a kept chat in an internal space is hidden from a reader fronting none of it"
+    );
+}
+
 /// Non-ignored smoke check of the 32-deep chain hot paths (sync visibility, digest, REST page, and
 /// 6-member notification fan-out) to keep bounded cost pinned in every gate run.
 #[test]
