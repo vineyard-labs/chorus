@@ -442,7 +442,9 @@ pub(crate) fn named_hashes(conn: &rusqlite::Connection) -> rusqlite::Result<std:
 /// Hand a stored file whose uploader is one of the `going` accounts to an account that still claims
 /// it (D1 round 7 N6): a surviving complete holder first, then a surviving upload in progress, then
 /// a surviving rename attribution. Without this a kept file names a deleted account for ever and
-/// nothing may name it (`may_name` reads the uploader). Nothing happens when no survivor claims it
+/// nothing may name it (`may_name` reads the uploader). Only a DELETED uploader is re-attributed
+/// (round 3 finding 5): a Message or Op purge leaves a living account's ownership alone, matching
+/// D-456's "no stored file names a deleted account". Nothing happens when no survivor claims it
 /// (then the file was not kept) or when the uploader is not going.
 pub(crate) fn reattribute_uploader(conn: &rusqlite::Connection, hash: &str, going: &[String]) -> rusqlite::Result<()> {
     if going.is_empty() {
@@ -475,7 +477,11 @@ pub(crate) fn reattribute_uploader(conn: &rusqlite::Connection, hash: &str, goin
         // `?1` the hash, `?2` the new uploader, then the going accounts (`?3`…)
         let update_list: Vec<String> = (0..going.len()).map(|i| format!("?{}", i + 3)).collect();
         conn.execute(
-            &format!("UPDATE blob SET uploaded_by = ?2 WHERE hash = ?1 AND uploaded_by IN ({})", update_list.join(",")),
+            &format!(
+                "UPDATE blob SET uploaded_by = ?2 WHERE hash = ?1 AND uploaded_by IN ({})
+                   AND NOT EXISTS (SELECT 1 FROM account a WHERE a.id = blob.uploaded_by)",
+                update_list.join(",")
+            ),
             rusqlite::params_from_iter(
                 std::iter::once(&hash as &dyn rusqlite::ToSql)
                     .chain(std::iter::once(&next as &dyn rusqlite::ToSql))
@@ -3330,6 +3336,29 @@ mod tests {
         assert_eq!((blob, holder), (1, 1), "a surviving holder keeps the bytes and its proof");
         assert!(dest.exists(), "the bytes are not deleted under the holder");
         assert!(crate::blobs::may_name(&conn, B, &hash).unwrap());
+        // and a living uploader keeps its ownership: only a deleted account is re-attributed
+        // (round 3 finding 5)
+        let uploader: String =
+            conn.query_row("SELECT uploaded_by FROM blob WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!(uploader, A, "a Message purge stripped a living account's ownership");
+    }
+
+    /// Round 3 finding 5: an Account purge must hand a kept file to a surviving holder, so no
+    /// stored file names a deleted account (D-456); the update used to roll back with its
+    /// transaction.
+    #[test]
+    fn purging_an_account_reattributes_its_kept_blob_to_surviving_holder() {
+        const A: &str = "0192f8c2-0000-7000-8000-0000000000b4";
+        const B: &str = "0192f8c2-0000-7000-8000-0000000000b5";
+        let (mut conn, cfg, _dir, hash, dest) = attached_message(A, B, true);
+        crate::purge::run(&cfg, &mut conn, &crate::purge::Target::Account(A.to_string()), "test").unwrap();
+        let blob: i64 = conn.query_row("SELECT count(*) FROM blob WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!(blob, 1, "the surviving holder's file stays");
+        assert!(dest.exists(), "and its bytes");
+        let uploader: String =
+            conn.query_row("SELECT uploaded_by FROM blob WHERE hash = ?1", [&hash], |r| r.get(0)).unwrap();
+        assert_eq!(uploader, B, "the kept file still names the deleted account");
+        assert!(crate::blobs::may_name(&conn, B, &hash).unwrap(), "the survivor can name its file");
     }
 
     const MESSAGE: &str = "0192f8c2-0000-7000-8000-000000000103";
