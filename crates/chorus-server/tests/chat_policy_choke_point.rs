@@ -4,8 +4,10 @@
 //! they hold the shared-space shortcut and the full resolve behind it. No other file under
 //! `crates/chorus-server/src/` may answer the question its own way. Outside `identity_load.rs` (the
 //! whole allow-list) the source scan finds none of:
-//! - core's policy entry points: `server_chat_policy`, `may_speak`, `chat_at`, and `access::chat`
-//!   (by path, by `use` list, by alias, or through a glob import of `identity::access`);
+//! - core's policy entry points: `server_chat_policy`, `may_speak`, `chat_at`, and `access::chat`,
+//!   `access::exclusions` and `identity::resolve` (by path, by `use` list, by alias, or through a
+//!   glob import); a module renamed by `use … as` or `{self as …}` is itself the violation, since
+//!   the scan cannot follow the new name;
 //! - the loader and the reference path: `identity_load::load`, `identity_load::resolved`;
 //! - the shortcut's own pieces (and round nine's): `excluded_on_chain`, `EXCLUDED_CHANNELS`,
 //!   `has_exclusions`, `HAS_EXCLUSIONS`, `resolve_policy`;
@@ -35,11 +37,19 @@ const BANNED_IDENTS: &[&str] = &[
     "resolve_policy",
 ];
 
-/// `module::item` paths (and `use module::{…}` lists) the chat-policy module alone may use.
+/// `module::item` paths (and `use module::{…}` lists) the chat-policy module alone may use:
+/// core's entry points (`access::chat`, `access::exclusions`), the whole `identity` module's
+/// `resolve`, and the loader.
 const BANNED_PATHS: &[(&str, &[&str])] = &[
-    ("access", &["chat", "chat_at", "may_speak", "server_chat_policy", "*"]),
+    ("access", &["chat", "chat_at", "may_speak", "server_chat_policy", "exclusions", "*"]),
+    ("identity", &["resolve", "*"]),
     ("identity_load", &["load", "resolved", "has_exclusions", "excluded_on_chain", "resolve_policy", "*"]),
 ];
+
+/// Modules that may not be renamed by a `use … as`: `use chorus_core::identity::access as acc;` (or
+/// `use …::{self as acc}`) puts the choke point behind a token the scan cannot follow, so naming
+/// the module in an alias is itself the violation (D3 merge review 2).
+const UNRENAMEABLE: &[&str] = &["access", "identity", "identity_load"];
 
 /// The items named right after `module::` at `at` (one item, or each item of a `{…}` list; `*` for
 /// a glob). `at` points just past the `::`.
@@ -114,12 +124,27 @@ fn scan_source(rel: &str, full: &str) -> Vec<String> {
     for (module, items) in BANNED_PATHS {
         for at in keyword_at(code, module).into_iter().filter(|p| !in_test(*p)) {
             let sep = skip_ws(code, at + module.chars().count());
+            // `use …::access as acc;` / `use …::identity_load as il;`: an alias renames the choke
+            // point into a token the scan cannot follow, so the alias alone is the violation
+            if UNRENAMEABLE.contains(module)
+                && starts_with_at(code, sep, "as")
+                && code.get(sep + 2).is_none_or(|c| !is_ident(*c))
+            {
+                out.push(format!("{rel}:{}: `{module} as …` (a renamed module) outside {ALLOWED}", line_of(at)));
+                continue;
+            }
             if !starts_with_at(code, sep, "::") {
                 continue;
             }
             for item in items_after(code, sep + 2) {
                 if items.contains(&item.as_str()) {
                     out.push(format!("{rel}:{}: `{module}::{item}` outside {ALLOWED}", line_of(at)));
+                } else if item == "self" && UNRENAMEABLE.contains(module) {
+                    // `use …::access::{self as acc};` imports the module under another name
+                    out.push(format!(
+                        "{rel}:{}: `{module}::{{self …}}` (a renamed module) outside {ALLOWED}",
+                        line_of(at)
+                    ));
                 }
             }
         }
@@ -184,6 +209,11 @@ fn guard_catches_core_calls_loads_aliases_and_exclusion_reads() {
         ("loader by path", "fn f() { let l = crate::identity_load::load(conn, a, at)?; }"),
         ("loader by alias", "use crate::identity_load::{chat_policy, load as fresh};\n"),
         ("reference resolve", "fn f() { identity_load::resolved(conn, a, at, ch)?; }"),
+        ("core exclusions by path", "fn f() { let e = chorus_core::identity::access::exclusions(&c, m); }"),
+        ("core resolve by path", "fn f() { let u = chorus_core::identity::resolve(&c, &m); }"),
+        ("module alias by use", "use chorus_core::identity::access as acc;\nfn f() { acc::chat(); }"),
+        ("loader alias by use", "use crate::identity_load as il;\nfn f() { il::load(conn, a, 0); }"),
+        ("module alias in a use list", "use chorus_core::identity::access::{self as acc};\n"),
         (
             "exclusion prefs in SQL",
             "const Q: &str = \"SELECT 1 FROM pref WHERE account_id=?1 AND key LIKE 'chat_exclude:%'\";",
@@ -192,6 +222,24 @@ fn guard_catches_core_calls_loads_aliases_and_exclusion_reads() {
     for (what, text) in cases {
         assert!(!scan_source("activity.rs", text).is_empty(), "{what} must be caught: {text}");
     }
+}
+
+/// The lexer must consume all of an escaped char literal `'\''`. Left one quote short, the closing
+/// quote it never blanked pairs with the next literal's opening quote, an unblanked `{` from
+/// `['\'','{']` throws off the brace count of an enclosing `#[cfg(test)] mod`, and the guard stops
+/// scanning right before the violation it must catch (D3 merge review 2/3).
+#[test]
+fn the_scan_reads_past_a_test_module_holding_an_escaped_quote() {
+    let text = r#"
+#[cfg(test)]
+mod tests {
+    fn punctuation() -> [char; 2] { ['\'','{'] }
+    fn also() -> bool { matches!('\'', '{') }
+}
+fn real() { let p = access::server_chat_policy(&c, v, &chats, ch); }
+"#;
+    let found = scan_source("activity.rs", text);
+    assert!(found.iter().any(|v| v.contains("`access::server_chat_policy`")), "{found:?}");
 }
 
 #[test]

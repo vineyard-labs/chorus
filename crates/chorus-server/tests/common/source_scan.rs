@@ -113,7 +113,10 @@ pub fn lex(text: &str) -> Lexed {
         if c == '\'' {
             // a char literal ('x', '\n', '{'); anything else is a lifetime
             if chars.get(i + 1) == Some(&'\\') {
-                let mut k = i + 2;
+                // every escape (\\, \', \n, \xNN, \u{…}) has at least one char after the `\`, so the
+                // closing quote is at least at i + 3: scanning from i + 2 stops on the escaped `'` of
+                // `'\''` itself and leaves that literal's closing quote unread (D3 merge review 3).
+                let mut k = (i + 3).min(n);
                 while k < n && chars[k] != '\'' {
                     k += 1;
                 }
