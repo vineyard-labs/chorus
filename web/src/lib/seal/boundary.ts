@@ -143,6 +143,39 @@ export function isCryptoKey(value: unknown): value is CryptoKey {
   }
 }
 
+/**
+ * What a handle operation needs of a `CryptoKey` argument: the half it is (`type`), the algorithm and
+ * curve, the usages its job needs, and whether it may be exportable. One answer to "may this key do
+ * this job", shared by `device.ts` and `keyring.ts::isPrivateKey` (D-443), so a wrong key is refused
+ * before WebCrypto sees it — as `bad_key` there, never as a raw `DOMException` or a `bad_signature`
+ * that blames a valid signature.
+ */
+export interface KeyShape {
+  /** `private` for a key that holds a secret, `public` for one that is shared. */
+  readonly type: KeyType;
+  /** `ECDH`, `ECDSA`, `AES-GCM`, `HMAC`: what `algorithm.name` reports. */
+  readonly algorithm: string;
+  /** `P-256` for an EC key; absent for an algorithm with no curve. */
+  readonly namedCurve?: 'P-256';
+  /** Every usage the job needs; a key may carry more. */
+  readonly usages: readonly KeyUsage[];
+  /** `false` for a key that holds a secret (§4.10); absent accepts either, as a public key's may be. */
+  readonly extractable?: boolean;
+}
+
+/** Whether `value` is a real `CryptoKey` (any realm) of exactly this shape; no trap is ever run. */
+export function isKeyOfShape(value: unknown, shape: KeyShape): value is CryptoKey {
+  if (!isCryptoKey(value)) return false;
+  if (value.type !== shape.type) return false;
+  // WebIDL getters on a real key: they read internal slots, never the caller's properties
+  const algorithm = value.algorithm as { name?: string; namedCurve?: string } | undefined;
+  if (algorithm?.name !== shape.algorithm) return false;
+  if (shape.namedCurve !== undefined && algorithm?.namedCurve !== shape.namedCurve) return false;
+  if (shape.extractable !== undefined && value.extractable !== shape.extractable) return false;
+  for (const usage of shape.usages) if (!value.usages.includes(usage)) return false;
+  return true;
+}
+
 /** The intrinsic length of an attached `Uint8Array` from any realm; `undefined` for anything else. */
 export function attachedLength(value: unknown): number | undefined {
   if (tagOf.call(value) !== 'Uint8Array') return undefined;

@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { Inputs } from './boundary';
 import {
   eciesUnwrap,
+  eciesUnwrapKey,
   eciesWrap,
   eciesWrapWith,
   eciesWrapWithKey,
@@ -129,6 +130,70 @@ describe('ECIES unwrap and verify measure their arguments before copying or awai
     expect(await codeOf(() => verify({ key: handle, statement: none, signature }))).toBe('bad_input');
     expect(await codeOf(() => verify({ key: handle, statement, signature: none }))).toBe('bad_input');
     expect(await codeOf(() => verify({ key: new Uint8Array(90), statement, signature }))).toBe('bad_point');
+    expect(await verify({ key: handle, statement, signature })).toBe(true);
+  });
+});
+
+describe('a key argument is judged by its shape, not by being a CryptoKey at all (laneB F8, Neon 2)', () => {
+  const codeOf = async (run: () => Promise<unknown>): Promise<string> => {
+    try {
+      await run();
+    } catch (e) {
+      return (e as { code?: string }).code ?? String(e);
+    }
+    throw new Error('expected a refusal');
+  };
+
+  it('refuses wrong-algorithm, wrong-usage, wrong-curve and extractable CryptoKeys as bad_key', async () => {
+    const exchange = await generateExchangeKey();
+    const signing = await generateSigningKey();
+    const statement = new Uint8Array([1, 2, 3]);
+    const signature = await sign({ key: signing, statement });
+    const wrapped = await eciesWrap({
+      recipient: exchange.spki,
+      nonce: new Uint8Array(12).fill(3),
+      secret: new Uint8Array(33).fill(5),
+      what: WHAT,
+      to: TO,
+    });
+
+    // (a) sign: another algorithm's private key, an extractable one, and a public half
+    const extractableSigning = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
+      'sign',
+    ])) as CryptoKeyPair;
+    const p384 = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-384' }, false, [
+      'sign',
+    ])) as CryptoKeyPair;
+    for (const privateKey of [exchange.privateKey, extractableSigning.privateKey, p384.privateKey]) {
+      expect(await codeOf(() => sign({ key: { privateKey }, statement }))).toBe('bad_key');
+    }
+    expect(await codeOf(() => sign({ key: { privateKey: extractableSigning.publicKey }, statement }))).toBe('bad_key');
+
+    // (b) eciesUnwrap / eciesUnwrapKey: a signer's key, and an extractable exchange key
+    const extractableExchange = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, [
+      'deriveBits',
+    ])) as CryptoKeyPair;
+    for (const privateKey of [signing.privateKey, extractableExchange.privateKey]) {
+      const key = { privateKey, publicPoint: exchange.publicPoint };
+      expect(await codeOf(() => eciesUnwrap({ key, wrapped, what: WHAT, to: TO }))).toBe('bad_key');
+      expect(await codeOf(() => eciesUnwrapKey({ key, wrapped, what: WHAT, to: TO }))).toBe('bad_key');
+    }
+
+    // (c) verify: a private key, an AES key, another curve, and a key without `verify`
+    const aes = (await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt'])) as CryptoKey;
+    const noVerify = await crypto.subtle.importKey(
+      'spki',
+      signing.spki,
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      true,
+      [],
+    );
+    for (const key of [exchange.privateKey, aes, p384.publicKey, noVerify]) {
+      expect(await codeOf(() => verify({ key, statement, signature }))).toBe('bad_key');
+    }
+    const handle = await crypto.subtle.importKey('spki', signing.spki, { name: 'ECDSA', namedCurve: 'P-256' }, false, [
+      'verify',
+    ]);
     expect(await verify({ key: handle, statement, signature })).toBe(true);
   });
 });

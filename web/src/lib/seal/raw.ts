@@ -294,7 +294,8 @@ export async function eciesUnwrap(input: EciesUnwrapInput): Promise<string> {
     const privateKey = await useDecoded(pkcs8, derive ? importExchangePrivateExtractable : importExchangePrivate);
     const publicPoint = i.own(derive ? await pointOfPrivate(privateKey) : unb64(o.public_point as string));
     // the raw form: a vector may carry a 32-byte key, which the app's public `eciesUnwrap` refuses;
-    // the context is decoded before the wrap, as it always was
+    // the context is decoded before the wrap, as it always was. `fixture` lets the adapter hand in
+    // the extractable key it needs when it derives the point from the vector's PKCS#8.
     const context = i.own(contextBytes(o.context));
     const secret = await eciesUnwrapRaw({
       key: { privateKey, publicPoint },
@@ -302,7 +303,7 @@ export async function eciesUnwrap(input: EciesUnwrapInput): Promise<string> {
       what: checkText(o.what as string),
       to: checkText(o.to as string),
       context,
-    });
+    }, true);
     return b64(i.own(secret));
   } finally {
     i.clear();

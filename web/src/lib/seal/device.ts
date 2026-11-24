@@ -8,8 +8,8 @@
 // IndexedDB clone, and so do the public bytes next to it.
 
 import { clearBytes, concat } from './bytes';
-import { inputs, isCryptoKey } from './boundary';
-import type { Inputs } from './boundary';
+import { inputs, isCryptoKey, isKeyOfShape } from './boundary';
+import type { Inputs, KeyShape } from './boundary';
 import type { Bytes } from './bytes';
 import {
   aesOpen,
@@ -132,7 +132,7 @@ function snapshotWrap(i: Inputs, input: EciesWrapInput) {
 export async function eciesWrapWith(ephemeralPrivate: CryptoKey, ephemeralPoint: Bytes, input: EciesWrapInput): Promise<Bytes> {
   const i = inputs();
   try {
-    const privateKey = cryptoKeyOf(ephemeralPrivate);
+    const privateKey = cryptoKeyOf(ephemeralPrivate, EXCHANGE_PRIVATE);
     const point = point65(i.bytes(ephemeralPoint));
     const held = snapshotWrap(i, input);
     return await wrapPrepared(i, privateKey, point, held);
@@ -169,8 +169,8 @@ export async function eciesWrapWithKey(
   // every input, the secret included, is copied inside the cleanup scope (Astra 10)
   const i = inputs();
   try {
-    const privateKey = cryptoKeyOf(ephemeralPrivate);
-    const recipient = cryptoKeyOf(q);
+    const privateKey = cryptoKeyOf(ephemeralPrivate, EXCHANGE_PRIVATE);
+    const recipient = cryptoKeyOf(q, EXCHANGE_PUBLIC);
     const ephemeral = i.bytes(point);
     const o = i.record(input, ['nonce', 'secret', 'what', 'to', 'context']);
     const nonce = i.bytes(o.nonce);
@@ -188,12 +188,38 @@ export async function eciesWrapWithKey(
 
 /**
  * A `CryptoKey` argument, or `bad_key`: an object that is not a key is no key, and neither is a
- * Proxy, whatever its traps do (`isCryptoKey` runs none).
+ * Proxy, whatever its traps do (`isCryptoKey` runs none). A real key is then judged by its shape —
+ * half, algorithm, curve, usages and extractability — before WebCrypto is handed it, so another
+ * algorithm's key is `bad_key` rather than a raw `DOMException` from `deriveBits`/`sign` (laneB F8,
+ * Neon 2).
  */
-function cryptoKeyOf(value: unknown): CryptoKey {
-  if (!isCryptoKey(value)) throw new SealError('bad_key');
+function cryptoKeyOf(value: unknown, shape: KeyShape): CryptoKey {
+  if (!isKeyOfShape(value, shape)) throw new SealError('bad_key');
   return value;
 }
+
+/** The exchange private half: P-256 ECDH, `deriveBits` only, never extractable (§4.9, §4.10). */
+const EXCHANGE_PRIVATE: KeyShape = {
+  type: 'private', algorithm: 'ECDH', namedCurve: P256, usages: ['deriveBits'], extractable: false,
+};
+
+/** The signing private half: P-256 ECDSA, `sign` only, never extractable (§4.9, §4.10). */
+const SIGNING_PRIVATE: KeyShape = {
+  type: 'private', algorithm: 'ECDSA', namedCurve: P256, usages: ['sign'], extractable: false,
+};
+
+/** A signing public handle: P-256 ECDSA, `verify` (§4.9). It may be extractable either way. */
+const SIGNING_PUBLIC: KeyShape = { type: 'public', algorithm: 'ECDSA', namedCurve: P256, usages: ['verify'] };
+
+/** An exchange public handle: P-256 ECDH, `deriveBits`' public half carries no usage (§4.9). */
+const EXCHANGE_PUBLIC: KeyShape = { type: 'public', algorithm: 'ECDH', namedCurve: P256, usages: [] };
+
+/**
+ * The vector adapter's exchange private key: `raw.ts` derives the public point from a fixture's
+ * PKCS#8 when the vector carries no point, which needs an extractable import. Nothing in the app
+ * hands an extractable private key to these operations; only this opt-in accepts one.
+ */
+const EXCHANGE_PRIVATE_FIXTURE: KeyShape = { ...EXCHANGE_PRIVATE, extractable: undefined };
 
 async function eciesKey(
   privateKey: CryptoKey, publicKey: CryptoKey, ephemeral: Bytes, recipient: Bytes, usage: 'encrypt' | 'decrypt',
@@ -222,8 +248,12 @@ export interface EciesUnwrapInput {
  * Open an ECIES wrap and hand back the secret as bytes — internal: a 32-byte secret is a symmetric
  * key, and the public [`eciesUnwrap`] refuses to hand one out. This form is what
  * [`eciesUnwrapKey`] and the vector adapter (`raw.ts`) use.
+ *
+ * `fixture` is the vector adapter's opt-in for an extractable exchange key: a vector carries only a
+ * PKCS#8, so `raw.ts` derives its public point there. Every app path leaves it off, and an
+ * extractable private key is then `bad_key` (§4.10).
  */
-export async function eciesUnwrapRaw(input: EciesUnwrapInput): Promise<Bytes> {
+export async function eciesUnwrapRaw(input: EciesUnwrapInput, fixture = false): Promise<Bytes> {
   const i = inputs();
   try {
     const o = i.record(input, ['key', 'wrapped', 'what', 'to', 'context']);
@@ -237,7 +267,7 @@ export async function eciesUnwrapRaw(input: EciesUnwrapInput): Promise<Bytes> {
     const ad = i.own(wrapAd(i.text(o.what), i.text(o.to), i.optBytes(o.context)));
     const qPoint = i.bytes(k.publicPoint);
     const snapshot = i.bytes(o.wrapped);
-    const privateKey = cryptoKeyOf(k.privateKey);
+    const privateKey = cryptoKeyOf(k.privateKey, fixture ? EXCHANGE_PRIVATE_FIXTURE : EXCHANGE_PRIVATE);
     const point = snapshot.subarray(0, 65);
     const e = await importPointEcdh(point);
     point65(qPoint);
@@ -288,7 +318,7 @@ export async function sign(input: SignInput): Promise<Bytes> {
   const i = inputs();
   try {
     const o = i.record(input, ['key', 'statement']);
-    const privateKey = cryptoKeyOf(i.record(o.key, ['privateKey']).privateKey);
+    const privateKey = cryptoKeyOf(i.record(o.key, ['privateKey']).privateKey, SIGNING_PRIVATE);
     const statement = i.bytes(o.statement);
     return await signWith(privateKey, statement);
   } finally {
@@ -317,7 +347,12 @@ export async function verify(input: VerifyInput): Promise<boolean> {
     // `bad_signature` once the key's point has been judged, which core does first
     let spki: Bytes | undefined;
     // a Proxy is neither a key handle nor bytes: `bad_input` from `measure`, no trap run
-    if (!isCryptoKey(o.key)) {
+    if (isCryptoKey(o.key)) {
+      // a handle is judged by its shape before anything awaits: another algorithm's or curve's key,
+      // a private half, or one without `verify` is `bad_key`, never a `bad_signature` that blames
+      // the statement's signature (laneB F8, Neon 2)
+      if (!isKeyOfShape(o.key, SIGNING_PUBLIC)) throw new SealError('bad_key');
+    } else {
       if (i.measure(o.key) !== 91) throw new SealError('bad_point');
       spki = canonicalSpki(i.bytes(o.key));
     }

@@ -33,7 +33,7 @@ import {
   verifyWith,
 } from './crypto';
 import { bytesEqual, clearBytes } from './bytes';
-import { isCryptoKey } from './boundary';
+import { isKeyOfShape } from './boundary';
 import { KEYRING_DB, closeKeysDb, openKeysDb, readKey, readKeys, storedKey, wantedKids } from './keyring-read';
 import type { KeyringStoreName, StoredKey } from './keyring-read';
 import type { Bytes } from './bytes';
@@ -168,10 +168,9 @@ function recordFromStored(stored: StoredKey | undefined): KeyRecord | undefined 
 
 /** A private P-256 key of one algorithm, non-extractable, with the usage its half needs (§4.10). */
 function isPrivateKey(value: unknown, name: 'ECDH' | 'ECDSA', usage: KeyUsage): value is CryptoKey {
-  if (!isCryptoKey(value)) return false;
-  const algorithm = value.algorithm as EcKeyAlgorithm | undefined;
-  if (algorithm?.name !== name || algorithm.namedCurve !== 'P-256') return false;
-  return value.extractable === false && value.usages.includes(usage);
+  // one shape check shared with `device.ts` (D-443): the half, the algorithm, the curve, the usage
+  // and a non-extractable key, so a record holds no other key than the one it says
+  return isKeyOfShape(value, { type: 'private', algorithm: name, namedCurve: 'P-256', usages: [usage], extractable: false });
 }
 
 const typedArrayLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')!.get!;
