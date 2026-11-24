@@ -377,6 +377,26 @@ fn storage_config(base: &str, recipient: &str, dir: &TestPath) -> Offsite {
     }
 }
 
+#[tokio::test]
+async fn a_200_listing_body_that_is_not_a_listing_is_refused() {
+    // M2: `parse_list` reads any body without `<Contents>` as an empty listing, so a 200 `<Error>`
+    // or a proxy's HTML page must be an error, not "no objects" (which a probe would read as a
+    // missing copy and an `offsite list` as an empty bucket).
+    let stand = StandIn::start().await;
+    let s3 = client(&config(&stand.base), SECRET);
+    stand.listing(Listing::ErrorBody("<Error><Code>AccessDenied</Code><Message>no</Message></Error>"));
+    let error = s3.list("chorus/").await.unwrap_err();
+    assert!(matches!(error, S3Error::Refused(_)), "{error:?}");
+    assert!(error.to_string().contains("AccessDenied"), "{error}");
+    stand.listing(Listing::RawBody("<html>not a listing</html>"));
+    let error = s3.list("chorus/").await.unwrap_err();
+    assert!(matches!(error, S3Error::Xml(_)), "{error:?}");
+    // A truncated body that never closes the element is not an empty listing either.
+    stand.listing(Listing::RawBody("<ListBucketResult><Contents>"));
+    let error = s3.list("chorus/").await.unwrap_err();
+    assert!(matches!(error, S3Error::Xml(_)), "{error:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn the_credential_fixture_is_0600_so_the_client_reads_it() {
@@ -1354,6 +1374,26 @@ async fn a_nightly_upload_is_one_object_that_decrypts_to_exactly_the_snapshot() 
 }
 
 #[tokio::test]
+async fn an_empty_offsite_prefix_uploads_and_lists_cleanly() {
+    // D-459 (a): an empty prefix is a valid configuration (objects sit at the bucket root). It used
+    // to produce `/<server>/...`: the upload completed, then the listing of that exact key could
+    // never match the stored `"<server>/..."`, so no night could ever record a receipt.
+    let mut o = owner("empty-prefix").await;
+    o.cfg.offsite.prefix = String::new();
+    assert!(o.cfg.offsite.validate().is_ok(), "an empty prefix is valid");
+    let uploaded = offsite::upload(&o.cfg, &o.snapshot).await.unwrap();
+    assert!(!uploaded.receipt.object.starts_with('/'), "{}", uploaded.receipt.object);
+    assert!(!uploaded.receipt.object.contains("//"), "{}", uploaded.receipt.object);
+    assert_eq!(o.stand.keys(), vec![uploaded.receipt.object.clone()], "one object under the receipt's key");
+    assert_eq!(o.stand.object_size(&uploaded.receipt.object), Some(uploaded.receipt.bytes));
+    // A listing at the bucket root finds the object at the size that was sent.
+    let listed = client(&o.cfg.offsite, SECRET).list("").await.unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].key, uploaded.receipt.object);
+    assert_eq!(listed[0].size, uploaded.receipt.bytes);
+}
+
+#[tokio::test]
 async fn the_nightly_hook_records_a_receipt_that_reaches_health_and_metrics_without_the_secret() {
     let mut o = owner("receipt").await;
     offsite::run_nightly(&o.cfg, &o.snapshot).await;
@@ -1415,6 +1455,60 @@ async fn an_upload_storage_does_not_hold_at_the_sent_size_is_not_recorded() {
     offsite::run_nightly(&o.cfg, &o.snapshot).await;
     assert!(recorded(&o.cfg).is_empty(), "and none for an object storage does not list");
     assert_eq!(o.stand.keys().len(), 2, "both attempts are in the bucket; neither got a receipt");
+}
+
+#[tokio::test]
+async fn a_completion_the_listing_contradicts_is_a_storage_error() {
+    // M2/§5: a completion that storage then fails to list, or lists short, is the provider's
+    // answer, not a local snapshot failure. `run_nightly` tells them apart by downcasting to
+    // `S3Error`; a plain `anyhow::bail!` here used to be logged as "preparing or streaming the
+    // local snapshot failed" (OPS §5).
+    let o = owner("listed-mismatch").await;
+    o.stand.misreport_listed_size("chorus/", Some(1));
+    let error = offsite::upload(&o.cfg, &o.snapshot).await.unwrap_err();
+    let storage = error.downcast_ref::<S3Error>().expect("a listing mismatch must be an S3Error");
+    assert!(storage.to_string().contains("lists the completed object at a different size"), "{storage}");
+
+    o.stand.misreport_listed_size("chorus/", None);
+    let error = offsite::upload(&o.cfg, &o.snapshot).await.unwrap_err();
+    let storage = error.downcast_ref::<S3Error>().expect("a missing completion listing must be an S3Error");
+    assert!(storage.to_string().contains("does not list the object"), "{storage}");
+
+    // The nightly hook records the upload failure (not a probe kind), and health says so.
+    offsite::run_nightly(&o.cfg, &o.snapshot).await;
+    let conn = rusqlite::Connection::open(o.cfg.db_path()).unwrap();
+    let answer = health::snapshot_db(&conn, 0, &o.cfg.offsite).unwrap();
+    assert_eq!(answer["offsite"]["last_failure"], "an offsite upload failed");
+    assert!(answer["offsite"]["last_failure_at"].as_i64().is_some(), "{answer}");
+}
+
+#[tokio::test]
+async fn a_transient_probe_error_does_not_claim_the_old_copy_is_missing_or_short() {
+    // D-459 (b)/M2: a transport error, a 5xx exhausting the retries, a refused listing - none of
+    // them says the object is gone. It used to record "an older offsite copy is missing or short"
+    // and raise the leaked-key alarm on a routine blip.
+    let o = owner("probe-transient").await;
+    let now = chorus_server::now_ms();
+    let old = Receipt {
+        object: "chorus/server/2026-10-19-0ld0-0.age".into(),
+        bytes: 4096,
+        sha256: "b".repeat(64),
+        uploaded_at_ms: now - 36 * 86_400_000,
+    };
+    let mut conn = rusqlite::Connection::open(o.cfg.db_path()).unwrap();
+    offsite::record_upload(&mut conn, &old).unwrap();
+    // Tonight's post-completion listing is the first list request; the probe's (and its retries)
+    // all answer 503.
+    o.stand.fail_list_after(1);
+    offsite::run_nightly(&o.cfg, &o.snapshot).await;
+
+    assert_eq!(recorded(&o.cfg).len(), 2, "tonight's upload still succeeded and is recorded");
+    let answer = health::snapshot_db(&conn, 0, &o.cfg.offsite).unwrap();
+    assert_ne!(answer["offsite"]["last_failure"], "an older offsite copy is missing or short", "{answer}");
+    assert_eq!(answer["offsite"]["last_failure"], "checking an older offsite copy failed", "{answer}");
+    assert!(answer["offsite"]["last_failure_at"].as_i64().is_some(), "{answer}");
+    // The old receipt is kept: nothing was learned about its object.
+    assert_eq!(recorded(&o.cfg).len(), 2);
 }
 
 #[tokio::test]

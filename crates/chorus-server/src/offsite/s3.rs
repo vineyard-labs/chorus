@@ -572,7 +572,12 @@ impl S3 {
             .with_retry(|| async {
                 let response = self.send(Method::GET, path.clone(), query.clone(), Bytes::new(), None, None).await?;
                 let body = self.read_capped(response, self.control_limit).await?;
-                Ok(String::from_utf8_lossy(&body).into_owned())
+                let text = String::from_utf8_lossy(&body).into_owned();
+                // A 200 is not a listing: an `<Error>` body, HTML from a proxy, or a truncated page
+                // would otherwise parse as "no objects" (M2), and a check or restore would judge an
+                // incomplete listing.
+                listing_result(&text)?;
+                Ok(text)
             })
             .await?;
         let objects = parse_list(&body);
@@ -681,6 +686,25 @@ fn completion_result(body: &str) -> Result<(), S3Error> {
     }
     if !body.contains("<CompleteMultipartUploadResult") {
         return Err(S3Error::Xml("the completion answer has no CompleteMultipartUploadResult".into()));
+    }
+    Ok(())
+}
+
+/// Judge a ListObjectsV2 answer: a `<Error>` (even under HTTP 200) is a failure, and a body that is
+/// not a complete `ListBucketResult` is one too - `parse_list` would otherwise read it as "no
+/// objects" (M2), and an empty listing is a real answer for the old-copy probe.
+fn listing_result(body: &str) -> Result<(), S3Error> {
+    if let Some(code) = tag_value(body, "Code") {
+        let detail = service_detail(body).unwrap_or_else(|| "the listing returned an error".into());
+        let retryable = matches!(code.as_str(), "InternalError" | "SlowDown" | "ServiceUnavailable");
+        return Err(if retryable {
+            S3Error::Status { status: 503, detail: Some(detail) }
+        } else {
+            S3Error::Refused(detail)
+        });
+    }
+    if !body.contains("<ListBucketResult") || !body.contains("</ListBucketResult>") {
+        return Err(S3Error::Xml("the listing answer has no ListBucketResult".into()));
     }
     Ok(())
 }
@@ -879,6 +903,22 @@ mod tests {
         server.abort();
         let error = result.expect("a failed object GET should return after the status line").unwrap_err();
         assert!(matches!(error, S3Error::Status { status: 403, .. }));
+    }
+
+    #[test]
+    fn a_listing_answer_that_is_not_a_listbucketresult_is_refused() {
+        // M2: `parse_list` turns anything with no `<Contents>` into "no objects". A 200 `<Error>`
+        // (which S3 sends for some failures), HTML from a proxy and a truncated page must fail.
+        let denied = listing_result("<Error><Code>AccessDenied</Code><Message>no</Message></Error>").unwrap_err();
+        assert!(matches!(denied, S3Error::Refused(_)), "{denied:?}");
+        assert!(denied.to_string().contains("AccessDenied"), "{denied}");
+        let busy = listing_result("<Error><Code>SlowDown</Code></Error>").unwrap_err();
+        assert!(matches!(busy, S3Error::Status { status: 503, .. }), "{busy:?}");
+        for body in ["<html>not a listing</html>", "", "<ListBucketResult><Contents>"] {
+            let error = listing_result(body).unwrap_err();
+            assert!(matches!(error, S3Error::Xml(_)), "{body:?}: {error:?}");
+        }
+        assert!(listing_result("<?xml version=\"1.0\"?><ListBucketResult></ListBucketResult>").is_ok());
     }
 
     #[test]

@@ -118,18 +118,29 @@ pub fn record_upload(conn: &mut Connection, receipt: &Receipt) -> anyhow::Result
     Ok(())
 }
 
-pub fn record_failure(conn: &Connection, at_ms: i64) -> anyhow::Result<()> {
+pub fn record_failure(conn: &mut Connection, at_ms: i64) -> anyhow::Result<()> {
     record_failure_kind(conn, at_ms, "upload")
 }
 
 /// D-459 (b): the recorded failure was an old object that is missing or short, not tonight's upload.
-pub fn record_old_copy_failure(conn: &Connection, at_ms: i64) -> anyhow::Result<()> {
+pub fn record_old_copy_failure(conn: &mut Connection, at_ms: i64) -> anyhow::Result<()> {
     record_failure_kind(conn, at_ms, "old_copy")
 }
 
-fn record_failure_kind(conn: &Connection, at_ms: i64, kind: &str) -> anyhow::Result<()> {
-    db::set_meta(conn, LAST_FAILURE, &at_ms.to_string())?;
-    db::set_meta(conn, LAST_FAILURE_KIND, kind)
+/// D-459 (b)/M2: the night's upload succeeded, but the probe of an older copy could not get an
+/// answer. A transport or storage failure, not evidence that the copy is gone.
+pub fn record_old_copy_check_failure(conn: &mut Connection, at_ms: i64) -> anyhow::Result<()> {
+    record_failure_kind(conn, at_ms, "old_copy_check")
+}
+
+/// Write the failure time and its kind in one IMMEDIATE transaction: a crash or a concurrent
+/// `/admin/health` read must never see tonight's time paired with the previous night's kind (L2).
+fn record_failure_kind(conn: &mut Connection, at_ms: i64, kind: &str) -> anyhow::Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    db::set_meta(&tx, LAST_FAILURE, &at_ms.to_string())?;
+    db::set_meta(&tx, LAST_FAILURE_KIND, kind)?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// The times `/admin/health` and `/metrics` report, from one place: the newest receipt's upload time
@@ -146,9 +157,10 @@ pub fn recorded_times(conn: &Connection) -> (Option<i64>, Option<i64>) {
 /// routing value (endpoint, bucket, prefix, object key) in case one carries a pasted secret.
 pub fn health(o: &crate::config::Offsite, conn: &Connection) -> serde_json::Value {
     let recipient = crypto::recipient(&o.recipient).ok().map(|recipient| recipient.to_string());
+    // One read of the receipts answers both the newest success and whether they are readable (L6).
     let receipts = receipts(conn);
     let newest = receipts.as_ref().ok().and_then(|list| list.first());
-    let (_, last_failure_at) = recorded_times(conn);
+    let last_failure_at = db::meta(conn, LAST_FAILURE).ok().flatten().and_then(|at| at.parse::<i64>().ok());
     let last_failure_kind = db::meta(conn, LAST_FAILURE_KIND).ok().flatten();
     serde_json::json!({
         "configured": o.configured(),
@@ -160,6 +172,7 @@ pub fn health(o: &crate::config::Offsite, conn: &Connection) -> serde_json::Valu
         // A fixed phrase per recorded kind, never a stored message (D-424: no untrusted text).
         "last_failure": last_failure_at.map(|_| match last_failure_kind.as_deref() {
             Some("old_copy") => "an older offsite copy is missing or short",
+            Some("old_copy_check") => "checking an older offsite copy failed",
             _ => "an offsite upload failed",
         }),
         "last_upload": newest.map(|receipt| serde_json::json!({"bytes": receipt.bytes, "sha256": receipt.sha256})),
@@ -177,7 +190,13 @@ pub fn object_key(
 ) -> String {
     let prefix = o.prefix.trim_matches('/');
     let day = chorus_core::front::civil_date(created_at_ms.div_euclid(86_400_000));
-    format!("{prefix}/{server}/{day}-{backup_id}-{attempt}.age")
+    // D-459 (a): with no prefix the object sits at the bucket root; a leading `/` is not part of a
+    // key, and the listing that proves the completion would never match `"/<server>/..."`.
+    if prefix.is_empty() {
+        format!("{server}/{day}-{backup_id}-{attempt}.age")
+    } else {
+        format!("{prefix}/{server}/{day}-{backup_id}-{attempt}.age")
+    }
 }
 
 /// Escape Unicode control characters in an S3 object key before printing it to a terminal, so a
@@ -246,7 +265,7 @@ mod tests {
         let newest = Receipt { object: format!("{marker}/s/2026-11-22-a-7.age"), ..receipt(7) };
         record_upload(&mut conn, &receipt(5)).unwrap();
         record_upload(&mut conn, &newest).unwrap();
-        record_failure(&conn, 9).unwrap();
+        record_failure(&mut conn, 9).unwrap();
         let health = health(&cfg.offsite, &conn);
         assert_eq!(health["last_success_at"], 7);
         assert_eq!(health["last_upload"]["bytes"], 7);

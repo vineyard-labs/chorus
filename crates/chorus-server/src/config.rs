@@ -142,6 +142,18 @@ impl Offsite {
             self.prefix.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/')),
             "offsite.prefix may contain only letters, digits, '.', '_', '-' and '/'"
         );
+        // N1 continued and D-459 (a): the key is signed as written and printed for pasting. A `-`
+        // at the start reads as a flag; `.`/`..`/empty segments are normalized by the HTTP client
+        // but not by the signature (SignatureDoesNotMatch), or escape the bucket in a path-style
+        // URL. An empty prefix (or only slashes) is valid: the objects sit at the bucket root.
+        let trimmed = self.prefix.trim_matches('/');
+        if !trimmed.is_empty() {
+            anyhow::ensure!(!trimmed.starts_with('-'), "offsite.prefix must not start with '-'");
+            anyhow::ensure!(
+                !trimmed.split('/').any(|segment| segment.is_empty() || segment == "." || segment == ".."),
+                "offsite.prefix must not contain empty, '.' or '..' segments"
+            );
+        }
         if !self.endpoint.trim().is_empty() {
             let url = reqwest::Url::parse(self.endpoint.trim())
                 .map_err(|_| anyhow::anyhow!("offsite.endpoint is not a valid URL"))?;
@@ -437,6 +449,24 @@ mod runtime_tests {
         for bad in ["a b", "x;rm -rf /", "$(id)", "quote'", "back\\slash", "tab\there", "tilde~"] {
             offsite.prefix = bad.into();
             assert!(offsite.validate().is_err(), "{bad}");
+        }
+    }
+
+    /// D-459 (a): a key is signed as written and printed for pasting, so the prefix cannot contain
+    /// segments the HTTP client normalizes (`SignatureDoesNotMatch`, or an escape from the bucket)
+    /// or begin with `-` (clap reads the printed `--object` value as a flag).
+    #[test]
+    fn offsite_prefix_rejects_dot_segments_empty_segments_and_leading_dash() {
+        let mut offsite = Offsite::default();
+        for bad in [".", "..", "a/../b", "./chorus", "a//b", "-chorus", "--help", "/-chorus"] {
+            offsite.prefix = bad.into();
+            assert!(offsite.validate().is_err(), "{bad}");
+        }
+        // An empty or slash-only prefix is still valid: the objects sit at the bucket root, and
+        // `object_key` omits the leading separator for it.
+        for good in ["", "/", "//", "chorus", "a/b.c_d-e", "/backups/chorus-2/"] {
+            offsite.prefix = good.into();
+            assert!(offsite.validate().is_ok(), "{good}");
         }
     }
 }

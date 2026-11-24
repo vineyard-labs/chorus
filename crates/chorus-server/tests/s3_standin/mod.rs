@@ -47,6 +47,10 @@ pub enum Listing {
     RepeatedToken,
     /// `IsTruncated` with a fresh token on every page: following it never reaches the end.
     EndlessTokens,
+    /// A 200 whose body is this error (S3 does this for some failures).
+    ErrorBody(&'static str),
+    /// A 200 whose body is this, whatever it is (a broken proxy, a truncated page).
+    RawBody(&'static str),
 }
 
 struct Inner {
@@ -69,6 +73,10 @@ struct Inner {
     /// For the D-459 tests: report every listed key under this prefix at this size (a provider that
     /// stored the object short), or hide it from the listing entirely (`None`).
     listed_size: Mutex<Option<(String, Option<u64>)>>,
+    /// Count list-type=2 requests, and fail every one after the first `n` with a 503 (the probe's
+    /// transient-error test).
+    list_requests: AtomicUsize,
+    fail_list_after: Mutex<Option<usize>>,
     echo_next_error: Mutex<Option<String>>,
     requests: AtomicUsize,
     refused: AtomicUsize,
@@ -109,6 +117,8 @@ impl StandIn {
             escape_listing: AtomicBool::new(false),
             listing: Mutex::new(Listing::Normal),
             listed_size: Mutex::new(None),
+            list_requests: AtomicUsize::new(0),
+            fail_list_after: Mutex::new(None),
             echo_next_error: Mutex::new(None),
             requests: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
@@ -146,6 +156,12 @@ impl StandIn {
     /// object short), or hide it from the listing when `None` - although the object is there to GET.
     pub fn misreport_listed_size(&self, prefix: &str, size: Option<u64>) {
         *self.inner.listed_size.lock().unwrap() = Some((prefix.to_string(), size));
+    }
+
+    /// Let the first `successful` list-type=2 requests be answered normally, then answer every one
+    /// with a 503 (a transient storage error during the nightly old-copy probe).
+    pub fn fail_list_after(&self, successful: usize) {
+        *self.inner.fail_list_after.lock().unwrap() = Some(successful);
     }
 
     pub fn refused(&self) -> usize {
@@ -459,6 +475,19 @@ async fn handle(
             StatusCode::OK.into_response()
         }
         Method::GET if key.is_empty() => {
+            // A transient storage error during a listing (the old-copy probe's test): fail every
+            // list request after the named number with a retryable 503.
+            let list_number = inner.list_requests.fetch_add(1, Ordering::Relaxed) + 1;
+            if inner.fail_list_after.lock().unwrap().is_some_and(|after| list_number > after) {
+                return (StatusCode::SERVICE_UNAVAILABLE, xml_error("ServiceUnavailable", "try again"))
+                    .into_response();
+            }
+            // A 200 that is not a listing: an error body or arbitrary bytes (a broken proxy).
+            match *inner.listing.lock().unwrap() {
+                Listing::ErrorBody(body) => return (StatusCode::OK, body).into_response(),
+                Listing::RawBody(body) => return (StatusCode::OK, body).into_response(),
+                _ => {}
+            }
             // list-type=2 under a prefix, in pages when a test asks for them
             let prefix = param("prefix").unwrap_or_default();
             let after = param("continuation-token").unwrap_or_default();
@@ -531,6 +560,7 @@ async fn handle(
                     let fresh = inner.next_id.fetch_add(1, Ordering::Relaxed);
                     xml.push_str(&format!("<NextContinuationToken>page-{fresh}</NextContinuationToken>"));
                 }
+                Listing::ErrorBody(_) | Listing::RawBody(_) => {}
             }
             xml.push_str("</ListBucketResult>");
             (StatusCode::OK, xml).into_response()

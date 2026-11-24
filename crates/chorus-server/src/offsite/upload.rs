@@ -195,8 +195,19 @@ pub async fn upload(cfg: &Config, snapshot: &Path) -> anyhow::Result<Uploaded> {
     // receipt instead of hiding behind a month of green nights.
     match client.listed_size(&object).await? {
         Some(size) if size == ciphertext_bytes => {}
-        Some(_) => anyhow::bail!("storage lists the completed object at a different size than was sent"),
-        None => anyhow::bail!("storage acknowledged the completion but does not list the object"),
+        // D-459 (a): this is storage's answer, not a local failure, so it must be an `S3Error` for
+        // `run_nightly` to log it as one (M2).
+        Some(_) => {
+            return Err(S3Error::Refused(
+                "storage lists the completed object at a different size than was sent".into(),
+            )
+            .into());
+        }
+        None => {
+            return Err(
+                S3Error::Refused("storage acknowledged the completion but does not list the object".into()).into()
+            );
+        }
     }
     Ok(Uploaded {
         receipt: Receipt {
@@ -343,13 +354,24 @@ pub async fn run_nightly(cfg: &Config, snapshot: &Path) {
     // listing, so no download and no key. A lifecycle rule set too short, or a leaked key deleting
     // the older objects, is otherwise invisible: last night's object is always still there. A
     // failed upload already recorded its own reason, so this only runs after a success.
-    let probed = probe_old_copy(cfg, crate::now_ms()).await;
-    match probed {
-        Ok(None) => {}
-        Ok(Some(_)) => tracing::info!("the old offsite copy is still in storage at its recorded size"),
-        Err(_) => {
+    match probe_old_copy(cfg, crate::now_ms()).await {
+        ProbeOutcome::NoneOldEnough => {}
+        ProbeOutcome::Intact => tracing::info!("the old offsite copy is still in storage at its recorded size"),
+        ProbeOutcome::MissingOrWrongSize => {
             tracing::error!("an older offsite copy is missing or short");
             if record(cfg, move |conn| crate::offsite::record_old_copy_failure(conn, crate::now_ms())).await.is_err() {
+                tracing::error!("the offsite failure could not be recorded");
+            }
+        }
+        // D-459 (b)/M2: a listing that could not be completed (a network blip, a 5xx, SQLite busy)
+        // says nothing about the object. It is a distinct, redacted failure, never a claim that the
+        // copy is gone - that alarm is for a provider answer, not a transport error.
+        ProbeOutcome::Unreachable(category) => {
+            tracing::error!(error = %category, "checking an older offsite copy failed");
+            if record(cfg, move |conn| crate::offsite::record_old_copy_check_failure(conn, crate::now_ms()))
+                .await
+                .is_err()
+            {
                 tracing::error!("the offsite failure could not be recorded");
             }
         }
@@ -360,9 +382,33 @@ pub async fn run_nightly(cfg: &Config, snapshot: &Path) {
 /// shortest sane lifecycle rule and the probe sees what the owner's monthly check would not (D-459).
 const PROBE_AFTER_MS: i64 = 35 * 86_400_000;
 
+/// What the old-copy probe found. `MissingOrWrongSize` is the alarm D-459 defines; `Unreachable`
+/// means the probe could not get an answer at all (M2).
+enum ProbeOutcome {
+    /// No receipt old enough to probe.
+    NoneOldEnough,
+    /// The object named by a receipt is still listed at its recorded size.
+    Intact,
+    /// Storage answered: the object is absent or listed short.
+    MissingOrWrongSize,
+    /// No answer: a transport error, a refused listing, or the local receipts could not be read.
+    /// The string is the redacted error category for the log.
+    Unreachable(String),
+}
+
+/// The redacted reason for an `Unreachable` probe: an `S3Error`'s own display (never remote text,
+/// never a secret) when one is the cause, else a fixed phrase for the local read.
+fn probe_error(error: &anyhow::Error) -> String {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<S3Error>())
+        .map_or_else(|| "the offsite receipts could not be read".to_string(), ToString::to_string)
+}
+
 /// Check the newest receipt at least [`PROBE_AFTER_MS`] old by listing its exact key, and return its
-/// object when there was one to check. A missing or short object is an error.
-async fn probe_old_copy(cfg: &Config, now: i64) -> anyhow::Result<Option<String>> {
+/// object when there was one to check. A missing or short object is `MissingOrWrongSize`; anything
+/// that prevented an answer is `Unreachable` - it must not masquerade as a missing copy.
+async fn probe_old_copy(cfg: &Config, now: i64) -> ProbeOutcome {
     let path = cfg.db_path();
     let candidate = tokio::task::spawn_blocking(move || {
         note_blocking_job();
@@ -370,14 +416,29 @@ async fn probe_old_copy(cfg: &Config, now: i64) -> anyhow::Result<Option<String>
         let receipts = crate::offsite::receipts(&conn)?;
         Ok::<_, anyhow::Error>(receipts.into_iter().find(|receipt| now - receipt.uploaded_at_ms >= PROBE_AFTER_MS))
     })
-    .await
-    .context("reading the offsite receipts")??;
-    let Some(receipt) = candidate else { return Ok(None) };
-    let client = S3::new(&cfg.offsite, credentials(&cfg.offsite).await?)?;
-    match client.listed_size(&receipt.object).await? {
-        Some(size) if size == receipt.bytes => Ok(Some(receipt.object)),
-        Some(_) => anyhow::bail!("an older offsite object is listed at a different size than its receipt"),
-        None => anyhow::bail!("an older offsite object is not in storage"),
+    .await;
+    let candidate = match candidate {
+        Ok(Ok(candidate)) => candidate,
+        Ok(Err(error)) => return ProbeOutcome::Unreachable(probe_error(&error)),
+        Err(error) => {
+            return ProbeOutcome::Unreachable(if error.is_panic() {
+                "reading the offsite receipts panicked".to_string()
+            } else {
+                "reading the offsite receipts was cancelled".to_string()
+            });
+        }
+    };
+    let Some(receipt) = candidate else { return ProbeOutcome::NoneOldEnough };
+    let client = match credentials(&cfg.offsite).await.and_then(|credentials| {
+        S3::new(&cfg.offsite, credentials).map_err(anyhow::Error::from)
+    }) {
+        Ok(client) => client,
+        Err(error) => return ProbeOutcome::Unreachable(probe_error(&error)),
+    };
+    match client.listed_size(&receipt.object).await {
+        Ok(Some(size)) if size == receipt.bytes => ProbeOutcome::Intact,
+        Ok(_) => ProbeOutcome::MissingOrWrongSize,
+        Err(error) => ProbeOutcome::Unreachable(error.to_string()),
     }
 }
 
