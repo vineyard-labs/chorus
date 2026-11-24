@@ -20,7 +20,8 @@
 // `eraseAll` (§4.10, D-152) deletes this database and nothing else.
 
 import { openDB, type IDBPDatabase } from 'idb';
-import { isCryptoKey } from './boundary';
+import { isKeyOfShape } from './boundary';
+import type { KeyShape } from './boundary';
 
 /** The database's name. One per origin: the page and the service worker share it. */
 export const KEYRING_DB = 'chorus-keys';
@@ -63,6 +64,13 @@ export type KeyringStoreName = 'keys' | 'device' | 'pins' | 'sealed_scopes';
 
 /** The usages each stored half must carry: a held key both encrypts and decrypts (§4.9, §4.10). */
 const HALF_USAGES: readonly KeyUsage[] = ['encrypt', 'decrypt'];
+const STORED_HALF_SHAPE: KeyShape = {
+  type: 'secret',
+  algorithm: 'AES-GCM',
+  length: 256,
+  usages: HALF_USAGES,
+  extractable: false,
+};
 
 /**
  * A half that is what its purpose says: a non-extractable AES-256-GCM key under the tag, usable for
@@ -78,12 +86,7 @@ function asHalf<P extends 'seal' | 'wrap'>(value: unknown, purpose: P): StoredHa
   // each field once, for the same reason as `storedKey`
   const halfPurpose = half.purpose;
   const key = half.key;
-  if (halfPurpose !== purpose || !isCryptoKey(key)) return undefined;
-  const algorithm = key.algorithm as AesKeyAlgorithm | undefined;
-  // a stored key is never exportable: a clone keeps extractability, so a record with one was
-  // written by something other than `importSecret`
-  if (algorithm?.name !== 'AES-GCM' || algorithm.length !== 256 || key.extractable !== false) return undefined;
-  if (!HALF_USAGES.every((usage) => key.usages.includes(usage))) return undefined;
+  if (halfPurpose !== purpose || !isKeyOfShape(key, STORED_HALF_SHAPE)) return undefined;
   return { purpose, key };
 }
 

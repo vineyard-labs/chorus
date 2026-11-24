@@ -490,6 +490,47 @@ describe('a record that is not a held key is never stored or returned', () => {
     expect(traps).toBe(0);
   });
 
+  it('reads stored half key slots through WebIDL prototype getters, ignoring own shadowing properties', async () => {
+    const key = await importSecret(secretA);
+    const extractableAes = await crypto.subtle.importKey('raw', secretA, 'AES-GCM', true, ['encrypt', 'decrypt']);
+    Object.defineProperty(extractableAes, 'extractable', { value: false, configurable: true });
+    expect(
+      storedKey({
+        kid: key.kid,
+        key: { kid: key.kid, seal: { purpose: 'seal', key: extractableAes }, wrap: { purpose: 'wrap', key: keyOf(key.wrap)! } },
+        role: 'root',
+      }),
+    ).toBeUndefined();
+
+    const aes128 = await crypto.subtle.importKey('raw', new Uint8Array(16), 'AES-GCM', false, ['encrypt', 'decrypt']);
+    Object.defineProperty(aes128, 'algorithm', { value: { name: 'AES-GCM', length: 256 }, configurable: true });
+    expect(
+      storedKey({
+        kid: key.kid,
+        key: { kid: key.kid, seal: { purpose: 'seal', key: aes128 }, wrap: { purpose: 'wrap', key: keyOf(key.wrap)! } },
+        role: 'root',
+      }),
+    ).toBeUndefined();
+
+    let ownReads = 0;
+    const realSeal = keyOf(key.seal)!;
+    Object.defineProperty(realSeal, 'extractable', {
+      get() {
+        ownReads++;
+        throw new Error('boom');
+      },
+      configurable: true,
+    });
+    expect(
+      storedKey({
+        kid: key.kid,
+        key: { kid: key.kid, seal: { purpose: 'seal', key: realSeal }, wrap: { purpose: 'wrap', key: keyOf(key.wrap)! } },
+        role: 'root',
+      }),
+    ).toBeDefined();
+    expect(ownReads).toBe(0);
+  });
+
   it('skips a corrupt record on every read, as a cache miss (§4.10)', async () => {
     const backend = memoryBackend();
     const keyring = await openKeyring(backend);

@@ -14,8 +14,9 @@
 import { b64, bytesEqual, checkedLength, clearBytes, concat, copy, lp, lpText, sha256, u32be, utf8 } from './bytes';
 import type { Bytes } from './bytes';
 import { SealError } from './errors';
-import { isCryptoKey } from './boundary';
-import { aesHandle, isAesKey, isHandleOf, keyOf } from './handles';
+import { checkKeyShape } from './boundary';
+import type { KeyShape } from './boundary';
+import { aesHandle, isHandleOf, keyOf } from './handles';
 import type { ContentHandle, KeyPurpose, PurposeHandle, SealHandle, WrapHandle } from './handles';
 
 /**
@@ -121,9 +122,15 @@ function handleKey(handle: unknown, purposes: readonly KeyPurpose[], usage: KeyU
   const key = keyOf(handle);
   if (!key) throw new SealError('bad_key');
   if (!purposes.some((purpose) => isHandleOf(handle, purpose))) throw new SealError('bad_key');
-  const algorithm = key.algorithm as AesKeyAlgorithm | undefined;
-  if (algorithm?.name !== 'AES-GCM' || algorithm.length !== 256) throw new SealError('bad_length');
-  if (!isAesKey(key, [usage])) throw new SealError('bad_key');
+  const checked = checkKeyShape(key, {
+    type: 'secret',
+    algorithm: 'AES-GCM',
+    length: 256,
+    usages: [usage],
+    extractable: false,
+  });
+  if (checked === 'bad_length') throw new SealError('bad_length');
+  if (checked !== 'ok') throw new SealError('bad_key');
   return key;
 }
 
@@ -324,6 +331,15 @@ export async function importHmacKey(raw: Bytes): Promise<CryptoKey> {
   return crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
 }
 
+const HMAC_KEY_SHAPE: KeyShape = {
+  type: 'secret',
+  algorithm: 'HMAC',
+  hash: 'SHA-256',
+  length: 256,
+  usages: ['sign'],
+  extractable: false,
+};
+
 /**
  * The key an HMAC may use: a real `CryptoKey` (§4.9's `Kmac`), 32 bytes of HMAC-SHA256,
  * non-extractable and able to sign. A wrong size is `bad_length`; anything else is `bad_key` —
@@ -331,13 +347,10 @@ export async function importHmacKey(raw: Bytes): Promise<CryptoKey> {
  * could check a tag but never make one.
  */
 function hmacKey(key: CryptoKey | unknown): CryptoKey {
-  if (!isCryptoKey(key)) throw new SealError('bad_key');
-  const algorithm = key.algorithm as HmacKeyAlgorithm | undefined;
-  if (algorithm?.name !== 'HMAC' || algorithm.hash?.name !== 'SHA-256' || algorithm.length !== 256) {
-    throw new SealError('bad_length');
-  }
-  if (key.extractable || !key.usages.includes('sign')) throw new SealError('bad_key');
-  return key;
+  const checked = checkKeyShape(key, HMAC_KEY_SHAPE);
+  if (checked === 'bad_length') throw new SealError('bad_length');
+  if (checked !== 'ok') throw new SealError('bad_key');
+  return key as CryptoKey;
 }
 
 /** `HMAC-SHA256(key, statement)`, 32 bytes (§4.9). */

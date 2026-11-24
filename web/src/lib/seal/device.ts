@@ -211,8 +211,14 @@ const SIGNING_PRIVATE: KeyShape = {
 /** A signing public handle: P-256 ECDSA, `verify` (§4.9). It may be extractable either way. */
 const SIGNING_PUBLIC: KeyShape = { type: 'public', algorithm: 'ECDSA', namedCurve: P256, usages: ['verify'] };
 
-/** An exchange public handle: P-256 ECDH, `deriveBits`' public half carries no usage (§4.9). */
-const EXCHANGE_PUBLIC: KeyShape = { type: 'public', algorithm: 'ECDH', namedCurve: P256, usages: [] };
+/** An exchange public handle: P-256 ECDH, `deriveBits`' public half carries no usage (§4.9), extractable for `exportKey('raw')`. */
+const EXCHANGE_PUBLIC: KeyShape = {
+  type: 'public',
+  algorithm: 'ECDH',
+  namedCurve: P256,
+  usages: [],
+  extractable: true,
+};
 
 /**
  * The vector adapter's exchange private key: `raw.ts` derives the public point from a fixture's

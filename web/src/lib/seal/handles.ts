@@ -14,7 +14,8 @@
 // reader can open.
 
 import type { Bytes } from './bytes';
-import { isCryptoKey } from './boundary';
+import { checkKeyShape, isKeyOfShape } from './boundary';
+import type { KeyShape } from './boundary';
 import { SealError } from './errors';
 
 /** What a held symmetric key is for (§4.10). No handle is usable for another purpose. */
@@ -82,13 +83,13 @@ export function isHandleOf(value: unknown, purpose: KeyPurpose): boolean {
   return KEYS.get(value)?.purpose === purpose;
 }
 
+function aesShape(usages: readonly KeyUsage[]): KeyShape {
+  return { type: 'secret', algorithm: 'AES-GCM', length: 256, usages, extractable: false };
+}
+
 /** Whether `value` is a non-extractable AES-256-GCM key usable for all of `usages`. */
 export function isAesKey(value: unknown, usages: readonly KeyUsage[] = []): value is CryptoKey {
-  if (!isCryptoKey(value)) return false;
-  const algorithm = value.algorithm as AesKeyAlgorithm | undefined;
-  if (algorithm?.name !== 'AES-GCM' || algorithm.length !== 256) return false;
-  if (value.extractable) return false;
-  return usages.every((usage) => value.usages.includes(usage));
+  return isKeyOfShape(value, aesShape(usages));
 }
 
 /**
@@ -111,11 +112,10 @@ export async function aesHandle<P extends KeyPurpose>(
  * `bad_length` for a key of another size, `bad_key` for one that is exportable or misses a usage.
  */
 export function adoptHandle<P extends KeyPurpose>(purpose: P, key: unknown, usages: readonly KeyUsage[]): PurposeHandle<P> {
-  if (!isCryptoKey(key)) throw new SealError('bad_key');
-  const algorithm = key.algorithm as AesKeyAlgorithm | undefined;
-  if (algorithm?.name !== 'AES-GCM' || algorithm.length !== 256) throw new SealError('bad_length');
-  if (!isAesKey(key, usages)) throw new SealError('bad_key');
-  return handle(purpose, key);
+  const checked = checkKeyShape(key, aesShape(usages));
+  if (checked === 'bad_length') throw new SealError('bad_length');
+  if (checked !== 'ok') throw new SealError('bad_key');
+  return handle(purpose, key as CryptoKey);
 }
 
 function handle<P extends KeyPurpose>(purpose: P, key: CryptoKey): PurposeHandle<P> {

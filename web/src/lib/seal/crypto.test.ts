@@ -105,6 +105,61 @@ describe('AES-GCM key and nonce lengths', () => {
     expect(isAesKey(proxied, ['encrypt', 'decrypt'])).toBe(false);
     expect(code(() => adoptHandle('seal', proxied, ['encrypt', 'decrypt']))).toBe('bad_key');
     expect(traps).toBe(0);
+
+    // own shadowing properties on a real CryptoKey are ignored by handles.ts (`isAesKey` and `adoptHandle`)
+    const shadowedExtractable = await rawKey(32, ['encrypt', 'decrypt'], true);
+    Object.defineProperty(shadowedExtractable, 'extractable', { value: false, configurable: true });
+    expect(isAesKey(shadowedExtractable, ['encrypt', 'decrypt'])).toBe(false);
+    expect(code(() => adoptHandle('seal', shadowedExtractable, ['encrypt', 'decrypt']))).toBe('bad_key');
+
+    const shadowedShort = await rawKey(16, ['encrypt', 'decrypt'], false);
+    Object.defineProperty(shadowedShort, 'algorithm', { value: { name: 'AES-GCM', length: 256 }, configurable: true });
+    expect(isAesKey(shadowedShort, ['encrypt', 'decrypt'])).toBe(false);
+    expect(code(() => adoptHandle('seal', shadowedShort, ['encrypt', 'decrypt']))).toBe('bad_length');
+
+    const ecKey = await generateSigningKey();
+    Object.defineProperty(ecKey.privateKey, 'type', { value: 'secret', configurable: true });
+    Object.defineProperty(ecKey.privateKey, 'algorithm', { value: { name: 'AES-GCM', length: 256 }, configurable: true });
+    Object.defineProperty(ecKey.privateKey, 'usages', { value: ['encrypt', 'decrypt'], configurable: true });
+    expect(isAesKey(ecKey.privateKey, ['encrypt', 'decrypt'])).toBe(false);
+    expect(code(() => adoptHandle('seal', ecKey.privateKey, ['encrypt', 'decrypt']))).toBe('bad_key');
+
+    let ownReads = 0;
+    const validKey = await rawKey(32);
+    Object.defineProperty(validKey, 'extractable', {
+      get() {
+        ownReads++;
+        throw new Error('boom');
+      },
+      configurable: true,
+    });
+    expect(isAesKey(validKey, ['encrypt', 'decrypt'])).toBe(true);
+    const adopted = adoptHandle('seal', validKey, ['encrypt', 'decrypt']);
+    expect((await aesSeal(adopted, nonce, plain, ad)).length).toBe(plain.length + 16);
+    expect(ownReads).toBe(0);
+  });
+
+  it('ignores own shadowing properties in handleKey', async () => {
+    const held = await aesHandle('seal', raw(), ['encrypt', 'decrypt']);
+    const inner = keyOf(held)!;
+    let ownReads = 0;
+    Object.defineProperty(inner, 'extractable', {
+      get() {
+        ownReads++;
+        return true;
+      },
+      configurable: true,
+    });
+    Object.defineProperty(inner, 'algorithm', {
+      get() {
+        ownReads++;
+        return { name: 'AES-GCM', length: 128 };
+      },
+      configurable: true,
+    });
+    const sealed = await aesSeal(held, nonce, plain, ad);
+    expect(await aesOpen(held, nonce, sealed, ad)).toEqual(plain);
+    expect(ownReads).toBe(0);
   });
 
   it('refuses a key whose usages do not cover the operation', async () => {
@@ -208,6 +263,34 @@ describe('HMAC keys are Kmac: a real 32-byte signing key', () => {
   it('signs with a 32-byte key', async () => {
     const key = await importHmacKey(raw(0x22));
     expect((await hmacSha256(key, plain)).length).toBe(32);
+  });
+
+  it('reads HMAC key slots through WebIDL prototype getters, ignoring own shadowing properties', async () => {
+    const exportable = await crypto.subtle.importKey('raw', raw(0x22), { name: 'HMAC', hash: 'SHA-256' }, true, [
+      'sign',
+    ]);
+    Object.defineProperty(exportable, 'extractable', { value: false, configurable: true });
+    expect(await refusalOf(() => hmacSha256(exportable, plain))).toBe('bad_key');
+
+    const aes = await rawKey(32);
+    Object.defineProperty(aes, 'algorithm', {
+      value: { name: 'HMAC', hash: { name: 'SHA-256' }, length: 256 },
+      configurable: true,
+    });
+    Object.defineProperty(aes, 'usages', { value: ['sign'], configurable: true });
+    expect(await refusalOf(() => hmacSha256(aes, plain))).toBe('bad_length');
+
+    const valid = await importHmacKey(raw(0x22));
+    let ownReads = 0;
+    Object.defineProperty(valid, 'extractable', {
+      get() {
+        ownReads++;
+        throw new Error('boom');
+      },
+      configurable: true,
+    });
+    expect((await hmacSha256(valid, plain)).length).toBe(32);
+    expect(ownReads).toBe(0);
   });
 });
 

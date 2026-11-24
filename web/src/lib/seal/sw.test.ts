@@ -257,6 +257,29 @@ describe('a key the worker cannot use is refused before any crypto', () => {
     const fakeWrap = Object.create(Uint8Array.prototype, { length: { value: 60 } }) as Bytes;
     expect(await codeOfAsync(() => unwrap(record, fakeWrap, 'env', 'key:x', ad))).toBe('bad_input');
   });
+
+  it('reads stored key slots in aesKey through WebIDL prototype getters, ignoring own shadowing properties', async () => {
+    const key = await importSecret(new Uint8Array(32).fill(0x11));
+    const envelope = await sealValue({ key, nonce: new Uint8Array(12).fill(0xa1), ad, value: 'x' });
+    const record = await workerKey(key);
+    let ownReads = 0;
+    Object.defineProperty(record.seal.key, 'extractable', {
+      get() {
+        ownReads++;
+        return true;
+      },
+      configurable: true,
+    });
+    Object.defineProperty(record.seal.key, 'algorithm', {
+      get() {
+        ownReads++;
+        return { name: 'AES-GCM', length: 128 };
+      },
+      configurable: true,
+    });
+    expect(await open(envelope, [record], ad)).toBe('x');
+    expect(ownReads).toBe(0);
+  });
 });
 
 describe('openK opens only under the key the envelope names (B5)', () => {

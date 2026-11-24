@@ -10,7 +10,8 @@
 // The `fixtures.test.ts` run holds every `ad_*`, `envelope_check_*`, `envelope_open_*`,
 // `multi_envelope_open_*` and `wrap_unwrap_*` vector to this file as well as to the main one.
 
-import { Inputs, isCryptoKey, utf8Length, wellFormed, wellFormedDeep } from './boundary';
+import { checkKeyShape, Inputs, utf8Length, wellFormed, wellFormedDeep } from './boundary';
+import type { KeyShape } from './boundary';
 import { clearBytes } from './bytes';
 import { jsonArrayCopy, jsonElements } from './elements';
 import { isReadKey } from './keyring-read';
@@ -419,6 +420,14 @@ interface SwHandle<P extends 'seal' | 'wrap' | 'content'> {
   readonly key: CryptoKey;
 }
 
+const SW_AES_SHAPE: KeyShape = {
+  type: 'secret',
+  algorithm: 'AES-GCM',
+  length: 256,
+  usages: ['decrypt'],
+  extractable: false,
+};
+
 /**
  * A key the worker may use: a real `CryptoKey`, the purpose this call needs, AES-256-GCM,
  * non-extractable and `decrypt`. A handle that is not one — a page-side opaque handle (no key), an
@@ -429,12 +438,10 @@ function aesKey(handle: { purpose?: unknown; key?: unknown } | null | undefined,
   if (!handle || typeof handle !== 'object') throw new SwError('bad_key');
   if (typeof handle.purpose !== 'string' || !purposes.includes(handle.purpose)) throw new SwError('bad_key');
   const key = handle.key;
-  if (!isCryptoKey(key)) throw new SwError('bad_key');
-  const algorithm = key.algorithm as AesKeyAlgorithm | undefined;
-  if (algorithm?.name !== 'AES-GCM' || algorithm.length !== 256) throw new SwError('bad_length');
-  if (key.extractable) throw new SwError('bad_key');
-  if (!key.usages.includes('decrypt')) throw new SwError('bad_key');
-  return key;
+  const checked = checkKeyShape(key, SW_AES_SHAPE);
+  if (checked === 'bad_length') throw new SwError('bad_length');
+  if (checked !== 'ok') throw new SwError('bad_key');
+  return key as CryptoKey;
 }
 
 async function deriveHandle<P extends 'seal' | 'wrap' | 'content'>(

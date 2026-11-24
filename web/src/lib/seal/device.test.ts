@@ -196,6 +196,84 @@ describe('a key argument is judged by its shape, not by being a CryptoKey at all
     ]);
     expect(await verify({ key: handle, statement, signature })).toBe(true);
   });
+
+  it('reads CryptoKey slots through WebIDL prototype getters, ignoring own shadowing properties, and refuses non-extractable ECDH public key in eciesWrapWithKey', async () => {
+    const exchange = await generateExchangeKey();
+    const signing = await generateSigningKey();
+    const statement = new Uint8Array([1, 2, 3]);
+    const signature = await sign({ key: signing, statement });
+
+    // 1. An extractable ECDSA private key shadowed with own `extractable: false` must still be refused (§4.10)
+    const extractableSigning = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
+      'sign',
+    ])) as CryptoKeyPair;
+    Object.defineProperty(extractableSigning.privateKey, 'extractable', { value: false, configurable: true });
+    expect(await codeOf(() => sign({ key: { privateKey: extractableSigning.privateKey }, statement }))).toBe('bad_key');
+
+    // 2. An ECDH private key shadowed with ECDSA algorithm/usages, or an AES key shadowed as ECDSA verify public key
+    const shadowedEcdh = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, [
+      'deriveBits',
+    ])) as CryptoKeyPair;
+    Object.defineProperty(shadowedEcdh.privateKey, 'algorithm', {
+      value: { name: 'ECDSA', namedCurve: 'P-256' },
+      configurable: true,
+    });
+    Object.defineProperty(shadowedEcdh.privateKey, 'usages', { value: ['sign'], configurable: true });
+    expect(await codeOf(() => sign({ key: { privateKey: shadowedEcdh.privateKey }, statement }))).toBe('bad_key');
+
+    const aes = (await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt'])) as CryptoKey;
+    Object.defineProperty(aes, 'type', { value: 'public', configurable: true });
+    Object.defineProperty(aes, 'algorithm', { value: { name: 'ECDSA', namedCurve: 'P-256' }, configurable: true });
+    Object.defineProperty(aes, 'usages', { value: ['verify'], configurable: true });
+    expect(await codeOf(() => verify({ key: aes, statement, signature }))).toBe('bad_key');
+
+    // 3. A throwing own `extractable` getter must never run: WebIDL prototype getters read the internal slot
+    let validReads = 0;
+    Object.defineProperty(signing.privateKey, 'extractable', {
+      get() {
+        validReads++;
+        throw new Error('boom');
+      },
+      configurable: true,
+    });
+    const sig = await sign({ key: { privateKey: signing.privateKey }, statement });
+    expect(validReads).toBe(0);
+    expect(await verify({ key: signing.spki, statement, signature: sig })).toBe(true);
+
+    let badReads = 0;
+    const extractable2 = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, [
+      'sign',
+    ])) as CryptoKeyPair;
+    Object.defineProperty(extractable2.privateKey, 'extractable', {
+      get() {
+        badReads++;
+        throw new Error('boom');
+      },
+      configurable: true,
+    });
+    expect(await codeOf(() => sign({ key: { privateKey: extractable2.privateKey }, statement }))).toBe('bad_key');
+    expect(badReads).toBe(0);
+
+    // 4. A non-extractable ECDH public key cannot export its point in eciesWrapWithKey: refused as bad_key
+    const nonExtractablePublic = await crypto.subtle.importKey(
+      'spki',
+      exchange.spki,
+      { name: 'ECDH', namedCurve: 'P-256' },
+      false,
+      [],
+    );
+    expect(
+      await codeOf(() =>
+        eciesWrapWithKey(exchange.privateKey, exchange.publicPoint, nonExtractablePublic, {
+          nonce: new Uint8Array(12).fill(3),
+          secret: new Uint8Array(33).fill(7),
+          what: WHAT,
+          to: TO,
+          context: new Uint8Array(0),
+        }),
+      ),
+    ).toBe('bad_key');
+  });
 });
 
 describe('copies are taken only where they are needed, and cleared even on a refusal (laneB F5)', () => {

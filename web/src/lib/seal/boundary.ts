@@ -127,13 +127,21 @@ export function utf8Length(text: string): number {
 
 const isLow = (unit: number): boolean => unit >= 0xdc00 && unit <= 0xdfff;
 
-// WebIDL's `type` getter checks the receiver's internal slot: a real key answers, anything else
-// throws, and a Proxy (even over a real key) is anything else without a single trap being run.
-// `instanceof` asks the Proxy's `getPrototypeOf` trap instead, which may throw, and it passes a Proxy
-// over a real key that WebCrypto then refuses with its own TypeError (laneB F6, Opus 4, Hydrogen 1).
-const cryptoKeyTypeOf = (typeof CryptoKey === 'function'
-  ? Object.getOwnPropertyDescriptor(CryptoKey.prototype, 'type')?.get
-  : undefined) as ((this: unknown) => unknown) | undefined;
+// WebIDL's getters live on `CryptoKey.prototype` and read the receiver's internal slots: a real
+// key answers with its slots regardless of any own shadowing properties, anything else (including
+// a Proxy over a real key) throws TypeError without running a trap. `instanceof` asks the Proxy's
+// `getPrototypeOf` trap instead, which may throw, and plain property reads (`value.extractable`)
+// read own shadowing properties rather than the internal slot (laneB F6, F9).
+const cryptoKeyPrototype = typeof CryptoKey === 'function' ? CryptoKey.prototype : undefined;
+const cryptoKeyGetter = (key: PropertyKey): ((this: unknown) => unknown) | undefined =>
+  cryptoKeyPrototype
+    ? (Object.getOwnPropertyDescriptor(cryptoKeyPrototype, key)?.get as ((this: unknown) => unknown) | undefined)
+    : undefined;
+const cryptoKeyTypeOf = cryptoKeyGetter('type');
+const cryptoKeyExtractableOf = cryptoKeyGetter('extractable');
+const cryptoKeyAlgorithmOf = cryptoKeyGetter('algorithm');
+const cryptoKeyUsagesOf = cryptoKeyGetter('usages');
+const arrayIncludesOf = Array.prototype.includes;
 
 /** Whether `value` is a real `CryptoKey` (any realm): never a Proxy, and no trap is ever run. */
 export function isCryptoKey(value: unknown): value is CryptoKey {
@@ -147,36 +155,94 @@ export function isCryptoKey(value: unknown): value is CryptoKey {
 }
 
 /**
- * What a handle operation needs of a `CryptoKey` argument: the half it is (`type`), the algorithm and
- * curve, the usages its job needs, and whether it may be exportable. One answer to "may this key do
- * this job", shared by `device.ts` and `keyring.ts::isPrivateKey` (D-443), so a wrong key is refused
- * before WebCrypto sees it — as `bad_key` there, never as a raw `DOMException` or a `bad_signature`
- * that blames a valid signature.
+ * What an operation needs of a `CryptoKey` argument: the half it is (`type`), the algorithm,
+ * optional key bit length, hash or curve, the usages its job needs, and whether it may be
+ * exportable. One answer to "may this key do this job" (D-443), shared across `device.ts`,
+ * `handles.ts`, `crypto.ts`, `keyring.ts`, `keyring-read.ts` and `sw.ts`, so every slot is read
+ * through WebIDL's `CryptoKey.prototype` getters and wrong keys fail before WebCrypto sees them.
  */
 export interface KeyShape {
-  /** `private` for a key that holds a secret, `public` for one that is shared. */
+  /** `private` for a key that holds a secret, `public` for one that is shared, `secret` for symmetric. */
   readonly type: KeyType;
   /** `ECDH`, `ECDSA`, `AES-GCM`, `HMAC`: what `algorithm.name` reports. */
   readonly algorithm: string;
   /** `P-256` for an EC key; absent for an algorithm with no curve. */
   readonly namedCurve?: 'P-256';
+  /** Key length in bits (`256` for AES-256-GCM / HMAC-SHA256); absent when not checked. */
+  readonly length?: number;
+  /** Hash algorithm name (`SHA-256` for HMAC); absent when not checked. */
+  readonly hash?: string;
   /** Every usage the job needs; a key may carry more. */
   readonly usages: readonly KeyUsage[];
-  /** `false` for a key that holds a secret (§4.10); absent accepts either, as a public key's may be. */
+  /** `false` for a key that holds a secret (§4.10); `true` when exportable is required; absent accepts either. */
   readonly extractable?: boolean;
+}
+
+export type KeyShapeOutcome = 'ok' | 'bad_key' | 'bad_length';
+
+function readAlgorithmField(obj: object, key: string): { ok: true; value: unknown } | { ok: false } {
+  const d = Object.getOwnPropertyDescriptor(obj, key);
+  if (d && !('value' in d)) return { ok: false };
+  return { ok: true, value: d?.value };
+}
+
+/**
+ * Judge `value` against `shape` through `CryptoKey.prototype`'s WebIDL getters inside `try/catch`:
+ * returns `'bad_length'` when `algorithm.name`, `length` or `hash` disagrees, and `'bad_key'` for
+ * a non-`CryptoKey`, wrong `type`, wrong `namedCurve`, wrong `extractable`, missing `usages` or any
+ * tampered descriptor/trap.
+ */
+export function checkKeyShape(value: unknown, shape: KeyShape): KeyShapeOutcome {
+  if (
+    typeof value !== 'object' ||
+    value === null ||
+    !cryptoKeyTypeOf ||
+    !cryptoKeyExtractableOf ||
+    !cryptoKeyAlgorithmOf ||
+    !cryptoKeyUsagesOf
+  ) {
+    return 'bad_key';
+  }
+  try {
+    if (cryptoKeyTypeOf.call(value) !== shape.type) return 'bad_key';
+    const algorithm = cryptoKeyAlgorithmOf.call(value);
+    if (typeof algorithm !== 'object' || algorithm === null) return 'bad_key';
+    const algName = readAlgorithmField(algorithm, 'name');
+    if (!algName.ok) return 'bad_key';
+    if (algName.value !== shape.algorithm) return 'bad_length';
+    if (shape.length !== undefined) {
+      const algLength = readAlgorithmField(algorithm, 'length');
+      if (!algLength.ok) return 'bad_key';
+      if (algLength.value !== shape.length) return 'bad_length';
+    }
+    if (shape.hash !== undefined) {
+      const algHash = readAlgorithmField(algorithm, 'hash');
+      if (!algHash.ok || typeof algHash.value !== 'object' || algHash.value === null) return 'bad_key';
+      const hashName = readAlgorithmField(algHash.value, 'name');
+      if (!hashName.ok) return 'bad_key';
+      if (hashName.value !== shape.hash) return 'bad_length';
+    }
+    if (shape.namedCurve !== undefined) {
+      const curve = readAlgorithmField(algorithm, 'namedCurve');
+      if (!curve.ok || curve.value !== shape.namedCurve) return 'bad_key';
+    }
+    if (shape.extractable !== undefined && cryptoKeyExtractableOf.call(value) !== shape.extractable) {
+      return 'bad_key';
+    }
+    const usages = cryptoKeyUsagesOf.call(value);
+    if (!Array.isArray(usages)) return 'bad_key';
+    for (const usage of shape.usages) {
+      if (!arrayIncludesOf.call(usages, usage)) return 'bad_key';
+    }
+    return 'ok';
+  } catch {
+    return 'bad_key';
+  }
 }
 
 /** Whether `value` is a real `CryptoKey` (any realm) of exactly this shape; no trap is ever run. */
 export function isKeyOfShape(value: unknown, shape: KeyShape): value is CryptoKey {
-  if (!isCryptoKey(value)) return false;
-  if (value.type !== shape.type) return false;
-  // WebIDL getters on a real key: they read internal slots, never the caller's properties
-  const algorithm = value.algorithm as { name?: string; namedCurve?: string } | undefined;
-  if (algorithm?.name !== shape.algorithm) return false;
-  if (shape.namedCurve !== undefined && algorithm?.namedCurve !== shape.namedCurve) return false;
-  if (shape.extractable !== undefined && value.extractable !== shape.extractable) return false;
-  for (const usage of shape.usages) if (!value.usages.includes(usage)) return false;
-  return true;
+  return checkKeyShape(value, shape) === 'ok';
 }
 
 /** The intrinsic length of an attached `Uint8Array` from any realm; `undefined` for anything else. */

@@ -291,3 +291,127 @@ describe('one answer to "is this a real CryptoKey" (laneB F7, Opus nit 2)', () =
     expect(offenders).toEqual([]);
   });
 });
+
+/**
+ * Inspecting a `CryptoKey`'s internal slots directly (`.extractable`, `.usages`, `.algorithm`,
+ * `key.type`, or `CryptoKey.prototype`) outside `boundary.ts` violates D-443 and reads own
+ * shadowing properties instead of WebIDL prototype getters.
+ */
+const CRYPTO_KEY_SLOTS =
+  /\bCryptoKey\.prototype\b|(?:\.|\?\.)(?:extractable|usages|algorithm)\b|\.type\s*[!=]==?\s*['"`](?:private|public|secret)['"`]|['"`](?:private|public|secret)['"`]\s*[!=]==?\s*[a-zA-Z0-9_$.?]+\.type\b|\b[a-zA-Z0-9_$]*[Kk]ey\??\.type\b/;
+
+function stripCodeComments(source: string): string {
+  let out = '';
+  let i = 0;
+  const templateDepths: number[] = [];
+  let braceDepth = 0;
+  while (i < source.length) {
+    const ch = source[i];
+    if (templateDepths.length > 0 && braceDepth === templateDepths[templateDepths.length - 1]) {
+      out += ch;
+      if (ch === '\\' && i + 1 < source.length) {
+        out += source[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === '`') {
+        templateDepths.pop();
+        i++;
+        continue;
+      }
+      if (ch === '$' && source[i + 1] === '{') {
+        out += '{';
+        braceDepth++;
+        i += 2;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < source.length) {
+        const c = source[i];
+        out += c;
+        i++;
+        if (c === '\\' && i < source.length) {
+          out += source[i];
+          i++;
+        } else if (c === quote || c === '\n' || c === '\r') {
+          break;
+        }
+      }
+      continue;
+    }
+    if (ch === '`') {
+      out += ch;
+      templateDepths.push(braceDepth);
+      i++;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth++;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '}') {
+      if (braceDepth > 0) braceDepth--;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '/') {
+      i += 2;
+      while (i < source.length && source[i] !== '\n' && source[i] !== '\r') i++;
+      out += ' ';
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      i += 2;
+      while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) i++;
+      if (i < source.length) i += 2;
+      out += ' ';
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+describe("one answer to \"is this a real CryptoKey's shape\" (D-443)", () => {
+  it('catches direct CryptoKey slot reads and ignores unrelated .type reads', () => {
+    for (const source of [
+      'if (key.extractable) throw err;',
+      'if (value?.usages.includes("sign")) {}',
+      'const alg = k.algorithm;',
+      'if (k.type !== "private") {}',
+      'if (value.type === "secret") {}',
+      'Object.getOwnPropertyDescriptor(CryptoKey.prototype, "extractable")',
+    ]) {
+      expect(CRYPTO_KEY_SLOTS.test(source), source).toBe(true);
+    }
+    for (const source of [
+      'if (file.type.startsWith("image/")) {}',
+      'if (entity.type === "mention") {}',
+      'if (who.type !== "member") {}',
+    ]) {
+      expect(CRYPTO_KEY_SLOTS.test(source), source).toBe(false);
+    }
+  });
+
+  it('no production file under web/src outside boundary.ts inspects CryptoKey slots', () => {
+    const files = productionSources();
+    const boundary = files.find((f) => f.path.endsWith(join('seal', 'boundary.ts')));
+    expect(boundary?.source).toMatch(/export function checkKeyShape/);
+    expect(files.length).toBeGreaterThan(10);
+    const allowed = new Set([resolve(dir, 'boundary.ts')]);
+    const offenders = files
+      .filter((f) => !allowed.has(resolve(f.path)) && CRYPTO_KEY_SLOTS.test(stripCodeComments(f.source)))
+      .map((f) => f.path);
+    expect(offenders).toEqual([]);
+  });
+});
