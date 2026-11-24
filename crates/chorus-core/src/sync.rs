@@ -373,6 +373,47 @@ pub fn deps(op: &Op) -> BTreeSet<String> {
     out
 }
 
+/// Every creating op still in this device's outbox, as `(op id, the entity it makes, what it
+/// needs)`. Read through [`ClientStore::pending`], so Android and web answer it as memory does.
+fn unconfirmed_creating(store: &dyn ClientStore) -> Vec<(String, Option<String>, BTreeSet<String>)> {
+    let mut out = Vec::new();
+    for restore in [true, false] {
+        for op in store.pending(&BTreeSet::new(), usize::MAX, restore) {
+            if op::creates(&op) {
+                out.push((op.id.clone(), op.entity().map(str::to_string), deps(&op)));
+            }
+        }
+    }
+    out
+}
+
+/// Close `skip` transitively (ACCESS §3.1, D-443): while a creating op waits for the server
+/// (`skip` holds its id), every local creating op that needs the entity it makes waits too — and,
+/// in turn, everything that needs theirs. `skip` only grows, so a synthetic cycle of local ops
+/// ends instead of hanging the pump.
+fn close_skip(skip: &mut BTreeSet<String>, creating: &[(String, Option<String>, BTreeSet<String>)]) {
+    let mut blocked: BTreeSet<&str> = BTreeSet::new();
+    for (id, entity, _) in creating {
+        if skip.contains(id) {
+            blocked.extend(entity.as_deref());
+        }
+    }
+    loop {
+        let mut grew = false;
+        for (id, entity, needs) in creating {
+            if skip.contains(id) || !needs.iter().any(|dep| blocked.contains(dep.as_str())) {
+                continue;
+            }
+            skip.insert(id.clone());
+            blocked.extend(entity.as_deref());
+            grew = true;
+        }
+        if !grew {
+            break;
+        }
+    }
+}
+
 /// Maximum `unknown_parent` retry attempts before moving a held op to *Sync issues* (Opus 3 / Hydrogen 4),
 /// for a parent the device has never had ([`ParentState::Unknown`]).
 pub const UNKNOWN_PARENT_MAX_RETRIES: u32 = 5;
@@ -473,12 +514,15 @@ impl ClientEngine {
         // held ops whose time has come go out again with the rest
         let now = self.now;
         self.held.retain(|_, until| *until > now);
+        // The creating ops still in this device's outbox: what a dependent op may have to wait for.
+        let creating = unconfirmed_creating(store);
         // Ops being restored after a server restore go first, in their own batches.
         for restore in [true, false] {
             while self.in_flight.len() < MAX_IN_FLIGHT {
-                let skip: BTreeSet<String> = crate::sort::set(
+                let mut skip: BTreeSet<String> = crate::sort::set(
                     self.in_flight.values().flatten().map(|(id, _)| id.clone()).chain(self.held.keys().cloned()),
                 );
+                close_skip(&mut skip, &creating);
                 let ops = store.pending(&skip, BATCH_OPS, restore);
                 if ops.is_empty() {
                     break;
@@ -1695,6 +1739,186 @@ mod tests {
             replica.store.rejected.contains_key(&edit.id),
             "edit whose rejected parent was dismissed from Sync issues must move to rejected"
         );
+    }
+
+    /// ACCESS §3.1 `reg_id3c_transitive_hold_3op` (core half): the server holds `M1` (slow mode),
+    /// so the thread `T1` on it and the send `M3` into that thread stay home. Once the hold ends
+    /// the whole chain goes out, and nothing was pushed ahead of its parent.
+    #[test]
+    fn a_held_parent_holds_its_dependents_transitively() {
+        let mut store = MemStore::default();
+        let mut engine = live_engine(&mut store);
+        let channel = crate::id::new_id(500, [30; 10]);
+        let m1 = local_op(
+            51,
+            "message.send",
+            "space:s",
+            Some(&crate::id::new_id(501, [31; 10])),
+            serde_json::json!({"channel_id": channel, "text": "hi"}),
+        );
+        store.add_local(m1.clone());
+        engine.now = 0;
+        let (batch, ids) = batch_of(&engine.pump(&store)).expect("the send goes out");
+        assert_eq!(ids, vec![m1.id.clone()]);
+        engine.on_frame(
+            &mut store,
+            Frame::Ack {
+                batch,
+                results: vec![AckResult::later(m1.id.clone(), "slow_mode", "Slow mode".into(), 30_000)],
+            },
+        );
+        assert!(engine.held.contains_key(&m1.id), "the server holds it");
+
+        let t1_entity = crate::id::new_id(502, [32; 10]);
+        let t1 = local_op(
+            52,
+            "channel.create",
+            "space:s",
+            Some(&t1_entity),
+            serde_json::json!({"kind": "thread", "parent_message_id": m1.entity().unwrap()}),
+        );
+        let m3 = local_op(
+            53,
+            "message.send",
+            "space:s",
+            Some(&crate::id::new_id(503, [33; 10])),
+            serde_json::json!({"channel_id": t1_entity, "text": "in the thread"}),
+        );
+        store.add_local(t1.clone());
+        store.add_local(m3.clone());
+        assert!(engine.pump(&store).is_empty(), "T1 waits for the held M1, and M3 waits for T1");
+
+        engine.now = 30_001;
+        let (batch, ids) = batch_of(&engine.pump(&store)).expect("the chain goes out once the hold ends");
+        assert_eq!(ids, vec![m1.id.clone(), t1.id.clone(), m3.id.clone()]);
+        engine.on_frame(&mut store, Frame::Ack { batch, results: vec![accepted(&t1, 2), accepted(&m3, 3)] });
+        assert!(store.rejected.is_empty(), "{:?}", store.rejected);
+    }
+
+    /// A parent still in flight in another pipelined batch (up to `MAX_IN_FLIGHT`) holds its
+    /// dependents back the same way, and the ack releases the next step of the chain.
+    #[test]
+    fn a_dependent_waits_for_a_parent_in_another_pipelined_batch() {
+        let mut store = MemStore::default();
+        let mut engine = live_engine(&mut store);
+        let channel = crate::id::new_id(520, [40; 10]);
+        // The channel and the message `M1` are already on the server.
+        let mut m1 = local_op(
+            54,
+            "message.send",
+            "space:s",
+            Some(&crate::id::new_id(521, [41; 10])),
+            serde_json::json!({"channel_id": channel, "text": "hi"}),
+        );
+        m1.seq = Some(1);
+        store.put_remote(m1.clone());
+
+        let t1_entity = crate::id::new_id(522, [42; 10]);
+        let t1 = local_op(
+            55,
+            "channel.create",
+            "space:s",
+            Some(&t1_entity),
+            serde_json::json!({"kind": "thread", "parent_message_id": m1.entity().unwrap()}),
+        );
+        store.add_local(t1.clone());
+        let (b1, ids) = batch_of(&engine.pump(&store)).expect("the thread goes out");
+        assert_eq!(ids, vec![t1.id.clone()]);
+
+        // The user writes in the new thread while the thread itself is still in flight.
+        let m3 = local_op(
+            56,
+            "message.send",
+            "space:s",
+            Some(&crate::id::new_id(523, [43; 10])),
+            serde_json::json!({"channel_id": t1_entity, "text": "in the thread"}),
+        );
+        store.add_local(m3.clone());
+        assert!(engine.pump(&store).is_empty(), "M3 would name a thread the server has not stored");
+
+        let out = engine.on_frame(&mut store, Frame::Ack { batch: b1, results: vec![accepted(&t1, 2)] });
+        let (_, ids) = batch_of(&out).expect("M3 follows its accepted thread");
+        assert_eq!(ids, vec![m3.id.clone()]);
+    }
+
+    /// A rejected parent leaves the in-flight and held sets, so its dependents are sent and fail
+    /// on their own via `parent_state` (Rejected) instead of waiting for a parent that never comes.
+    #[test]
+    fn a_dependent_of_a_rejected_parent_is_sent_and_rejected_at_once() {
+        let mut store = MemStore::default();
+        let mut engine = live_engine(&mut store);
+        let channel = crate::id::new_id(530, [50; 10]);
+        let m1 = local_op(
+            57,
+            "message.send",
+            "space:s",
+            Some(&crate::id::new_id(531, [51; 10])),
+            serde_json::json!({"channel_id": channel, "text": "hi"}),
+        );
+        store.add_local(m1.clone());
+        let (b1, _) = batch_of(&engine.pump(&store)).expect("M1 goes out");
+        engine.on_frame(
+            &mut store,
+            Frame::Ack { batch: b1, results: vec![AckResult::err(m1.id.clone(), "forbidden", "no".into(), false)] },
+        );
+        assert!(store.rejected.contains_key(&m1.id));
+
+        let t1 = local_op(
+            58,
+            "channel.create",
+            "space:s",
+            Some(&crate::id::new_id(532, [52; 10])),
+            serde_json::json!({"kind": "thread", "parent_message_id": m1.entity().unwrap()}),
+        );
+        store.add_local(t1.clone());
+        let (b2, ids) = batch_of(&engine.pump(&store)).expect("a rejected parent does not block its dependent");
+        assert_eq!(ids, vec![t1.id.clone()]);
+        engine.on_frame(
+            &mut store,
+            Frame::Ack {
+                batch: b2,
+                results: vec![AckResult::later(t1.id.clone(), "unknown_parent", "gone".into(), 30_000)],
+            },
+        );
+        assert!(store.rejected.contains_key(&t1.id), "its parent is rejected, so it fails now");
+        assert!(!engine.held.contains_key(&t1.id));
+    }
+
+    /// A synthetic cycle in the outbox (two threads each naming the other as parent) must end:
+    /// `skip` only grows, so the closure cannot loop.
+    #[test]
+    fn a_cycle_of_local_creating_ops_does_not_hang_the_pump() {
+        let a_entity = crate::id::new_id(540, [60; 10]);
+        let b_entity = crate::id::new_id(541, [61; 10]);
+        let a = local_op(
+            59,
+            "channel.create",
+            "space:s",
+            Some(&a_entity),
+            serde_json::json!({"kind": "thread", "parent_message_id": b_entity}),
+        );
+        let b = local_op(
+            60,
+            "channel.create",
+            "space:s",
+            Some(&b_entity),
+            serde_json::json!({"kind": "thread", "parent_message_id": a_entity}),
+        );
+        // No seed: neither is blocked, so neither is skipped and the loop still ends.
+        let creating =
+            vec![(a.id.clone(), Some(a_entity.clone()), deps(&a)), (b.id.clone(), Some(b_entity.clone()), deps(&b))];
+        let mut skip = BTreeSet::new();
+        close_skip(&mut skip, &creating);
+        assert!(skip.is_empty(), "{skip:?}");
+
+        let mut store = MemStore::default();
+        let mut engine = live_engine(&mut store);
+        store.add_local(a.clone());
+        store.add_local(b.clone());
+        // Both held: the closure walks a cycle and must return with nothing to send.
+        engine.held.insert(a.id.clone(), engine.now + 60_000);
+        engine.held.insert(b.id.clone(), engine.now + 60_000);
+        assert!(engine.pump(&store).is_empty());
     }
 
     fn local_op(n: u64, kind: &str, scope: &str, entity: Option<&str>, payload: serde_json::Value) -> Op {
