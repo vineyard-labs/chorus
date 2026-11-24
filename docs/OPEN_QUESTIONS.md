@@ -9,7 +9,7 @@ All questions from the 2026-09-23 spec round are answered (D-045 to D-054). Q14 
 
 | # | Question | Default until answered |
 | --- | --- | --- |
-| — | None open. | — |
+| Q54 | **Guest who joins a space without `history` (`docs/ACCESS.md` §2.7, §4.4, §8):** Carol is let into `#plans` as a guest at `G` and later joins the space at `J > G` without space-level `history`. Should her floor stay `G` (hiding nothing she could already read as a guest) or move to `J` (sweeping `[G, J)` from her device)? | **Earliest applicable floor** (`min(member_floor, let_in_at)` when both apply, and none with channel account-override `history`; an alternative inside G4, so joining never hides pre-join guest messages). |
 
 Q18 (past-history corrections while following) was answered 2026-10-25: keep following (D-083).
 Q19 (additional-front follower access) was answered 2026-10-25: explicit grants are required (D-084).

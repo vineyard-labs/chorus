@@ -1,17 +1,18 @@
 # Chorus — the access model
 
-Status: **design, round 3, 2026-11-23** (D-445 to D-454). Round 1 (`2c288711`) was reviewed by Neon
-and Hydrogen, round 2 (`2900bccf`) by Opus (an owner-approved re-review); none signed off, and §10
-maps every finding to its change. Owner request, 2026-11-22: "orchestrators keep breaking
-permissions; make it strictly tested while still performant; spend time now to save later." The
-owner answered Q48–Q52 the same day (D-449, D-450, D-453, D-454).
+Status: **design, round 4, 2026-11-24** (D-445 to D-454, Q54). Round 1 (`2c288711`) was reviewed by
+Neon and Hydrogen, round 2 (`2900bccf`) and round 3 (`169a5000`) by Opus (owner-approved
+re-reviews); §10 maps every finding to its change. Owner request, 2026-11-22: "orchestrators keep
+breaking permissions; make it strictly tested while still performant; spend time now to save later."
+The owner answered Q48–Q52 the same day (D-449, D-450, D-453, D-454).
 
-Designed against D3's final tree (`t3/identity-core-resolver` at `95b0a0c6`, round 10), which is
-being merged into integration, and against D-457 as amended on `t3/implement-purge-correctness` (a
-purged payload keeps its structural ids). Every D3 function this document names exists there.
+Designed against D3 merged into integration (`d3b8aec3..d859c6f6`, including `f98d016b` 4a/4b and
+`c9bf22d9` chat-policy guard), and against D-457 / D-463 on `t3/rehearse-d1-purge-merge` (`bf74f14c`,
+`data_locations::TOMBSTONE_KEYS`). Every server function this document names exists there.
 
 Read with: [AGENTS.md](../AGENTS.md) (D-443), [DECISIONS.md](DECISIONS.md), [IDENTITY.md](IDENTITY.md)
-§1.3, §5.7, §5.8, [NOTIFICATIONS.md](NOTIFICATIONS.md) §5, [SPEC.md](SPEC.md) §9, [SYNC.md](SYNC.md) §4.2.
+§1.3, §1.7, §3.3, §5.7, §5.8, [NOTIFICATIONS.md](NOTIFICATIONS.md) §5, [SPEC.md](SPEC.md) §9,
+[SYNC.md](SYNC.md) §4.2.
 
 ---
 
@@ -42,16 +43,19 @@ it must:
    named case; differences found on the first run go on a list that may only shrink.
 
 Only if a named SPEC §9 benchmark fails after step 2 does the server precompute anything, and then
-in the smallest shape that fixes it (§5). One such benchmark fails already: notifying a recipient
-with a realistic amount of identity data (a DM kept to one member, or any `chat_exclude:`) costs a
-cold identity load per recipient, about 3.8 ms against a 0.5 ms budget. Its remedy is the
-`identity_cache` that IDENTITY.md already promises, built with the D3 merge before slice 1 (§4.7).
+in the smallest shape that fixes it (§5). One such benchmark fails already: `fanout_identity_cache_gap`
+(**measured** 1.62–1.67 ms/op at depth 32 even on tiny accounts for 9 notified recipients with
+on-chain `chat_exclude:`, and an **estimated** ~3.8 ms/op in a DM or ~34 ms/op for 9 such
+recipients with §13-sized accounts from `identity_cost.rs`'s **measured** 3.7–3.8 ms cold resolve,
+against a 0.5 ms budget). Its remedy is `identity_cache` (IDENTITY.md §1.7, §3.3) plus the 4c DM
+shortcut in slice 0 (§4.3, §4.7).
 
 What users will notice: nothing, except the owner's two answers. **Losing view of a channel hides
 everything in it, your own messages included** (your own export still has your words), and your
 devices are told "no longer available since …" and hide it without deleting anything (D-453).
 **A guest let into one channel sees it from when they were let in**, unless an admin also allows
-them its history (D-454).
+them `history` on that channel (D-454); if they later join the space without `history`, Q54 proposes
+keeping the earliest applicable floor.
 
 ---
 
@@ -112,8 +116,10 @@ Erased(id)     -- an id the log has seen and purge erased
 A thread channel's chain runs through its parent message to the parent's channel and on to a root
 channel. **The root is fixed when the thread is created** (`parent_message_id` and a message's
 channel never change, D-123) and is recorded as `channel.root_channel_id` (§4.6). It is derived
-from structural ids a purge keeps (D-457 as amended: a purged payload keeps `channel_id` and the
-parent and thread ids), so it is rebuilt from the log and stays known after the parent is erased.
+from structural ids a purge keeps (D-463 and amended D-457: `data_locations::TOMBSTONE_KEYS` keeps
+`channel_id`, `reply_to`, `visibility`, `thread_id`, `parent_message_id`, `space_id`), so the
+projector, rebuild and late fill read a purged parent's `channel_id` from its purged op row and the
+root stays known after erasure.
 
 `Space`, `Attachment` and `Blob` are first-class: a space has its own reach (owner, present member,
 guest); an attachment is visible through any visible item that links it (`item_attachment`); a blob
@@ -222,20 +228,25 @@ Rows that depend on the target, all about the subject's own items, so they revea
 | erased, authored by the subject's account | `Deny(forbidden, "that message was erased")` |
 | erased, authored by another account | the never-seen row |
 
-**Accepted oracles** (D-446). *Create-only*: a `message.send` naming an existing id whose message is
-hidden from the sender, into a channel the sender may write, is refused while a fresh id is
-accepted. The check runs after `view` on the **stored** channel (D3 r8), so the text is the generic
-permission text, but refused-versus-accepted still says the id exists. Closing it would mean
-accepting the op and dropping it, losing a device's words silently. The prober must already hold an
-80-bit random id whose only sources (quotes, forwards) already showed the content (NOTES, I-D3a).
-*First scope*: D-119's check on another account's entity id (G0) is the same kind. Test A.4 excludes
-both by name (`create_only_collision_on_hidden_id`, `first_scope_collision`).
+**Accepted oracles** (D-446). *Create-only*: a `message.send`/`forward` naming an existing id whose
+message is hidden from the sender, or a `channel.create` naming an existing hidden channel's id, into
+a channel or space the sender may write, is refused while a fresh id is accepted. The check runs after
+`view` on the **stored** channel (D3 r8), so the text is the generic permission text, but
+refused-versus-accepted still says the id exists. Closing it would mean accepting the op and
+dropping it, losing a device's words silently. The prober must already hold an 80-bit random id
+whose only sources (quotes, forwards) already showed the content (NOTES, I-D3a). *First scope*:
+D-119's check on another account's entity id (G0) is the same kind. Test A.4 excludes all three by
+name (`create_only_collision_on_hidden_id`, `create_only_channel_on_hidden_id`, `first_scope_collision`).
 
-Honest clients send a hold-eligible op only on what they received; the stale own case is refused at
-once (above), so holds on hidden targets come from forged ops, and the device's hold cap ends them in
-Sync issues (D3 `64734a03`). An owner's early `reaction.add` (r7 Hydrogen 5) is held and applies on
-retry. Two other holds stay outside this rule: `blob_pending` (G0) and the generic causal hold for an
-op whose own entity the projector does not know.
+An honest device acting on its own still-uploading (`blob_pending`) or slow-mode-held op — e.g. a
+reaction, a new thread, a `reply_to`/`forward_of_id`, or a send into a thread whose `channel.create`
+is itself held (`I-D3c`) — hits `Pending(unknown_parent)` (or `Deny(forbidden)` for the unaccepted
+thread). Core's `ClientStore::parent_state` and `ClientEngine::pump` (`ACCESS-core-deps`, §3.1, §7)
+must track the op's dependency before slice 1b's ingest commit so those honest flows wait uncapped
+instead of hitting the 5-retry cap in *Sync issues* (D3 `64734a03`). Once that lands, remaining
+capped holds come from forged ops, alongside an owner's early `reaction.add` (r7 Hydrogen 5). Two
+other holds stay outside this rule: `blob_pending` (G0) and the generic causal hold for an op whose
+own entity the projector does not know.
 
 ### 2.4 G0 Shape — well formed, owned, not damaged
 
@@ -297,10 +308,17 @@ One function, `item_ok(subject, action, message, role)` with `role` = `Leaf` or 
    subject's account. `system_only` and a `members` audience are not public.
 2. **Token own-only**: if the principal is `own_only`, authored by the subject's account.
 3. **History window**: `received_at ≥ floor(subject, space, channel)`, or authored by the subject's
-   account. `floor` is: no floor with `history` (space levels for members; the channel account
-   override also, for anyone, D-454); otherwise for a present member the current join (earliest
-   join received after the latest leave, D-160); for a guest the **let-in time** (D-454, §4.4);
-   unknown → fail closed.
+   account. `floor` is an OR (earliest applicable floor) inside G4:
+   - for a present member: no floor with space-level `history` (`space` account override, role,
+     `everyone`, base set), else the current join (earliest join received after the latest leave,
+     D-160);
+   - for an account with a `view`-allowing channel account override (`let_in_at`, §4.4): no floor
+     if that channel account override allows `history` (D-454, scoped strictly to the guest floor;
+     members' space-level `history` stays untouched), else `let_in_at`;
+   - when both apply (a guest at `let_in_at = G` who joins the space without space `history` at
+     `J > G`): **Q54 (proposed, awaiting owner)** — the **earliest** applicable floor
+     (`min(member_floor, guest_floor)`), so joining never hides pre-join guest messages;
+   - unknown → fail closed.
 4. **Liveness**: `Leaf` for `fetch`, `find`, `notify`: not soft-deleted (D-149); `receive` still
    carries delete and restore ops. `Ancestor`: soft-deleted is fine (D-273).
 5. **Front-aware parts, `find` only**: a `members`-audience message needs a listed member, read
@@ -327,25 +345,28 @@ reference): every hop in the starting channel's space, no repeated channel, at m
 
 D3's `WalkOutcome::MissingParentMessage` covers both erased and not arrived; `access/chain.rs`
 splits it with `target_erased`. An erased message keeps its op row's `account_id` and `received_at`
-and, under amended D-457, its payload's `channel_id`, parent and thread ids and its visibility
-**mode** (one word, not content). That is enough for G2 on the recorded root and for the aside and
-history checks, so D-271's reason reaches only those who could see the chat (a member without
-`view` on `#secret` still gets `forbidden`). If a purge keeps no visibility mode, an erased ancestor
-of another account counts as not public (fail closed).
+and, under D-463 and amended D-457 (`data_locations::TOMBSTONE_KEYS`), its payload's `channel_id`,
+parent and thread ids and its visibility **mode** (one word, not content). That is enough for G2
+on the recorded root and for the aside and history checks, so D-271's reason reaches only those
+who could see the chat (a member without `view` on `#secret` still gets `forbidden`). Pre-D-463
+purges have no `channel_id` (leaving the root NULL → `forbidden`, §6.3), and if a purge keeps no
+visibility mode, an erased ancestor of another account counts as not public (fail closed).
 
 ### 2.9 G5 Ownership and target checks (writes)
 
 Run only on targets that passed G2–G4 (§2.3 answers the others):
 
-- **Create-only**: a `message.send`/`forward` with a new op id on an existing entity is refused
-  ("that message already exists", "a message's channel cannot be changed", "that message belongs to
-  another account"), after `view` on the stored channel (D3 r8). Exact retries are answered by op id
-  first. A channel's `space_id`, `kind`, `parent_message_id`, `special` and root never change.
+- **Create-only**: a `message.send`/`forward` (or `channel.create`) with a new op id on an
+  existing entity is refused ("that message already exists", "a message's channel cannot be
+  changed", "that message belongs to another account"), after `view` on the stored channel (D3 r8).
+  Exact retries are answered by op id first. A channel's `space_id`, `kind`, `parent_message_id`,
+  `special` and root never change.
 - **Same space**: a target in another space is refused (`perms::foreign_space`); a message or
   channel entity in another scope (`ingest::foreign_scope`); payload message ids of another account
   (`foreign_reference`).
-- **References**: `reply_to`/`forward_of_id` name a message the author may fetch
-  (`related_write_allowed`).
+- **References (`refer`)**: `reply_to` and `forward_of_id` must name a message the author may
+  `fetch` (`view` included, closing D3's `related_write_allowed` drift where `view` was skipped); a
+  hidden or never-seen one takes §2.3.
 - **Authorship**: only the author edits a message (D-073). Deleting your own message needs only
   `view`; deleting others' needs `manage` (G8). Moderation targets passed G2–G4 for the moderator, so
   another account's aside is `Unknown` (r6 Astra 8).
@@ -387,9 +408,7 @@ the subject's own members:
 - Channel bits on the root, via `perms::resolve`: `send` (speak), `react`, `thread`, `pin`,
   `manage` (moderate, channel settings), plus `attach`, `poll`, `aside` when the effect adds files, a
   poll or a non-public visibility (D-160). Space bits: `invite`, `history`; `history` also on
-  account-target channel overrides (D-454).
-- `refer`: a `reply_to` or `forward_of_id` names a message the author may fetch, `view` included
-  (D3's `related_write_allowed` skips `view`: drift); a hidden or never-seen one takes §2.3.
+  account-target channel overrides for the guest floor only (D-454).
 - Root `channel.create` needs the owner, an admin or a DM participant (D3 treats DM participants as
   managers); a thread needs `thread` on the parent's root and depth ≤ 32 (`thread_too_deep`, D-442).
 - **Restore** (`message`, `post`, `member`, `group`, `channel`): the creator or the latest deleter
@@ -411,23 +430,26 @@ the subject's own members:
 ### 2.11 Writes are judged on their subject first, then on their effect
 
 ```text
-judge_write(s, op):
+judge_write(s, op, now):
   G0, G1 on the op                                   -- shape, standing
-  t = subject(op)                                    -- the one target
-  G2..G4 on t (§2.3 if t is hidden or never seen)   -- unconditionally, before any diff
-  G5 on t                                            -- create-only, same space, refs, authorship
-  world' = fold(world, op)  using t's whole op history (LWW clocks, implicit segments)
-  effects = diff(world, world')                      -- only ADDS checks: attach, poll, aside, refer,
+  targets = §2.3 targets(op)                         -- target channel (+ chain), stored channel if entity exists, references
+  G2..G4 on targets (§2.3 if hidden or never seen)   -- unconditionally, before any diff
+  G5 on subject(op) and targets                      -- create-only (on new entity id), same space, `refer`, authorship
+  world' = fold(world, op)  using subject(op)'s whole op history (LWW clocks, implicit segments)
+  effects = diff(world, world')                      -- only ADDS checks: attach, poll, aside,
                                                      -- attributed members, new thread depth
-  G6 on t's chain; G7 for each stored attributed unit; G8 for the action and each effect
+  G6 on chain; G7 for each stored attributed unit at now; G8 for the action and each effect
 ```
 
-The subject checks run whether or not the op changes anything, so an LWW-losing or no-op write on
-a hidden or closed target is still refused (Hydrogen H3). The fold uses the entity's history, the
-same `model::fold_message` devices run (D3), so a field whose clock loses is judged as lost and an
-authors-only edit regenerates the implicit segment (r6 Astra 5). The reference computes `diff`
-generically over the whole folded world; the server's `access::effects(kind, history, op)` is per
-kind; the differential test compares them.
+G2–G4 run on §2.3's targets (the channel written into, the stored channel when the entity exists, and
+any references); a brand-new entity id of `message.send`/`forward` or `channel.create` feeds only
+create-only in G5, never G2–G4 (otherwise every new send would trigger §2.3). The target checks run
+whether or not the op changes anything, so an LWW-losing or no-op write on a hidden or closed target
+is still refused (Hydrogen H3). The fold uses the entity's history, the same `model::fold_message`
+devices run (D3), so a field whose clock loses is judged as lost and an authors-only edit regenerates
+the implicit segment (r6 Astra 5). The reference computes `diff` generically over the whole folded
+world; the server's `access::effects(kind, history, op)` is per kind; the differential test compares
+them.
 
 `receive` of an op is the reverse: a reader gets an op if it may `receive` the op's subject **as
 stored now**, never by its payload's `channel_id` or `visibility` (r7 Opus 4).
@@ -463,11 +485,11 @@ shows parts' posts only on its own devices (D-452). Feeds, lists, relationships,
 | Chosen-member audience on a message | D-010, D-265 | item rule (account; `find` audience) | W (`see_messages`) |
 | Roles, channel and space overrides | D-047, D-160 | G2, G8 | W (channel over space) |
 | Guests of one channel | D-047, D-160 | G2 | W |
-| Guests see from when they were let in, unless allowed history on the channel | D-454 | item rule | W (channel `history`) |
+| Guests see from when they were let in, unless allowed history on the channel (+ Q54 proposed earliest floor when joining without `history`) | D-454, Q54 | item rule | W (channel `history` for guest floor; earliest floor) |
 | Owner, admins, DM participants | D-047, D-160 | G2, G8 | W |
 | DM participants never change `space.*` | `perms.rs` | G8 | |
 | Owner and admins read-only in closed chats | D-271 | G6 | |
-| Only the author edits; `manage` moderates | D-073 | G5, G8 | |
+| Only the author edits; `manage` moderates; `refer` checks `fetch` | D-073 | G5, G8 | |
 | Restore by creator or latest deleter | D-053, `restore.rs` | G8 (after G6, as today) | |
 | Threads inherit the root's permissions; the root is recorded | D-047, D-442 | G2 | |
 | A thread is as private as every message above it | D-147 (1), D-133 | G3 | |
@@ -516,9 +538,12 @@ shows parts' posts only on its own devices (D-452). Feeds, lists, relationships,
   reach viewers at reveal times (NOTIFICATIONS §5). `access` answers who may call those routes;
   when stays with the reveal pipeline and its own property test.
 - **F4, F5, F7 Not access**: rates (slow mode, nudge cooldowns, rate limits, quotas); retrying a
-  `Pending` (the sync engine owns retries and the cap); devices-only views (never on the server).
+  `Pending` (the sync engine owns retries, the cap and `parent_state`/`pump` dependency waits, §3.1,
+  §7); devices-only views (never on the server).
 - **F6 Wants are not access**: notification prefs, mutes, levels, `inbox.shows`, the kept-chat
-  member DM rule. They only narrow, so they may run before `can(notify)`; outside DMs they do (§4.3).
+  member DM rule. They only narrow, so outside DMs they run after G2–G6 and the G7 shortcut and
+  before `identity_cache`/resolve (§4.3): closed recipients evaluate no wants, and quiet recipients
+  pay no resolve.
 - **F8 Encryption** (track E) changes what the server can read, not who receives. Space key epochs
   (E5) follow `receive`: an account losing `receive` on a space rotates its epoch.
 
@@ -550,15 +575,22 @@ pub fn gone(w_before: &World, w_after: &World, account: &str) -> Vec<(String, i6
 ```
 
 `Answer` carries a trace (which gate decided, and why), printed on every test failure.
+`notify_payload` models access (`can(notify)`) only, never wants (§2.15 F6, §6.1 A.5).
 
 Writing rules: one function per gate under ~80 lines with its D- rows in the doc comment; the chain
 is a `loop` with a `BTreeSet` and a hop counter, never recursion; no early-outs for speed; every
 `Deny` carries the exact code and text. Shared with the server only: data types, `op` (validation,
 `message_subject`, `subject_mismatch`), `model` (the fold devices run), `perms::resolve` (the
 permission levels, already the clients' mirror), `restore::allowed`, and the identity resolver
-(stages 1–4). Core's `identity::access::chat_at` recurses once per thread level with no D-442 cap
-(D3 r10 Opus 6): harmless here, since G3 refuses a chain past 32 first, but the cap goes into core
-(a board row) before slice 3 exports it to clients. Everything else is written again.
+(stages 1–4). Two core changes have explicit board rows in `PROGRESS.md`: (1) `ACCESS-core-deps`
+(closes I-D3c's client half; **must land before slice 1b's ingest commit**): `ClientStore::parent_state`
+(`sync.rs`) reads the op's dependency (`message_subject`, `parent_message_id`, `reply_to`,
+`forward_of_id`, and payload `channel_id` for sends into a thread) and answers `Pending` while the
+device's own creating op for that dependency is unconfirmed, and `ClientEngine::pump` holds back
+dependents of still-held ops so a reply in a held thread is not pushed until `channel.create` is
+accepted; (2) `ACCESS-core-cap` (closes I-D3f; before slice 3 exports to clients):
+`identity::access::chat_at` and `exclusions` enforce D-442's 32-level cap. Everything else is
+written again.
 
 ### 3.2 How the World is built
 
@@ -586,7 +618,7 @@ them.
 ### 4.1 The module
 
 `crates/chorus-server/src/access/`, the only place in the server that answers an access question.
-Every name in the right column exists on D3 `95b0a0c6`:
+Every name in the right column exists on D3 merge `d859c6f6`:
 
 | Question | One function / generator | Replaces |
 | --- | --- | --- |
@@ -596,10 +628,10 @@ Every name in the right column exists on D3 `95b0a0c6`:
 | Item visibility, leaf or ancestor | `item::sql`, `item::ok` | `visibility::PUBLIC_MESSAGE_SQL`, `visible_message_sql`, `history_sql`, `history_cutoff`; `CurrentView`'s `audience`, `cutoff` |
 | Read a message, channel, space, attachment, blob | `read::message_sql`, `channel_sql`, `space_sql`, `attachment_sql`, `blob::can_read` | `messages::readable`, `visibility::channel_visible`, `visible_attachment_sql`, `CurrentView::message`/`channel_visible`, `blobs::can_read`, `receipts::eligible_space`, `app/typing::channel` |
 | Does this op reach this reader? | `read::receives` (Rust, per op) and `read::receives_sql` (batched): one rule, two forms | `visibility::op_recipients` with `Chains`, `op_visible_to`, `visible_page`, `visible_digest_in`, `filtered_digest` |
-| Chat closed, kept, who may speak? | `identity::policy` (§4.3) | `identity_load::chat_policy`, `chat_policy_after`, `perms::kept_answer`, `private_chat`, `attribution`, `chat_target` |
+| Chat closed, kept, who may speak? | `identity::policy(conn, account, channel, now)` (§4.3) | `identity_load::chat_policy`, `chat_policy_after`, `perms::kept_answer`, `private_chat`, `attribution`, `chat_target` |
 | Chain state | `state::of` | `perms::read_only` |
-| May this write be accepted? | `write::judge(conn, session, op, mode)` | `perms::write_decision`, `foreign_space`, `special_denied`, `visibility::related_write_allowed`, `channel_accessible`, `message_accessible`, `polls::vote_denied`, `close_denied`, `nudge_denied`, the access parts of `ingest::accept` |
-| Notification: queue, deliver, payload | `notify::may`, `notify::payload` | the access parts of `activity::on_op`, `recipients`, `poll_nudge`, `handovers_after_front`, `source_accessible_for_delivery`, `refresh_poll_nudge`, `process_due`; `post_alerts::still_deliverable` |
+| May this write be accepted? | `write::judge(conn, session, op, mode, now)` | `perms::write_decision`, `foreign_space`, `special_denied`, `visibility::related_write_allowed`, `channel_accessible`, `message_accessible`, `polls::vote_denied`, `close_denied`, `nudge_denied`, the access parts of `ingest::accept` |
+| Notification: queue, deliver, payload | `notify::may(..., now)`, `notify::payload` | the access parts of `activity::on_op`, `recipients`, `poll_nudge`, `handovers_after_front`, `source_accessible_for_delivery`, `refresh_poll_nudge`, `process_due`; `post_alerts::still_deliverable` |
 | Export contents | `export::set` | the filters in `exports.rs`, `export_job.rs` |
 | Field scrubbing | `redact::row` | `messages::link_replies`, `CurrentView::card`, `spaces::names_hidden`, `author_avatar_visible`, `authors` |
 | Scopes held | `scope::refresh`, the only writer of `space:*` `scope_access` | `project.rs` space access, `perms::refresh_guest` |
@@ -609,12 +641,13 @@ in SQL. They are one rule written twice inside `access/`, declared so, and pinne
 `tests/fanout_agreement.rs` (whole and windowed), which moves with them and grows a case for each
 item-rule part. No other module may hold either form.
 
-**History of the copies.** D3 left four copies of chain visibility (I-D3e): (a) SQL
+**History of the copies.** D3 left four copies of chain visibility (`I-D3e`): (a) SQL
 `ancestry::visible_channel_sql`; (b) Rust `ancestry::chain_admits` behind `visibility::op_recipients`;
 (c) `visibility::channel_accessible`/`message_accessible`; (d) `CurrentView::channel_visible`.
-Integration had a fifth, `CurrentView::kept_chat_uncached` (its own walk capped at 8); the D3 merge
-rewrites it over `ancestry::walk`, so it is history, not a surviving copy. Slice 1b folds (c) into
-`write::judge` and (d) into `read::message_sql(find)`; (a) and (b) become the declared twin.
+Integration had a fifth (`CurrentView::kept_chat_uncached`, capped at 8); the D3 merge (`d3b8aec3`)
+already rewrote it over `ancestry::walk` as `CurrentView::kept_chat_visible` (sharing `kept_chat_rule`,
+capped at 32). Slice 1b folds (c) into `write::judge` and (d)/(e) into `read::message_sql`/`channel_sql`;
+(a) and (b) become the declared twin.
 
 `scope_access` keeps one writer: `access::scope` recomputes an account's `space:*` row whenever
 membership, roles or account overrides change (owner, present member, or guest with some `view`),
@@ -629,62 +662,85 @@ decides access. A guest gets a space's name from `read::space_sql`, never its me
 
 ### 4.3 Identity policy: D3's shortcut, then `identity_cache`
 
-G7 goes through one function, `identity::policy(account, channel, now)`, in two steps.
+G7 goes through one function, `identity::policy(conn, account, channel, now)` (slice 1b threads
+`now` instead of `crate::now_ms()`), in two steps:
 
-1. **The proven shortcut.** D3's `identity_load::chat_policy_after` answers without a load or a
-   resolve when the chain's space is shared and the account has no `chat_exclude:` pref: open, or
-   closed if a hop is archived or deleted or the space is unreadable. Its exactness is pinned by
-   `fanout_agreement::the_chat_policy_shortcut_equals_the_full_resolve`. Slice 1b extends it, each
-   extension proved by new worlds in that same test: (D3 r10 Opus 4b) a shared chat whose account's
-   exclusions name no channel on this chain; (4c) a DM where no hop's `member_ids` names one of the
-   account's members and every list is well formed. `restricted(account, channel)` is defined as
-   "not answered by the shortcut", never restated on its own. A malformed `member_ids` in a DM or
-   internal hop is never shortcut, so the resolver answers `Closed` (core `access.rs`): fail closed.
-   `find` in an internal space is never shortcut (an internal `member_dm` with an empty list is
-   private for `find`).
-2. **`identity_cache`** (IDENTITY §1.7, §3.3; D-180) for what the shortcut leaves: a per-account
-   `identity_cache` row (version, `last_seq`, Config), an in-memory resolution keyed by (config
-   seq, presence seq) and LRU-bounded, and `Chats` per space revision. A warm stage-4 answer is
-   about 20 µs instead of a 3.7–3.8 ms cold load and resolve (`tests/identity_cost.rs`, §13's world).
+1. **The proven shortcut.** D3's `identity_load::chat_policy_after` (already landed with finding **4b**
+   on `f98d016b`) answers without a load or a resolve when the chain's space is shared and the
+   account has no `chat_exclude:` pref **on any hop of this chain** (`SPACE_FOR_POLICY` + range read
+   `EXCLUDED_CHANNELS`): open, or closed if a hop is archived or deleted or the space is unreadable,
+   pinned by `fanout_agreement::the_chat_policy_shortcut_equals_the_full_resolve`. **Slice 0 adds
+   4c**: a DM where no hop's `member_ids` names one of the account's members, every list is well
+   formed, **and** `excluded_on_chain` is false (no `chat_exclude:` row on any hop of this chain,
+   since DM exclusions are hard, D-264), pinned by new exactness worlds in that same test.
+   `restricted(account, channel)` is defined as "not answered by the shortcut", never restated on
+   its own. Malformed `member_ids` in a DM or internal hop is never shortcut (fails closed); `find`
+   in an internal space is never shortcut (empty internal `member_dm` is private for `find`).
+2. **`identity_cache`** (IDENTITY §1.7, §3.3; D-180; slice 0) for what the shortcut leaves:
+   - **Storage and registration.** Per-account `identity_cache(account_id PK, version, config_seq,
+     presence_seq, config)` plus a DB-wide `generation` in `server_meta`. The projector updates
+     `config_seq` and `presence_seq` in the op's own transaction. Every `project::rebuild` (incl.
+     `rebuild_within`), `purge::run`, restore and migration bumps `generation`. `identity_cache` is
+     on `project::DERIVED`'s clear list and in `data_locations` (derived; erased with the account).
+   - **Snapshot, rollback and timed checks.** Every cache lookup reads `(config_seq, presence_seq)`
+     and `generation` in the caller's own SQLite transaction (PK reads; `process_due`'s writer tx
+     always orders after committed front/config ops) and accepts an LRU-bounded in-memory
+     `Resolution` only if all three match **and** `now` lies in its valid timed interval
+     `[valid_from, valid_until)` (bounded by the next `since_at`/`until_at` or `TimeRules` offset
+     transition, reconciling ACCESS §4.3 with IDENTITY §1.7). A connection inside a transaction or
+     `SAVEPOINT` that may roll back (§6.1 A.3 dry runs, `accept_op` savepoint) **never fills** the
+     shared in-memory cache.
+   - **`Chats` cache.** Scoped per call to the chain's space only, read only **after** the same
+     `SPACE_FOR_POLICY` check the shortcut makes (live space in `scope_access`), cached per space
+     revision. Bump that space's revision on `channel.*`, on a late parent fill
+     (`message.send`/`forward` resolving a waiting thread's `parent_message_id`), and on
+     `generation` (`scope_access` changes — joins, leaves, `refresh_guest` — and `space.create`/
+     `delete`/`restore` are covered by `SPACE_FOR_POLICY` + revision bumps).
+   - **Lazy invalidation.** Front changes bump `presence_seq` only (lazy warm re-resolve, **estimated**
+     ~1.6 ms; `process_due` re-judges in its writer tx, D-449). Config ops (members, groups, identity
+     prefs, relations, compositions, remaps, `system.set` time rules) bump `config_seq` (lazy cold
+     resolve, **measured** 3.7–3.8 ms on §13 world). Ordinary messages touch nothing. Every op kind in
+     `op::CATALOGUE` is classified with an exhaustiveness test (as in §5.1), and
+     `identity_cache_equals_cold_resolve_after_every_op` proves invalidation after every op kind,
+     `purge::run`, `rebuild` and rolled-back `SAVEPOINT`.
 
-**Invalidation is lazy.** A front change bumps the presence seq only; the next G7 call for that
-account re-resolves presence (about 1.6 ms warm). So a front change still does no eager access work,
-and pending notifications are not re-judged at front time: `process_due` re-judges in its writer
-transaction, which SQLite orders after the committed front change. A config op (members, groups,
-identity prefs, relations, compositions, remaps) bumps the config seq: one cold resolve (about
-3.8 ms) at next use. `channel.*` ops bump the space's `Chats` revision; messages touch nothing. Every
-op kind is classified as invalidating or not, with an exhaustiveness test (as in §5.1).
+**Wants after the shortcut, before the resolve (outside DMs)** (4a, already on `f98d016b`). Outside
+a DM, `activity::on_op` runs G2–G6 and the G7 shortcut first (`SPACE_FOR_POLICY` + `excluded_on_chain`
+/ 4c: one PK read + exclusion range read), and filters by the recipient's wants (`channel_level`,
+`kind_wanted`, front-aware `@front` mention pools via `fronts::purpose_members`) **after the
+shortcut and before `identity_cache`/resolve**, so closed recipients skip wants and quiet recipients
+skip the resolve. In a DM where 4c does not shortcut, `identity::policy` runs first so the member
+DM rule has `Kept::Members`.
 
-**Wants first, outside DMs** (D3 r10 Opus 4a). In a shared or internal chat the notifier filters by
-the recipient's wants (levels, mentions, mutes, `inbox.shows`) before `notify::may`, so recipients
-who would not ring pay nothing; access and wants only narrow, so the order cannot change the answer.
-In a DM the wants need the kept members (the member DM rule), so `notify::may` runs first there.
+### 4.4 Q49: the let-in time, from the log, and Q54
 
-### 4.4 Q49: the let-in time, from the log
-
-The owner's rule, literally: a guest sees messages received at or after **the earliest `view` grant
-after the latest removal**; a re-grant counts from the re-grant.
+The owner's rule, literally (D-454): a guest sees messages received at or after **the earliest `view`
+grant after the latest removal**; a re-grant counts from the re-grant.
 
 - **Grants and removals** are `channel.set_permission` ops for that account target, in server order:
   an op after which the projected override (LWW applied) lets the account view, when it did not
   before, is a grant; an op after which it does not is a removal. Let-in is the grant's
   `received_at`; a removal clears it.
 - **Membership changes neither.** Joining or leaving the space grants and removes no override, so
-  `space.join`/`space.leave` leave `let_in_at` alone; they change which floor applies. A present
-  member reads by the member floor (join time, or `history`), a guest by `let_in_at`. A member who
-  leaves while an override lets them view is a guest from that grant's time, so they keep exactly
-  what the grant showed them.
-- **History for a guest**: `history` is allowed on account-target channel overrides (today
-  `SPACE_ONLY` refuses it; core `perms` and `op.rs` change in slice 1c). It is the most specific
-  level, so it decides for that account in that channel; with no such override the space levels
-  decide for members as today. Clients offer it only when sharing a channel with a guest.
+  `space.join`/`space.leave` leave `let_in_at` alone; they change which floor applies. A member who
+  joined at `J > G` after receiving a channel override at `G` and later leaves becomes a guest at
+  `let_in_at = G` (keeping `[G, J)` onward). Conversely, a member who joined at `J < G`, received an
+  override at `G`, and then leaves loses `[J, G)` (as a guest they read from `let_in_at = G`).
+- **Guest who joins without `history` (Q54, proposed, awaiting owner).** If a guest let in at `G`
+  joins the space at `J > G` without space-level `history`, the floor is the **earliest** applicable
+  floor (`min(member_floor, guest_floor)` = `G`), an alternative inside G4 so joining never hides
+  messages the guest could already see (§2.7 item 3, §8).
+- **History for a guest**: `history` becomes valid on account-target channel overrides (`core perms`
+  and `op.rs` change in slice 1c) and scopes strictly to **the guest floor** (clearing `let_in_at`
+  for that account in that channel, per the owner's Q49 words). A present member's `history` stays
+  governed by the space levels as today, so a channel override cannot remove a member's space-level
+  `history`. Clients offer it only when sharing a channel with a guest.
 - **Storage**: `channel_permission.let_in_at`, written by the projector in server order on
   `channel.set_permission` only (so `project::rebuild` reproduces it). The reference derives it from
   the log. Unknown → fail closed.
 
-Round 2 read "let in" as the leave time for a member turned guest. With the literal rule a guest never
-sees more than a grant already showed them, so the narrower reading would only hide messages they
-were let in to; the literal rule stands and no question is filed (D-454).
+Round 2's leave-time rule for member-turned-guest stays withdrawn (D-454); the reverse guest-who-joins
+edge is filed as Q54.
 
 ### 4.5 Q48 and Q51: losing access
 
@@ -700,7 +756,8 @@ were let in to; the literal rule stands and no question is filed (D-454).
   went from `receive` to not, and back. A purge does the same around its rebuild: it takes the
   receive sets of the purged message's subtree before the rewrite and diffs them after, in the same
   transaction. Changes are written to a small notice log `access_notice(account_id, channel_id,
-  kind, at, seq)` (`kind` = `gone` | `back`) and sent live:
+  kind, at, seq)` (`kind` = `gone` | `back`) and sent live; because `purge::run` runs from the CLI,
+  purge notices are not live and reach devices at their next catch-up (`welcome.access`):
 
   ```json
   {"t":"access","channel":"<id>","space":"<id>","state":"gone","since":1764000000000}
@@ -718,18 +775,22 @@ were let in to; the literal rule stands and no question is filed (D-454).
 
 - `channel.root_channel_id` and `depth` for every thread, from structural ids only: the thread's
   `channel.create` (`parent_message_id`) and the parent's `message.send`/`forward` (`channel_id`),
-  which a purge keeps (D-457 as amended; registered as structural ids, not content, in the
-  data-location registry). The projector, `project::rebuild`, the purge's own rebuild and the
-  reference's `World::from_log` therefore compute the same root, and tier B's rebuild equality holds
-  across purges.
+  which a purge keeps (D-463 and amended D-457: `data_locations::TOMBSTONE_KEYS`; registered as
+  structural ids, not content). After a purge the parent has no `message` row (`target_erased` is an
+  op-log check, while `ancestry::walk` and `ACCOUNT_CHATS` read `message`), so the projector,
+  `project::rebuild` and the late fill read a purged parent's `channel_id` from its **purged op
+  row** (`op.payload` tombstone). Thus all three and `World::from_log` compute the same root, and
+  tier B's rebuild equality holds across purges.
 - **Late fill, the whole subtree.** A thread whose parent message or ancestor channel has not arrived
   has a NULL root. When a late `message.send`/`forward` arrives, the projector finds the threads
   waiting on it (`channel(parent_message_id)`, the existing index: one empty probe for nearly every
   message), sets their root and depth, then repeats for threads under messages in each filled thread
   (`message(channel_id)` joined with `channel(parent_message_id)`), breadth first, at most 32 levels.
-  A late root `channel.create` does the same for threads already waiting below it. Nothing else ever
-  changes a root.
-- The migration fills existing threads by the walk; chains it cannot place stay NULL and fail closed.
+  A late root `channel.create` **and a late thread `channel.create`** (possible through replay, once
+  its own `parent_message_id` resolves to a root) run the same breadth-first cascade for threads
+  waiting below them. Nothing else ever changes a root.
+- The migration fills existing threads by the walk; chains it cannot place (including parents purged
+  before D-463, §6.3) stay NULL and fail closed.
 - Indexes, each asserted with `EXPLAIN QUERY PLAN`: `channel(parent_message_id)` (exists),
   `channel(root_channel_id)`, `message(channel_id, received_at)`, `space_member(space_id,
   account_id)`, `channel_permission(channel_id, target_type, target_id)`, `space_permission(space_id,
@@ -742,29 +803,29 @@ Slice 1 moves the SQL, it does not add work: the generators are D3's, deduplicat
 the shortcut and `identity_cache` (§4.3); front changes do no eager work; notices cost only on rare,
 admin-driven reach changes.
 
-**Gating benchmarks** (release; `tests/perf.rs` on D3 and the 2 M-op seed load run):
+**Gating benchmarks** (release; `tests/perf.rs` and the `tests/load.rs` seed load run):
 
-| SPEC §9 budget | Gating bench | On D3 `95b0a0c6` | Remedy if it fails |
+| SPEC §9 budget | Gating bench | Baseline / D3 `d859c6f6` | Gate & remedy |
 | --- | --- | --- | --- |
-| Ingestion ≥ 2,000 ops/s and rebuild of 1 M ops ≤ 60 s | `perf.rs ingest_and_rebuild_budgets`, load step c | measured in slice 1a | §5.2, then §5.3 |
-| Fan-out within 0.5 ms/op, shared chat, depth 32 | `perf.rs deep_thread_chain_32_budgets` | meets it (0.38–0.48 ms, thin) | §5.2 |
-| Fan-out within 0.5 ms/op with real identity data | `perf.rs fanout_identity_cache_gap`, extended so one recipient carries §13's identity data (500 members, 400 chats): a DM kept to one member, and 9 recipients with `chat_exclude:` at depth 32 and flat | **fails**: about 3.8 ms/op per cold resolve in the DM; about 34 ms/op for nine exclusion recipients | **`identity_cache`** (§4.3), slice 0 (§7) |
-| Reconnect after 7 days, 5,000 ops, ≤ 10 s | `tests/load.rs` reconnect wave, depth 0 and 32 | measured in slice 1a | §5.2, then §5.3 |
-| Switch visible on other devices ≤ 1 s | `perf.rs front_change_visible` (added in 1a) | — | none (no eager work) |
+| Ingestion ≥ 2,000 ops/s and rebuild of 1 M ops ≤ 60 s | `perf.rs ingest_and_rebuild_budgets` (strict micro-bench); `tests/load.rs` seed & steady | **Measured (G3b NOTES `90324d05`)**: 500k seed 319 ops/s w/ notifier, ~658 w/o (`run5`); steady writer 6.3–13.1 ms/op on 1 core (leases/notifier, not access); 1 M rebuild ~27 s | Micro-bench strict; load run gated on **`1b ≤ 1a baseline + 5%`**. Build §5.2 then §5.3 only if an `access::*` timer blames access |
+| Fan-out ≤ 0.5 ms/op, shared chat, depth 32 | `perf.rs deep_thread_chain_32_budgets` | **Measured (D3 r10)**: meets it at 0.382–0.480 ms/op (flat 0.250–0.266 ms/op), thin | Strict; §5.2 if regressed |
+| Fan-out ≤ 0.5 ms/op with real identity data | `perf.rs fanout_identity_cache_gap`, extended in slice 0 with a §13-sized recipient (500 members, 400 chats) covering exclusions **on and off** the chain, quiet/ringing, and DM | **Measured on D3 merge `f98d016b` (tiny accounts, d32/flat, 3 runs)**: `SharedExcludingHere` (on chain, 9 ring) **1.62–1.67 / 0.41–0.44 ms/op (fails)**; `SharedExcludingHereQuiet` (0 ring) 0.26–0.32 / 0.14–0.17 (4a); `SharedExcluding` (off chain) 0.39–0.42 / 0.26 (4b); `Dm` 0.17–0.21 / 0.05 (tiny only). **Estimated (§13 recipient, from `identity_cost.rs` measured 3.7–3.8 ms)**: ~3.8 ms/op DM, ~34 ms/op for 9 on-chain exclusions | **`identity_cache` + 4c DM shortcut** (§4.3), slice 0 (§7); §5.4 fallback if still failing |
+| Reconnect after 7 days, 5,000 ops, ≤ 10 s | `tests/load.rs` reconnect wave (`e`); depth 0/32 reconnect micro-bench | **Measured (G3b NOTES `90324d05`)**: reconnect storm p95 **55.2 s** (56.27 s wall; 5 catch-up leases/device, not access; pre-lease `run11-vps` 4.19 s). Page during catch-up 44.3 ms (≤ 150 ms) | Micro-bench strict; load run gated on **`1b ≤ 1a baseline + 5%`**. Build §5.2 then §5.3 only if an `access::*` timer blames access |
+| Switch visible on other devices ≤ 1 s | `perf.rs front_change_visible` (added in 1a) | Not yet measured (`—`; lazy only) | None (no eager work) |
 
 **What `identity_cache` costs** (`identity_cost.rs`, §13's world):
 
 | Event | Without the cache | With it |
 | --- | --- | --- |
-| a restricted message, per recipient | cold load + resolve, 3.7–3.8 ms | about 20 µs (one stage-4 answer) |
-| a front change, per account | — | one warm resolve, about 1.6 ms, lazily at next use |
-| a config change, per account | — | one cold resolve, about 3.8 ms, lazily |
-| storage and memory | — | one `identity_cache` row per account (version, `last_seq`, Config); in memory a few hundred KB per §13-sized account, LRU-bounded |
+| a restricted message, per recipient | cold load + resolve, **3.7–3.8 ms (measured**, load 2.1–2.2 ms) | **~20 µs (estimated**, one stage-4 answer) |
+| a front change, per account | — | one warm resolve lazily at next use, **~1.6 ms (estimated** from 3.7–3.8 minus 2.1–2.2 ms load) |
+| a config change, per account | — | one cold resolve lazily, **3.7–3.8 ms (measured** baseline) |
+| storage and memory | — | one `identity_cache` row per account (`version`, `config_seq`, `presence_seq`, `config`) + DB-wide `generation`; in memory a few hundred KB per §13 account (**estimated**), LRU-bounded |
 
-Expected with the cache: the DM case about 0.17 ms/op; nine exclusion recipients at depth 32 about
-0.4–0.65 ms/op, near the budget, so wants-first (§4.3) and a measurement go with it. If it still
-fails, §5.4 is the fallback. The bench stays strict, and any deploy containing D3 waits on it
-(I-D3d, NOTES).
+**Estimated** with `identity_cache`, 4c, and wants-after-shortcut: DM ~0.17 ms/op (faster with 4c);
+9 on-chain exclusion recipients at depth 32 ~0.4–0.65 ms/op, near the 0.5 ms budget, so slice 0
+measures it; §5.4 is the fallback if it still fails. The bench stays strict, and any deploy
+containing D3 waits on slice 0 (I-D3d, NOTES).
 
 Diagnostics, not budgets (added in 1a): `access_probe_depth32`, `fanout_50_accounts`,
 `notify_kept_chat`, `blob_can_read`.
@@ -869,7 +930,7 @@ and against the reference on `World::from_log` of what the server accepted.
 | Channels and threads | 1–3 per space; chains usually 0–4 deep; a **forced-depth strategy** builds chains of exactly 31, 32 and 33 levels (creation at 33 must be `thread_too_deep`) |
 | Messages | public, `system_only`, `members` audience; with attachments, polls, `reply_to`, `forward_of_id` across channels and asides |
 | Overrides and roles | every D-160 level × allow / deny / both; `member`, `read_only`, `admin`, a custom role; channel `history` for guests (D-454) |
-| Membership | joins, leaves, rejoins, role changes, guest grants, removals, re-grants, member-turned-guest |
+| Membership | joins, leaves, rejoins, role changes, guest grants, removals, re-grants, member-turned-guest, guest-joins-space (Q54) |
 | Identity | front changes (Body, co-conscious, layers), D-098 chats naming a member or a subsystem, DM `member_ids` edits by either side, `chat_exclude:`, a D-264 exclusion rule, `chat_hidden:` cutoffs, `notify_member:<id>.dms` always / fronting / never |
 | Sharing | `share_typing`, `share_reads`, `space.set_sharing` (`member_names`, `fronts`) |
 | State | soft delete and restore (by creator, deleter, owner, moderator), archive, channel and space delete and restore, purge of a message, a channel, an account |
@@ -887,15 +948,19 @@ and against the reference on `World::from_log` of what the server accepted.
      object kind), equal `can`;
   3. the **write matrix** for the objects this step touched and a rotating eighth of the rest:
      `write::judge` on a synthetic op per (account, write action, object) in a rolled-back
-     `SAVEPOINT`, equal to `judge_write`, code and text;
-  4. **hidden equals unknown**: for **every write kind** × {hidden target, never-seen target} ×
-     each standing (owner, present member, guest, stranger; any account for `account:` kinds), and
-     for writes into a thread under a hidden or never-seen ancestor, the answer (code, text, retry)
-     equals the never-seen one; the own-target rows of §2.3 are checked on their own; the two
-     accepted oracles are excluded by name;
-  5. **notifications** queued by this step, with their payloads (title, named members, `reply_as`),
-     equal `notify_payload`; at a `Deliver` step, delivered and cancelled rows and payloads equal
-     the reference at that `now`;
+     `SAVEPOINT` (which never fills the shared `identity_cache`, §4.3), equal to `judge_write`,
+     code and text;
+  4. **hidden equals unknown**: rotating write kinds so **all run every four steps** × {hidden,
+     never-seen} × each standing (owner, present member, guest, stranger; any account for `account:`
+     kinds), and for writes into a thread under a hidden or never-seen ancestor, the answer (code,
+     text, retry) equals the never-seen one; §2.3's own-target rows are checked on their own; the
+     three accepted oracles (`create_only_collision_on_hidden_id`, `create_only_channel_on_hidden_id`,
+     `first_scope_collision`) are excluded by name;
+  5. **notifications**: (i) **every step**, `queued ⊆ {r : can(notify)}` at enqueue and
+     `delivered ⊆ {r : can(notify)}` at that `Deliver`'s `now` (wants-independent, catches every
+     leak); (ii) **equality and payloads** (`title`, named members, `reply_as`, cancelled rows)
+     checked for recipients whose wants are forced to ring (`ring_all` + `notify_member:<id>.dms:
+     always`, as in `fanout_agreement`) or via a test-only wants model inside the test;
   6. one **reader family** in rotation (by step index and seed): sync catch-up and digests; live
      fan-out and backfill; REST lists, one, thread, revisions, channels, spaces, authors; search,
      context, cards; blobs; typing and receipts; polls; SSE and webhooks; `scope_access` parity.
@@ -907,68 +972,69 @@ and against the reference on `World::from_log` of what the server accepted.
   `space_id`, missing parents, cycles, depth 33 already stored, malformed `member_ids`,
   `visibility`, `roles` JSON, empty entity ids, stale `rule` stamps) and asserts **fail closed**:
   every answer touching the damaged object is `Unknown`/`Deny`, nothing panics, every other answer
-  still equals the reference. Core's own tests carry the device hold cap (`ClientEngine`,
-  `dismiss_issue`, the store trait's default; r7 Opus 3, Hydrogen 4).
+  still equals the reference. Core's own tests carry the device hold cap and dependency waits
+  (`ClientEngine` + `parent_state`/`pump` against the server: `reg_id3c_reply_to_own_uploading_message`,
+  `reg_id3c_thread_and_reply_on_slow_mode_message`, `dismiss_issue`, r7 Opus 3, Hydrogen 4).
 
-**Slice 1a's entry points.** Tier A runs in 1a, before `access/` exists, through D3's entry
+**Slice 1a's entry points.** Tier A runs in 1a, before `access/` exists, through D3's public entry
 points; each row is replaced in 1b by the module function as its reader moves:
 
-| (action, object kind) | Entry point in 1a (D3 `95b0a0c6`) | In 1b |
+| (action, object kind) | Entry point in 1a (D3 merge `d859c6f6`) | In 1b |
 | --- | --- | --- |
-| `receive` | `visibility::op_recipients`, `op_visible_to`; digest pages `visible_digest_in` | `read::receives`, `receives_sql` |
-| `exist`/`fetch` (channel, message) | `messages::channels`, `list`, `one`, `thread`, `revisions` | `read::channel_sql`, `message_sql` |
-| `exist` (space) | `spaces::list`, `spaces::authors` | `read::space_sql` |
-| `find` | `CurrentView::message`, `channel_visible`, `card`; `search::messages` | `read::message_sql(find)` |
-| `fetch` (blob, attachment) | `GET /blobs/{hash}` (through `blobs::can_read`) | `blob::can_read`, `attachment_sql` |
-| `live` | `visibility::channel_visible`, `receipts::eligible_space`, `receipts::reads`, the opt-ins | `read::channel_sql(live)` |
-| `notify` | `activity::on_op` (queued rows), `activity::process_due` at a `Deliver` step | `notify::may`, `notify::payload` |
-| `export` | `exports::ops_jsonl` | `export::set` |
-| every write | `ingest::accept` in a rolled-back `SAVEPOINT` | `write::judge` |
+| `receive` | `visibility::op_visible_to` (`pub`, wraps `pub(crate)` `op_recipients`); `visible_digest_in` (`pub`) | `read::receives`, `receives_sql` |
+| `exist`/`fetch` (channel, message) | `messages::channels`, `list`, `one`, `thread`, `revisions` (`pub`) | `read::channel_sql`, `message_sql` |
+| `exist` (space) | `spaces::list`, `spaces::authors` (`pub`) | `read::space_sql` |
+| `find` | `CurrentView::message`, `channel_visible`, `card` (`pub`); `search::messages` (`pub`) | `read::message_sql(find)` |
+| `fetch` (blob, attachment) | HTTP route `GET /blobs/{hash}` (`blobs::can_read` is private) | `blob::can_read`, `attachment_sql` |
+| `live` | `receipts::eligible_space` and `receipts::reads` (`pub`; or `#[doc(hidden)] pub visibility::channel_visible`), plus opt-ins | `read::channel_sql(live)` |
+| `notify` | `activity::on_op` (queued rows), `activity::process_due` at `Deliver(now)` (A.5 wants split) | `notify::may`, `notify::payload` |
+| `export` | `exports::ops_jsonl` (`pub`) | `export::set` |
+| every write | `ingest::accept` (`pub`) in a rolled-back `SAVEPOINT` | `write::judge` |
 
-In 1a the read matrix asks these per (account, object), unbatched, so it is slower; the first
-commit's measurement covers it (§6.2).
+In 1a the read matrix asks these per (account, object), unbatched, so it runs the **full** matrix
+every **3rd** step and **touched objects** every step (§6.2). In 1a the test's synthetic clock must
+stay **before** the wall clock (`crate::now_ms()`), because `perms.rs` (`:626`, `:734`) and
+`activity.rs` (`:485`) pass `crate::now_ms()` to `identity_load`'s `FRONT_LATER` check; slice 1b
+threads `now` through `identity::policy`.
 
 **Seeds and shrinking.** The test builds its own `ProptestConfig`: `cases` from `ACCESS_CASES`
-(default 18), `rng_seed: RngSeed::Fixed(ACCESS_SEED)` (a constant in the test; nightly passes one
-derived from the date and prints it), and `failure_persistence` pointing at the regression file. So
-`verify.py`'s global `PROPTEST_CASES` does not change it, and every machine generates the same cases.
-Shrinking is bounded in verify by `max_shrink_iters = 100` and `max_shrink_time = 60 s`: the verdict
-is fixed before shrinking starts, and the bound only limits how small the printed example gets.
-Nightly allows 2,000 iterations and 10 minutes. A failure prints the seed, the minimal sequence as
-JSON, the first differing (account, object, action) and both gate traces. Failures persist to
-`tests/access_differential.proptest-regressions` and `fixtures/access/regressions/<name>.json`; both
-replay first, always.
+(default 18), `rng_seed: RngSeed::Fixed(ACCESS_SEED)` (nightly passes a date seed and prints it),
+and `failure_persistence` pointing at the regression file (which stores the **pre-shrink** seed,
+keeping determinism across machines). `verify.py`'s global `PROPTEST_CASES` does not change it.
+Shrinking is bounded in verify by `max_shrink_iters = 100` and `max_shrink_time = 60_000` (ms in
+proptest 1.11; nightly 2,000 / `600_000`): the verdict is fixed before shrinking starts. Failures
+print seed, minimal JSON sequence, first mismatch and both gate traces, persisting to
+`tests/access_differential.proptest-regressions` and `fixtures/access/regressions/<name>.json`.
 
 ### 6.2 The budget arithmetic
 
-Round 2's 51 ms per step left out G7 and undercounted write dry runs (round-2 review F9). Corrected,
-release build, SQLite in memory, ≤ 4 accounts, ≤ 45 objects:
+Corrected for A.4 rotation and G7 (release build, SQLite in memory, ≤ 4 accounts, ≤ 45 objects):
 
 | Per step | Count | Cost |
 | --- | --- | --- |
 | ack + reference `judge_write` | 1 | 1 ms |
 | read matrix, fast path | ≈ 96 batched queries × 0.2 ms | 19 ms |
-| read matrix, G7 for restricted pairs (most worlds have D-098 chats, exclusions, cutoffs) | load + resolve on both sides, 0.05–0.15 ms each | 12 ms |
+| read matrix, G7 for restricted pairs | load + resolve on both sides, 0.05–0.15 ms each | 12 ms |
 | read matrix, reference | ≈ 1,100 evaluations × 5 µs | 6 ms |
-| write matrix (touched objects + one eighth) | ≈ 150 dry runs × 150 µs, plus reference | 25 ms |
-| hidden = unknown (A.4), notifications | | 5 ms |
+| write matrix (touched objects + one eighth) | ≈ 130 dry runs × 150 µs, plus reference | 20 ms |
+| hidden = unknown (A.4 rotated every 4 steps: ≈ 50 dry runs) + notifications | | 10 ms |
 | one reader family | | 12 ms |
 | **step total** | | **≈ 80 ms** |
 
 | Run | Arithmetic | Time |
 | --- | --- | --- |
 | random cases in `verify.py` (full, and `--changed` when access code changes; `--profile gate`) | 18 cases × (30 steps × 80 ms + tier B 0.35 s + setup 0.05 s) = 18 × 2.8 s | **50 s** |
-| named regression cases (≈ 110, each ≤ 6 steps on a tiny world) | 110 × 20 ms | **2 s** |
+| named regression cases (≈ 120, each ≤ 6 steps on a tiny world) | 120 × 20 ms | **2.4 s** |
 | damaged-DB suite | 24 worlds × 0.2 s | **5 s** |
 | forced-depth cases (31, 32, 33) | 3 × 1 s | **3 s** |
 | **verify total** | | **≈ 60 s** (Q52) |
-| `--quick` (debug, ≈ 6× slower) | regressions 110 × 0.12 s + 2 cases × 10 steps × 0.5 s | **≈ 23 s** |
+| `--quick` (debug, ≈ 6× slower) | regressions 120 × 0.12 s + 2 cases × 10 steps × 0.5 s | **≈ 24 s** |
 | nightly (`scripts/access-nightly.py`, the owner schedules it) | worlds of 6 accounts, 4 spaces, ≈ 70 objects: ≈ 2.3× per step, ≈ 185 ms; 150 cases × (60 × 0.185 s + 1 s) = 150 × 12.1 s | **≈ 30 min** |
 
 **Slice 1a's first commit measures** the real step cost (higher in 1a, where the read matrix is
-unbatched) and sets `ACCESS_CASES` for verify and nightly from it, recording the measurement in
-NOTES. Verify never drops below 12 cases, nightly never below 100 (if that overruns 30 minutes, the
-owner is told). The counts are fixed numbers, never a timer.
+unbatched — full every 3rd step, touched every step) and sets `ACCESS_CASES` for verify and nightly
+from it, recording the measurement in NOTES. Verify never drops below 12 cases, nightly never below
+100 (if that overruns 30 minutes, the owner is told). The counts are fixed numbers, never a timer.
 
 ### 6.3 Drift triage
 
@@ -980,19 +1046,29 @@ Slice 1a runs the test against today's server. Each difference:
 | Over-denial | the server denies what the reference allows | fixed, or listed in `fixtures/access/known_drift.json` with a reason and the slice that removes it |
 | Reference wrong | the reference misreads a decision | the reference is fixed in its own commit citing the D- row |
 | Undecided | no decision covers it | the narrower answer, an `OPEN_QUESTIONS.md` row (ledger number), a D- row for the default |
-| Product change | D-453 (Q48), D-454 (Q49) | listed as drift in 1a, removed by their own commits in 1c |
+| Product change | D-453 (Q48), D-454 (Q49) + Q54 | listed as drift in 1a, removed by their own commits in 1c |
 
 The list can only shrink: the test fails on any unlisted difference and on any listed one that no
 longer reproduces. Expected entries already known: guests see a space's member list
 (`spaces::accounts_in`, a leak), `related_write_allowed` skips `view` for `reply_to` (a leak),
 search reads the front through `api_data::current_front` rather than `present[access]` (to settle
 against IDENTITY §5.8), own messages after losing `view` (D-453), guest history (D-454).
-**Intended answer changes**, none visible to honest clients, recorded as drift in 1a and removed in
-1b: a hidden poll is `Pending` like an unknown one (today "you can't vote on a poll you can't
-read"); a write into an unknown channel gets the permission text (today "no such channel"); a hidden
-or unknown `reply_to`/`forward_of_id` takes §2.3 (today an unknown one passes); an owner's early
-reaction is held; D3's fifth read-only text, "This thread's chat can't be found" (`GONE`), becomes
-`Unknown` (a damaged chain).
+
+**Intended answer changes** (recorded as drift in 1a and removed in 1b):
+- **Visible to honest clients unless core's dependency fix lands first (I-D3c, `ACCESS-core-deps`, §2.3, §7):**
+  a `reply_to` or `forward_of_id` naming an unarrived or hidden message takes §2.3
+  (`Pending(unknown_parent, 30 s)` for space members, instead of passing today's
+  `related_write_allowed`). Without core's `parent_state`/`pump` dependency fix, replying to or
+  forwarding your own uploading (`blob_pending`) or slow-mode-held message hits the 5-retry cap
+  and ends in *Sync issues*; `ACCESS-core-deps` lands **before** slice 1b's ingest commit so those
+  honest flows wait uncapped behind their parent.
+- **Forged, damaged, or pre-D-463 inputs:** a hidden poll is `Pending` like an unknown one (today
+  "you can't vote on a poll you can't read"); a write into an unknown channel gets the permission
+  text (today "no such channel"); an owner's early reaction is held; D3's fifth read-only text,
+  "This thread's chat can't be found" (`GONE`), becomes `Unknown` (a damaged chain); and threads
+  whose parent message was purged **before D-463 / amended D-457** (tombstones lacking
+  `channel_id`) keep a NULL `root_channel_id` and get `Deny(forbidden, ...)` instead of D-271's
+  "The message this thread belongs to was deleted".
 
 ### 6.4 Fixtures
 
@@ -1003,18 +1079,19 @@ only binding parity, so slice 3 also extends the scan to the clients (§6.5).
 
 ### 6.5 The D-443 source scan and the caller matrix
 
-`tests/access_choke_point.rs` extends D3's `tests/ancestry_invariants.rs` guard rather than starting
-a new one. It scans `crates/chorus-server/src` and `crates/chorus-core/src` (from slice 3 also
-`web/src` and `android/app/src`) and fails when a pattern appears outside its allow-list. Function
-patterns match by call site (an allow-list of the callers of each named function, D3 r10 Opus 5),
-not by loop shape, which an alias or a wrapper would get past:
+`tests/access_choke_point.rs` extends D3's `tests/ancestry_invariants.rs` and
+`tests/chat_policy_choke_point.rs` (`c9bf22d9`) guards rather than starting a third one. It scans
+`crates/chorus-server/src` and `crates/chorus-core/src` (from slice 3 also `web/src` and
+`android/app/src`) and fails when a pattern appears outside its allow-list. Function patterns match
+by call site (an allow-list of the callers of each named function, D3 r10 Opus 5), not by loop
+shape, which an alias or a wrapper would get past:
 
 | Pattern | Allowed in |
 | --- | --- |
 | `channel_permission`, `space_permission` in a read; `space_member` with `is_present`/`joined_at`/`role` in a read | `access/`; `project.rs` (writes); `spaces.rs` membership writes; migrations |
 | message `visibility` / `'$.mode'`, `received_at` compared with a join or let-in | `access/item.rs` |
 | `parent_message_id` walks, `WITH RECURSIVE` over channels | `access/chain.rs`, the reference |
-| `server_chat_policy`, `may_speak`, `Kept::`, `Speakers::`, `chat_exclude:`, `chat_hidden:` | `access/identity.rs`, `identity/` |
+| `server_chat_policy`, `may_speak`, `Kept::`, `Speakers::`, `chat_exclude:`, `chat_hidden:`, `excluded_on_chain`, `identity_cache` | `access/identity.rs`, `identity_load.rs`, `identity/` |
 | `scope_access` writes | `access/scope.rs` |
 | `restore::allowed`, `subject_mismatch`, `message_subject` | `access/write.rs`, `access/subject.rs`, core |
 | `audience_sql`, `bucket_assignment` in a read | `posts.rs`, `profiles.rs` until slice 4, then `access/journal.rs` |
@@ -1121,7 +1198,7 @@ From the round-2 re-review (Opus):
 | Finding | Case |
 | --- | --- |
 | F1 purge loses the recorded root | `reg_o1_root_survives_purge` (incremental and rebuilt after purging the parent of a 3-deep subtree), `reg_o1_late_parent_fills_subtree` |
-| F2 identity_cache gap | `perf.rs fanout_identity_cache_gap` with a §13-sized recipient (gating); `the_chat_policy_shortcut_equals_the_full_resolve` extended to the cached path |
+| F2 `identity_cache` gap | `perf.rs fanout_identity_cache_gap` with a §13-sized recipient (on- and off-chain exclusions + DM, gating); `the_chat_policy_shortcut_equals_the_full_resolve` (shortcut vs resolve, incl. 4b/4c) + `identity_cache_equals_cold_resolve_after_every_op` (invalidation) |
 | F3a create-only and world checks before view | `reg_o3_create_only_after_view`, `reg_o3_foreign_space_on_hidden_target` |
 | F3b account-scoped votes and nudges | `reg_o3_hidden_poll_vote_is_pending`, `reg_o3_hidden_poll_nudge_is_pending` |
 | F3c send under a hidden or unknown ancestor | `reg_o3_send_under_hidden_or_unknown_ancestor` |
@@ -1133,69 +1210,50 @@ From the round-2 re-review (Opus):
 | F11 DM participant creates a channel | `reg_o11_dm_participant_creates_channel` |
 | F12 restore after G6 | `reg_o12_restore_in_deleted_chat_is_chat_read_only` |
 
+From the round-3 re-review (Opus):
+
+| Finding | Case |
+| --- | --- |
+| R3-1 `identity_cache` tx snapshot, `generation`, no rollback fill, `Chats`, timed bounds | `identity_cache_equals_cold_resolve_after_every_op` (warm every `(account, channel)`, apply every classified op kind, front switches, prefs, `channel.*`, joins, leaves, guest grants/removals, replayed late parents, `purge::run`, `rebuild`, rolled-back `SAVEPOINT`, compare vs `identity_load::resolved`) |
+| R3-2 `I-D3c` client dependency holds | `reg_id3c_reply_to_own_uploading_message`, `reg_id3c_thread_and_reply_on_slow_mode_message` (`ClientEngine` vs server) |
+| R3-3 4b/4c + exclusions on/off chain | `the_chat_policy_shortcut_equals_the_full_resolve` (4c DM worlds), `perf.rs fanout_identity_cache_gap` (§13 recipient, on- and off-chain exclusions + DM) |
+| R3-4 A.5 wants vs access | `reg_r3_notify_subset_with_wants`, `reg_r3_notify_ring_all_equality` |
+| R3-5 Q54 guest joins; J < G leaves | `reg_q54_guest_joins_keeps_earlier_floor`, `reg_q49_member_before_grant_leaves_loses_pre_grant` |
+| R3-9 pre-D-463 purges & late thread create | `reg_r3_pre_d463_purged_parent_is_forbidden`, `reg_r3_late_thread_create_fills_subtree` |
+| R3-10 wall clock in `identity::policy` | `reg_r3_policy_uses_passed_now` |
+| R3-11 guest-scoped `history` override; 4c + exclusion | `reg_r3_member_keeps_space_history_against_channel_override`, `reg_r3_4c_dm_with_exclusion_not_shortcut` |
+| R3 Nit 3 hidden channel id oracle | `create_only_channel_on_hidden_id` (excluded by name in A.4, §2.3) |
+
 ---
 
 ## 7. Migration
 
-Each slice ships alone and leaves the server no worse.
+Each slice ships alone and leaves the server no worse; each maps to a row in `PROGRESS.md`.
 
-**Now: merge D3** (`95b0a0c6`, round 10 finished). The merge rewrites integration's
-`CurrentView::kept_chat_uncached` over `ancestry::walk`. No further D3 rounds for access-class
-findings: they become named cases here (D-451). On merge, integration's OPEN_QUESTIONS Q47 row goes
-(D-452 answers it).
-
-**Slice 0 — `identity_cache`** (track I; closes I-D3d; IDENTITY §1.7, §3.3). The cache of §4.3 inside
-`identity_load`, its lazy invalidation and op-kind classification test, and
-`fanout_identity_cache_gap` with a §13-sized recipient as its acceptance bench. Independent of
-`access/`; it gates any deploy containing D3. Slice 1b calls it through `identity::policy`.
-
-**With purge** (`t3/implement-purge-correctness`, D-457 as amended): a purged `message.send`/`forward`
-payload keeps `channel_id`, parent and thread ids and the visibility mode, registered as structural
-ids. Slice 1b's root column depends on it.
-
-**Slice 1a — the reference and the test, against today's server**, on the merged integration tree:
-`chorus-core/src/access/` (reference, World from the log, `effects`), `access_differential.rs`
-through the entry points of §6.1, `access_damaged.rs`, the named cases, `known_drift.json`, the scan
-(extending `ancestry_invariants`) with today's allow-list. Its first commit measures the step cost
-and sets the case counts (§6.2). Leaks are fixed here. No migration, no change for honest use.
-
-**Slice 1b — one access module.** Every check into `crates/chorus-server/src/access/` (§4.1), one
-reader per commit, read paths first (typing, receipts, REST, search and blobs, sync and digests,
-notifications enqueue and delivery, polls, exports, SSE and webhooks), ingest last (`write::judge`),
-each commit keeping the test green and shrinking the allow-list; the shortcut extensions of §4.3 with
-their exactness worlds; the migration for `channel.root_channel_id` and `depth` with the late fill
-(number from the ledger then). Then the load run and the §4.7 benches.
-
-**Slice 1c — the owner's product changes, one commit each.** D-453 (Q48 and Q51: hide own on losing
-view, export keeps own, the notice log and `access` frame), D-454 (Q49: `let_in_at`, `history` on
-account channel overrides). Each removes its drift entries.
-
-**Slice 2 — only if a §4.7 remedy says so.** §5.2, then §5.3, each with its bench before and after.
-
-**Slice 3 — clients**, after core's `chat_at` gets the D-442 cap (a board row): scoped `access`
-exports through wasm and UniFFI (§3.3), client fixtures, the scan over `web/src` and
-`android/app/src`, replica adapter tests.
-
-**Slice 4 — journal.** Posts, profiles, parts, follows, buckets, feeds, lists, relationships, post
-alerts, post references, the remaining blob paths.
-
-Track E consumes `receive` for space key epochs (F8).
+- **Merged baseline (`d3b8aec3..d859c6f6`)**: D3 (`t3/identity-core-resolver`) has 4a (`on_op` skips unnotified outside DMs), 4b (`excluded_on_chain`), `CurrentView::kept_chat_visible`, and `tests/chat_policy_choke_point.rs`; access D3 findings live here (D-451) and merging drops Q47 (D-452).
+- **Slice 0 — `identity_cache` + 4c (`ACCESS-0`, closes I-D3d; IDENTITY §1.7, §3.3).** Per-account `identity_cache` (`config_seq`, `presence_seq`, `version`, `config`) + DB `generation`, tx-snapshot reads, no fill in rollback-capable savepoints/txs, timed bounds, `Chats` per chain space after `SPACE_FOR_POLICY` (bumped on `channel.*`/late-parent/`generation`), `project::DERIVED` + `data_locations`, 4c DM shortcut (with 4b `excluded_on_chain`), `identity_cache_equals_cold_resolve_after_every_op`, `fanout_identity_cache_gap` (§13 recipient: on/off-chain exclusions + DM). Gates any deploy containing D3.
+- **With purge (`bf74f14c`, D-457 amended + D-463):** already keeps `TOMBSTONE_KEYS` (`channel_id`, `reply_to`, `visibility`, `thread_id`, `parent_message_id`, `space_id`); 1b reads purged parent `channel_id` from the op row.
+- **Slice 1a (`ACCESS-1a`) — reference + tests on merged tree:** `chorus-core/src/access/` (reference, `World::from_log`, `effects`), `access_differential.rs` via D3's public entry points (§6.1; synthetic then wall clock; full matrix every 3rd step, A.4 rotated every 4 steps, A.5 subset + ring-all/test wants), `access_damaged.rs`, named cases, `known_drift.json`, `tests/access_choke_point.rs` (extending `ancestry_invariants` + `chat_policy_choke_point`). First commit sets `ACCESS_CASES` (§6.2). Leaks fixed at once. No migration.
+- **Pre-1b core dependency fix (`ACCESS-core-deps`, closes I-D3c client half):** `ClientStore::parent_state` (`sync.rs`) reads `message_subject`, `parent_message_id`, `reply_to`, `forward_of_id`, and payload `channel_id` for thread sends, returning `Pending` while our creating op is unconfirmed; `ClientEngine::pump` holds dependents of held ops (`reg_id3c_reply_to_own_uploading_message`, `reg_id3c_thread_and_reply_on_slow_mode_message`). **Must land before slice 1b's ingest commit.**
+- **Slice 1b (`ACCESS-1b`) — one access module.** Move checks into `crates/chorus-server/src/access/` (§4.1), reads first and ingest (`write::judge`) last (after `ACCESS-core-deps`), threading `now` through `identity::policy`; `channel.root_channel_id` + `depth` migration with whole-subtree late fill (late thread `channel.create` and purged parent `channel_id` from op row); `access_callers.rs`; strict micro-benches and load gate (`1b ≤ 1a baseline + 5%`, §4.7).
+- **Slice 1c (`ACCESS-1c`) — owner's product changes, one commit each.** D-453 (Q48/Q51: hide own, export keeps own, `access_notice` log + `access` frame) and D-454 + Q54 default (Q49: `let_in_at`, guest-scoped `history` on channel account overrides, earliest applicable floor when guest joins).
+- **Slice 2 (`ACCESS-2`):** §5.2 then §5.3 only if an `access::*` timer blames access for a failing gate or >5% load regression.
+- **Slice 3 (`ACCESS-3`, after `ACCESS-core-cap` / I-D3f depth cap in `chat_at` and `exclusions`):** scoped `access` exports via wasm/UniFFI (§3.3), client fixtures, client scan, adapter tests.
+- **Slice 4 (`ACCESS-4`):** journal objects, post alerts, post references, remaining blob paths. Track E consumes `receive` for space key epochs (F8).
 
 ---
 
-## 8. The owner's answers (2026-11-22)
+## 8. The owner's answers (2026-11-22) and open questions
 
-| # | Answer | Recorded |
+| # | Answer / Question | Recorded / Default |
 | --- | --- | --- |
-| Q48 | No own-message exception: losing view of a channel hides every message in it, the account's own included, on every surface. The account's own export still includes its own messages. | D-453 |
-| Q49 | A guest sees only messages from when they were let in (the earliest `view` grant after the latest removal; a re-grant counts from the re-grant), unless the admin also allows `history` for that account on that channel. | D-454 (the literal rule, §4.4) |
+| Q48 | No own-message exception: losing view of a channel hides every message in it, the account's own included, on every surface. The account's own export still includes its own messages. | D-453 (own-edit refusal and per-chain/purge notice derivation by claude-opus-5.5) |
+| Q49 | A guest sees only messages from when they were let in (the earliest `view` grant after the latest removal; a re-grant counts from the re-grant), unless the admin also allows `history` for that account on that channel (scoped to the guest floor). | D-454 (literal rule, §4.4) |
 | Q50 | No settle wait before kept-chat pings; delivery re-checks the server's current front. | D-449 |
 | Q51 | Hide, don't delete: devices are told "no longer available since T". | D-453 (wire format §4.5) |
 | Q52 | Yes: about 60 s in a full verify, a 30-minute nightly run. | D-450 |
 | Q47 | Other accounts see only a subsystem's own posts on its profile. | D-452 |
-
-No new questions: round 2's narrower member-turned-guest reading is dropped for the owner's literal
-rule (§4.4), so Q54 was not needed.
+| **Q54** | *(Open, awaiting owner)* A guest let into `#plans` at `G` who later joins the space at `J > G` without space-level `history`: keep `G` or move the floor to `J`? | **Proposed default:** earliest applicable floor (`min(member_floor, let_in_at)`), none with channel account-override `history` (§2.7, §4.4; `OPEN_QUESTIONS.md`) |
 
 ---
 
@@ -1203,9 +1261,10 @@ rule (§4.4), so Q54 was not needed.
 
 D-445 (the question and the reference), D-446 (nine gates, order, the hold rule, replay mode),
 D-447 (subject first, then effects from the entity's history), D-448 (slice 1: one module, no new
-tables; tables only after a failing benchmark, in the §5 shapes), D-449 (notifications at enqueue and
-delivery; Q50), D-450 (deterministic testing; Q52), D-451 (migration; D3 first), D-452 (Q47), D-453
-(Q48, Q51), D-454 (Q49).
+tables; `identity_cache` + 4c in slice 0; tables only if an `access::*` timer blames access), D-449
+(notifications at enqueue and delivery; Q50), D-450 (deterministic testing; Q52), D-451 (migration;
+D3 merged, slice 0, 1a, `ACCESS-core-deps`, 1b, 1c), D-452 (Q47), D-453 (Q48, Q51; writer readings
+credited), D-454 (Q49, guest-scoped `history`), **Q54** (open, earliest applicable floor default).
 
 ---
 
@@ -1222,8 +1281,8 @@ those the round-2 re-review reopened, which the next table answers: Neon 3 and 4
 
 | Finding | Change (section) |
 | --- | --- |
-| F1 recorded root lost on purge | root from structural ids a purge keeps (D-457 amended); whole-subtree late fill; rebuild equality kept (§1.3, §2.8, §4.6, §7) |
-| F2 identity_cache gap | `fanout_identity_cache_gap` with a §13 recipient gating; remedy `identity_cache` with its costs, slice 0; wants first outside DMs; lazy invalidation (§4.3, §4.7, §5.4, §7) |
+| F1 recorded root lost on purge | root from structural ids a purge keeps (D-463 / amended D-457); whole-subtree late fill; rebuild equality kept (§1.3, §2.8, §4.6, §7) |
+| F2 identity_cache gap | `fanout_identity_cache_gap` with a §13 recipient gating; remedy `identity_cache` with its costs, slice 0; lazy invalidation (§4.3, §4.7, §5.4, §7) |
 | F3a world checks in G0 | moved to G5 after G2–G4; G0 is payload and account entities only (§2.1, §2.3, §2.4, §2.9) |
 | F3b account-scoped kinds | "the op's space" defined; hidden and unknown polls both `Pending` (§2.3) |
 | F3c §2.8 rows 2 and 4 | one answer for every write kind (§2.8) |
@@ -1231,15 +1290,32 @@ those the round-2 re-review reopened, which the next table answers: Neon 3 and 4
 | F4 honest offline edit after D-453 | own-target row: immediate `forbidden`, today's text (§2.3) |
 | F5 no callee in 1a | 1a entry-point table (§6.1) |
 | F6 inexact probe | `restricted` = not answered by `chat_policy_after`'s shortcut, extended by r10 4b/4c with exactness worlds; malformed fails closed (§4.3) |
-| F7 stale names, fifth copy, twin | §4.1 on `95b0a0c6`; copy history with `kept_chat_uncached`; `receives` one rule, two forms, pinned by `fanout_agreement`; scan extends `ancestry_invariants`, by call site (§4.1, §6.5) |
-| F8 Q49 reading | the owner's literal rule; join and leave rewrite nothing; no Q54 (§4.4, §8) |
+| F7 stale names, fifth copy, twin | §4.1 on `d859c6f6`; copy history with `CurrentView::kept_chat_visible`; `receives` one rule, two forms, pinned by `fanout_agreement`; scan extends `ancestry_invariants` + `chat_policy_choke_point`, by call site (§4.1, §6.5) |
+| F8 Q49 reading | literal rule + Q54 for guest-who-joins; join and leave rewrite nothing (§4.4, §8) |
 | F9 budget | 80 ms per step, 18 cases, nightly 150 × 60 in 30 min, shrink bounded by count and time, `RngSeed::Fixed` (§6.1, §6.2) |
 | F10 notices | per chain with its subtree; purge diffs around its rebuild (§4.5) |
 | F11 DM participants create channels | §2.10, Appendix A |
 | F12 restore order, `GONE` | restore in G8 after G6; `GONE` an intended change (§2.1, §2.10, §6.3) |
-| F13 uncapped `chat_at` | named in §3.1; core cap before slice 3 (§7) |
+| F13 uncapped `chat_at` | named in §3.1; core cap (`ACCESS-core-cap`) before slice 3 (§7) |
 | Nits | nine reader families; `history` bit; Q47 row on merge; §2.3 wording |
-| I-D3a–e | a: §2.3 and its accepted oracle; b: §2.3's erased rows (author only); c: §2.3 holds, §2.8; d: §4.3, §4.7, slice 0; e: §4.1 |
+| I-D3a–e | a: §2.3 and its accepted oracle; b: §2.3's erased rows (author only); c: §2.3 holds, §2.8, `ACCESS-core-deps`; d: §4.3, §4.7, slice 0; e: §4.1 |
+
+### Round 3 re-review (Opus), answered in round 4
+
+| Finding | Change & test case |
+| --- | --- |
+| 1 slice 0 `identity_cache` exactness & invalidation | `config_seq`/`presence_seq` in `identity_cache` row + DB-wide `generation`; tx-snapshot PK reads; no fill inside potentially rolling-back savepoints/txs; timed bounds `[valid_from, valid_until)` (IDENTITY §1.7 reconciled); `Chats` scoped to chain's space after `SPACE_FOR_POLICY` bumped on `channel.*`/late-parent/`generation`; `project::DERIVED` + `data_locations`; op-driven `identity_cache_equals_cold_resolve_after_every_op` (§4.3, §6.1 A.3, §6.6, §7, D-448) |
+| 2 `I-D3c` client dependency holds & departure (c) | `ACCESS-core-deps` board blocker before 1b ingest (`parent_state` reads dependency, `pump` holds dependents of held ops); §2.3/§6.3/D-446 drop false "none visible to honest clients"; `reg_id3c_reply_to_own_uploading_message`, `reg_id3c_thread_and_reply_on_slow_mode_message` (§2.3, §3.1, §6.3, §6.6, §7, `PROGRESS.md`, D-446) |
+| 3 slice 0 bench & figures | 4a/4b reflected on D3 merge `f98d016b`; 4c moved to slice 0; bench extended with §13 recipient across on- and off-chain exclusions + DM; §4.7 figures labelled **measured** vs **estimated** with `d3-merge-notes.md` numbers (§0, §4.3, §4.7, §6.6, §7, D-448, D-451) |
+| 4 A.5 notifications & wants | A.5 split: `(i)` `queued`/`delivered ⊆ {r : can(notify)}` universally; `(ii)` equality and payloads under `ring_all` + `dms: always` or test-only wants model; `notify_payload` noted access-only; `reg_r3_notify_*` (§3.1, §6.1 A.5, §6.6, D-450) |
+| 5 guest who joins space (Q54) | Q54 filed (`NUMBERS.md`, `OPEN_QUESTIONS.md`, §8) with earliest-applicable-floor default inside G4; §4.4 fixed for `J < G` leave case; `reg_q54_guest_joins_keeps_earlier_floor`, `reg_q49_member_before_grant_leaves_loses_pre_grant` (§2.7, §4.4, §6.6, §8, D-454) |
+| 6 load-run gate rows | G3b NOTES figures quoted (319/658 ops/s, 6.3–13.1 ms/op, 55.2 s reconnect p95); load run gated on `1b ≤ 1a + 5%`; §5 tables triggered only when an `access::*` timer blames access (§4.7, D-448) |
+| 7 step budget & shrinking | A.4 rotates every 4 steps (`≈ 50` dry runs/step, step total 80 ms); 1a full read matrix every 3rd step, touched every step; `max_shrink_time = 60_000` ms + `RngSeed::Fixed` pre-shrink seed (§6.1, §6.2, D-450) |
+| 8 three 1a entry points | `visibility::op_visible_to`, `receipts::eligible_space` (or `#[doc(hidden)] pub visibility::channel_visible`), `GET /blobs/{hash}` (§6.1 table) |
+| 9 purged root details | purged parent's `channel_id` read from purged op row (`TOMBSTONE_KEYS`, D-463); late-fill cascade covers late thread `channel.create`; pre-D-463 purges (`forbidden` instead of D-271 text) listed in §6.3; `reg_r3_pre_d463_purged_parent_is_forbidden`, `reg_r3_late_thread_create_fills_subtree` (§1.3, §2.8, §4.6, §6.3, §6.6) |
+| 10 wall clock in 3 paths | 1a synthetic clock stays before wall clock (`perms.rs:626,:734`, `activity.rs:485`); 1b threads `now` through `identity::policy`; `reg_r3_policy_uses_passed_now` (§4.1, §4.3, §6.1, §6.6, §7) |
+| 11 precision gaps | 4c includes 4b's `excluded_on_chain`; §2.11 runs G2–G4 on §2.3 targets (not new `message.send`/`channel.create` ids); `refer` in G5 only; D-454 channel `history` scoped to guest floor; all concrete board rows added to `PROGRESS.md` (§2.7, §2.9, §2.10, §2.11, §4.3, §4.4, §6.6, §7, `PROGRESS.md`) |
+| Nits (4) | D-453 writer readings credited (`DECISIONS.md`, §8); purge notices catch-up only (§4.5); `create_only_channel_on_hidden_id` named in §2.3/A.4; wants moved after shortcut before resolve (§2.15 F6, §4.3) |
 
 ---
 
@@ -1252,11 +1328,11 @@ those the round-2 re-review reopened, which the next table answers: Neon 3 and 4
 | | `join` | `invite` + connected for another account; own join by invite flow; never on internal spaces |
 | | `leave` | `join_leave` (self, not owner, not internal); removing another account: owner |
 | | `set_sharing` | `join_leave` (any present member of a shared space) |
-| `channel.*` | `create` (root) | owner, admin or DM participant |
-| | `create` (thread) | `thread` on the parent's root, depth ≤ 32; hold-eligible |
-| | `set`, `archive`, `unarchive`, `delete`, `set_permission` | `moderate` (`manage`); special channels: no `set_permission`; DM `member_ids` own side |
-| | `restore` | creator or latest deleter (G8) |
-| `message.*` | `send`, `forward` | `speak` (+ `attach`, `poll`, `aside`, `refer`); create-only |
+| `channel.*` | `create` (root) | owner, admin or DM participant; create-only |
+| | `create` (thread) | `thread` on the parent's root, depth ≤ 32; hold-eligible; create-only |
+| | `set`, `archive`, `unarchive`, `delete`, `set_permission` | `moderate` (`manage`); special channels: no `set_permission`; DM `member_ids` own side; bumps `Chats` rev |
+| | `restore` | creator or latest deleter (G8); bumps `Chats` rev |
+| `message.*` | `send`, `forward` | `speak` (+ `attach`, `poll`, `aside`; `refer` in G5); create-only; bumps `Chats` rev only on late parent fill |
 | | `edit` | `speak` as author; hold-eligible |
 | | `delete` | own: `view`; others': `moderate`; hold-eligible |
 | | `restore` | creator or latest deleter (G8); hold-eligible |
@@ -1269,27 +1345,27 @@ those the round-2 re-review reopened, which the next table answers: Neon 3 and 4
 | `handover.ack`, `checklist.set` | | owner's space, live own member, existing item; hold-eligible |
 | `attachment.*` | `create`, `set` | the account's own; visible through a linked item |
 | `read.*` | `mark`, `set` | own account only; never received by others |
-| `front.*` | `switch`, `add`, `remove`, `update`, `retract`, `unretract`, `amend`, `review_resolve`, `define`, `layer`, `change` | G0 ownership (`fronts::write_denied`); **no access work** (§4.3) |
-| `member.*`, `group.*`, `field.*`, `state.*`, `system.set`, `account.set` | | the account's own scope (D-119); D-003 self member stays |
-| `pref.set` | | own scope; `chat_exclude:`, `chat_hidden:`, `notify_member:`, `share_*` are read by G7/G8 on demand |
+| `front.*` | `switch`, `add`, `remove`, `update`, `retract`, `unretract`, `amend`, `review_resolve`, `define`, `layer`, `change` | G0 ownership (`fronts::write_denied`); bumps `presence_seq` only (no eager access work, §4.3) |
+| `member.*`, `group.*`, `field.*`, `state.*`, `system.set`, `account.set` | | the account's own scope (D-119); D-003 self member stays; bumps `config_seq` when config |
+| `pref.set` | | own scope; `chat_exclude:`, `chat_hidden:`, `notify_member:`, `share_*` read by G7/G8 on demand (identity prefs bump `config_seq`) |
 | `post.*`, `highlight.*`, `list.*`, `feed.*`, `bucket.*`, `relationship.*`, `reltype.*` | | journal (slice 4); `post.poll_tally` server only |
 | `follow.*` | | `request`, `set_prefs` server device only (through `/follows`); others own |
 | `emoji.*` | | `server` scope, `is_admin` (D-054) |
 | `draft.*`, `stage.*` | | own scope; never leave the account |
-| identity records (`remap.*`, relations, compositions, `front.lock`) | | own scope; read by G7 through the resolver |
+| identity records (`remap.*`, relations, compositions, `front.lock`) | | own scope; bumps `config_seq`; read by G7 through the resolver |
 
 ## Appendix B. Surfaces
 
 | Module | Surface | Slice |
 | --- | --- | --- |
-| `ingest.rs`, `perms.rs`, `polls.rs` (write half), `fronts.rs`, `restore` | `write::judge` | 1b (last) |
+| `ingest.rs`, `perms.rs`, `polls.rs` (write half), `fronts.rs`, `restore` | `write::judge(..., now)` + `identity::policy(..., now)` | 1b (last) |
 | `app/sync.rs` (fan-out, catch-up, `welcome`, `scope`), `visibility.rs`, `digests.rs` | `read::receives` | 1b |
 | `messages.rs`, `api_data.rs`, `api_reads.rs` | `read::message_sql(fetch)`, `channel_sql`, `redact` | 1b |
 | `spaces.rs` (`list`, `accounts_in`, `authors`) | `read::space_sql`, `redact` | 1b |
 | `search.rs`, `search_view.rs` | `read::message_sql(find)`, `redact` | 1b |
 | `blobs.rs` | `blob::can_read` (chat branch `find`; others moved as is) | 1b, 4 |
 | `receipts.rs`, `app/reads.rs`, `app/typing.rs` | `read::channel_sql(live)` | 1b |
-| `activity.rs`, `handover.rs`, `post_alerts.rs` | `notify::may`, `notify::payload` | 1b |
+| `activity.rs`, `handover.rs`, `post_alerts.rs` | `notify::may(..., now)`, `notify::payload` | 1b |
 | `app/http.rs` SSE events, `webhooks.rs` | `read::receives`, `message_sql(fetch)` | 1b |
 | `polls.rs` (reads) | `message_sql(fetch)` | 1b |
 | `space_fronts.rs` | `read::space_sql`; reveal pipeline (F3) | 1b |
