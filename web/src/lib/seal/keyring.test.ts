@@ -7,6 +7,7 @@
 // including `eraseAll` and the blocked delete; nothing here needs a browser.
 
 import { describe, expect, it, vi } from 'vitest';
+import { runInNewContext } from 'node:vm';
 import { openDB } from 'idb';
 import { generateExchangeKey, generateSigningKey, importSecret, open, seal } from './index';
 import { SealError } from './errors';
@@ -324,6 +325,37 @@ describe('a record that is not a held key is never stored or returned', () => {
     // what was stored is the half that was checked, and it still seals and opens
     const envelope = await seal({ key: stored!.key, nonce, ad, value: 'one read' });
     expect(await open({ envelope, keys: [stored!.key], ad })).toBe('one read');
+  });
+
+  it('deviceRecords accepts cross-realm Uint8Arrays and never leaks a Proxy trap error', async () => {
+    const real = { exchange: await generateExchangeKey(), signing: await generateSigningKey() };
+    // a Uint8Array from another realm (a VM, iframe or worker boundary): bytes are bytes
+    const crossRealm = (bytes: Uint8Array): Uint8Array =>
+      runInNewContext('new Uint8Array(arr)', { arr: Array.from(bytes) }) as Uint8Array;
+    const record = {
+      exchange: {
+        ...real.exchange,
+        publicPoint: crossRealm(real.exchange.publicPoint),
+        spki: crossRealm(real.exchange.spki),
+      },
+      signing: { ...real.signing, spki: crossRealm(real.signing.spki) },
+    };
+    const read = await deviceRecords(record);
+    expect(read).toBeDefined();
+    expect(read!.exchange.publicPoint).toEqual(real.exchange.publicPoint);
+    expect(read!.exchange.spki).toEqual(real.exchange.spki);
+    expect(read!.signing.spki).toEqual(real.signing.spki);
+
+    // a Proxy whose `getPrototypeOf` trap throws is no record: `undefined`, never its error
+    const throwing = new Proxy(real.exchange.publicPoint, {
+      getPrototypeOf: () => {
+        throw new Error('the trap');
+      },
+    });
+    const keyring = await openKeyring(memoryBackend());
+    const bad = { exchange: { ...real.exchange, publicPoint: throwing }, signing: real.signing };
+    expect(await deviceRecords(bad)).toBeUndefined();
+    expect(await codeOf(() => keyring.putDevice(bad as DeviceRecords))).toBe('bad_input');
   });
 
   it('rejects oversized device fields before copying their intrinsic bytes (F2-A8)', async () => {

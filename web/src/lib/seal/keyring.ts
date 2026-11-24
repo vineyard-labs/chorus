@@ -33,7 +33,7 @@ import {
   verifyWith,
 } from './crypto';
 import { bytesEqual, clearBytes } from './bytes';
-import { isKeyOfShape } from './boundary';
+import { attachedLength, isKeyOfShape } from './boundary';
 import { KEYRING_DB, closeKeysDb, openKeysDb, readKey, readKeys, storedKey, wantedKids } from './keyring-read';
 import type { KeyringStoreName, StoredKey } from './keyring-read';
 import type { Bytes } from './bytes';
@@ -117,33 +117,38 @@ export interface Keyring {
  * another to the record (an issued key is frozen, so its own parts cannot change).
  */
 function storedFromRecord(record: unknown): StoredKey {
-  if (!record || typeof record !== 'object' || Array.isArray(record)) throw new SealError('bad_input');
-  const r = record as Record<string, unknown>;
-  const key = r.key;
-  if (!isHeld(key)) throw new SealError('bad_input');
-  const kid = r.kid;
-  const role = r.role;
-  const epoch = r.epoch;
-  const scope = r.scope;
-  const keyKid = key.kid;
-  const sealHandle = key.seal;
-  const wrapHandle = key.wrap;
-  if (typeof kid !== 'string' || kid.length !== 22 || keyKid !== kid) throw new SealError('bad_input');
-  const seal = keyOf(sealHandle);
-  const wrap = keyOf(wrapHandle);
-  if (!seal || !wrap) throw new SealError('bad_input');
-  if (!isAesKey(seal, SEAL_USAGES) || !isAesKey(wrap, WRAP_USAGES)) throw new SealError('bad_input');
-  if (!isHandleOf(sealHandle, 'seal') || !isHandleOf(wrapHandle, 'wrap')) {
+  try {
+    if (!record || typeof record !== 'object' || Array.isArray(record)) throw new SealError('bad_input');
+    const r = record as Record<string, unknown>;
+    const key = r.key;
+    if (!isHeld(key)) throw new SealError('bad_input');
+    const kid = r.kid;
+    const role = r.role;
+    const epoch = r.epoch;
+    const scope = r.scope;
+    const keyKid = key.kid;
+    const sealHandle = key.seal;
+    const wrapHandle = key.wrap;
+    if (typeof kid !== 'string' || kid.length !== 22 || keyKid !== kid) throw new SealError('bad_input');
+    const seal = keyOf(sealHandle);
+    const wrap = keyOf(wrapHandle);
+    if (!seal || !wrap) throw new SealError('bad_input');
+    if (!isAesKey(seal, SEAL_USAGES) || !isAesKey(wrap, WRAP_USAGES)) throw new SealError('bad_input');
+    if (!isHandleOf(sealHandle, 'seal') || !isHandleOf(wrapHandle, 'wrap')) {
+      throw new SealError('bad_input');
+    }
+    const stored: StoredKey = {
+      kid,
+      key: { kid, seal: { purpose: 'seal', key: seal }, wrap: { purpose: 'wrap', key: wrap } },
+      role: role as string,
+    };
+    const checked = storedKey({ ...stored, epoch, scope });
+    if (!checked) throw new SealError('bad_input');
+    return checked;
+  } catch {
+    // this store's own refusal, or a Proxy trap that throws in a read: one answer either way
     throw new SealError('bad_input');
   }
-  const stored: StoredKey = {
-    kid,
-    key: { kid, seal: { purpose: 'seal', key: seal }, wrap: { purpose: 'wrap', key: wrap } },
-    role: role as string,
-  };
-  const checked = storedKey({ ...stored, epoch, scope });
-  if (!checked) throw new SealError('bad_input');
-  return checked;
 }
 
 /** A stored record rebuilt into the app's record, or `undefined` when it is not a usable one. */
@@ -173,15 +178,15 @@ function isPrivateKey(value: unknown, name: 'ECDH' | 'ECDSA', usage: KeyUsage): 
   return isKeyOfShape(value, { type: 'private', algorithm: name, namedCurve: 'P-256', usages: [usage], extractable: false });
 }
 
-const typedArrayLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length')!.get!;
-
 /** Copy a fixed-size device field after checking the view's intrinsic length. */
 function snapshot(value: unknown, length: number, first?: number): Bytes | undefined {
-  if (!(value instanceof Uint8Array)) return undefined;
+  // `attachedLength` (D-443) is the one length answer: any realm's `Uint8Array`, no own property,
+  // and a view a resizable buffer shrank out from under is no bytes. A Proxy trap it runs, or a
+  // `set` on a torn view, is answered here rather than escaping (laneB F8, Neon 6)
   try {
-    if (typedArrayLength.call(value) !== length) return undefined;
+    if (attachedLength(value) !== length) return undefined;
     const copy = new Uint8Array(length);
-    copy.set(value);
+    copy.set(value as Bytes);
     if (first === undefined || copy[0] === first) return copy;
     copy.fill(0);
     return undefined;
@@ -207,31 +212,37 @@ function snapshot(value: unknown, length: number, first?: number): Bytes | undef
  * checks run, and the record must be the bytes that were proved, not whatever they hold afterwards.
  */
 export async function deviceRecords(value: unknown): Promise<DeviceRecords | undefined> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
-  const record = value as Record<string, unknown>;
-  const exchange = record.exchange as Record<string, unknown> | undefined;
-  const signing = record.signing as Record<string, unknown> | undefined;
-  if (!exchange || typeof exchange !== 'object' || !signing || typeof signing !== 'object') return undefined;
-  // each field once: a getter cannot hand one value to the checks and another to the record
-  const exchangePrivate = exchange.privateKey;
-  const exchangePoint = exchange.publicPoint;
-  const exchangeSpki = exchange.spki;
-  const signingPrivate = signing.privateKey;
-  const signingSpki = signing.spki;
-  if (!isPrivateKey(exchangePrivate, 'ECDH', 'deriveBits')) return undefined;
-  if (!isPrivateKey(signingPrivate, 'ECDSA', 'sign')) return undefined;
-  // the bytes once, synchronously, before anything awaits: these copies are what is proved and kept
-  const point = snapshot(exchangePoint, 65, 0x04);
-  const spki = snapshot(exchangeSpki, 91);
-  const signingKey = snapshot(signingSpki, 91);
-  if (!point || !spki || !signingKey || !(await halvesBelong(exchangePrivate, point, spki, signingPrivate, signingKey))) {
-    clearBytes(point, spki, signingKey);
+  try {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+    const record = value as Record<string, unknown>;
+    const exchange = record.exchange as Record<string, unknown> | undefined;
+    const signing = record.signing as Record<string, unknown> | undefined;
+    if (!exchange || typeof exchange !== 'object' || !signing || typeof signing !== 'object') return undefined;
+    // each field once: a getter cannot hand one value to the checks and another to the record
+    const exchangePrivate = exchange.privateKey;
+    const exchangePoint = exchange.publicPoint;
+    const exchangeSpki = exchange.spki;
+    const signingPrivate = signing.privateKey;
+    const signingSpki = signing.spki;
+    if (!isPrivateKey(exchangePrivate, 'ECDH', 'deriveBits')) return undefined;
+    if (!isPrivateKey(signingPrivate, 'ECDSA', 'sign')) return undefined;
+    // the bytes once, synchronously, before anything awaits: these copies are what is proved and kept
+    const point = snapshot(exchangePoint, 65, 0x04);
+    const spki = snapshot(exchangeSpki, 91);
+    const signingKey = snapshot(signingSpki, 91);
+    if (!point || !spki || !signingKey || !(await halvesBelong(exchangePrivate, point, spki, signingPrivate, signingKey))) {
+      clearBytes(point, spki, signingKey);
+      return undefined;
+    }
+    return {
+      exchange: { privateKey: exchangePrivate, publicPoint: point, spki },
+      signing: { privateKey: signingPrivate, spki: signingKey },
+    };
+  } catch {
+    // a record that is no record, a Proxy trap that throws while one is read, or a store's corrupt
+    // row: every one is a cache miss (§4.10), never a thrown foreign error (laneB F8, Neon 6)
     return undefined;
   }
-  return {
-    exchange: { privateKey: exchangePrivate, publicPoint: point, spki },
-    signing: { privateKey: signingPrivate, spki: signingKey },
-  };
 }
 
 /** The statement a device record's signing key is proved with: any fixed bytes will do. */
@@ -330,7 +341,14 @@ export function indexedDbBackend(): KeyringBackend {
       return (await (await openKeysDb()).get('device', 'device')) as DeviceRecords | undefined;
     },
     async putPin(account, pin) {
-      const snapshot = structuredClone(pin);
+      // a clone so the caller's object cannot change after this await; a value a structured clone
+      // cannot carry is `bad_input`, as a device record's is above (laneB F8, Neon 6)
+      let snapshot: unknown;
+      try {
+        snapshot = structuredClone(pin);
+      } catch {
+        throw new SealError('bad_input');
+      }
       await (await openKeysDb()).put('pins', snapshot, account);
     },
     async getPin(account) {

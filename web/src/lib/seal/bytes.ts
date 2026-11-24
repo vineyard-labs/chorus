@@ -3,7 +3,7 @@
 // value that is not canonical base64url is `bad_base64` and never silently accepted.
 
 import { SealError } from './errors';
-import { utf8Length } from './boundary';
+import { attachedLength, utf8Length } from './boundary';
 import { LONE_SURROGATE } from './opened-json';
 
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
@@ -53,18 +53,17 @@ export function fromUtf8(bytes: Bytes): string {
   }
 }
 
-const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype) as object;
-const tagOf = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)!.get!;
-const lengthOf = Object.getOwnPropertyDescriptor(typedArrayPrototype, 'length')!.get!;
-
 /**
  * The intrinsic length of a real `Uint8Array` (from any realm), or `undefined` for anything else:
  * an `ArrayBuffer`, another typed array, an array, a number, an object faking the prototype. An own
- * `length` property cannot change the answer, and a detached view reads as 0.
+ * `length` property cannot change the answer, and a detached view reads as `undefined`.
+ *
+ * One answer to "how many bytes is this" (D-443): `boundary.ts::attachedLength`. That also refuses a
+ * view of a resizable buffer whose shrink left it out of bounds, which reads as length 0 here and
+ * would let a zero-length snapshot pass a fixed-size check (laneB F8, Neon 6).
  */
 export function bytesLength(value: unknown): number | undefined {
-  if (tagOf.call(value) !== 'Uint8Array') return undefined;
-  return lengthOf.call(value) as number;
+  return attachedLength(value);
 }
 
 /**

@@ -94,30 +94,36 @@ function asHalf<P extends 'seal' | 'wrap'>(value: unknown, purpose: P): StoredHa
  * object with getters cannot pass one value to the checks and hand another to the record.
  */
 export function storedKey(value: unknown): StoredKey | undefined {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
-  const record = value as Record<string, unknown>;
-  const kid = record.kid;
-  const role = record.role;
-  const epoch = record.epoch;
-  const scope = record.scope;
-  const halves = record.key;
-  if (typeof kid !== 'string' || kid.length !== 22) return undefined;
-  if (typeof role !== 'string' || role.length === 0) return undefined;
-  if (epoch !== undefined && !(typeof epoch === 'number' && Number.isSafeInteger(epoch))) return undefined;
-  if (scope !== undefined && typeof scope !== 'string') return undefined;
-  if (!halves || typeof halves !== 'object') return undefined;
-  const halvesRecord = halves as Record<string, unknown>;
-  const halvesKid = halvesRecord.kid;
-  // the store's key and the handle's id must agree, and both halves must be the halves they say
-  if (halvesKid !== kid) return undefined;
-  const seal = asHalf(halvesRecord.seal, 'seal');
-  const wrap = asHalf(halvesRecord.wrap, 'wrap');
-  if (!seal || !wrap) return undefined;
-  const key: StoredKeyHandle = { kid, seal, wrap };
-  const out: { -readonly [K in keyof StoredKey]: StoredKey[K] } = { kid, key, role };
-  if (epoch !== undefined) out.epoch = epoch as number;
-  if (scope !== undefined) out.scope = scope as string;
-  return out;
+  try {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+    const record = value as Record<string, unknown>;
+    const kid = record.kid;
+    const role = record.role;
+    const epoch = record.epoch;
+    const scope = record.scope;
+    const halves = record.key;
+    if (typeof kid !== 'string' || kid.length !== 22) return undefined;
+    if (typeof role !== 'string' || role.length === 0) return undefined;
+    if (epoch !== undefined && !(typeof epoch === 'number' && Number.isSafeInteger(epoch))) return undefined;
+    if (scope !== undefined && typeof scope !== 'string') return undefined;
+    if (!halves || typeof halves !== 'object') return undefined;
+    const halvesRecord = halves as Record<string, unknown>;
+    const halvesKid = halvesRecord.kid;
+    // the store's key and the handle's id must agree, and both halves must be the halves they say
+    if (halvesKid !== kid) return undefined;
+    const seal = asHalf(halvesRecord.seal, 'seal');
+    const wrap = asHalf(halvesRecord.wrap, 'wrap');
+    if (!seal || !wrap) return undefined;
+    const key: StoredKeyHandle = { kid, seal, wrap };
+    const out: { -readonly [K in keyof StoredKey]: StoredKey[K] } = { kid, key, role };
+    if (epoch !== undefined) out.epoch = epoch as number;
+    if (scope !== undefined) out.scope = scope as string;
+    return out;
+  } catch {
+    // a Proxy trap that throws while a record is read is a corrupt record: a cache miss, never a
+    // foreign error (laneB F8, Neon 6)
+    return undefined;
+  }
 }
 
 /** The ids a read may name: strings, non-empty, no repeats, in the order asked. */
