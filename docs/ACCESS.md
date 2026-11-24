@@ -1,6 +1,6 @@
 # Chorus — the access model
 
-Status: **design, round 5, 2026-11-24** (D-445 to D-454, Q54). Round 1 (`2c288711`) was reviewed by
+Status: **design, round 5, 2026-11-24** (D-445 to D-454). Round 1 (`2c288711`) was reviewed by
 Neon and Hydrogen, round 2 (`2900bccf`) and round 3 (`169a5000`) by Opus, and round 4 (`160e9160`)
 by Neon; §10 maps every finding to its change. Owner request, 2026-11-22: "orchestrators keep
 breaking permissions; make it strictly tested while still performant; spend time now to save later."
@@ -53,8 +53,8 @@ What users will notice: nothing, except the owner's two answers. **Losing view o
 everything in it, your own messages included** (your own export still has your words), and your
 devices are told "no longer available since …" and hide it without deleting anything (D-453).
 **A guest let into one channel sees it from when they were let in**, unless an admin also allows
-them `history` on that channel (D-454); if they later join the space without `history`, Q54 proposes
-keeping the earliest applicable floor.
+them `history` on that channel (D-454); if they later join the space without `history`, they keep
+the earliest applicable floor (Q54, confirmed).
 
 ---
 
@@ -313,7 +313,7 @@ One function, `item_ok(subject, action, message, role)` with `role` = `Leaf` or 
      if that channel account override allows `history` (D-454, scoped strictly to the guest floor;
      members' space-level `history` stays untouched), else `let_in_at`;
    - when both apply (a guest at `let_in_at = G` who joins the space without space `history` at
-     `J > G`): **Q54 (proposed, awaiting owner)** — the **earliest** applicable floor
+     `J > G`): **D-454 (Q54, confirmed)** — the **earliest** applicable floor
      (`min(member_floor, guest_floor)`), so joining never hides pre-join guest messages;
    - unknown → fail closed.
 4. **Liveness**: `Leaf` for `fetch`, `find`, `notify`: not soft-deleted (D-149); `receive` still
@@ -483,7 +483,7 @@ shows parts' posts only on its own devices (D-452). Feeds, lists, relationships,
 | Chosen-member audience on a message | D-010, D-265 | item rule (account; `find` audience) | W (`see_messages`) |
 | Roles, channel and space overrides | D-047, D-160 | G2, G8 | W (channel over space) |
 | Guests of one channel | D-047, D-160 | G2 | W |
-| Guests see from when they were let in, unless allowed history on the channel (+ Q54 proposed earliest floor when joining without `history`) | D-454, Q54 | item rule | W (channel `history` for guest floor; earliest floor) |
+| Guests see from when they were let in, unless allowed history on the channel (+ earliest floor when joining without `history`) | D-454 (Q49, Q54) | item rule | W (channel `history` for guest floor; earliest floor) |
 | Owner, admins, DM participants | D-047, D-160 | G2, G8 | W |
 | DM participants never change `space.*` | `perms.rs` | G8 | |
 | Owner and admins read-only in closed chats | D-271 | G6 | |
@@ -756,7 +756,7 @@ grant after the latest removal**; a re-grant counts from the re-grant.
   joined at `J > G` after receiving a channel override at `G` and later leaves becomes a guest at
   `let_in_at = G` (keeping `[G, J)` onward). Conversely, a member who joined at `J < G`, received an
   override at `G`, and then leaves loses `[J, G)` (as a guest they read from `let_in_at = G`).
-- **Guest who joins without `history` (Q54, proposed, awaiting owner).** If a guest let in at `G`
+- **Guest who joins without `history` (D-454, Q54 confirmed).** If a guest let in at `G`
   joins the space at `J > G` without space-level `history`, the floor is the **earliest** applicable
   floor (`min(member_floor, guest_floor)` = `G`), an alternative inside G4 so joining never hides
   messages the guest could already see (§2.7 item 3, §8).
@@ -770,7 +770,7 @@ grant after the latest removal**; a re-grant counts from the re-grant.
   the log. Unknown → fail closed.
 
 Round 2's leave-time rule for member-turned-guest stays withdrawn (D-454); the reverse guest-who-joins
-edge is filed as Q54.
+edge is settled as the earliest applicable floor (Q54, 2026-11-24).
 
 ### 4.5 Q48 and Q51: losing access
 
@@ -1261,14 +1261,14 @@ Each slice ships alone and leaves the server no worse; each maps to a row in `PR
 - **Slice 1a (`ACCESS-1a`) — reference + tests on merged tree:** `chorus-core/src/access/` (reference, `World::from_log`, `effects`), `access_differential.rs` via D3's public entry points (§6.1; synthetic then wall clock; full matrix every 3rd step, A.4 rotated every 4 steps, A.5 subset + ring-all/test wants), `access_damaged.rs`, named cases, `known_drift.json`, `tests/access_choke_point.rs` (extending `ancestry_invariants` + `chat_policy_choke_point`). First commit sets `ACCESS_CASES` (§6.2). Leaks fixed at once. No migration.
 - **Pre-1b core dependency fix (`ACCESS-core-deps`, closes I-D3c client half):** `ClientStore::parent_state` (`sync.rs`) evaluates the `Rejected > Pending > Unknown > Confirmed` lattice over `deps(op)` (non-creating `op.entity()` and `op::message_subject`, `parent_message_id`, `reply_to`, `forward_of_id`, `channel_id`, excluding `creating.id == op.id`), and `ClientEngine::pump` / `ClientStore::pending` closes `in_flight ∪ held` transitively over local unconfirmed non-rejected creating ops (`reg_id3c_reply_to_own_uploading_message`, `reg_id3c_thread_and_reply_on_slow_mode_message`, `reg_id3c_transitive_hold_3op`, `reg_id3c_multi_dep_confirmed_plus_pending_or_unknown`). **Must land before slice 1b's ingest commit.**
 - **Slice 1b (`ACCESS-1b`) — one access module.** Move checks into `crates/chorus-server/src/access/` (§4.1), reads first and ingest (`write::judge`) last (after `ACCESS-core-deps`), threading `now` through `identity::policy`; `channel.root_channel_id` + `depth` migration with whole-subtree late fill (late thread `channel.create` and purged parent `channel_id` from op row); `access_callers.rs`; strict micro-benches and load gate (`1b ≤ 1a baseline + 5%`, §4.7).
-- **Slice 1c (`ACCESS-1c`) — owner's product changes, one commit each.** D-453 (Q48/Q51: hide own, export keeps own, `access_notice` log + `access` frame) and D-454 + Q54 default (Q49: `let_in_at`, guest-scoped `history` on channel account overrides, earliest applicable floor when guest joins).
+- **Slice 1c (`ACCESS-1c`) — owner's product changes, one commit each.** D-453 (Q48/Q51: hide own, export keeps own, `access_notice` log + `access` frame) and D-454 (Q49/Q54) (Q49: `let_in_at`, guest-scoped `history` on channel account overrides, earliest applicable floor when guest joins).
 - **Slice 2 (`ACCESS-2`):** §5.2 then §5.3 only if an `access::*` timer blames access for a failing gate or >5% load regression.
 - **Slice 3 (`ACCESS-3`, after `ACCESS-core-cap` / I-D3f depth cap in `chat_at` and `exclusions`):** scoped `access` exports via wasm/UniFFI (§3.3), client fixtures, client scan, adapter tests.
 - **Slice 4 (`ACCESS-4`):** journal objects, post alerts, post references, remaining blob paths. Track E consumes `receive` for space key epochs (F8).
 
 ---
 
-## 8. The owner's answers (2026-11-22) and open questions
+## 8. The owner's answers (2026-11-22, 2026-11-24)
 
 | # | Answer / Question | Recorded / Default |
 | --- | --- | --- |
@@ -1278,7 +1278,7 @@ Each slice ships alone and leaves the server no worse; each maps to a row in `PR
 | Q51 | Hide, don't delete: devices are told "no longer available since T". | D-453 (wire format §4.5) |
 | Q52 | Yes: about 60 s in a full verify, a 30-minute nightly run. | D-450 |
 | Q47 | Other accounts see only a subsystem's own posts on its profile. | D-452 |
-| **Q54** | *(Open, awaiting owner)* A guest let into `#plans` at `G` who later joins the space at `J > G` without space-level `history`: keep `G` or move the floor to `J`? | **Proposed default:** earliest applicable floor (`min(member_floor, let_in_at)`), none with channel account-override `history` (§2.7, §4.4; `OPEN_QUESTIONS.md`) |
+| Q54 | A guest let into `#plans` at `G` who later joins the space at `J > G` without space-level `history` keeps the earliest applicable floor (`min(member_floor, let_in_at)`), none with channel account-override `history` (confirmed 2026-11-24). | D-454 (§2.7, §4.4) |
 
 ---
 
@@ -1289,7 +1289,7 @@ D-447 (subject first, then effects from the entity's history), D-448 (slice 1: o
 tables; `identity_cache` + 4c in slice 0; tables only if an `access::*` timer blames access), D-449
 (notifications at enqueue and delivery; Q50), D-450 (deterministic testing; Q52), D-451 (migration;
 D3 merged, slice 0, 1a, `ACCESS-core-deps`, 1b, 1c), D-452 (Q47), D-453 (Q48, Q51; writer readings
-credited), D-454 (Q49, guest-scoped `history`), **Q54** (open, earliest applicable floor default).
+credited), D-454 (Q49, Q54, guest-scoped `history` and earliest applicable floor).
 
 ---
 
