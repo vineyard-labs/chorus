@@ -926,6 +926,16 @@ fn repair_single_orphan_promotion(
     let may_go = {
         let tx =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
+        let has_upload: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM blob_upload WHERE hash = ?1 AND account_id = ?2)",
+                params![hash, account],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if has_upload {
+            return Ok(());
+        }
         // The attribution goes first and only a record actually removed schedules a cleanup: a
         // concurrent handler that already deleted it must not leave a record for a live file
         // (round 6, Hydrogen finding 4). `forget_promotion` is the one "delete a promotion, keep
@@ -2347,19 +2357,33 @@ mod tests {
         may_go_empty: bool,
         purge_deletes: bool,
         upload_deletes: Option<bool>,
+        repair_deletes: bool,
+        promotion_kept: bool,
         sweep_deletes: bool,
     }
 
     impl MatrixCell {
+        #[allow(clippy::too_many_arguments)]
         fn new(
             state: ClaimState,
             may_go_a: bool,
             may_go_empty: bool,
             purge_deletes: bool,
             upload_deletes: Option<bool>,
+            repair_deletes: bool,
+            promotion_kept: bool,
             sweep_deletes: bool,
         ) -> Self {
-            Self { state, may_go_a, may_go_empty, purge_deletes, upload_deletes, sweep_deletes }
+            Self {
+                state,
+                may_go_a,
+                may_go_empty,
+                purge_deletes,
+                upload_deletes,
+                repair_deletes,
+                promotion_kept,
+                sweep_deletes,
+            }
         }
     }
 
@@ -2368,21 +2392,24 @@ mod tests {
         use ClaimState::*;
         let _sweep = sweep_lock();
         // (state, may go with A going, may go with nothing going, purge deletes, upload drop
-        //  deletes (None = no upload of A to drop), sweep deletes)
+        //  deletes (None = no upload of A to drop), orphan repair deletes, A's promotion stays,
+        //  sweep deletes)
         let table = &[
-            MatrixCell::new(Unreferenced, true, true, true, None, true),
-            MatrixCell::new(GoingUploader, true, false, true, None, false),
-            MatrixCell::new(SurvivingUploader, false, false, false, None, false),
-            MatrixCell::new(SurvivingHolder, false, false, false, None, false),
-            MatrixCell::new(LiveUpload, false, false, false, None, false),
-            MatrixCell::new(LivePromotion, false, false, false, None, false),
-            MatrixCell::new(SameAccountRePromotion, true, false, true, Some(true), false),
+            MatrixCell::new(Unreferenced, true, true, true, None, false, false, true),
+            MatrixCell::new(GoingUploader, true, false, true, None, false, false, false),
+            MatrixCell::new(SurvivingUploader, false, false, false, None, false, false, false),
+            MatrixCell::new(SurvivingHolder, false, false, false, None, false, false, false),
+            MatrixCell::new(LiveUpload, false, false, false, None, false, false, false),
+            MatrixCell::new(LivePromotion, false, false, false, None, false, false, false),
+            MatrixCell::new(SameAccountRePromotion, true, false, true, Some(true), false, true, false),
+            MatrixCell::new(OrphanPromotion, true, false, true, None, true, false, false),
+            MatrixCell::new(OrphanPromotionWithSurvivor, false, false, false, None, false, false, false),
         ];
         for cell in table {
             let state = cell.state;
             let (may_go_a, may_go_empty) = (cell.may_go_a, cell.may_go_empty);
-            let (purge_deletes, upload_deletes, sweep_deletes) =
-                (cell.purge_deletes, cell.upload_deletes, cell.sweep_deletes);
+            let (purge_deletes, upload_deletes, repair_deletes, promotion_kept, sweep_deletes) =
+                (cell.purge_deletes, cell.upload_deletes, cell.repair_deletes, cell.promotion_kept, cell.sweep_deletes);
             let going_a = [A.to_string()];
 
             let s = seeded(state);
@@ -2416,18 +2443,16 @@ mod tests {
 
             let s = seeded(state);
             repair_single_orphan_promotion(&s.conn, &s.cfg, &s.hash, A).unwrap();
-            assert!(s.dest.exists(), "{state:?}: the repair unlinked a destination something claims");
-            if state == SameAccountRePromotion {
-                let left: i64 = s
-                    .conn
-                    .query_row(
-                        "SELECT count(*) FROM blob_promotion WHERE hash = ?1 AND account_id = ?2",
-                        rusqlite::params![s.hash, A],
-                        |r| r.get(0),
-                    )
-                    .unwrap();
-                assert_eq!(left, 0, "{state:?}: the stale attribution stays after the repair");
-            }
+            assert_eq!(s.dest.exists(), !repair_deletes, "{state:?}: the repair gave the wrong destination answer");
+            let left: i64 = s
+                .conn
+                .query_row(
+                    "SELECT count(*) FROM blob_promotion WHERE hash = ?1 AND account_id = ?2",
+                    rusqlite::params![s.hash, A],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(left, i64::from(promotion_kept), "{state:?}: unexpected blob_promotion count after repair");
 
             let s = seeded(state);
             s.conn
@@ -2455,6 +2480,8 @@ mod tests {
         LiveUpload,
         LivePromotion,
         SameAccountRePromotion,
+        OrphanPromotion,
+        OrphanPromotionWithSurvivor,
     }
 
     struct Seeded {
@@ -2537,8 +2564,86 @@ mod tests {
                 )
                 .unwrap();
             }
+            ClaimState::OrphanPromotion => {
+                conn.execute(
+                    "INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,?2,17,'image/png',0)",
+                    rusqlite::params![hash_ref, A],
+                )
+                .unwrap();
+            }
+            ClaimState::OrphanPromotionWithSurvivor => {
+                conn.execute(
+                    "INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,?2,17,'image/png',0)",
+                    rusqlite::params![hash_ref, A],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO blob_holder(hash,account_id,received,matches,is_complete) VALUES (?1,?2,17,1,1)",
+                    rusqlite::params![hash_ref, B],
+                )
+                .unwrap();
+            }
         }
         Seeded { conn, cfg, _dir: dir, hash, dest }
+    }
+
+    /// Finding 1 (round 4): a suspended second uploader entering `finish_verified` must not strip
+    /// another account's parked `renamed` `blob_promotion`, which would turn `FinishRename` into
+    /// `Retire` and destroy A's verified bytes on recovery.
+    #[test]
+    fn a_suspended_second_uploader_does_not_strip_a_parked_renamed_promotion() {
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-parked-promo-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        for (who, handle) in [(A, "a"), (B, "b")] {
+            conn.execute(
+                "INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person',?2,0)",
+                rusqlite::params![who, handle],
+            )
+            .unwrap();
+        }
+        crate::accounts::suspend(&conn, B, "suspended", 1).unwrap();
+
+        let bytes = vec![0x42u8; 64];
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let size = bytes.len() as u64;
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, &bytes).unwrap();
+        // A's parked renamed upload (no part, no blob row, live blob_upload + blob_promotion)
+        conn.execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+             VALUES (?1,?2,?3,'image/png',?3,0,'renamed')",
+            rusqlite::params![hash, A, size as i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,?2,?3,'image/png',0)",
+            rusqlite::params![hash, A, size as i64],
+        )
+        .unwrap();
+        // Suspended B's verified part of the same hash
+        let b_part = part_for(&dest, B);
+        std::fs::write(&b_part, &bytes).unwrap();
+        conn.execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+             VALUES (?1,?2,?3,'image/png',?3,0,'receiving')",
+            rusqlite::params![hash, B, size as i64],
+        )
+        .unwrap();
+
+        let open = std::sync::Mutex::new(std::collections::HashSet::new());
+        let outcome = finish_verified(&conn, &cfg, &open, &hash, B, size, "image/png", &b_part, false, 10).unwrap();
+        assert_eq!(outcome, FinishOutcome::Suspended);
+
+        let promo_owner = promotion_owner_raw(&conn, &hash).unwrap();
+        assert_eq!(promo_owner.as_deref(), Some(A), "A's parked promotion must stay intact");
+        let probe = probe_upload(&conn, &cfg, &hash, A).unwrap().unwrap();
+        assert_eq!(probe.recovery(), Recovery::FinishRename);
+        assert!(dest.exists());
     }
 
     /// Finding 14 (round 3): `recover_upload` caught every error as "the rename is refused for
