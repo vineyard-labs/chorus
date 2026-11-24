@@ -10,7 +10,7 @@ use chorus_core::hlc::HlcClock;
 use chorus_core::id::new_id;
 use chorus_core::model;
 use chorus_core::op::Op;
-use chorus_core::sync::{ClientEngine, ClientStore, ClockReading, Frame, MemStore};
+use chorus_core::sync::{ClientEngine, ClientStore, ClockReading, Frame, MemStore, ParentState};
 use chorus_core::time::TimeSource;
 use chorus_server::{app, auth, config::Config, db};
 use futures_util::{SinkExt, StreamExt};
@@ -2904,6 +2904,387 @@ async fn a_dependent_of_a_held_op_is_held_in_the_same_batch() {
             assert!(stored, "the op is stored after the hold");
         }
     }
+}
+
+/// A blob another account stored: naming it from this account is held `blob_pending` until this
+/// account uploads the same bytes itself (deterministic, no real wait).
+async fn stranger_blob(s: &Server, seed: u8, handle: &str, blob: &'static [u8]) -> String {
+    let stranger = enrol(s, auth::InviteKind::Person, None, seed, handle).await;
+    let hash = format!("{:x}", Sha256::digest(blob));
+    assert!(upload(s, stranger["session"].as_str().unwrap(), &hash, blob).await, "the stranger stores the bytes");
+    hash
+}
+
+async fn upload(s: &Server, token: &str, hash: &str, blob: &'static [u8]) -> bool {
+    reqwest::Client::new()
+        .put(format!("http://{}/api/v1/blobs/{hash}", s.base))
+        .bearer_auth(token)
+        .header("content-range", format!("bytes 0-{}/{}", blob.len() - 1, blob.len()))
+        .body(blob.to_vec())
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success()
+}
+
+/// The system's own internal space: its scope string and the id of its first channel (`#general`).
+fn internal_space(device: &Device) -> (String, String) {
+    let scope = device.scope("space:");
+    let channel = device
+        .store
+        .confirmed()
+        .find(|o| o.kind == "channel.create")
+        .and_then(|o| o.entity_id.clone())
+        .expect("the internal space's #general");
+    (scope, channel)
+}
+
+fn acks(ack: Frame) -> Vec<chorus_core::sync::AckResult> {
+    match ack {
+        Frame::Ack { results, .. } => results,
+        other => panic!("expected an ack, got {other:?}"),
+    }
+}
+
+/// `reg_id3c_reply_to_own_uploading_message` (ACCESS §3.1, §7; R3-2): an honest device replying to
+/// its own message whose upload has not landed yet. The attachment, the message and the reply are
+/// held `blob_pending` in one batch, the reply's `parent_state` is `Pending` (so it waits without
+/// the five-retry cap), and once the device uploads the bytes the chain is accepted in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn reg_id3c_reply_to_own_uploading_message() {
+    let s = start().await;
+    let owner = enrol(&s, auth::InviteKind::System, None, 231, "uploads").await;
+    let mut phone = Device::new(&owner, 231);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let (space, channel) = internal_space(&phone);
+    let blob: &'static [u8] = b"a file another account uploaded, and this one replied to";
+    let hash = stranger_blob(&s, 232, "stranger1", blob).await;
+
+    let attachment = new_id(1, [201; 10]);
+    let message = new_id(2, [202; 10]);
+    phone.disconnect();
+    let file = phone.queue("attachment.create", &space, &attachment, json!({"blob_hash": hash, "name": "x.png"}));
+    let send = phone.queue(
+        "message.send",
+        &space,
+        &message,
+        json!({"channel_id": channel, "text": "with a file", "attachments": [attachment]}),
+    );
+    let reply = phone.queue(
+        "message.send",
+        &space,
+        &new_id(3, [203; 10]),
+        json!({"channel_id": channel, "text": "about it", "reply_to": message}),
+    );
+    phone.connect(&s).await;
+    let results = acks(next_ack(&mut phone).await);
+    assert_eq!(results.len(), 3);
+    for id in [&file, &send, &reply] {
+        let result = results.iter().find(|r| &r.id == id).expect("one result per op");
+        let error = result.error.as_ref().unwrap_or_else(|| panic!("held, not accepted: {result:?}"));
+        assert!(error.retry, "{error:?}");
+        assert_eq!(error.code, "blob_pending", "the hold of the op it depends on: {error:?}");
+        assert!(result.seq.is_none(), "nothing is stored while the upload is missing");
+    }
+    assert!(phone.store.rejected.is_empty(), "a hold is not a Sync issue");
+    assert_eq!(
+        phone.store.parent_state(&reply),
+        ParentState::Pending,
+        "its own message is still on this device's way, so the reply waits uncapped"
+    );
+
+    assert!(upload(&s, &phone.token, &hash, blob).await, "the device proves it holds the file");
+    phone.engine.now = chorus_server::now_ms() + 31_000;
+    phone.flush().await;
+    let results = acks(next_ack(&mut phone).await);
+    for id in [&file, &send, &reply] {
+        let result = results.iter().find(|r| &r.id == id).expect("sent again");
+        assert!(result.seq.is_some(), "{id} is stored once the upload lands: {result:?}");
+    }
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "{:?}", phone.store.rejected);
+}
+
+/// `reg_id3c_thread_and_reply_on_slow_mode_message` (ACCESS §3.1, §7; R3-2): a member's message is
+/// held by slow mode (D-076), and the thread started on it plus the reply inside that thread are
+/// held the same way in the same batch instead of being refused for naming a channel the log does
+/// not have yet. Once the wait is over the whole chain lands in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn reg_id3c_thread_and_reply_on_slow_mode_message() {
+    let s = start().await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 241, "stars").await;
+    let friend = enrol(&s, auth::InviteKind::Person, None, 242, "alex").await;
+    let mut phone = Device::new(&sys, 241);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let mut laptop = Device::new(&friend, 242);
+    laptop.connect(&s).await;
+    laptop.drain(Q).await;
+    let alex = friend["account_id"].as_str().unwrap().to_string();
+    // A person may be brought into a shared space only once the two accounts follow each other.
+    let http = reqwest::Client::new();
+    let follow: Value = http
+        .post(format!("http://{}/api/v1/follows", s.base))
+        .bearer_auth(friend["session"].as_str().unwrap())
+        .json(&json!({"target": "stars"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    phone.drain(Q).await;
+    let account_scope = format!("account:{}", sys["account_id"].as_str().unwrap());
+    phone.create("follow.accept", &account_scope, follow["id"].as_str().unwrap(), json!({})).await;
+    phone.drain(Q).await;
+    let club: Value = http
+        .post(format!("http://{}/api/v1/spaces", s.base))
+        .bearer_auth(sys["session"].as_str().unwrap())
+        .json(&json!({"kind": "shared", "name": "Club", "accounts": [alex]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let club_id = club["id"].as_str().unwrap_or_else(|| panic!("space created: {club}")).to_string();
+    phone.drain(Q).await;
+    laptop.drain(Q).await;
+    let club_scope = format!("space:{club_id}");
+    let general = model::project(laptop.store.confirmed()).rows["channel"]
+        .iter()
+        .find(|(_, r)| {
+            r.fields["space_id"] == club_id && r.fields.get("name").and_then(Value::as_str) == Some("general")
+        })
+        .map(|(id, _)| id.clone())
+        .expect("the friend sees #general");
+    // The owner sets slow mode: the member's next message is held, not refused.
+    phone.create("channel.set", &club_scope, &general, json!({"settings": {"slow_mode_s": 1}})).await;
+    phone.drain(Q).await;
+    laptop.drain(Q).await;
+
+    // Slow mode counts the account's last message in the channel, so the member says one thing
+    // first; the next batch is then held until the second is over.
+    let first = new_id(1, [210; 10]);
+    laptop.create("message.send", &club_scope, &first, json!({"channel_id": general, "text": "hello"})).await;
+    laptop.drain(Q).await;
+    assert!(
+        laptop.store.confirmed().any(|o| o.entity_id.as_deref() == Some(first.as_str())),
+        "the first message is accepted"
+    );
+
+    let message = new_id(2, [211; 10]);
+    let thread = new_id(3, [212; 10]);
+    laptop.disconnect();
+    let send = laptop.queue("message.send", &club_scope, &message, json!({"channel_id": general, "text": "second"}));
+    let start = laptop.queue(
+        "channel.create",
+        &club_scope,
+        &thread,
+        json!({"space_id": club_id, "kind": "thread", "name": "about it", "parent_message_id": message}),
+    );
+    let reply = laptop.queue(
+        "message.send",
+        &club_scope,
+        &new_id(4, [213; 10]),
+        json!({"channel_id": thread, "text": "in the thread", "reply_to": message}),
+    );
+    laptop.connect(&s).await;
+    let results = acks(next_ack(&mut laptop).await);
+    assert_eq!(results.len(), 3);
+    for id in [&send, &start, &reply] {
+        let result = results.iter().find(|r| &r.id == id).expect("one result per op");
+        let error = result.error.as_ref().unwrap_or_else(|| panic!("held, not accepted: {result:?}"));
+        assert!(error.retry, "{error:?}");
+        assert_eq!(error.code, "slow_mode", "{error:?}");
+        assert!(result.seq.is_none());
+    }
+    assert!(laptop.store.rejected.is_empty(), "the thread and its reply wait, not fail");
+    assert_eq!(
+        laptop.store.parent_state(&reply),
+        ParentState::Pending,
+        "the message and the thread are its own, still on their way"
+    );
+
+    // The same batch again, after the wait and while the chain is still unconfirmed: accepted.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    laptop.engine.now = chorus_server::now_ms() + 31_000;
+    laptop.flush().await;
+    let results = acks(next_ack(&mut laptop).await);
+    for id in [&send, &start, &reply] {
+        let result = results.iter().find(|r| &r.id == id).expect("sent again");
+        assert!(result.seq.is_some(), "{id} is stored once the wait is over: {result:?}");
+    }
+    laptop.drain(Q).await;
+    assert!(laptop.store.rejected.is_empty(), "{:?}", laptop.store.rejected);
+}
+
+/// `reg_id3c_transitive_hold_3op` (ACCESS §3.1, §7; R3-2): one offline batch `[attachment, M1, T1,
+/// M3]` whose `M1` upload is missing. `M3` writes into the thread `T1` the same batch holds; without
+/// the transitive propagation the server judges it against a log with no such channel and drops it
+/// into *Sync issues* for good. Covers the single-batch offline push and the >30 s retry while `M1`
+/// is still uploading.
+#[tokio::test(flavor = "multi_thread")]
+async fn reg_id3c_transitive_hold_3op() {
+    let s = start().await;
+    let owner = enrol(&s, auth::InviteKind::System, None, 251, "chain").await;
+    let mut phone = Device::new(&owner, 251);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let (space, channel) = internal_space(&phone);
+    let space_id = space.strip_prefix("space:").unwrap().to_string();
+    let blob: &'static [u8] = b"three ops deep, all waiting on one upload";
+    let hash = stranger_blob(&s, 252, "stranger3", blob).await;
+
+    let attachment = new_id(1, [221; 10]);
+    let message = new_id(2, [222; 10]);
+    let thread = new_id(3, [223; 10]);
+    let inner = new_id(4, [224; 10]);
+    phone.disconnect();
+    let file = phone.queue("attachment.create", &space, &attachment, json!({"blob_hash": hash, "name": "a.png"}));
+    let send = phone.queue(
+        "message.send",
+        &space,
+        &message,
+        json!({"channel_id": channel, "text": "the parent", "attachments": [attachment]}),
+    );
+    let start = phone.queue(
+        "channel.create",
+        &space,
+        &thread,
+        json!({"space_id": space_id, "kind": "thread", "name": "about it", "parent_message_id": message}),
+    );
+    let reply = phone.queue("message.send", &space, &inner, json!({"channel_id": thread, "text": "in the thread"}));
+    phone.connect(&s).await;
+    let held = |results: &[chorus_core::sync::AckResult], id: &String| {
+        let result = results.iter().find(|r| &r.id == id).expect("one result per op");
+        let error = result.error.as_ref().unwrap_or_else(|| panic!("held, not refused: {result:?}"));
+        assert_eq!(error.code, "blob_pending", "{error:?}");
+        assert!(error.retry && result.seq.is_none(), "{result:?}");
+    };
+    let results = acks(next_ack(&mut phone).await);
+    for id in [&file, &send, &start, &reply] {
+        held(&results, id);
+    }
+    assert!(phone.store.rejected.is_empty(), "M3 is not dropped for naming an unlanded thread");
+
+    // The retry after the hold, with the upload still missing: the whole chain is held again.
+    phone.engine.now = chorus_server::now_ms() + 31_000;
+    phone.flush().await;
+    let results = acks(next_ack(&mut phone).await);
+    for id in [&file, &send, &start, &reply] {
+        held(&results, id);
+    }
+    assert!(phone.store.rejected.is_empty(), "{:?}", phone.store.rejected);
+
+    // Now the bytes land: attachment, message, thread and the message inside it all accepted.
+    assert!(upload(&s, &phone.token, &hash, blob).await);
+    phone.engine.now = chorus_server::now_ms() + 62_000;
+    phone.flush().await;
+    let results = acks(next_ack(&mut phone).await);
+    for id in [&file, &send, &start, &reply] {
+        let result = results.iter().find(|r| &r.id == id).expect("sent again");
+        assert!(result.seq.is_some(), "{id} is stored after the upload: {result:?}");
+    }
+    phone.drain(Q).await;
+    let channel_of: String = s
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT channel_id FROM message WHERE id=?1", [&inner], |r| r.get(0))
+        .unwrap();
+    assert_eq!(channel_of, thread, "M3 landed in the thread the same batch held");
+}
+
+/// `reg_id3c_multi_dep_confirmed_plus_pending_or_unknown` (ACCESS §3.1, §7; R3-2): an op with
+/// several dependencies takes the strictest state. One confirmed parent plus one still uploading
+/// reads `Pending` (never `Confirmed`, which would send it to *Sync issues* at once); a dependency
+/// this device has never had reads `Unknown`, whose hold is bounded by the retry cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn reg_id3c_multi_dep_confirmed_plus_pending_or_unknown() {
+    let s = start().await;
+    let owner = enrol(&s, auth::InviteKind::System, None, 201, "lattice").await;
+    let account = owner["account_id"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&owner, 261);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let (space, channel) = internal_space(&phone);
+    let account_scope = format!("account:{account}");
+
+    // A confirmed parent (on the server and in this device's store).
+    let known = new_id(1, [231; 10]);
+    phone.create("message.send", &space, &known, json!({"channel_id": channel, "text": "the known one"})).await;
+    phone.drain(Q).await;
+    // ... plus one still uploading: the forward names both.
+    let blob: &'static [u8] = b"a forward waiting on one of two parents";
+    let hash = stranger_blob(&s, 202, "stranger4", blob).await;
+    let attachment = new_id(2, [232; 10]);
+    let uploading = new_id(3, [233; 10]);
+    phone.disconnect();
+    let file = phone.queue("attachment.create", &space, &attachment, json!({"blob_hash": hash, "name": "b.png"}));
+    let parent = phone.queue(
+        "message.send",
+        &space,
+        &uploading,
+        json!({"channel_id": channel, "text": "the pending one", "attachments": [attachment]}),
+    );
+    let forward = phone.queue(
+        "message.forward",
+        &space,
+        &new_id(4, [234; 10]),
+        json!({"channel_id": channel, "forward_of_id": uploading, "reply_to": known}),
+    );
+    phone.connect(&s).await;
+    let results = acks(next_ack(&mut phone).await);
+    for id in [&file, &parent, &forward] {
+        let result = results.iter().find(|r| &r.id == id).expect("one result per op");
+        let error = result.error.as_ref().unwrap_or_else(|| panic!("held, not accepted: {result:?}"));
+        assert_eq!(error.code, "blob_pending", "{error:?}");
+        assert!(error.retry && result.seq.is_none());
+    }
+    assert_eq!(
+        phone.store.parent_state(&forward),
+        ParentState::Pending,
+        "its confirmed parent must not hide the one still uploading"
+    );
+    assert!(upload(&s, &phone.token, &hash, blob).await);
+    phone.engine.now = chorus_server::now_ms() + 31_000;
+    phone.flush().await;
+    let results = acks(next_ack(&mut phone).await);
+    for id in [&file, &parent, &forward] {
+        let result = results.iter().find(|r| &r.id == id).expect("sent again");
+        assert!(result.seq.is_some(), "{id} is stored: {result:?}");
+    }
+    phone.drain(Q).await;
+
+    // An op whose only dependency this device has never had reads `Unknown`: held, then the
+    // retry cap (not a rejection on the first answer) puts it in Sync issues.
+    let member = new_id(5, [235; 10]);
+    phone.create("member.create", &account_scope, &member, json!({"name": "Voter"})).await;
+    phone.drain(Q).await;
+    let unseen = new_id(6, [236; 10]);
+    let vote = phone.queue("poll.vote", &account_scope, &unseen, json!({"member_id": member, "choices": ["a"]}));
+    assert_eq!(phone.store.parent_state(&vote), ParentState::Unknown);
+    for attempt in 1..=5 {
+        phone.flush().await;
+        let results = acks(next_ack(&mut phone).await);
+        let result = results.iter().find(|r| r.id == vote).expect("one result");
+        let error = result.error.as_ref().expect("still held, not accepted");
+        assert_eq!(error.code, "unknown_parent", "attempt {attempt}: {error:?}");
+        assert!(error.retry, "attempt {attempt}: {error:?}");
+        if attempt < 5 {
+            assert!(!phone.store.rejected.contains_key(&vote), "attempt {attempt} is inside the cap");
+        }
+        phone.engine.now += 31_000;
+    }
+    assert!(
+        phone.store.rejected.contains_key(&vote),
+        "after the cap an unknown parent is a Sync issue, not an endless hold"
+    );
+    phone.drain(Q).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1377,6 +1377,16 @@ fn push(
             held.iter().find(|(entity, _, _)| names_entity(&o, entity)).map(|(_, code, wait)| (code.clone(), *wait))
         {
             let message = format!("{} names an entity this batch is still waiting for", o.kind);
+            // A dependent that itself creates an entity is a parent to the ops after it, so hold
+            // them on it too (ACCESS §3.1, I-D3c): an offline `[M1, T1, M3]` batch answers `M3`
+            // the same way instead of judging it against a log without `T1` and refusing it for
+            // good, and a retry while `M1` is still uploading holds the whole chain.
+            if let Some(entity) = o.entity_id.clone()
+                && chorus_core::op::creates(&o)
+                && !held.iter().any(|(e, _, _)| *e == entity)
+            {
+                held.push((entity, code.clone(), wait));
+            }
             results.push(chorus_core::sync::AckResult::later(o.id, &code, message, wait));
             continue;
         }
