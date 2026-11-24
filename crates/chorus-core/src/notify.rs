@@ -462,6 +462,78 @@ pub fn view_layers(front: &[crate::front_system::Presence], a: &Audience) -> Vec
     out
 }
 
+/// §7.1 (D-267): one front as a follower sees it, layer by layer, stored beside the flat list. Each
+/// granted layer with at least one entry appears once, in the account's layer order (`layer_order`);
+/// a layer id absent from it goes after the listed ones, ordered by id.
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LayeredView {
+    pub layers: Vec<SeenLayer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeenLayer {
+    pub layer_id: String,
+    /// This layer's entries in front entry order, one per subject; `Someone` at most once.
+    pub entries: Vec<SeenEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeenEntry {
+    Subject { subject_type: SubjectType, subject_id: String, is_primary: bool, stuck: bool },
+    Someone,
+}
+
+/// §7.1 (D-267): [`view_layers`]'s input, layer by layer. `pool` is already trimmed to granted
+/// layers and by `one_shown_external(r, Surface::Reveal)`, the same input the flat view gets, so no
+/// suppression happens here. `stuck` is false until `notifier` sets it per (subject, layer) (§7.4).
+pub fn view_layered(pool: &[crate::front_system::Presence], layer_order: &[String], a: &Audience) -> LayeredView {
+    let c = a.ceiling;
+    if !c.switch_notifications && !c.share_current_front {
+        return LayeredView::default();
+    }
+    let mut by_layer: BTreeMap<&str, Vec<SeenEntry>> = BTreeMap::new();
+    for e in pool {
+        if !c.allows_layer(&e.layer_id) {
+            continue;
+        }
+        // §7.1: a layer appears only with at least one entry, so the layer is created when an entry
+        // is pushed — never before the visibility test (an `omit` layer whose every member is hidden
+        // must not surface as an empty SeenLayer).
+        let visible = e.subject_type != SubjectType::Member || a.member_visible(&e.subject_id);
+        if visible {
+            let entries = by_layer.entry(e.layer_id.as_str()).or_default();
+            // One entry per subject per layer (§10.1 invariant 14).
+            if entries.iter().any(|x| matches!(x, SeenEntry::Subject { subject_id, .. } if *subject_id == e.subject_id))
+            {
+                continue;
+            }
+            entries.push(SeenEntry::Subject {
+                subject_type: e.subject_type,
+                subject_id: e.subject_id.clone(),
+                is_primary: e.is_primary,
+                stuck: false,
+            });
+        } else if c.hidden_subjects == HiddenSubjects::Someone {
+            let entries = by_layer.entry(e.layer_id.as_str()).or_default();
+            if !entries.iter().any(|x| matches!(x, SeenEntry::Someone)) {
+                entries.push(SeenEntry::Someone);
+            }
+        }
+    }
+    let mut layers = Vec::with_capacity(by_layer.len());
+    for id in layer_order {
+        if let Some(entries) = by_layer.remove(id.as_str()) {
+            layers.push(SeenLayer { layer_id: id.clone(), entries });
+        }
+    }
+    // A layer the account's order does not name goes last, by id.
+    for (id, entries) in by_layer {
+        layers.push(SeenLayer { layer_id: id.to_string(), entries });
+    }
+    LayeredView { layers }
+}
+
 /// What changed between two views, as the follower's prefs and the leaving rules allow.
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize)]
 pub struct Diff {
@@ -1010,5 +1082,109 @@ mod tests {
         assert_eq!(displayed(t, t - 5_000, TimeRule::Exact, 0, None, 0).at, Some(t - 5_000));
         assert_eq!(displayed(t, t + HOUR, TimeRule::PartOfDay, 0, Some(t), 0).at, Some(t));
         assert_eq!(displayed(t, t, TimeRule::Hidden, 0, None, 0).precision, Precision::None);
+    }
+
+    fn layered_pool() -> Vec<crate::front_system::Presence> {
+        let p = |id: &str, layer: &str, primary: bool| crate::front_system::Presence {
+            subject_type: SubjectType::Member,
+            subject_id: id.into(),
+            layer_id: layer.into(),
+            is_primary: primary,
+        };
+        vec![p("kai", "front", true), p("ash", "front", false), p("rin", "cocon", false), p("june", "quiet", false)]
+    }
+
+    #[test]
+    fn a_layered_view_keeps_granted_layers_in_the_accounts_order() {
+        // §7.1/D-267: granted layers with entries, in `layer_order`; an unlisted layer id last by id.
+        let c =
+            effective_ceiling(&json!({"levels": ["front", "cocon", "present"], "layers": ["quiet"]}), &[], &json!({}));
+        let (buckets, policies) = (BTreeSet::new(), BTreeMap::new());
+        let a = Audience { ceiling: &c, follower_buckets: &buckets, policies: &policies };
+        let order = vec!["cocon".to_string(), "front".to_string()];
+        let view = view_layered(&layered_pool(), &order, &a);
+        assert_eq!(
+            view.layers.iter().map(|l| l.layer_id.as_str()).collect::<Vec<_>>(),
+            ["cocon", "front", "quiet"],
+            "listed layers in the account's order, unlisted last by id"
+        );
+        assert_eq!(
+            view.layers[1].entries,
+            vec![
+                SeenEntry::Subject {
+                    subject_type: SubjectType::Member,
+                    subject_id: "kai".into(),
+                    is_primary: true,
+                    stuck: false,
+                },
+                SeenEntry::Subject {
+                    subject_type: SubjectType::Member,
+                    subject_id: "ash".into(),
+                    is_primary: false,
+                    stuck: false,
+                },
+            ]
+        );
+        assert!(view.layers[0].entries.iter().all(|e| matches!(e, SeenEntry::Subject { stuck: false, .. })));
+    }
+
+    #[test]
+    fn a_layered_view_shows_a_hidden_member_as_someone_once_per_layer() {
+        let c = effective_ceiling(&json!({"levels": ["front"], "hidden_subjects": "someone"}), &[], &json!({}));
+        let buckets = BTreeSet::new();
+        let policies = BTreeMap::from([(
+            "ash".to_string(),
+            serde_json::from_value::<MemberPolicy>(json!({"announce": "nobody"})).unwrap(),
+        )]);
+        let a = Audience { ceiling: &c, follower_buckets: &buckets, policies: &policies };
+        let view = view_layered(&layered_pool(), &[], &a);
+        assert_eq!(view.layers.len(), 1, "only `front` is granted");
+        let entries = &view.layers[0].entries;
+        assert_eq!(entries.len(), 2, "kai and one Someone, never two");
+        assert!(
+            matches!(entries[0], SeenEntry::Subject { ref subject_id, is_primary: true, .. } if subject_id == "kai")
+        );
+        assert!(matches!(entries[1], SeenEntry::Someone));
+    }
+
+    #[test]
+    fn a_layered_view_is_empty_when_the_ceiling_shares_nothing() {
+        let c =
+            effective_ceiling(&json!({"switch_notifications": false, "share_current_front": false}), &[], &json!({}));
+        let (buckets, policies) = (BTreeSet::new(), BTreeMap::new());
+        let a = Audience { ceiling: &c, follower_buckets: &buckets, policies: &policies };
+        assert!(view_layered(&layered_pool(), &[], &a).layers.is_empty());
+        assert!(view_layers(&layered_pool(), &a).is_empty(), "the flat view agrees");
+    }
+
+    #[test]
+    fn a_layered_view_does_not_name_a_layer_it_hides_completely() {
+        // §7.1/D-267: only layers with at least one entry appear; under `hidden_subjects: omit` a
+        // layer whose every member is hidden must be absent, not an empty SeenLayer (which would
+        // leak that someone is on it).
+        let c = effective_ceiling(&json!({"levels": ["front", "cocon"], "hidden_subjects": "omit"}), &[], &json!({}));
+        let buckets = BTreeSet::new();
+        let policies = BTreeMap::from([(
+            "ash".to_string(),
+            serde_json::from_value::<MemberPolicy>(json!({"announce": "nobody"})).unwrap(),
+        )]);
+        let a = Audience { ceiling: &c, follower_buckets: &buckets, policies: &policies };
+        let pool = vec![
+            crate::front_system::Presence {
+                subject_type: SubjectType::Member,
+                subject_id: "ash".into(),
+                layer_id: "front".into(),
+                is_primary: false,
+            },
+            crate::front_system::Presence {
+                subject_type: SubjectType::Member,
+                subject_id: "kai".into(),
+                layer_id: "cocon".into(),
+                is_primary: false,
+            },
+        ];
+        let view = view_layered(&pool, &[], &a);
+        assert_eq!(view.layers.len(), 1, "the fully hidden `front` layer is absent: {:?}", view.layers);
+        assert_eq!(view.layers[0].layer_id, "cocon");
     }
 }

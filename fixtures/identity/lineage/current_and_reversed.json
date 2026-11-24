@@ -1,0 +1,480 @@
+{
+  "description": "§4.2/D-270: a remap's Current reading moves a relation's member end to its heir; a reversed remap does not apply at all.",
+  "cases": [
+    {
+      "name": "a relation end reads as the remap's heir",
+      "why": "§4.2 Current: `a` was remapped onto `b` at 50, so at 100 the row a–c reads b–c",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "c"
+              }
+            ],
+            "created_seq": 1
+          }
+        ],
+        "lineage": {
+          "remaps": [
+            {
+              "id": "rm1",
+              "effective_at": 50,
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {}
+      },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "see": [
+              {
+                "from": "c",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "b",
+                "to": "c",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ]
+          },
+          "shown": [],
+          "present": {
+            "acct": {
+              "access": [],
+              "authorship": [],
+              "chat_alerts": [],
+              "mentions": [],
+              "reading": []
+            }
+          }
+        },
+        "queries": [
+          {
+            "call": "profile_posts",
+            "member": "b",
+            "expect": [
+              "b"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a reversed remap applies to nothing",
+      "why": "§4.2/§4.7: a reversed remap is not applicable, so `a` stays `a` and the row a–c is unchanged",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "c"
+              }
+            ],
+            "created_seq": 1
+          }
+        ],
+        "lineage": {
+          "remaps": [
+            {
+              "id": "rm1",
+              "effective_at": 50,
+              "reversed": true,
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {}
+      },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "see": [
+              {
+                "from": "c",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "c",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ]
+          },
+          "shown": [],
+          "present": {
+            "acct": {
+              "access": [],
+              "authorship": [],
+              "chat_alerts": [],
+              "mentions": [],
+              "reading": []
+            }
+          }
+        },
+        "queries": [
+          {
+            "call": "profile_posts",
+            "member": "a",
+            "expect": [
+              "a"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a bounded remap is Current only before its until_at (at 99)",
+      "why": "§4.2/D-270: Current applies a remap only while `at < until_at`; at or after `until_at` the mapping has expired for access and presence, so the row reads its stored id again",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "c"
+              }
+            ],
+            "created_seq": 1
+          }
+        ],
+        "lineage": {
+          "remaps": [
+            {
+              "id": "rm1",
+              "effective_at": 50,
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs"
+                }
+              ],
+              "until_at": 100
+            }
+          ]
+        }
+      },
+      "at": 99,
+      "presence": {
+        "layers": {},
+        "fronts": {}
+      },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "see": [
+              {
+                "from": "c",
+                "to": "b",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "b",
+                "to": "c",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ]
+          },
+          "shown": [],
+          "present": {
+            "acct": {
+              "access": [],
+              "authorship": [],
+              "chat_alerts": [],
+              "mentions": [],
+              "reading": []
+            }
+          }
+        },
+        "queries": [
+          {
+            "call": "profile_posts",
+            "member": "b",
+            "expect": [
+              "b"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a bounded remap is Current only before its until_at (at 100)",
+      "why": "§4.2/D-270: Current applies a remap only while `at < until_at`; at or after `until_at` the mapping has expired for access and presence, so the row reads its stored id again",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "a": {
+            "id": "a"
+          },
+          "b": {
+            "id": "b"
+          },
+          "c": {
+            "id": "c"
+          }
+        },
+        "types": {
+          "duality": {
+            "id": "duality",
+            "directional": false,
+            "priority": 20,
+            "effects": {
+              "see": "both"
+            }
+          }
+        },
+        "relations": [
+          {
+            "id": "r1",
+            "type_id": "duality",
+            "ends": [
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "a"
+              },
+              {
+                "role": "peer",
+                "kind": "member",
+                "id": "c"
+              }
+            ],
+            "created_seq": 1
+          }
+        ],
+        "lineage": {
+          "remaps": [
+            {
+              "id": "rm1",
+              "effective_at": 50,
+              "entries": [
+                {
+                  "id": "e1",
+                  "from": [
+                    "a"
+                  ],
+                  "to": [
+                    "b"
+                  ],
+                  "mode": "replaced",
+                  "past": "heirs"
+                }
+              ],
+              "until_at": 100
+            }
+          ]
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {}
+      },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "see": [
+              {
+                "from": "c",
+                "to": "a",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              },
+              {
+                "from": "a",
+                "to": "c",
+                "relation": "r1",
+                "reltype": "duality",
+                "kind": "direct",
+                "transitive": false
+              }
+            ]
+          },
+          "shown": [],
+          "present": {
+            "acct": {
+              "access": [],
+              "authorship": [],
+              "chat_alerts": [],
+              "mentions": [],
+              "reading": []
+            }
+          }
+        },
+        "queries": [
+          {
+            "call": "profile_posts",
+            "member": "b",
+            "expect": [
+              "b"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

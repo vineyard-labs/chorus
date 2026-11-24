@@ -295,14 +295,16 @@ fn public_author_source(space: Option<&str>) -> String {
  JOIN space_member sm ON sm.space_id = c.space_id AND sm.account_id = lm.account_id AND sm.is_present
  WHERE c.deleted_at IS NULL{only} AND {}",
         crate::visibility::visible_message_sql("?2"),
-        crate::perms::can_sql("?2", "c.id", "view")
+        crate::visibility::visible_channel_sql("?2")
     )
 }
 
 /// The same rows as [`public_author_source`], but each author branch drives from `channel`, so the
 /// two message branches visit only this space's channels and messages (migration 0033's
 /// `channel_space`; the plan is `SEARCH c USING INDEX channel_space` then `message_channel_time`).
-/// The DM branch is unchanged: it reads `channel.member_ids`, not messages.
+/// The DM branch is unchanged: it reads `channel.member_ids`, not messages, and admits a kept chat
+/// only when its whole thread ancestry is visible ([`crate::visibility::visible_channel_sql`]) — a
+/// chat hanging under a private aside names no one to the other side (D-443).
 fn space_author_source() -> String {
     let branch = |authors: &str| {
         format!(
@@ -324,7 +326,7 @@ fn space_author_source() -> String {
  WHERE c.deleted_at IS NULL AND c.space_id = ?1 AND {}",
         branch("message_author"),
         branch("message_segment_author"),
-        crate::perms::can_sql("?2", "c.id", "view")
+        crate::visibility::visible_channel_sql("?2")
     )
 }
 
@@ -414,8 +416,8 @@ pub fn authors_reference(conn: &Connection, me: &str, space: &str) -> Result<Val
 /// audit). This one starts from the members whose avatar is that blob (`member_avatar_blob`) and
 /// asks whether the reader could see one of their cards anywhere: a message of theirs the reader
 /// can see in a space the reader is in, or a kept DM chat naming them while their account is
-/// present. The clauses are the same fragments the cards use (`visible_message_sql`, `can_sql`,
-/// the D-133 member-names rule, the D-098 DM participant set).
+/// present. The clauses are the same fragments the cards use (`visible_message_sql`,
+/// `visible_channel_sql`, the D-133 member-names rule, the D-098 DM participant set).
 pub fn author_avatar_visible(conn: &Connection, viewer: &str, hash: &str) -> rusqlite::Result<bool> {
     let message_branch = |authors: &str| {
         format!(
@@ -448,7 +450,7 @@ pub fn author_avatar_visible(conn: &Connection, viewer: &str, hash: &str) -> rus
              ))",
         own = message_branch("message_author"),
         segment = message_branch("message_segment_author"),
-        can_view = crate::perms::can_sql("?2", "c.id", "view"),
+        can_view = crate::visibility::visible_channel_sql("?2"),
     );
     conn.prepare_cached(&sql)?.query_row(params![hash, viewer], |r| r.get(0))
 }

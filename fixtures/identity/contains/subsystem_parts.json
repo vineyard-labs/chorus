@@ -1,0 +1,135 @@
+{
+  "description": "Containment: a subsystem and who is inside it (docs/IDENTITY.md §5.3, §5.6; D-110). Every expectation is written from the document's rules, not from the resolver's output.",
+  "cases": [
+    {
+      "name": "a subsystem with parts: the back edges and the forward posts edge",
+      "why": "§5.4 Contains: see/act/side back, posts forward; a part is active or not inside at all",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "garden": { "id": "garden" },
+          "moss": { "id": "moss" },
+          "wren": { "id": "wren" },
+          "fern": { "id": "fern" }
+        },
+        "groups": {
+          "g-garden": { "id": "g-garden", "kind": "subsystem", "members": ["moss", "wren"] }
+        },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "g-garden" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [{ "subject_type": "member", "subject_id": "moss", "layer_id": "front", "is_primary": false }],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "dg": { "id": "dg", "kind": "member_dm", "space": "dm", "listed": ["garden"] },
+        "open": { "id": "open", "kind": "text", "space": "internal", "listed": [] }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "moss",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [{ "member": "moss", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+          "edges": {
+            "act": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }
+            ],
+            "posts": [
+              { "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true },
+              { "from": "garden", "to": "wren", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }
+            ],
+            "see": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }
+            ],
+            "side": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true },
+              { "from": "wren", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }
+            ]
+          },
+          "shown": [{ "member": "moss", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+          "present": {
+            "acct": {
+              "access": [{ "member": "moss", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "authorship": [{ "member": "moss", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "chat_alerts": [{ "member": "moss", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "mentions": [{ "member": "moss", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "reading": [{ "member": "moss", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }]
+            }
+          },
+          "authorship_layers_unset": ["acct"]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "dg",
+            "expect": {
+              "visible": true,
+              "kept": ["garden", "moss", "wren"],
+              "speakers": ["garden", "moss", "wren"],
+              "closed_for_us": false,
+              "why": [
+                { "listed": { "chat": "dg", "member": "garden" } },
+                { "edge": { "relation": "r-garden", "reltype": "contains", "effect": "see", "from": "moss", "to": "garden" } },
+                { "edge": { "relation": "r-garden", "reltype": "contains", "effect": "see", "from": "wren", "to": "garden" } }
+              ]
+            }
+          },
+          { "call": "may_speak", "channel": "dg", "member": "garden", "expect": true },
+          { "call": "may_speak", "channel": "dg", "member": "moss", "expect": true },
+          { "call": "may_speak", "channel": "dg", "member": "fern", "expect": false },
+          { "call": "side", "speakers": ["garden"], "expect": ["garden", "moss", "wren"] },
+          { "call": "profile_posts", "member": "garden", "expect": ["garden", "moss", "wren"] },
+          { "call": "profile_posts", "member": "moss", "expect": ["moss"] }
+        ]
+      }
+    }
+  ]
+}

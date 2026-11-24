@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 pub mod identity;
+pub mod source_scan;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

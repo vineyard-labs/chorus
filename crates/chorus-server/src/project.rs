@@ -455,15 +455,9 @@ fn write_revisions(
     Ok(())
 }
 
+/// One hop through the single ancestry module (D-443): the parent message id of a thread channel.
 fn thread_parent(conn: &Connection, channel_id: &str) -> anyhow::Result<Option<String>> {
-    Ok(query_cached(
-        conn,
-        "SELECT parent_message_id FROM channel WHERE id = ?1 AND kind = 'thread'",
-        [channel_id],
-        |r| r.get(0),
-    )
-    .optional()?
-    .flatten())
+    Ok(crate::ancestry::thread_parent_id(conn, channel_id)?)
 }
 
 /// A thread is a channel, and its parent message keeps a reverse pointer for read APIs. Refresh

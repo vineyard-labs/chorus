@@ -3,10 +3,10 @@
 //! | call site | what it decides today, and from which inputs |
 //! | --- | --- |
 //! | `perms::listed_in` | the members of the **speaking** account named in a channel's `member_ids`, in list order, and only when the channel's space is a `dm` space (a thread uses its parent message's channel). A listed id whose member row belongs to another account, or does not exist, is dropped; archived and deleted members are **not** dropped here. Stored JSON that is not valid reads as an empty list, i.e. no restriction at all. |
-//! | `perms::with_parts` (`pub(crate)`, reached through `kept_to`) | every listed member who is a subsystem (pref `member_subsystem:<id>` → a live `subsystem` group) includes that group's present, live, non-archived members, to any depth, in member-id order, each once. Never upward: a listed part does not include its subsystem. |
-//! | `perms::kept_to` | `listed_in` then `with_parts`; empty means "not a private chat here". |
-//! | `perms::private_chat` | who may speak in a D-098 chat: every speaker in the op (authors, each segment's authors, `member_id`) must be in `kept_to`; and only an account changes its own entries in `member_ids` (Create is a field-level LWW upsert too, so a repeated create is checked the same way). Both halves only in a `dm` space (D-155). |
-//! | `perms::write_denied` | calls `private_chat` for `dm` spaces only; `member_ids` in a shared space is an ordinary channel. |
+//! | `perms::with_parts` (`pub(crate)`, now reached only from `search_view`) | every listed member who is a subsystem (pref `member_subsystem:<id>` → a live `subsystem` group) includes that group's present, live, non-archived members, to any depth, in member-id order, each once. Never upward: a listed part does not include its subsystem. |
+//! | `perms::kept_answer` | (Batch 1 Site 1) stage 4's explicit open, members, or closed notification policy. |
+//! | `perms::private_chat` | (Batch 1 Site 2) stage 4's `ChatPolicy.speakers` for each attribution the op's projector stores (a message's authors and each segment's, after an edit's fold over the stored rows; a reaction's `member_id`) in a DM chat or a chat with an exclusion (D-264); the `member_ids` editing rule stays, only in a `dm` space (D-155). |
+//! | `perms::write_denied` | answers `read_only` first (D-271: an archived or deleted chain, a deleted space, an erased thread parent), then calls `private_chat` for every non-internal space (D-264); `member_ids` in a shared space is still an ordinary channel. |
 //!
 //! The rewiring (`IDENTITY.md` §2: stage 4 `ChatAccess.kept`, "lineage-read list, reached back
 //! through `see`") must not change any answer below. Every case goes through the real ingest
@@ -22,7 +22,11 @@ use serde_json::json;
 const KEPT: &str = "this private chat is kept to some of your members";
 
 fn kept(w: &World, account: &str, channel: &str) -> Vec<String> {
-    perms::kept_to(&w.c, account, channel).unwrap()
+    match perms::kept_answer(&w.c, account, channel).unwrap() {
+        perms::Kept::Open => Vec::new(),
+        perms::Kept::Members(members) => members.as_slice().to_vec(),
+        perms::Kept::Closed => panic!("expected a live chat"),
+    }
 }
 
 /// Push a message that must be refused, and answer why.
@@ -309,21 +313,21 @@ fn a_listed_member_must_belong_to_an_account_in_the_dm() {
     );
 }
 
-/// Stored `member_ids` that is not a list of ids reads as no list here, so nothing is kept. (The
-/// column's CHECK keeps it valid JSON, so `{"a": 1}` is the shape a bad writer can leave.)
-// TODAY, NOT NECESSARILY RIGHT: IDENTITY.md §2, the `search_view::CurrentView::channel` row —
-// malformed membership must never read as unrestricted, and `CurrentView` fails closed on the
-// same row while `perms::kept_to` fails open; the resolver has one answer for both.
+/// Stored `member_ids` that is not a list of ids is never unrestricted: nothing is kept, and (since
+/// Batch 1 Site 2 switched `private_chat` to stage 4) every speaker is refused, UI11b. Before the
+/// switch this test called `say` and the message was accepted, which is the difference the resolver
+/// closes.
 #[test]
-fn malformed_stored_membership_keeps_nobody_here() {
+fn malformed_stored_membership_refuses_speakers() {
     let mut w = World::new();
     let a = w.account("system", "a");
     let b = w.account("person", "b");
     let (space, general) = dm(&mut w, &a, &b);
     let kai = w.member(&a, "Kai");
     w.c.execute("UPDATE channel SET member_ids = ?2 WHERE id = ?1", rusqlite::params![general, r#"{"a": 1}"#]).unwrap();
-    assert!(kept(&w, &a, &general).is_empty());
-    say(&mut w, &a, &space, &general, &kai);
+    assert_eq!(perms::kept_answer(&w.c, &a, &general).unwrap(), perms::Kept::Closed);
+    let why = refused_speaker(&mut w, &a, &space, &general, &kai);
+    assert!(why.contains(KEPT), "UI11b: {why}");
 }
 
 /// The speaker rule reads every place a message names a speaker: `authors`, each segment's

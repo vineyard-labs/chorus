@@ -453,7 +453,13 @@ impl Replica {
         if self.store.rejected.remove(id).is_none() {
             return false;
         }
-        self.store.ops.remove(id);
+        if let Some(op) = self.store.ops.remove(id)
+            && let Some(entity) = op.entity()
+            && crate::op::spec(&op.kind)
+                .is_some_and(|s| matches!(s.action, crate::op::Action::Create | crate::op::Action::Append))
+        {
+            self.store.dismissed_parents.insert(entity.to_string());
+        }
         self.store.local_order.retain(|x| x != id);
         self.store.dirty.remove(id);
         self.store.touched.insert(id.into());
@@ -532,6 +538,7 @@ impl MemStore {
             meta_dirty: false,
             touched: Default::default(),
             removed: Default::default(),
+            dismissed_parents: self.dismissed_parents.clone(),
         }
     }
 }

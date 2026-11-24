@@ -1,0 +1,150 @@
+{
+  "description": "Only an active member is inside: an archived or deleted part is not, and a deleted group or row reaches nobody (§5.6, D-110).",
+  "cases": [
+    {
+      "name": "archived and deleted parts are not inside",
+      "why": "§5.6 Parts: the group's present memberships whose member is active",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "garden": { "id": "garden" },
+          "moss": { "id": "moss", "archived": true },
+          "wren": { "id": "wren", "deleted": true },
+          "fern": { "id": "fern" }
+        },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss", "wren", "fern"] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": { "c": { "id": "c", "kind": "member_dm", "space": "dm", "listed": ["garden"] } },
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [{ "from": "fern", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "posts": [{ "from": "garden", "to": "fern", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "see": [{ "from": "fern", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "side": [{ "from": "fern", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": true }]
+          },
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": false,
+              "kept": ["garden", "fern"],
+              "speakers": ["garden", "fern"],
+              "closed_for_us": false,
+              "why": [
+                { "listed": { "chat": "c", "member": "garden" } },
+                { "edge": { "relation": "r-garden", "reltype": "contains", "effect": "see", "from": "fern", "to": "garden" } }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a deleted subsystem group reaches nobody",
+      "why": "§5.6 with_parts/D-110: a deleted subsystem group stops recursion",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "deleted": true, "members": ["moss"] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": { "here": [], "shown": [], "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } } },
+        "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden"] }]
+      }
+    },
+    {
+      "name": "a tombstoned row is not live and claims nothing",
+      "why": "§5.3 step 1: live rows are not deleted; a tombstone is an unlink, not an edge",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "deleted": true,
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000002-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": { "here": [], "shown": [], "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } } },
+        "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden"] }]
+      }
+    }
+  ]
+}

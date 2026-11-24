@@ -1,0 +1,241 @@
+{
+  "description": "A relation's condition cannot be evaluated in this slice, so the row is inactive until it can be (§5.3 step 1, §9.2; I4). Treating an unevaluated condition as true would widen access.",
+  "cases": [
+    {
+      "name": "a conditional row grants nothing while its condition names an absent member",
+      "why": "§5.3 step 1: a row is live only when its condition is true; I1 cannot evaluate §9.2, so it is not",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" }, "wren": { "id": "wren" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "effects": { "see": "both", "act": "both" },
+            "condition": { "present": { "who": { "member": "wren" }, "layers": ["front"] } },
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [{ "subject_type": "member", "subject_id": "garden", "layer_id": "front", "is_primary": false }],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "iw": { "id": "iw", "kind": "member_dm", "space": "internal", "listed": ["moss"] }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "garden",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+          "shown": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+          "present": {
+            "acct": {
+              "access": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "authorship": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "chat_alerts": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "mentions": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }],
+              "reading": [{ "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }]
+            }
+          },
+          "authorship_layers_unset": ["acct"]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "iw",
+            "expect": {
+              "visible": false,
+              "kept": ["moss"],
+              "speakers": [],
+              "closed_for_us": false,
+              "why": [{ "listed": { "chat": "iw", "member": "moss" } }, { "default": { "rule": "hide_private" } }]
+            }
+          },
+          { "call": "may_speak", "channel": "iw", "member": "garden", "expect": true },
+          { "call": "profile_posts", "member": "garden", "expect": ["garden"] },
+          { "call": "side", "speakers": ["garden"], "expect": ["garden"] }
+        ]
+      }
+    },
+    {
+      "name": "the same row with the condition satisfied grants nothing either, until I4",
+      "why": "§5.3 step 1 with §9.2 unevaluated: a present condition is not yet a truth value, so I4 decides (see the report)",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" }, "wren": { "id": "wren" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "effects": { "see": "both", "act": "both" },
+            "condition": { "present": { "who": { "member": "wren" }, "layers": ["front"] } },
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              { "subject_type": "member", "subject_id": "garden", "layer_id": "front", "is_primary": false },
+              { "subject_type": "member", "subject_id": "wren", "layer_id": "front", "is_primary": false }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "iw": { "id": "iw", "kind": "member_dm", "space": "internal", "listed": ["moss"] }
+      },
+      "expect": {
+        "counted": {
+          "fronting": [
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "garden",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "layers": [
+                "front"
+              ],
+              "member": "wren",
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "here": [
+            { "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] },
+            { "member": "wren", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }
+          ],
+          "shown": [
+            { "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] },
+            { "member": "wren", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                { "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] },
+                { "member": "wren", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }
+              ],
+              "authorship": [
+                { "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] },
+                { "member": "wren", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }
+              ],
+              "chat_alerts": [
+                { "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] },
+                { "member": "wren", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }
+              ],
+              "mentions": [
+                { "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] },
+                { "member": "wren", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }
+              ],
+              "reading": [
+                { "member": "garden", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] },
+                { "member": "wren", "layers": ["front"], "why": [{ "here": { "front": "acct", "layers": ["front"] } }] }
+              ]
+            }
+          },
+          "authorship_layers_unset": ["acct"]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "iw",
+            "expect": {
+              "visible": false,
+              "kept": ["moss"],
+              "speakers": [],
+              "closed_for_us": false,
+              "why": [{ "listed": { "chat": "iw", "member": "moss" } }, { "default": { "rule": "hide_private" } }]
+            }
+          },
+          { "call": "profile_posts", "member": "garden", "expect": ["garden"] }
+        ]
+      }
+    }
+  ]
+}

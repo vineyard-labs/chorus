@@ -1,0 +1,118 @@
+{
+  "description": "§5.3 steps 1-2: a row whose ends name fewer than two distinct keys after lineage is degenerate — inactive, and it claims nothing in the exclusivity pass.",
+  "cases": [
+    {
+      "name": "a row with a single end does not claim its member",
+      "why": "§5.3 step 1: fewer than two distinct keys makes the row inactive, so the next row for the same member is kept",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-degenerate",
+            "type_id": "contains",
+            "ends": [{ "role": "from", "kind": "member", "id": "garden" }],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          },
+          {
+            "id": "r-valid",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 2,
+            "link_clock": "000000000002-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [{ "from": "moss", "to": "garden", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "posts": [{ "from": "garden", "to": "moss", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "see": [{ "from": "moss", "to": "garden", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "side": [{ "from": "moss", "to": "garden", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }]
+          },
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
+        },
+        "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden", "moss"] }]
+      }
+    },
+    {
+      "name": "two ends that read as one key do not claim it either",
+      "why": "§5.3 step 1: a row reading as H-H after a merge is degenerate (a member contained in itself)",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" } },
+        "groups": { "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] } },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": true,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-degenerate",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "member", "id": "garden" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          },
+          {
+            "id": "r-valid",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 2,
+            "link_clock": "000000000002-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [{ "from": "moss", "to": "garden", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "posts": [{ "from": "garden", "to": "moss", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "see": [{ "from": "moss", "to": "garden", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }],
+            "side": [{ "from": "moss", "to": "garden", "relation": "r-valid", "reltype": "contains", "kind": "direct", "transitive": true }]
+          },
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
+        },
+        "queries": [{ "call": "profile_posts", "member": "garden", "expect": ["garden", "moss"] }]
+      }
+    }
+  ]
+}

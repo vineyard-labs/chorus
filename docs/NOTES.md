@@ -3300,3 +3300,136 @@ than 30 s leaves `purge_scrub` set in `server_meta`; the next start scrubs befor
   aside would make its whole thread public.
 - **`PRAGMA optimize`/`ANALYZE` fill `sqlite_stat4`** with sampled index keys (a handle, an emoji
   name) that `VACUUM INTO` copies: the purge clears the statistics tables in its transaction.
+
+## Identity lane D3: benches, a primary below `front`, and the pref's op id (2026-11-17)
+
+**Benches must run in `--release`, not in the `gate` profile.** IDENTITY §13's numbers (cold ≤ 10 ms,
+warm ≤ 2 ms, `may_speak` ≤ 0.2 ms) were taken in release. The `gate` profile is LTO-off with 16
+codegen units and is about twice as slow on the same shapes — the core bench
+(`identity::tests::resolve_500_members`) fails its own 2 ms warm line under `--profile gate` on this
+machine. `tests/identity_cost.rs` says so in its header; run it with
+`cargo test --release -p chorus-server --test identity_cost -- --ignored --nocapture`.
+
+**A primary cannot sit below the `front` layer.** `front::normalize` keeps at most one primary and
+only on the `front` level; a `co-conscious` primary is cleared. So "today's legacy `default_author`
+reads only `front`, the resolver's pool also holds a `co-conscious` primary" is not a difference
+today's data can produce. The real fourth difference between `default_author` and the resolver is a
+person account with something fronting: the resolver speaks as the person's own member (D-003
+"always the speaker"), `default_author` asks what is fronting first.
+
+**`pref` keeps no op id.** The projection's `lww_keyed` writes the winning value and its `hlc`, not
+the op id, so §3.6's equal-clock tie-break has nothing to compare on a `member_subsystem:` pref; the
+loader supplies the empty id (which loses to any id). Nothing competes with a pref today because
+there are no relation rows; when a link row and its pref are written in one batch, the row's op id
+is what the tie-break compares.
+
+**The gate's 150 ms search budget test fails while another checkout's workspace test runs.** It
+passes alone at 117–132 ms; four gate attempts tonight failed only on it (154–171 ms) with every
+other stage green. The common brief's rule applies: run it alone twice, gate once more, then report
+without looping.
+
+## Notification fan-out: the identity_cache gap against the ingest budget (2026-11-23, D3 r9, r10)
+
+SPEC §9 asks for 2 000 ops/s of ingestion, 0.5 ms per op, and `activity::on_op` runs inside the
+ingest call. Two release benches in `tests/perf.rs` (`--ignored`) measure it with every recipient
+notified (`notify_channel: all`), so the queue runs and inserts for each:
+
+- `deep_thread_chain_32_budgets`: a shared space, 9 recipients, none with a `chat_exclude:` pref, a
+  message in a 32-deep thread and a flat control. **Meets the budget** since D3 r10.
+- `fanout_identity_cache_gap`: a DM (1 recipient) and a shared space whose 9 recipients each have a
+  `chat_exclude:` pref, at depth 32 and flat. **Fails today and is kept strict on purpose**; do not
+  loosen it.
+
+What the cost is made of:
+
+- The sync rule (`visibility::op_recipients`) walks the chain once per op (`visibility::Chains`).
+- Each recipient's chat policy is worked out once per op (`identity_load::chat_policy_after`, D3
+  r10; before, `queue` resolved every notified recipient a second time and walked the chain again).
+  In a shared space, an account without a `chat_exclude:` row on this chain is answered from the
+  walk, one space read and one `pref` range read, with no load and no resolve. That answer is exactly the full resolve's
+  (`fanout_agreement::the_chat_policy_shortcut_equals_the_full_resolve`).
+- A DM recipient, or one with a `chat_exclude:` row on the message's chain, still pays one cold
+  load and resolve. Until the D3 merge's review finding 4 the trigger was account-wide and
+  sticky (one row on any channel of any space, even a cleared one, put the account on the slow
+  path in every shared space it is in) and paid whether or not the recipient was notified (`on_op`
+  worked out the policy for every account whose level is not `none`, before knowing whether it
+  rang). Now: (a) outside a DM, `on_op` works out a policy only for an account it would notify
+  (there the policy can only take an account out; `Kept::Members` needs a DM space), and (b)
+  only a row on one of the walk's hops counts (stage 4 reads no other key there). Both are exact:
+  `fanout_agreement::judging_only_notified_recipients_queues_the_same` and
+  `the_chat_policy_shortcut_equals_the_full_resolve` (with exclusions on and off a chain). What
+  is left: DMs, and notified recipients who excluded someone on this very chain. A larger DM
+  shortcut (review finding 4c: well-formed lists, no own members on the root's list, no exclusion
+  on the chain → open) was not done.
+- Its cost is **per recipient × that account's identity data**: `identity_load::load` reads all
+  of its prefs, members, groups and states and every chat of every space it is in. On the
+  benches' tiny accounts that is about 0.05–0.15 ms. On §13's world (500 members, 400 chats) the
+  repo's own measurement (`tests/identity_cost.rs`, release, this machine) is load 2.1–2.2 ms and
+  **cold load + resolve 3.7–3.8 ms**: a DM message costs about 3.8 ms/op (≈7.5× the 0.5 ms
+  budget), and 9 such recipients about 34 ms/op (≈70×). So the bench's DM case passing says
+  nothing about a real DM.
+- The fan-out's per-recipient statements (`pref`, names, the notification insert) are cached
+  (D3 r10); uncached, they cost more than the policies.
+
+Numbers (release, owner's PC under normal desktop load, ms per op, 3 runs each):
+
+| Code | shared d32 | shared flat | DM d32 | DM flat | exclusions d32 | exclusions flat |
+| --- | --- | --- | --- | --- | --- | --- |
+| r9 (`4f8e2b95`), realistic bench | 3.446 / 3.099 / 3.240 | 1.001 / 1.125 / 1.014 | 0.537 / 0.602 / 0.498 | 0.206 / 0.183 / 0.166 | 4.596 / 4.686 / 4.481 | 1.240 / 1.155 / 1.301 |
+| policy once, shortcut (`584094b1`) | 0.542 / 0.534 / 0.513 | 0.403 / 0.460 / 0.406 | 0.207 / 0.219 / 0.223 | 0.116 / 0.113 / 0.106 | 1.572 / 1.670 / 1.544 | 0.604 / 0.578 / 0.610 |
+| + cached statements (D3 r10 final) | 0.398 / 0.382 / 0.480 | 0.253 / 0.250 / 0.266 | 0.153 / 0.166 / 0.171 | 0.060 / 0.066 / 0.050 | 1.409 / 1.736 / 1.423 | 0.425 / 0.421 / 0.380 |
+
+(Round 9's own bench notified nobody, so its 1.43–1.77 ms/op skipped the queue entirely.) The
+shared case's margin is thin (0.48 in one run): anything added per recipient on that path needs a
+bench run.
+
+**The gap:** about 3.7–3.8 ms per recipient that pays a cold resolve on §13's world, times the
+number of such recipients of one message (the bench's 1.4–1.7 ms/op with exclusions at depth 32 is
+its tiny accounts). Who pays: DM recipients, and notified recipients with an exclusion on the
+message's own chain. Bench at the D3 merge (release, 3 runs, ms/op at depth 32), before → after
+finding 4: exclusions off the chain 1.54–1.77 → 0.39–0.42; exclusions on the chain with nobody
+notified 1.30–1.85 → 0.26–0.32; exclusions on the chain, everyone notified, 1.46–1.90 → 1.62–1.67
+(unchanged, the gap); DM 0.17–0.22 → 0.17–0.21 (tiny account). It closes with `identity_cache` (IDENTITY.md §3.3) or the
+ACCESS.md tables. Any deploy containing D3 waits on it until the measured worst case meets SPEC §9
+or the owner accepts the numbers (PROGRESS.md board).
+
+## What D3 leaves for ACCESS.md (2026-11-23, D3 r10)
+
+`docs/ACCESS.md` does not exist yet. The identity resolver branch (D3, `t3/identity-core-resolver`)
+deliberately left these for it; each has a PROGRESS.md row under track I (I-D3a to I-D3e).
+
+- **Refusal parity (I-D3a).** A write naming a message hidden from its author and one naming an
+  unknown id are refused differently: `forbidden` "you don't have the view permission in this
+  channel" against an `unknown_parent` hold, and a repeat `message.send` on a hidden id against a
+  fresh id. The prober must already hold the id (80 random bits; its sources are quotes and
+  forwards, which already showed the content) and learns one bit: the message exists and is hidden
+  from it. Equal answers need ACCESS.md's one "may see" function on the stored channel.
+- **The "erased" existence hint (I-D3b).** `perms::target_erased` (the creating op is in the log:
+  `message.send`, `message.forward`, `post.create`; purge keeps the kind) has no scope filter, so a
+  guest of any space naming a purged id from another space learns "erased" rather than "no such
+  message". Before the purge, `foreign_space` already answered "that message is in another space"
+  for the same id, so the purge leaks nothing new. A scope filter is not a one-liner: a vote's
+  scope is `account:` while the poll's send is in `space:`.
+- **Held dependents (I-D3c, not ACCESS.md's but before it).** Only ops the server answers with
+  `unknown_parent` wait for a parent across batches (SYNC.md "A dependent across batches"). A
+  reaction (`perms.rs`, "no such message"), a new thread ("the thread's message isn't here yet",
+  but a permanent `forbidden`) or a pin (`need(None, "pin")`, "no such channel") on the device's
+  own slow-mode-held message is refused for good. The owner skips the presence check, so a thread
+  on its own held parent is accepted, and a reply in it is then told "The message this thread
+  belongs to was deleted" (`read_only` on `MissingParentMessage`) although the parent arrives
+  later — a second answer to "was this erased" next to `target_erased` (D-443). Smallest fix: one
+  `perms::missing_target`, and `read_only` answering `unknown_parent` for a missing parent that is
+  not `target_erased`; the device side already handles it through `ParentState`.
+- **The fan-out cost (I-D3d).** See "Notification fan-out: the identity_cache gap" above. The
+  ACCESS.md tables are one of the two ways to close it (the other is `identity_cache`).
+- **Copies of chain visibility (I-D3e).** (a) SQL `ancestry::visible_channel_sql` — batched digest
+  pages, REST reads and the notification delivery recheck; (b) Rust `ancestry::chain_admits` — sync
+  per op and fan-out, which share `visibility::op_recipients`; (c) `visibility::channel_accessible`
+  / `message_accessible` — related-write checks; (d) `search_view::CurrentView::channel_visible`;
+  (e) since the D3 merge, `search_view::CurrentView::kept_chat_visible` — integration's D-098
+  kept-chat check for REST reads (`messages`, `receipts`). Integration wrote (e) as a loop of its
+  own capped at 8 levels, which hid threads 8 to 32 deep from REST reads; the merge rewrote it over
+  one `ancestry::walk` (root's list only, malformed list on any hop closed, a missing parent
+  closed), sharing `kept_chat_rule` with (d).
+  `tests/fanout_agreement.rs` pins (a) against (b), whole and windowed. ACCESS.md slice 1 merges
+  them into one.

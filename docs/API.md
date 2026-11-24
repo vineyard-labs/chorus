@@ -421,6 +421,10 @@ since schema-15 servers reject the unknown field even if its value is null.
   `slow_mode` (or another retryable "later") for — its entity id or member id, or any string in its
   payload equal to that entity id — is acked the same way, with the same code and wait, and nothing
   is stored for either; the device sends both again with their own ids (SYNC §6.5).
+  A speaking write (`message.send`/`forward`/`edit`, `reaction.*`) into an archived or deleted
+  chat, a thread under one, a deleted space or a thread whose parent message was erased (DM and
+  shared spaces) is acked `chat_read_only` with what happened, e.g. "This channel was archived"
+  (D-271); it is not retried and shows in Sync issues.
   A pushed op the permissions refuse is acked `forbidden` with the reason
   (e.g. "you don't have the send permission in this channel"). An op naming a channel, message or
   member the server has not seen is refused the same way — the client keeps such an op behind the

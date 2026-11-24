@@ -15,8 +15,7 @@ use serde_json::{Value, json};
 
 use crate::api_data::{DataError, Principal};
 use crate::ingest;
-use crate::perms::can_sql;
-use crate::visibility::{message_account_sql, message_visible_sql, visible_message_sql};
+use crate::visibility::{PUBLIC_MESSAGE_SQL, history_sql, visible_channel_expr_sql, visible_message_sql};
 
 /// `authors` keeps their order (D-007, D-082: the first is the primary speaker): the message's
 /// authors by `position`, then authors found only in segments, in segment then position order;
@@ -106,18 +105,14 @@ fn in_space(conn: &Connection, p: &Principal, space: &str) -> Result<bool, DataE
     )?)
 }
 
-/// A channel the caller may read: in one of its spaces, not deleted, and not a thread under a
-/// message it can't see. `None` = 404.
+/// A channel the caller may read: in one of its spaces, not deleted, and whose entire thread
+/// ancestry is visible to the caller (`visibility::visible_channel_expr_sql`). `None` = 404.
 fn channel_space(conn: &Connection, p: &Principal, channel: &str) -> Result<Option<String>, DataError> {
     let sql = format!(
         "SELECT c.space_id FROM channel c WHERE c.id=?1 AND c.deleted_at IS NULL
            AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id=?2 AND sa.scope='space:'||c.space_id)
-           AND {view}
-           AND (c.kind IS NOT 'thread' OR c.parent_message_id IS NULL OR {parent_owner}=?2
-                OR ({parent_visible} AND ?3 = 0))",
-        view = can_sql("?2", "c.id", "view"),
-        parent_owner = message_account_sql("c.parent_message_id"),
-        parent_visible = message_visible_sql("?2", "c.parent_message_id"),
+           AND {visible}",
+        visible = visible_channel_expr_sql("?2", "c.id", Some("?3")),
     );
     Ok(conn.query_row(&sql, params![channel, p.account_id, !p.is_device()], |r| r.get(0)).optional()?)
 }
@@ -130,13 +125,9 @@ pub fn channels(conn: &Connection, p: &Principal, space: &str) -> Result<Option<
     }
     let sql = format!(
         "SELECT c.id, c.kind, c.category, c.name, c.topic, c.parent_message_id, c.archived_at, c.avatar_blob FROM channel c
-         WHERE c.space_id=?1 AND c.deleted_at IS NULL AND {view}
-           AND (c.kind IS NOT 'thread' OR c.parent_message_id IS NULL OR {parent_owner}=?2
-                OR ({parent_visible} AND ?3 = 0))
+         WHERE c.space_id=?1 AND c.deleted_at IS NULL AND {visible}
          ORDER BY c.kind = 'thread', c.sort_key, c.name, c.id",
-        view = can_sql("?2", "c.id", "view"),
-        parent_owner = message_account_sql("c.parent_message_id"),
-        parent_visible = message_visible_sql("?2", "c.parent_message_id"),
+        visible = visible_channel_expr_sql("?2", "c.id", Some("?3")),
     );
     let mut st = conn.prepare(&sql)?;
     let rows: Vec<(String, Value)> = st
@@ -174,6 +165,16 @@ pub struct Page {
     pub limit: Option<usize>,
 }
 
+/// Row-level visibility inside a channel already verified by [`channel_space`] (Hydrogen 6):
+/// avoids re-walking thread ancestry CTEs for every scanned message row in `page()`.
+fn readable_in_verified_channel() -> String {
+    format!(
+        "m.deleted_at IS NULL
+         AND (m.account_id=?2 OR ({PUBLIC_MESSAGE_SQL} AND {} AND ?3 = 0))",
+        history_sql("?2", "m")
+    )
+}
+
 fn page(
     conn: &Connection,
     p: &Principal,
@@ -182,7 +183,7 @@ fn page(
     newer_than: Option<(i64, &str)>,
     limit: i64,
 ) -> Result<Vec<Value>, DataError> {
-    let readable = readable();
+    let readable = readable_in_verified_channel();
     let (cmp, order) = if newer_than.is_some() {
         ("(m.occurred_at, m.id) > (?4, ?5)", "ASC")
     } else {
