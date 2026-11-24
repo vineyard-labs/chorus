@@ -224,7 +224,9 @@ fn recover_upload(
         // retried: it must never stop the server from starting or stall the sweep (D1 round 7
         // finding 5).
         Recovery::FinishRename => {
-            if let Err(e) = recover_renamed(
+            // a database error is not a refused rename: it propagates, so a corrupt or busy
+            // database is never mistaken for "try again next sweep" (round 3 finding 14)
+            recover_renamed(
                 conn,
                 cfg,
                 &probe.hash,
@@ -234,9 +236,7 @@ fn recover_upload(
                 probe.legacy,
                 None,
                 now,
-            ) {
-                tracing::warn!(blob = %probe.hash, error = %e.1, "recovery: the rename is refused for now; kept for the next sweep");
-            }
+            )?;
         }
         // A complete part is a finished upload waiting for its grant, whatever its stored state
         // says (round 6, Hydrogen finding 1): an expired upload with every byte on disk is finished
@@ -277,8 +277,15 @@ fn recover_upload(
                 probe.legacy,
                 now,
             );
-            if let Err(e) = settled {
-                tracing::warn!(blob = %probe.hash, error = %e.1, "recovery: the rename is refused for now; kept for the next sweep");
+            match settled {
+                // the filesystem refused it: the bytes and the row stay for the next sweep
+                Ok(FinishOutcome::RenameRefused) => tracing::warn!(
+                    blob = %probe.hash,
+                    "recovery: the rename is refused for now; kept for the next sweep"
+                ),
+                Ok(_) => {}
+                // a database error propagates (round 3 finding 14)
+                Err(e) => return Err(e),
             }
         }
         // Partly received, or nothing on disk: an abandoned upload. Its part goes, the row stops
@@ -1148,6 +1155,10 @@ enum FinishOutcome {
     PartMissing,
     /// The account or its `blob_upload` reservation disappeared (e.g. account purged, Astra #5).
     Gone,
+    /// The filesystem refused the rename (a read-only shard, a sharing violation): the bytes are
+    /// kept and the next sweep tries again. A SQLite error is NOT this - it is an `Err` that
+    /// propagates (round 3 finding 14).
+    RenameRefused,
 }
 
 fn live_upload_and_account(tx: &rusqlite::Transaction<'_>, hash: &str, account: &str) -> Result<bool, BlobError> {
@@ -1369,7 +1380,7 @@ fn finish_verified(
             return Ok(FinishOutcome::PartMissing);
         }
         tx.commit().map_err(internal)?;
-        return Err(internal(e));
+        return Ok(FinishOutcome::RenameRefused);
     }
 
     // Transaction 2 (IMMEDIATE): finalize grant via the shared post-rename promoter.
@@ -1616,6 +1627,7 @@ fn head_lookup_with_guard(
                             HeadStep::Answer(StatusCode::NOT_FOUND.into_response())
                         }
                         FinishOutcome::OverQuota => return Err(quota()),
+                        FinishOutcome::RenameRefused => return Err(internal("the stored file could not be renamed")),
                     },
                 );
             }
@@ -1695,6 +1707,7 @@ fn head_settle(
             Ok(StatusCode::NOT_FOUND.into_response())
         }
         FinishOutcome::OverQuota => Err(quota()),
+        FinishOutcome::RenameRefused => Err(internal("the stored file could not be renamed")),
     }
 }
 
@@ -1905,6 +1918,9 @@ fn claim_chunk_with_guard(
                         FinishOutcome::PartMissing | FinishOutcome::Gone => {
                             return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
                         }
+                        FinishOutcome::RenameRefused => {
+                            return Err(internal("the stored file could not be renamed"))
+                        }
                     },
                 );
             }
@@ -1971,6 +1987,20 @@ fn claim_chunk_with_guard(
         )
         .map_err(internal)?;
     } else {
+        // A parked `verified` row does not hold a slot or a reservation (D1 round 7 finding 6);
+        // rewriting it at byte 0 makes it a live upload again, so the slot and quota it will use
+        // must fit (round 3 finding 13).
+        let parked = matches!(probe.as_ref().map(UploadProbe::recovery), Some(Recovery::Verify { .. }));
+        if start == 0 && parked {
+            if !crate::accounts::fits_uploading(&tx, &s.cfg, &me.account_id, total, Some(hash))
+                .map_err(internal)?
+            {
+                return Err(quota());
+            }
+            if open_upload_count(&tx, &me.account_id)? >= MAX_OPEN_UPLOADS {
+                return Err(BlobError(StatusCode::TOO_MANY_REQUESTS, "too_many_uploads"));
+            }
+        }
         if start == 0 {
             // Restarting from byte 0 replaces the part file, so any prior pre-rename promotion
             // record of ours is no longer valid - and the destination it named is recorded or kept
@@ -2096,6 +2126,7 @@ fn settle_chunk(s: &AppState, hash: &str, total: u64, matches: bool, account: &s
             FinishOutcome::PartMissing | FinishOutcome::Gone => {
                 Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"))
             }
+            FinishOutcome::RenameRefused => Err(internal("the stored file could not be renamed")),
         };
     }
     match finish_verified(&conn, &s.cfg, &s.open_uploads, hash, account, total, &mime, &part, legacy, now_ms())? {
@@ -2105,6 +2136,7 @@ fn settle_chunk(s: &AppState, hash: &str, total: u64, matches: bool, account: &s
         FinishOutcome::PartMissing | FinishOutcome::Gone => {
             Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"))
         }
+        FinishOutcome::RenameRefused => Err(internal("the stored file could not be renamed")),
     }
 }
 
@@ -2493,6 +2525,43 @@ mod tests {
             }
         }
         Seeded { conn, cfg, _dir: dir, hash, dest }
+    }
+
+    /// Finding 14 (round 3): `recover_upload` caught every error as "the rename is refused for
+    /// now", which swallowed SQLite errors too. Only `FinishOutcome::RenameRefused` defers now.
+    #[test]
+    fn a_database_error_in_recovery_is_not_a_refused_rename() {
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-recov-db-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+        let bytes = vec![0x71u8; 64];
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let size = bytes.len() as i64;
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, &bytes).unwrap();
+        conn.execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+             VALUES (?1,'a',?2,'image/png',?2,0,'renamed')",
+            rusqlite::params![hash, size],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,'a',?2,'image/png',0)",
+            rusqlite::params![hash, size],
+        )
+        .unwrap();
+        let probe = probe_upload(&conn, &cfg, &hash, "a").unwrap().unwrap();
+        assert!(matches!(probe.recovery(), Recovery::FinishRename));
+        // the database stops answering the query the finish needs
+        conn.execute("DROP TABLE blob_upload", []).unwrap();
+        let open = std::sync::Mutex::new(std::collections::HashSet::new());
+        let result = recover_upload(&conn, &cfg, &open, &probe, 0);
+        assert!(result.is_err(), "a database error was swallowed as a refused rename");
     }
 
     /// A directory that removes itself when the test ends, pass or fail.
@@ -4158,6 +4227,50 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(header::AUTHORIZATION, "Bearer t".parse().unwrap());
         h
+    }
+
+    /// Finding 13 (round 3): a parked `verified` upload is excluded from the account's open-upload
+    /// slots and reservation. Restarting it at byte 0 makes it live again, so it must fit before its
+    /// state goes back to `receiving`.
+    #[test]
+    fn restarting_a_parked_upload_rechecks_the_slots_and_the_quota() {
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-parked-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(dir.0.clone()).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let s = shared_for_a(&cfg);
+        let hash = format!("{:064x}", 77u32);
+        let size: u64 = 1024;
+        {
+            let conn = s.db.write(crate::metrics::Class::Other);
+            for i in 0..MAX_OPEN_UPLOADS {
+                conn.execute(
+                    "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+                     VALUES (?1,'a',1,'image/png',0,0,'receiving')",
+                    [format!("{:064x}", 100 + i as u32)],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+                 VALUES (?1,'a',?2,'image/png',?2,0,'verified')",
+                rusqlite::params![hash, size as i64],
+            )
+            .unwrap();
+        }
+        let part = part_for(&sharded(&cfg.blob_dir(), &hash), "a");
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::fs::write(&part, vec![3u8; size as usize]).unwrap();
+        let err = match claim_chunk(&s, &hash, &alice_headers(), (0, size - 1, size)) {
+            Ok(_) => panic!("a parked upload took the seventeenth slot back without a check"),
+            Err(e) => e,
+        };
+        assert_eq!(err.0, StatusCode::TOO_MANY_REQUESTS, "the slot check was skipped");
+        // and with a slot free it restarts as before
+        s.db.write(crate::metrics::Class::Other)
+            .execute("DELETE FROM blob_upload WHERE state = 'receiving'", [])
+            .unwrap();
+        assert!(claim_chunk(&s, &hash, &alice_headers(), (0, size - 1, size)).is_ok());
     }
 
     /// A HEAD that arrives while a request is writing a first chunk must not heal, delete or rewind
