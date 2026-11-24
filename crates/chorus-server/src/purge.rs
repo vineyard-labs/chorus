@@ -263,6 +263,10 @@ impl Target {
 /// state and takes no lock at all.
 pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) -> anyhow::Result<Vec<String>> {
     check(conn, target)?;
+    // The scrub after the commit needs room for a whole second copy of the database: refusing
+    // here, before the transaction, is "refuses early" rather than a committed purge whose scrub
+    // then fails (D-462, round 3 finding 10).
+    check_scrub_space(cfg)?;
     // a migration would first copy the whole database into a snapshot nothing rotates away:
     // never one holding what this purge erases (D-458)
     anyhow::ensure!(
@@ -475,6 +479,50 @@ fn log_once(cfg: &Config, pending: &Pending) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The free space a scrub needs, or `None` when it fits: the VACUUM builds a whole new database
+/// beside the old one, so about twice its size must be free (D-462). [`purge::run`] asks this
+/// before it opens its transaction, and [`scrub`] asks again before it starts, so a purge refuses
+/// early instead of committing and then leaving its file work pending for want of space (round 3
+/// finding 10).
+fn check_scrub_space(cfg: &Config) -> anyhow::Result<()> {
+    let bytes = std::fs::metadata(cfg.db_path()).map(|m| m.len()).unwrap_or(0);
+    let need = bytes.saturating_mul(2);
+    let free = free_space_at(&cfg.server.data_dir);
+    if let Some(free) = free
+        && free < need
+    {
+        anyhow::bail!(
+            "not enough free disk space to scrub the database after the purge: about {} MB needed, {} MB free \
+             on the data directory's volume",
+            need / 1_048_576,
+            free / 1_048_576
+        );
+    }
+    Ok(())
+}
+
+/// The volume's free space, with a test's answer taking precedence so the early refusal can be
+/// exercised without filling a disk. Unarmed (the default) it is `disk::free_space`.
+fn free_space_at(dir: &std::path::Path) -> Option<u64> {
+    if let Some(over) = SCRUB_FREE_OVERRIDE.with(std::cell::Cell::get) {
+        return Some(over);
+    }
+    crate::disk::free_space(dir)
+}
+
+thread_local! {
+    /// [`free_space_at`]'s answer for this thread while a test arms it (round 3 finding 10).
+    static SCRUB_FREE_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Arm (or disarm with `None`) the free-space answer [`free_space_at`] returns on this thread. The
+/// hook is in every build, like [`crashes_after`], because `tests/purge_stores.rs` is an integration
+/// test; it does nothing unless a test on this thread arms it.
+#[doc(hidden)]
+pub fn scrub_free_overrides(free: Option<u64>) {
+    SCRUB_FREE_OVERRIDE.with(|f| f.set(free));
+}
+
 /// One scrub at a time in a process: `PRAGMA temp_store_directory` is global to every connection.
 static SCRUB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -491,18 +539,7 @@ pub fn scrub(cfg: &Config, conn: &Connection) -> anyhow::Result<bool> {
     // The VACUUM builds the new file in a temporary database: on disk, never in RAM (D-462), and
     // it needs about the database's own size free. Both were the OOM kill that left a purge
     // half-done and then stopped the server from starting (round 2 H3).
-    let bytes = std::fs::metadata(cfg.db_path()).map(|m| m.len()).unwrap_or(0);
-    let need = bytes.saturating_mul(2);
-    if let Some(free) = crate::disk::free_space(&cfg.server.data_dir)
-        && free < need
-    {
-        anyhow::bail!(
-            "not enough free disk space to scrub the database after the purge: about {} MB needed, {} MB free \
-             on the data directory's volume",
-            need / 1_048_576,
-            free / 1_048_576
-        );
-    }
+    check_scrub_space(cfg)?;
     let previous = conn.query_row("PRAGMA temp_store", [], |r| r.get::<_, i64>(0)).optional()?.unwrap_or(0);
     let previous_dir: String = conn
         .query_row("PRAGMA temp_store_directory", [], |r| r.get::<_, Option<String>>(0))
@@ -512,12 +549,16 @@ pub fn scrub(cfg: &Config, conn: &Connection) -> anyhow::Result<bool> {
     // SQLite's temp directory is one global: two scrubs in one process (tests run in parallel)
     // must not point each other at a directory that is about to go.
     let _one_at_a_time = SCRUB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    conn.execute_batch(&format!(
-        "PRAGMA temp_store = FILE;
-         PRAGMA temp_store_directory = '{}';",
-        cfg.server.data_dir.display().to_string().replace('\'', "''")
-    ))?;
     let result = (|| -> anyhow::Result<bool> {
+        conn.execute_batch("PRAGMA temp_store = FILE;")?;
+        // the directory is deprecated and process-global: refusing to set it (a path SQLite will
+        // not take) must not stop the VACUUM, which then uses the default temp location
+        if let Err(error) = conn.execute_batch(&format!(
+            "PRAGMA temp_store_directory = '{}';",
+            cfg.server.data_dir.display().to_string().replace('\'', "''")
+        )) {
+            tracing::warn!(error = %error, "could not point SQLite's temp directory at the data directory");
+        }
         // recorded for the test that the whole database is built on disk, never in RAM (D-462)
         SCRUB_TEMP_STORE.store(
             conn.query_row("PRAGMA temp_store", [], |r| r.get::<_, i64>(0)).unwrap_or(-1),
@@ -538,18 +579,20 @@ pub fn scrub(cfg: &Config, conn: &Connection) -> anyhow::Result<bool> {
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
     })();
-    // whatever happened, the connection goes back to the server's settings. The temp directory is
-    // process-global: putting it back is best effort (the previous value can name a directory that
-    // has gone since, and a data directory is the right place for the next scrub anyway).
-    let restore = format!(
-        "PRAGMA temp_store = {previous};
-         PRAGMA temp_store_directory = '{}';",
-        previous_dir.replace('\'', "''")
-    );
+    // Whatever happened, the connection goes back to the server's settings. `temp_store` is this
+    // connection's own and is restored on every path (a leaked FILE silently sends every later
+    // sort to disk); the deprecated process-global temp directory is best effort - the previous
+    // value can name a directory that has gone since (round 3 finding 10).
+    if let Err(error) = conn.execute_batch(&format!("PRAGMA temp_store = {previous};")) {
+        tracing::warn!(error = %error, "could not put SQLite's temp_store back after the scrub");
+    }
     if (previous_dir.is_empty() || std::path::Path::new(&previous_dir).is_dir())
-        && let Err(error) = conn.execute_batch(&restore)
+        && let Err(error) = conn.execute_batch(&format!(
+            "PRAGMA temp_store_directory = '{}';",
+            previous_dir.replace('\'', "''")
+        ))
     {
-        tracing::warn!(error = %error, "could not put SQLite's temp settings back after the scrub");
+        tracing::warn!(error = %error, "could not put SQLite's temp directory back after the scrub");
     }
     result
 }

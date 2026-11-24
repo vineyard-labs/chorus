@@ -1221,6 +1221,40 @@ fn a_finished_purge_of_another_account_does_not_mask_this_accounts_error() {
     assert!(!said.contains("it was purged before"), "{said}");
 }
 
+/// Finding 10 (round 3): the free-space check ran only inside `scrub`, after the purge had committed
+/// and deleted files. `purge::run` refuses before its transaction now, so nothing changed.
+#[test]
+fn a_purge_refuses_early_when_the_scrub_would_not_fit() {
+    let mut w = world();
+    purge::scrub_free_overrides(Some(1));
+    let err = purge::run(&w.cfg, &mut w.c, &purge::Target::Message(M.into()), "test").unwrap_err();
+    purge::scrub_free_overrides(None);
+    assert!(err.to_string().contains("not enough free disk space"), "{err}");
+    // the purge did not commit: the op still carries its text and there is no work pending
+    let payload: String = w.c.query_row("SELECT payload FROM op WHERE id = ?1", [&w.send_op.id], |r| r.get(0)).unwrap();
+    assert!(payload.contains("zqxmone"), "the purge committed before it checked the space: {payload}");
+    assert!(!purge::pending(&w.c).unwrap(), "it left work pending");
+}
+
+/// Finding 10 (round 3): `PRAGMA temp_store = FILE` was restored in the same batch as the deprecated
+/// temp directory, so a previous directory that has gone since skipped the restore and left every
+/// later sort (and the test's own connection) on disk.
+#[test]
+fn a_scrub_restores_temp_store_even_when_the_previous_directory_is_gone() {
+    let w = world();
+    let before: i64 = w.c.query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap();
+    // the value a connection may carry from a data directory that no longer exists: SQLite only
+    // accepts a writable directory, so point it at one and take it away
+    let gone = w.root.join("zqxtmp");
+    fs::create_dir_all(&gone).unwrap();
+    w.c.execute_batch(&format!("PRAGMA temp_store_directory = '{}'", gone.display().to_string().replace('\\', "/")))
+        .unwrap();
+    fs::remove_dir_all(&gone).unwrap();
+    purge::scrub(&w.cfg, &w.c).unwrap();
+    let after: i64 = w.c.query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap();
+    assert_eq!(after, before, "the scrub left temp_store = FILE on the connection");
+}
+
 // ─── finding 7: no snapshot of what a purge is asked to erase ────────────────────────────────
 #[test]
 fn the_purge_cli_never_snapshots_what_it_is_asked_to_erase() {
