@@ -1162,6 +1162,65 @@ fn an_op_purge_of_a_member_avatar_queues_and_deletes_the_unused_blob() {
     assert!(!file.exists(), "the purged avatar's file stays");
 }
 
+/// Finding 9 (round 3): the purge CLI used `BEGIN EXCLUSIVE` in WAL mode, which succeeds against
+/// an idle server (open connections, no write in flight): the server's own lock file answers it.
+#[test]
+fn an_idle_running_server_stops_the_purge_before_it_finishes_pending_work() {
+    let mut w = world();
+    purge::crashes_after(1);
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Account(A.into()), "cut short").unwrap_err();
+    assert!(purge::pending(&w.c).unwrap(), "an earlier purge left work to finish");
+    let toml = w.root.join("chorus.toml");
+    fs::write(&toml, format!("[server]\ndata_dir = '{}'\n", w.data().to_string_lossy().replace('\\', "/"))).unwrap();
+    // an idle server: it holds the lock and does nothing else, exactly what BEGIN EXCLUSIVE missed
+    let lock = chorus_server::server_lock::ServerLock::hold(&w.cfg).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_chorus-server"))
+        .arg("--config")
+        .arg(&toml)
+        .args(["purge", "--account", A, "--yes"])
+        .output()
+        .unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success(), "the purge ran against a live server: {said}");
+    assert!(said.contains("a server is running"), "{said}");
+    // and it did not finish the earlier purge's work under the server
+    assert!(purge::pending(&w.c).unwrap(), "the CLI finished a purge while a server was up: {said}");
+    let left = files_with(&w.data(), "zqxapart");
+    assert!(!left.is_empty(), "the earlier purge's files were finished under the server: {left:?}");
+    drop(lock);
+    // with --online the operator may go on
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_chorus-server"))
+        .arg("--config")
+        .arg(&toml)
+        .args(["purge", "--account", A, "--yes", "--online"])
+        .output()
+        .unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{said}");
+}
+
+/// Finding 9 (round 3): a mistyped or admin account id answered "it was purged before" whenever an
+/// unrelated purge's work was finished first, hiding the real error.
+#[test]
+fn a_finished_purge_of_another_account_does_not_mask_this_accounts_error() {
+    let mut w = world();
+    purge::crashes_after(1);
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Account(A.into()), "cut short").unwrap_err();
+    let toml = w.root.join("chorus.toml");
+    fs::write(&toml, format!("[server]\ndata_dir = '{}'\n", w.data().to_string_lossy().replace('\\', "/"))).unwrap();
+    let typo = "0192f8c2-0000-7000-8000-0000000000ff";
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_chorus-server"))
+        .arg("--config")
+        .arg(&toml)
+        .args(["purge", "--account", typo, "--yes", "--online"])
+        .output()
+        .unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success(), "a typo exited 0: {said}");
+    assert!(said.contains("no account"), "the typo's own error was masked: {said}");
+    assert!(!said.contains("it was purged before"), "{said}");
+}
+
 // ─── finding 7: no snapshot of what a purge is asked to erase ────────────────────────────────
 #[test]
 fn the_purge_cli_never_snapshots_what_it_is_asked_to_erase() {
@@ -1658,7 +1717,10 @@ fn every_file_the_server_writes_is_registered() {
     // something for the scratch location to hold again after the purge cleared it
     fs::write(w.data().join("export-work").join("export-00000000000000bb.sqlite"), b"x").unwrap();
     let len = db::MIGRATIONS.len();
+    // a database genuinely one entry behind: its version AND the name it says it ended with
+    // (round 3 finding 8: a rewound version with the latest name is another build's database)
     db::set_meta(&w.c, "schema_version", &(len - 1).to_string()).unwrap();
+    db::set_meta(&w.c, "last_migration", db::MIGRATIONS[len - 2].0).unwrap();
     drop(chorus_server::open_and_migrate(&w.cfg).unwrap());
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         for e in fs::read_dir(dir).into_iter().flatten().flatten() {

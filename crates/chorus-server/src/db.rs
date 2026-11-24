@@ -117,7 +117,7 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
     if from > 0
         && let Some(recorded) = meta(conn, "last_migration")?
         && !recorded.is_empty()
-        && !MIGRATIONS.iter().any(|(name, _)| *name == recorded)
+        && MIGRATIONS[from - 1].0 != recorded
     {
         anyhow::bail!(
             "this database was migrated by a different build (its last migration is {recorded}, which this \
@@ -294,6 +294,23 @@ mod tests {
         assert_eq!(migrate(&mut c).unwrap(), 1);
         assert_eq!(schema_version(&c).unwrap(), len);
         assert_eq!(meta(&c, "last_migration").unwrap().as_deref(), Some(MIGRATIONS[len - 1].0));
+    }
+
+    /// D1 round 8 (finding 8): the recorded name must be the entry at `schema_version - 1`, not
+    /// merely one this binary knows. A round-6 database reported 33 entries with the 0038 name, and
+    /// the old `any(...)` check accepted it while silently skipping two migrations.
+    #[test]
+    fn a_database_whose_recorded_name_is_not_its_version_is_refused() {
+        let mut c = open_memory().unwrap();
+        migrate(&mut c).unwrap();
+        let len = MIGRATIONS.len();
+        assert!(len >= 2, "the test needs at least two migrations");
+        // a name this binary knows, one entry later than the version it reports
+        set_meta(&c, "last_migration", MIGRATIONS[len - 1].0).unwrap();
+        set_meta(&c, "schema_version", &(len - 2).to_string()).unwrap();
+        let error = migrate(&mut c).unwrap_err().to_string();
+        assert!(error.contains("different build"), "{error}");
+        assert_eq!(schema_version(&c).unwrap(), len - 2, "nothing was run against it");
     }
 
     #[test]

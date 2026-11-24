@@ -208,40 +208,45 @@ fn main() -> anyhow::Result<()> {
     let mut cfg = if cli.dev { Config::dev() } else { Config::load(Some(&cli.config))? };
     match cmd {
         // Chorus Home's settings page restarts the server with the new file (home.rs)
-        Cmd::Serve => loop {
-            let conn = chorus_server::open_and_migrate(&cfg)?;
-            if cli.dev && conn.query_row("SELECT count(*) = 0 FROM account", [], |r| r.get::<_, bool>(0))? {
-                let code = chorus_server::auth::create_invite(
-                    &conn,
-                    chorus_server::auth::InviteKind::System,
-                    None,
-                    "dev",
-                    7 * 86_400_000,
-                    10,
-                    chorus_server::now_ms(),
-                )?;
-                println!("dev invite: {}/i/{code}", cfg.server.public_url.trim_end_matches('/'));
+        Cmd::Serve => {
+            // one server per data directory, and a lock the purge CLI can ask: a WAL-mode
+            // `BEGIN EXCLUSIVE` cannot tell an idle server from a stopped one (round 3 finding 9)
+            let _server_lock = chorus_server::server_lock::ServerLock::hold(&cfg)?;
+            loop {
+                let conn = chorus_server::open_and_migrate(&cfg)?;
+                if cli.dev && conn.query_row("SELECT count(*) = 0 FROM account", [], |r| r.get::<_, bool>(0))? {
+                    let code = chorus_server::auth::create_invite(
+                        &conn,
+                        chorus_server::auth::InviteKind::System,
+                        None,
+                        "dev",
+                        7 * 86_400_000,
+                        10,
+                        chorus_server::now_ms(),
+                    )?;
+                    println!("dev invite: {}/i/{code}", cfg.server.public_url.trim_end_matches('/'));
+                }
+                let fixed = chorus_server::auth::backfill_self_members(&conn, chorus_server::now_ms())?;
+                if fixed > 0 {
+                    tracing::info!(accounts = fixed, "gave person accounts their self member (D-003)");
+                }
+                let told = chorus_server::handles::backfill_account_handles(&conn, chorus_server::now_ms())?;
+                if told > 0 {
+                    tracing::info!(accounts = told, "wrote account handles into the op log (D-126)");
+                }
+                let made = chorus_server::handover::backfill(&conn, chorus_server::now_ms())?;
+                if made > 0 {
+                    tracing::info!(channels = made, "made Handover and Notes channels (D-132)");
+                }
+                let state = chorus_server::app::Shared::new(conn, cfg.clone())?;
+                // a fresh runtime each time: dropping it ends the last run's background tasks
+                cfg.server.runtime()?.block_on(chorus_server::app::serve(state))?;
+                if !chorus_server::home::take_restart() {
+                    break;
+                }
+                cfg = Config::load(Some(&cli.config))?;
             }
-            let fixed = chorus_server::auth::backfill_self_members(&conn, chorus_server::now_ms())?;
-            if fixed > 0 {
-                tracing::info!(accounts = fixed, "gave person accounts their self member (D-003)");
-            }
-            let told = chorus_server::handles::backfill_account_handles(&conn, chorus_server::now_ms())?;
-            if told > 0 {
-                tracing::info!(accounts = told, "wrote account handles into the op log (D-126)");
-            }
-            let made = chorus_server::handover::backfill(&conn, chorus_server::now_ms())?;
-            if made > 0 {
-                tracing::info!(channels = made, "made Handover and Notes channels (D-132)");
-            }
-            let state = chorus_server::app::Shared::new(conn, cfg.clone())?;
-            // a fresh runtime each time: dropping it ends the last run's background tasks
-            cfg.server.runtime()?.block_on(chorus_server::app::serve(state))?;
-            if !chorus_server::home::take_restart() {
-                break;
-            }
-            cfg = Config::load(Some(&cli.config))?;
-        },
+        }
         Cmd::Install { no_browser } => home_install(no_browser)?,
         Cmd::Uninstall { delete_data } => home_uninstall(delete_data)?,
         Cmd::Service => home_service(cli.config)?,
@@ -429,9 +434,20 @@ fn main() -> anyhow::Result<()> {
                 db::pending_migrations(&conn)? == 0,
                 "the database needs migrating first: start the server once (it backs up and migrates), then purge"
             );
+            // A running server holds `.server.lock` for its whole run: ask it before anything is
+            // finished or written, so an idle server is never missed (a WAL-mode BEGIN EXCLUSIVE
+            // succeeds against it) and an earlier purge's work is not run under it (round 3
+            // finding 9). `--online` is the operator saying they know.
+            if !online && chorus_server::server_lock::held(&cfg)? {
+                anyhow::bail!(
+                    "a server is running on this data directory (it holds {}). A purge while it runs stops \
+                     every server write for about a minute per GB; stop the service first, or pass --online \
+                     to go on anyway",
+                    cfg.server.data_dir.join(chorus_server::server_lock::FILE).display()
+                );
+            }
             // A purge an earlier run could not finish is finished here first, whatever this
-            // command then finds to purge (D-462). It is also why a target that is already gone
-            // reports the earlier purge as done instead of "no account".
+            // command then finds to purge (D-462).
             let finished = purge::finish_pending(&cfg, &conn)?;
             if let Some(p) = &finished {
                 println!(
@@ -441,7 +457,10 @@ fn main() -> anyhow::Result<()> {
                 );
             }
             if let Err(error) = purge::check(&conn, &target) {
-                if finished.is_some() && matches!(target, Target::Account(_)) {
+                // "purged before" only when it was THIS account that the finished purge erased: an
+                // untouched admin id or a typo must still report its own error (round 3 finding 9)
+                if matches!(target, Target::Account(a) if finished.as_ref().and_then(|p| p.account.as_deref()) == Some(a.as_str()))
+                {
                     println!("nothing left to purge for {asked}: it was purged before");
                     return Ok(());
                 }

@@ -658,6 +658,9 @@ fn purge_log(cfg: &Config) -> PathBuf {
 fn upload_lock(cfg: &Config) -> PathBuf {
     cfg.server.data_dir.join(crate::blobs::UploadPurgeGuard::FILE)
 }
+fn server_lock(cfg: &Config) -> PathBuf {
+    cfg.server.data_dir.join(crate::server_lock::FILE)
+}
 fn tls(cfg: &Config) -> PathBuf {
     cfg.server.data_dir.join("tls")
 }
@@ -720,6 +723,13 @@ pub const FILES: &[Location] = &[
         path: Some(upload_lock),
         shape: Shape::File(&[]),
         erase: FileErase::NoContent("an empty cross-process lock; uploads share it, an account purge holds it"),
+        backup: InBackup::No("made again on start"),
+    },
+    Location {
+        name: "server lock",
+        path: Some(server_lock),
+        shape: Shape::File(&[]),
+        erase: FileErase::NoContent("an empty advisory lock: the running server holds it, the purge CLI asks it"),
         backup: InBackup::No("made again on start"),
     },
     Location {

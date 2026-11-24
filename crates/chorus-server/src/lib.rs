@@ -116,4 +116,5 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 }
 
 pub mod search_view;
+pub mod server_lock;
 pub mod space_fronts;
