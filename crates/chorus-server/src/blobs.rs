@@ -401,20 +401,20 @@ pub(crate) fn destination_may_go(
     if live && conn.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get::<_, bool>(0))? {
         return Ok(false);
     }
-    if going.is_empty() {
-        return Ok(true);
-    }
-    // `?1` is the hash; every going account is one more parameter, used in each clause
+    // `?1` is the hash; every going account is one more parameter, used in each clause. With no
+    // going account nothing is erased, so nothing narrows the claim set: ANY live claim keeps the
+    // file (an empty `going` used to mean "delete regardless", losing a survivor's bytes).
     let marks: Vec<String> = (0..going.len()).map(|i| format!("?{}", i + 2)).collect();
     let list = marks.join(",");
+    let not_in = if going.is_empty() { "IS NOT NULL".to_string() } else { format!("NOT IN ({list})") };
     let claimed: bool = conn.query_row(
         &format!(
-            "SELECT EXISTS (SELECT 1 FROM blob b WHERE b.hash = ?1 AND b.uploaded_by NOT IN ({list})
+            "SELECT EXISTS (SELECT 1 FROM blob b WHERE b.hash = ?1 AND b.uploaded_by {not_in}
                               AND EXISTS (SELECT 1 FROM account a WHERE a.id = b.uploaded_by))
-                 OR EXISTS (SELECT 1 FROM blob_holder h WHERE h.hash = ?1 AND h.account_id NOT IN ({list})
+                 OR EXISTS (SELECT 1 FROM blob_holder h WHERE h.hash = ?1 AND h.account_id {not_in}
                               AND h.is_complete AND EXISTS (SELECT 1 FROM account a WHERE a.id = h.account_id))
-                 OR EXISTS (SELECT 1 FROM blob_upload u WHERE u.hash = ?1 AND u.account_id NOT IN ({list}))
-                 OR EXISTS (SELECT 1 FROM blob_promotion p WHERE p.hash = ?1 AND p.account_id NOT IN ({list}))"
+                 OR EXISTS (SELECT 1 FROM blob_upload u WHERE u.hash = ?1 AND u.account_id {not_in})
+                 OR EXISTS (SELECT 1 FROM blob_promotion p WHERE p.hash = ?1 AND p.account_id {not_in})"
         ),
         rusqlite::params_from_iter(
             std::iter::once(&hash as &dyn rusqlite::ToSql).chain(going.iter().map(|a| a as &dyn rusqlite::ToSql)),
@@ -1017,12 +1017,20 @@ fn sweep_cleanup(
             if open.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(h, _)| h == &hash) {
                 continue;
             }
-            if !destination_may_go(conn, &hash, std::slice::from_ref(&account), None)? {
-                // a stored file a live op names, or an account that still claims it: own it again.
-                // The record stays for the next pass if the live blob row is gone by then.
-                let has_blob: bool =
-                    conn.query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [&hash], |r| r.get(0))?;
-                if has_blob {
+            // A cleanup record is historical, not an account being erased (round 3 finding 3): any
+            // live claim - this account's own included - keeps the destination, and a live `blob`
+            // or promotion that owns it makes this record stale.
+            if !destination_may_go(conn, &hash, &[], None)? {
+                // a stored file a live op names, or an account that still claims it: own it again
+                // unless a live `blob` or `blob_promotion` already does; the record stays for the
+                // next pass if only an upload or holder claims it.
+                let owned: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)
+                        OR EXISTS(SELECT 1 FROM blob_promotion WHERE hash = ?1)",
+                    [&hash],
+                    |r| r.get(0),
+                )?;
+                if owned {
                     forget()?;
                 }
                 continue;
@@ -2327,6 +2335,77 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// Finding 3 (round 3): "no account is being erased" is not "delete regardless". A live claim
+    /// in any of the four blob tables keeps the file; an empty `going` used to return `Ok(true)`.
+    #[test]
+    fn destination_may_go_with_empty_going_keeps_any_live_claim() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('b','person','b',0)", []).unwrap();
+        let held = format!("{:064x}", 5u8);
+        conn.execute(
+            "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+             VALUES (?1,1,'image/png',0,'b',1,1)",
+            [&held],
+        )
+        .unwrap();
+        assert!(!destination_may_go(&conn, &held, &[], None).unwrap(), "an empty going set deleted a live file");
+        // the same answer for a holder, an upload in progress and a rename attribution
+        let holder = format!("{:064x}", 6u8);
+        conn.execute(
+            "INSERT INTO blob_holder(hash,account_id,received,matches,is_complete) VALUES (?1,'b',1,1,1)",
+            [&holder],
+        )
+        .unwrap();
+        assert!(!destination_may_go(&conn, &holder, &[], None).unwrap());
+        let uploading = format!("{:064x}", 7u8);
+        conn.execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+             VALUES (?1,'b',1,'image/png',1,0,'receiving')",
+            [&uploading],
+        )
+        .unwrap();
+        assert!(!destination_may_go(&conn, &uploading, &[], None).unwrap());
+        let promoting = format!("{:064x}", 8u8);
+        conn.execute("INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,'b',1,'image/png',0)", [&promoting])
+            .unwrap();
+        assert!(!destination_may_go(&conn, &promoting, &[], None).unwrap());
+        // and a destination nothing claims may still go
+        assert!(destination_may_go(&conn, &format!("{:064x}", 9u8), &[], None).unwrap());
+    }
+
+    /// Finding 3 (round 3): `sweep_cleanup` passed the cleanup record's account as `going`, so a
+    /// destination the same account had re-promoted was unlinked under its live promotion.
+    #[test]
+    fn sweep_cleanup_keeps_a_destination_re_promoted_by_the_same_account() {
+        let _sweep = sweep_lock();
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-sweep-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let hash = format!("{:064x}", 7u8);
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, b"verified bytes").unwrap();
+        conn.execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+             VALUES (?1,'a',14,'image/png',14,0,'renamed')",
+            [&hash],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,'a',14,'image/png',0)", [&hash])
+            .unwrap();
+        conn.execute("INSERT INTO blob_cleanup(hash,account_id,name,at) VALUES (?1,'a',?1,0)", [&hash]).unwrap();
+        let open = std::sync::Mutex::new(std::collections::HashSet::new());
+        sweep_cleanup(&conn, &cfg, &open, 100).unwrap();
+        assert!(dest.exists(), "the sweep deleted a destination the same account's promotion still owns");
+        let left: i64 = conn.query_row("SELECT count(*) FROM blob_cleanup", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "the stale destination cleanup record stays");
     }
 
     /// D-167 finding 4: an upload that was started and abandoned is dropped (its row and its
