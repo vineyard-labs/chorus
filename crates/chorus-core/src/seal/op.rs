@@ -223,7 +223,9 @@ fn open_classified(
         };
         match envelope::parse_bounded(&plain, envelope::MAX_DEPTH) {
             Ok(value) => opened.push((path, value)),
-            Err(_) => failures.push((path, "open_failed")),
+            // the opener's own refusal code (`bad_input`), as `api::seal_open` and the page's and
+            // worker's openers answer: one code for "the plaintext is no JSON value" (laneB F8, Neon 7)
+            Err(e) => failures.push((path, e.code())),
         }
     }
     // §3.1: a plain value must not look sealed; the server refuses such an op as a new write

@@ -125,8 +125,11 @@ impl Envelope {
         Ok(Envelope { nonce, ct, sealer })
     }
 
+    /// The text form core reads everywhere: the F7 vectors pin these codes across Rust, Android and
+    /// the page, so a text `serde_json` refuses is `bad_input` here too — the same answer
+    /// `api::seal_envelope_check` gives by calling this function (laneB F8, Neon 7).
     pub fn from_json(s: &str) -> Result<Envelope> {
-        let v: Value = serde_json::from_str(s).map_err(|e| bad(&format!("not JSON: {e}")))?;
+        let v: Value = serde_json::from_str(s).map_err(|e| Error::BadInput(format!("not JSON: {e}")))?;
         Envelope::from_value(&v)
     }
 
@@ -465,5 +468,33 @@ mod tests {
         // and the nested integers every platform reproduces still pass
         assert_eq!(canonical_value(&json!({"a": [1, -2, null]})).unwrap(), r#"{"a":[1,-2,null]}"#);
         assert!(canonical_value(&json!({"a": [9_007_199_254_740_991u64]})).is_ok());
+    }
+
+    /// `Envelope::from_json` is the one text reader (D-443), so it answers what `seal_envelope_check`
+    /// answers on every F7 text: `bad_input` for a text `serde_json` cannot parse (a lone surrogate,
+    /// a number past a double, 128 containers where its limit is 127), never `bad_envelope` for some
+    /// and `bad_input` for others (laneB F8, Neon 7).
+    #[cfg(feature = "seal")]
+    #[test]
+    fn from_json_answers_what_seal_envelope_check_answers_on_the_f7_texts() {
+        let texts = [
+            // a lone surrogate in the first of two `n` members
+            r#"{"$s":1,"c":"AAAAAAAAAAAAAAAAAAAAAA","k":"AQIDBAUGBwgJCgsMDQ4PEA","n":"\ud800AAAAAAAAAAAAAAA","n":"AAAAAAAAAAAAAAAA"}"#,
+            // a version number past the largest double
+            r#"{"$s":1e400,"c":"AAAAAAAAAAAAAAAAAAAAAA","k":"AQIDBAUGBwgJCgsMDQ4PEA","n":"AAAAAAAAAAAAAAAA"}"#,
+            // 127 containers around an unknown member: serde's limit accepts them, `$s` is newer
+            &format!("{{\"$s\":2,\"x\":{}}}", canonical(&nest(126))),
+            // 128 containers: one past serde's limit, so the text is refused before `$s`
+            &format!("{{\"$s\":2,\"x\":{}}}", canonical(&nest(127))),
+        ];
+        for text in texts {
+            let mine = Envelope::from_json(text).err().map(|e| e.code());
+            let api = crate::api::seal_envelope_check(text).err();
+            assert_eq!(mine, api.as_deref(), "{text}");
+        }
+        // and a text both readers accept is accepted by both
+        let ok = k_env().to_json();
+        assert!(Envelope::from_json(&ok).is_ok());
+        assert!(crate::api::seal_envelope_check(&ok).is_ok());
     }
 }

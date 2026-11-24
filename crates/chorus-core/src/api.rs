@@ -1121,8 +1121,9 @@ pub fn seal_ad(input_json: &str) -> Result<String, String> {
 /// Parse an envelope (§3.1) and report its form, key ids and nonce: `{"form":"k","kids":[…],
 /// "nonce":b64,"ct_len":n}` or `{"form":"w","kids":[…]}` in list order.
 pub fn seal_envelope_check(envelope_json: &str) -> Result<String, String> {
-    let v: Value = serde_json::from_str(envelope_json).map_err(|_| bad_input())?;
-    let e = envelope::Envelope::from_value(&v).map_err(code_err)?;
+    // one text reader (D-443): `Envelope::from_json` parses the text and judges the value, so this
+    // endpoint cannot answer a code its reader would not (laneB F8, Neon 7)
+    let e = envelope::Envelope::from_json(envelope_json).map_err(code_err)?;
     match &e.sealer {
         envelope::Sealer::Key(k) => Ok(js(&serde_json::json!({
             "form": "k",
