@@ -389,4 +389,23 @@ describe('a lone surrogate anywhere in an envelope is bad_input, as core refuses
     expect(workerW.reads()).toBe(1);
     expect(workerPair.reads()).toBe(1);
   });
+
+  it('rejects a sparse array in w or a wrap pair in O(own keys), never iterating holes', () => {
+    const sparse = new Array(100_000_000);
+    const sparseNested = [new Array(100_000_000)];
+    const sparseSurrogate: unknown[] = [];
+    sparseSurrogate[100_000_000] = [lone, 'A'];
+    const beforeHoleObjectSurrogate: unknown[] = [{ x: lone }];
+    beforeHoleObjectSurrogate.length = 100_000_000;
+
+    const started = performance.now();
+    for (const run of [parseEnvelope, swParseEnvelope]) {
+      expect(refusal(() => run({ $s: 1, c: CT, n: NONCE, w: sparse }))).toBe('bad_envelope');
+      expect(refusal(() => run({ $s: 2, w: sparse }))).toBe('newer_version');
+      expect(refusal(() => run({ $s: 1, c: CT, n: NONCE, w: sparseNested }))).toBe('bad_envelope');
+      expect(refusal(() => run({ $s: 1, c: CT, n: NONCE, w: sparseSurrogate }))).toBe('bad_input');
+      expect(refusal(() => run({ $s: 1, c: CT, n: NONCE, w: beforeHoleObjectSurrogate }))).toBe('bad_input');
+    }
+    expect(performance.now() - started).toBeLessThan(100);
+  });
 });
