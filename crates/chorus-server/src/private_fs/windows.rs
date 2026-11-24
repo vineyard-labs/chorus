@@ -4,7 +4,9 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use windows_permissions::constants::{AccessRights, AceFlags, AceType, SeObjectType, SecurityInformation};
-use windows_permissions::wrappers::{GetNamedSecurityInfo, GetSecurityInfo, SetNamedSecurityInfo};
+use windows_permissions::wrappers::{
+    ConvertSecurityDescriptorToStringSecurityDescriptor, GetSecurityInfo, SetSecurityInfo,
+};
 use windows_permissions::{LocalBox, SecurityDescriptor, Sid};
 use winsafe::{HACCESSTOKEN, HFILE, SECURITY_ATTRIBUTES, TokenInfo, co, guard::CloseHandleGuard};
 
@@ -68,20 +70,32 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     with_private_acl(path, "OICI", |path, attributes| winsafe::CreateDirectory(path, Some(attributes)))
 }
 
-/// Make an existing plain directory owner-only when an account other than the current user,
-/// SYSTEM or Administrators can read it: a protected DACL with one inheritable full-control entry
-/// for the current user. Windows propagates the inherited entries to what is already inside.
+/// Make an existing plain directory owner-only when its DACL is absent, unprotected, or contains
+/// any non-deny ACE for an account other than the current user, SYSTEM, or Administrators: a
+/// protected DACL with one inheritable full-control entry for the current user. Windows propagates
+/// the inherited entries to what is already inside.
 pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.is_dir() || metadata.file_attributes() & 0x0400 != 0 {
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const DIRECTORY_NO_FOLLOW: u32 = 0x0220_0000; // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    const SHARE_READ_WRITE: u32 = 0x0000_0003; // No FILE_SHARE_DELETE.
+
+    let mut handle = OpenOptions::new()
+        .access_mode(READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)
+        .share_mode(SHARE_READ_WRITE)
+        .custom_flags(DIRECTORY_NO_FOLLOW)
+        .open(path)?;
+    if !handle.metadata()?.file_type().is_dir() {
         return Err(io::Error::other("not a plain directory"));
     }
-    if !readable_by_others(path)? {
+    let user = user_sid()?;
+    if !needs_tightening(&handle, &user)? {
         return Ok(());
     }
-    let private: LocalBox<SecurityDescriptor> = format!("D:P(A;OICI;FA;;;{})", user_sid()?).parse()?;
-    SetNamedSecurityInfo(
-        path.as_os_str(),
+    let private: LocalBox<SecurityDescriptor> = format!("D:P(A;OICI;FA;;;{user})").parse()?;
+    SetSecurityInfo(
+        &mut handle,
         SeObjectType::SE_FILE_OBJECT,
         SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
         None,
@@ -91,14 +105,21 @@ pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
     )
 }
 
-fn readable_by_others(path: &Path) -> io::Result<bool> {
-    let security = GetNamedSecurityInfo(path.as_os_str(), SeObjectType::SE_FILE_OBJECT, SecurityInformation::Dacl)?;
+fn needs_tightening(handle: &File, current_sid: &str) -> io::Result<bool> {
+    let security = GetSecurityInfo(handle, SeObjectType::SE_FILE_OBJECT, SecurityInformation::Dacl)?;
     // A missing DACL grants everyone everything.
     let Some(dacl) = security.dacl() else { return Ok(true) };
-    let current: LocalBox<Sid> = user_sid()?.parse()?;
+    // Without SE_DACL_PROTECTED, changes to an ancestor's ACL propagate down into this directory.
+    let sddl = ConvertSecurityDescriptorToStringSecurityDescriptor(&security, SecurityInformation::Dacl)?;
+    let sddl = sddl.to_string_lossy();
+    let protected =
+        sddl.strip_prefix("D:").and_then(|rest| rest.split('(').next()).is_some_and(|flags| flags.contains('P'));
+    if !protected {
+        return Ok(true);
+    }
+    let current: LocalBox<Sid> = current_sid.parse()?;
     let system: LocalBox<Sid> = "SY".parse()?;
     let admins: LocalBox<Sid> = "BA".parse()?;
-    let reads = AccessRights::Bit0 | AccessRights::GenericRead | AccessRights::GenericAll;
     for index in 0..dacl.len() {
         let ace = dacl.get_ace(index).ok_or_else(|| io::Error::other("an ACL entry could not be read"))?;
         let deny = matches!(
@@ -110,11 +131,40 @@ fn readable_by_others(path: &Path) -> io::Result<bool> {
         );
         let trusted =
             [current.as_ref(), system.as_ref(), admins.as_ref()].into_iter().any(|known| ace.sid() == Some(known));
-        if !deny && !trusted && !ace.flags().contains(AceFlags::InheritOnly) && ace.mask().intersects(reads) {
+        if !deny && !trusted {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
+    let (canonical, guard) = with_private_acl(path, "", |path, attributes| {
+        let (file, _) = HFILE::CreateFile(
+            path,
+            co::GENERIC::READ | co::GENERIC::WRITE,
+            Some(co::FILE_SHARE::READ | co::FILE_SHARE::WRITE),
+            Some(attributes),
+            co::DISPOSITION::CREATE_NEW,
+            co::FILE_ATTRIBUTE::NORMAL,
+            None,
+            None,
+            None,
+        )?;
+        Ok((path.to_string(), file))
+    })?;
+    // Reopen as `std::fs::File` while `guard` pins the entry (no FILE_SHARE_DELETE) so callers
+    // receive a standard handle and the file already carries a protected owner-only DACL from
+    // creation.
+    let opened = OpenOptions::new().read(true).write(true).custom_flags(0x0020_0000).open(&canonical);
+    drop(guard);
+    match opened {
+        Ok(file) => Ok(file),
+        Err(error) => {
+            let _ = std::fs::remove_file(&canonical);
+            Err(error)
+        }
+    }
 }
 
 fn create_identity(path: &Path) -> io::Result<CloseHandleGuard<HFILE>> {
@@ -218,17 +268,12 @@ fn check_parent_acl(parent: &File) -> io::Result<()> {
 pub(crate) mod tests {
     use super::*;
     use windows_permissions::Trustee;
+    use windows_permissions::wrappers::{GetNamedSecurityInfo, SetNamedSecurityInfo};
 
-    pub(crate) fn shared_parent() -> super::super::Tree {
-        let root =
-            std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let parent = root.join(format!("private-acl-{:016x}", rand::random::<u64>()));
-        std::fs::create_dir(&parent).unwrap();
-        let acl = format!("D:P(A;OICI;FA;;;{})(A;OICI;FR;;;AU)", user_sid().unwrap())
-            .parse::<LocalBox<SecurityDescriptor>>()
-            .unwrap();
+    pub(crate) fn set_dacl(path: &Path, sddl: &str) {
+        let acl = sddl.parse::<LocalBox<SecurityDescriptor>>().unwrap();
         SetNamedSecurityInfo(
-            parent.as_os_str(),
+            path.as_os_str(),
             SeObjectType::SE_FILE_OBJECT,
             SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
             None,
@@ -237,6 +282,18 @@ pub(crate) mod tests {
             None,
         )
         .unwrap();
+    }
+
+    pub(crate) fn current_user_sid() -> String {
+        user_sid().unwrap()
+    }
+
+    pub(crate) fn shared_parent() -> super::super::Tree {
+        let root =
+            std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let parent = root.join(format!("private-acl-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&parent).unwrap();
+        set_dacl(&parent, &format!("D:P(A;OICI;FA;;;{})(A;OICI;FR;;;AU)", user_sid().unwrap()));
         super::super::Tree(parent)
     }
 
@@ -296,5 +353,60 @@ pub(crate) mod tests {
         winsafe::MoveFileEx(tree.to_str().unwrap(), destination.to_str(), co::MOVEFILE::default()).unwrap();
         assert!(!readable_by_authenticated_users(&destination));
         assert!(!readable_by_authenticated_users(&destination.join("snapshot/db")));
+    }
+
+    #[test]
+    fn create_private_file_sets_private_acl_even_under_readable_parent() {
+        let parent = shared_parent();
+        assert!(readable_by_authenticated_users(&parent.0));
+        let path = parent.0.join("private.db");
+        let _file = super::super::create_private_file(&path).unwrap();
+        assert!(!readable_by_authenticated_users(&path));
+    }
+
+    #[test]
+    fn ensure_private_dir_tightens_non_read_unprotected_and_inherit_only_acls_and_refuses_junctions() {
+        let parent = shared_parent();
+        let user = current_user_sid();
+
+        // Unprotected DACL inheriting from `shared_parent` must gain SE_DACL_PROTECTED and drop AU.
+        let unprotected = parent.0.join("unprotected");
+        std::fs::create_dir(&unprotected).unwrap();
+        assert!(readable_by_authenticated_users(&unprotected));
+        ensure_private_dir(&unprotected).unwrap();
+        assert!(!readable_by_authenticated_users(&unprotected));
+
+        // Non-read ACEs (WRITE_DAC / FILE_ADD_FILE) for an untrusted SID must be tightened too.
+        for sddl in [
+            format!("D:P(A;OICI;FA;;;{user})(A;;WD;;;AU)"),
+            format!("D:P(A;OICI;FA;;;{user})(A;;0x2;;;AU)"),
+            format!("D:P(A;OICI;FA;;;{user})(A;OIIO;FR;;;AU)"),
+        ] {
+            let dir = parent.0.join("dir");
+            std::fs::create_dir_all(&dir).unwrap();
+            set_dacl(&dir, &sddl);
+            ensure_private_dir(&dir).unwrap();
+            let sddl_after = GetNamedSecurityInfo(dir.as_os_str(), SeObjectType::SE_FILE_OBJECT, SecurityInformation::Dacl)
+                .unwrap()
+                .as_sddl()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            assert!(!sddl_after.contains("AU"), "AU ACE survived tightening for {sddl}: {sddl_after}");
+            assert!(
+                sddl_after.strip_prefix("D:").and_then(|r| r.split('(').next()).is_some_and(|f| f.contains('P')),
+                "DACL must be protected: {sddl_after}"
+            );
+            std::fs::remove_dir(&dir).unwrap();
+        }
+
+        // A directory junction is a name surrogate and must be rejected without touching its target.
+        let target_dir = parent.0.join("target-dir");
+        std::fs::create_dir(&target_dir).unwrap();
+        let junction = parent.0.join("junction");
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&junction).arg(&target_dir).output().unwrap();
+        assert!(made.status.success(), "mklink /J failed");
+        assert!(ensure_private_dir(&junction).is_err());
+        assert!(readable_by_authenticated_users(&target_dir), "junction target was not touched");
     }
 }

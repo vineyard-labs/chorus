@@ -202,4 +202,49 @@ mod tests {
             assert!(!readable(&copies[0]), "the pre-migration copy is owner-only");
         }
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pre_migration_copy_tightens_a_root_with_inherit_only_read_ace() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::private_fs::Tree(target.join(format!("pre-migrate-io-{:016x}", rand::random::<u64>())));
+        std::fs::create_dir_all(&root.0).unwrap();
+        let mut cfg = config::Config::default();
+        cfg.server.data_dir = root.0.join("data");
+        {
+            let conn = db::open(&cfg.db_path()).unwrap();
+            for (index, (_, sql)) in db::MIGRATIONS.iter().enumerate().take(db::MIGRATIONS.len() - 1) {
+                conn.execute_batch(sql).unwrap();
+                conn.execute(
+                    "INSERT INTO server_meta(key, value) VALUES ('schema_version', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [(index + 1).to_string()],
+                )
+                .unwrap();
+            }
+        }
+        let backups = cfg.backup_dir();
+        std::fs::create_dir_all(&backups).unwrap();
+        let user = crate::private_fs::windows::tests::current_user_sid();
+        crate::private_fs::windows::tests::set_dacl(&backups, &format!("D:P(A;OICI;FA;;;{user})(A;OIIO;FR;;;AU)"));
+
+        let conn = open_and_migrate(&cfg).unwrap();
+        assert_eq!(db::pending_migrations(&conn).unwrap(), 0);
+        drop(conn);
+
+        let copies: Vec<PathBuf> = std::fs::read_dir(&backups)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("pre-migrate-")))
+            .collect();
+        assert_eq!(copies.len(), 1, "one pre-migration copy: {copies:?}");
+        assert!(!crate::private_fs::windows::tests::readable_by_authenticated_users(&copies[0]));
+        let probe = backups.join("inherited-check");
+        std::fs::write(&probe, b"x").unwrap();
+        assert!(
+            !crate::private_fs::windows::tests::readable_by_authenticated_users(&probe),
+            "backups root itself must be tightened so inherited children are not readable"
+        );
+    }
 }

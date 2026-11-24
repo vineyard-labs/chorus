@@ -290,17 +290,23 @@ pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
 }
 
 /// Make an existing directory owner-only when another account can read it. Unix: mode 0700 (the
-/// entries inside become unreachable). Windows: a protected DACL with one inheritable entry for the
-/// current user, which Windows propagates to what is already inside.
+/// entries inside become unreachable), verified via an `O_NOFOLLOW | O_DIRECTORY` descriptor owned
+/// by the current user. Windows: a protected DACL with one inheritable entry for the current user,
+/// which Windows propagates to what is already inside.
 #[cfg(unix)]
 pub(crate) fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.is_dir() {
-        return Err(std::io::Error::other("not a plain directory"));
+    use rustix::fs::{Mode, OFlags, fchmod, fstat, open};
+    let fd = open(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
+    let stat = fstat(&fd)?;
+    let uid = rustix::process::geteuid().as_raw();
+    if u64::from(stat.st_uid) != u64::from(uid) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the directory is not owned by the current user",
+        ));
     }
-    if metadata.permissions().mode() & 0o077 != 0 {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    if u64::from(stat.st_mode) & 0o077 != 0 {
+        fchmod(&fd, Mode::RWXU)?;
     }
     Ok(())
 }
@@ -313,18 +319,24 @@ pub(crate) fn ensure_private_dir(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Create a file exclusively with owner-only mode where the platform has modes, and keep it open:
-/// the caller writes and reads through this handle (read+write, so decryption can rewind it), never
-/// through the path again.
+/// Create a file exclusively with owner-only mode/ACL, and keep it open: the caller writes and reads
+/// through this handle (read+write, so decryption can rewind it), never through the path again.
 pub(crate) fn create_private_file(path: &Path) -> std::io::Result<File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        windows::create_private_file(path)
     }
-    options.open(path)
+    #[cfg(not(windows))]
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path)
+    }
 }
 
 /// Publish a staged directory using an exclusive native move. A filesystem that cannot provide
@@ -590,5 +602,25 @@ mod tests {
             finish_publication(Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)), &appeared).unwrap_err()
         );
         assert!(!error.contains(marker), "finish_publication leaked destination path: {error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_ensure_private_dir_tightens_mode_and_refuses_symlinks() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = Tree(temp("ensure-dir"));
+        let dir = root.0.join("open");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&dir).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&dir).unwrap().mode() & 0o777, 0o700);
+
+        let target = root.0.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = root.0.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(ensure_private_dir(&link).is_err());
+        assert_eq!(std::fs::symlink_metadata(&target).unwrap().mode() & 0o777, 0o755);
     }
 }
