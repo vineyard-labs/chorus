@@ -91,7 +91,7 @@ fn blobs_of(conn: &Connection, ids: &[String]) -> anyhow::Result<BTreeSet<String
 /// an upload that settles between them is either seen by the check or waits for it (D1 round 7
 /// finding 3); the caller holds the upload/purge lock, so the unlink cannot race a rename onto the
 /// same file either.
-fn drop_unused_blob(
+pub(crate) fn drop_unused_blob(
     cfg: &Config,
     conn: &Connection,
     hash: &str,

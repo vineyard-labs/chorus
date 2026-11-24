@@ -1155,36 +1155,46 @@ mod tests {
     /// D-443 asks for a source-scan guard on each rule that has one home. D1 round 7 finding 2:
     /// "may the file at `<hash>` be removed now" is [`crate::blobs::destination_may_go`], and the
     /// account clauses over the four blob tables are written nowhere else; a new site that derives
-    /// its own answer fails here.
+    /// its own answer fails here (round 3 finding 7 tightened it: `purge.rs` re-derives nothing, and
+    /// a sharded blob path is unlinked only in `blobs.rs`/`purge.rs`).
     #[test]
     fn the_destination_rule_is_answered_in_one_place() {
-        let mut problems = Vec::new();
-        for (path, text) in sources() {
-            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            // the registry itself names the tables in its SQL; the scans are about other modules
-            if name == "data_locations.rs" {
-                continue;
-            }
-            for (needle, allowed) in [
-                ("DELETE FROM blob_promotion", &["blobs.rs"][..]),
-                ("DELETE FROM blob_holder", &["blobs.rs", "purge.rs"][..]),
-                ("DELETE FROM blob WHERE", &["blobs.rs", "purge.rs"][..]),
-            ] {
-                if text.contains(needle) && !allowed.contains(&name.as_str()) {
-                    problems.push(format!("{name}: {needle} outside {allowed:?}"));
-                }
-            }
-            // a second "is there a live op naming the hash" / "does an account still claim it"
-            if name != "blobs.rs"
-                && name != "purge.rs"
-                && (text.contains("instr(payload, ?1)")
-                    || text.contains("uploaded_by NOT IN")
-                    || text.contains("blob_holder h WHERE h.hash"))
-            {
-                problems.push(format!("{name}: re-derives the destination rule"));
-            }
-        }
+        let files: Vec<(String, String)> = sources()
+            .into_iter()
+            .map(|(path, text)| (path.file_name().unwrap_or_default().to_string_lossy().into_owned(), text))
+            .collect();
+        let problems = destination_rule_violations(&files);
         assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// The scanner above really catches a planted second site (round 3 finding 7): the guard is
+    /// not just a test that always passes because a needle never matches.
+    #[test]
+    fn the_destination_rule_scan_catches_a_planted_violation() {
+        let planted = vec![
+            (
+                "elsewhere.rs".to_string(),
+                "conn.execute(\"DELETE FROM blob_upload WHERE hash = ?1\", [hash])?;\n\
+                 conn.execute(\"DELETE FROM blob_promotion WHERE hash = ?1\", [hash])?;\n\
+                 conn.execute(\"DELETE FROM blob_holder WHERE hash = ?1\", [hash])?;\n\
+                 let no = \"SELECT 1 FROM blob_holder h WHERE h.hash = ?1\";\n\
+                 let live = \"instr(payload, ?1)\";\n\
+                 fs::remove_file(sharded(&cfg.blob_dir(), hash))?;\n"
+                    .to_string(),
+            ),
+            ("blobs.rs".to_string(), "fs::remove_file(sharded(&root, hash))?;\n".to_string()),
+        ];
+        let problems = destination_rule_violations(&planted);
+        for want in [
+            "DELETE FROM blob_upload",
+            "DELETE FROM blob_promotion",
+            "DELETE FROM blob_holder",
+            "re-derives the destination rule",
+            "remove_file on a sharded path",
+        ] {
+            assert!(problems.iter().any(|p| p.contains(want)), "{want} was not caught: {problems:?}");
+        }
+        assert_eq!(problems.len(), 5, "one problem per planted site, and the owner is allowed: {problems:?}");
     }
 
     /// D-443 (D1 round 7 finding 2): the upload-state question - "what state is this upload in and
@@ -1222,6 +1232,45 @@ mod tests {
         let mut out = Vec::new();
         walk(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").as_path(), &mut out);
         out
+    }
+
+    /// The destination rule's source scan, over `(file name, text)` pairs: the account clauses over
+    /// the four blob tables live in `blobs.rs` (and the purge's own deletes), and nothing else
+    /// re-derives "who still needs these bytes" or unlinks a sharded blob path.
+    fn destination_rule_violations(sources: &[(String, String)]) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (name, text) in sources {
+            // the registry itself names the tables in its SQL; the scans are about other modules
+            if name == "data_locations.rs" {
+                continue;
+            }
+            for (needle, allowed) in [
+                ("DELETE FROM blob_promotion", &["blobs.rs"][..]),
+                ("DELETE FROM blob_holder", &["blobs.rs", "purge.rs"][..]),
+                ("DELETE FROM blob WHERE", &["blobs.rs", "purge.rs"][..]),
+                ("DELETE FROM blob_upload", &["blobs.rs"][..]),
+            ] {
+                if text.contains(needle) && !allowed.contains(&name.as_str()) {
+                    problems.push(format!("{name}: {needle} outside {allowed:?}"));
+                }
+            }
+            // a second "is there a live op naming the hash" / "does an account still claim it"
+            if name != "blobs.rs"
+                && (text.contains("instr(payload, ?1)")
+                    || text.contains("uploaded_by NOT IN")
+                    || text.contains("blob_holder h WHERE h.hash"))
+            {
+                problems.push(format!("{name}: re-derives the destination rule"));
+            }
+            // a second place that unlinks a sharded blob path
+            if name != "blobs.rs"
+                && name != "purge.rs"
+                && text.lines().any(|l| l.contains("remove_file(") && l.contains("sharded("))
+            {
+                problems.push(format!("{name}: remove_file on a sharded path outside blobs.rs"));
+            }
+        }
+        problems
     }
 
     /// L1 (round 2): every table the rebuild keeps (`project::RETAINED`) is a registry entry, so a

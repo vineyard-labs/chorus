@@ -926,27 +926,9 @@ fn repair_single_orphan_promotion(
     account: &str,
 ) -> Result<(), BlobError> {
     let dest = valid_hash(hash).then(|| sharded(&cfg.blob_dir(), hash));
-    let removed = {
+    let may_go = {
         let tx =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
-        let has_blob: bool = tx
-            .query_row("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)", [hash], |r| r.get(0))
-            .map_err(internal)?;
-        if has_blob {
-            tx.execute("DELETE FROM blob_promotion WHERE hash = ?1", [hash]).map_err(internal)?;
-            tx.commit().map_err(internal)?;
-            return Ok(());
-        }
-        let has_upload: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM blob_upload WHERE hash = ?1 AND account_id = ?2)",
-                params![hash, account],
-                |r| r.get(0),
-            )
-            .map_err(internal)?;
-        if has_upload {
-            return Ok(());
-        }
         // The attribution goes first and only a record actually removed schedules a cleanup: a
         // concurrent handler that already deleted it must not leave a record for a live file
         // (round 6, Hydrogen finding 4). `forget_promotion` is the one "delete a promotion, keep
@@ -960,10 +942,15 @@ fn repair_single_orphan_promotion(
                     > 0
             }
         };
+        // With this account's attribution gone, the one "may this stored file go" rule answers for
+        // the destination: a `blob` row, another account's holder/upload/promotion, or a live op
+        // naming a stored file keeps it. Nothing here re-derives who claims the bytes (D-443,
+        // round 3 finding 7).
+        let may_go = removed && destination_may_go(&tx, hash, &[], None).map_err(internal)?;
         tx.commit().map_err(internal)?;
-        removed
+        may_go
     };
-    if removed && let Some(dest) = dest {
+    if may_go && let Some(dest) = dest {
         unlink_tracked(conn, hash, account, &dest)?;
     }
     Ok(())
@@ -1200,11 +1187,8 @@ fn recover_renamed(
             for extra in &extra_parts {
                 remember_cleanup(&tx, hash, account, extra).map_err(internal)?;
             }
-            if promotion_owner(&tx, hash)?.as_deref() == Some(account) {
-                remember_cleanup(&tx, hash, account, &dest).map_err(internal)?;
-                tx.execute("DELETE FROM blob_promotion WHERE hash = ?1 AND account_id = ?2", params![hash, account])
-                    .map_err(internal)?;
-            }
+            // the one "delete a promotion, keep its file tracked" step (round 3 finding 7)
+            forget_promotion(&tx, hash, account, &dest).map_err(internal)?;
             tx.commit().map_err(internal)?;
             true
         } else {
@@ -2332,6 +2316,183 @@ mod tests {
         *EXPIRY_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *CLEANUP_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
         guard
+    }
+
+    /// D-443 (round 3 finding 7): one table over the same seeded states for every caller that asks
+    /// "may this destination go" - the rule itself, a purge's file phase, an upload being dropped,
+    /// the orphan-promotion repair and the cleanup sweep. Every cell must agree about the file.
+    #[test]
+    fn every_caller_answers_the_destination_question_the_same_way() {
+        use ClaimState::*;
+        let _sweep = sweep_lock();
+        // (state, may go with A going, may go with nothing going, purge deletes, upload drop
+        //  deletes (None = no upload of A to drop), sweep deletes)
+        let table: &[(ClaimState, bool, bool, bool, Option<bool>, bool)] = &[
+            (Unreferenced, true, true, true, None, true),
+            (GoingUploader, true, false, true, None, false),
+            (SurvivingUploader, false, false, false, None, false),
+            (SurvivingHolder, false, false, false, None, false),
+            (LiveUpload, false, false, false, None, false),
+            (LivePromotion, false, false, false, None, false),
+            (SameAccountRePromotion, true, false, true, Some(true), false),
+        ];
+        for &(state, may_go_a, may_go_empty, purge_deletes, upload_deletes, sweep_deletes) in table {
+            let going_a = [A.to_string()];
+
+            let s = seeded(state);
+            assert_eq!(
+                destination_may_go(&s.conn, &s.hash, &going_a, None).unwrap(),
+                may_go_a,
+                "{state:?}: the rule with A going"
+            );
+            assert_eq!(
+                destination_may_go(&s.conn, &s.hash, &[], None).unwrap(),
+                may_go_empty,
+                "{state:?}: the rule with nothing going"
+            );
+
+            let s = seeded(state);
+            let mut named = None;
+            let deleted = crate::purge::drop_unused_blob(&s.cfg, &s.conn, &s.hash, &going_a, &mut named).unwrap();
+            assert_eq!(deleted, purge_deletes, "{state:?}: the purge's file phase");
+            assert_eq!(s.dest.exists(), !purge_deletes, "{state:?}: the purge deleted the wrong file answer");
+
+            let s = seeded(state);
+            let probe = probe_upload(&s.conn, &s.cfg, &s.hash, A).unwrap();
+            match upload_deletes {
+                Some(deletes) => {
+                    let probe = probe.unwrap_or_else(|| panic!("{state:?}: the upload is there to drop"));
+                    drop_upload(&s.conn, &probe).unwrap();
+                    assert_eq!(s.dest.exists(), !deletes, "{state:?}: dropping the upload");
+                }
+                None => assert!(probe.is_none(), "{state:?}: a probe for an account with no upload"),
+            }
+
+            let s = seeded(state);
+            repair_single_orphan_promotion(&s.conn, &s.cfg, &s.hash, A).unwrap();
+            assert!(s.dest.exists(), "{state:?}: the repair unlinked a destination something claims");
+            if state == SameAccountRePromotion {
+                let left: i64 = s
+                    .conn
+                    .query_row(
+                        "SELECT count(*) FROM blob_promotion WHERE hash = ?1 AND account_id = ?2",
+                        rusqlite::params![s.hash, A],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(left, 0, "{state:?}: the stale attribution stays after the repair");
+            }
+
+            let s = seeded(state);
+            s.conn
+                .execute(
+                    "INSERT INTO blob_cleanup(hash,account_id,name,at) VALUES (?1,?2,?1,0)",
+                    rusqlite::params![s.hash, A],
+                )
+                .unwrap();
+            let open = std::sync::Mutex::new(std::collections::HashSet::new());
+            sweep_cleanup(&s.conn, &s.cfg, &open, 100).unwrap();
+            assert_eq!(s.dest.exists(), !sweep_deletes, "{state:?}: the cleanup sweep");
+        }
+    }
+
+    /// The accounts and the destination file every matrix state starts from.
+    const A: &str = "0192f8c2-0000-7000-8000-0000000000f1";
+    const B: &str = "0192f8c2-0000-7000-8000-0000000000f2";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ClaimState {
+        Unreferenced,
+        GoingUploader,
+        SurvivingUploader,
+        SurvivingHolder,
+        LiveUpload,
+        LivePromotion,
+        SameAccountRePromotion,
+    }
+
+    struct Seeded {
+        conn: rusqlite::Connection,
+        cfg: crate::config::Config,
+        _dir: TempDir,
+        hash: String,
+        dest: std::path::PathBuf,
+    }
+
+    fn seeded(state: ClaimState) -> Seeded {
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-matrix-{}", rand::random::<u64>())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        for (who, handle) in [(A, "a"), (B, "b")] {
+            conn.execute(
+                "INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person',?2,0)",
+                rusqlite::params![who, handle],
+            )
+            .unwrap();
+        }
+        let hash = format!("{:064x}", 0xABu8);
+        let dest = sharded(&cfg.blob_dir(), &hash);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, b"destination bytes").unwrap();
+        let hash_ref = hash.as_str();
+        match state {
+            ClaimState::Unreferenced => {}
+            ClaimState::GoingUploader => {
+                conn.execute(
+                    "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+                     VALUES (?1,17,'image/png',0,?2,17,1)",
+                    rusqlite::params![hash_ref, A],
+                )
+                .unwrap();
+            }
+            ClaimState::SurvivingUploader => {
+                conn.execute(
+                    "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+                     VALUES (?1,17,'image/png',0,?2,17,1)",
+                    rusqlite::params![hash_ref, B],
+                )
+                .unwrap();
+            }
+            ClaimState::SurvivingHolder => {
+                conn.execute(
+                    "INSERT INTO blob_holder(hash,account_id,received,matches,is_complete) VALUES (?1,?2,17,1,1)",
+                    rusqlite::params![hash_ref, B],
+                )
+                .unwrap();
+            }
+            ClaimState::LiveUpload => {
+                conn.execute(
+                    "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+                     VALUES (?1,?2,17,'image/png',17,0,'receiving')",
+                    rusqlite::params![hash_ref, B],
+                )
+                .unwrap();
+            }
+            ClaimState::LivePromotion => {
+                conn.execute(
+                    "INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,?2,17,'image/png',0)",
+                    rusqlite::params![hash_ref, B],
+                )
+                .unwrap();
+            }
+            ClaimState::SameAccountRePromotion => {
+                conn.execute(
+                    "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+                     VALUES (?1,?2,17,'image/png',17,0,'renamed')",
+                    rusqlite::params![hash_ref, A],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,?2,17,'image/png',0)",
+                    rusqlite::params![hash_ref, A],
+                )
+                .unwrap();
+            }
+        }
+        Seeded { conn, cfg, _dir: dir, hash, dest }
     }
 
     /// A directory that removes itself when the test ends, pass or fail.
@@ -4532,6 +4693,11 @@ mod tests {
             sweep_cleanup(&conn, &cfg, &open, 200).unwrap();
             assert!(dest.exists(), "another account's row still claims the bytes");
             conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = 'b'", [&hash]).unwrap();
+            // the failed takeover left A's own upload row (and its part) behind: a live claim is a
+            // reason to keep the destination until the upload resolves, whoever made the cleanup
+            // record (round 3 finding 3), so retire it as its expiry would
+            conn.execute("DELETE FROM blob_upload WHERE hash = ?1 AND account_id = 'a'", [&hash]).unwrap();
+            let _ = std::fs::remove_file(sharded(&cfg.blob_dir(), &hash).with_extension("a.part"));
             sweep_cleanup(&conn, &cfg, &open, 200).unwrap();
             sweep_cleanup(&conn, &cfg, &open, 200).unwrap();
             let left: i64 =
