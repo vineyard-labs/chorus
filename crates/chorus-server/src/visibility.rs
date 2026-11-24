@@ -75,12 +75,7 @@ pub fn message_public_sql(id: &str) -> String {
 /// permission? The channel and the receive time come from the row or the tombstone, so a purged
 /// public parent from before the account joined still hides its thread.
 pub fn message_history_sql(account: &str, id: &str) -> String {
-    history_of_sql(
-        account,
-        &message_channel_sql(id),
-        &message_meta_sql(id, "received_at"),
-        &message_account_sql(id),
-    )
+    history_of_sql(account, &message_channel_sql(id), &message_meta_sql(id, "received_at"), &message_account_sql(id))
 }
 
 /// SQL boolean: the message `id` is the account's own or public (the write-side test of
@@ -118,10 +113,7 @@ fn public_thread_sql() -> String {
 /// as private as its parent. The parent is read from its row, or from a purged parent's tombstone,
 /// so erasing an aside cannot make its thread public (addendum 3).
 pub fn public_message_sql() -> String {
-    format!(
-        "((m.visibility IS NULL OR json_extract(m.visibility, '$.mode') = 'all') AND {})",
-        public_thread_sql()
-    )
+    format!("((m.visibility IS NULL OR json_extract(m.visibility, '$.mode') = 'all') AND {})", public_thread_sql())
 }
 
 pub fn is_public(value: Option<&Value>) -> bool {
@@ -170,7 +162,12 @@ fn history_of_sql(account: &str, channel: &str, received_at: &str, owner: &str) 
 
 /// [`history_of_sql`] for the message row `m` (an alias).
 pub fn history_sql(account: &str, m: &str) -> String {
-    history_of_sql(account, &format!("{m}.channel_id"), &format!("coalesce({m}.received_at, 0)"), &format!("{m}.account_id"))
+    history_of_sql(
+        account,
+        &format!("{m}.channel_id"),
+        &format!("coalesce({m}.received_at, 0)"),
+        &format!("{m}.account_id"),
+    )
 }
 
 /// A channel the account may view that isn't a thread under a message it can't see (a thread
@@ -198,7 +195,6 @@ pub fn message_visible_sql(account: &str, id: &str) -> String {
         thread_parent_visible_sql(account, &message_channel_sql(id)),
     )
 }
-
 
 /// The ids among `ids` of messages `account` may not read by the history rule alone.
 fn history_hidden_sql() -> String {
@@ -254,11 +250,8 @@ fn message_accessible(conn: &Connection, author: &str, id: &str) -> rusqlite::Re
             .query_row([&parent], |r| r.get(0))
             .optional()?;
         if known.is_some() {
-            let sql = format!(
-                "SELECT ({}) AND ({})",
-                message_own_or_public_sql("?2", "?1"),
-                message_history_sql("?2", "?1")
-            );
+            let sql =
+                format!("SELECT ({}) AND ({})", message_own_or_public_sql("?2", "?1"), message_history_sql("?2", "?1"));
             if !conn.prepare_cached(&sql)?.query_row(params![parent, author], |r| r.get::<_, bool>(0))? {
                 return Ok(false);
             }

@@ -588,10 +588,8 @@ pub fn scrub(cfg: &Config, conn: &Connection) -> anyhow::Result<bool> {
         tracing::warn!(error = %error, "could not put SQLite's temp_store back after the scrub");
     }
     if (previous_dir.is_empty() || std::path::Path::new(&previous_dir).is_dir())
-        && let Err(error) = conn.execute_batch(&format!(
-            "PRAGMA temp_store_directory = '{}';",
-            previous_dir.replace('\'', "''")
-        ))
+        && let Err(error) =
+            conn.execute_batch(&format!("PRAGMA temp_store_directory = '{}';", previous_dir.replace('\'', "''")))
     {
         tracing::warn!(error = %error, "could not put SQLite's temp directory back after the scrub");
     }

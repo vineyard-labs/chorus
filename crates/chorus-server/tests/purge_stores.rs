@@ -1087,7 +1087,11 @@ fn an_op_purge_of_a_member_status_note_clears_followers_views_and_switches() {
         &w.c,
         "INSERT INTO notification(id,recipient_account_id,kind,source_op_id,payload,created_at,due_at,delivered_at)
          VALUES (?1,?2,'switch',NULL,?3,0,0,0)",
-        params![new_id(NOW as u64, [230; 10]), B, json!({"target_account_id": A, "states": {KAI2: "zqxstatusnote"}}).to_string()],
+        params![
+            new_id(NOW as u64, [230; 10]),
+            B,
+            json!({"target_account_id": A, "states": {KAI2: "zqxstatusnote"}}).to_string()
+        ],
     );
     assert!(!rows_with(&w.c, "zqxstatusnote").is_empty(), "the world seeds the snapshot");
     purge::run(&w.cfg, &mut w.c, &purge::Target::Op(status.id.clone()), "test").unwrap();
@@ -1136,7 +1140,8 @@ fn an_op_purge_of_a_member_clears_alert_and_chat_notifications_naming_it() {
     }
     // and not just the marker: the member's name is gone from every notification row
     let named: i64 =
-        w.c.query_row("SELECT count(*) FROM notification WHERE instr(payload, 'zqxomember') > 0", [], |r| r.get(0)).unwrap();
+        w.c.query_row("SELECT count(*) FROM notification WHERE instr(payload, 'zqxomember') > 0", [], |r| r.get(0))
+            .unwrap();
     assert_eq!(named, 0, "a purged member's name survives in a notification");
 }
 
@@ -1664,12 +1669,10 @@ fn a_legacy_bare_tombstone_fails_closed_while_a_purged_public_parent_keeps_its_t
     );
     purge::run(&w.cfg, &mut w.c, &purge::Target::Message(M.into()), "test").unwrap();
 
-    let payload: Value =
-        serde_json::from_str(&w.c.query_row("SELECT payload FROM op WHERE id = ?1", [&w.send_op.id], |r| {
-            r.get::<_, String>(0)
-        })
-        .unwrap())
-        .unwrap();
+    let payload: Value = serde_json::from_str(
+        &w.c.query_row("SELECT payload FROM op WHERE id = ?1", [&w.send_op.id], |r| r.get::<_, String>(0)).unwrap(),
+    )
+    .unwrap();
     assert_eq!(payload["visibility"], json!({"mode": "all"}), "a public message keeps its audience: {payload}");
     assert!(
         messages::one(&w.c, &api_data::Principal::owner(B), in_thread).unwrap().is_some(),
@@ -1712,9 +1715,15 @@ fn writes_into_a_thread_under_an_erased_aside_are_refused() {
         json!({"space_id": SHARED, "kind": "thread", "name": "zqxcasidethread", "parent_message_id": aside}),
     );
     purge::run(&w.cfg, &mut w.c, &purge::Target::Op(aside_op.id.clone()), "test").unwrap();
-    let attempt = op(99, "message.send", &shared, "0192f8c2-0000-7000-8000-000000000843", json!({
-        "channel_id": thread, "authors": [JUNE], "text": "zqxcintrude", "entities": []
-    }));
+    let attempt = op(
+        99,
+        "message.send",
+        &shared,
+        "0192f8c2-0000-7000-8000-000000000843",
+        json!({
+            "channel_id": thread, "authors": [JUNE], "text": "zqxcintrude", "entities": []
+        }),
+    );
     let at = NOW + 9_000_000;
     let (ack, _) = ingest::accept(&w.c, &session(B, at), attempt, at, false).unwrap();
     assert!(ack.error.is_some(), "another account wrote into a thread under an erased aside: {:?}", ack.error);
@@ -1728,9 +1737,15 @@ fn writes_into_a_thread_under_an_erased_aside_are_refused() {
     );
     // and a legacy bare tombstone refuses a write too
     exec(&w.c, "UPDATE op SET payload = '{\"purged\":true}' WHERE id = ?1", [&aside_op.id]);
-    let attempt = op(100, "message.send", &shared, "0192f8c2-0000-7000-8000-000000000845", json!({
-        "channel_id": thread, "authors": [JUNE], "text": "zqxcintrude2", "entities": []
-    }));
+    let attempt = op(
+        100,
+        "message.send",
+        &shared,
+        "0192f8c2-0000-7000-8000-000000000845",
+        json!({
+            "channel_id": thread, "authors": [JUNE], "text": "zqxcintrude2", "entities": []
+        }),
+    );
     let (ack, _) = ingest::accept(&w.c, &session(B, at + 1), attempt, at + 1, false).unwrap();
     assert!(ack.error.is_some(), "a legacy bare tombstone let another account write: {:?}", ack.error);
 }
@@ -1751,12 +1766,10 @@ fn a_purged_message_visibility_keeps_only_mode_not_member_ids() {
                               "note": "zqxvisnote"}}),
     );
     purge::run(&w.cfg, &mut w.c, &purge::Target::Op(target.id.clone()), "test").unwrap();
-    let payload: Value =
-        serde_json::from_str(&w.c.query_row("SELECT payload FROM op WHERE id = ?1", [&target.id], |r| {
-            r.get::<_, String>(0)
-        })
-        .unwrap())
-        .unwrap();
+    let payload: Value = serde_json::from_str(
+        &w.c.query_row("SELECT payload FROM op WHERE id = ?1", [&target.id], |r| r.get::<_, String>(0)).unwrap(),
+    )
+    .unwrap();
     assert_eq!(payload["visibility"], json!({"mode": "members"}), "only the mode is structural: {payload}");
     let text = payload.to_string();
     for leaked in ["zqxmemid", "zqxbucketid", "zqxvisnote", "zqxcvis"] {
@@ -1795,4 +1808,3 @@ fn every_file_the_server_writes_is_registered() {
         all.iter().filter(|p| !data_locations::FILES.iter().any(|l| l.covers(&w.cfg, p))).collect();
     assert!(unregistered.is_empty(), "files in no data_locations::FILES entry: {unregistered:?}");
 }
-

@@ -226,17 +226,7 @@ fn recover_upload(
         Recovery::FinishRename => {
             // a database error is not a refused rename: it propagates, so a corrupt or busy
             // database is never mistaken for "try again next sweep" (round 3 finding 14)
-            recover_renamed(
-                conn,
-                cfg,
-                &probe.hash,
-                &probe.account,
-                probe.size,
-                &probe.mime,
-                probe.legacy,
-                None,
-                now,
-            )?;
+            recover_renamed(conn, cfg, &probe.hash, &probe.account, probe.size, &probe.mime, probe.legacy, None, now)?;
         }
         // A complete part is a finished upload waiting for its grant, whatever its stored state
         // says (round 6, Hydrogen finding 1): an expired upload with every byte on disk is finished
@@ -1918,9 +1908,7 @@ fn claim_chunk_with_guard(
                         FinishOutcome::PartMissing | FinishOutcome::Gone => {
                             return Err(BlobError(StatusCode::CONFLICT, "upload_offset_conflict"));
                         }
-                        FinishOutcome::RenameRefused => {
-                            return Err(internal("the stored file could not be renamed"))
-                        }
+                        FinishOutcome::RenameRefused => return Err(internal("the stored file could not be renamed")),
                     },
                 );
             }
@@ -1992,9 +1980,7 @@ fn claim_chunk_with_guard(
         // must fit (round 3 finding 13).
         let parked = matches!(probe.as_ref().map(UploadProbe::recovery), Some(Recovery::Verify { .. }));
         if start == 0 && parked {
-            if !crate::accounts::fits_uploading(&tx, &s.cfg, &me.account_id, total, Some(hash))
-                .map_err(internal)?
-            {
+            if !crate::accounts::fits_uploading(&tx, &s.cfg, &me.account_id, total, Some(hash)).map_err(internal)? {
                 return Err(quota());
             }
             if open_upload_count(&tx, &me.account_id)? >= MAX_OPEN_UPLOADS {
@@ -2605,8 +2591,11 @@ mod tests {
         .unwrap();
         assert!(!destination_may_go(&conn, &uploading, &[], None).unwrap());
         let promoting = format!("{:064x}", 8u8);
-        conn.execute("INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,'b',1,'image/png',0)", [&promoting])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,'b',1,'image/png',0)",
+            [&promoting],
+        )
+        .unwrap();
         assert!(!destination_may_go(&conn, &promoting, &[], None).unwrap());
         // and a destination nothing claims may still go
         assert!(destination_may_go(&conn, &format!("{:064x}", 9u8), &[], None).unwrap());
@@ -2634,8 +2623,11 @@ mod tests {
             [&hash],
         )
         .unwrap();
-        conn.execute("INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,'a',14,'image/png',0)", [&hash])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES (?1,'a',14,'image/png',0)",
+            [&hash],
+        )
+        .unwrap();
         conn.execute("INSERT INTO blob_cleanup(hash,account_id,name,at) VALUES (?1,'a',?1,0)", [&hash]).unwrap();
         let open = std::sync::Mutex::new(std::collections::HashSet::new());
         sweep_cleanup(&conn, &cfg, &open, 100).unwrap();
