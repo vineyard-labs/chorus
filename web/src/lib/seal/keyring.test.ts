@@ -644,4 +644,49 @@ describe('a record that is not a held key is never stored or returned', () => {
     backend.rawDevice(real);
     expect((await keyring.getDevice())?.exchange.spki).toEqual(real.exchange.spki);
   });
+
+  it('refuses a throwing-get Proxy on storedKey and keyring.putKey, and never runs a descriptor trap (laneB F9, Neon 6)', async () => {
+    const keyring = await openKeyring(memoryBackend());
+    const key = await importSecret(secretA);
+    const validRecord = storedShape(key.kid, key) as Record<string, unknown>;
+    const validInput = { kid: key.kid, key, role: 'root' };
+
+    const getTrap = {
+      get(): never {
+        throw new Error('proxy get trap');
+      },
+    };
+    const bothTraps = {
+      ...getTrap,
+      getOwnPropertyDescriptor(): never {
+        throw new Error('proxy getOwnPropertyDescriptor trap');
+      },
+    };
+
+    // a trap that throws while a record is read is a miss (`storedKey`) or `bad_input` (`putKey`),
+    // never the foreign error
+    for (const handler of [getTrap, bothTraps]) {
+      expect(storedKey(new Proxy(validRecord, handler))).toBeUndefined();
+      expect(
+        storedKey({ kid: key.kid, key: new Proxy(validRecord.key as object, handler), role: 'root' }),
+      ).toBeUndefined();
+
+      expect(await codeOf(() => keyring.putKey(new Proxy(validInput, handler) as never))).toBe('bad_input');
+      expect(
+        await codeOf(() => keyring.putKey({ kid: key.kid, key: new Proxy(key, handler) as never, role: 'root' })),
+      ).toBe('bad_input');
+    }
+
+    // a record is read field by field through `get`, so a descriptor trap is never run: the guard
+    // above catches traps that do run, and this one cannot make a valid record look corrupt
+    let descReads = 0;
+    const descTrap = {
+      getOwnPropertyDescriptor(): never {
+        descReads++;
+        throw new Error('proxy getOwnPropertyDescriptor trap');
+      },
+    };
+    expect(storedKey(new Proxy(validRecord, descTrap))?.kid).toBe(key.kid);
+    expect(descReads).toBe(0);
+  });
 });

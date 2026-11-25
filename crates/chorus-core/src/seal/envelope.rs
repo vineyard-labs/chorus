@@ -477,20 +477,27 @@ mod tests {
     #[cfg(feature = "seal")]
     #[test]
     fn from_json_answers_what_seal_envelope_check_answers_on_the_f7_texts() {
-        let texts = [
+        let cases = [
             // a lone surrogate in the first of two `n` members
-            r#"{"$s":1,"c":"AAAAAAAAAAAAAAAAAAAAAA","k":"AQIDBAUGBwgJCgsMDQ4PEA","n":"\ud800AAAAAAAAAAAAAAA","n":"AAAAAAAAAAAAAAAA"}"#,
+            (
+                r#"{"$s":1,"c":"AAAAAAAAAAAAAAAAAAAAAA","k":"AQIDBAUGBwgJCgsMDQ4PEA","n":"\ud800AAAAAAAAAAAAAAA","n":"AAAAAAAAAAAAAAAA"}"#.to_string(),
+                Some("bad_input"),
+            ),
             // a version number past the largest double
-            r#"{"$s":1e400,"c":"AAAAAAAAAAAAAAAAAAAAAA","k":"AQIDBAUGBwgJCgsMDQ4PEA","n":"AAAAAAAAAAAAAAAA"}"#,
+            (
+                r#"{"$s":1e400,"c":"AAAAAAAAAAAAAAAAAAAAAA","k":"AQIDBAUGBwgJCgsMDQ4PEA","n":"AAAAAAAAAAAAAAAA"}"#.to_string(),
+                Some("bad_input"),
+            ),
             // 127 containers around an unknown member: serde's limit accepts them, `$s` is newer
-            &format!("{{\"$s\":2,\"x\":{}}}", canonical(&nest(126))),
+            (format!("{{\"$s\":2,\"x\":{}}}", canonical(&nest(126))), Some("newer_version")),
             // 128 containers: one past serde's limit, so the text is refused before `$s`
-            &format!("{{\"$s\":2,\"x\":{}}}", canonical(&nest(127))),
+            (format!("{{\"$s\":2,\"x\":{}}}", canonical(&nest(127))), Some("bad_input")),
         ];
-        for text in texts {
+        for (text, expected) in &cases {
             let mine = Envelope::from_json(text).err().map(|e| e.code());
             let api = crate::api::seal_envelope_check(text).err();
-            assert_eq!(mine, api.as_deref(), "{text}");
+            assert_eq!(mine, *expected, "{text}");
+            assert_eq!(api.as_deref(), *expected, "{text}");
         }
         // and a text both readers accept is accepted by both
         let ok = k_env().to_json();

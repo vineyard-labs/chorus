@@ -11,6 +11,7 @@ import 'fake-indexeddb/auto';
 import { openDB } from 'idb';
 import type { IDBPDatabase } from 'idb';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { SealError } from './errors';
 import { importSecret, open, seal, sealMulti, wrap } from './index';
 import { closeKeysDb, openKeysDb, readKey, readKeys, storedKey } from './keyring-read';
 import { keyOf } from './handles';
@@ -122,6 +123,20 @@ describe('the IndexedDB keyring', () => {
     pin.nested.fill(0);
     await pending;
     expect(await keyring.getPin('account')).toEqual({ nested: new Uint8Array([1, 2, 3]) });
+  });
+
+  it('refuses non-cloneable pin values on indexedDbBackend().putPin with bad_input (laneB F9, Neon 6)', async () => {
+    const backend = indexedDbBackend();
+    for (const bad of [() => {}, new Proxy({}, {})]) {
+      let caught: unknown;
+      try {
+        await backend.putPin('account', bad);
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toBeInstanceOf(SealError);
+      expect((caught as SealError).code).toBe('bad_input');
+    }
   });
 
   it('skips a record another writer left behind', async () => {

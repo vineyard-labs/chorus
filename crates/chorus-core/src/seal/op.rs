@@ -1032,4 +1032,24 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn open_reports_bad_input_when_decrypted_plaintext_is_not_valid_json() {
+        let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[]});
+        let slots = plan(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap();
+        let envelopes: Vec<(String, Value)> = slots
+            .iter()
+            .enumerate()
+            .map(|(i, slot)| {
+                let plain = if slot.path == "text" { b"{bad".as_slice() } else { &slot.canonical };
+                let env = cipher::seal_k(&KEY, &[i as u8 + 1; 12], &slot.ad, plain).expect("a test key seals");
+                (slot.path.clone(), env.to_value())
+            })
+            .collect();
+        let sealed = finish("message.send", &payload, &envelopes).unwrap();
+        assert_eq!(
+            open(parts("message.send", "space:s1", Some("msg1"), &sealed), None, resolve_all).unwrap_err(),
+            vec![("text".into(), "bad_input")]
+        );
+    }
 }
