@@ -91,24 +91,122 @@ function callArguments(source: string, name: string): string[][] {
   return calls;
 }
 
-/** A literal's text without its quotes; anything else (a variable) as it is. */
-const unquoted = (text: string | undefined): string =>
-  (text ?? '').length >= 2 && /^['"`].*['"`]$/.test(text!) ? text!.slice(1, -1) : (text ?? '');
+/** Strip line and block comments while respecting string and template literals. */
+function stripCodeComments(source: string): string {
+  let out = '';
+  let i = 0;
+  const templateDepths: number[] = [];
+  let braceDepth = 0;
+  while (i < source.length) {
+    const ch = source[i];
+    if (templateDepths.length > 0 && braceDepth === templateDepths[templateDepths.length - 1]) {
+      out += ch;
+      if (ch === '\\' && i + 1 < source.length) {
+        out += source[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === '`') {
+        templateDepths.pop();
+        i++;
+        continue;
+      }
+      if (ch === '$' && source[i + 1] === '{') {
+        out += '{';
+        braceDepth++;
+        i += 2;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < source.length) {
+        const c = source[i];
+        out += c;
+        i++;
+        if (c === '\\' && i < source.length) {
+          out += source[i];
+          i++;
+        } else if (c === quote || c === '\n' || c === '\r') {
+          break;
+        }
+      }
+      continue;
+    }
+    if (ch === '`') {
+      out += ch;
+      templateDepths.push(braceDepth);
+      i++;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth++;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '}') {
+      if (braceDepth > 0) braceDepth--;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '/') {
+      i += 2;
+      while (i < source.length && source[i] !== '\n' && source[i] !== '\r') i++;
+      out += ' ';
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      i += 2;
+      while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) i++;
+      if (i < source.length) i += 2;
+      out += ' ';
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/** A string literal's text without its quotes, or `undefined` for non-literals (e.g. a variable). */
+function literalString(text: string | undefined): string | undefined {
+  if (!text) return undefined;
+  if (/^'(?:[^'\\]|\\.)*'$|^"(?:[^"\\]|\\.)*"$|^`(?:[^`\\$]|\\.|\$(?!\{))*`$/.test(text)) {
+    return text.slice(1, -1);
+  }
+  return undefined;
+}
+
+function isPublicEcAlgorithm(arg: string | undefined): boolean {
+  if (!arg) return false;
+  const trimmed = arg.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return false;
+  return /(?:^|[{,\s])name\s*:\s*['"`](?:ECDH|ECDSA)['"`]/.test(trimmed);
+}
 
 /**
- * The calls that could make a private key extractable: an `importKey` of PKCS#8 or a JWK (both carry
- * the private numbers), or a `generateKey` (which makes a private half), whose extractable argument
- * is anything but the literal `false`. A public import (`spki`, `raw` of a point) may be extractable.
+ * The calls that could make a key extractable (§4.10): any `importKey` whose extractable
+ * argument is not literal `false` unless `format === 'spki'` or (`format === 'raw'` for public
+ * `ECDH`/`ECDSA` with empty usages `[]`), or any `generateKey` whose extractable argument is not
+ * literal `false`. Comments are stripped first so inline comments cannot break quote parity.
  */
 function extractablePrivateCalls(source: string): string[] {
+  const clean = stripCodeComments(source);
   const offenders: string[] = [];
-  for (const args of callArguments(source, 'importKey')) {
-    const format = unquoted(args[0]);
-    if ((format === 'pkcs8' || format === 'jwk') && args[3] !== 'false') {
-      offenders.push(`importKey(${args.join(', ')})`);
-    }
+  for (const args of callArguments(clean, 'importKey')) {
+    if (args[3] === 'false') continue;
+    const format = literalString(args[0]);
+    if (format === 'spki') continue;
+    if (format === 'raw' && isPublicEcAlgorithm(args[2]) && /^\[\s*\]$/.test(args[4] ?? '')) continue;
+    offenders.push(`importKey(${args.join(', ')})`);
   }
-  for (const args of callArguments(source, 'generateKey')) {
+  for (const args of callArguments(clean, 'generateKey')) {
     if (args[1] !== 'false') offenders.push(`generateKey(${args.join(', ')})`);
   }
   return offenders;
@@ -133,14 +231,17 @@ function productionSources(): { path: string; source: string }[] {
 
 describe('no production file exports a private key (§4.10)', () => {
   it('names exactly one exception, the vector adapter', () => {
-    const offenders = readdirSync(dir)
-      .filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts'))
-      .filter((f) => EXPORTS_PRIVATE.test(readFileSync(dir + f, 'utf8')));
-    expect(offenders).toEqual(['raw.ts']);
+    const offenders = productionSources()
+      .filter((f) => EXPORTS_PRIVATE.test(stripCodeComments(f.source)))
+      .map((f) => resolve(f.path));
+    expect(offenders).toEqual([resolve(dir, 'raw.ts')]);
   });
 
   it('imports no private key extractable outside the adapter', () => {
-    const offenders = PRODUCTION.flatMap((f) => extractablePrivateCalls(readFileSync(dir + f, 'utf8')));
+    const allowed = new Set([resolve(dir, 'raw.ts')]);
+    const offenders = productionSources()
+      .filter((f) => !allowed.has(resolve(f.path)))
+      .flatMap((f) => extractablePrivateCalls(f.source).map((call) => `${f.path}: ${call}`));
     expect(offenders).toEqual([]);
   });
 
@@ -155,8 +256,13 @@ describe('no production file exports a private key (§4.10)', () => {
       expect(extractablePrivateCalls(source).length, source).toBeGreaterThan(0);
     }
     // the same quote styles for a private export, which the old single-quote pattern missed
-    for (const source of ['exportKey("jwk", key)', "exportKey('pkcs8', key)", 'exportKey(`jwk`, key)']) {
-      expect(EXPORTS_PRIVATE.test(source), source).toBe(true);
+    for (const source of [
+      'exportKey("jwk", key)',
+      "exportKey('pkcs8', key)",
+      'exportKey(`jwk`, key)',
+      "exportKey(/* §4.10 */ 'pkcs8', key)",
+    ]) {
+      expect(EXPORTS_PRIVATE.test(stripCodeComments(source)), source).toBe(true);
     }
     // and neither guard flags a public import or a non-extractable private one
     expect(extractablePrivateCalls(`crypto.subtle.importKey('pkcs8', k, alg, false, ['sign'])`)).toEqual([]);
@@ -164,12 +270,31 @@ describe('no production file exports a private key (§4.10)', () => {
     expect(extractablePrivateCalls(`crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, [])`)).toEqual([]);
   });
 
+  it('catches extractable raw symmetric imports, variable formats, and commented importKey calls', () => {
+    for (const source of [
+      `crypto.subtle.importKey('raw', raw, 'AES-GCM', true, ['encrypt', 'decrypt'])`,
+      `crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, true, ['sign'])`,
+      `crypto.subtle.importKey(fmt, k, alg, true, ['sign'])`,
+      `crypto.subtle.importKey(spki, k, alg, true, ['verify'])`,
+      `crypto.subtle.importKey(\n  // the device's key\n  'pkcs8', k, alg, true, ['sign']\n)`,
+      `crypto.subtle.importKey(/* §4.10 */ 'pkcs8', k, alg, true, ['sign'])`,
+      `crypto.subtle.importKey('raw', point, { name: 'ECDH', namedCurve: 'P-256' }, true, usages)`,
+    ]) {
+      expect(extractablePrivateCalls(source).length, source).toBeGreaterThan(0);
+    }
+    expect(
+      extractablePrivateCalls(`crypto.subtle.importKey('raw', point, { name: 'ECDH', namedCurve: 'P-256' }, true, [])`),
+    ).toEqual([]);
+  });
+
   it('covers the whole module, not an empty file list', () => {
     // a moved or renamed file must not make the two checks above pass over nothing
+    const all = productionSources();
     expect(PRODUCTION).toContain('crypto.ts');
     expect(PRODUCTION).toContain('device.ts');
     expect(PRODUCTION).toContain('envelope.ts');
     expect(PRODUCTION.length).toBeGreaterThanOrEqual(10);
+    expect(all.some((f) => f.path.endsWith(join('sync', 'device.ts')))).toBe(true);
   });
 });
 
@@ -299,88 +424,6 @@ describe('one answer to "is this a real CryptoKey" (laneB F7, Opus nit 2)', () =
  */
 const CRYPTO_KEY_SLOTS =
   /\bCryptoKey\.prototype\b|(?:\.|\?\.)(?:extractable|usages|algorithm)\b|\.type\s*[!=]==?\s*['"`](?:private|public|secret)['"`]|['"`](?:private|public|secret)['"`]\s*[!=]==?\s*[a-zA-Z0-9_$.?]+\.type\b|\b[a-zA-Z0-9_$]*[Kk]ey\??\.type\b/;
-
-function stripCodeComments(source: string): string {
-  let out = '';
-  let i = 0;
-  const templateDepths: number[] = [];
-  let braceDepth = 0;
-  while (i < source.length) {
-    const ch = source[i];
-    if (templateDepths.length > 0 && braceDepth === templateDepths[templateDepths.length - 1]) {
-      out += ch;
-      if (ch === '\\' && i + 1 < source.length) {
-        out += source[i + 1];
-        i += 2;
-        continue;
-      }
-      if (ch === '`') {
-        templateDepths.pop();
-        i++;
-        continue;
-      }
-      if (ch === '$' && source[i + 1] === '{') {
-        out += '{';
-        braceDepth++;
-        i += 2;
-        continue;
-      }
-      i++;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      const quote = ch;
-      out += ch;
-      i++;
-      while (i < source.length) {
-        const c = source[i];
-        out += c;
-        i++;
-        if (c === '\\' && i < source.length) {
-          out += source[i];
-          i++;
-        } else if (c === quote || c === '\n' || c === '\r') {
-          break;
-        }
-      }
-      continue;
-    }
-    if (ch === '`') {
-      out += ch;
-      templateDepths.push(braceDepth);
-      i++;
-      continue;
-    }
-    if (ch === '{') {
-      braceDepth++;
-      out += ch;
-      i++;
-      continue;
-    }
-    if (ch === '}') {
-      if (braceDepth > 0) braceDepth--;
-      out += ch;
-      i++;
-      continue;
-    }
-    if (ch === '/' && source[i + 1] === '/') {
-      i += 2;
-      while (i < source.length && source[i] !== '\n' && source[i] !== '\r') i++;
-      out += ' ';
-      continue;
-    }
-    if (ch === '/' && source[i + 1] === '*') {
-      i += 2;
-      while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) i++;
-      if (i < source.length) i += 2;
-      out += ' ';
-      continue;
-    }
-    out += ch;
-    i++;
-  }
-  return out;
-}
 
 describe("one answer to \"is this a real CryptoKey's shape\" (D-443)", () => {
   it('catches direct CryptoKey slot reads and ignores unrelated .type reads', () => {
