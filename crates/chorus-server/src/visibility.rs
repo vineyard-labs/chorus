@@ -268,12 +268,6 @@ fn post_readable(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<
     Ok(conn.query_row(&sql, params![id, author], |r| r.get(0)).optional()?.unwrap_or(true))
 }
 
-/// A message row's owner and stored visibility: the author's own, or not an aside.
-fn own_or_public(owner: Option<&str>, visibility: Option<&str>, author: &str) -> bool {
-    owner == Some(author)
-        || visibility.is_none_or(|s| serde_json::from_str::<Value>(s).is_ok_and(|v| is_public(Some(&v))))
-}
-
 /// Walk every ancestor channel/message of `channel_id` via [`crate::ancestry::walk`], verifying
 /// audience (`stored_public`) and join history (`message_history_sql`) at every ancestor message,
 /// matching `ancestry::chain_admits`. An unprojected starting channel or a broken/erased public
@@ -296,23 +290,29 @@ fn channel_accessible(conn: &Connection, author: &str, channel_id: &str) -> rusq
     Ok(true)
 }
 
-/// A message and its entire thread ancestry the author may act on; an unknown id passes.
+/// A message (row or purged tombstone) and its entire thread ancestry the author may act on; an
+/// unknown id passes. Routes through the visibility SQL choke point so purged asides, legacy bare
+/// tombstones, and pre-join purged messages fail closed identically to live rows.
 fn message_accessible(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<bool> {
-    let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
-        .prepare_cached("SELECT account_id, visibility, channel_id FROM message WHERE id = ?1")?
-        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .optional()?;
-    let Some((owner, visibility, channel_id)) = row else { return Ok(true) };
-    if !own_or_public(owner.as_deref(), visibility.as_deref(), author) {
+    let sql = format!(
+        "SELECT {}, {}, {}, {}",
+        message_known_sql("?1"),
+        message_own_or_public_sql("?2", "?1"),
+        message_history_sql("?2", "?1"),
+        message_channel_sql("?1"),
+    );
+    let (known, own_or_public, history, channel_id): (bool, bool, bool, Option<String>) = conn
+        .prepare_cached(&sql)?
+        .query_row(params![id, author], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    if !known {
+        return Ok(true);
+    }
+    if !own_or_public || !history {
         return Ok(false);
     }
-    let hist_sql = format!("SELECT {}", crate::visibility::message_history_sql("?2", "?1"));
-    if !conn.prepare_cached(&hist_sql)?.query_row(params![id, author], |r| r.get::<_, bool>(0))? {
-        return Ok(false);
-    }
-    match channel_id {
+    match channel_id.filter(|ch| !ch.is_empty()) {
         Some(ch) => channel_accessible(conn, author, &ch),
-        None => Ok(true),
+        None => Ok(false),
     }
 }
 

@@ -2093,6 +2093,116 @@ fn real_purge_of_public_thread_parent_enforces_d271_for_all_accounts_and_hides_r
     );
 }
 
+/// Purge r5 Finding #2: `message_accessible` must route through tombstones and `write_decision`
+/// must enforce `view` before `message_erased` and `message_erased` for all `message.*` (including
+/// `message.pin`/`message.unpin`) and `reaction.*` ops before the owner bypass.
+#[test]
+fn purged_message_and_aside_refuse_pin_and_do_not_leak_erasure() {
+    let mut w = world();
+    account_row(&w, C, "zqxchandlef2");
+    let shared = format!("space:{SHARED}");
+    let mem_c = "0192f8c2-0000-7000-8000-000000000c21";
+    let secret = "0192f8c2-0000-7000-8000-000000000871";
+    let m_pub = "0192f8c2-0000-7000-8000-000000000872";
+    let m_aside = "0192f8c2-0000-7000-8000-000000000873";
+    let m_sec = "0192f8c2-0000-7000-8000-000000000874";
+
+    w.push(C, "member.create", &format!("account:{C}"), mem_c, json!({"name": "zqxcmemcf2"}));
+    w.push(B, "space.join", &shared, SHARED, json!({"account_id": C}));
+    w.push(B, "channel.create", &shared, secret, json!({"space_id": SHARED, "kind": "text", "name": "zqxcsecretf2"}));
+    w.push(
+        B,
+        "channel.set_permission",
+        &shared,
+        secret,
+        json!({"target_type": "account", "target_id": C, "deny": ["view"]}),
+    );
+
+    w.push(
+        A,
+        "message.send",
+        &shared,
+        m_pub,
+        json!({"channel_id": GENERAL, "authors": [KAI], "text": "zqxcf2pub", "entities": [],
+               "visibility": {"mode": "all"}}),
+    );
+    w.push(
+        A,
+        "message.send",
+        &shared,
+        m_aside,
+        json!({"channel_id": GENERAL, "authors": [KAI], "text": "zqxcf2aside", "entities": [],
+               "visibility": {"mode": "aside"}}),
+    );
+    w.push(
+        A,
+        "message.send",
+        &shared,
+        m_sec,
+        json!({"channel_id": secret, "authors": [KAI], "text": "zqxcf2sec", "entities": [],
+               "visibility": {"mode": "all"}}),
+    );
+
+    for id in [m_pub, m_aside, m_sec] {
+        purge::run(&w.cfg, &mut w.c, &purge::Target::Message(id.into()), "test").unwrap();
+    }
+
+    let mut reject = |who: &str, kind: &str, entity: &str, payload: Value| -> (String, String) {
+        w.n += 1;
+        let at = NOW + 9_000_000 + i64::from(w.n) * 1000;
+        let o = op(w.n, kind, &shared, entity, payload);
+        let (ack, _) = ingest::accept(&w.c, &session(who, at), o, at, false).unwrap();
+        let err = ack.error.unwrap_or_else(|| panic!("{who} {kind} on {entity} was unexpectedly accepted"));
+        (err.code, err.message)
+    };
+
+    // (a) pin / unpin on purged public or aside is refused for both owner (B) and member (C)
+    for who in [B, C] {
+        assert_eq!(
+            reject(who, "message.pin", m_pub, json!({"pinned": true})),
+            ("forbidden".into(), "that message was erased".into()),
+        );
+        assert_eq!(
+            reject(who, "message.pin", m_aside, json!({"pinned": true})),
+            ("forbidden".into(), "message is private to another account".into()),
+        );
+    }
+
+    // (b) purged aside never leaks erasure through channel.create, reply_to, edit, delete, or reaction
+    assert_eq!(
+        reject(
+            B,
+            "channel.create",
+            "0192f8c2-0000-7000-8000-000000000875",
+            json!({"space_id": SHARED, "kind": "thread", "name": "zqxcf2t", "parent_message_id": m_aside}),
+        ),
+        ("forbidden".into(), "message is private to another account".into()),
+    );
+    assert_eq!(
+        reject(
+            B,
+            "message.send",
+            "0192f8c2-0000-7000-8000-000000000876",
+            json!({"channel_id": GENERAL, "authors": [JUNE], "text": "zqxcr", "entities": [], "reply_to": m_aside}),
+        ),
+        ("forbidden".into(), "message is private to another account".into()),
+    );
+    assert_eq!(
+        reject(B, "message.delete", m_aside, json!({})),
+        ("forbidden".into(), "message is private to another account".into()),
+    );
+
+    // (c) purged hidden-channel message gives view/pin denial, never "that message was erased"
+    assert_eq!(
+        reject(C, "message.delete", m_sec, json!({})),
+        ("forbidden".into(), "you don't have the view permission in this channel".into()),
+    );
+    assert_eq!(
+        reject(C, "message.pin", m_sec, json!({"pinned": true})),
+        ("forbidden".into(), "you don't have the pin permission in this channel".into()),
+    );
+}
+
 /// Finding 2: the tombstone keeps a visibility's mode, never the member/bucket ids (or any other
 /// key) the client sent: those name people who were allowed to see the content.
 #[test]

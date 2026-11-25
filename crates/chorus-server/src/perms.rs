@@ -316,11 +316,27 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     if let Some(elsewhere) = foreign_space(conn, o, space)? {
         return Ok(Some(WriteDenial::forbidden(format!("that {elsewhere} is in another space"))));
     }
-    // D3 r7 Group E / D3 r8 Opus 5: check channel `view` BEFORE edit-author, repeat-send /
+    // D3 r7 Group E / D3 r8 Opus 5: check channel `view` BEFORE erasure, edit-author, repeat-send /
     // channel-change / message-owner, and D-271 read-only checks so a hidden channel never leaks
-    // whether a message exists or whether the channel is closed.
+    // whether a message exists, was purged, or whether the channel is closed.
+    let view_channel = match chat_target(conn, o)? {
+        Some(ch) => Some(ch),
+        None if matches!(
+            o.kind.as_str(),
+            "message.pin" | "message.unpin" | "message.delete" | "message.restore" | "message.poll_close"
+        ) =>
+        {
+            message_target(o)
+                .map(|m| message_channel(conn, m))
+                .transpose()?
+                .flatten()
+                .map(|(c, _)| c)
+                .filter(|c| !c.is_empty())
+        }
+        None => None,
+    };
     if owner != author
-        && let Some(channel) = chat_target(conn, o)?
+        && let Some(channel) = view_channel
     {
         let has_root: bool = conn
             .prepare_cached(&format!("SELECT {} IS NOT NULL", root_sql("?1")))?
@@ -328,6 +344,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         let perm_label = match o.kind.as_str() {
             "message.send" | "message.forward" => "send",
             "reaction.add" | "reaction.remove" => "react",
+            "message.pin" | "message.unpin" => "pin",
             _ => "view",
         };
         if has_root {
@@ -341,6 +358,16 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
                 "you don't have the {perm_label} permission in this channel"
             ))));
         }
+    }
+    // A purged message has a structural tombstone but nothing mutable or pinnable (D-453, D-463):
+    // refuse uniformly for every `message.*` and `reaction.*` op, after `view` and before the
+    // `owner == author` bypass.
+    if (o.kind.starts_with("message.") || o.kind.starts_with("reaction."))
+        && let Some(id) = message_target(o)
+        && !id.is_empty()
+        && crate::visibility::message_erased(conn, id)?
+    {
+        return Ok(Some(WriteDenial::forbidden("that message was erased")));
     }
     // A distinct-op-id `message.send` / `message.forward` targeting an already-projected message
     // is always refused (D3 r8 / Opus 4 & Hydrogen 1), checked AFTER channel `view` (Opus 5):
@@ -367,11 +394,6 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     if o.kind == "message.edit"
         && let Some(id) = message_target(o)
     {
-        // A purged message has a structural tombstone but nothing editable (D-453, D-463): refuse
-        // for everyone, before the author check can let the purger's own account through.
-        if crate::visibility::message_erased(conn, id)? {
-            return Ok(Some(WriteDenial::forbidden("that message was erased")));
-        }
         match message_channel(conn, id)? {
             Some((_, Some(sender))) if sender != author => {
                 return Ok(Some(WriteDenial::forbidden("only its author can edit a message")));
@@ -514,9 +536,6 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         }
         _ if k.starts_with("message.") => {
             let id = message_target(o).unwrap_or_default();
-            if !id.is_empty() && crate::visibility::message_erased(conn, id)? {
-                return Ok(Some(WriteDenial::forbidden("that message was erased")));
-            }
             match message_channel(conn, id)? {
                 Some((channel, owner)) if owner.as_deref() == Some(author) => need(Some(&channel), "view")?,
                 Some((channel, _)) => need(Some(&channel), "manage")?,
@@ -527,9 +546,6 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             let Some(id) = message_target(o) else {
                 return Ok(Some(WriteDenial::forbidden("no such message")));
             };
-            if crate::visibility::message_erased(conn, id)? {
-                return Ok(Some(WriteDenial::forbidden("that message was erased")));
-            }
             match message_channel(conn, id)? {
                 Some((channel, _)) => need(Some(&channel), "react")?,
                 None => Some("no such message".into()),
