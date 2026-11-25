@@ -393,7 +393,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     // D-271 / D-273: an archived or deleted chat, a deleted space or an erased (purged) thread
     // parent is read-only for everyone who can see the chat, with its own code (`chat_read_only`)
     // and reason. A soft-deleted (restorable) parent leaves the thread open.
-    if let Some(why) = read_only_with_author(conn, o, author)? {
+    if let Some(why) = read_only(conn, o)? {
         return Ok(Some(WriteDenial::read_only(why)));
     }
     // private chats (D-098) are a DM's only (D-155), but an exclusion is hard in any chat outside
@@ -851,12 +851,6 @@ const GONE: &str = "This thread's chat can't be found";
 /// An unprojected target is an early reference and is left alone, as is a target in another
 /// space (`foreign_space` refuses that). Each hop is a primary-key lookup.
 pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<String>> {
-    read_only_with_author(conn, o, &o.account_id.clone().unwrap_or_default())
-}
-
-/// [`read_only`] with the author named explicitly (`ingest` checks the session's account; the
-/// op's own `account_id` is empty on a fresh client push).
-fn read_only_with_author(conn: &Connection, o: &Op, author: &str) -> anyhow::Result<Option<String>> {
     let Some(space) = o.scope.strip_prefix("space:") else { return Ok(None) };
     let row: Option<(Option<String>, bool)> = conn
         .prepare_cached("SELECT kind, deleted_at IS NOT NULL FROM space WHERE id = ?1")?
@@ -889,13 +883,7 @@ fn read_only_with_author(conn: &Connection, o: &Op, author: &str) -> anyhow::Res
         }
     }
     // D-271/D-463: a purged parent keeps its thread's structure for reading, never for writing.
-    // The author's own erased parent is the exception its own aside's thread always had.
-    if outcome
-        .hops()
-        .iter()
-        .filter_map(|h| h.via_parent.as_ref())
-        .any(|p| p.purged && p.account_id.as_deref() != Some(author))
-    {
+    if outcome.has_purged_parent() {
         return Ok(Some(PARENT_ERASED.into()));
     }
     match outcome {

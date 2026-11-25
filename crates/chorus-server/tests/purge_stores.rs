@@ -1943,18 +1943,24 @@ fn writes_into_a_thread_under_an_erased_aside_are_refused() {
     let at = NOW + 9_000_000;
     let (ack, _) = ingest::accept(&w.c, &session(B, at), attempt, at, false).unwrap();
     assert!(ack.error.is_some(), "another account wrote into a thread under an erased aside: {:?}", ack.error);
-    // the author may still write where their own erased aside was (their own thread)
-    w.push(
-        A,
+    // D-271: under an erased parent, the thread is read-only for the author too
+    let attempt_author = op(
+        100,
         "message.send",
         &shared,
         "0192f8c2-0000-7000-8000-000000000844",
         json!({"channel_id": thread, "authors": [KAI], "text": "zqxcmine", "entities": []}),
     );
+    let (ack_author, _) = ingest::accept(&w.c, &session(A, at + 1), attempt_author, at + 1, false).unwrap();
+    let err_author = ack_author.error.as_ref().expect("D-271 refuses the author under an erased aside too");
+    assert_eq!(
+        (err_author.code.as_str(), err_author.message.as_str()),
+        (chorus_server::perms::READ_ONLY, "The message this thread belongs to was deleted")
+    );
     // and a legacy bare tombstone refuses a write too
     exec(&w.c, "UPDATE op SET payload = '{\"purged\":true}' WHERE id = ?1", [&aside_op.id]);
     let attempt = op(
-        100,
+        101,
         "message.send",
         &shared,
         "0192f8c2-0000-7000-8000-000000000845",
@@ -1962,8 +1968,129 @@ fn writes_into_a_thread_under_an_erased_aside_are_refused() {
             "channel_id": thread, "authors": [JUNE], "text": "zqxcintrude2", "entities": []
         }),
     );
-    let (ack, _) = ingest::accept(&w.c, &session(B, at + 1), attempt, at + 1, false).unwrap();
+    let (ack, _) = ingest::accept(&w.c, &session(B, at + 2), attempt, at + 2, false).unwrap();
     assert!(ack.error.is_some(), "a legacy bare tombstone let another account write: {:?}", ack.error);
+}
+
+/// Purge r5 Finding #1: real purge of a public thread parent must enforce D-271 `chat_read_only`
+/// for every account (author included) and still check root channel `view` first so hidden channels
+/// never leak parent erasure.
+#[test]
+fn real_purge_of_public_thread_parent_enforces_d271_for_all_accounts_and_hides_restricted_channels() {
+    let mut w = world();
+    account_row(&w, C, "zqxchandlef1");
+    let shared = format!("space:{SHARED}");
+    let mem_c = "0192f8c2-0000-7000-8000-000000000c11";
+    let secret = "0192f8c2-0000-7000-8000-000000000861";
+    let m_open = "0192f8c2-0000-7000-8000-000000000862";
+    let t_open = "0192f8c2-0000-7000-8000-000000000863";
+    let r_b = "0192f8c2-0000-7000-8000-000000000864";
+    let m_sec = "0192f8c2-0000-7000-8000-000000000865";
+    let t_sec = "0192f8c2-0000-7000-8000-000000000866";
+
+    w.push(C, "member.create", &format!("account:{C}"), mem_c, json!({"name": "zqxcmemcf1"}));
+    w.push(B, "space.join", &shared, SHARED, json!({"account_id": C}));
+    w.push(B, "channel.create", &shared, secret, json!({"space_id": SHARED, "kind": "text", "name": "zqxcsecretf1"}));
+    w.push(
+        B,
+        "channel.set_permission",
+        &shared,
+        secret,
+        json!({"target_type": "account", "target_id": C, "deny": ["view"]}),
+    );
+
+    w.push(
+        A,
+        "message.send",
+        &shared,
+        m_open,
+        json!({"channel_id": GENERAL, "authors": [KAI], "text": "zqxcopenparent", "entities": [],
+               "visibility": {"mode": "all"}}),
+    );
+    w.push(
+        A,
+        "channel.create",
+        &shared,
+        t_open,
+        json!({"space_id": SHARED, "kind": "thread", "name": "zqxcopenthread", "parent_message_id": m_open}),
+    );
+    w.push(
+        B,
+        "message.send",
+        &shared,
+        r_b,
+        json!({"channel_id": t_open, "authors": [JUNE], "text": "zqxcreplyb", "entities": []}),
+    );
+
+    w.push(
+        A,
+        "message.send",
+        &shared,
+        m_sec,
+        json!({"channel_id": secret, "authors": [KAI], "text": "zqxcsecparent", "entities": [],
+               "visibility": {"mode": "all"}}),
+    );
+    w.push(
+        A,
+        "channel.create",
+        &shared,
+        t_sec,
+        json!({"space_id": SHARED, "kind": "thread", "name": "zqxcsecthread", "parent_message_id": m_sec}),
+    );
+
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Message(m_open.into()), "test").unwrap();
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Message(m_sec.into()), "test").unwrap();
+
+    let mut reject = |who: &str, kind: &str, entity: &str, payload: Value| -> (String, String) {
+        w.n += 1;
+        let at = NOW + 9_000_000 + i64::from(w.n) * 1000;
+        let o = op(w.n, kind, &shared, entity, payload);
+        let (ack, _) = ingest::accept(&w.c, &session(who, at), o, at, false).unwrap();
+        let err = ack.error.unwrap_or_else(|| panic!("{who} {kind} was unexpectedly accepted"));
+        (err.code, err.message)
+    };
+
+    const RO_MSG: &str = "The message this thread belongs to was deleted";
+    assert_eq!(
+        reject(
+            B,
+            "message.send",
+            "0192f8c2-0000-7000-8000-000000000867",
+            json!({"channel_id": t_open, "authors": [JUNE], "text": "zqxclateb", "entities": []}),
+        ),
+        (chorus_server::perms::READ_ONLY.into(), RO_MSG.into()),
+    );
+    assert_eq!(
+        reject(B, "message.edit", r_b, json!({"message_id": r_b, "text": "zqxcbedit", "entities": []})),
+        (chorus_server::perms::READ_ONLY.into(), RO_MSG.into()),
+    );
+    assert_eq!(
+        reject(
+            B,
+            "reaction.add",
+            r_b,
+            json!({"target_type": "message", "target_id": r_b, "emoji": "💜", "member_id": JUNE}),
+        ),
+        (chorus_server::perms::READ_ONLY.into(), RO_MSG.into()),
+    );
+    assert_eq!(
+        reject(
+            A,
+            "message.send",
+            "0192f8c2-0000-7000-8000-000000000868",
+            json!({"channel_id": t_open, "authors": [KAI], "text": "zqxclatea", "entities": []}),
+        ),
+        (chorus_server::perms::READ_ONLY.into(), RO_MSG.into()),
+    );
+    assert_eq!(
+        reject(
+            C,
+            "message.send",
+            "0192f8c2-0000-7000-8000-000000000869",
+            json!({"channel_id": t_sec, "authors": [mem_c], "text": "zqxccsec", "entities": []}),
+        ),
+        ("forbidden".into(), "you don't have the send permission in this channel".into()),
+    );
 }
 
 /// Finding 2: the tombstone keeps a visibility's mode, never the member/bucket ids (or any other

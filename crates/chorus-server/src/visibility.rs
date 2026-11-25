@@ -275,27 +275,22 @@ fn own_or_public(owner: Option<&str>, visibility: Option<&str>, author: &str) ->
 }
 
 /// Walk every ancestor channel/message of `channel_id` via [`crate::ancestry::walk`], verifying
-/// audience (`own_or_public`) and join history (`history_sql`) at every ancestor message.
-/// An unprojected starting channel or a broken/erased non-aside chain passes here so
-/// `perms::write_decision` applies the right refusal (`forbidden` / D-271 `chat_read_only`).
+/// audience (`stored_public`) and join history (`message_history_sql`) at every ancestor message,
+/// matching `ancestry::chain_admits`. An unprojected starting channel or a broken/erased public
+/// post-join chain passes here so `perms::write_decision` applies root `view` first and then
+/// `forbidden` / D-271 `chat_read_only`.
 fn channel_accessible(conn: &Connection, author: &str, channel_id: &str) -> rusqlite::Result<bool> {
     let outcome = crate::ancestry::walk(conn, channel_id)?;
     let hist_sql = format!("SELECT {}", crate::visibility::message_history_sql("?2", "?1"));
     for step in outcome.hops() {
         let Some(parent) = step.via_parent.as_ref() else { continue };
-        // D-271/D-463: a thread under someone else's purged parent is read-only. The author's own
-        // erased parent stays writable (their own aside's thread), as it always has.
-        if parent.purged && parent.account_id.as_deref() != Some(author) {
-            return Ok(false);
-        }
-        if parent.purged {
-            continue;
-        }
-        if !own_or_public(parent.account_id.as_deref(), parent.visibility.as_deref(), author) {
-            return Ok(false);
-        }
-        if !conn.prepare_cached(&hist_sql)?.query_row(params![&parent.id, author], |r| r.get::<_, bool>(0))? {
-            return Ok(false);
+        if parent.account_id.as_deref() != Some(author) {
+            if !crate::ancestry::stored_public(parent.visibility.as_deref(), parent.purged) {
+                return Ok(false);
+            }
+            if !conn.prepare_cached(&hist_sql)?.query_row(params![&parent.id, author], |r| r.get::<_, bool>(0))? {
+                return Ok(false);
+            }
         }
     }
     Ok(true)

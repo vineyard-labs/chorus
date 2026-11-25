@@ -401,7 +401,7 @@ pub fn chain_admits(conn: &Connection, account: &str, outcome: &WalkOutcome) -> 
 /// A stored `message.visibility` that is public, read exactly as [`visible_channel_sql`] reads it:
 /// SQL `NULL`, or JSON whose `mode` is `"all"`. A purged tombstone's `NULL` means the legacy bare
 /// `{"purged":true}`, which says nothing about who saw the message, so it is not public.
-fn stored_public(visibility: Option<&str>, purged: bool) -> bool {
+pub(crate) fn stored_public(visibility: Option<&str>, purged: bool) -> bool {
     match visibility {
         None => !purged,
         Some(s) => serde_json::from_str::<serde_json::Value>(s)

@@ -88,7 +88,7 @@ const ONE_HOP_READERS: [&str; 4] = ["thread_parent_meta", "thread_parent_id", "c
 /// and plain values. Every public item there is in exactly one of the two lists
 /// (`every_public_ancestry_item_is_classified`), so a new one-hop reader can't slip past the loop
 /// rule unnamed.
-const WHOLE_CHAIN_OR_VALUE: [&str; 23] = [
+const WHOLE_CHAIN_OR_VALUE: [&str; 24] = [
     "MAX_THREAD_DEPTH",
     "TOO_DEEP_CODE",
     "TOO_DEEP_MESSAGE",
@@ -102,6 +102,7 @@ const WHOLE_CHAIN_OR_VALUE: [&str; 23] = [
     "has_purged_parent",
     "walk",
     "chain_admits",
+    "stored_public",
     "NewThreadRefusal",
     "check_new_thread_depth",
     "channel_space",
